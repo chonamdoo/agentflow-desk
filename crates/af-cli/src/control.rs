@@ -930,7 +930,7 @@ fn kill_lock_holder(
     };
     let live_start_time = af_sandbox::supervise::start_time_of(pid_raw);
     if let Some((exp_pid, exp_st)) = expected_holder {
-        if pid_raw != exp_pid {
+        if pid_raw != exp_pid || live_start_time.is_none() {
             return Ok(false);
         }
         if let Some(st_val) = exp_st
@@ -949,13 +949,16 @@ fn kill_lock_holder(
     if require_owner_match && !owner_matches {
         return Ok(false);
     }
-    if let (Some(min_ns), Some(o)) = (min_owner_age_ns, owner)
-        && owner_matches
-        && o.since_boottime_ns > 0
-        && boottime_ns().saturating_sub(o.since_boottime_ns) < min_ns
-    {
-        // A newer holder acquired the lock more recently than our wait threshold.
-        return Ok(false);
+    if let Some(min_ns) = min_owner_age_ns {
+        let Some(o) = owner else {
+            return Ok(false);
+        };
+        if !owner_matches
+            || o.since_boottime_ns == 0
+            || boottime_ns().saturating_sub(o.since_boottime_ns) < min_ns
+        {
+            return Ok(false);
+        }
     }
     if require_stopped && !pid_is_stopped(pid_raw) {
         return Ok(false);
@@ -1036,11 +1039,7 @@ pub(crate) fn pid_in_frozen_scope(pid: u32) -> bool {
         }
         let mut cur = PathBuf::from("/sys/fs/cgroup").join(rel);
         loop {
-            if let Ok(fr) = fs::read_to_string(cur.join("cgroup.freeze"))
-                && fr.trim() == "1"
-            {
-                return true;
-            }
+            // CONTRACTS.md §6.5(d): verify ACTUAL kernel `frozen 1` in `cgroup.events` (not requested `cgroup.freeze`).
             if let Ok(ev) = fs::read_to_string(cur.join("cgroup.events"))
                 && ev.lines().any(|l| l.trim() == "frozen 1")
             {
@@ -1055,6 +1054,7 @@ pub(crate) fn pid_in_frozen_scope(pid: u32) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub(crate) fn pid_in_frozen_scope(_pid: u32) -> bool {
     false
 }
@@ -1094,37 +1094,96 @@ pub(crate) fn kill_lock_holder_on_file_checked(
 /// with `boot_id` + `start_time` AND age >= 60s) OR §6.5(d) (holder is inside a frozen scope).
 /// Used by non-aborted `live` and `done` reconciliation so healthy `run.lock` holders are NEVER
 /// killed after a 5s wait (#179 B3, #180 M1).
+fn owner_stale_ttl_ns() -> u64 {
+    #[cfg(feature = "test-seams")]
+    if let Ok(s) = std::env::var("AF_TEST_LOCK_DEADLINE_S")
+        && let Ok(secs) = s.trim().parse::<u64>()
+        && secs > 0
+    {
+        return secs.saturating_mul(1_000_000_000);
+    }
+    60_000_000_000
+}
+
 pub(crate) fn kill_lock_holder_if_expired_or_frozen(
     lock_file: &File,
     lock_path: &Path,
     expected_holder: Option<(u32, Option<u64>)>,
     deadline: Instant,
 ) -> io::Result<bool> {
-    let Some((pid, live_st)) = current_flock_holder_identity(lock_file) else {
+    // Fail-closed: require verified initial holder `(pid, Some(start_time))` (#184 B1).
+    let Some((exp_pid, Some(exp_st))) = expected_holder else {
         return Ok(false);
     };
-    if let Some((exp_pid, exp_st)) = expected_holder {
-        if pid != exp_pid {
+    if exp_st == 0 {
+        return Ok(false);
+    }
+    let Some((pid, Some(live_st))) = current_flock_holder_identity(lock_file) else {
+        return Ok(false);
+    };
+    if pid != exp_pid || live_st != exp_st {
+        return Ok(false);
+    }
+    // §6.5(d): holder is confirmed inside a kernel-frozen scope (`cgroup.events` `frozen 1`).
+    // Re-verify `frozen 1` + `/proc/locks` `(maj:min:ino, pid)` + `start_time` right before SIGKILL!
+    #[cfg(target_os = "linux")]
+    if pid_in_frozen_scope(pid) {
+        let Ok(st) = rustix::fs::fstat(lock_file) else {
             return Ok(false);
-        }
-        if let Some(st) = exp_st
-            && live_st != Some(st)
+        };
+        let major = rustix::fs::major(st.st_dev);
+        let minor = rustix::fs::minor(st.st_dev);
+        let ino = st.st_ino;
+        let Some(rpid) = rustix::process::Pid::from_raw(pid as i32) else {
+            return Ok(false);
+        };
+        let Ok(pidfd) = rustix::process::pidfd_open(rpid, rustix::process::PidfdFlags::empty())
+        else {
+            return Ok(false);
+        };
+        if Instant::now() >= deadline
+            || flock_holder_pid(major, minor, ino) != Some(pid)
+            || af_sandbox::supervise::start_time_of(pid) != Some(live_st)
+            || !pid_in_frozen_scope(pid)
         {
             return Ok(false);
         }
+        if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
+            return Ok(false);
+        }
+        let wait_until = Instant::now()
+            + deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(2));
+        while Instant::now() < wait_until {
+            let slice = wait_until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            let ts = rustix::event::Timespec {
+                tv_sec: i64::try_from(slice.as_secs()).unwrap_or(0),
+                tv_nsec: i64::from(slice.subsec_nanos()),
+            };
+            let mut fds = [rustix::event::PollFd::new(
+                &pidfd,
+                rustix::event::PollFlags::IN,
+            )];
+            match rustix::event::poll(&mut fds, Some(&ts)) {
+                Ok(n) if n > 0 => return Ok(true),
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+        }
+        return Ok(true);
     }
-    // §6.5(d): holder is a member of a frozen scope.
-    if pid_in_frozen_scope(pid) {
-        return kill_lock_holder_on_file_checked(lock_file, Some((pid, live_st)), deadline);
-    }
-    // §6.5(c): `.owner` matches (pid, boot_id, start_time) AND age >= 60s.
+    // §6.5(c): `.owner` matches `(pid, boot_id, start_time)` AND `since_boottime_ns > 0` AND age >= ttl.
     let owner = read_owner(lock_path);
     match kill_lock_holder(
         lock_file,
         owner.as_ref(),
-        Some((pid, live_st)),
+        Some((pid, Some(live_st))),
         true,
-        Some(60_000_000_000),
+        Some(owner_stale_ttl_ns()),
         false,
         deadline,
     ) {
@@ -1138,12 +1197,15 @@ pub(crate) fn kill_lock_holder_if_expired_or_frozen(
 pub(crate) fn kill_lock_holder_expected(
     lock_file: &File,
     expected_pid: u32,
-    expected_start_time: Option<u64>,
+    expected_start_time: u64,
     deadline: Instant,
 ) -> io::Result<bool> {
+    if expected_start_time == 0 {
+        return Ok(false);
+    }
     kill_lock_holder_on_file_checked(
         lock_file,
-        Some((expected_pid, expected_start_time)),
+        Some((expected_pid, Some(expected_start_time))),
         deadline,
     )
 }
@@ -1656,6 +1718,9 @@ fn cgroup_path_has_scope_segment(cg: &str) -> bool {
             && (valid_uuid(id)
                 || (id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')))
         {
+            return true;
+        }
+        if seg.starts_with("role-") && seg.len() > 5 {
             return true;
         }
     }
@@ -2887,9 +2952,12 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
             };
         }
     }
-    GuardLockState::Invalid {
-        pid: holder_pid,
-        start_time: holder_st,
+    match holder_st {
+        Some(st) if st > 0 => GuardLockState::Invalid {
+            pid: holder_pid,
+            start_time: Some(st),
+        },
+        _ => GuardLockState::Indeterminate,
     }
 }
 
@@ -3068,6 +3136,12 @@ pub(crate) fn timer_unit_state_bounded(run_dir: &Path, max_wait: Duration) -> Ti
         if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b == 10 || b == 0) {
             return TimerUnitState::Inactive;
         }
+        if let Some(expected_run) = run_dir.file_name().and_then(|n| n.to_str()) {
+            let base = unit.strip_suffix(".timer").unwrap_or(unit);
+            if base != format!("afdesk-reconcile-{expected_run}") {
+                return TimerUnitState::Inactive;
+            }
+        }
         let timer_name = if unit.ends_with(".timer") {
             unit.to_owned()
         } else {
@@ -3136,6 +3210,18 @@ pub(crate) fn bump_rearm_counter(common: &Path, target_run: &str, reset: bool) -
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
+    if reset
+        && matches!(
+            rustix::fs::statat(
+                &dir_fd,
+                "reconcile.rearm",
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            ),
+            Err(rustix::io::Errno::NOENT)
+        )
+    {
+        return Ok(0);
+    }
     let lock_fd = openat(
         &dir_fd,
         "reconcile.rearm.lock",

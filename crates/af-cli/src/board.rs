@@ -412,28 +412,6 @@ fn run_has_stale_files(run_dir: &Path, timer_cap: Duration) -> bool {
     false
 }
 
-#[allow(dead_code)]
-pub fn resolve_wt_git_dir(wt_path: &Path) -> Option<PathBuf> {
-    let dot_git = wt_path.join(".git");
-    let meta = fs::symlink_metadata(&dot_git).ok()?;
-    if meta.is_dir() {
-        return Some(dot_git);
-    }
-    if meta.is_file() {
-        let bytes = control::read_regular_file_limited(&dot_git, 4096).ok()?;
-        let text = std::str::from_utf8(&bytes).ok()?;
-        let line = text.lines().next()?.trim();
-        let target = line.strip_prefix("gitdir:")?.trim();
-        let p = Path::new(target);
-        return Some(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            wt_path.join(p)
-        });
-    }
-    None
-}
-
 fn run_index_lock_exists(common: &Path, records: Option<&[Record]>) -> bool {
     let Some(recs) = records else {
         return false;
@@ -689,6 +667,9 @@ fn run_cleanup_ro(
                 if run_receipts_exist(common, run_id) {
                     pending.push("receipt".to_owned());
                 }
+                if crate::journal::exists(common, run_id) {
+                    pending.push("start_journal".to_owned());
+                }
                 if run_index_lock_exists(common, records) {
                     pending.push("index_lock".to_owned());
                 }
@@ -783,7 +764,8 @@ pub fn pending_run_cleanups_ro_filtered(
         let probe = probe_genesis_ro(common, &run_id);
         let run_dir = common.join("agent-flow").join("runs").join(&run_id);
         let has_intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
-        if probe == GenesisProbe::Absent && !has_intent {
+        let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok();
+        if probe == GenesisProbe::Absent && !has_intent && !has_aborted_marker {
             continue;
         }
         let has_genesis = probe != GenesisProbe::Absent;

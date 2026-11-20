@@ -902,6 +902,7 @@ def _run_step6_recheck_case(
             home=ctx.home,
             state_root=ctx.state_root,
             env={
+                "AF_TEST_DISABLE": "guard,timer",
                 "AF_TEST_FAULT": "abort.intent_written:hang",
                 "AF_TEST_FAULT_LOG": str(abort_log),
             },

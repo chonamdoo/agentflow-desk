@@ -2,20 +2,22 @@
 //!
 //! Pure-Rust, `#![forbid(unsafe_code)]`, fail-closed reconciliation engine:
 //! - Converges `aborted` (steps 0–8, `empty_under_lock` before steps 3–7), `done`, `live`,
-//!   corrupt ledger (`aborted.json`), and unreadable/I/O-error runs.
+//!   corrupt ledger (`aborted.json`), pre-genesis tombstoned requests, and unreadable runs.
+//! - Uses `scope::promote_intent_locked` so promoted `run.aborted` honors `afdesk/1` kit compat.
+//! - Under-lock `desired` changes NEVER falsely report `converged: true` (dispatches to new
+//!   state or records explicit `pending`).
 //! - §6.5 lock-holder eligibility: `aborted` uses 5s + verified pidfd kill + 5s; `live` and
-//!   `done` NEVER kill healthy holders (evicting ONLY §6.5(c) >=60s verified `.owner` or
-//!   §6.5(d) frozen-scope holders).
-//! - Two-way registered worktree `gitdir` resolution + 3-condition `index.lock` cleanup with
-//!   fail-closed `/proc` scanning (checking `ws`, `gitdir`, and `leader`, chained `-C` args,
-//!   and raw byte comparison).
-//! - Dirfd `O_NOFOLLOW` stale sidecar cleanup (fail-closed `/proc/locks` and `systemctl` checks).
+//!   `done` NEVER kill healthy holders (evicting ONLY §6.5(c) >=ttl verified `.owner` or
+//!   §6.5(d) actual kernel `frozen 1` scope holders, re-verified right before signal).
+//! - Strict two-way registered worktree `gitdir` resolution + 3-condition `index.lock` cleanup
+//!   with fail-closed `/proc` scanning (canonicalized targets & args, re-scanned before unlink).
+//! - Dirfd `O_NOFOLLOW` stale sidecar cleanup (fail-closed `/proc/locks` and `systemctl` checks;
+//!   holds `guard.lock` during `guard.pid` reclaim so starting guards are never clobbered).
 //! - Detached run guard daemon (`setsid` double-fork, `guard.lock` inode preserved, identity-
-//!   verified invalid-guard eviction & shutdown, `spawner_dead && converged` or 120s -> OS timer).
-//! - Per-run `systemd-run --user` OS timer (`afdesk-reconcile-<full-36-UUID>`, working `--rearm`
-//!   with per-run serialized 20-cap counter).
-//! - Strictly 2s-bounded verb-entry sweep with in-scope skip (`inleaf_no_sweep`) and guard
-//!   handover (`sweep_handover`).
+//!   verified eviction & shutdown, `spawner_dead && converged` or 120s -> OS timer, 10s pass cap).
+//! - Per-run `systemd-run --user` OS timer (`afdesk-reconcile-<full-36-UUID>`, serialized under
+//!   `reconcile.rearm.lock`, working `--rearm` with exact `#62` unit name & 20-cap counter).
+//! - Strictly `<= 2s` verb-entry sweep with in-scope skip (`inleaf_no_sweep`) and guard handover.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -39,10 +41,11 @@ use crate::claim;
 #[cfg(target_os = "linux")]
 use crate::control::systemd_user_timer_available;
 use crate::control::{
-    self, GuardLockState, REARM_CAP, RunGuardPidMeta, TimerUnitState, boottime_ns,
-    bump_rearm_counter, current_boot_id, inspect_guard_lock_state, lock_file_flock_holders_checked,
-    pending_request_cleanups, read_run_ledger_checked, run_guard_is_valid,
-    sweep_tombstoned_requests_until, timer_unit_state_bounded, write_file_in_dirfd_atomic,
+    self, GuardLockState, HolderKillPolicy, REARM_CAP, RunGuardPidMeta, TimedLock, TimerUnitState,
+    boottime_ns, bump_rearm_counter, current_boot_id, inspect_guard_lock_state,
+    lock_file_flock_holders_checked, pending_request_cleanups, read_run_ledger_checked,
+    run_guard_is_valid, sweep_tombstoned_requests_until, timer_unit_state_bounded,
+    write_file_in_dirfd_atomic,
 };
 use crate::journal;
 use crate::lifecycle;
@@ -56,11 +59,12 @@ use af_core::record::Payload;
 
 type Outcome = Result<(String, u8), (String, u8)>;
 
-const DEFAULT_RECONCILE_TIMEOUT_SECS: u64 = 20;
+const DEFAULT_RECONCILE_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const STEP_LOCK_WAIT: Duration = Duration::from_secs(5);
 const SWEEP_CAP: Duration = Duration::from_secs(2);
 const GUARD_MAX_RUN: Duration = Duration::from_secs(120);
+const GUARD_PASS_CAP: Duration = Duration::from_secs(10);
 const GUARD_TICK: Duration = Duration::from_secs(2);
 
 fn line(v: &Value) -> String {
@@ -123,6 +127,24 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = b.split_first() {
+        if first.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = b.split_last() {
+        if last.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    b
+}
+
 /// True only when `<common>/agent-flow`, `.../runs`, and `.../runs/<run>` are ALL real
 /// directories (no symlinks along the chain).
 fn open_run_dirfd_nofollow(common: &Path, run: &str) -> io::Result<OwnedFd> {
@@ -182,8 +204,8 @@ fn read_regular_in_dirfd(dir_fd: &OwnedFd, name: &str, max_bytes: u64) -> io::Re
 }
 
 // ---------------------------------------------------------------------------
-// Two-way registered worktree gitdir resolution & 3-condition `index.lock`
-// (CONTRACTS.md §6.2, #179 B9/B10, #180 M3/m3)
+// Strict two-way registered worktree gitdir resolution & 3-condition `index.lock`
+// (CONTRACTS.md §6.2, #184 B5/B6, #185 m11/m15)
 // ---------------------------------------------------------------------------
 
 fn path_same_dir_or_norm(a: &Path, b: &Path) -> bool {
@@ -201,13 +223,13 @@ fn path_same_dir_or_norm(a: &Path, b: &Path) -> bool {
     false
 }
 
-/// Resolve a run's worktree `gitdir` STRICTLY two-way against `<common>/worktrees/<name>`:
+/// Strict two-way resolution against `<common>/worktrees/<name>`:
 /// 1. Open `<common>/worktrees/<name>` via `O_DIRECTORY|O_NOFOLLOW`.
-/// 2. Read `<name>/gitdir` via `O_NOFOLLOW|O_NONBLOCK` and verify its parent directory matches `ws_path`.
-/// 3. If `<ws_path>/.git` exists as a regular file, verify its `gitdir:` line points BACK to
-///    `<common>/worktrees/<name>`.
-///
-/// NEVER trusts an unverified `<ws>/.git` pointing outside `<common>/worktrees/` or to leader `.git`.
+/// 2. Read `<name>/gitdir` via `O_NOFOLLOW|O_NONBLOCK`; verify its final component is `.git` and
+///    its parent matches `ws_path`.
+/// 3. REQUIRE `<ws_path>/.git` to exist as a regular file whose `gitdir:` line points BACK to
+///    `<common>/worktrees/<name>` (matching dirfd `(dev, ino)` or canonical path; NO missing-`.git`
+///    fallback, #184 B5, #185 m15).
 fn open_registered_worktree_dirfd(common: &Path, ws_path: &Path) -> Option<(OwnedFd, PathBuf)> {
     let common_fd = open(
         common,
@@ -239,6 +261,9 @@ fn open_registered_worktree_dirfd(common: &Path, ws_path: &Path) -> Option<(Owne
         ) else {
             continue;
         };
+        let Ok(wt_st) = fstat(&wt_fd) else {
+            continue;
+        };
         let Ok(gd_bytes) = read_regular_in_dirfd(&wt_fd, "gitdir", 4096) else {
             continue;
         };
@@ -254,34 +279,43 @@ fn open_registered_worktree_dirfd(common: &Path, ws_path: &Path) -> Option<(Owne
         } else {
             normalize_path(&wt_entry_path.join(gd_target_raw))
         };
+        // Registration `gitdir` MUST point to `<ws>/.git` specifically (#184 B5).
+        if gd_target.file_name() != Some(OsStr::new(".git")) {
+            continue;
+        }
         let Some(registered_ws) = gd_target.parent() else {
             continue;
         };
         if !path_same_dir_or_norm(registered_ws, ws_path) {
             continue;
         }
-        // Reverse check when `<ws>/.git` exists: it MUST point back to THIS `<common>/worktrees/<name>`.
-        if let Ok(ws_fd) = open(
+        // Strict reverse check: `<ws>/.git` MUST exist and point back to THIS `<common>/worktrees/<name>`!
+        let Ok(ws_fd) = open(
             ws_path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        ) && let Ok(dot_git_bytes) = read_regular_in_dirfd(&ws_fd, ".git", 4096)
-        {
-            let first = dot_git_bytes.split(|&b| b == b'\n').next().unwrap_or(&[]);
-            let first = first.strip_suffix(b"\r").unwrap_or(first);
-            let Some(rest) = first.strip_prefix(b"gitdir:") else {
-                continue;
-            };
-            let rest_trimmed = trim_ascii_bytes(rest);
-            let back_raw = Path::new(OsStr::from_bytes(rest_trimmed));
-            let back_target = if back_raw.is_absolute() {
-                normalize_path(back_raw)
-            } else {
-                normalize_path(&ws_path.join(back_raw))
-            };
-            if !path_same_dir_or_norm(&back_target, &wt_entry_path) {
-                continue;
-            }
+        ) else {
+            continue;
+        };
+        let Ok(dot_git_bytes) = read_regular_in_dirfd(&ws_fd, ".git", 4096) else {
+            continue;
+        };
+        let first = dot_git_bytes.split(|&b| b == b'\n').next().unwrap_or(&[]);
+        let first = first.strip_suffix(b"\r").unwrap_or(first);
+        let Some(rest) = first.strip_prefix(b"gitdir:") else {
+            continue;
+        };
+        let rest_trimmed = trim_ascii_bytes(rest);
+        let back_raw = Path::new(OsStr::from_bytes(rest_trimmed));
+        let back_target = if back_raw.is_absolute() {
+            normalize_path(back_raw)
+        } else {
+            normalize_path(&ws_path.join(back_raw))
+        };
+        let back_matches_fd = rustix::fs::stat(&back_target)
+            .is_ok_and(|bs| bs.st_dev == wt_st.st_dev && bs.st_ino == wt_st.st_ino);
+        if !back_matches_fd && !path_same_dir_or_norm(&back_target, &wt_entry_path) {
+            continue;
         }
         return Some((wt_fd, wt_entry_path));
     }
@@ -295,42 +329,49 @@ pub(crate) fn resolve_registered_worktree_gitdir_path(
     open_registered_worktree_dirfd(common, ws_path).map(|(_, p)| p)
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = b.split_first() {
-        if first.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
+/// True if another currently LIVE run (with no `run.aborted`/`run.done`/`aborted.json`/`abort.intent`)
+/// owns the same worktree path `ws_path` (prevents an older run from deleting a reused worktree's
+/// `index.lock`, #184 B5).
+fn worktree_reowned_by_other_live_run(common: &Path, this_rid: &str, ws_path: &Path) -> bool {
+    let runs_dir = common.join("agent-flow").join("runs");
+    let Ok(entries) = fs::read_dir(&runs_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(other_rid) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if other_rid == this_rid || !runsel::is_uuidv7(&other_rid) {
+            continue;
+        }
+        let other_dir = entry.path();
+        if fs::symlink_metadata(other_dir.join("aborted.json")).is_ok()
+            || fs::symlink_metadata(other_dir.join("abort.intent")).is_ok()
+        {
+            continue;
+        }
+        let Ok(Some(bytes)) = read_run_ledger_checked(common, &other_rid) else {
+            continue;
+        };
+        let read = af_core::read(&bytes, &other_rid);
+        if read.error.is_some() {
+            continue;
+        }
+        let ended = read
+            .ledger
+            .records
+            .iter()
+            .any(|r| matches!(r.payload, Payload::RunAborted(_) | Payload::RunDone(_)));
+        if ended {
+            continue;
+        }
+        if let Some((_, other_ws, _, _)) = runsel::integration_ws(&read.ledger.records)
+            && path_same_dir_or_norm(&other_ws, ws_path)
+        {
+            return true;
         }
     }
-    while let Some((&last, rest)) = b.split_last() {
-        if last.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    b
-}
-
-#[cfg(not(any(target_os = "linux", test)))]
-fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = b.split_first() {
-        if first.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = b.split_last() {
-        if last.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    b
+    false
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -350,10 +391,21 @@ fn path_bytes_under(candidate: &Path, root: &Path) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn matches_any_target(candidate: &Path, targets: &[PathBuf]) -> bool {
-    targets
+fn matches_any_target_with_canon(candidate: &Path, targets: &[PathBuf]) -> bool {
+    if targets
         .iter()
         .any(|t| !t.as_os_str().is_empty() && path_bytes_under(candidate, t))
+    {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(candidate)
+        && targets
+            .iter()
+            .any(|t| !t.as_os_str().is_empty() && path_bytes_under(&canon, t))
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -368,40 +420,64 @@ fn resolve_arg_path_bytes(raw: &[u8], base_cwd: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Evaluate raw byte argv for `-C` (chained sequentially!), `--git-dir`, `--work-tree`,
-/// and effective cwd against `targets` (`ws`, `gitdir`, `leader`, and their canonical forms).
+/// Evaluate raw byte argv against `targets` (`ws_path`, `git_dir`, and their canonical forms).
+/// Handles both:
+/// - absolute `-C`, `--git-dir`, `--work-tree` (including chained `-C` starting from an absolute `-C`);
+/// - relative `--git-dir` / `--work-tree` against `/proc/<pid>/cwd` (without double-applying relative
+///   `-C` on top of `/proc/<pid>/cwd`, which git already `chdir`'d to, #184 B6!).
 #[cfg(any(target_os = "linux", test))]
 fn cmdline_bytes_reference_targets(
     args: &[&[u8]],
-    initial_cwd: Option<&Path>,
+    proc_cwd: Option<&Path>,
     targets: &[PathBuf],
 ) -> bool {
-    let mut effective_cwd: Option<PathBuf> = initial_cwd.map(normalize_path);
-    let mut i = 1usize; // skip argv[0]
+    if let Some(cwd) = proc_cwd
+        && matches_any_target_with_canon(cwd, targets)
+    {
+        return true;
+    }
+    // Track chained `-C` starting ONLY from an absolute `-C` (or relative to `proc_cwd` as a
+    // conservative secondary check if git hasn't `chdir`'d yet!).
+    let mut chained_cwd: Option<PathBuf> = proc_cwd.map(normalize_path);
+    let mut i = 1usize;
     while i < args.len() {
         let arg = args[i];
         if arg == b"-C" {
             if let Some(val) = args.get(i + 1) {
-                let next_cwd = resolve_arg_path_bytes(val, effective_cwd.as_deref());
-                if matches_any_target(&next_cwd, targets) {
-                    return true;
+                let raw_p = Path::new(OsStr::from_bytes(val));
+                if raw_p.is_absolute() {
+                    let next = normalize_path(raw_p);
+                    if matches_any_target_with_canon(&next, targets) {
+                        return true;
+                    }
+                    chained_cwd = Some(next);
+                } else {
+                    let next = resolve_arg_path_bytes(val, chained_cwd.as_deref());
+                    if matches_any_target_with_canon(&next, targets) {
+                        return true;
+                    }
+                    chained_cwd = Some(next);
                 }
-                effective_cwd = Some(next_cwd);
                 i += 2;
                 continue;
             }
         } else if let Some(val) = arg.strip_prefix(b"-C")
             && !val.is_empty()
         {
-            let next_cwd = resolve_arg_path_bytes(val, effective_cwd.as_deref());
-            if matches_any_target(&next_cwd, targets) {
+            let next = resolve_arg_path_bytes(val, chained_cwd.as_deref());
+            if matches_any_target_with_canon(&next, targets) {
                 return true;
             }
-            effective_cwd = Some(next_cwd);
+            chained_cwd = Some(next);
         } else if arg == b"--git-dir" || arg == b"--work-tree" {
             if let Some(val) = args.get(i + 1) {
-                let p = resolve_arg_path_bytes(val, effective_cwd.as_deref());
-                if matches_any_target(&p, targets) {
+                // Check against BOTH actual `proc_cwd` (post-chdir) AND `chained_cwd` (pre-chdir)!
+                let p_proc = resolve_arg_path_bytes(val, proc_cwd);
+                if matches_any_target_with_canon(&p_proc, targets) {
+                    return true;
+                }
+                let p_chain = resolve_arg_path_bytes(val, chained_cwd.as_deref());
+                if matches_any_target_with_canon(&p_chain, targets) {
                     return true;
                 }
                 i += 2;
@@ -411,19 +487,18 @@ fn cmdline_bytes_reference_targets(
             .strip_prefix(b"--git-dir=")
             .or_else(|| arg.strip_prefix(b"--work-tree="))
         {
-            let p = resolve_arg_path_bytes(val, effective_cwd.as_deref());
-            if matches_any_target(&p, targets) {
+            let p_proc = resolve_arg_path_bytes(val, proc_cwd);
+            if matches_any_target_with_canon(&p_proc, targets) {
+                return true;
+            }
+            let p_chain = resolve_arg_path_bytes(val, chained_cwd.as_deref());
+            if matches_any_target_with_canon(&p_chain, targets) {
                 return true;
             }
         } else if arg == b"--" {
             break;
         }
         i += 1;
-    }
-    if let Some(ref cwd) = effective_cwd
-        && matches_any_target(cwd, targets)
-    {
-        return true;
     }
     false
 }
@@ -443,7 +518,7 @@ fn environ_bytes_reference_targets(
                 continue;
             }
             let p = resolve_arg_path_bytes(val, cwd);
-            if matches_any_target(&p, targets) {
+            if matches_any_target_with_canon(&p, targets) {
                 return true;
             }
         }
@@ -453,23 +528,27 @@ fn environ_bytes_reference_targets(
 
 #[cfg(target_os = "linux")]
 fn is_process_gone_err(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(code) if code == rustix::io::Errno::NOENT.raw_os_error() || code == rustix::io::Errno::SRCH.raw_os_error())
+    matches!(
+        e.raw_os_error(),
+        Some(code)
+            if code == rustix::io::Errno::NOENT.raw_os_error()
+                || code == rustix::io::Errno::SRCH.raw_os_error()
+    )
 }
 
 /// Fail-closed CONTRACTS.md §6.2 condition (b):
-/// - `Ok(true)`: an outside `git*` process is using `ws_path`, `git_dir`, or `leader`.
+/// - `Ok(true)`: an outside `git*` process references `ws_path` or `git_dir`.
 /// - `Ok(false)`: confirmed NO outside `git*` process references them.
-/// - `Err(why)`: `/proc` or a `git*` process's `/proc/<pid>/{cwd,cmdline,environ}` could not
-///   be inspected (fail-closed: caller MUST keep `index.lock`!).
+/// - `Err(why)`: `/proc` or a `git*` process's `/proc/<pid>/{cwd,cmdline,environ}` unreadable,
+///   or non-Linux platform where `/proc` scan is unavailable (fail-closed: caller keeps `index.lock`!).
 pub(crate) fn outside_git_using_worktree_checked(
-    leader: &Path,
     ws_path: &Path,
     git_dir: &Path,
 ) -> Result<bool, String> {
     #[cfg(target_os = "linux")]
     {
         let mut targets: Vec<PathBuf> = Vec::new();
-        for p in [ws_path, git_dir, leader] {
+        for p in [ws_path, git_dir] {
             let norm = normalize_path(p);
             if !norm.as_os_str().is_empty() {
                 targets.push(norm.clone());
@@ -509,15 +588,10 @@ pub(crate) fn outside_git_using_worktree_checked(
                 Err(e) if is_process_gone_err(&e) => continue,
                 Err(e) => return Err(format!("proc_git_cwd_unreadable:{e}")),
             };
-            if let Some(ref c) = cwd {
-                if matches_any_target(c, &targets) {
-                    return Ok(true);
-                }
-                if let Ok(canon) = fs::canonicalize(c)
-                    && matches_any_target(&canon, &targets)
-                {
-                    return Ok(true);
-                }
+            if let Some(ref c) = cwd
+                && matches_any_target_with_canon(c, &targets)
+            {
+                return Ok(true);
             }
             let cmd_bytes = match fs::read(proc_dir.join("cmdline")) {
                 Ok(b) => b,
@@ -544,19 +618,19 @@ pub(crate) fn outside_git_using_worktree_checked(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (leader, ws_path, git_dir);
-        Ok(false)
+        let _ = (ws_path, git_dir);
+        Err("proc_unsupported_platform".to_owned())
     }
 }
 
-/// Three-condition `index.lock` removal (CONTRACTS.md §6.2):
+/// Three-condition `index.lock` removal (CONTRACTS.md §6.2, #184 B5/B6):
 /// (a) `grade_a_empty` (Step 2(b) empty-under-lock confirmed) OR Grade C/D `policy.stale_lock_min_age_s`
-/// (b) no outside `git*` process references the worktree, registered gitdir, or leader (fail-closed!)
+/// (b) worktree is strictly two-way registered, not re-owned by another live run, and NO outside
+///     `git*` process references worktree or gitdir (re-verified right before final stat + unlinkat!)
 /// (c) `statat(AT_SYMLINK_NOFOLLOW)` matches `(dev, ino, mtime, mtime_nsec)` right before `unlinkat`.
 pub fn cleanup_index_lock_3cond(
-    leader: &Path,
     common: &Path,
-    _rid: &str,
+    rid: &str,
     records: &[Record],
     grade_a_empty: bool,
     done_out: &mut Vec<String>,
@@ -581,8 +655,13 @@ pub fn cleanup_index_lock_3cond(
         return false;
     }
 
+    if worktree_reowned_by_other_live_run(common, rid, &wt_path) {
+        push_pending_item(pending_out, "index_lock", "worktree_reowned_by_live_run");
+        return false;
+    }
+
     // Condition (b): NO outside `git*` process (regardless of mtime! fail-closed on /proc error).
-    match outside_git_using_worktree_checked(leader, &wt_path, &git_dir) {
+    match outside_git_using_worktree_checked(&wt_path, &git_dir) {
         Ok(false) => {}
         Ok(true) => {
             push_pending_item(pending_out, "index_lock", "git_running_outside_scope");
@@ -611,6 +690,19 @@ pub fn cleanup_index_lock_3cond(
         let age = now_s.saturating_sub(u64::try_from(st1.st_mtime).unwrap_or(0));
         if age < min_age {
             push_pending_item(pending_out, "index_lock", "lock_too_young_unscoped");
+            return false;
+        }
+    }
+
+    // Re-scan `/proc` immediately before final stat + unlinkat (#184 B6).
+    match outside_git_using_worktree_checked(&wt_path, &git_dir) {
+        Ok(false) => {}
+        Ok(true) => {
+            push_pending_item(pending_out, "index_lock", "git_running_outside_scope");
+            return false;
+        }
+        Err(why) => {
+            push_pending_item(pending_out, "index_lock", why);
             return false;
         }
     }
@@ -647,7 +739,7 @@ pub fn cleanup_index_lock_3cond(
 }
 
 // ---------------------------------------------------------------------------
-// Step 8: Symlink-safe dirfd `stale_files` cleanup (CONTRACTS.md §6.2, #179 M11, #180 m2)
+// Step 8: Symlink-safe dirfd `stale_files` cleanup (CONTRACTS.md §6.2, #184 B7/M14)
 // ---------------------------------------------------------------------------
 
 fn intent_tmp_owner_dead(name: &str) -> bool {
@@ -694,9 +786,10 @@ fn pid_exists_fallback(pid: u32) -> bool {
 /// Remove dead-owner sidecar files in `<run_dir>` via pinned dirfd chain `O_NOFOLLOW`:
 /// - `abort.intent.<pid>.<start>.tmp` whose owner is not `still_running`
 /// - `*.owner` ONLY when `/proc/locks` succeeds AND recorded PID is NOT holding FLOCK on the
-///   corresponding lock file (fail-closed on `/proc/locks` error; re-verifies `(dev, ino)` before unlink!)
-/// - `guard.pid` ONLY when `inspect_guard_lock_state` is `Vacant` or `Invalid` (never while `Valid`/`Starting`/`Indeterminate`)
-/// - `timer.unit` ONLY when `timer_unit_state_bounded` is `Inactive` (never on `Active`/`Indeterminate`)
+///   corresponding lock file (fail-closed -> reports `Err` on `/proc/locks` error; re-verifies `(dev, ino)`)
+/// - `guard.pid` ONLY while holding `try_lock()` on `guard.lock` (so a newly-starting guard's
+///   `guard.pid` can NEVER be unlinked out from under it, #184 B7!)
+/// - `timer.unit` ONLY when `timer_unit_state_bounded` is `Inactive` (reports `Err` on `Indeterminate`, #184 M14).
 pub fn cleanup_stale_files_in_run_dir(
     common: &Path,
     rid: &str,
@@ -748,16 +841,18 @@ pub fn cleanup_stale_files_in_run_dir(
             if !FileType::from_raw_mode(st_owner_before.st_mode).is_file() {
                 continue;
             }
-            let Ok(bytes) = read_regular_in_dirfd(&dir_fd, &name, 8192) else {
-                continue;
+            let bytes = match read_regular_in_dirfd(&dir_fd, &name, 8192) {
+                Ok(b) => b,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("read {name}: {e}"));
+                    continue;
+                }
             };
             let owner_pid = serde_json::from_slice::<Value>(&bytes)
                 .ok()
                 .and_then(|v| v.get("pid").and_then(Value::as_u64))
                 .and_then(|p| u32::try_from(p).ok());
 
-            // Fail-closed default: KEEP unless we positively verify via `/proc/locks` that
-            // the recorded PID is NOT holding FLOCK on `lock_name` (or `lock_name` is absent).
             let confirmed_stale = match openat(
                 &dir_fd,
                 lock_name,
@@ -771,57 +866,89 @@ pub fn cleanup_stale_files_in_run_dir(
                             Some(pid) => !holders.contains(&pid),
                             None => holders.is_empty(),
                         },
-                        Err(_) => false, // fail-closed: /proc/locks unreadable -> KEEP
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| format!("proc_locks:{name}:{e}"));
+                            false
+                        }
                     }
                 }
                 Err(rustix::io::Errno::NOENT) => true,
-                Err(_) => false,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("open {lock_name}: {e}"));
+                    false
+                }
             };
 
-            if confirmed_stale {
-                // Re-verify `(dev, ino)` via `statat(AT_SYMLINK_NOFOLLOW)` right before `unlinkat`.
-                if let Ok(st_after) = statat(&dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                    && st_after.st_dev == st_owner_before.st_dev
-                    && st_after.st_ino == st_owner_before.st_ino
-                {
-                    match unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
-                        Ok(()) => removed_any = true,
-                        Err(rustix::io::Errno::NOENT) => {}
-                        Err(e) => {
-                            first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
-                        }
+            if confirmed_stale
+                && let Ok(st_after) = statat(&dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                && st_after.st_dev == st_owner_before.st_dev
+                && st_after.st_ino == st_owner_before.st_ino
+            {
+                match unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
+                    Ok(()) => removed_any = true,
+                    Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => {
+                        first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
                     }
                 }
             }
             continue;
         }
         if name == "guard.pid" {
-            if matches!(
-                inspect_guard_lock_state(&run_dir),
-                GuardLockState::Vacant | GuardLockState::Invalid { .. }
+            // Hold `guard.lock` via `try_lock()` BEFORE unlinking `guard.pid` so a newly-starting
+            // guard's `guard.pid` can NEVER be deleted out from under it (#184 B7)!
+            match openat(
+                &dir_fd,
+                "guard.lock",
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
             ) {
-                match unlinkat(&dir_fd, "guard.pid", AtFlags::empty()) {
-                    Ok(()) => removed_any = true,
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| format!("unlink guard.pid: {e}"));
+                Ok(lfd) => {
+                    let lfile = File::from(lfd);
+                    if lfile.try_lock().is_ok() {
+                        match unlinkat(&dir_fd, "guard.pid", AtFlags::empty()) {
+                            Ok(()) => removed_any = true,
+                            Err(rustix::io::Errno::NOENT) => {}
+                            Err(e) => {
+                                first_err.get_or_insert_with(|| format!("unlink guard.pid: {e}"));
+                            }
+                        }
+                        drop(lfile);
                     }
+                }
+                Err(rustix::io::Errno::NOENT) => {
+                    match unlinkat(&dir_fd, "guard.pid", AtFlags::empty()) {
+                        Ok(()) => removed_any = true,
+                        Err(rustix::io::Errno::NOENT) => {}
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| format!("unlink guard.pid: {e}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("open guard.lock: {e}"));
                 }
             }
             continue;
         }
         if name == "timer.unit" {
             if stop_active_timer {
-                stop_os_timer(common, rid);
+                let _ = stop_os_timer(common, rid, timer_cap);
             }
-            if timer_unit_state_bounded(&run_dir, timer_cap) == TimerUnitState::Inactive {
-                match unlinkat(&dir_fd, "timer.unit", AtFlags::empty()) {
-                    Ok(()) => removed_any = true,
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| format!("unlink timer.unit: {e}"));
+            match timer_unit_state_bounded(&run_dir, timer_cap) {
+                TimerUnitState::Inactive => {
+                    match unlinkat(&dir_fd, "timer.unit", AtFlags::empty()) {
+                        Ok(()) => removed_any = true,
+                        Err(rustix::io::Errno::NOENT) => {}
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| format!("unlink timer.unit: {e}"));
+                        }
                     }
                 }
+                TimerUnitState::Indeterminate => {
+                    first_err.get_or_insert_with(|| "timer_state_indeterminate".to_owned());
+                }
+                TimerUnitState::Active | TimerUnitState::Absent => {}
             }
         }
     }
@@ -837,7 +964,7 @@ pub fn cleanup_stale_files_in_run_dir(
 }
 
 // ---------------------------------------------------------------------------
-// OS Timer (systemd-run --user, CONTRACTS.md §6.6, M0 #62, #180 M4/m9, #179 B13/M15)
+// OS Timer (systemd-run --user, CONTRACTS.md §6.6, exact #62 unit name, #184 M15/M16)
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
@@ -860,23 +987,25 @@ pub fn timer_unit_name(run: &str) -> String {
     format!("afdesk-reconcile-{run}")
 }
 
-/// Validate that a `timer.unit` string belongs strictly to `run`:
-/// either exact `afdesk-reconcile-<run>[.timer]` OR `afdesk-reconcile-<run>-r<1..=20>[.timer]`.
+/// Validate that `timer.unit` equals exact `#62` unit `afdesk-reconcile-<run>[.timer]`.
 #[cfg(any(target_os = "linux", test))]
 fn valid_timer_unit_for_run(raw: &str, run: &str) -> Option<String> {
     let trimmed = raw.trim();
     let base = trimmed.strip_suffix(".timer").unwrap_or(trimmed);
-    let prefix = format!("afdesk-reconcile-{run}");
-    if base == prefix {
-        return Some(format!("{base}.timer"));
+    let expected = format!("afdesk-reconcile-{run}");
+    if base == expected {
+        Some(format!("{expected}.timer"))
+    } else {
+        None
     }
-    if let Some(suffix) = base.strip_prefix(&format!("{prefix}-r"))
-        && let Ok(n) = suffix.parse::<u64>()
-        && (1..=REARM_CAP).contains(&n)
-    {
-        return Some(format!("{base}.timer"));
-    }
-    None
+}
+
+#[cfg(target_os = "linux")]
+fn running_inside_reconcile_service(run: &str) -> bool {
+    let expected = format!("afdesk-reconcile-{run}.service");
+    fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .is_some_and(|cg| cg.contains(&expected))
 }
 
 #[cfg(target_os = "linux")]
@@ -954,21 +1083,20 @@ fn spawn_systemd_timer_unit(
     }
 }
 
-/// Arm per-run OS timer bounded by `deadline`, carrying absolute repo working directory and
-/// `AGENT_FLOW_STATE_ROOT` (CONTRACTS.md §6.6, #62, #180 M4/m9, #179 M15/B13).
-/// - Initial arm (`force_rearm == false`): uses exact `afdesk-reconcile-<full-36-UUID>`.
-/// - Re-arm (`force_rearm == true`): stops any existing `.timer`, tries `afdesk-reconcile-<run>`,
-///   and if running inside the active `afdesk-reconcile-<run>.service` falls back to
-///   `afdesk-reconcile-<run>-r<attempt>` so systemd actually schedules the next cycle!
-/// - Writes `timer.unit` via dirfd atomic `O_NOFOLLOW|O_EXCL` writer; returns `true` ONLY when
-///   both timer registration and `timer.unit` write succeed.
+/// Arm per-run OS timer using the EXACT `#62` unit name `afdesk-reconcile-<full-36-UUID>`,
+/// serialized under `<run_dir>/reconcile.rearm.lock` across `stop -> reset-failed -> register -> write timer.unit`,
+/// strictly bounded by `deadline` (#184 M15, #185 m2).
+///
+/// When `force_rearm == true` and invoked from INSIDE `afdesk-reconcile-<run>.service`, spawns a
+/// detached `--internal-rearm-timer` helper that waits up to 2s for this `.service` process to
+/// exit (allowing systemd `--collect` to release the unit name) and then re-registers the exact
+/// same `afdesk-reconcile-<run>` timer!
 pub(crate) fn arm_os_timer_with_deadline(
     leader: &Path,
     common: &Path,
     run: &str,
     deadline: Instant,
     force_rearm: bool,
-    rearm_attempt: Option<u64>,
 ) -> bool {
     if seams::disabled("timer") {
         return false;
@@ -988,6 +1116,55 @@ pub(crate) fn arm_os_timer_with_deadline(
             return false;
         };
         let run_dir = common.join("agent-flow").join("runs").join(run);
+
+        // If we are running inside `afdesk-reconcile-<run>.service` during `--rearm`, hand off
+        // exact-name re-registration to a detached helper that runs right after this service exits!
+        if force_rearm && running_inside_reconcile_service(run) {
+            if let Ok(exe) = std::env::current_exe() {
+                let my_pid = std::process::id();
+                let my_start = af_sandbox::supervise::start_time_of(my_pid).unwrap_or(0);
+                let mut cmd = Command::new(exe);
+                cmd.args([
+                    "reconcile",
+                    "--internal-rearm-timer",
+                    "--run",
+                    run,
+                    "--internal-guard-spawner",
+                    &format!("{my_pid}:{my_start}"),
+                ])
+                .current_dir(leader);
+                if let Ok(Some(sj)) = af_sandbox::cgroup::read_scope_json(&run_dir)
+                    && let Some(sr) = sj.state_root
+                {
+                    cmd.env("AGENT_FLOW_STATE_ROOT", sr);
+                }
+                return af_sandbox::spawn_detached(&mut cmd).is_ok();
+            }
+            return false;
+        }
+
+        // Serialize `stop -> reset-failed -> register -> write timer.unit` under per-run lock (#184 M15).
+        let lock_fd = match openat(
+            &dir_fd,
+            "reconcile.rearm.lock",
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => fd,
+            Err(_) => return false,
+        };
+        let lock_file = File::from(lock_fd);
+        let lock_dl = deadline.min(Instant::now() + Duration::from_secs(1));
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < lock_dl => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return false,
+            }
+        }
+
         if !force_rearm
             && timer_unit_state_bounded(
                 &run_dir,
@@ -999,8 +1176,15 @@ pub(crate) fn arm_os_timer_with_deadline(
             return true;
         }
         if force_rearm {
-            stop_os_timer(common, run);
+            let _ = stop_os_timer(
+                common,
+                run,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250)),
+            );
         }
+
         let abs_leader = normalize_path(leader);
         let state_root = af_sandbox::cgroup::read_scope_json(&run_dir)
             .ok()
@@ -1019,81 +1203,102 @@ pub(crate) fn arm_os_timer_with_deadline(
         };
         let abs_exe = normalize_path(&exe);
 
-        let primary_unit = timer_unit_name(run);
-        let chosen_unit = if spawn_systemd_timer_unit(
+        let unit = timer_unit_name(run);
+        if !spawn_systemd_timer_unit(
             systemd_run,
-            &primary_unit,
+            &unit,
             &abs_leader,
             &abs_sr,
             &abs_exe,
             run,
             deadline,
         ) {
-            primary_unit
-        } else if force_rearm
-            && let Some(n) = rearm_attempt
-            && (1..=REARM_CAP).contains(&n)
-        {
-            // Running inside active `afdesk-reconcile-<run>.service`: schedule next cycle under
-            // `afdesk-reconcile-<run>-r<n>` (preserving full 36-char UUID, #180 M4).
-            let alt = format!("{primary_unit}-r{n}");
-            if spawn_systemd_timer_unit(
-                systemd_run,
-                &alt,
-                &abs_leader,
-                &abs_sr,
-                &abs_exe,
-                run,
-                deadline,
-            ) {
-                alt
-            } else {
-                return false;
-            }
-        } else {
             return false;
-        };
-
-        write_file_in_dirfd_atomic(&dir_fd, "timer.unit", format!("{chosen_unit}\n").as_bytes())
-            .is_ok()
+        }
+        if write_file_in_dirfd_atomic(&dir_fd, "timer.unit", format!("{unit}\n").as_bytes())
+            .is_err()
+        {
+            // Roll back the timer unit if `timer.unit` sidecar failed to publish (#184 M15).
+            let _ = control::run_systemctl_bounded(
+                &["--user", "stop", &format!("{unit}.timer")],
+                Duration::from_millis(200),
+            );
+            return false;
+        }
+        true
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (leader, common, run, deadline, force_rearm, rearm_attempt);
+        let _ = (leader, common, run, deadline, force_rearm);
         false
     }
 }
 
-/// Stop an active `.timer` unit belonging strictly to `run` (never stops `.service`, never
-/// passes an arbitrary unit name to `systemctl`, #179 B13).
-pub fn stop_os_timer(common: &Path, run: &str) {
+/// Detached post-service helper that waits for the parent `afdesk-reconcile-<run>.service`
+/// process to exit so systemd `--collect` frees `afdesk-reconcile-<run>`, then re-arms the
+/// exact `#62` unit name.
+fn run_internal_rearm_timer(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
+    let w = lifecycle::here()?;
+    let wait_dl = Instant::now() + Duration::from_secs(3);
+    if let Some((spid, sstart)) = spawner
+        && spid > 0
+    {
+        while Instant::now() < wait_dl {
+            let alive = if sstart > 0 {
+                af_sandbox::still_running(spid, sstart)
+            } else {
+                pid_exists_fallback(spid)
+            };
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // Brief pause for systemd to finish collecting the exited transient `.service`.
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let dl = Instant::now() + Duration::from_secs(5);
+    let ok = arm_os_timer_with_deadline(&w.leader, &w.common, run, dl, true);
+    Ok((line(&json!({"rearm_timer": ok, "run": run})), 0))
+}
+
+/// Stop an active `.timer` unit belonging strictly to `run` within `max_wait`.
+/// Returns `true` only if confirmed stopped or absent (never unlinks `timer.unit` blindly, #184 M14).
+pub fn stop_os_timer(common: &Path, run: &str, max_wait: Duration) -> bool {
     #[cfg(target_os = "linux")]
     {
+        if max_wait.is_zero() {
+            return false;
+        }
         let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
-            return;
+            return false;
         };
         let Ok(bytes) = read_regular_in_dirfd(&dir_fd, "timer.unit", 4096) else {
-            return;
+            return true;
         };
         let Ok(text) = std::str::from_utf8(&bytes) else {
-            return;
+            return false;
         };
         let Some(timer_name) = valid_timer_unit_for_run(text, run) else {
-            return;
+            return false;
         };
-        let _ = control::run_systemctl_bounded(
-            &["--user", "stop", &timer_name],
-            Duration::from_millis(300),
-        );
+        matches!(
+            control::run_systemctl_bounded(
+                &["--user", "stop", &timer_name],
+                max_wait.min(Duration::from_millis(300)),
+            ),
+            Some(0) | Some(5)
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (common, run);
+        let _ = (common, run, max_wait);
+        true
     }
 }
 
 // ---------------------------------------------------------------------------
-// Run Guard Daemon (CONTRACTS.md §6.6, #179 B12/B13/M14, #180 m11)
+// Run Guard Daemon (CONTRACTS.md §6.6, #184 B7/M16, #185 m14)
 // ---------------------------------------------------------------------------
 
 fn open_run_guard_lock_in_dirfd(dir_fd: &OwnedFd) -> io::Result<File> {
@@ -1111,8 +1316,8 @@ fn open_run_guard_lock_in_dirfd(dir_fd: &OwnedFd) -> io::Result<File> {
 }
 
 /// Evict an invalid run guard (stopped `T`/`t`, in-scope, or age >= 150s) pinned to the exact
-/// verified `(pid, start_time)` holding `guard.lock` (#179 B12). Never evicts `Valid` or
-/// `Starting` guards!
+/// verified `(pid, start_time)` holding `guard.lock`. Only unlinks `guard.pid` while holding
+/// `try_lock()` on `guard.lock` so a newly-starting guard's `guard.pid` is never deleted (#184 B7).
 pub fn evict_invalid_guard_if_present(common: &Path, run: &str, deadline: Instant) -> bool {
     if Instant::now() >= deadline {
         return false;
@@ -1121,16 +1326,22 @@ pub fn evict_invalid_guard_if_present(common: &Path, run: &str, deadline: Instan
         return false;
     };
     let run_dir = common.join("agent-flow").join("runs").join(run);
-    let GuardLockState::Invalid { pid, start_time } = inspect_guard_lock_state(&run_dir) else {
+    let GuardLockState::Invalid {
+        pid,
+        start_time: Some(st),
+    } = inspect_guard_lock_state(&run_dir)
+    else {
         return false;
     };
+    if st == 0 {
+        return false;
+    }
     let Ok(lock_file) = open_run_guard_lock_in_dirfd(&dir_fd) else {
         return false;
     };
     let kill_dl = deadline.min(Instant::now() + Duration::from_secs(2));
-    let killed =
-        control::kill_lock_holder_expected(&lock_file, pid, start_time, kill_dl).unwrap_or(false);
-    if killed {
+    let killed = control::kill_lock_holder_expected(&lock_file, pid, st, kill_dl).unwrap_or(false);
+    if killed && lock_file.try_lock().is_ok() {
         let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
     }
     killed
@@ -1170,13 +1381,17 @@ pub fn ensure_run_guard(
             }
             return run_guard_is_valid(&run_dir);
         }
-        GuardLockState::Invalid { pid, start_time } => {
+        GuardLockState::Invalid {
+            pid,
+            start_time: Some(st),
+        } if st > 0 => {
             if let Ok(lock_file) = open_run_guard_lock_in_dirfd(&dir_fd) {
                 let kill_dl = deadline.min(Instant::now() + Duration::from_secs(2));
-                if control::kill_lock_holder_expected(&lock_file, pid, start_time, kill_dl)
-                    .unwrap_or(false)
+                if control::kill_lock_holder_expected(&lock_file, pid, st, kill_dl).unwrap_or(false)
                 {
-                    let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+                    if lock_file.try_lock().is_ok() {
+                        let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+                    }
                 } else {
                     return false;
                 }
@@ -1184,7 +1399,7 @@ pub fn ensure_run_guard(
                 return false;
             }
         }
-        GuardLockState::Indeterminate => return false,
+        GuardLockState::Invalid { .. } | GuardLockState::Indeterminate => return false,
         GuardLockState::Vacant => {}
     }
 
@@ -1225,17 +1440,22 @@ pub fn ensure_run_guard(
 }
 
 /// Called by `af abort` ONLY right before returning converged `Ok(..., 0)`:
-/// stops the run's OS timer, verifies `guard.pid` matches the live FLOCK holder of `guard.lock`
-/// before signalling `SIGTERM` via `pidfd`, removes `guard.pid` and `timer.unit` via dirfd
-/// `unlinkat`, and NEVER unlinks `guard.lock` (#179 B12, #180 m11).
+/// - Stops the run's OS timer (unlinks `timer.unit` ONLY when confirmed stopped/inactive, #184 M14).
+/// - Verifies `guard.pid` matches the live FLOCK holder of `guard.lock` via `pidfd` before
+///   terminating it cleanly, then acquires `guard.lock` `try_lock()` BEFORE unlinking `guard.pid`
+///   (and NEVER unlinks `guard.lock` inode, #184 B7).
 pub fn cleanup_recovery_actors_on_converged_abort(common: &Path, run: &str) {
     let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
         return;
     };
-    stop_os_timer(common, run);
-    let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
-
     let run_dir = common.join("agent-flow").join("runs").join(run);
+    if stop_os_timer(common, run, Duration::from_millis(250))
+        && timer_unit_state_bounded(&run_dir, Duration::from_millis(200))
+            == TimerUnitState::Inactive
+    {
+        let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
+    }
+
     if let Ok(bytes) = read_regular_in_dirfd(&dir_fd, "guard.pid", 4096)
         && let Ok(meta) = serde_json::from_slice::<RunGuardPidMeta>(&bytes)
         && meta.start_time > 0
@@ -1254,17 +1474,19 @@ pub fn cleanup_recovery_actors_on_converged_abort(common: &Path, run: &str) {
                 .is_ok_and(|holders| holders.contains(&meta.pid))
             && af_sandbox::supervise::start_time_of(meta.pid) == Some(meta.start_time)
         {
-            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::TERM);
+            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
             let wait_dl = Instant::now() + Duration::from_millis(500);
             while Instant::now() < wait_dl && af_sandbox::still_running(meta.pid, meta.start_time) {
                 std::thread::sleep(Duration::from_millis(15));
             }
+            if lock_file.try_lock().is_ok() {
+                let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+            }
         }
-    }
-    if matches!(
-        inspect_guard_lock_state(&run_dir),
-        GuardLockState::Vacant | GuardLockState::Invalid { .. }
-    ) {
+    } else if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok()
+        && let Ok(lock_file) = open_run_guard_lock_in_dirfd(&dir_fd)
+        && lock_file.try_lock().is_ok()
+    {
         let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
     }
 }
@@ -1318,9 +1540,9 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
             Some((spid, _)) if spid > 0 => !pid_exists_fallback(spid),
             _ => true,
         };
-        let interrupted = af_sandbox::interrupted();
 
-        let pass_dl = max_dl.min(Instant::now() + Duration::from_secs(12));
+        // CONTRACTS.md §12: 10s cap per guard pass (#185 m14).
+        let pass_dl = max_dl.min(Instant::now() + GUARD_PASS_CAP);
         let mut done_items = Vec::new();
         let mut pending_items = Vec::new();
         let _ = reconcile_one_run(
@@ -1335,11 +1557,15 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
         );
         let converged = pending_items.is_empty();
 
-        // Exit ONLY when BOTH spawner is dead AND converged (or SIGTERM received after converged!),
-        // NEVER letting SIGTERM exit an unconverged guard early (#179 M14).
-        if converged && (spawner_dead || interrupted) {
-            stop_os_timer(&w.common, run);
-            let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
+        // CONTRACTS.md §6.6 (#184 M16): exit ONLY when BOTH spawner is dead AND converged!
+        if converged && spawner_dead {
+            let run_dir = w.common.join("agent-flow").join("runs").join(run);
+            if stop_os_timer(&w.common, run, Duration::from_millis(250))
+                && timer_unit_state_bounded(&run_dir, Duration::from_millis(200))
+                    == TimerUnitState::Inactive
+            {
+                let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
+            }
             let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
             drop(lock_file);
             return Ok((line(&json!({"guard": "converged", "run": run})), 0));
@@ -1352,14 +1578,13 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
                 run,
                 Instant::now() + Duration::from_secs(5),
                 false,
-                None,
             );
             let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
             drop(lock_file);
             return Ok((line(&json!({"guard": "handed_to_timer", "run": run})), 0));
         }
 
-        // Sleep up to 2s between passes (waking early ONLY when spawner dies or new interrupt arrives).
+        // Sleep up to 2s between passes (waking early when spawner dies).
         let sleep_end = max_dl.min(Instant::now() + GUARD_TICK);
         while Instant::now() < sleep_end {
             if let Some((spid, sstart)) = spawner {
@@ -1372,16 +1597,13 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
                     break;
                 }
             }
-            if af_sandbox::interrupted() && !interrupted {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Verb-Entry Sweep (CONTRACTS.md §6.6, #179 M16/M17, #180 m4)
+// Verb-Entry Sweep (CONTRACTS.md §6.6, strictly <= 2s total, #184 M17, #185 m3)
 // ---------------------------------------------------------------------------
 
 pub fn sweep_current_repo() {
@@ -1422,7 +1644,6 @@ fn board_row_is_unactionable_unreadable(common: &Path, row: &Value) -> bool {
     if !only_unreadable {
         return false;
     }
-    // If `abort.intent` IS present (corrupt ledger with pending abort), it IS actionable!
     if let Some(rid) = row.get("run").and_then(Value::as_str)
         && let Ok(dir_fd) = open_run_dirfd_nofollow(common, rid)
         && statat(&dir_fd, "abort.intent", AtFlags::SYMLINK_NOFOLLOW).is_ok()
@@ -1450,8 +1671,7 @@ pub fn sweep_repo_until(
 }
 
 /// Out-of-scope verb-entry sweep strictly bounded by ONE shared `sweep_deadline` (<= 2s total,
-/// #179 M16/M17, #180 m4): sweeps tombstoned requests AND pending runs, evicting invalid guards
-/// and handing over unconverged runs to detached guards within the remaining budget.
+/// ZERO overshoot past `sweep_deadline`, #184 M17, #185 m3).
 pub(crate) fn sweep_repo_until_with_request(
     leader: &Path,
     common: &Path,
@@ -1470,19 +1690,25 @@ pub(crate) fn sweep_repo_until_with_request(
         return;
     }
 
-    // Reserve a small tail (250ms) inside the 2s budget for fast guard handover so total sweep
-    // NEVER exceeds `sweep_deadline` even when multiple runs are stuck (#180 m4).
+    // Reserve a tail inside `sweep_deadline` for fast guard handover so total elapsed NEVER exceeds 2s!
+    let total_rem = sweep_deadline.saturating_duration_since(Instant::now());
+    let handover_reserve = total_rem.min(Duration::from_millis(300));
     let work_deadline = sweep_deadline
-        .checked_sub(Duration::from_millis(250))
+        .checked_sub(handover_reserve)
         .unwrap_or(sweep_deadline);
 
-    // 1. Tombstoned requests (K7/K20 §3.5, §6.6).
-    sweep_tombstoned_requests_until(leader, common, work_deadline, exclude_request);
+    // 1. Tombstoned requests (leave time for request guard handover inside work_deadline).
+    let req_deadline = work_deadline.min(Instant::now() + total_rem / 2);
+    sweep_tombstoned_requests_until(leader, common, req_deadline, exclude_request);
+
+    if Instant::now() >= sweep_deadline {
+        return;
+    }
 
     // 2. Runs with pending cleanup (K5 §6.6).
     let timer_cap = sweep_deadline
         .saturating_duration_since(Instant::now())
-        .min(Duration::from_millis(120));
+        .min(Duration::from_millis(100));
     let pending_runs = board::pending_run_cleanups_ro_filtered(leader, common, None, timer_cap);
     let mut needs_handover: Vec<String> = Vec::new();
 
@@ -1494,6 +1720,10 @@ pub(crate) fn sweep_repo_until_with_request(
             || !run_dir_is_real_dir(common, rid)
             || board_row_is_unactionable_unreadable(common, row)
         {
+            continue;
+        }
+        if Instant::now() >= work_deadline {
+            needs_handover.push(rid.to_owned());
             continue;
         }
         let _ = evict_invalid_guard_if_present(common, rid, work_deadline);
@@ -1527,23 +1757,17 @@ pub(crate) fn sweep_repo_until_with_request(
         for rid in needs_handover {
             let rem = sweep_deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                let _ = ensure_run_guard(
-                    leader,
-                    common,
-                    &rid,
-                    Instant::now() + Duration::from_millis(30),
-                    false,
-                );
-                continue;
+                break;
             }
-            let per_run = (rem / count.max(1)).max(Duration::from_millis(50)).min(rem);
+            let per_run = (rem / count.max(1)).min(rem);
             let _ = ensure_run_guard(leader, common, &rid, Instant::now() + per_run, false);
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Caller In-Scope Check (fail-closed across `--run` AND `--all`, #179 B4, #180 m8)
+// Caller In-Scope Check (fail-closed WITHOUT letting 1 corrupt dead run wedge `--all`,
+// #185 M4/m9, #184 B9)
 // ---------------------------------------------------------------------------
 
 fn caller_is_in_scope_fail_closed(
@@ -1554,6 +1778,8 @@ fn caller_is_in_scope_fail_closed(
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
     let target_dir = target_run.map(|r| common.join("agent-flow").join("runs").join(r));
 
+    // 1. Authoritative target-run / template / `/proc/self/cgroup` segment check
+    //    (catches ALL `run-*`, `role-*`, `start-*` in `/proc/self/cgroup`!).
     match control::self_in_scope_checked(target_dir.as_deref(), state_dir.as_deref(), None) {
         Ok(false) => {}
         Ok(true) => {
@@ -1572,32 +1798,47 @@ fn caller_is_in_scope_fail_closed(
             2,
         ));
     }
-    // For `--all` (no specific target run), also check every pinned run's `scope.json` fail-closed.
-    if target_run.is_none()
-        && let Ok(entries) = fs::read_dir(common.join("agent-flow").join("runs"))
-    {
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let rd = entry.path();
-            if rd.join("scope.json").exists() {
-                match control::self_in_scope_checked(Some(&rd), state_dir.as_deref(), None) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        return Err((
-                            "in_scope: reconcile must be called outside worker/run scope"
-                                .to_owned(),
+
+    // 2. For `--all` (no specific target run): check valid pinned runs to catch custom root paths,
+    //    propagating `runs/` open/readdir errors fail-closed (#185 m9), while NEVER letting a single
+    //    corrupted unrelated dead run's `scope.json` wedge the entire repository (#185 M4)!
+    if target_run.is_none() {
+        let runs_dir = common.join("agent-flow").join("runs");
+        match fs::read_dir(&runs_dir) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let entry = entry_res.map_err(|e| {
+                        (
+                            format!("in_scope: cannot read runs directory for scope check: {e}"),
                             2,
-                        ));
+                        )
+                    })?;
+                    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
                     }
-                    Err(why) => {
-                        return Err((
-                            format!("in_scope: pinned run scope.json unreadable: {why}"),
-                            2,
-                        ));
+                    let rd = entry.path();
+                    if fs::symlink_metadata(rd.join("scope.json")).is_ok() {
+                        // Only fail if caller is CONFIRMED inside this valid run's scope root;
+                        // skip unreadable/corrupt unrelated run `scope.json` (reported per-run in `pending`).
+                        if matches!(
+                            control::self_in_scope_checked(Some(&rd), state_dir.as_deref(), None),
+                            Ok(true)
+                        ) {
+                            return Err((
+                                "in_scope: reconcile must be called outside worker/run scope"
+                                    .to_owned(),
+                                2,
+                            ));
+                        }
                     }
                 }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err((
+                    format!("in_scope: cannot open runs directory for scope check: {e}"),
+                    2,
+                ));
             }
         }
     }
@@ -1627,7 +1868,7 @@ fn run_has_any_receipts(common: &Path, rid: &str) -> bool {
 }
 
 /// Inspect leaf owner liveness fail-closed: returns `Err` on receipt read I/O error rather
-/// than silently treating an unreadable receipt as a dead owner (#179 M8).
+/// than silently treating an unreadable receipt as a dead owner (#179 M8, #184 M11).
 fn leaf_owner_alive_checked(
     common: &Path,
     rid: &str,
@@ -1774,24 +2015,36 @@ pub(crate) fn reconcile_one_run(
             end_workers,
             &initial_dead_leaves,
             dl,
+            from_guard,
             done_out,
             pending_out,
         ),
-        "live" => reconcile_live(common, rid, &initial_dead_leaves, dl, done_out, pending_out),
+        "live" => reconcile_live(
+            leader,
+            common,
+            rid,
+            &initial_dead_leaves,
+            dl,
+            from_guard,
+            done_out,
+            pending_out,
+        ),
         _ => {
             if let Some(why) = ledger_err_msg {
                 push_pending_item(pending_out, "ledger_unreadable", why);
             } else if !run_dir.join("ledger.jsonl").exists() && !has_intent && !has_aborted_marker {
                 push_pending_item(pending_out, "ledger_unreadable", "missing_genesis");
             }
-            let _ = cleanup_stale_files_in_run_dir(
+            if let Err(se) = cleanup_stale_files_in_run_dir(
                 common,
                 rid,
                 dl.saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(200)),
                 false,
                 done_out,
-            );
+            ) {
+                push_pending_item(pending_out, "stale_files", se);
+            }
             "unknown"
         }
     }
@@ -1812,6 +2065,23 @@ fn snapshot_dead_leaves_ro(common: &Path, rid: &str) -> BTreeSet<String> {
     dead
 }
 
+/// Helper to run Step 8 (`stale_files`) on every exit path of `reconcile_aborted` (#185 m8).
+fn run_step8_stale(
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    stop_timer: bool,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    let timer_cap = dl
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(250));
+    if let Err(e) = cleanup_stale_files_in_run_dir(common, rid, timer_cap, stop_timer, done_out) {
+        push_pending_item(pending_out, "stale_files", e);
+    }
+}
+
 /// CONTRACTS.md §6.2 `aborted` reconciliation (steps 0–8).
 fn reconcile_aborted(
     leader: &Path,
@@ -1822,12 +2092,22 @@ fn reconcile_aborted(
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
-    // Step 0: if `abort.intent` exists, fsync run_dir (durability).
-    if let Ok(dir_fd) = open_run_dirfd_nofollow(common, rid)
-        && statat(&dir_fd, "abort.intent", AtFlags::SYMLINK_NOFOLLOW).is_ok()
-        && let Err(e) = fsync(&dir_fd)
-    {
-        push_pending_item(pending_out, "intent_durability", format!("fsync:{e}"));
+    // Step 0: if `abort.intent` exists, fsync run_dir (durability, #184 M12).
+    match open_run_dirfd_nofollow(common, rid) {
+        Ok(dir_fd) => match statat(&dir_fd, "abort.intent", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {
+                if let Err(e) = fsync(&dir_fd) {
+                    push_pending_item(pending_out, "intent_durability", format!("fsync:{e}"));
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => {
+                push_pending_item(pending_out, "intent_durability", format!("stat_intent:{e}"));
+            }
+        },
+        Err(e) => {
+            push_pending_item(pending_out, "intent_durability", format!("open_dir:{e}"));
+        }
     }
 
     // Step 1: lockless `cgroup.kill` & wait `populated 0` (skipped when `pre_record_kill` disabled).
@@ -1866,26 +2146,17 @@ fn reconcile_aborted(
         }
     }
 
-    // Bounded managed stop (NEVER unbounded `managed::abort_stop`, #179 M16).
-    crate::managed::abort_stop_until(rid, dl);
-
     let dir = match RunDir::open(common, rid) {
         Ok(d) => d,
         Err(e) => {
             push_pending_item(pending_out, "ledger_unreadable", format!("open_run:{e}"));
-            let _ = cleanup_stale_files_in_run_dir(
-                common,
-                rid,
-                dl.saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(200)),
-                false,
-                done_out,
-            );
+            run_step8_stale(common, rid, dl, false, done_out, pending_out);
             return;
         }
     };
 
     // Step 2: acquire `run.lock` (5s + §6.5(a)(b) holder kill + 5s, bounded by `dl`).
+    // Runs BEFORE bounded managed stop so a stuck lock holder doesn't starve Step 2 (#184 M19)!
     let lock_wait = dl
         .saturating_duration_since(Instant::now())
         .min(STEP_LOCK_WAIT);
@@ -1903,29 +2174,12 @@ fn reconcile_aborted(
                 return;
             }
             push_pending_item(pending_out, "lock_holder", "run_lock_held");
-            // §6.2: when lock fails skip ONLY steps 3–7; STILL run step 8 (`stale_files`, #180 m5)!
-            if let Err(se) = cleanup_stale_files_in_run_dir(
-                common,
-                rid,
-                dl.saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(200)),
-                false,
-                done_out,
-            ) {
-                push_pending_item(pending_out, "stale_files", se);
-            }
+            run_step8_stale(common, rid, dl, false, done_out, pending_out);
             return;
         }
         Err(e) => {
             push_pending_item(pending_out, "lock_holder", format!("run_lock:{e}"));
-            let _ = cleanup_stale_files_in_run_dir(
-                common,
-                rid,
-                dl.saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(200)),
-                false,
-                done_out,
-            );
+            run_step8_stale(common, rid, dl, false, done_out, pending_out);
             return;
         }
     };
@@ -1943,6 +2197,7 @@ fn reconcile_aborted(
                 "intent_durability",
                 format!("intent_check:{e}"),
             );
+            run_step8_stale(common, rid, dl, false, done_out, pending_out);
             return;
         }
     };
@@ -1955,11 +2210,11 @@ fn reconcile_aborted(
                 "ledger_unreadable",
                 format!("aborted_check:{e}"),
             );
+            run_step8_stale(common, rid, dl, false, done_out, pending_out);
             return;
         }
     };
 
-    // Fail-closed initialization (#180 m6): only set `true` once terminal state is verified/written.
     let mut promoted_or_ended = false;
     let mut intent_still_pending = false;
     let mut ledger_records: Vec<Record> = Vec::new();
@@ -1972,7 +2227,6 @@ fn reconcile_aborted(
                 let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
                 match scope::confirm_frozen_for_abort(&scope_lookup, common, rid, freeze_dl) {
                     Ok(true) => {
-                        // Unified `aborted.json` marker matching `lifecycle::abort_unreadable_ledger` (#179 M8).
                         let ts = crate::now_rfc3339();
                         let marker = json!({
                             "run": rid,
@@ -2016,7 +2270,6 @@ fn reconcile_aborted(
         Ok(None) => match dir.read_ledger() {
             Ok(bytes) => {
                 if has_aborted_marker_locked {
-                    // `aborted.json` takes precedence over `run.done` consistently (#179 M6).
                     promoted_or_ended = true;
                     let read = af_core::read(&bytes, rid);
                     if read.error.is_none() {
@@ -2102,7 +2355,6 @@ fn reconcile_aborted(
                         if already_aborted {
                             promoted_or_ended = true;
                         } else if already_done {
-                            // `run.done` won the race: drop lock and finish `done` convergence.
                             drop(lock);
                             let empty_set = BTreeSet::new();
                             let _ = reconcile_done(
@@ -2112,6 +2364,7 @@ fn reconcile_aborted(
                                 false,
                                 &empty_set,
                                 dl,
+                                from_guard,
                                 done_out,
                                 pending_out,
                             );
@@ -2122,72 +2375,27 @@ fn reconcile_aborted(
                                 push_pending_item(pending_out, "promote", msg);
                                 return;
                             }
-                            let cause_str = match scope::read_abort_intent(common, rid)
-                                .ok()
-                                .flatten()
-                                .map(|i| i.cause)
-                                .unwrap_or(af_core::record::AbortCause::User)
-                            {
-                                af_core::record::AbortCause::Hold => "hold",
-                                af_core::record::AbortCause::User => "user",
-                            };
+                            let p =
+                                principal::of_run_scoped(Some(common), Some(rid), &ledger_records);
                             let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
-                            match scope::confirm_frozen_for_abort(
-                                &scope_lookup,
-                                common,
+                            // Route promotion through canonical `scope::promote_intent_locked`
+                            // (preserves `kit/kit.json` `afdesk/1` compat + exact `abort.intent` cause, #185 M2, #184 B8)!
+                            match scope::promote_intent_locked(
+                                &dir,
                                 rid,
+                                &lock,
+                                &read,
+                                p,
+                                &scope_lookup,
                                 freeze_dl,
                             ) {
                                 Ok(true) => {
-                                    let p = principal::of_run_scoped(
-                                        Some(common),
-                                        Some(rid),
-                                        &ledger_records,
-                                    );
-                                    let actor = json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}});
-                                    let payload = json!({
-                                        "authorized_by": p.authorized_by(),
-                                        "recorded_by": {"kind": "controller"},
-                                        "cause": cause_str,
-                                        "via": "promotion",
-                                    });
-                                    let mut rec = crate::start::record(
-                                        "run.aborted",
-                                        payload,
-                                        actor,
-                                        None,
-                                        None,
-                                    );
-                                    rec.insert("run".into(), json!(rid));
-                                    match dir.append_locked(&lock, rec, read.ledger.tail_hash()) {
-                                        Ok(_) => {
-                                            promoted_or_ended = true;
-                                            push_done_once(done_out, "promote");
-                                            if let Err((msg, _)) =
-                                                seams::fault("reconcile.promoted")
-                                            {
-                                                drop(lock);
-                                                push_pending_item(pending_out, "promote", msg);
-                                                return;
-                                            }
-                                        }
-                                        Err(crate::store::AppendError::Conflict)
-                                        | Err(crate::store::AppendError::AbortedIntent) => {
-                                            push_pending_item(
-                                                pending_out,
-                                                "promote",
-                                                "append_conflict",
-                                            );
-                                            intent_still_pending = true;
-                                        }
-                                        Err(crate::store::AppendError::Io(e)) => {
-                                            push_pending_item(
-                                                pending_out,
-                                                "promote",
-                                                format!("append_io:{e}"),
-                                            );
-                                            intent_still_pending = true;
-                                        }
+                                    promoted_or_ended = true;
+                                    push_done_once(done_out, "promote");
+                                    if let Err((msg, _)) = seams::fault("reconcile.promoted") {
+                                        drop(lock);
+                                        push_pending_item(pending_out, "promote", msg);
+                                        return;
                                     }
                                 }
                                 Ok(false) => {
@@ -2230,9 +2438,9 @@ fn reconcile_aborted(
     }
 
     // Step 2(c): release claim under lock ONLY when terminal AND empty confirmed.
-    if promoted_or_ended && empty_ok && !intent_still_pending && claim::exists(leader, rid) {
+    if promoted_or_ended && empty_ok && !intent_still_pending {
         match claim::release(leader, rid) {
-            Ok(_) => {
+            Ok(true) => {
                 push_done_once(done_out, "claim");
                 if let Err((msg, _)) = seams::fault("reconcile.claim") {
                     drop(lock);
@@ -2240,6 +2448,7 @@ fn reconcile_aborted(
                     return;
                 }
             }
+            Ok(false) => {}
             Err(e) => {
                 push_pending_item(pending_out, "claim", format!("{e}"));
             }
@@ -2266,6 +2475,10 @@ fn reconcile_aborted(
 
     drop(lock);
 
+    // Bounded managed supervisor stop AFTER lock release so Step 2 never starves (#184 M19).
+    let managed_dl = dl.min(Instant::now() + Duration::from_secs(2));
+    crate::managed::abort_stop_until(rid, managed_dl);
+
     // Steps 3–7 run STRICTLY ONLY AFTER Step 2(b) confirmed empty under lock AND promotion succeeded!
     if promoted_or_ended && empty_ok && budget_orphans_ok && !intent_still_pending {
         // Step 3: verify dirs, run caches, and scope receipts.
@@ -2290,32 +2503,12 @@ fn reconcile_aborted(
             push_done_once(done_out, "receipt");
         }
 
-        // Step 5: start journal rollback/close (keep journal open if `left` non-empty, #179 M6).
-        if journal::exists(common, rid) {
-            if let Some(ctl) = lifecycle::ctl(common) {
-                match journal::rollback_request(&ctl, leader, common, rid, dl) {
-                    Ok(undone) => {
-                        if !undone.committed && !undone.left.is_empty() {
-                            push_pending_item(pending_out, "start_journal", undone.left.join("; "));
-                        } else {
-                            push_done_once(done_out, "start_journal");
-                        }
-                    }
-                    Err(e) => {
-                        push_pending_item(pending_out, "start_journal", e);
-                    }
-                }
-            } else if let Err(e) = journal::close_committed(common, rid) {
-                push_pending_item(pending_out, "start_journal", format!("{e}"));
-            } else {
-                push_done_once(done_out, "start_journal");
-            }
-        }
+        // Step 5: start journal rollback under `worktree-create.lock` (keep open if git missing or `left > 0`, #184 M12).
+        reconcile_start_journal(leader, common, rid, dl, done_out, pending_out);
 
         // Step 6: 3-condition `index.lock` cleanup.
         let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
         let _ = cleanup_index_lock_3cond(
-            leader,
             common,
             rid,
             &ledger_records,
@@ -2348,22 +2541,63 @@ fn reconcile_aborted(
         }
     }
 
-    // Step 8: stale sidecar cleanup (runs even if steps 3–7 were skipped; stops timer ONLY when converged!).
+    // Step 8: stale sidecar cleanup (stops timer ONLY when fully converged!).
     let stop_timer = pending_out.is_empty() && promoted_or_ended && empty_ok;
-    let timer_cap = dl
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_millis(250));
-    if let Err(e) = cleanup_stale_files_in_run_dir(common, rid, timer_cap, stop_timer, done_out) {
-        push_pending_item(pending_out, "stale_files", e);
+    run_step8_stale(common, rid, dl, stop_timer, done_out, pending_out);
+}
+
+/// Step 5 start-journal rollback under `worktree-create.lock` (#184 M12):
+/// keeps journal open and emits `pending: start_journal` if `ctl` unavailable or `left > 0`.
+fn reconcile_start_journal(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    let jpath = journal::dir(common).join(format!("{rid}.json"));
+    match fs::symlink_metadata(&jpath) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            push_pending_item(pending_out, "start_journal", format!("stat:{e}"));
+            return;
+        }
+        Ok(_) => {}
+    }
+    let Some(ctl) = lifecycle::ctl(common) else {
+        push_pending_item(pending_out, "start_journal", "git_ctl_unavailable");
+        return;
+    };
+    let lock_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
+    let _create_lock = match TimedLock::acquire_until(
+        &journal::lock_path(common),
+        "reconcile-journal",
+        lock_dl,
+        HolderKillPolicy::AfterOwnerAge,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            push_pending_item(pending_out, "start_journal", format!("create_lock:{e}"));
+            return;
+        }
+    };
+    match journal::rollback_request(&ctl, leader, common, rid, dl) {
+        Ok(undone) => {
+            if !undone.committed && !undone.left.is_empty() {
+                push_pending_item(pending_out, "start_journal", undone.left.join("; "));
+            } else {
+                push_done_once(done_out, "start_journal");
+            }
+        }
+        Err(e) => {
+            push_pending_item(pending_out, "start_journal", e);
+        }
     }
 }
 
-/// CONTRACTS.md §6.1 `done` reconciliation:
-/// - Acquires `run.lock` with `allow_wait_kill = false` (§6.5(c)(d) ONLY — never kills healthy holders!).
-/// - Re-checks `desired` (`aborted.json` checked before `run.done`) and `supervisor_alive` under lock.
-/// - Keeps `abort.intent` intact per CONTRACTS.md §2.4(2).
-/// - When `abort.intent` or `--end-workers`: ends all leaves and runs §6.2 steps 3 -> 5 -> 6 -> 7 -> 8
-///   in exact order, preserving prior `pending` before stopping timer.
+/// CONTRACTS.md §6.1 `done` reconciliation.
+/// NEVER returns empty `pending` if `desired` changed under lock (#185 M1, #184 B3).
 #[allow(clippy::too_many_arguments)]
 fn reconcile_done(
     leader: &Path,
@@ -2372,6 +2606,7 @@ fn reconcile_done(
     end_workers: bool,
     initial_dead_leaves: &BTreeSet<String>,
     dl: Instant,
+    from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) -> &'static str {
@@ -2393,7 +2628,6 @@ fn reconcile_done(
         }
     };
 
-    // Re-read authoritative state under `run.lock` (`relock_recheck`, #179 M5).
     let has_aborted_marker = match dir.has_checked("aborted.json") {
         Ok(b) => b,
         Err(e) => {
@@ -2408,6 +2642,11 @@ fn reconcile_done(
     };
     if has_aborted_marker {
         drop(lock);
+        if Instant::now() < dl {
+            reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+        } else {
+            push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
+        }
         return "aborted";
     }
     let has_intent = match dir.has_checked("abort.intent") {
@@ -2443,6 +2682,11 @@ fn reconcile_done(
         .any(|r| matches!(r.payload, Payload::RunAborted(_)))
     {
         drop(lock);
+        if Instant::now() < dl {
+            reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+        } else {
+            push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
+        }
         return "aborted";
     }
     if !read
@@ -2452,7 +2696,16 @@ fn reconcile_done(
         .any(|r| matches!(r.payload, Payload::RunDone(_)))
     {
         drop(lock);
-        return if has_intent { "aborted" } else { "live" };
+        if has_intent {
+            if Instant::now() < dl {
+                reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+            } else {
+                push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
+            }
+            return "aborted";
+        }
+        push_pending_item(pending_out, "thaw", "desired_changed_to_live");
+        return "live";
     }
     let records = read.ledger.records;
     let force_all = end_workers || has_intent;
@@ -2495,23 +2748,45 @@ fn reconcile_done(
                             || (!owner_alive
                                 && (was_dead_initially || seams::disabled("relock_recheck")));
                         if !kill_this {
+                            if !owner_alive {
+                                // Newly orphaned leaf: record pending rather than falsely converging (#184 B3).
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    "state_changed_recheck",
+                                );
+                            }
                             all_leaves_gone = false;
                             continue;
                         }
                         let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
                         if leaf.kill(wait_dl).unwrap_or(false) {
-                            if leaf.remove().is_ok() {
-                                push_done_once(done_out, format!("leaf:{lname}"));
-                                if let Err(e) = scope::remove_receipt_checked(common, rid, &lname) {
-                                    push_pending_item(pending_out, "receipt", format!("{e}"));
+                            // Strictly check `Ok(true)` on `leaf.remove()` — NEVER treat `Ok(false)` as success (#184 B4)!
+                            match leaf.remove() {
+                                Ok(true) => {
+                                    push_done_once(done_out, format!("leaf:{lname}"));
+                                    if let Err(e) =
+                                        scope::remove_receipt_checked(common, rid, &lname)
+                                    {
+                                        push_pending_item(pending_out, "receipt", format!("{e}"));
+                                    }
                                 }
-                            } else {
-                                all_leaves_gone = false;
-                                push_pending_item(
-                                    pending_out,
-                                    format!("leaf:{lname}"),
-                                    "rmdir_failed",
-                                );
+                                Ok(false) => {
+                                    all_leaves_gone = false;
+                                    push_pending_item(
+                                        pending_out,
+                                        format!("leaf:{lname}"),
+                                        "leaf_not_empty",
+                                    );
+                                }
+                                Err(e) => {
+                                    all_leaves_gone = false;
+                                    push_pending_item(
+                                        pending_out,
+                                        format!("leaf:{lname}"),
+                                        format!("rmdir_failed:{e}"),
+                                    );
+                                }
                             }
                         } else {
                             all_leaves_gone = false;
@@ -2557,39 +2832,12 @@ fn reconcile_done(
             push_done_once(done_out, "receipt");
         }
 
-        if journal::exists(common, rid) {
-            if let Some(ctl) = lifecycle::ctl(common) {
-                match journal::rollback_request(&ctl, leader, common, rid, dl) {
-                    Ok(undone) => {
-                        if !undone.committed && !undone.left.is_empty() {
-                            push_pending_item(pending_out, "start_journal", undone.left.join("; "));
-                        } else {
-                            push_done_once(done_out, "start_journal");
-                        }
-                    }
-                    Err(e) => {
-                        push_pending_item(pending_out, "start_journal", e);
-                    }
-                }
-            } else if let Err(e) = journal::close_committed(common, rid) {
-                push_pending_item(pending_out, "start_journal", format!("{e}"));
-            } else {
-                push_done_once(done_out, "start_journal");
-            }
-        }
+        reconcile_start_journal(leader, common, rid, dl, done_out, pending_out);
 
         let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
-        let _ = cleanup_index_lock_3cond(
-            leader,
-            common,
-            rid,
-            &records,
-            grade_a_empty,
-            done_out,
-            pending_out,
-        );
+        let _ =
+            cleanup_index_lock_3cond(common, rid, &records, grade_a_empty, done_out, pending_out);
 
-        // Step 7: rmdir empty scope AFTER steps 3, 5, 6 (#179 M7).
         if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
             match sc.remove() {
                 Ok(true) => push_done_once(done_out, "rmdir"),
@@ -2599,30 +2847,29 @@ fn reconcile_done(
         }
     }
 
-    // Step 8: stale files (stop active timer ONLY when no pending items remain!).
-    let stop_timer = pending_out.is_empty();
-    let timer_cap = dl
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_millis(250));
-    if let Err(e) = cleanup_stale_files_in_run_dir(common, rid, timer_cap, stop_timer, done_out) {
-        push_pending_item(pending_out, "stale_files", e);
-    }
+    // Stop active timer ONLY when converged AND `force_all` (so a plain `done` pass never stops
+    // a timer armed by a concurrent `abort` that hasn't published `abort.intent` yet, #184 M16)!
+    let stop_timer = pending_out.is_empty() && force_all;
+    run_step8_stale(common, rid, dl, stop_timer, done_out, pending_out);
 
     "done"
 }
 
 /// CONTRACTS.md §6.1 `live` reconciliation:
 /// - Acquires `run.lock` with `allow_wait_kill = false` (§6.5(c)(d) ONLY — never kills healthy holders!).
-/// - Re-reads `desired`, `abort.intent`, and leaf `supervisor_alive` strictly under `run.lock`.
-/// - Only kills leaves that were dead BOTH in the pre-lock snapshot AND under lock (unless
-///   `AF_TEST_DISABLE=relock_recheck`).
-/// - Re-checks `abort.intent` immediately before `thaw()`.
-/// - Cleans dead-aux verify/cache STRICTLY INSIDE `run.lock` (never after `drop(lock)`, #179 B1, #180 M2).
+/// - NEVER returns empty `pending` if `desired` changed under lock (dispatches to `aborted` or emits `pending`, #185 M1, #184 B3).
+/// - Minimal `AF_TEST_DISABLE=relock_recheck` (#185 m12): only skips under-lock re-read and uses
+///   pre-lock `initial_dead_leaves`, without forcing live leaves dead.
+/// - Treats `Leaf::remove() == Ok(false)` or `kill/remove Err` as `any_live_aux = true` + `pending` (#184 B4).
+/// - Cleans dead-aux verify/cache STRICTLY INSIDE `run.lock` (never after `drop(lock)`).
+#[allow(clippy::too_many_arguments)]
 fn reconcile_live(
+    leader: &Path,
     common: &Path,
     rid: &str,
     initial_dead_leaves: &BTreeSet<String>,
     dl: Instant,
+    from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) -> &'static str {
@@ -2650,6 +2897,11 @@ fn reconcile_live(
         match dir.has_checked("aborted.json") {
             Ok(true) => {
                 drop(lock);
+                if Instant::now() < dl {
+                    reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                } else {
+                    push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
+                }
                 return "aborted";
             }
             Ok(false) => {}
@@ -2666,6 +2918,11 @@ fn reconcile_live(
         match dir.has_checked("abort.intent") {
             Ok(true) => {
                 drop(lock);
+                if Instant::now() < dl {
+                    reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                } else {
+                    push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
+                }
                 return "aborted";
             }
             Ok(false) => {}
@@ -2694,6 +2951,19 @@ fn reconcile_live(
                     .any(|r| matches!(r.payload, Payload::RunAborted(_)))
                 {
                     drop(lock);
+                    if Instant::now() < dl {
+                        reconcile_aborted(
+                            leader,
+                            common,
+                            rid,
+                            dl,
+                            from_guard,
+                            done_out,
+                            pending_out,
+                        );
+                    } else {
+                        push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
+                    }
                     return "aborted";
                 }
                 if read
@@ -2703,6 +2973,20 @@ fn reconcile_live(
                     .any(|r| matches!(r.payload, Payload::RunDone(_)))
                 {
                     drop(lock);
+                    if Instant::now() < dl {
+                        return reconcile_done(
+                            leader,
+                            common,
+                            rid,
+                            false,
+                            initial_dead_leaves,
+                            dl,
+                            from_guard,
+                            done_out,
+                            pending_out,
+                        );
+                    }
+                    push_pending_item(pending_out, "thaw", "desired_changed_to_done");
                     return "done";
                 }
                 records = read.ledger.records;
@@ -2720,12 +3004,32 @@ fn reconcile_live(
 
     match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
-            // (a) Thaw unrecorded freeze — re-check `abort.intent` right before `thaw()` so an
-            // intent published concurrently via `commit.gate` is NEVER thawed (#179 M5).
+            // (a) Thaw unrecorded freeze — re-check `abort.intent` & `aborted.json` right before
+            // `thaw()`; if abort appeared concurrently, dispatch to `reconcile_aborted` (#184 B3).
             match sc.frozen() {
                 Ok(true) => {
-                    if !relock_disabled && dir.has_checked("abort.intent").unwrap_or(true) {
+                    if !relock_disabled
+                        && (dir.has_checked("abort.intent").unwrap_or(true)
+                            || dir.has_checked("aborted.json").unwrap_or(true))
+                    {
                         drop(lock);
+                        if Instant::now() < dl {
+                            reconcile_aborted(
+                                leader,
+                                common,
+                                rid,
+                                dl,
+                                from_guard,
+                                done_out,
+                                pending_out,
+                            );
+                        } else {
+                            push_pending_item(
+                                pending_out,
+                                "promote",
+                                "desired_changed_before_thaw",
+                            );
+                        }
                         return "aborted";
                     }
                     if sc.thaw().is_ok() {
@@ -2748,10 +3052,13 @@ fn reconcile_live(
                     for leaf in leaves {
                         let lname = leaf.name().to_owned();
                         let is_aux = board::is_aux_leaf(&lname);
-                        let owner_alive = if relock_disabled {
-                            false
+                        let was_dead_initially = initial_dead_leaves.contains(&lname);
+                        let should_kill = if relock_disabled {
+                            // Minimal `relock_recheck` disable (#185 m12): trust stale pre-lock
+                            // snapshot without re-checking current owner liveness!
+                            was_dead_initially
                         } else {
-                            match leaf_owner_alive_checked(common, rid, &leaf) {
+                            let owner_alive = match leaf_owner_alive_checked(common, rid, &leaf) {
                                 Ok(v) => v,
                                 Err(e) => {
                                     push_pending_item(pending_out, format!("leaf:{lname}"), e);
@@ -2760,40 +3067,71 @@ fn reconcile_live(
                                     }
                                     continue;
                                 }
+                            };
+                            if owner_alive {
+                                if is_aux {
+                                    any_live_aux = true;
+                                }
+                                false
+                            } else if was_dead_initially {
+                                true
+                            } else {
+                                // Newly orphaned leaf appeared after initial read: mark pending
+                                // so we do NOT falsely report converged (#184 B3)!
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    "state_changed_recheck",
+                                );
+                                if is_aux {
+                                    any_live_aux = true;
+                                }
+                                false
                             }
                         };
-                        if owner_alive {
-                            if is_aux {
-                                any_live_aux = true;
-                            }
-                            continue;
-                        }
-                        // `relock_recheck` (#179 M5): only kill leaves that were ALSO dead in the
-                        // initial snapshot (unless `relock_recheck` is disabled).
-                        if !relock_disabled && !initial_dead_leaves.contains(&lname) {
-                            if is_aux {
-                                any_live_aux = true;
-                            }
+                        if !should_kill {
                             continue;
                         }
                         let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
                         if leaf.kill(wait_dl).unwrap_or(false) {
-                            if leaf.remove().is_ok() {
-                                push_done_once(done_out, format!("leaf:{lname}"));
-                                if let Err(e) = scope::remove_receipt_checked(common, rid, &lname) {
-                                    push_pending_item(pending_out, "receipt", format!("{e}"));
+                            match leaf.remove() {
+                                Ok(true) => {
+                                    push_done_once(done_out, format!("leaf:{lname}"));
+                                    if let Err(e) =
+                                        scope::remove_receipt_checked(common, rid, &lname)
+                                    {
+                                        push_pending_item(pending_out, "receipt", format!("{e}"));
+                                    }
+                                    if is_aux {
+                                        dead_aux_removed = true;
+                                    }
                                 }
-                                if is_aux {
-                                    dead_aux_removed = true;
+                                Ok(false) => {
+                                    if is_aux {
+                                        any_live_aux = true;
+                                    }
+                                    push_pending_item(
+                                        pending_out,
+                                        format!("leaf:{lname}"),
+                                        "leaf_not_empty",
+                                    );
                                 }
-                            } else {
-                                push_pending_item(
-                                    pending_out,
-                                    format!("leaf:{lname}"),
-                                    "rmdir_failed",
-                                );
+                                Err(e) => {
+                                    if is_aux {
+                                        any_live_aux = true;
+                                    }
+                                    push_pending_item(
+                                        pending_out,
+                                        format!("leaf:{lname}"),
+                                        format!("rmdir_failed:{e}"),
+                                    );
+                                }
                             }
                         } else {
+                            // Failed aux leaf kill MUST block verify/cache deletion (#184 B4)!
+                            if is_aux {
+                                any_live_aux = true;
+                            }
                             push_pending_item(
                                 pending_out,
                                 format!("leaf:{lname}"),
@@ -2803,11 +3141,12 @@ fn reconcile_live(
                     }
                 }
                 Err(e) => {
+                    any_live_aux = true;
                     push_pending_item(pending_out, "rmdir", format!("leaves_read:{e}"));
                 }
             }
 
-            // Clean dead-aux verify dirs & run cache STRICTLY UNDER `run.lock` (#179 B1, #180 M2).
+            // Clean dead-aux verify dirs & run cache STRICTLY UNDER `run.lock` (#179 B1, #184 B4).
             if dead_aux_removed && !any_live_aux {
                 let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
                 if let Err(e) =
@@ -2830,7 +3169,7 @@ fn reconcile_live(
 }
 
 // ---------------------------------------------------------------------------
-// Public CLI entrypoint: `af reconcile` (CONTRACTS.md §3.6, §6.3, #179 M18, #180 m1/m7/m8)
+// Public CLI entrypoint: `af reconcile` (CONTRACTS.md §3.6, §6.3, §12)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -2838,9 +3177,10 @@ struct ReconcileArgs {
     run: Option<String>,
     all: bool,
     end_workers: bool,
-    timeout_secs: u64,
+    timeout_secs: Option<u64>,
     rearm: bool,
     internal_run_guard: bool,
+    internal_rearm_timer: bool,
     internal_guard_spawner: Option<(u32, u64)>,
 }
 
@@ -2849,9 +3189,10 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
         run: None,
         all: false,
         end_workers: false,
-        timeout_secs: DEFAULT_RECONCILE_TIMEOUT_SECS,
+        timeout_secs: None,
         rearm: false,
         internal_run_guard: false,
+        internal_rearm_timer: false,
         internal_guard_spawner: None,
     };
     let mut i = 0usize;
@@ -2888,7 +3229,7 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
                 if secs == 0 {
                     return Err(("reconcile: --timeout must be >= 1".to_owned(), 2));
                 }
-                out.timeout_secs = secs;
+                out.timeout_secs = Some(secs);
                 i += 2;
             }
             "--rearm" => {
@@ -2897,6 +3238,10 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
             }
             "--internal-run-guard" => {
                 out.internal_run_guard = true;
+                i += 1;
+            }
+            "--internal-rearm-timer" => {
+                out.internal_rearm_timer = true;
                 i += 1;
             }
             "--internal-guard-spawner" => {
@@ -2930,17 +3275,29 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
         }
     }
 
-    if out.internal_run_guard {
-        if out.all || out.end_workers || out.rearm || out.run.is_none() {
+    if out.internal_run_guard && out.internal_rearm_timer {
+        return Err((
+            "reconcile: cannot combine --internal-run-guard and --internal-rearm-timer".to_owned(),
+            2,
+        ));
+    }
+    if out.internal_run_guard || out.internal_rearm_timer {
+        if out.all
+            || out.end_workers
+            || out.rearm
+            || out.timeout_secs.is_some()
+            || out.run.is_none()
+        {
             return Err((
-                "reconcile: --internal-run-guard requires only --run <uuidv7>".to_owned(),
+                "reconcile: internal mode requires only --run <uuidv7> [--internal-guard-spawner]"
+                    .to_owned(),
                 2,
             ));
         }
     } else {
         if out.internal_guard_spawner.is_some() {
             return Err((
-                "reconcile: --internal-guard-spawner requires --internal-run-guard".to_owned(),
+                "reconcile: --internal-guard-spawner requires internal mode".to_owned(),
                 2,
             ));
         }
@@ -2954,18 +3311,21 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
     Ok(out)
 }
 
-/// Public CLI handler for `af reconcile (--run <id> | --all) [--end-workers] [--timeout <s=20>] [--rearm]`.
+/// Public CLI handler for `af reconcile (--run <id> | --all) [--end-workers] [--timeout <s=30>] [--rearm]`.
 pub fn run_cmd(args: &[String]) -> Outcome {
     let opts = parse_args(args)?;
-    let dl = saturating_deadline_secs(opts.timeout_secs);
+    let dl = saturating_deadline_secs(opts.timeout_secs.unwrap_or(DEFAULT_RECONCILE_TIMEOUT_SECS));
 
     if opts.internal_run_guard {
         let rid = opts.run.as_deref().expect("validated");
         return run_internal_guard(rid, opts.internal_guard_spawner);
     }
+    if opts.internal_rearm_timer {
+        let rid = opts.run.as_deref().expect("validated");
+        return run_internal_rearm_timer(rid, opts.internal_guard_spawner);
+    }
 
     let w = lifecycle::here()?;
-    // Fail-closed in-scope check (CONTRACTS.md §5.3, #179 B4, #180 m8 -> `af: in_scope: ...`).
     caller_is_in_scope_fail_closed(&w.common, opts.run.as_deref())?;
 
     let mut all_done: Vec<String> = Vec::new();
@@ -2973,8 +3333,37 @@ pub fn run_cmd(args: &[String]) -> Outcome {
     let mut unconverged_runs: Vec<String> = Vec::new();
 
     if let Some(ref rid) = opts.run {
-        // Explicit `--run <uuidv7>`: non-existent run MUST return converged=false, exit 4 (#180 m7).
         if !run_dir_is_real_dir(&w.common, rid) {
+            // Check tombstoned pre-genesis request matching `run == rid` before reporting `run_not_found` (#184 M20)!
+            if let Ok(reqs) = pending_request_cleanups(&w.common)
+                && reqs
+                    .iter()
+                    .any(|item| item.get("run").and_then(Value::as_str) == Some(rid.as_str()))
+            {
+                sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
+                let rem_reqs = pending_request_cleanups(&w.common).unwrap_or_default();
+                let still = rem_reqs
+                    .iter()
+                    .find(|item| item.get("run").and_then(Value::as_str) == Some(rid.as_str()));
+                if let Some(item) = still {
+                    let req_id = item
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    push_pending_item(&mut all_pending, "start_scope", format!("request:{req_id}"));
+                } else {
+                    push_done_once(&mut all_done, "start_scope");
+                }
+                let converged = all_pending.is_empty();
+                let body = json!({
+                    "run": rid,
+                    "desired": "aborted",
+                    "done": all_done,
+                    "pending": all_pending,
+                    "converged": converged,
+                });
+                return Ok((line(&body), if converged { 0 } else { 4 }));
+            }
             push_pending_item(&mut all_pending, "ledger_unreadable", "run_not_found");
             let body = json!({
                 "run": rid,
@@ -3004,20 +3393,15 @@ pub fn run_cmd(args: &[String]) -> Outcome {
             unconverged_runs.push(rid.clone());
         }
         if opts.rearm && !unconverged_runs.is_empty() {
-            match bump_rearm_counter(&w.common, rid, false) {
-                Ok(n) if n <= REARM_CAP => {
-                    let _ = arm_os_timer_with_deadline(
-                        &w.leader,
-                        &w.common,
-                        rid,
-                        dl.max(Instant::now() + Duration::from_secs(2)),
-                        true,
-                        Some(n),
-                    );
-                }
-                _ => {
-                    // Cap reached or corrupt counter (fail-closed): do not re-arm further.
-                }
+            // Ensure a valid guard is spawned too so invalid-guard eviction never strands recovery (#184 M16, #185 m6).
+            if Instant::now() < dl {
+                let _ = ensure_run_guard(&w.leader, &w.common, rid, dl, false);
+            }
+            if Instant::now() < dl
+                && let Ok(n) = bump_rearm_counter(&w.common, rid, false)
+                && n <= REARM_CAP
+            {
+                let _ = arm_os_timer_with_deadline(&w.leader, &w.common, rid, dl, true);
             }
         }
         let converged = all_pending.is_empty();
@@ -3031,42 +3415,59 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         return Ok((line(&body), if converged { 0 } else { 4 }));
     }
 
-    // `--all`: reconcile tombstoned requests AND every run directory in the repo.
-    let initial_reqs =
-        pending_request_cleanups(&w.common).map_err(|e| (format!("control_ledger: {e}"), 1))?;
-    let had_pending_reqs = !initial_reqs.is_empty();
-    if had_pending_reqs {
-        sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
-        let remaining_reqs =
-            pending_request_cleanups(&w.common).map_err(|e| (format!("control_ledger: {e}"), 1))?;
-        if remaining_reqs.is_empty() {
-            push_done_once(&mut all_done, "start_scope");
-        } else {
-            for item in remaining_reqs {
-                let req_id = item
-                    .get("request_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let run_opt = item.get("run").and_then(Value::as_str);
-                if let Some(arr) = item.get("pending").and_then(Value::as_array) {
-                    for w_item in arr {
-                        let what = w_item.as_str().unwrap_or("start_scope");
-                        push_pending_for_run(
-                            &mut all_pending,
-                            run_opt,
-                            what,
-                            format!("request:{req_id}"),
-                        );
+    // `--all`: reconcile tombstoned requests (continuing to independent runs even if control ledger is corrupt, #184 M13).
+    match pending_request_cleanups(&w.common) {
+        Ok(initial_reqs) if !initial_reqs.is_empty() => {
+            sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
+            match pending_request_cleanups(&w.common) {
+                Ok(remaining_reqs) if remaining_reqs.is_empty() => {
+                    push_done_once(&mut all_done, "start_scope");
+                }
+                Ok(remaining_reqs) => {
+                    for item in remaining_reqs {
+                        let req_id = item
+                            .get("request_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let run_opt = item.get("run").and_then(Value::as_str);
+                        if let Some(arr) = item.get("pending").and_then(Value::as_array) {
+                            for w_item in arr {
+                                let what = w_item.as_str().unwrap_or("start_scope");
+                                push_pending_for_run(
+                                    &mut all_pending,
+                                    run_opt,
+                                    what,
+                                    format!("request:{req_id}"),
+                                );
+                            }
+                        } else {
+                            push_pending_for_run(
+                                &mut all_pending,
+                                run_opt,
+                                "start_scope",
+                                format!("request:{req_id}"),
+                            );
+                        }
                     }
-                } else {
+                }
+                Err(e) => {
                     push_pending_for_run(
                         &mut all_pending,
-                        run_opt,
-                        "start_scope",
-                        format!("request:{req_id}"),
+                        None,
+                        "ledger_unreadable",
+                        format!("control_ledger:{e}"),
                     );
                 }
             }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            push_pending_for_run(
+                &mut all_pending,
+                None,
+                "ledger_unreadable",
+                format!("control_ledger:{e}"),
+            );
         }
     }
 
@@ -3152,17 +3553,15 @@ pub fn run_cmd(args: &[String]) -> Outcome {
 
     if opts.rearm && !unconverged_runs.is_empty() {
         for rid in &unconverged_runs {
-            if let Ok(n) = bump_rearm_counter(&w.common, rid, false)
+            if Instant::now() >= dl {
+                break;
+            }
+            let _ = ensure_run_guard(&w.leader, &w.common, rid, dl, false);
+            if Instant::now() < dl
+                && let Ok(n) = bump_rearm_counter(&w.common, rid, false)
                 && n <= REARM_CAP
             {
-                let _ = arm_os_timer_with_deadline(
-                    &w.leader,
-                    &w.common,
-                    rid,
-                    dl.max(Instant::now() + Duration::from_secs(2)),
-                    true,
-                    Some(n),
-                );
+                let _ = arm_os_timer_with_deadline(&w.leader, &w.common, rid, dl, true);
             }
         }
     }
@@ -3187,9 +3586,7 @@ mod k5_reconcile_unit_tests {
         let targets = vec![
             PathBuf::from("/tmp/repo/ws"),
             PathBuf::from("/tmp/repo/.git/worktrees/ws"),
-            PathBuf::from("/tmp/repo"),
         ];
-        // Chained relative `-C` arguments normalize sequentially (#179 B10).
         assert!(cmdline_bytes_reference_targets(
             &[b"git", b"-C", b"/tmp", b"-C", b"repo/ws", b"status"],
             Some(Path::new("/var/empty")),
@@ -3205,7 +3602,6 @@ mod k5_reconcile_unit_tests {
             Some(Path::new("/var/empty")),
             &targets,
         ));
-        // Non-UTF-8 raw bytes in env/args do not panic or drop matches.
         assert!(environ_bytes_reference_targets(
             b"FOO=bar\0GIT_DIR=/tmp/repo/.git/worktrees/ws\0",
             None,
@@ -3228,17 +3624,10 @@ mod k5_reconcile_unit_tests {
             ),
             Some("afdesk-reconcile-0192f3a4-5b6c-7001-8000-000000000042.timer".to_owned())
         );
-        assert_eq!(
-            valid_timer_unit_for_run(
-                "afdesk-reconcile-0192f3a4-5b6c-7001-8000-000000000042-r3",
-                uuid
-            ),
-            Some("afdesk-reconcile-0192f3a4-5b6c-7001-8000-000000000042-r3.timer".to_owned())
-        );
         assert_eq!(valid_timer_unit_for_run("other-unit.service", uuid), None);
         assert_eq!(
             valid_timer_unit_for_run(
-                "afdesk-reconcile-0192f3a4-5b6c-7001-8000-000000000042-r21",
+                "afdesk-reconcile-0192f3a4-5b6c-7001-8000-000000000042-r1",
                 uuid
             ),
             None
@@ -3277,9 +3666,11 @@ mod k5_reconcile_unit_tests {
         );
         assert_eq!(
             parse_args(&[
-                "--all".into(),
-                "--internal-guard-spawner".into(),
-                "123:456".into()
+                "--internal-run-guard".into(),
+                "--run".into(),
+                "0192f3a4-5b6c-7001-8000-000000000042".into(),
+                "--timeout".into(),
+                "5".into(),
             ])
             .unwrap_err()
             .1,
@@ -3294,17 +3685,21 @@ mod k5_reconcile_unit_tests {
         let td = std::env::temp_dir().join(format!("af-k5-rearm-test-{}", std::process::id()));
         let run = "0192f3a4-5b6c-7001-8000-000000000099";
         let run_dir = td.join("agent-flow").join("runs").join(run);
+        let _ = fs::remove_dir_all(&td);
         fs::create_dir_all(&run_dir).unwrap();
+        // Reset when absent must NOT create reconcile.rearm.lock (#185 m10).
+        assert_eq!(bump_rearm_counter(&td, run, true).unwrap(), 0);
+        assert!(!run_dir.join("reconcile.rearm.lock").exists());
         for expected in 1..=21u64 {
             assert_eq!(bump_rearm_counter(&td, run, false).unwrap(), expected);
         }
         assert_eq!(bump_rearm_counter(&td, run, true).unwrap(), 0);
-        // Corrupt counter fails closed (Err), never resets silently to 0 (#179 M15).
         fs::write(run_dir.join("reconcile.rearm"), b"not-a-number\n").unwrap();
         assert!(bump_rearm_counter(&td, run, false).is_err());
         let _ = fs::remove_dir_all(&td);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn stale_owner_removed_only_when_flock_absent_and_kept_when_live() {
         let td = std::env::temp_dir().join(format!("af-k5-owner-test-{}", std::process::id()));
@@ -3313,7 +3708,6 @@ mod k5_reconcile_unit_tests {
         let _ = fs::remove_dir_all(&td);
         fs::create_dir_all(&run_dir).unwrap();
         let my_pid = std::process::id();
-        // 1. Live flock held on `live.lock` with matching `live.lock.owner` -> MUST BE KEPT!
         let live_lock = File::create(run_dir.join("live.lock")).unwrap();
         live_lock.lock().unwrap();
         fs::write(
@@ -3321,7 +3715,6 @@ mod k5_reconcile_unit_tests {
             format!("{{\"pid\":{my_pid},\"start_time\":1}}\n"),
         )
         .unwrap();
-        // 2. Dead flock on `dead.lock` (unlocked) with `dead.lock.owner` -> MUST BE REMOVED!
         File::create(run_dir.join("dead.lock")).unwrap();
         fs::write(
             run_dir.join("dead.lock.owner"),

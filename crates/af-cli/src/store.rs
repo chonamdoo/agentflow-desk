@@ -555,7 +555,7 @@ impl RunDir {
                     deadline,
                 )
                 .unwrap_or(false);
-            } else {
+            } else if matches!(initial_holder, Some((_, Some(st))) if st > 0) {
                 let lock_path = self
                     .common
                     .join("agent-flow")

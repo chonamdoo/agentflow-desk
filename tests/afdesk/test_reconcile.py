@@ -57,6 +57,15 @@ def _proc_start_time(pid: int) -> int | None:
         return None
 
 
+def _safe_kill_pid(pid: int, expected_start_time: int | None, sig: int = signal.SIGKILL) -> None:
+    if expected_start_time is not None and _proc_start_time(pid) != expected_start_time:
+        return
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
 def _kill_proc(proc: subprocess.Popen | None) -> None:
     if proc is None or proc.poll() is not None:
         return
@@ -2122,6 +2131,7 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
                 {
                     "AF_TEST_FAULT": "control.checked:hang",
                     "AF_TEST_FAULT_LOG": str(fl_b),
+                    "AF_TEST_DISABLE": "empty_under_lock,lock_evidence",
                 }
             ),
         )
@@ -2146,8 +2156,8 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
         assert ab_safe.returncode == 4, ab_safe.stdout + ab_safe.stderr
         assert _pid_alive(cont_b.pid)
 
-        # Now disable empty_under_lock as well (WITHOUT disabling control_leaf!): abort bypasses
-        # lock confirmation and prematurely returns 0 while cont_b is STILL ALIVE holding run.lock!
+        # Now disable ONLY empty_under_lock,lock_evidence (NEVER control_leaf!): abort bypasses
+        # lock confirmation, prematurely returns 0, and resuming cont_b recreates the verify dir!
         ab_b = harness.run_af_env(
             ["abort", "--run", run_b.run_id],
             cwd=ctx_b.path,
@@ -2168,6 +2178,10 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
         )
         os.kill(cont_b.pid, signal.SIGCONT)
         cont_b.wait(timeout=15)
+        verify_created = list((ctx_b.state_root / "verify").glob(f"*/{run_b.run_id}"))
+        assert verify_created, (
+            "expected disabled empty_under_lock to let woken control af recreate verify dir!"
+        )
     finally:
         _kill_proc(cont_b)
         _stop_timer_unit(run_b.run_id)
@@ -2181,6 +2195,10 @@ def test_timer_unit_name_uses_full_run_id(tmp_path: Path) -> None:
     seam_bin = harness.seam_af_bin()
     ctx, sroot, run_1 = _setup_scoped_run(tmp_path, binary=seam_bin, subdir="timer_full_uuid")
     run_2 = harness.start_run(ctx, binary=seam_bin)
+    if run_1.run_id[:8] != run_2.run_id[:8]:
+        # Crossed a 65.536s UUIDv7 prefix boundary between start calls: start a 3rd run right away.
+        run_1 = run_2
+        run_2 = harness.start_run(ctx, binary=seam_bin)
     s19 = _systemctl_is_running()
     try:
         for run in (run_1, run_2):

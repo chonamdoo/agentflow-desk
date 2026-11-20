@@ -798,6 +798,8 @@ fn latest_bundle_state(records: &[Record]) -> BundleState {
 /// the ledger path, and the identity it was judged by.
 struct StaleLock {
     entry_dir: std::os::fd::OwnedFd,
+    ws_dir: PathBuf,
+    entry_path: PathBuf,
     rel: String,
     display: PathBuf,
     dev: u64,
@@ -853,11 +855,7 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
         Path::new(s.trim()).parent().map(Path::to_path_buf)
     })
     .unwrap_or_else(|| w.location.top.clone());
-    match crate::reconcile::outside_git_using_worktree_checked(
-        &w.leader,
-        &ws_dir_from_gitdir,
-        &entry_path,
-    ) {
+    match crate::reconcile::outside_git_using_worktree_checked(&ws_dir_from_gitdir, &entry_path) {
         Ok(false) => {}
         Ok(true) => {
             return Err((
@@ -894,6 +892,8 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
     }
     Ok(Some(StaleLock {
         entry_dir: fd,
+        ws_dir: ws_dir_from_gitdir,
+        entry_path,
         rel: format!("worktrees/{entry}/index.lock"),
         display,
         dev: dev_id(st.st_dev),
@@ -917,6 +917,27 @@ impl StaleLock {
     #[allow(clippy::unnecessary_cast)]
     fn remove(&self) -> Result<(), (String, u8)> {
         use rustix::fs::AtFlags;
+        match crate::reconcile::outside_git_using_worktree_checked(&self.ws_dir, &self.entry_path) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err((
+                    format!(
+                        "{} is held by a git process outside scope (git_running_outside_scope) — not removed",
+                        self.display.display()
+                    ),
+                    2,
+                ));
+            }
+            Err(why) => {
+                return Err((
+                    format!(
+                        "{} cannot be verified safe ({why}) — not removed",
+                        self.display.display()
+                    ),
+                    2,
+                ));
+            }
+        }
         match rustix::fs::statat(&self.entry_dir, "index.lock", AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) => return Ok(()),
             Err(e) => return Err((format!("{}: {e}", self.display.display()), 1)),
@@ -3360,7 +3381,7 @@ pub fn abort_cmd_with_opts(
         let guard_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(2));
         let _ = crate::reconcile::ensure_run_guard(&w.leader, &w.common, &run, guard_dl, true);
         let _ = crate::reconcile::arm_os_timer_with_deadline(
-            &w.leader, &w.common, &run, budget_dl, false, None,
+            &w.leader, &w.common, &run, budget_dl, false,
         );
     }
     crate::seams::fault("abort.guard")?;
@@ -3722,7 +3743,6 @@ pub fn abort_cmd_with_opts(
         let mut idx_done = Vec::new();
         let grade_a_empty = !matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped);
         let _ = crate::reconcile::cleanup_index_lock_3cond(
-            &w.leader,
             &w.common,
             &run,
             &read.ledger.records,
@@ -3992,16 +4012,23 @@ fn abort_unreadable_ledger(
         std::time::Instant::now() + std::time::Duration::from_secs(5),
     );
     pending.append(&mut leaf_items);
-    let released = match claim::release(&w.leader, run) {
-        Ok(r) => r,
-        Err(e) => {
-            if intent_published {
-                pending.push("claim".to_owned());
-                false
-            } else {
-                return Err((format!("cannot release the claim: {e}"), 1));
+    let released = if empty_confirmed {
+        match claim::release(&w.leader, run) {
+            Ok(r) => r,
+            Err(e) => {
+                if intent_published {
+                    pending.push("claim".to_owned());
+                    false
+                } else {
+                    return Err((format!("cannot release the claim: {e}"), 1));
+                }
             }
         }
+    } else {
+        if claim::exists(&w.leader, run) {
+            pending.push("claim".to_owned());
+        }
+        false
     };
     drop(lock);
     let mut body =

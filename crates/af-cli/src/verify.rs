@@ -3310,6 +3310,7 @@ pub fn remove_run_dirs_with_pin(
 
 /// `abort`: remove every verify directory of the run (§14.1 v2.10.13),
 /// using `<run_dir>/scope.json`'s pinned `state_root` strictly (CONTRACTS.md §4.2).
+#[allow(dead_code)]
 pub fn remove_run_dirs(common: &Path, records: &[Record], run: &str) {
     let pin = crate::scope::read_pinned_state_root_strict(common, run);
     remove_run_dirs_with_pin(&pin, records, run);
@@ -3317,6 +3318,7 @@ pub fn remove_run_dirs(common: &Path, records: &[Record], run: &str) {
 
 /// `abort` without a readable ledger (a replaced run path, G44): the run's
 /// verify directories under every repository id (run ids are unique).
+#[allow(dead_code)]
 pub fn remove_run_dirs_by_id_for(common: Option<&Path>, run: &str) {
     remove_by_id_for(common, run, true);
 }
