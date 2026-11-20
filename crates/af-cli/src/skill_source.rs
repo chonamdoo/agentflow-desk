@@ -791,8 +791,20 @@ fn locked<T>(repo: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, St
         .write(true)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let deadline =
+        std::time::Instant::now() + crate::seams::lock_deadline(std::time::Duration::from_secs(60));
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("busy: {} held past deadline", path.display()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
     f()
 }
 
@@ -1683,8 +1695,18 @@ impl<'a> Job<'a> {
         }
         // The staging lock: an `attach` meanwhile waits and then sees the new
         // team.yaml in its CAS (the same order `af skill apply` keeps).
-        let _staging = staging::lock(&h.common, StagingKind::Skills)
-            .map_err(|e| (format!("skill: staging lock: {e}"), 1))?;
+        let _staging = staging::lock_timeout(
+            &h.common,
+            StagingKind::Skills,
+            crate::seams::lock_deadline(std::time::Duration::from_secs(60)),
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                (format!("busy: skill: staging lock: {e}"), 3)
+            } else {
+                (format!("skill: staging lock: {e}"), 1)
+            }
+        })?;
         let mut fields = Map::new();
         fields.insert(
             "warnings".into(),

@@ -3111,13 +3111,18 @@ pub fn parse_abort(args: &[&str]) -> Option<AbortOpts> {
     Some(opts)
 }
 
-fn aborted_record(run: &str, principal: Principal, cause: Option<&str>) -> Map<String, Value> {
+fn aborted_record(
+    run: &str,
+    principal: Principal,
+    cause: Option<&str>,
+    baseline_compat: bool,
+) -> Map<String, Value> {
     let actor = json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}});
     let mut payload = json!({
         "authorized_by": principal.authorized_by(),
         "recorded_by": {"kind": "controller"},
     });
-    if let Some(c) = cause {
+    if !baseline_compat && let Some(c) = cause {
         payload["cause"] = json!(c);
         payload["via"] = json!("command");
     }
@@ -3245,15 +3250,18 @@ fn close_start_journal(w: &Where, run: &str) -> Result<Option<Value>, (String, u
             2,
         )
     })?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(crate::journal::lock_path(&w.common))
-        .map_err(|e| (format!("worktree-create.lock: {e}"), 1))?;
-    lock.lock()
-        .map_err(|e| (format!("worktree-create.lock: {e}"), 1))?;
+    let lock_dl =
+        std::time::Instant::now() + crate::seams::lock_deadline(std::time::Duration::from_secs(60));
+    let lock = crate::control::TimedLock::acquire_until(
+        &crate::journal::lock_path(&w.common),
+        "close-start-journal",
+        lock_dl,
+        crate::control::HolderKillPolicy::AfterOwnerAge,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => (format!("busy: {m}"), 3),
+        crate::control::LockError::Io(ioe) => (format!("worktree-create.lock: {ioe}"), 1),
+    })?;
     let ledger = w
         .common
         .join("agent-flow")
@@ -3647,18 +3655,31 @@ pub fn abort_cmd_with_opts(
         }
     };
 
-    // CONTRACTS.md §3.5, §4.3, §5.3: in-scope abort publishes abort.intent only
-    // (never touches cgroup files) and returns exit code 4 for supervisor/next-call takeover.
+    // Step 0 (CONTRACTS.md §6.4): ignore SIGPIPE & SIGHUP so broken pipe/hangup cannot wedge abort.
+    af_sandbox::ignore_sigpipe_and_sighup();
+    crate::seams::fault("abort.start")?;
+
+    let budget_dl =
+        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
+    let caller_by = principal::derive_scoped(Some(&w.common), Some(&run))
+        .kind()
+        .to_owned();
+    let abort_cause = match cause {
+        Some("hold") => af_core::record::AbortCause::Hold,
+        _ => af_core::record::AbortCause::User,
+    };
+
+    // CONTRACTS.md §3.5, §4.3, §5.3: in-scope abort executes ONLY Step 2 (publishes
+    // abort.intent without touching cgroup files) and returns exit code 4.
     if principal::is_in_scope(Some(&w.common), Some(&run)) {
         let mut pending = vec!["promote"];
         if !crate::seams::disabled("intent") {
-            let durable = crate::scope::publish_abort_intent(
+            let durable = crate::scope::publish_abort_intent_with_opts(
                 &w.common,
                 &run,
-                match cause {
-                    Some("hold") => af_core::record::AbortCause::Hold,
-                    _ => af_core::record::AbortCause::User,
-                },
+                abort_cause,
+                Some(&caller_by),
+                Some(budget_dl),
             )
             .map_err(map_intent_err)?;
             if !durable {
@@ -3685,8 +3706,6 @@ pub fn abort_cmd_with_opts(
     // skipping guard creation avoids leaving `guard.lock` without ever unlinking a lock inode.
     let unscoped_non_regular =
         dir.ledger_not_regular().ok().flatten().is_some() && !dir.has("scope.json");
-    let budget_dl =
-        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
     if !unscoped_non_regular {
         let guard_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(2));
         let _ = crate::reconcile::ensure_run_guard(&w.leader, &w.common, &run, guard_dl, true);
@@ -3698,18 +3717,28 @@ pub fn abort_cmd_with_opts(
 
     let intent_published = !crate::seams::disabled("intent");
     if intent_published {
-        let durable = crate::scope::publish_abort_intent(
+        let durable = crate::scope::publish_abort_intent_with_opts(
             &w.common,
             &run,
-            match cause {
-                Some("hold") => af_core::record::AbortCause::Hold,
-                _ => af_core::record::AbortCause::User,
-            },
+            abort_cause,
+            Some(&caller_by),
+            Some(budget_dl),
         )
         .map_err(map_intent_err)?;
         if !durable {
             pending.push("intent_durability".to_owned());
         }
+    }
+
+    if intent_published && std::time::Instant::now() >= budget_dl {
+        pending.push("promote".to_owned());
+        let body = json!({
+            "accepted": true,
+            "run": run,
+            "pending": pending,
+            "recovery": recovery_list(&w.common, &run),
+        });
+        return Ok((line(&body), 4));
     }
 
     // Step 3: best-effort lockless pre-record freeze+kill (skipped if `pre_record_kill` disabled).
@@ -3721,41 +3750,35 @@ pub fn abort_cmd_with_opts(
     {
         let _ = pre_sc.freeze_nowait();
         crate::seams::fault("abort.frozen")?;
-        let _ = crate::scope::kill_scope(
-            &pre_sc,
-            &w.common,
-            &run,
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
-        );
+        let kill_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        let _ = crate::scope::kill_scope(&pre_sc, &w.common, &run, kill_dl);
         crate::seams::fault("abort.killed")?;
     }
 
-    match deadline {
-        Some(d) => crate::managed::abort_stop_until(&run, d),
-        None => crate::managed::abort_stop(&run),
+    crate::managed::abort_stop_until(&run, budget_dl);
+    if intent_published && std::time::Instant::now() >= budget_dl {
+        pending.push("lock_holder".to_owned());
+        let body = json!({
+            "accepted": true,
+            "run": run,
+            "pending": pending,
+            "recovery": recovery_list(&w.common, &run),
+        });
+        return Ok((line(&body), 4));
     }
-    let step4_dl =
-        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
-    let lock_wait = step4_dl
+    let lock_wait = budget_dl
         .saturating_duration_since(std::time::Instant::now())
         .min(std::time::Duration::from_secs(5));
-    let lock = match dir.lock_timeout_or_kill_holder(lock_wait, step4_dl) {
+    let lock = match dir.lock_timeout_or_kill_holder(lock_wait, budget_dl) {
         Ok(lock) => lock,
         Err(e) => {
             if af_install::status::lock_replaced(&run_path) {
                 return abort_replaced(&w, &run, &dir, &run_path);
             }
-            if e.kind() == io::ErrorKind::TimedOut {
-                pending.push("lock_holder".to_owned());
-                let body = json!({
-                    "accepted": true,
-                    "run": run,
-                    "pending": pending,
-                    "recovery": recovery_list(&w.common, &run),
-                });
-                return Ok((line(&body), 4));
+            if !intent_published && e.kind() == io::ErrorKind::TimedOut {
+                return Err((format!("busy: timed out waiting for run {run} lock"), 3));
             }
-            if intent_published {
+            if intent_published || e.kind() == io::ErrorKind::TimedOut {
                 pending.push("lock_holder".to_owned());
                 let body = json!({
                     "accepted": true,
@@ -3793,6 +3816,7 @@ pub fn abort_cmd_with_opts(
                 &scope_lookup,
                 pending,
                 intent_published,
+                budget_dl,
             );
         }
         Ok(None) => {}
@@ -3802,7 +3826,7 @@ pub fn abort_cmd_with_opts(
                 &scope_lookup,
                 &w.common,
                 &run,
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5)),
             );
             drop(lock);
             if intent_published {
@@ -3827,7 +3851,7 @@ pub fn abort_cmd_with_opts(
                 &scope_lookup,
                 &w.common,
                 &run,
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5)),
             );
             drop(lock);
             if intent_published {
@@ -3848,7 +3872,7 @@ pub fn abort_cmd_with_opts(
     let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
     let mut appended = Vec::new();
     let mut archive = None;
-    let freeze_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let freeze_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
     let action = if read.error.is_some() {
         if dir.has("aborted.json") {
             "already_aborted"
@@ -3897,7 +3921,16 @@ pub fn abort_cmd_with_opts(
             }
         }
     } else if runsel::ended(&read.ledger.records) {
-        "already_ended"
+        if read
+            .ledger
+            .records
+            .iter()
+            .any(|r| matches!(r.payload, af_core::record::Payload::RunDone(_)))
+        {
+            "already_done"
+        } else {
+            "already_ended"
+        }
     } else {
         // CONTRACTS.md §6.4 step 5 & §6.5: confirm `frozen 1` under run.lock BEFORE
         // appending `run.aborted`. If unconfirmed after retry kill, drop lock and exit 4.
@@ -3914,9 +3947,10 @@ pub fn abort_cmd_with_opts(
             });
             return Ok((line(&body), 4));
         }
+        let baseline_compat = crate::scope::kit_lacks_afdesk_cap(&w.common);
         match dir.append_locked(
             &lock,
-            aborted_record(&run, principal, cause),
+            aborted_record(&run, principal, cause, baseline_compat),
             read.ledger.tail_hash(),
         ) {
             Ok(seq) => {
@@ -3965,7 +3999,7 @@ pub fn abort_cmd_with_opts(
         &scope_lookup,
         &w.common,
         &run,
-        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5)),
     );
     pending.append(&mut leaf_items);
 
@@ -4043,7 +4077,8 @@ pub fn abort_cmd_with_opts(
                     }
                     _ => None,
                 };
-                let journal_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let journal_dl =
+                    budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
                 if let Some(ctl) = ctl
                     && let Ok(_create_lock) = crate::control::TimedLock::acquire_until(
                         &crate::journal::lock_path(&w.common),
@@ -4082,10 +4117,13 @@ pub fn abort_cmd_with_opts(
         }
         let mut stale_done = Vec::new();
         let stop_timer = pending.is_empty() && pending_structured.is_empty();
+        let stale_cap = budget_dl
+            .saturating_duration_since(std::time::Instant::now())
+            .min(std::time::Duration::from_millis(200));
         if let Err(e) = crate::reconcile::cleanup_stale_files_in_run_dir(
             &w.common,
             &run,
-            std::time::Duration::from_millis(200),
+            stale_cap,
             stop_timer,
             &mut stale_done,
         ) {
@@ -4107,8 +4145,11 @@ pub fn abort_cmd_with_opts(
         });
         return Ok((line(&body), 4));
     }
-    let mut body =
-        json!({"run": run, "action": action, "appended": appended, "claim_released": released});
+    let mut body = if action == "already_done" {
+        json!({"already": "done", "run": run, "appended": appended, "claim_released": released})
+    } else {
+        json!({"run": run, "action": action, "appended": appended, "claim_released": released})
+    };
     if journal_closed {
         body["start_journal"] = json!("closed");
     }
@@ -4271,8 +4312,9 @@ fn abort_unreadable_ledger(
     scope_lookup: &crate::scope::RunScopeLookup,
     mut pending: Vec<String>,
     intent_published: bool,
+    budget_dl: std::time::Instant,
 ) -> Outcome {
-    let freeze_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let freeze_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
     let action = if dir.has("aborted.json") {
         "already_aborted"
     } else {
@@ -4320,7 +4362,7 @@ fn abort_unreadable_ledger(
         scope_lookup,
         &w.common,
         run,
-        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5)),
     );
     pending.append(&mut leaf_items);
     let released = if empty_confirmed {
@@ -4387,7 +4429,8 @@ fn abort_unreadable_ledger(
                     }
                     _ => None,
                 };
-                let journal_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let journal_dl =
+                    budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
                 if let Some(ctl) = ctl
                     && let Ok(_create_lock) = crate::control::TimedLock::acquire_until(
                         &crate::journal::lock_path(&w.common),

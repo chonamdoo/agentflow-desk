@@ -1370,7 +1370,15 @@ fn staging_verb(verb: &Verb) -> Outcome {
         now.staging = locked.entries.clone();
         Ok(declaration_digest(&now))
     };
-    match staging::append_all(&h.common, Kind::Stacks, entries, &expected, current) {
+    let timeout = crate::seams::lock_deadline(std::time::Duration::from_secs(60));
+    match staging::append_all_timeout(
+        &h.common,
+        Kind::Stacks,
+        entries,
+        &expected,
+        current,
+        timeout,
+    ) {
         Ok(seqs) => {
             out["staged"] = json!(seqs);
             Ok((line(&out), 0))
@@ -1385,6 +1393,13 @@ fn staging_verb(verb: &Verb) -> Outcome {
             Ok((line(&out), 2))
         }
         Err(AppendError::Invalid(e)) => Err((e.to_string(), 2)),
+        Err(AppendError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => Err((
+            format!(
+                "busy: {}: {e}",
+                staging::path(&h.common, Kind::Stacks).display()
+            ),
+            3,
+        )),
         Err(AppendError::Io(e)) => Err((
             format!("{}: {e}", staging::path(&h.common, Kind::Stacks).display()),
             1,

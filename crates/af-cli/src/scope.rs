@@ -39,7 +39,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::principal::{self, Principal};
-use crate::store::{AppendError, COMMIT_GATE_TIMEOUT, RunDir, RunLock, lock_commit_gate_in};
+use crate::store::{
+    AppendError, COMMIT_GATE_TIMEOUT, RunDir, RunLock, lock_commit_gate_in_with_budget,
+};
 use crate::{Outcome, claim, line, runsel, seams, start};
 
 /// Schema version of `<run_dir>/scope/<leaf>.json` receipts (CONTRACTS.md §4.4).
@@ -313,6 +315,8 @@ pub struct AbortIntent {
     pub ts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1022,13 +1026,28 @@ pub fn read_abort_intent(common: &Path, run: &str) -> io::Result<Option<AbortInt
 /// Returns `Ok(true)` if durable (`fsync` succeeded or skipped by seam), or `Ok(false)`
 /// if `linkat` succeeded but directory `fsync` failed (`intent_durability`).
 /// Returns `Err(TimedOut)` if `commit.gate` is held past 1s (`af abort` exits `3 busy`).
+#[cfg(test)]
 pub fn publish_abort_intent(common: &Path, run: &str, cause: AbortCause) -> io::Result<bool> {
+    publish_abort_intent_with_opts(common, run, cause, None, None)
+}
+
+/// Publish `<run_dir>/abort.intent` atomically under `commit.gate` (1s + §6.5(e)
+/// holder eviction + 1s, bounded by `budget_deadline`), recording caller principal
+/// kind in `by` when supplied (CONTRACTS.md §2.3, §5.3(2), §6.4 step 2).
+pub fn publish_abort_intent_with_opts(
+    common: &Path,
+    run: &str,
+    cause: AbortCause,
+    by: Option<&str>,
+    budget_deadline: Option<Instant>,
+) -> io::Result<bool> {
     let run_fd = open_run_dirfd(common, run)?;
 
     // Hold `commit.gate` across checking/linking `abort.intent` + `abort.intent_linked`
     // + dir `fsync` + `abort.intent_synced` so no non-abort ledger commit can race
     // between checking `abort.intent` and renaming `ledger.jsonl`.
-    let commit_gate = lock_commit_gate_in(&run_fd, COMMIT_GATE_TIMEOUT)?;
+    let commit_gate =
+        lock_commit_gate_in_with_budget(&run_fd, COMMIT_GATE_TIMEOUT, budget_deadline)?;
 
     // Pre-check an already-published `abort.intent` BEFORE attempting temp-file creation
     // so retrying `af abort` on an already-accepted abort (e.g. read-only/full fs) still
@@ -1072,6 +1091,7 @@ pub fn publish_abort_intent(common: &Path, run: &str, cause: AbortCause) -> io::
         cause,
         ts: now_unix_secs(),
         pid: Some(stamp.pid),
+        by: by.map(str::to_owned),
     };
     let mut bytes = serde_json::to_vec(&intent).map_err(io::Error::other)?;
     bytes.push(b'\n');
@@ -1217,7 +1237,7 @@ pub fn confirm_frozen_for_abort(
 /// promoted `run.aborted` records stay readable by baseline `#[serde(deny_unknown_fields)]`
 /// readers (#158 M17, #168 M1, #167 M4). Opened via `O_NOFOLLOW | O_NONBLOCK` dirfd chain
 /// with `fstat` regular check and 256 KiB cap so it never blocks on a FIFO under `run.lock`.
-fn kit_lacks_afdesk_cap(common: &Path) -> bool {
+pub(crate) fn kit_lacks_afdesk_cap(common: &Path) -> bool {
     let Ok(common_fd) = open(
         common,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -3181,6 +3201,28 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
 /// runs or whenever `AF_TEST_LOCK_DEADLINE_S` overrides the deadline; uses blocking `flock` on
 /// unscoped legacy runs without a deadline override so `/proc/locks` waiter diagnostics stay
 /// observable.
+fn map_run_lock_err(run: &str, e: io::Error) -> (String, u8) {
+    if e.kind() == io::ErrorKind::Interrupted {
+        ("interrupted; nothing was recorded".into(), 130)
+    } else if e.kind() == io::ErrorKind::TimedOut {
+        (format!("busy: timed out waiting for run {run} lock"), 3)
+    } else {
+        (format!("run lock: {e}"), 1)
+    }
+}
+
+pub(crate) fn lock_run_bounded(
+    dir: &RunDir,
+    run: &str,
+) -> Result<crate::store::RunLock, (String, u8)> {
+    if af_sandbox::interrupted() {
+        return Err(("interrupted; nothing was recorded".into(), 130));
+    }
+    let timeout = seams::lock_deadline(Duration::from_secs(60));
+    dir.lock_timeout_with_stale_or_frozen(timeout)
+        .map_err(|e| map_run_lock_err(run, e))
+}
+
 pub(crate) fn acquire_run_lock(
     dir: &RunDir,
     run: &str,
@@ -3191,15 +3233,8 @@ pub(crate) fn acquire_run_lock(
     let default_timeout = Duration::from_secs(60);
     let timeout = seams::lock_deadline(default_timeout);
     if dir.has("scope.json") || timeout != default_timeout {
-        dir.lock_timeout(timeout).map_err(|e| {
-            if e.kind() == io::ErrorKind::Interrupted {
-                ("interrupted; nothing was recorded".into(), 130)
-            } else if e.kind() == io::ErrorKind::TimedOut {
-                (format!("busy: timed out waiting for run {run} lock"), 3)
-            } else {
-                (format!("run lock: {e}"), 1)
-            }
-        })
+        dir.lock_timeout_with_stale_or_frozen(timeout)
+            .map_err(|e| map_run_lock_err(run, e))
     } else {
         dir.lock().map_err(|e| (format!("run lock: {e}"), 1))
     }

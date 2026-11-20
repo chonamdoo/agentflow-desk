@@ -698,8 +698,18 @@ pub fn run(verb: &Verb) -> Outcome {
         None
     } else {
         Some(
-            staging::lock(&h.common, Kind::Skills)
-                .map_err(|e| (format!("skill: staging lock: {e}"), 1))?,
+            staging::lock_timeout(
+                &h.common,
+                Kind::Skills,
+                crate::seams::lock_deadline(std::time::Duration::from_secs(60)),
+            )
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    (format!("busy: skill: staging lock: {e}"), 3)
+                } else {
+                    (format!("skill: staging lock: {e}"), 1)
+                }
+            })?,
         )
     };
     let (staging_bytes, staged) = match &locked {

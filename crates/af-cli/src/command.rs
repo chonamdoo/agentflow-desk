@@ -301,7 +301,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
     let run = resolve(w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(w, &views, &run)?;
     let dir = open_run(&w.common, &run)?;
-    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&dir, &run)?;
     let read = read_records(&dir)?;
     if read.error.is_some() {
         return answer("unknown", "ledger unreadable; no action attempted", 1);
@@ -390,7 +390,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    let lock = fresh.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&fresh, &run)?;
     // Waiting for the lock is another replacement window. Reopen once more
     // after acquiring it instead of comparing only two stale handles.
     let canonical = open_run(&w.common, &run)?;
@@ -593,7 +593,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             // Reopen the canonical path; never blindly retry the effects.
             drop(lock);
             let fresh = open_run(&w.common, &run)?;
-            let held = fresh.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+            let held = crate::scope::lock_run_bounded(&fresh, &run)?;
             let read = read_records(&fresh)?;
             if read.error.is_none()
                 && let Some(result) = lookup(

@@ -740,7 +740,12 @@ pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Result<Value
     // The run's lock (§6 3차 리뷰): a run directory without a ledger is
     // removed only under it.
     let run_lock = match crate::store::RunDir::open(common, run) {
-        Ok(dir) => Some(dir.lock().map_err(|e| format!("run lock: {e}"))?),
+        Ok(dir) => Some(
+            dir.lock_timeout_with_stale_or_frozen(crate::seams::lock_deadline(
+                std::time::Duration::from_secs(60),
+            ))
+            .map_err(|e| format!("run lock: {e}"))?,
+        ),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("cannot open run {run}: {e}")),
     };

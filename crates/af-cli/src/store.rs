@@ -32,6 +32,7 @@ pub const LOCK_ANCHOR: &str = "ledger.lock.anchor";
 /// Serialization lock between `abort.intent` publication and ledger commits
 /// (CONTRACTS.md §2.3, M0 I10).
 pub const COMMIT_GATE: &str = "commit.gate";
+pub const COMMIT_GATE_OWNER: &str = "commit.gate.owner";
 /// Default timeout for acquiring `commit.gate` (CONTRACTS.md §2.3: 1s -> busy).
 pub const COMMIT_GATE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -89,6 +90,12 @@ pub struct CommitGateLock {
     ino: i128,
 }
 
+impl Drop for CommitGateLock {
+    fn drop(&mut self) {
+        let _ = unlinkat(&self.dir, COMMIT_GATE_OWNER, AtFlags::empty());
+    }
+}
+
 impl CommitGateLock {
     /// Re-verify that `<run_dir>/commit.gate` still resolves (without following symlinks)
     /// to the exact inode we locked (#140, #129 M3).
@@ -103,17 +110,12 @@ impl CommitGateLock {
     }
 }
 
-/// Acquire `<run_dir>/commit.gate` flock via `dir_fd` with `O_NOFOLLOW` and
-/// regular-file verification, bounded by `timeout` (CONTRACTS.md §2.3).
-/// Returns `Ok(None)` when `AF_TEST_DISABLE=commit_gate` is active (test builds only).
-pub fn lock_commit_gate_in(
+fn try_lock_commit_gate_until(
     dir_fd: &OwnedFd,
-    timeout: Duration,
+    deadline: Instant,
+    initial_holder: &mut Option<(u32, Option<u64>)>,
+    last_stat: &mut Option<(i128, i128)>,
 ) -> io::Result<Option<CommitGateLock>> {
-    if crate::seams::disabled("commit_gate") {
-        return Ok(None);
-    }
-    let deadline = Instant::now() + timeout;
     loop {
         let fd = match openat(
             dir_fd,
@@ -131,6 +133,7 @@ pub fn lock_commit_gate_in(
         if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
             return Err(io::Error::other("commit.gate is not a regular file"));
         }
+        *last_stat = Some((i128::from(held.st_dev), i128::from(held.st_ino)));
         let file = File::from(fd);
         match file.try_lock() {
             Ok(()) => {
@@ -141,6 +144,12 @@ pub fn lock_commit_gate_in(
                     ));
                 }
                 let dir_clone = dir_fd.try_clone()?;
+                let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
+                crate::control::write_owner_in_dir_best_effort(
+                    &dir_clone,
+                    COMMIT_GATE_OWNER,
+                    &verb,
+                );
                 return Ok(Some(CommitGateLock {
                     _file: file,
                     dir: dir_clone,
@@ -148,17 +157,95 @@ pub fn lock_commit_gate_in(
                     ino: i128::from(held.st_ino),
                 }));
             }
-            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if initial_holder.is_none() {
+                    *initial_holder = crate::control::current_flock_holder_identity(&file);
+                }
+            }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
         if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "commit.gate is held; try again",
-            ));
+            return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Acquire `<run_dir>/commit.gate` flock via `dir_fd` with `O_NOFOLLOW` and
+/// regular-file verification, waiting up to `timeout` (1s), then evicting a
+/// verified holder per CONTRACTS.md §6.5(e) (`lock_evidence`), then waiting up
+/// to `timeout` again (all bounded by `budget_deadline`).
+/// Returns `Ok(None)` when `AF_TEST_DISABLE=commit_gate` is active (test builds only).
+pub fn lock_commit_gate_in(
+    dir_fd: &OwnedFd,
+    timeout: Duration,
+) -> io::Result<Option<CommitGateLock>> {
+    lock_commit_gate_in_with_budget(dir_fd, timeout, None)
+}
+
+pub fn lock_commit_gate_in_with_budget(
+    dir_fd: &OwnedFd,
+    timeout: Duration,
+    budget_deadline: Option<Instant>,
+) -> io::Result<Option<CommitGateLock>> {
+    if crate::seams::disabled("commit_gate") {
+        return Ok(None);
+    }
+    let overall_dl = budget_deadline
+        .unwrap_or_else(|| Instant::now() + timeout.saturating_mul(2) + Duration::from_secs(2));
+    let first_dl = overall_dl.min(Instant::now() + timeout);
+    let mut initial_holder = None;
+    let mut last_stat = None;
+    if let Some(lock) =
+        try_lock_commit_gate_until(dir_fd, first_dl, &mut initial_holder, &mut last_stat)?
+    {
+        return Ok(Some(lock));
+    }
+    if Instant::now() >= overall_dl || crate::seams::disabled("lock_evidence") {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "commit.gate is held; try again",
+        ));
+    }
+    let mut can_retry = false;
+    if let Ok(fd) = openat(
+        dir_fd,
+        COMMIT_GATE,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) && let Ok(st) = fstat(&fd)
+        && rustix::fs::FileType::from_raw_mode(st.st_mode).is_file()
+        && last_stat.is_none_or(|(d, i)| d == i128::from(st.st_dev) && i == i128::from(st.st_ino))
+    {
+        let file = File::from(fd);
+        let evicted =
+            crate::control::kill_lock_holder_on_file_checked(&file, initial_holder, overall_dl)?;
+        if evicted {
+            can_retry = true;
+        } else {
+            let now_holder = crate::control::current_flock_holder_identity(&file);
+            if now_holder.is_none() || now_holder != initial_holder {
+                can_retry = true;
+            }
+        }
+    }
+    if !can_retry {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "commit.gate is held; try again",
+        ));
+    }
+    let second_dl = overall_dl.min(Instant::now() + timeout);
+    let mut second_holder = None;
+    if let Some(lock) =
+        try_lock_commit_gate_until(dir_fd, second_dl, &mut second_holder, &mut last_stat)?
+    {
+        return Ok(Some(lock));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "commit.gate is held; try again",
+    ))
 }
 
 pub enum AppendError {
@@ -587,15 +674,71 @@ impl RunDir {
             }
         }
         if !evicted {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("run {} lock held past deadline", self.run),
-            ));
+            let retry_after_recheck = allow_wait_kill
+                && openat(
+                    &self.dir,
+                    LOCK,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .ok()
+                .is_some_and(|fd| {
+                    let f = File::from(fd);
+                    crate::control::current_flock_holder_identity(&f) != initial_holder
+                });
+            if !retry_after_recheck {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("run {} lock held past deadline", self.run),
+                ));
+            }
         }
         let second_wait = deadline
             .saturating_duration_since(std::time::Instant::now())
             .min(wait);
         self.lock_timeout(second_wait)
+    }
+
+    /// Acquire the run lock bounded by `wait`, checking §6.5(c) aged `.owner`
+    /// (`>= owner_stale_ttl_ns()`) and §6.5(d) frozen-scope holder once at
+    /// contention entry before sleeping up to `wait` (never killing a brand-new
+    /// holder inside `wait` when `wait == owner_stale_ttl_ns()`).
+    pub fn lock_timeout_with_stale_or_frozen(&self, wait: Duration) -> io::Result<RunLock> {
+        self.ensure_lock_names(false)?;
+        if let Ok(lock) = self.lock_timeout(Duration::ZERO) {
+            return Ok(lock);
+        }
+        if !crate::seams::disabled("lock_evidence")
+            && let Ok(fd) = openat(
+                &self.dir,
+                LOCK,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            && let Ok(st) = fstat(&fd)
+            && rustix::fs::FileType::from_raw_mode(st.st_mode).is_file()
+            && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|a| a.st_dev == st.st_dev && a.st_ino == st.st_ino)
+        {
+            let file = File::from(fd);
+            let initial_holder = crate::control::current_flock_holder_identity(&file);
+            if matches!(initial_holder, Some((_, Some(s))) if s > 0) {
+                let lock_path = self
+                    .common
+                    .join("agent-flow")
+                    .join("runs")
+                    .join(&self.run)
+                    .join(LOCK);
+                let kill_dl = Instant::now() + Duration::from_secs(3);
+                let _ = crate::control::kill_lock_holder_if_expired_or_frozen(
+                    &file,
+                    &lock_path,
+                    initial_holder,
+                    kill_dl,
+                )?;
+            }
+        }
+        self.lock_timeout(wait)
     }
 
     /// [`RunDir::lock`] but giving up after `timeout` (design §32.9 L1): the
@@ -1240,5 +1383,29 @@ mod tests {
         let lock = std::fs::metadata(dir_path.join(LOCK)).unwrap();
         assert_eq!(anchor.ino(), lock.ino());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn commit_gate_owner_sidecar_is_removed_on_drop() {
+        let root = std::env::temp_dir().join(format!("af-store-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000004";
+        let dir_path = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let dir_fd = std::os::fd::OwnedFd::from(std::fs::File::open(&dir_path).unwrap());
+        let gate = lock_commit_gate_in(&dir_fd, Duration::from_secs(1))
+            .unwrap()
+            .expect("commit gate should be acquired");
+        let owner_path = dir_path.join(COMMIT_GATE_OWNER);
+        let raw = std::fs::read_to_string(&owner_path).expect("commit.gate.owner written");
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["pid"].as_u64(), Some(u64::from(std::process::id())));
+        gate.verify_inode().unwrap();
+        drop(gate);
+        assert!(
+            !owner_path.exists(),
+            "commit.gate.owner must be removed when CommitGateLock drops"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

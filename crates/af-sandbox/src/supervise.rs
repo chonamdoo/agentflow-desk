@@ -632,6 +632,17 @@ pub fn stop_self_thread() {
     }
 }
 
+/// Ignore `SIGPIPE` and `SIGHUP` for `af abort` (CONTRACTS.md §6.4 step 0) so
+/// a broken output pipe or terminal hangup never aborts step 2..6 mid-flight.
+pub fn ignore_sigpipe_and_sighup() {
+    #[cfg(unix)]
+    // SAFETY: `SIG_IGN` has no custom signal handler and is POSIX async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+}
+
 /// Duplicate an inherited file descriptor with `FD_CLOEXEC` set atomically
 /// (`fcntl(fd, F_DUPFD_CLOEXEC, 0)`), preserving open file flags (`O_APPEND`)
 /// and supporting pipes, regular files, and Unix sockets.

@@ -5377,7 +5377,23 @@ fn write_journaled(
     }
     // The run lock is held by the caller until the write phase (or its
     // undo) is over.
-    let run_lock = &*held.insert(dir.lock().map_err(|e| io_fail("run lock", e))?);
+    let run_lock = &*held.insert(
+        dir.lock_timeout_with_stale_or_frozen(crate::seams::lock_deadline(
+            std::time::Duration::from_secs(60),
+        ))
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                Refusal {
+                    rc: 3,
+                    code: "busy",
+                    message: format!("run lock: {e}"),
+                    extra: Map::new(),
+                }
+            } else {
+                io_fail("run lock", e)
+            }
+        })?,
+    );
     dir.write_sidecar(run_lock, "secret", plan.secret.as_bytes())
         .map_err(|e| io_fail("run secret", e))?;
     dir.write_in(run_lock, "bundle", "composition.yaml", plan.composition)

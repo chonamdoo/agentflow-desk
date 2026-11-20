@@ -873,25 +873,15 @@ fn ensure_pinned_lock_names(
     )))
 }
 
-/// Find the PID holding an `FLOCK` on `(major, minor, ino)` from `/proc/locks`.
+/// Find the PID holding an `FLOCK` on `(major, minor, ino)` from `/proc/locks`
+/// (reusing numeric `flock_holder_pids_checked` per CONTRACTS.md §6.5).
 #[cfg(target_os = "linux")]
 fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> Option<u32> {
-    let text = fs::read_to_string("/proc/locks").ok()?;
-    let target = format!("{major:02x}:{minor:02x}:{ino}");
-    let target_plain = format!("{major:x}:{minor:x}:{ino}");
-    for line in text.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 || cols[1] != "FLOCK" {
-            continue;
-        }
-        if (cols[5] == target || cols[5] == target_plain)
-            && let Ok(pid) = cols[4].parse::<u32>()
-            && pid != std::process::id()
-        {
-            return Some(pid);
-        }
-    }
-    None
+    let self_pid = std::process::id();
+    flock_holder_pids_checked(major, minor, ino)
+        .ok()?
+        .into_iter()
+        .find(|&pid| pid != self_pid)
 }
 
 /// Terminate the lock holder identified via `/proc/locks` using `pidfd_open` +
