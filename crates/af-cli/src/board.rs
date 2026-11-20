@@ -448,6 +448,11 @@ fn run_has_stale_files(run_dir: &Path, timer_cap: Duration) -> bool {
         if name == "timer.unit" && !control::timer_unit_is_active_bounded(run_dir, timer_cap) {
             return true;
         }
+        if crate::reconcile::is_dead_leader_ff_tmp(&name)
+            || crate::reconcile::is_dead_owner_tmp(&name)
+        {
+            return true;
+        }
         if let Some(lock_name) = name.strip_suffix(".owner") {
             let lock_status = control::read_lock_status_ro(&run_dir.join(lock_name));
             if lock_status["held"].as_bool() != Some(true) {
@@ -693,6 +698,9 @@ fn run_cleanup_ro(
             if run_index_lock_exists(common, records) {
                 pending.push("index_lock".to_owned());
             }
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
+                pending.push("promote".to_owned());
+            }
             if run_has_stale_files(run_dir, timer_cap) {
                 pending.push("stale_files".to_owned());
             }
@@ -729,7 +737,9 @@ fn run_cleanup_ro(
             } else if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves) {
                 pending.push("receipt".to_owned());
             }
-            if run_has_stale_files(run_dir, timer_cap) {
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false))
+                || run_has_stale_files(run_dir, timer_cap)
+            {
                 pending.push("stale_files".to_owned());
             }
         }
@@ -749,6 +759,12 @@ fn run_cleanup_ro(
             }
             if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok() {
                 pending.push("verify_dir".to_owned());
+            }
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
+                pending.push("promote".to_owned());
+            }
+            if run_has_stale_files(run_dir, timer_cap) {
+                pending.push("stale_files".to_owned());
             }
         }
         _ => {

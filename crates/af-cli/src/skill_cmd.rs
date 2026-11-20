@@ -896,7 +896,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
         Ok(declaration_digest(&now, &locked.entries))
     };
     let timeout = crate::seams::lock_deadline(std::time::Duration::from_secs(60));
-    let _stag_timed = crate::control::TimedLock::acquire_until(
+    let stag_timed = crate::control::TimedLock::acquire_until(
         &staging::lock_path(&h.common, Kind::Skills),
         "skill-staging",
         std::time::Instant::now() + timeout,
@@ -918,7 +918,23 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
             1,
         ),
     })?;
-    match staging::append_all_prelocked(&h.common, Kind::Skills, ops, &expected, current) {
+    stag_timed.verify_lock_inode().map_err(|ioe| {
+        (
+            format!(
+                "{}: {ioe}",
+                staging::path(&h.common, Kind::Skills).display()
+            ),
+            1,
+        )
+    })?;
+    match staging::append_all_prelocked_in(
+        stag_timed.dir_fd(),
+        &h.common,
+        Kind::Skills,
+        ops,
+        &expected,
+        current,
+    ) {
         Ok(seqs) => {
             out["staged"] = json!(seqs);
             Ok((line(&out), 0))

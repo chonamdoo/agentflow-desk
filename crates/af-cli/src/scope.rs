@@ -29,7 +29,7 @@ use af_sandbox::cgroup::{
 };
 use af_sandbox::supervise::{
     LeafAdmission, LeafCleanupStatus, Limits, PostCleanupReason, ProcessIdentity, StdioMode,
-    dup_fd_to_file, interrupt_handlers, run_admitted_in_leaf, start_time_of, still_running,
+    dup_fd_to_file, interrupt_handlers, run_admitted_in_leaf, start_time_of,
 };
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, fstat, fsync, linkat, mkdirat, open, openat, renameat,
@@ -1030,16 +1030,50 @@ pub fn publish_abort_intent(common: &Path, run: &str, cause: AbortCause) -> io::
     publish_abort_intent_with_opts(common, run, cause, None, None)
 }
 
+#[derive(Clone, Debug)]
+pub struct AbortIntentPublish {
+    pub durable: bool,
+    pub post_publish_err: Option<String>,
+}
+
+fn finish_intent_publish_post_link(
+    run_fd: &OwnedFd,
+    commit_gate: Option<crate::store::CommitGateLock>,
+) -> AbortIntentPublish {
+    let mut post_err = seams::fault("abort.intent_linked").err().map(|(m, _)| m);
+    let durable = if seams::disabled("intent_fsync") {
+        true
+    } else {
+        match fsync(run_fd) {
+            Ok(()) => {
+                if post_err.is_none() {
+                    post_err = seams::fault("abort.intent_synced").err().map(|(m, _)| m);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    drop(commit_gate);
+    if post_err.is_none() {
+        post_err = seams::fault("abort.intent_written").err().map(|(m, _)| m);
+    }
+    AbortIntentPublish {
+        durable,
+        post_publish_err: post_err,
+    }
+}
+
 /// Publish `<run_dir>/abort.intent` atomically under `commit.gate` (1s + §6.5(e)
-/// holder eviction + 1s, bounded by `budget_deadline`), recording caller principal
-/// kind in `by` when supplied (CONTRACTS.md §2.3, §5.3(2), §6.4 step 2).
-pub fn publish_abort_intent_with_opts(
+/// holder eviction + 1s, bounded by `budget_deadline`), distinguishing pre-link
+/// failure (`Err`) from post-link faults or directory-sync uncertainty (`Ok`).
+pub fn publish_abort_intent_with_opts_status(
     common: &Path,
     run: &str,
     cause: AbortCause,
     by: Option<&str>,
     budget_deadline: Option<Instant>,
-) -> io::Result<bool> {
+) -> io::Result<AbortIntentPublish> {
     let run_fd = open_run_dirfd(common, run)?;
 
     // Hold `commit.gate` across checking/linking `abort.intent` + `abort.intent_linked`
@@ -1056,22 +1090,7 @@ pub fn publish_abort_intent_with_opts(
             if let Some(g) = commit_gate.as_ref() {
                 g.verify_inode()?;
             }
-            seams::fault("abort.intent_linked").map_err(|(m, _)| io::Error::other(m))?;
-            let durable = if seams::disabled("intent_fsync") {
-                true
-            } else {
-                match fsync(&run_fd) {
-                    Ok(()) => {
-                        seams::fault("abort.intent_synced")
-                            .map_err(|(m, _)| io::Error::other(m))?;
-                        true
-                    }
-                    Err(_) => false,
-                }
-            };
-            drop(commit_gate);
-            seams::fault("abort.intent_written").map_err(|(m, _)| io::Error::other(m))?;
-            return Ok(durable);
+            return Ok(finish_intent_publish_post_link(&run_fd, commit_gate));
         }
         Ok(None) => {}
         Err(ve) => {
@@ -1155,23 +1174,27 @@ pub fn publish_abort_intent_with_opts(
             return Err(io::Error::from(e));
         }
     }
-    seams::fault("abort.intent_linked").map_err(|(m, _)| io::Error::other(m))?;
+    let res = finish_intent_publish_post_link(&run_fd, commit_gate);
     let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+    Ok(res)
+}
 
-    let durable = if seams::disabled("intent_fsync") {
-        true
-    } else {
-        match fsync(&run_fd) {
-            Ok(()) => {
-                seams::fault("abort.intent_synced").map_err(|(m, _)| io::Error::other(m))?;
-                true
-            }
-            Err(_) => false,
-        }
-    };
-    drop(commit_gate);
-    seams::fault("abort.intent_written").map_err(|(m, _)| io::Error::other(m))?;
-    Ok(durable)
+/// Publish `<run_dir>/abort.intent` atomically under `commit.gate` (1s + §6.5(e)
+/// holder eviction + 1s, bounded by `budget_deadline`), recording caller principal
+/// kind in `by` when supplied (CONTRACTS.md §2.3, §5.3(2), §6.4 step 2).
+#[cfg(test)]
+pub fn publish_abort_intent_with_opts(
+    common: &Path,
+    run: &str,
+    cause: AbortCause,
+    by: Option<&str>,
+    budget_deadline: Option<Instant>,
+) -> io::Result<bool> {
+    let res = publish_abort_intent_with_opts_status(common, run, cause, by, budget_deadline)?;
+    if let Some(err) = res.post_publish_err {
+        return Err(io::Error::other(err));
+    }
+    Ok(res.durable)
 }
 
 /// Confirm `frozen 1` on `lookup` under `run.lock` before recording `run.aborted`
@@ -1316,7 +1339,14 @@ fn aborted_promotion_record(
 /// Returns `Ok(true)` if `run.aborted` was recorded (or already ended),
 /// `Ok(false)` if `frozen 1` could not be confirmed (caller MUST NOT treat the
 /// run as promoted).
-pub fn promote_intent_locked(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromoteIntentOutcome {
+    Promoted,
+    PromotedPendingFf(String),
+    FreezeTimeout,
+}
+
+pub fn promote_intent_locked_outcome(
     dir: &RunDir,
     run: &str,
     lock: &RunLock,
@@ -1324,22 +1354,18 @@ pub fn promote_intent_locked(
     principal: Principal,
     scope_lookup: &RunScopeLookup,
     deadline: Instant,
-) -> Result<bool, (String, u8)> {
+) -> Result<PromoteIntentOutcome, (String, u8)> {
     let common = dir.common();
     let pending = intent_pending_checked(dir, &read.ledger.records)
         .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?;
     if !pending {
-        return Ok(true);
+        return Ok(PromoteIntentOutcome::Promoted);
     }
-    if let Err(why) = crate::leader_ff::reconcile_pending_for_run(common, run, false) {
-        return Err((
-            format!("leader_ff rollback before promotion failed: {why}"),
-            1,
-        ));
-    }
+    let ff_err =
+        crate::leader_ff::reconcile_pending_for_run_until(common, run, false, Some(deadline)).err();
     let frozen_ok = confirm_frozen_for_abort(scope_lookup, common, run, deadline)?;
     if !frozen_ok {
-        return Ok(false);
+        return Ok(PromoteIntentOutcome::FreezeTimeout);
     }
     let cause = match read_abort_intent(common, run) {
         Ok(Some(intent)) => intent.cause,
@@ -1350,12 +1376,34 @@ pub fn promote_intent_locked(
     };
     let rec = aborted_promotion_record(run, principal, cause, kit_lacks_afdesk_cap(common));
     match dir.append_locked(lock, rec, read.ledger.tail_hash()) {
-        Ok(_seq) => Ok(true),
+        Ok(_seq) => Ok(match ff_err {
+            Some(why) => PromoteIntentOutcome::PromotedPendingFf(why),
+            None => PromoteIntentOutcome::Promoted,
+        }),
         Err(AppendError::Conflict) | Err(AppendError::AbortedIntent) => Err((
             "the ledger changed under the run lock during promotion".to_owned(),
             1,
         )),
         Err(AppendError::Io(e)) => Err((format!("cannot append promoted run.aborted: {e}"), 1)),
+        Err(AppendError::DurabilityPending(e)) => Err((
+            format!("cannot sync ledger directory after promoted run.aborted: {e}"),
+            1,
+        )),
+    }
+}
+
+pub fn promote_intent_locked(
+    dir: &RunDir,
+    run: &str,
+    lock: &RunLock,
+    read: &af_core::ledger::Read,
+    principal: Principal,
+    scope_lookup: &RunScopeLookup,
+    deadline: Instant,
+) -> Result<bool, (String, u8)> {
+    match promote_intent_locked_outcome(dir, run, lock, read, principal, scope_lookup, deadline)? {
+        PromoteIntentOutcome::Promoted | PromoteIntentOutcome::PromotedPendingFf(_) => Ok(true),
+        PromoteIntentOutcome::FreezeTimeout => Ok(false),
     }
 }
 
@@ -1398,7 +1446,7 @@ pub fn check_intent_under_lock(
         let scope_lookup = lookup_run_scope(common, run);
         let dl = Instant::now() + FREEZE_TIMEOUT;
         if read.error.is_some() {
-            let _ = crate::leader_ff::reconcile_pending_for_run(common, run, false);
+            let _ = crate::leader_ff::reconcile_pending_for_run_until(common, run, false, Some(dl));
             if confirm_frozen_for_abort(&scope_lookup, common, run, dl)? {
                 let _ = crate::lifecycle::seal_and_write_corrupt_aborted_marker(
                     common, run, dir, lock, &bytes, &read,
@@ -1672,40 +1720,6 @@ pub fn remove_run_verify_and_caches(
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
-    }
-}
-
-pub fn remove_stale_intent_tmps(common: &Path, run: &str) {
-    let Ok(run_fd) = open_run_dirfd(common, run) else {
-        return;
-    };
-    let Ok(dir_iter) = Dir::read_from(&run_fd) else {
-        return;
-    };
-    let mut to_remove: Vec<String> = Vec::new();
-    for entry in dir_iter.flatten() {
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        if let Some(inner) = name
-            .strip_prefix("abort.intent.")
-            .and_then(|s| s.strip_suffix(".tmp"))
-        {
-            let mut parts = inner.split('.');
-            let dead = match (
-                parts.next().and_then(|s| s.parse::<u32>().ok()),
-                parts.next().and_then(|s| s.parse::<u64>().ok()),
-            ) {
-                (Some(pid), Some(st)) => !still_running(pid, st),
-                _ => true,
-            };
-            if dead {
-                to_remove.push(name.to_owned());
-            }
-        }
-    }
-    for name in to_remove {
-        let _ = unlinkat(&run_fd, &name, AtFlags::empty());
     }
 }
 

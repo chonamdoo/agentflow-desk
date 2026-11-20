@@ -952,6 +952,173 @@ fn acquire_rearm_lock_in_dirfd(dir_fd: &OwnedFd, deadline: Instant) -> Result<Fi
     }
 }
 
+pub(crate) fn is_dead_owner_tmp(name: &str) -> bool {
+    let Some((_, rest)) = name
+        .starts_with('.')
+        .then(|| name.split_once(".owner.tmp-"))
+        .flatten()
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('-').collect();
+    match parts.as_slice() {
+        [pid_s, start_s, _n] => {
+            if let (Ok(pid), Ok(st)) = (pid_s.parse::<u32>(), start_s.parse::<u64>()) {
+                if st > 0 {
+                    !af_sandbox::still_running(pid, st)
+                } else {
+                    !pid_exists_fallback(pid)
+                }
+            } else {
+                false
+            }
+        }
+        [pid_s, _n] => pid_s
+            .parse::<u32>()
+            .is_ok_and(|pid| !pid_exists_fallback(pid)),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_dead_leader_ff_tmp(name: &str) -> bool {
+    let Some(mid) = name
+        .strip_prefix(".leader_ff.pending.")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = mid.split('.').collect();
+    match parts.as_slice() {
+        [pid_s, start_s, _seq] => {
+            if let (Ok(pid), Ok(st)) = (pid_s.parse::<u32>(), start_s.parse::<u64>()) {
+                if st > 0 {
+                    !af_sandbox::still_running(pid, st)
+                } else {
+                    !pid_exists_fallback(pid)
+                }
+            } else {
+                false
+            }
+        }
+        [pid_s] => pid_s
+            .parse::<u32>()
+            .is_ok_and(|pid| !pid_exists_fallback(pid)),
+        _ => false,
+    }
+}
+
+fn cleanup_owner_files_in_dirfd(
+    dir_fd: &OwnedFd,
+    names: &[String],
+    first_err: &mut Option<String>,
+) -> bool {
+    let mut removed_any = false;
+    for name in names {
+        if is_dead_owner_tmp(name) {
+            match unlinkat(dir_fd, name.as_str(), AtFlags::empty()) {
+                Ok(()) => removed_any = true,
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
+                }
+            }
+            continue;
+        }
+        if let Some(lock_name) = name.strip_suffix(".owner") {
+            let st_owner_before = match statat(dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("stat {name}: {e}"));
+                    continue;
+                }
+            };
+            if !FileType::from_raw_mode(st_owner_before.st_mode).is_file() {
+                continue;
+            }
+            let bytes = match read_regular_in_dirfd(dir_fd, name, 8192) {
+                Ok(b) => b,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("read {name}: {e}"));
+                    continue;
+                }
+            };
+            let owner_pid = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("pid").and_then(Value::as_u64))
+                .and_then(|p| u32::try_from(p).ok());
+
+            let confirmed_stale = match openat(
+                dir_fd,
+                lock_name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(lfd) => {
+                    let lfile = File::from(lfd);
+                    match lock_file_flock_holders_checked(&lfile) {
+                        Ok(holders) => match owner_pid {
+                            Some(pid) => !holders.contains(&pid),
+                            None => holders.is_empty(),
+                        },
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| format!("proc_locks:{name}:{e}"));
+                            false
+                        }
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => true,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("open {lock_name}: {e}"));
+                    false
+                }
+            };
+
+            if confirmed_stale
+                && let Ok(st_after) = statat(dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                && st_after.st_dev == st_owner_before.st_dev
+                && st_after.st_ino == st_owner_before.st_ino
+            {
+                match unlinkat(dir_fd, name.as_str(), AtFlags::empty()) {
+                    Ok(()) => removed_any = true,
+                    Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => {
+                        first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    removed_any
+}
+
+fn sweep_common_agent_flow_stale_owners(common: &Path) {
+    let dir_path = common.join("agent-flow");
+    let Ok(dir_fd) = rustix::fs::open(
+        &dir_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let Ok(mut dir) = Dir::read_from(&dir_fd) else {
+        return;
+    };
+    let mut names = Vec::new();
+    for entry in dir.by_ref().flatten() {
+        if let Ok(n) = entry.file_name().to_str()
+            && (n.ends_with(".owner") || n.contains(".owner.tmp-"))
+        {
+            names.push(n.to_owned());
+        }
+    }
+    drop(dir);
+    if !names.is_empty() {
+        let mut _err = None;
+        let _ = cleanup_owner_files_in_dirfd(&dir_fd, &names, &mut _err);
+    }
+}
+
 pub fn cleanup_stale_files_in_run_dir(
     common: &Path,
     rid: &str,
@@ -987,7 +1154,7 @@ pub fn cleanup_stale_files_in_run_dir(
     }
     drop(dir);
 
-    let mut removed_any = false;
+    let mut removed_any = cleanup_owner_files_in_dirfd(&dir_fd, &names, &mut first_err);
     for name in names {
         if name.starts_with("abort.intent.") && name.ends_with(".tmp") {
             if intent_tmp_owner_dead(&name) {
@@ -1001,99 +1168,12 @@ pub fn cleanup_stale_files_in_run_dir(
             }
             continue;
         }
-        if name.starts_with('.')
-            && let Some((_, rest)) = name.split_once(".owner.tmp-")
-        {
-            let parts: Vec<&str> = rest.split('-').collect();
-            let dead = match parts.as_slice() {
-                [pid_s, start_s, _n] => {
-                    if let (Ok(pid), Ok(st)) = (pid_s.parse::<u32>(), start_s.parse::<u64>()) {
-                        if st > 0 {
-                            !af_sandbox::still_running(pid, st)
-                        } else {
-                            !pid_exists_fallback(pid)
-                        }
-                    } else {
-                        false
-                    }
-                }
-                [pid_s, _n] => pid_s
-                    .parse::<u32>()
-                    .is_ok_and(|pid| !pid_exists_fallback(pid)),
-                _ => false,
-            };
-            if dead {
-                match unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
-                    Ok(()) => removed_any = true,
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(lock_name) = name.strip_suffix(".owner") {
-            let st_owner_before = match statat(&dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(st) => st,
-                Err(rustix::io::Errno::NOENT) => continue,
+        if is_dead_leader_ff_tmp(&name) {
+            match unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
+                Ok(()) => removed_any = true,
+                Err(rustix::io::Errno::NOENT) => {}
                 Err(e) => {
-                    first_err.get_or_insert_with(|| format!("stat {name}: {e}"));
-                    continue;
-                }
-            };
-            if !FileType::from_raw_mode(st_owner_before.st_mode).is_file() {
-                continue;
-            }
-            let bytes = match read_regular_in_dirfd(&dir_fd, &name, 8192) {
-                Ok(b) => b,
-                Err(e) => {
-                    first_err.get_or_insert_with(|| format!("read {name}: {e}"));
-                    continue;
-                }
-            };
-            let owner_pid = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|v| v.get("pid").and_then(Value::as_u64))
-                .and_then(|p| u32::try_from(p).ok());
-
-            let confirmed_stale = match openat(
-                &dir_fd,
-                lock_name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(lfd) => {
-                    let lfile = File::from(lfd);
-                    match lock_file_flock_holders_checked(&lfile) {
-                        Ok(holders) => match owner_pid {
-                            Some(pid) => !holders.contains(&pid),
-                            None => holders.is_empty(),
-                        },
-                        Err(e) => {
-                            first_err.get_or_insert_with(|| format!("proc_locks:{name}:{e}"));
-                            false
-                        }
-                    }
-                }
-                Err(rustix::io::Errno::NOENT) => true,
-                Err(e) => {
-                    first_err.get_or_insert_with(|| format!("open {lock_name}: {e}"));
-                    false
-                }
-            };
-
-            if confirmed_stale
-                && let Ok(st_after) = statat(&dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                && st_after.st_dev == st_owner_before.st_dev
-                && st_after.st_ino == st_owner_before.st_ino
-            {
-                match unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
-                    Ok(()) => removed_any = true,
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
-                    }
+                    first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
                 }
             }
             continue;
@@ -2121,9 +2201,12 @@ pub(crate) fn sweep_repo_until_with_request(
         .checked_sub(handover_reserve)
         .unwrap_or(sweep_deadline);
 
-    // 1. Tombstoned requests (leave time for request guard handover inside work_deadline).
+    // 1. Tombstoned requests & common agent-flow stale lock owners.
     let req_deadline = work_deadline.min(Instant::now() + total_rem / 2);
     sweep_tombstoned_requests_until(leader, common, req_deadline, exclude_request);
+    if Instant::now() < work_deadline {
+        sweep_common_agent_flow_stale_owners(common);
+    }
 
     if Instant::now() >= sweep_deadline {
         return;
@@ -2739,6 +2822,7 @@ pub(crate) fn finish_aborted_post_lock(
     dl: Instant,
     can_run_steps_3_to_7: bool,
     empty_ok: bool,
+    allow_stop_timer: bool,
     run_step8: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -2805,7 +2889,8 @@ pub(crate) fn finish_aborted_post_lock(
     }
 
     if run_step8 {
-        let stop_timer = pending_out.is_empty() && can_run_steps_3_to_7 && empty_ok;
+        let stop_timer =
+            allow_stop_timer && pending_out.is_empty() && can_run_steps_3_to_7 && empty_ok;
         run_step8_stale(common, rid, dl, stop_timer, done_out, pending_out);
     }
 }
@@ -2931,116 +3016,90 @@ fn reconcile_aborted(
     let mut intent_still_pending = false;
     let mut ledger_records: Vec<Record> = Vec::new();
 
-    match dir.ledger_not_regular() {
-        Ok(Some(unreadable_kind)) => {
-            if let Err(why) = crate::leader_ff::reconcile_pending_for_run(common, rid, false) {
-                push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
-                intent_still_pending = true;
-            } else if has_aborted_marker_locked {
-                promoted_or_ended = true;
-            } else if has_intent_locked {
-                let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
-                match scope::confirm_frozen_for_abort(&scope_lookup, common, rid, freeze_dl) {
-                    Ok(true) => {
-                        let ts = crate::now_rfc3339();
-                        let marker = json!({
-                            "run": rid,
-                            "ts": ts,
-                            "last_valid_hash": Value::Null,
-                            "valid_records": 0,
-                            "kind": "corrupt",
-                            "corrupt": true,
-                            "archive": Value::Null,
-                            "sealed": Value::Null,
-                            "unreadable": unreadable_kind,
-                        });
-                        if let Err(e) =
-                            dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
-                        {
-                            push_pending_item(pending_out, "promote", format!("aborted_json:{e}"));
-                            intent_still_pending = true;
-                        } else {
-                            promoted_or_ended = true;
-                            push_done_once(done_out, "promote");
-                            let _ = seams::fault("reconcile.promoted");
-                        }
-                    }
-                    Ok(false) => {
-                        push_pending_item(pending_out, "promote", "freeze_timeout");
-                        intent_still_pending = true;
-                    }
-                    Err((msg, _)) => {
-                        push_pending_item(pending_out, "promote", msg);
-                        intent_still_pending = true;
-                    }
-                }
-            } else {
-                push_pending_item(
-                    pending_out,
-                    "ledger_unreadable",
-                    format!("non_regular:{unreadable_kind}"),
-                );
+    if has_aborted_marker_locked {
+        if let Err(why) =
+            crate::leader_ff::reconcile_pending_for_run_until(common, rid, false, Some(dl))
+        {
+            push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
+        }
+        promoted_or_ended = true;
+        if let Ok(None) = dir.ledger_not_regular()
+            && let Ok(bytes) = dir.read_ledger()
+        {
+            let read = af_core::read(&bytes, rid);
+            if read.error.is_none() {
+                ledger_records = read.ledger.records;
             }
         }
-        Ok(None) => match dir.read_ledger() {
-            Ok(bytes) => {
-                if has_aborted_marker_locked {
-                    if let Err(why) =
-                        crate::leader_ff::reconcile_pending_for_run(common, rid, false)
-                    {
-                        push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
-                        intent_still_pending = true;
-                    } else {
-                        promoted_or_ended = true;
-                    }
-                    let read = af_core::read(&bytes, rid);
-                    if read.error.is_none() {
-                        ledger_records = read.ledger.records;
-                    }
-                } else if bytes.is_empty() {
-                    if let Err(why) =
-                        crate::leader_ff::reconcile_pending_for_run(common, rid, false)
-                    {
-                        push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
-                        intent_still_pending = true;
-                    } else if has_intent_locked {
-                        let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
-                        match scope::confirm_frozen_for_abort(&scope_lookup, common, rid, freeze_dl)
-                        {
-                            Ok(true) => {
-                                let read = af_core::read(&bytes, rid);
-                                if let Err(e) = lifecycle::seal_and_write_corrupt_aborted_marker(
-                                    common, rid, &dir, &lock, &bytes, &read,
-                                ) {
-                                    push_pending_item(pending_out, "promote", e);
-                                    intent_still_pending = true;
-                                } else {
-                                    promoted_or_ended = true;
-                                    push_done_once(done_out, "promote");
-                                    let _ = seams::fault("reconcile.promoted");
-                                }
-                            }
-                            Ok(false) => {
-                                push_pending_item(pending_out, "promote", "freeze_timeout");
+    } else {
+        match dir.ledger_not_regular() {
+            Ok(Some(unreadable_kind)) => {
+                if let Err(why) =
+                    crate::leader_ff::reconcile_pending_for_run_until(common, rid, false, Some(dl))
+                {
+                    push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
+                }
+                if has_intent_locked {
+                    let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
+                    match scope::confirm_frozen_for_abort(&scope_lookup, common, rid, freeze_dl) {
+                        Ok(true) => {
+                            let ts = crate::now_rfc3339();
+                            let marker = json!({
+                                "run": rid,
+                                "ts": ts,
+                                "last_valid_hash": Value::Null,
+                                "valid_records": 0,
+                                "kind": "corrupt",
+                                "corrupt": true,
+                                "archive": Value::Null,
+                                "sealed": Value::Null,
+                                "unreadable": unreadable_kind,
+                            });
+                            if let Err(e) =
+                                dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
+                            {
+                                push_pending_item(
+                                    pending_out,
+                                    "promote",
+                                    format!("aborted_json:{e}"),
+                                );
                                 intent_still_pending = true;
-                            }
-                            Err((msg, _)) => {
-                                push_pending_item(pending_out, "promote", msg);
-                                intent_still_pending = true;
+                            } else {
+                                promoted_or_ended = true;
+                                push_done_once(done_out, "promote");
+                                let _ = seams::fault("reconcile.promoted");
                             }
                         }
-                    } else {
-                        push_pending_item(pending_out, "ledger_unreadable", "empty_ledger");
+                        Ok(false) => {
+                            push_pending_item(pending_out, "promote", "freeze_timeout");
+                            intent_still_pending = true;
+                        }
+                        Err((msg, _)) => {
+                            push_pending_item(pending_out, "promote", msg);
+                            intent_still_pending = true;
+                        }
                     }
                 } else {
-                    let read = af_core::read(&bytes, rid);
-                    if read.error.is_some() {
-                        if let Err(why) =
-                            crate::leader_ff::reconcile_pending_for_run(common, rid, false)
-                        {
+                    push_pending_item(
+                        pending_out,
+                        "ledger_unreadable",
+                        format!("non_regular:{unreadable_kind}"),
+                    );
+                }
+            }
+            Ok(None) => match dir.read_ledger() {
+                Ok(bytes) => {
+                    if bytes.is_empty() || af_core::read(&bytes, rid).error.is_some() {
+                        let read = af_core::read(&bytes, rid);
+                        if let Err(why) = crate::leader_ff::reconcile_pending_for_run_until(
+                            common,
+                            rid,
+                            false,
+                            Some(dl),
+                        ) {
                             push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
-                            intent_still_pending = true;
-                        } else if has_intent_locked {
+                        }
+                        if has_intent_locked {
                             let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
                             match scope::confirm_frozen_for_abort(
                                 &scope_lookup,
@@ -3070,9 +3129,15 @@ fn reconcile_aborted(
                                 }
                             }
                         } else {
-                            push_pending_item(pending_out, "ledger_unreadable", "corrupt_ledger");
+                            let kind = if bytes.is_empty() {
+                                "empty_ledger"
+                            } else {
+                                "corrupt_ledger"
+                            };
+                            push_pending_item(pending_out, "ledger_unreadable", kind);
                         }
                     } else {
+                        let read = af_core::read(&bytes, rid);
                         let already_aborted = read
                             .ledger
                             .records
@@ -3085,18 +3150,19 @@ fn reconcile_aborted(
                             .any(|r| matches!(r.payload, Payload::RunDone(_)));
                         ledger_records = read.ledger.records.clone();
                         if already_aborted {
-                            if let Err(why) =
-                                crate::leader_ff::reconcile_pending_for_run(common, rid, false)
-                            {
+                            if let Err(why) = crate::leader_ff::reconcile_pending_for_run_until(
+                                common,
+                                rid,
+                                false,
+                                Some(dl),
+                            ) {
                                 push_pending_item(
                                     pending_out,
                                     "promote",
                                     format!("leader_ff:{why}"),
                                 );
-                                intent_still_pending = true;
-                            } else {
-                                promoted_or_ended = true;
                             }
+                            promoted_or_ended = true;
                         } else if already_done {
                             drop(lock);
                             let empty_set = BTreeSet::new();
@@ -3123,9 +3189,7 @@ fn reconcile_aborted(
                             let p =
                                 principal::of_run_scoped(Some(common), Some(rid), &ledger_records);
                             let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
-                            // Route promotion through canonical `scope::promote_intent_locked`
-                            // (preserves `kit/kit.json` `afdesk/1` compat + exact `abort.intent` cause, #185 M2, #184 B8)!
-                            match scope::promote_intent_locked(
+                            match scope::promote_intent_locked_outcome(
                                 &dir,
                                 rid,
                                 &lock,
@@ -3134,7 +3198,7 @@ fn reconcile_aborted(
                                 &scope_lookup,
                                 freeze_dl,
                             ) {
-                                Ok(true) => {
+                                Ok(scope::PromoteIntentOutcome::Promoted) => {
                                     promoted_or_ended = true;
                                     push_done_once(done_out, "promote");
                                     if let Err((msg, _)) = seams::fault("reconcile.promoted") {
@@ -3143,7 +3207,20 @@ fn reconcile_aborted(
                                         return;
                                     }
                                 }
-                                Ok(false) => {
+                                Ok(scope::PromoteIntentOutcome::PromotedPendingFf(why)) => {
+                                    promoted_or_ended = true;
+                                    push_pending_item(
+                                        pending_out,
+                                        "promote",
+                                        format!("leader_ff:{why}"),
+                                    );
+                                    if let Err((msg, _)) = seams::fault("reconcile.promoted") {
+                                        drop(lock);
+                                        push_pending_item(pending_out, "promote", msg);
+                                        return;
+                                    }
+                                }
+                                Ok(scope::PromoteIntentOutcome::FreezeTimeout) => {
                                     push_pending_item(pending_out, "promote", "freeze_timeout");
                                     intent_still_pending = true;
                                 }
@@ -3157,15 +3234,15 @@ fn reconcile_aborted(
                         }
                     }
                 }
-            }
+                Err(e) => {
+                    push_pending_item(pending_out, "ledger_unreadable", format!("io:{e}"));
+                    intent_still_pending = has_intent_locked;
+                }
+            },
             Err(e) => {
-                push_pending_item(pending_out, "ledger_unreadable", format!("io:{e}"));
+                push_pending_item(pending_out, "ledger_unreadable", format!("stat:{e}"));
                 intent_still_pending = has_intent_locked;
             }
-        },
-        Err(e) => {
-            push_pending_item(pending_out, "ledger_unreadable", format!("stat:{e}"));
-            intent_still_pending = has_intent_locked;
         }
     }
 
@@ -3204,7 +3281,7 @@ fn reconcile_aborted(
     if promoted_or_ended
         && empty_ok
         && !ledger_records.is_empty()
-        && let Err(e) = crate::review::end_budget_orphans(
+        && let Err(e) = crate::review::end_budget_orphans_until(
             &dir,
             common,
             &lock,
@@ -3212,6 +3289,7 @@ fn reconcile_aborted(
             rid,
             "abort",
             empty_ok,
+            Some(dl),
         )
     {
         budget_orphans_ok = false;
@@ -3234,6 +3312,7 @@ fn reconcile_aborted(
         dl,
         steps_3_to_7,
         empty_ok,
+        true,
         true,
         done_out,
         pending_out,
@@ -3409,7 +3488,10 @@ fn reconcile_done(
         }
         records = read.ledger.records;
     }
-    let _ = crate::leader_ff::reconcile_pending_for_run(common, rid, true);
+    if let Err(why) = crate::leader_ff::reconcile_pending_for_run_until(common, rid, true, Some(dl))
+    {
+        push_pending_item(pending_out, "stale_files", format!("leader_ff:{why}"));
+    }
     if has_intent {
         verify_abort_intent_durability(common, rid, pending_out);
     }
@@ -3791,9 +3873,11 @@ fn reconcile_live(
                         return "unknown";
                     }
                 }
-                if let Err(why) = crate::leader_ff::reconcile_pending_for_run(common, rid, false) {
+                if let Err(why) =
+                    crate::leader_ff::reconcile_pending_for_run_until(common, rid, false, Some(dl))
+                {
                     drop(lock);
-                    push_pending_item(pending_out, "leader_ff", why);
+                    push_pending_item(pending_out, "promote", why);
                     return "live";
                 }
                 records = read.ledger.records;

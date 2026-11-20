@@ -59,6 +59,11 @@ pub trait Ledger {
     }
     /// Release `commit.gate` held by [`begin_done_commit_gate`].
     fn end_done_commit_gate(&mut self) {}
+    /// Returns true if `run.done` is already present in the on-disk ledger under the run lock
+    /// (for example when `renameat` succeeded before a directory `fsync` failure).
+    fn run_done_committed(&mut self) -> bool {
+        false
+    }
 }
 
 fn rec(kind: &str, payload: Value, task: Option<&str>, attempt: Option<u64>) -> Map<String, Value> {
@@ -2013,7 +2018,7 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     Ok(v) => v,
                     Err(e) => {
                         if let Some(u) = undo {
-                            u.rollback(run);
+                            let _ = u.rollback(run);
                         }
                         return Err(e);
                     }
@@ -2021,7 +2026,7 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 if !gate_clear {
                     l.end_done_commit_gate();
                     if let Some(u) = undo {
-                        u.rollback(run);
+                        let _ = u.rollback(run);
                     }
                     return Err(l.promote_done_intent());
                 }
@@ -2042,11 +2047,16 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 })();
                 l.end_done_commit_gate();
                 if done_res.is_err() {
-                    if let Some(u) = undo {
-                        u.rollback(run);
+                    // If `run.done` already landed via `renameat` before dir-fsync failed
+                    // (`AppendError::DurabilityPending`), NEVER roll back `leader_ff` (#69 B1, #70 B2);
+                    // keep `leader_ff.pending` so recovery syncs dir and clears it cleanly.
+                    if !l.run_done_committed()
+                        && let Some(u) = undo
+                    {
+                        let _ = u.rollback(run);
                     }
                 } else {
-                    crate::leader_ff::clear_pending_in_run_dir(root);
+                    let _ = crate::leader_ff::clear_pending_in_run_dir(root);
                 }
                 done_res?;
                 break;

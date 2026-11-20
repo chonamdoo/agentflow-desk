@@ -398,17 +398,25 @@ pub fn lock_path(common: &Path, kind: Kind) -> PathBuf {
 
 fn append_all_inner(
     common: &Path,
+    pinned_dir: Option<&OwnedFd>,
     kind: Kind,
     entries: Vec<Map<String, J>>,
     expected: &str,
     current_digest: impl FnOnce(&Staging) -> R<String>,
     take_lock_timeout: Option<Duration>,
 ) -> Result<Vec<u64>, AppendError> {
-    let dir = open_dir(common)?;
+    let owned_dir;
+    let dir: &OwnedFd = match pinned_dir {
+        Some(d) => d,
+        None => {
+            owned_dir = open_dir(common)?;
+            &owned_dir
+        }
+    };
     let lock = match take_lock_timeout {
         Some(timeout) => {
             let lock = openat(
-                &dir,
+                dir,
                 kind.lock_name().as_str(),
                 OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_raw_mode(0o600),
@@ -420,7 +428,7 @@ fn append_all_inner(
     };
     let label = path(common, kind).display().to_string();
     let file_name = kind.file_name();
-    let staging = match read_regular(&dir, &file_name, &label).map_err(AppendError::Invalid)? {
+    let staging = match read_regular(dir, &file_name, &label).map_err(AppendError::Invalid)? {
         Some(bytes) => parse(kind, &bytes, &label).map_err(AppendError::Invalid)?,
         None => Staging::default(),
     };
@@ -444,7 +452,7 @@ fn append_all_inner(
     let mut bytes = af_core::ledger::canonical(&doc);
     bytes.push(b'\n');
     parse(kind, &bytes, &label).map_err(AppendError::Invalid)?;
-    write_at(&dir, &file_name, &bytes)?;
+    write_at(dir, &file_name, &bytes)?;
     drop(lock);
     Ok(seqs)
 }
@@ -459,11 +467,33 @@ pub fn append_all_timeout(
 ) -> Result<Vec<u64>, AppendError> {
     append_all_inner(
         common,
+        None,
         kind,
         entries,
         expected,
         current_digest,
         Some(timeout),
+    )
+}
+
+/// Append when the caller already holds `<kind>-staging.lock` (e.g. via `TimedLock` + `.owner`),
+/// operating strictly inside `dir` (the exact directory fd where the lock was acquired).
+pub fn append_all_prelocked_in(
+    dir: &OwnedFd,
+    common: &Path,
+    kind: Kind,
+    entries: Vec<Map<String, J>>,
+    expected: &str,
+    current_digest: impl FnOnce(&Staging) -> R<String>,
+) -> Result<Vec<u64>, AppendError> {
+    append_all_inner(
+        common,
+        Some(dir),
+        kind,
+        entries,
+        expected,
+        current_digest,
+        None,
     )
 }
 
@@ -475,7 +505,7 @@ pub fn append_all_prelocked(
     expected: &str,
     current_digest: impl FnOnce(&Staging) -> R<String>,
 ) -> Result<Vec<u64>, AppendError> {
-    append_all_inner(common, kind, entries, expected, current_digest, None)
+    append_all_inner(common, None, kind, entries, expected, current_digest, None)
 }
 
 /// The staging lock of `kind`, held by a caller that publishes the staging
@@ -501,6 +531,17 @@ impl Locked {
             None => Ok((None, Staging::default())),
         }
     }
+}
+
+/// Open `Locked` view using a duplicate of the caller's locked directory fd (`#69` M7).
+pub fn lock_prelocked_in(dir_fd: &OwnedFd, common: &Path, kind: Kind) -> io::Result<Locked> {
+    let dir = rustix::io::dup(dir_fd)?;
+    Ok(Locked {
+        dir,
+        _lock: None,
+        kind,
+        label: path(common, kind).display().to_string(),
+    })
 }
 
 /// Open `Locked` view when `<kind>-staging.lock` is already held by the caller.

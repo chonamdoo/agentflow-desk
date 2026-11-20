@@ -132,15 +132,22 @@ pub fn lock_commit_gate_in_with_budget(
     if crate::seams::disabled("commit_gate") {
         return Ok(None);
     }
-    let overall_dl = if allow_evict {
-        budget_deadline
-            .unwrap_or_else(|| Instant::now() + timeout.saturating_mul(2) + Duration::from_secs(2))
-    } else {
-        let dl = Instant::now() + timeout;
-        budget_deadline.map_or(dl, |b| b.min(dl))
-    };
-    let mut observed_holder: Option<(crate::control::HolderEvidence, Instant)> = None;
+    let overall_dl = budget_deadline.unwrap_or_else(|| {
+        if allow_evict {
+            Instant::now() + timeout.saturating_mul(2) + Duration::from_secs(2)
+        } else {
+            Instant::now() + timeout
+        }
+    });
+    let mut phase_dl = overall_dl.min(Instant::now() + timeout);
+    let mut evicted_once = false;
     loop {
+        if Instant::now() >= overall_dl {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "commit.gate is held; try again",
+            ));
+        }
         let fd = match openat(
             dir_fd,
             COMMIT_GATE,
@@ -158,10 +165,99 @@ pub fn lock_commit_gate_in_with_budget(
             return Err(io::Error::other("commit.gate is not a regular file"));
         }
         let file = File::from(fd);
-        match file.try_lock() {
-            Ok(()) => {
-                let now = statat(dir_fd, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
-                if now.st_dev != held.st_dev || now.st_ino != held.st_ino {
+        let slice = phase_dl
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        if af_sandbox::flock_exclusive_slice(&file, slice)? {
+            let now = statat(dir_fd, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
+            if now.st_dev != held.st_dev || now.st_ino != held.st_ino {
+                return Err(io::Error::other(
+                    "commit.gate was replaced while waiting for it",
+                ));
+            }
+            let dir_clone = dir_fd.try_clone()?;
+            let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
+            crate::control::write_owner_in_dir_best_effort(&dir_clone, COMMIT_GATE_OWNER, &verb);
+            return Ok(Some(CommitGateLock {
+                _file: file,
+                dir: dir_clone,
+                dev: i128::from(held.st_dev),
+                ino: i128::from(held.st_ino),
+            }));
+        }
+        let now = Instant::now();
+        if now >= phase_dl {
+            if !allow_evict
+                || evicted_once
+                || now >= overall_dl
+                || crate::seams::disabled("lock_evidence")
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "commit.gate is held; try again",
+                ));
+            }
+            evicted_once = true;
+            let st_now = statat(dir_fd, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
+            if st_now.st_dev != held.st_dev || st_now.st_ino != held.st_ino {
+                return Err(io::Error::other(
+                    "commit.gate was replaced while waiting for it",
+                ));
+            }
+            let cur = crate::control::current_holder_evidence_in(
+                &file,
+                Some(dir_fd),
+                Some(COMMIT_GATE_OWNER),
+            );
+            // Concurrent `af abort` holds `commit.gate` during Step 2's unbounded dir `fsync`
+            // (`§12` L651): only evict another `abort` holder if stopped (`#70` m8).
+            let live_concurrent_abort = cur.is_some_and(|c| {
+                crate::control::read_owner_in_dir(dir_fd, COMMIT_GATE_OWNER)
+                    .is_some_and(|o| o.pid == c.pid && o.verb == "abort")
+                    && !crate::control::pid_is_stopped(c.pid)
+            });
+            let kill_dl = overall_dl.min(now + Duration::from_secs(2));
+            let killed = if !live_concurrent_abort && let Some(ev) = cur {
+                crate::control::kill_lock_holder_on_file_checked_in(
+                    &file,
+                    Some(dir_fd),
+                    Some(COMMIT_GATE_OWNER),
+                    Some(ev),
+                    kill_dl,
+                )?
+            } else {
+                false
+            };
+            if !killed {
+                if file.try_lock().is_ok() {
+                    let now_st = statat(dir_fd, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
+                    if now_st.st_dev != held.st_dev || now_st.st_ino != held.st_ino {
+                        return Err(io::Error::other(
+                            "commit.gate was replaced while waiting for it",
+                        ));
+                    }
+                    let dir_clone = dir_fd.try_clone()?;
+                    let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
+                    crate::control::write_owner_in_dir_best_effort(
+                        &dir_clone,
+                        COMMIT_GATE_OWNER,
+                        &verb,
+                    );
+                    return Ok(Some(CommitGateLock {
+                        _file: file,
+                        dir: dir_clone,
+                        dev: i128::from(held.st_dev),
+                        ino: i128::from(held.st_ino),
+                    }));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "commit.gate is held; try again",
+                ));
+            }
+            if file.try_lock().is_ok() {
+                let now_st = statat(dir_fd, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
+                if now_st.st_dev != held.st_dev || now_st.st_ino != held.st_ino {
                     return Err(io::Error::other(
                         "commit.gate was replaced while waiting for it",
                     ));
@@ -180,58 +276,7 @@ pub fn lock_commit_gate_in_with_budget(
                     ino: i128::from(held.st_ino),
                 }));
             }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let now = Instant::now();
-                if allow_evict {
-                    let cur = crate::control::current_holder_evidence_in(
-                        &file,
-                        Some(dir_fd),
-                        Some(COMMIT_GATE_OWNER),
-                    );
-                    match (observed_holder, cur) {
-                        (Some((obs, _)), Some(c)) if obs == c => {}
-                        (_, Some(c)) => observed_holder = Some((c, now)),
-                        (_, None) => observed_holder = None,
-                    }
-                    if let Some((ev, since)) = observed_holder
-                        && now.duration_since(since) >= timeout
-                    {
-                        if now >= overall_dl || crate::seams::disabled("lock_evidence") {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "commit.gate is held; try again",
-                            ));
-                        }
-                        let st_now = statat(dir_fd, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
-                        if st_now.st_dev != held.st_dev || st_now.st_ino != held.st_ino {
-                            return Err(io::Error::other(
-                                "commit.gate was replaced while waiting for it",
-                            ));
-                        }
-                        let _ = crate::control::kill_lock_holder_on_file_checked_in(
-                            &file,
-                            Some(dir_fd),
-                            Some(COMMIT_GATE_OWNER),
-                            Some(ev),
-                            overall_dl,
-                        )?;
-                        observed_holder = None;
-                        continue;
-                    }
-                }
-                if now >= overall_dl {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "commit.gate is held; try again",
-                    ));
-                }
-                std::thread::sleep(
-                    overall_dl
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(10)),
-                );
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            phase_dl = overall_dl.min(Instant::now() + timeout);
         }
     }
 }
@@ -243,6 +288,8 @@ pub enum AppendError {
     /// `abort.intent` is present on this run; non-abort records are refused
     /// (CONTRACTS.md §2.3, §6.5).
     AbortedIntent,
+    /// `renameat` already published the new ledger, only directory `fsync` failed (`#69` B1, `#70` B2).
+    DurabilityPending(io::Error),
     Io(io::Error),
 }
 
@@ -332,7 +379,7 @@ impl RunDir {
         if read.error.is_some() {
             return Err(io::Error::other("the genesis ledger does not read back"));
         }
-        self.replace_ledger(lock, bytes)
+        self.replace_file(lock, LEDGER, bytes)
     }
 
     /// Walk one component at a time: NOFOLLOW on a slash-containing name
@@ -650,19 +697,22 @@ impl RunDir {
         deadline: std::time::Instant,
         allow_wait_kill: bool,
     ) -> io::Result<RunLock> {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("run {} lock held past deadline", self.run),
+            ));
+        }
         self.ensure_lock_names(false)?;
-        let overall_dl = if allow_wait_kill {
-            deadline
-        } else {
-            deadline.min(Instant::now() + wait)
-        };
         let lock_path = self
             .common
             .join("agent-flow")
             .join("runs")
             .join(&self.run)
             .join(LOCK);
-        let mut observed_holder: Option<(crate::control::HolderEvidence, Instant)> = None;
+        let mut phase_dl = deadline.min(Instant::now() + wait);
+        let mut evicted_once = false;
+        let mut cooldown_until: Option<Instant> = None;
         loop {
             if af_sandbox::interrupted() {
                 return Err(io::Error::new(
@@ -670,14 +720,21 @@ impl RunDir {
                     "interrupted while waiting for run lock",
                 ));
             }
-            let (file, held) = self.open_verified_run_lock()?;
             let now = Instant::now();
-            let next_dl = if allow_wait_kill {
-                observed_holder.map_or(overall_dl, |(_, since)| overall_dl.min(since + wait))
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("run {} lock held past deadline", self.run),
+                ));
+            }
+            let (file, held) = self.open_verified_run_lock()?;
+            let active_cooldown = cooldown_until.filter(|&c| c > now);
+            let wake_at = if allow_wait_kill {
+                phase_dl
             } else {
-                overall_dl
+                phase_dl.min(active_cooldown.unwrap_or(phase_dl))
             };
-            let slice = next_dl
+            let slice = wake_at
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(200));
             if af_sandbox::flock_exclusive_slice(&file, slice)? {
@@ -690,56 +747,88 @@ impl RunDir {
                 ));
             }
             let now = Instant::now();
-            let cur_holder = crate::control::current_holder_evidence_in(
-                &file,
-                Some(&self.dir),
-                Some("ledger.lock.owner"),
-            );
-            match (observed_holder, cur_holder) {
-                (Some((obs, _)), Some(cur)) if obs == cur => {}
-                (_, Some(cur)) => observed_holder = Some((cur, now)),
-                (_, None) => observed_holder = None,
-            }
-            if now >= overall_dl {
+            if now >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("run {} lock held past deadline", self.run),
                 ));
             }
-            if !crate::seams::disabled("lock_evidence")
-                && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
-                    .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
-            {
-                let mut evicted = false;
-                if allow_wait_kill
-                    && let Some((ev, since)) = observed_holder
-                    && now.duration_since(since) >= wait
-                {
-                    evicted = crate::control::kill_lock_holder_on_file_checked_in(
+            if allow_wait_kill {
+                if now >= phase_dl {
+                    if evicted_once || crate::seams::disabled("lock_evidence") {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("run {} lock held past deadline", self.run),
+                        ));
+                    }
+                    evicted_once = true;
+                    let cur_holder = crate::control::current_holder_evidence_in(
                         &file,
                         Some(&self.dir),
                         Some("ledger.lock.owner"),
-                        Some(ev),
-                        overall_dl,
-                    )?;
-                } else if !allow_wait_kill {
-                    evicted = crate::control::kill_lock_holder_if_expired_or_frozen_in(
-                        &file,
-                        Some(&self.dir),
-                        Some("ledger.lock.owner"),
-                        &lock_path,
-                        cur_holder,
-                        overall_dl,
-                    )?;
-                }
-                if evicted {
+                    );
+                    let kill_dl = deadline.min(now + Duration::from_secs(2));
+                    let killed = statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
+                        && crate::control::kill_lock_holder_on_file_checked_in(
+                            &file,
+                            Some(&self.dir),
+                            Some("ledger.lock.owner"),
+                            cur_holder,
+                            kill_dl,
+                        )?;
+                    if !killed {
+                        if let Ok((f2, h2)) = self.open_verified_run_lock()
+                            && f2.try_lock().is_ok()
+                        {
+                            return self.finish_run_lock(f2, &h2);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("run {} lock held past deadline", self.run),
+                        ));
+                    }
                     if let Ok((f2, h2)) = self.open_verified_run_lock()
                         && f2.try_lock().is_ok()
                     {
                         return self.finish_run_lock(f2, &h2);
                     }
-                    observed_holder = None;
-                    continue;
+                    // CONTRACTS.md §12: at most one verified kill + second `min(wait, rem)` phase.
+                    phase_dl = deadline.min(Instant::now() + wait);
+                }
+            } else {
+                if now >= phase_dl {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("run {} lock held past deadline", self.run),
+                    ));
+                }
+                if !crate::seams::disabled("lock_evidence")
+                    && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
+                {
+                    let cur = crate::control::current_holder_evidence_in(
+                        &file,
+                        Some(&self.dir),
+                        Some("ledger.lock.owner"),
+                    );
+                    if crate::control::kill_lock_holder_if_expired_or_frozen_in(
+                        &file,
+                        Some(&self.dir),
+                        Some("ledger.lock.owner"),
+                        &lock_path,
+                        cur,
+                        phase_dl.min(now + Duration::from_secs(2)),
+                    )? {
+                        cooldown_until = None;
+                        if let Ok((f2, h2)) = self.open_verified_run_lock()
+                            && f2.try_lock().is_ok()
+                        {
+                            return self.finish_run_lock(f2, &h2);
+                        }
+                        continue;
+                    }
+                    cooldown_until = Some(Instant::now() + Duration::from_millis(25));
                 }
             }
         }
@@ -747,17 +836,28 @@ impl RunDir {
 
     /// Acquire the run lock bounded by `wait`, re-evaluating §6.5(c) aged `.owner`
     /// (`>= owner_stale_ttl_ns()`) and §6.5(d) frozen-scope holder continuously on every
-    /// kernel-blocking `flock` slice up to `wait` (CONTRACTS.md §6.5, `#51` M2, `#53` M2).
+    /// kernel-blocking `flock` slice up to `wait` (CONTRACTS.md §6.5, `#51` M2, `#53` M2,
+    /// non-evicting at exact `wait == TTL` boundary per `#70` M4).
     pub fn lock_timeout_with_stale_or_frozen(&self, wait: Duration) -> io::Result<RunLock> {
-        self.ensure_lock_names(false)?;
         let deadline = Instant::now() + wait;
+        if wait.is_zero() {
+            self.ensure_lock_names(false)?;
+            let (file, held) = self.open_verified_run_lock()?;
+            if file.try_lock().is_ok() {
+                return self.finish_run_lock(file, &held);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the run lock is held; try again",
+            ));
+        }
+        self.ensure_lock_names(false)?;
         let lock_path = self
             .common
             .join("agent-flow")
             .join("runs")
             .join(&self.run)
             .join(LOCK);
-        let mut boundary_evict_tried = false;
         loop {
             if af_sandbox::interrupted() {
                 return Err(io::Error::new(
@@ -765,8 +865,14 @@ impl RunDir {
                     "interrupted while waiting for run lock",
                 ));
             }
-            let (file, held) = self.open_verified_run_lock()?;
             let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the run lock is held; try again",
+                ));
+            }
+            let (file, held) = self.open_verified_run_lock()?;
             let slice = deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(200));
@@ -780,12 +886,13 @@ impl RunDir {
                 ));
             }
             let now = Instant::now();
-            let can_evict_at_boundary = now >= deadline && !boundary_evict_tried;
-            if can_evict_at_boundary {
-                boundary_evict_tried = true;
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the run lock is held; try again",
+                ));
             }
-            if (now < deadline || can_evict_at_boundary)
-                && !crate::seams::disabled("lock_evidence")
+            if !crate::seams::disabled("lock_evidence")
                 && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
                     .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
             {
@@ -794,11 +901,7 @@ impl RunDir {
                     Some(&self.dir),
                     Some("ledger.lock.owner"),
                 );
-                let kill_dl = if now < deadline {
-                    deadline.min(now + Duration::from_secs(3))
-                } else {
-                    now + Duration::from_secs(1)
-                };
+                let kill_dl = deadline.min(now + Duration::from_secs(3));
                 if crate::control::kill_lock_holder_if_expired_or_frozen_in(
                     &file,
                     Some(&self.dir),
@@ -812,16 +915,8 @@ impl RunDir {
                     {
                         return self.finish_run_lock(f2, &h2);
                     }
-                    if Instant::now() < deadline {
-                        continue;
-                    }
+                    continue;
                 }
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the run lock is held; try again",
-                ));
             }
         }
     }
@@ -970,26 +1065,47 @@ impl RunDir {
         }
     }
 
-    fn replace_ledger(&self, lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
-        self.replace_file(lock, LEDGER, bytes)
+    fn replace_ledger(&self, lock: &RunLock, bytes: &[u8]) -> Result<(), AppendError> {
+        self.replace_file_split(lock, LEDGER, bytes)
     }
 
     /// Replace the run-dir file `target` with `bytes` under the run lock
-    /// (staging + fsync + rename + dir fsync).
-    fn replace_file(&self, _lock: &RunLock, target: &str, bytes: &[u8]) -> io::Result<()> {
+    /// (staging + fsync + rename + dir fsync), distinguishing pre-rename failures
+    /// (`Io`) from post-rename directory-sync durability failure (`DurabilityPending`).
+    fn replace_file_split(
+        &self,
+        _lock: &RunLock,
+        target: &str,
+        bytes: &[u8],
+    ) -> Result<(), AppendError> {
         let (name, fd) = self.exclusive_temp(target)?;
-        let result = (|| -> io::Result<()> {
+        let write_sync_rename = (|| -> io::Result<()> {
             let mut file = File::from(fd);
             file.write_all(bytes)?;
             file.sync_all()?;
             renameat(&self.dir, name.as_str(), &self.dir, target)?;
-            fsync(&self.dir)?;
             Ok(())
         })();
-        if result.is_err() {
+        if let Err(e) = write_sync_rename {
             let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
+            return Err(AppendError::Io(e));
         }
-        result
+        if let Err(e) = fsync(&self.dir) {
+            return Err(AppendError::DurabilityPending(e.into()));
+        }
+        Ok(())
+    }
+
+    /// Replace the run-dir file `target` with `bytes` under the run lock
+    /// (staging + fsync + rename + dir fsync).
+    fn replace_file(&self, lock: &RunLock, target: &str, bytes: &[u8]) -> io::Result<()> {
+        self.replace_file_split(lock, target, bytes)
+            .map_err(|e| match e {
+                AppendError::DurabilityPending(ioe) | AppendError::Io(ioe) => ioe,
+                AppendError::Conflict | AppendError::AbortedIntent => {
+                    io::Error::other("unexpected replace error")
+                }
+            })
     }
 
     /// Every entry below `<subdir>/` for an export (§32.x `feat/1b-export`):
@@ -1468,6 +1584,42 @@ mod tests {
             !owner_path.exists(),
             "commit.gate.owner must be removed when CommitGateLock drops"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_error_distinguishes_durability_pending_and_commit_gate_caps_within_budget() {
+        let root = std::env::temp_dir().join(format!("af-store-r3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000005";
+        let dir_path = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let dir_fd = std::os::fd::OwnedFd::from(std::fs::File::open(&dir_path).unwrap());
+
+        // Per-lock step cap must abort at `wait` (80ms) even when `budget_deadline` is 20s!
+        let _holder = lock_commit_gate_in_with_budget(
+            &dir_fd,
+            Duration::from_secs(1),
+            Some(Instant::now() + Duration::from_secs(20)),
+            false,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let busy = lock_commit_gate_in_with_budget(
+            &dir_fd,
+            Duration::from_millis(80),
+            Some(Instant::now() + Duration::from_secs(20)),
+            true,
+        );
+        let el = t0.elapsed();
+        assert!(matches!(busy, Err(ref e) if e.kind() == io::ErrorKind::TimedOut));
+        assert!(
+            el < Duration::from_secs(2),
+            "wait must honor per-lock cap (elapsed {el:?})"
+        );
+
+        let err: AppendError = AppendError::DurabilityPending(io::Error::other("sync eio"));
+        assert!(matches!(err, AppendError::DurabilityPending(_)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

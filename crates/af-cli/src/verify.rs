@@ -534,7 +534,7 @@ fn append_held_inner(
                     1,
                 ));
             }
-            Err(AppendError::Io(e)) => {
+            Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
                 if e.kind() == std::io::ErrorKind::TimedOut {
                     return Err((format!("busy: {e}"), 3));
                 }

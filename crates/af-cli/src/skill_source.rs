@@ -783,20 +783,29 @@ fn ref_name(r: &str) -> String {
 
 /// Hold the cache lock of `repo` for `f` (concurrent fetches from several
 /// repositories of one user serialize per URL).
+const CACHE_BUSY_PREFIX: &str = "busy: ";
+
+fn cache_busy_err(why: &str) -> Option<(String, u8)> {
+    why.starts_with(CACHE_BUSY_PREFIX)
+        .then(|| (why.to_owned(), 3))
+}
+
 fn locked<T>(repo: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let path = repo.with_extension("lock");
     let deadline =
         std::time::Instant::now() + crate::seams::lock_deadline(std::time::Duration::from_secs(60));
-    let _lock = crate::control::TimedLock::acquire_until(
+    let lock = crate::control::TimedLock::acquire_until(
         &path,
         "skill-source",
         deadline,
         crate::control::HolderKillPolicy::AfterOwnerAge,
     )
     .map_err(|e| match e {
-        crate::control::LockError::Busy(m) => format!("busy: {m}"),
+        crate::control::LockError::Busy(m) => format!("{CACHE_BUSY_PREFIX}{m}"),
         crate::control::LockError::Io(ioe) => format!("{}: {ioe}", path.display()),
     })?;
+    lock.verify_lock_inode()
+        .map_err(|ioe| format!("{}: {ioe}", path.display()))?;
     f()
 }
 
@@ -901,6 +910,11 @@ fn fetch_commit(
         )
         .map(drop)
     });
+    if let Err(ref e) = by_id
+        && e.starts_with(CACHE_BUSY_PREFIX)
+    {
+        return Err(e.clone());
+    }
     if has_commit(tools, &repo, commit) {
         return Ok(());
     }
@@ -1687,20 +1701,24 @@ impl<'a> Job<'a> {
         }
         // The staging lock: an `attach` meanwhile waits and then sees the new
         // team.yaml in its CAS (the same order `af skill apply` keeps).
-        let _stag_dl = std::time::Instant::now()
+        let stag_dl = std::time::Instant::now()
             + crate::seams::lock_deadline(std::time::Duration::from_secs(60));
-        let _staging_timed = crate::control::TimedLock::acquire_until(
+        let staging_timed = crate::control::TimedLock::acquire_until(
             &staging::lock_path(&h.common, StagingKind::Skills),
             "skill-staging",
-            _stag_dl,
+            stag_dl,
             crate::control::HolderKillPolicy::AfterOwnerAge,
         )
         .map_err(|e| match e {
             crate::control::LockError::Busy(m) => (format!("busy: skill: staging lock: {m}"), 3),
             crate::control::LockError::Io(ioe) => (format!("skill: staging lock: {ioe}"), 1),
         })?;
-        let _staging = staging::lock_prelocked(&h.common, StagingKind::Skills)
-            .map_err(|e| (format!("skill: staging lock: {e}"), 1))?;
+        staging_timed
+            .verify_lock_inode()
+            .map_err(|ioe| (format!("skill: staging lock: {ioe}"), 1))?;
+        let _staging =
+            staging::lock_prelocked_in(staging_timed.dir_fd(), &h.common, StagingKind::Skills)
+                .map_err(|e| (format!("skill: staging lock: {e}"), 1))?;
         let mut fields = Map::new();
         fields.insert(
             "warnings".into(),
@@ -1816,6 +1834,9 @@ fn source_add(verb: &Verb) -> Outcome {
             Ok(())
         })();
         if let Err(why) = result {
+            if let Some(busy) = cache_busy_err(&why) {
+                return Err(busy);
+            }
             w.errors.push(finding("fetch", why));
         }
     }
@@ -2168,6 +2189,9 @@ fn add_from(verb: &Verb) -> Outcome {
             // A source that cannot be read is said once, whatever the
             // number of its subjects.
             Err(why) => {
+                if let Some(busy) = cache_busy_err(why) {
+                    return Err(busy);
+                }
                 let f = finding("fetch", why.clone());
                 if !w.errors.contains(&f) {
                     w.errors.push(f);
@@ -2261,7 +2285,12 @@ fn sync(refresh: bool, dry_run: bool) -> Outcome {
             pin.commit.as_deref(),
             !dry_run,
         ) {
-            Err(why) => w.errors.push(finding("fetch", why)),
+            Err(why) => {
+                if let Some(busy) = cache_busy_err(&why) {
+                    return Err(busy);
+                }
+                w.errors.push(finding("fetch", why));
+            }
             Ok((tree, fetched)) => {
                 w.fetched.extend(fetched);
                 let got = ss::tree_digest(&tree);
@@ -2294,13 +2323,9 @@ fn sync(refresh: bool, dry_run: bool) -> Outcome {
         }
     }
     if refresh && !dry_run && w.errors.is_empty() {
-        w.warnings.extend(refresh_findings(
-            &tools,
-            cache.as_deref(),
-            &r.h.leader,
-            &decls,
-            true,
-        ));
+        let refreshed = refresh_findings_inner(&tools, cache.as_deref(), &r.h.leader, &decls, true)
+            .map_err(|why| cache_busy_err(&why).unwrap_or((why, 1)))?;
+        w.warnings.extend(refreshed);
     } else if refresh && dry_run {
         w.warnings.push(finding(
             "W-S5",
@@ -2322,6 +2347,16 @@ pub(crate) fn refresh_findings(
     decls: &Decls,
     fetch: bool,
 ) -> Vec<Finding> {
+    refresh_findings_inner(tools, cache, leader, decls, fetch).unwrap_or_default()
+}
+
+fn refresh_findings_inner(
+    tools: &Tools,
+    cache: Option<&Path>,
+    leader: &Path,
+    decls: &Decls,
+    fetch: bool,
+) -> Result<Vec<Finding>, String> {
     let mut out = Vec::new();
     let all = pins(decls);
     for src in sources(decls) {
@@ -2359,10 +2394,15 @@ pub(crate) fn refresh_findings(
                         "W-S5",
                         format!("source {:?}: {r} is not at {} any more", src.id, src.url),
                     )),
-                    Err(why) => out.push(finding(
-                        "fetch",
-                        format!("source {:?}: could not be refreshed: {why}", src.id),
-                    )),
+                    Err(why) => {
+                        if fetch && why.starts_with(CACHE_BUSY_PREFIX) {
+                            return Err(why);
+                        }
+                        out.push(finding(
+                            "fetch",
+                            format!("source {:?}: could not be refreshed: {why}", src.id),
+                        ));
+                    }
                 }
             }
             "tarball" => match download(tools, &src.url) {
@@ -2389,7 +2429,7 @@ pub(crate) fn refresh_findings(
             _ => out.extend(path_drift(leader, &src, &mine)),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Path-source pins whose directory no longer has the pinned digest.
@@ -2591,6 +2631,9 @@ fn update(name: Option<&str>, to: Option<&str>, dry_run: bool) -> Outcome {
             Ok(())
         })();
         if let Err(why) = result {
+            if let Some(busy) = cache_busy_err(&why) {
+                return Err(busy);
+            }
             w.errors.push(finding("fetch", why));
         }
     }
@@ -2957,5 +3000,11 @@ mod tests {
             path_base(Path::new("/w/repo"), "../shared/skills"),
             PathBuf::from("/w/shared/skills")
         );
+    }
+
+    #[test]
+    fn cache_busy_prefix_maps_to_exit_code_3() {
+        assert_eq!(cache_busy_err("busy: lock held").map(|(_, c)| c), Some(3));
+        assert_eq!(cache_busy_err("network timeout"), None);
     }
 }

@@ -674,7 +674,31 @@ pub enum HolderKillPolicy {
 pub struct TimedLock {
     _file: File,
     dir_fd: OwnedFd,
+    lock_name: String,
+    anchor_name: String,
     owner_name: String,
+    held_dev: u64,
+    held_ino: u64,
+}
+
+impl TimedLock {
+    /// Directory fd pinned at acquisition time (`#69` M7).
+    pub fn dir_fd(&self) -> &OwnedFd {
+        &self.dir_fd
+    }
+
+    /// Re-verify that both `<lock>` and `<lock>.anchor` still refer to the inode locked (`#69` M7).
+    pub fn verify_lock_inode(&self) -> io::Result<()> {
+        let same = |name: &str| {
+            statat(&self.dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|now| now.st_dev == self.held_dev && now.st_ino == self.held_ino)
+        };
+        if same(&self.lock_name) && same(&self.anchor_name) {
+            Ok(())
+        } else {
+            Err(lock_replaced(&self.lock_name, "was replaced while held"))
+        }
+    }
 }
 
 impl Drop for TimedLock {
@@ -711,7 +735,7 @@ pub fn boottime_ns() -> u64 {
 }
 
 /// FIFO-safe, non-blocking, symlink-refusing read of a JSON `LockOwner` inside `dir_fd` (#114 #7).
-fn read_owner_in_dir(dir_fd: &OwnedFd, owner_name: &str) -> Option<LockOwner> {
+pub(crate) fn read_owner_in_dir(dir_fd: &OwnedFd, owner_name: &str) -> Option<LockOwner> {
     let fd = openat(
         dir_fd,
         owner_name,
@@ -941,6 +965,11 @@ impl OwnerRef<'_> {
 /// - If `expected_holder` is `None` and the Step 4 `/proc/locks` re-check sees a different
 ///   live holder, loops back to Step 1 (`fstat`) cleanly within `deadline`.
 /// - If `frozen_lock_path` is `Some`, requires `pid_in_frozen_scope` in both Step 2 & Step 4.
+#[cfg(any(target_os = "linux", test))]
+fn step4_owner_changed(expected_since_ns: Option<u64>, recheck_since: Option<u64>) -> bool {
+    expected_since_ns.is_some_and(|exp_s| recheck_since != Some(exp_s))
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn kill_lock_holder(
@@ -973,6 +1002,9 @@ fn kill_lock_holder(
         let live_start_time = af_sandbox::supervise::start_time_of(pid_raw);
         let owner = owner_ref.and_then(OwnerRef::read);
         let live_since_ns = verified_owner_since_ns(owner.as_ref(), pid_raw, live_start_time);
+        let expected_since_ns = expected_holder
+            .and_then(|exp| exp.owner_since_ns)
+            .or(live_since_ns);
         if let Some(exp) = expected_holder {
             if pid_raw != exp.pid || live_start_time.is_none() {
                 return Ok(false);
@@ -982,10 +1014,7 @@ fn kill_lock_holder(
             {
                 return Ok(false);
             }
-            if let Some(exp_since) = exp.owner_since_ns
-                && let Some(cur_since) = live_since_ns
-                && cur_since != exp_since
-            {
+            if exp.owner_since_ns.is_some() && live_since_ns != exp.owner_since_ns {
                 return Ok(false);
             }
         }
@@ -1028,9 +1057,44 @@ fn kill_lock_holder(
         if let Err((msg, _)) = crate::seams::fault("holder.pidfd_opened") {
             return Err(LockError::Io(io::Error::other(msg)));
         }
-        // Step 4: re-verify deadline, `/proc/locks` holder PID, start_time, verified
-        // `.owner` acquisition stamp, frozen scope, and guard invalidity right before SIGKILL.
+        // Step 4: re-verify deadline, lock name/anchor inode, `/proc/locks` holder PID,
+        // `start_time`, verified `.owner` acquisition stamp (`Some -> None` included!),
+        // frozen scope, and guard invalidity right before SIGKILL (`#69` B4, `#70` M3).
         if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        let lock_still_pinned = match owner_ref {
+            Some(OwnerRef::DirFd(dir_fd, owner_name)) => {
+                let Some(lock_name) = owner_name.strip_suffix(".owner") else {
+                    return Ok(false);
+                };
+                let anchor_name = format!("{lock_name}.anchor");
+                let same_fd_inode = |name: &str| {
+                    statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|now| now.st_dev == st.st_dev && now.st_ino == st.st_ino)
+                };
+                same_fd_inode(lock_name)
+                    && (statat(dir_fd, anchor_name.as_str(), AtFlags::SYMLINK_NOFOLLOW).err()
+                        == Some(rustix::io::Errno::NOENT)
+                        || same_fd_inode(&anchor_name))
+            }
+            Some(OwnerRef::Path(lp)) => {
+                let mut anchor = lp.as_os_str().to_os_string();
+                anchor.push(".anchor");
+                let anchor_p = PathBuf::from(anchor);
+                let same_path_inode = |p: &Path| {
+                    fs::symlink_metadata(p).is_ok_and(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        m.dev() == st.st_dev && m.ino() == st.st_ino
+                    })
+                };
+                same_path_inode(lp)
+                    && (!anchor_p.exists() && fs::symlink_metadata(&anchor_p).is_err()
+                        || same_path_inode(&anchor_p))
+            }
+            None => true,
+        };
+        if !lock_still_pinned {
             return Ok(false);
         }
         let recheck_pid = flock_holder_pid(major, minor, ino);
@@ -1041,9 +1105,7 @@ fn kill_lock_holder(
         });
         let changed = recheck_pid != Some(pid_raw)
             || (live_start_time.is_some() && recheck_st != live_start_time)
-            || (live_since_ns.is_some()
-                && recheck_since.is_some()
-                && recheck_since != live_since_ns);
+            || step4_owner_changed(expected_since_ns, recheck_since);
         if changed {
             if expected_holder.is_some() || recheck_pid.is_none() {
                 return Ok(false);
@@ -1436,20 +1498,53 @@ impl TimedLock {
             )));
         }
 
+        let busy_err = || {
+            let detail = read_owner_in_dir(&dir_fd, &owner_name).map_or_else(
+                || format!("lock {} is busy", lock_path.display()),
+                |o| {
+                    format!(
+                        "lock {} is held by pid {} ({})",
+                        lock_path.display(),
+                        o.pid,
+                        o.verb
+                    )
+                },
+            );
+            LockError::Busy(detail)
+        };
+        if Instant::now() >= deadline {
+            return Err(busy_err());
+        }
+
         let file = File::from(fd);
         let age_limit_ns = owner_stale_ttl_ns();
         let mut observed_holder: Option<(HolderEvidence, Instant)> = None;
+        let mut cooldown_until: Option<Instant> = None;
 
         loop {
             let now = Instant::now();
+            if now >= deadline {
+                return Err(busy_err());
+            }
             let mut next_wake = deadline;
             if let Some((_, since)) = observed_holder {
-                match policy {
+                let wake_at = match policy {
                     HolderKillPolicy::AfterWaitOrAge(wait)
                     | HolderKillPolicy::IfStoppedOrAge(wait) => {
-                        next_wake = next_wake.min(since + crate::seams::lock_deadline(wait));
+                        Some(since + crate::seams::lock_deadline(wait))
                     }
-                    HolderKillPolicy::Never | HolderKillPolicy::AfterOwnerAge => {}
+                    HolderKillPolicy::Never | HolderKillPolicy::AfterOwnerAge => None,
+                };
+                if let Some(w) = wake_at {
+                    // Never compute a 0ms wake target after `since + eff_wait` has elapsed (`#70` M1).
+                    let guarded_wake = if w <= now {
+                        cooldown_until
+                            .filter(|&c| c > now)
+                            .unwrap_or(now + Duration::from_millis(20))
+                    } else {
+                        w
+                    };
+                    next_wake = next_wake.min(guarded_wake);
                 }
             }
             let slice = next_wake
@@ -1476,11 +1571,18 @@ impl TimedLock {
                 return Ok(TimedLock {
                     _file: file,
                     dir_fd,
+                    lock_name: lock_name.to_owned(),
+                    anchor_name,
                     owner_name,
+                    held_dev: held.st_dev,
+                    held_ino: held.st_ino,
                 });
             }
 
             let now = Instant::now();
+            if now >= deadline {
+                return Err(busy_err());
+            }
             if !matches!(policy, HolderKillPolicy::Never) {
                 #[cfg(target_os = "linux")]
                 let cur_holder =
@@ -1491,9 +1593,11 @@ impl TimedLock {
                     (Some((obs, _)), Some(cur)) if obs == cur => {}
                     (_, Some(cur)) => {
                         observed_holder = Some((cur, now));
+                        cooldown_until = None;
                     }
                     (_, None) => {
                         observed_holder = None;
+                        cooldown_until = None;
                     }
                 }
                 let owner = read_owner_in_dir(&dir_fd, &owner_name);
@@ -1522,19 +1626,12 @@ impl TimedLock {
                     }
                     HolderKillPolicy::AfterWaitOrAge(wait) => {
                         let eff_wait = crate::seams::lock_deadline(wait);
-                        let eff_wait_ns = u64::try_from(eff_wait.as_nanos()).unwrap_or(u64::MAX);
                         let continuous_wait_ok = observed_holder
                             .is_some_and(|(_, since)| now.duration_since(since) >= eff_wait);
+                        // §6.5(a)&(b): waited continuously >= eff_wait — do NOT require `.owner` (`#69` M6, `#70` m9).
                         let killed_wait = continuous_wait_ok
                             && kill_lock_holder(
-                                &file,
-                                owner_ref,
-                                cur_holder,
-                                false,
-                                Some(eff_wait_ns),
-                                false,
-                                None,
-                                None,
+                                &file, owner_ref, cur_holder, false, None, false, None, None,
                                 deadline,
                             )?;
                         killed_wait
@@ -1577,22 +1674,44 @@ impl TimedLock {
                 };
                 if killed {
                     observed_holder = None;
+                    cooldown_until = None;
+                    if file.try_lock().is_ok() {
+                        if !(same_inode(lock_name) && same_inode(&anchor_name)) {
+                            return Err(LockError::Io(lock_replaced(
+                                lock_name,
+                                "was replaced while waiting for it",
+                            )));
+                        }
+                        let pid = std::process::id();
+                        let owner = LockOwner {
+                            pid,
+                            start_time: af_sandbox::supervise::start_time_of(pid).unwrap_or(0),
+                            verb: verb.to_owned(),
+                            since_boottime_ns: boottime_ns(),
+                            boot_id: current_boot_id(),
+                        };
+                        write_owner_atomic_in_dir(&dir_fd, &owner_name, &owner)
+                            .map_err(LockError::Io)?;
+                        return Ok(TimedLock {
+                            _file: file,
+                            dir_fd,
+                            lock_name: lock_name.to_owned(),
+                            anchor_name,
+                            owner_name,
+                            held_dev: held.st_dev,
+                            held_ino: held.st_ino,
+                        });
+                    }
                     continue;
                 }
-            }
-            if now >= deadline {
-                let detail = read_owner_in_dir(&dir_fd, &owner_name).map_or_else(
-                    || format!("lock {} is busy", lock_path.display()),
-                    |o| {
-                        format!(
-                            "lock {} is held by pid {} ({})",
-                            lock_path.display(),
-                            o.pid,
-                            o.verb
-                        )
-                    },
-                );
-                return Err(LockError::Busy(detail));
+                if observed_holder.is_some_and(|(_, since)| {
+                    matches!(
+                        policy,
+                        HolderKillPolicy::AfterWaitOrAge(w) | HolderKillPolicy::IfStoppedOrAge(w)
+                    if Instant::now().duration_since(since) >= crate::seams::lock_deadline(w))
+                }) {
+                    cooldown_until = Some(Instant::now() + Duration::from_millis(25));
+                }
             }
         }
     }
@@ -3925,6 +4044,64 @@ mod tests {
         fs::write(&p, tampered).unwrap();
         assert!(matches!(read(&common), Err(ControlError::Corrupt(_))));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step4_detects_some_to_none_owner_disappearance_before_kill() {
+        assert!(step4_owner_changed(Some(12345), None));
+        assert!(step4_owner_changed(Some(12345), Some(12346)));
+        assert!(!step4_owner_changed(Some(12345), Some(12345)));
+        assert!(!step4_owner_changed(None, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn after_wait_or_age_evicts_holder_without_owner_sidecar() {
+        let dir = std::env::temp_dir().join(format!("af-ctl-missing-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("work.lock");
+        let ready = dir.join("ready");
+        let mut child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                &format!(
+                    "import fcntl, os, pathlib, time; fd = os.open({:?}, os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_EX); pathlib.Path({:?}).write_text('1'); time.sleep(30)",
+                    lock_path, ready
+                ),
+            ])
+            .spawn()
+            .unwrap();
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while !ready.is_file() && Instant::now() < wait_dl {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.is_file(), "holder did not acquire flock");
+        assert!(!owner_path_for(&lock_path).exists());
+
+        let acq = TimedLock::acquire_until(
+            &lock_path,
+            "test-waiter",
+            Instant::now() + Duration::from_secs(4),
+            HolderKillPolicy::AfterWaitOrAge(Duration::from_millis(120)),
+        );
+        assert!(
+            acq.is_ok(),
+            "AfterWaitOrAge must evict ownerless holder: {:?}",
+            acq.err()
+        );
+        let st = child.wait().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                st.signal(),
+                Some(9),
+                "expected SIGKILL on holder, got {st:?}"
+            );
+        }
+        drop(acq);
         let _ = fs::remove_dir_all(&dir);
     }
 }

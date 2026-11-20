@@ -658,11 +658,11 @@ def default_cgroup_parent() -> Path:
 
 
 def cleanup_scope_root(root: Path) -> None:
-    """Best-effort removal of the empty test-only cgroup root created by scope_root().
-    Never walks or deletes run/leaf subdirectories (P6: run/leaf cgroup teardown is strictly via af)."""
+    """Remove the empty test-only cgroup root created by scope_root().
+    Ignores FileNotFoundError only; raises on non-empty/other OSError (P6 teardown verification)."""
     try:
         root.rmdir()
-    except OSError:
+    except FileNotFoundError:
         pass
 
 
@@ -1087,10 +1087,10 @@ _P6_FORBIDDEN_TOKENS = (
 )
 
 _P6_WRITE_METHODS = frozenset(
-    {"write_text", "write_bytes", "unlink", "rmdir", "rename", "replace", "symlink_to", "hardlink_to", "touch"}
+    {"write_text", "write_bytes", "unlink", "rmdir", "mkdir", "chmod", "lchmod", "rename", "replace", "symlink_to", "hardlink_to", "touch"}
 )
 _P6_OS_WRITE_FUNCS = frozenset(
-    {"unlink", "remove", "rmdir", "removedirs", "rename", "replace", "link", "symlink", "rmtree", "copy", "copy2", "copyfile", "move"}
+    {"unlink", "remove", "rmdir", "removedirs", "mkdir", "makedirs", "chmod", "lchmod", "rename", "replace", "link", "symlink", "rmtree", "copy", "copy2", "copyfile", "move"}
 )
 _P6_OS_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"})
 
@@ -1270,10 +1270,11 @@ def check_p6_source(source: str, label: str) -> tuple[bool, str]:
                                     return False, f"P6 AST violation in {label}:{sub.lineno}: .open(write) on {hit!r}"
                 elif isinstance(sub.func, ast.Name):
                     fname = sub.func.id
-                    if fname == "open" and sub.args:
+                    if fname == "open":
+                        path_arg = sub.args[0] if sub.args else next((k.value for k in sub.keywords if k.arg == "file"), None)
                         mode_arg = sub.args[1] if len(sub.args) >= 2 else next((k.value for k in sub.keywords if k.arg == "mode"), None)
-                        if _is_write_mode_expr(mode_arg, local_modes):
-                            hit = _expr_contains_forbidden(sub.args[0], local_tainted)
+                        if path_arg is not None and _is_write_mode_expr(mode_arg, local_modes):
+                            hit = _expr_contains_forbidden(path_arg, local_tainted)
                             if hit:
                                 return False, f"P6 AST violation in {label}:{sub.lineno}: open(write) on {hit!r}"
                     elif fname in _P6_OS_WRITE_FUNCS:

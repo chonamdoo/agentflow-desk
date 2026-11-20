@@ -370,7 +370,9 @@ pub fn run(drop_seq: Option<u64>, dry_run: bool) -> Outcome {
             crate::control::LockError::Busy(m) => (format!("busy: stack: staging lock: {m}"), 3),
             crate::control::LockError::Io(ioe) => (format!("stack: staging lock: {ioe}"), 1),
         })?;
-        let lk = staging::lock_prelocked(&h.common, Kind::Stacks)
+        tl.verify_lock_inode()
+            .map_err(|e| (format!("stack: staging lock: {e}"), 1))?;
+        let lk = staging::lock_prelocked_in(tl.dir_fd(), &h.common, Kind::Stacks)
             .map_err(|e| (format!("stack: staging lock: {e}"), 1))?;
         (Some(tl), Some(lk))
     };

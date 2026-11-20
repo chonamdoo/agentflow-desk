@@ -501,7 +501,16 @@ fn recorded_reviewers(root: &Path) -> Vec<(PathBuf, u32, u64)> {
 /// was killed) and its session are killed first. `false`: something is
 /// still there after the wait.
 fn end_earlier_reviewers(root: &Path) -> bool {
+    end_earlier_reviewers_until(root, std::time::Instant::now() + Duration::from_secs(5))
+}
+
+fn end_earlier_reviewers_until(root: &Path, budget_deadline: std::time::Instant) -> bool {
     let survivors = recorded_reviewers(root);
+    if !survivors.is_empty() && std::time::Instant::now() >= budget_deadline {
+        return !survivors
+            .iter()
+            .any(|(_, pid, start)| af_sandbox::still_running(*pid, *start));
+    }
     for (_, pid, start) in &survivors {
         if af_sandbox::still_running(*pid, *start) {
             for member in af_sandbox::supervise::session_members(*pid) {
@@ -510,7 +519,7 @@ fn end_earlier_reviewers(root: &Path) -> bool {
             }
         }
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = budget_deadline.min(std::time::Instant::now() + Duration::from_secs(5));
     loop {
         let alive = survivors
             .iter()
@@ -529,7 +538,7 @@ fn end_earlier_reviewers(root: &Path) -> bool {
 }
 
 /// What ending the reviewers of a run's verify directories found (see
-/// [`end_reviewers_by_id`]).
+/// [`end_reviewers_by_id_until`]).
 #[derive(Debug, Default)]
 pub(crate) struct ReviewersEnded {
     /// Reviewer receipts whose process was confirmed gone.
@@ -573,11 +582,14 @@ fn earlier_reviewers_gone_readonly(root: &Path) -> bool {
     !any_alive
 }
 
-pub(crate) fn end_reviewers_by_id(common: Option<&Path>, run: &str) -> ReviewersEnded {
-    end_reviewers_in(
-        &verify::run_roots_by_id_for(common, run),
-        end_earlier_reviewers,
-    )
+pub(crate) fn end_reviewers_by_id_until(
+    common: Option<&Path>,
+    run: &str,
+    deadline: std::time::Instant,
+) -> ReviewersEnded {
+    end_reviewers_in(&verify::run_roots_by_id_for(common, run), |root| {
+        end_earlier_reviewers_until(root, deadline)
+    })
 }
 
 fn end_reviewers_in(roots: &[PathBuf], end: impl Fn(&Path) -> bool) -> ReviewersEnded {
@@ -598,6 +610,7 @@ fn end_reviewers_in(roots: &[PathBuf], end: impl Fn(&Path) -> bool) -> Reviewers
 
 /// An exhausted allowance must not bypass ending a dead owner's calls.
 /// Failure preserves the PID receipts for another supported recovery try.
+#[allow(clippy::too_many_arguments)]
 pub fn end_budget_orphans(
     dir: &RunDir,
     common: &Path,
@@ -606,6 +619,29 @@ pub fn end_budget_orphans(
     run: &str,
     retry_command: &str,
     for_abort_empty_confirmed: bool,
+) -> Result<(), Fail> {
+    end_budget_orphans_until(
+        dir,
+        common,
+        lock,
+        records,
+        run,
+        retry_command,
+        for_abort_empty_confirmed,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn end_budget_orphans_until(
+    dir: &RunDir,
+    common: &Path,
+    lock: &RunLock,
+    records: &[Record],
+    run: &str,
+    retry_command: &str,
+    for_abort_empty_confirmed: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(), Fail> {
     if af_core::next::fold(records)
         .policy()
@@ -647,7 +683,10 @@ pub fn end_budget_orphans(
                 if !outside {
                     earlier_reviewers_gone_readonly(&root)
                 } else {
-                    end_earlier_reviewers(&root)
+                    match deadline {
+                        Some(dl) => end_earlier_reviewers_until(&root, dl),
+                        None => end_earlier_reviewers(&root),
+                    }
                 }
             }
         };

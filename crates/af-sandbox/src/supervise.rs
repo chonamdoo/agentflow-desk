@@ -644,14 +644,26 @@ pub fn ignore_sigpipe_and_sighup() {
 }
 
 #[cfg(target_os = "linux")]
-static FLOCK_INTR_SIG: std::sync::OnceLock<Option<libc::c_int>> = std::sync::OnceLock::new();
+struct FlockSigState {
+    active: usize,
+    sig: libc::c_int,
+    prev: libc::sigaction,
+}
+
+#[cfg(target_os = "linux")]
+static FLOCK_SIG_STATE: std::sync::Mutex<Option<FlockSigState>> = std::sync::Mutex::new(None);
 
 #[cfg(target_os = "linux")]
 extern "C" fn on_flock_intr(_sig: libc::c_int) {}
 
 #[cfg(target_os = "linux")]
-fn flock_interrupt_signal() -> Option<libc::c_int> {
-    *FLOCK_INTR_SIG.get_or_init(|| {
+struct FlockSigGuard {
+    sig: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl FlockSigGuard {
+    fn acquire() -> Option<Self> {
         let min = libc::SIGRTMIN();
         let max = libc::SIGRTMAX();
         let candidate = if min > 0 && min + 4 <= max {
@@ -659,27 +671,110 @@ fn flock_interrupt_signal() -> Option<libc::c_int> {
         } else {
             libc::SIGURG
         };
-        // SAFETY: Empty mask, async-signal-safe no-op handler, and zero `sa_flags`
-        // (explicitly no `SA_RESTART`) so a blocking `flock(LOCK_EX)` returns `EINTR`.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_flock_intr as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            libc::sigemptyset(&mut action.sa_mask);
-            action.sa_flags = 0;
-            if libc::sigaction(candidate, &action, std::ptr::null_mut()) == 0 {
-                Some(candidate)
-            } else {
-                None
+        let mut guard = FLOCK_SIG_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(state) if state.active > 0 => {
+                // Ensure no external handler overwrite leaves SA_RESTART enabled while active.
+                // SAFETY: `state.sig` is installed with our async-signal-safe no-op handler.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction =
+                        on_flock_intr as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    action.sa_flags = 0;
+                    if libc::sigaction(state.sig, &action, std::ptr::null_mut()) != 0 {
+                        return None;
+                    }
+                }
+                state.active += 1;
+                Some(Self { sig: state.sig })
+            }
+            _ => {
+                // SAFETY: Empty mask, async-signal-safe no-op handler, and zero `sa_flags`
+                // (explicitly no `SA_RESTART`) so a blocking `flock(LOCK_EX)` returns `EINTR`;
+                // previous disposition is saved in `prev` and restored on last Drop.
+                unsafe {
+                    let mut prev: libc::sigaction = std::mem::zeroed();
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction =
+                        on_flock_intr as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    action.sa_flags = 0;
+                    if libc::sigaction(candidate, &action, &mut prev) != 0 {
+                        return None;
+                    }
+                    *guard = Some(FlockSigState {
+                        active: 1,
+                        sig: candidate,
+                        prev,
+                    });
+                    Some(Self { sig: candidate })
+                }
             }
         }
-    })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for FlockSigGuard {
+    fn drop(&mut self) {
+        let mut guard = FLOCK_SIG_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            state.active = state.active.saturating_sub(1);
+            if state.active == 0 {
+                let prev = state.prev;
+                let sig = state.sig;
+                *guard = None;
+                // SAFETY: `prev` came from `libc::sigaction` when `active` became 1.
+                unsafe {
+                    let _ = libc::sigaction(sig, &prev, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SigMaskGuard {
+    prev: libc::sigset_t,
+}
+
+#[cfg(target_os = "linux")]
+impl SigMaskGuard {
+    fn unblock(sig: libc::c_int) -> Self {
+        // SAFETY: Stack-allocated `sigset_t`; restores `prev` in `Drop`.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            let mut prev: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, sig);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, &mut prev);
+            Self { prev }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SigMaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores original signal mask captured on this thread.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.prev, std::ptr::null_mut());
+        }
+    }
 }
 
 /// Attempt one exclusive `flock` slice up to `slice`.
 ///
 /// On Linux, when already contended, blocks inside kernel `flock(LOCK_EX)`
-/// (visible in `/proc/locks` wait chains `->`) while a scoped watchdog thread
-/// wakes the waiting thread via a non-restarting signal once `slice` elapses.
+/// (visible in `/proc/locks` wait chains `->`) while a watchdog thread wakes
+/// the calling thread at `deadline` (captured on the caller thread) via a
+/// refcounted, non-restarting signal whose prior disposition is restored on
+/// exit. Thread-spawn failure falls back cleanly to a bounded `try_lock` wait.
 /// Returns `Ok(true)` if acquired, `Ok(false)` on slice timeout/EINTR.
 pub fn flock_exclusive_slice(file: &std::fs::File, slice: std::time::Duration) -> io::Result<bool> {
     match file.try_lock() {
@@ -690,71 +785,78 @@ pub fn flock_exclusive_slice(file: &std::fs::File, slice: std::time::Duration) -
     if slice.is_zero() {
         return Ok(false);
     }
+    let deadline = std::time::Instant::now() + slice;
     #[cfg(target_os = "linux")]
-    if let Some(sig) = flock_interrupt_signal() {
+    if let Some(sig_guard) = FlockSigGuard::acquire() {
         use std::os::fd::AsRawFd;
-        // SAFETY: `pthread_self()` yields the calling thread handle; signal set ops use
-        // stack-allocated `sigset_t` and restore the original mask on return.
-        unsafe {
-            let tid = libc::pthread_self();
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            let mut prev_set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, sig);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, &mut prev_set);
-            let state =
-                std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-            let state_w = std::sync::Arc::clone(&state);
-            let rc_err = std::thread::scope(|s| {
-                s.spawn(move || {
-                    let (lock, cvar) = &*state_w;
-                    let deadline = std::time::Instant::now() + slice;
-                    let mut guard = lock
-                        .lock()
+        let sig = sig_guard.sig;
+        let mask_guard = SigMaskGuard::unblock(sig);
+        // SAFETY: `pthread_self()` handle stays valid until the watchdog thread is joined below.
+        let tid = unsafe { libc::pthread_self() as usize };
+        let state = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let state_w = std::sync::Arc::clone(&state);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("af-flock-wake".into())
+            .spawn(move || {
+                let (lock, cvar) = &*state_w;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*guard {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (g, _) = cvar
+                        .wait_timeout(guard, deadline.saturating_duration_since(now))
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    while !*guard {
-                        let now = std::time::Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        let (g, _) = cvar
-                            .wait_timeout(guard, deadline.saturating_duration_since(now))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard = g;
+                    guard = g;
+                }
+                while !*guard {
+                    // Target only the waiting thread; repeat every 5ms until `flock` returns so
+                    // a signal arriving right before the syscall cannot miss waking the wait.
+                    // SAFETY: Caller has not returned yet and joins this thread before returning.
+                    unsafe {
+                        libc::pthread_kill(tid as libc::pthread_t, sig);
                     }
-                    while !*guard {
-                        // Target only `tid`; repeat every 5ms until `flock` returns so
-                        // a pre-syscall signal cannot miss waking the blocked wait.
-                        libc::pthread_kill(tid, sig);
-                        let (g, _) = cvar
-                            .wait_timeout(guard, std::time::Duration::from_millis(5))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard = g;
-                    }
-                });
-                let rc = libc::flock(file.as_raw_fd(), libc::LOCK_EX);
-                let err = if rc == 0 {
-                    None
-                } else {
-                    Some(io::Error::last_os_error())
-                };
+                    let (g, _) = cvar
+                        .wait_timeout(guard, std::time::Duration::from_millis(5))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = g;
+                }
+            })
+        {
+            // SAFETY: `file` is an open fd valid across the blocking `flock` call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            let err = if rc == 0 {
+                None
+            } else {
+                Some(io::Error::last_os_error())
+            };
+            {
                 let (lock, cvar) = &*state;
                 let mut guard = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *guard = true;
                 cvar.notify_all();
-                err
-            });
-            libc::pthread_sigmask(libc::SIG_SETMASK, &prev_set, std::ptr::null_mut());
-            return match rc_err {
+            }
+            let _ = handle.join();
+            drop(mask_guard);
+            drop(sig_guard);
+            return match err {
                 None => Ok(true),
                 Some(e) if e.raw_os_error() == Some(libc::EINTR) => Ok(false),
                 Some(e) => Err(e),
             };
         }
+        drop(mask_guard);
+        drop(sig_guard);
     }
-    std::thread::sleep(slice.min(std::time::Duration::from_millis(50)));
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if !rem.is_zero() {
+        std::thread::sleep(rem.min(std::time::Duration::from_millis(50)));
+    }
     match file.try_lock() {
         Ok(()) => Ok(true),
         Err(std::fs::TryLockError::WouldBlock) => Ok(false),

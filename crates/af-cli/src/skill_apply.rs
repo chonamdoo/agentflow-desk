@@ -709,7 +709,9 @@ pub fn run(verb: &Verb) -> Outcome {
             crate::control::LockError::Busy(m) => (format!("busy: skill: staging lock: {m}"), 3),
             crate::control::LockError::Io(ioe) => (format!("skill: staging lock: {ioe}"), 1),
         })?;
-        let lk = staging::lock_prelocked(&h.common, Kind::Skills)
+        tl.verify_lock_inode()
+            .map_err(|e| (format!("skill: staging lock: {e}"), 1))?;
+        let lk = staging::lock_prelocked_in(tl.dir_fd(), &h.common, Kind::Skills)
             .map_err(|e| (format!("skill: staging lock: {e}"), 1))?;
         (Some(tl), Some(lk))
     };

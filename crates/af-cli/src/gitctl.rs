@@ -51,6 +51,10 @@ impl Drop for DeadlineGuard {
     }
 }
 
+pub fn deadline_expired() -> bool {
+    CALL_DEADLINE.with(|c| c.get().is_some_and(|d| Instant::now() >= d))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Observe,
@@ -169,6 +173,13 @@ impl Ctl {
             command.env("HOME", home);
         }
         let what = args.first().copied().unwrap_or("");
+        if let Some(d) = CALL_DEADLINE.with(Cell::get)
+            && Instant::now() >= d
+        {
+            return Err(Failure {
+                detail: format!("git {what}: deadline exceeded"),
+            });
+        }
         let mut child = af_sandbox::spawn_with_pdeathsig(&mut command).map_err(|e| Failure {
             detail: format!("git {what}: cannot run {}: {e}", self.path.display()),
         })?;

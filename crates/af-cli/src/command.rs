@@ -588,7 +588,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
         Err(AppendError::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
             answer("busy", &format!("busy: {e}"), 3)
         }
-        Err(AppendError::Io(_)) => {
+        Err(AppendError::Io(_)) | Err(AppendError::DurabilityPending(_)) => {
             // A rename can have committed even when directory fsync failed.
             // Reopen the canonical path; never blindly retry the effects.
             drop(lock);
