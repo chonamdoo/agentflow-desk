@@ -3190,7 +3190,10 @@ fn finish_aborted_post_lock_with_guard(
 ) {
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
     if can_run_steps_3_to_7 {
-        let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
+        let unscoped_unreadable =
+            matches!(scope_lookup, RunScopeLookup::Unscoped) && ledger_records.is_empty();
+        let had_verify =
+            !unscoped_unreadable && run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
         if had_verify {
             if Instant::now() >= dl {
                 push_pending_item(pending_out, "verify_dir", "budget_expired");

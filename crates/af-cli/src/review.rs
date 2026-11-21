@@ -2127,7 +2127,7 @@ fn keep_excerpt(cx: &Context<'_>, lock: &RunLock, excerpt: Option<&[u8]>, seqs: 
 }
 
 fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u64>, Fail> {
-    let lock = crate::scope::lock_run_bounded(cx.dir, cx.run)?;
+    let lock = crate::scope::lock_run_bounded_ignoring_interrupt(cx.dir, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
     if verify::ended(&records) {
         return Ok(Vec::new());

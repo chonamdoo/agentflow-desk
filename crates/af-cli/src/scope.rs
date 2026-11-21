@@ -3302,16 +3302,35 @@ fn map_run_lock_err(run: &str, e: io::Error) -> (String, u8) {
     }
 }
 
+fn lock_run_bounded_inner(
+    dir: &RunDir,
+    run: &str,
+    check_interrupted: bool,
+) -> Result<crate::store::RunLock, (String, u8)> {
+    if check_interrupted && af_sandbox::interrupted() {
+        return Err(("interrupted; nothing was recorded".into(), 130));
+    }
+    let timeout = seams::lock_deadline(Duration::from_secs(60));
+    let locked = if check_interrupted {
+        dir.lock_timeout_with_stale_or_frozen(timeout)
+    } else {
+        dir.lock_timeout_with_stale_or_frozen_ignoring_interrupt(timeout)
+    };
+    locked.map_err(|e| map_run_lock_err(run, e))
+}
+
 pub(crate) fn lock_run_bounded(
     dir: &RunDir,
     run: &str,
 ) -> Result<crate::store::RunLock, (String, u8)> {
-    if af_sandbox::interrupted() {
-        return Err(("interrupted; nothing was recorded".into(), 130));
-    }
-    let timeout = seams::lock_deadline(Duration::from_secs(60));
-    dir.lock_timeout_with_stale_or_frozen(timeout)
-        .map_err(|e| map_run_lock_err(run, e))
+    lock_run_bounded_inner(dir, run, true)
+}
+
+pub(crate) fn lock_run_bounded_ignoring_interrupt(
+    dir: &RunDir,
+    run: &str,
+) -> Result<crate::store::RunLock, (String, u8)> {
+    lock_run_bounded_inner(dir, run, false)
 }
 
 /// Acquire non-gate `run.lock` with CONTRACTS.md §6.5 & §12's 60s ceiling (`busy`, exit 3)

@@ -813,6 +813,21 @@ impl RunDir {
     }
 
     pub fn lock_timeout_with_stale_or_frozen(&self, wait: Duration) -> io::Result<RunLock> {
+        self.lock_timeout_with_stale_or_frozen_inner(wait, true)
+    }
+
+    pub fn lock_timeout_with_stale_or_frozen_ignoring_interrupt(
+        &self,
+        wait: Duration,
+    ) -> io::Result<RunLock> {
+        self.lock_timeout_with_stale_or_frozen_inner(wait, false)
+    }
+
+    fn lock_timeout_with_stale_or_frozen_inner(
+        &self,
+        wait: Duration,
+        check_interrupted: bool,
+    ) -> io::Result<RunLock> {
         let deadline = Instant::now() + wait;
         if wait.is_zero() {
             self.ensure_lock_names(false)?;
@@ -833,7 +848,7 @@ impl RunDir {
             .join(&self.run)
             .join(LOCK);
         loop {
-            if af_sandbox::interrupted() {
+            if check_interrupted && af_sandbox::interrupted() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "interrupted while waiting for run lock",
@@ -844,13 +859,16 @@ impl RunDir {
                 return self.try_run_lock_timeout_fallback("the run lock is held; try again");
             }
             let (file, held) = self.open_verified_run_lock()?;
+            if file.try_lock().is_ok() {
+                return self.finish_run_lock(file, &held);
+            }
             let slice = deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(200));
             if af_sandbox::flock_exclusive_slice(&file, slice)? {
                 return self.finish_run_lock(file, &held);
             }
-            if af_sandbox::interrupted() {
+            if check_interrupted && af_sandbox::interrupted() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "interrupted while waiting for run lock",
