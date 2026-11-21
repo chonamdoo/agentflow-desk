@@ -1,5 +1,33 @@
 /** @codeden/server public API. */
 export {
+  type AfCall,
+  type AfInvoker,
+  type AfInvokerOptions,
+  type AfResult,
+  af,
+  createAfInvoker,
+  defaultTimeoutMs,
+  resetDefaultAfInvoker,
+  scopeExecArgv,
+} from "./af/invoke";
+export {
+  type AfToolDiagnostic,
+  AfToolsError,
+  type AfToolsErrorCode,
+  assertLoginShellPathApplied,
+  diagnoseAfExit,
+  isLoginShellPathApplied,
+  type LockedToolEntry,
+  markLoginShellPathApplied,
+  type ProjectAddOutcome,
+  parseProjectAddOutput,
+  type ReadToolsLockOptions,
+  readToolsLock,
+  resetLoginShellPathApplied,
+  resolveLockedAfPath,
+  type ToolsLock,
+} from "./af/tools";
+export {
   type AfdeskFeature,
   type AfdeskFlagOverrides,
   type AfdeskFlags,
