@@ -2,14 +2,14 @@
 
 ## 현재 상태 (2026-11-21)
 
-- **현재 상태(2026-11-21)**: 로컬 개발 진행 중(사용자 지시). 저장소 `chonamdoo/agentflow-core`(UD7) Rust v2. 과거 2026-11-05 중단 이력은 `docs/handoff/2026-11-05-user-stop/`에 보존돼 있으며 현재 지시가 아니다.
-- 기존 `docs/handoff/2026-11-04/`와 `docs/handoff/review-2026-11-14/SUITE-AND-REVIEW.md`는 보존된 인계·검증 이력이며, v1 `agent-flow` 개발은 하지 않는다.
+- **현재 상태(2026-11-21)**: 로컬 개발 진행 중(사용자 지시). 저장소 `chonamdoo/agentflow-core` Rust v2, 추적 정본은 #12다. 과거 2026-11-05 중단 이력은 `docs/handoff/2026-11-05-user-stop/`에 보존돼 있으며 현재 지시가 아니다.
+- 기존 #105·`docs/handoff/2026-11-04/`·`docs/handoff/review-2026-11-14/SUITE-AND-REVIEW.md`는 보존된 이력이며, v1 `agent-flow` 개발은 하지 않는다(이슈 통합은 별도 승인됨).
 - Stage C v2 동결 바이너리·핀·결과에 새 변경을 넣지 않는다.
 
 ## 현재 개발 정본 (2026-11-21)
 
-- 자격 증명을 문서·로그·Git에 넣지 않는다.
-- main 병합·비용 지출은 사용자 승인 뒤.
+- 인증·결제 설정을 변경하거나 자격 증명을 문서·로그·Git에 넣지 않는다.
+- main 병합·비용 지출은 사용자 승인 뒤. 구현은 GPT-6.1 Sol, 기본 검토는 Opus 5.5로 수행하며 Fable 5.1·Astra는 사용자가 명시적으로 요청한 경우에만 호출한다.
 - 2026-12-02 전 GitHub CI·원격 발행 중지(로컬 검증 `sh tools/local-ci.sh`, Mac 시험은 사용자 마지막).
 - 환경은 `sh tools/dev-setup.sh`.
 - 과거에 수행한 독립 리뷰 이력은 보존한다. terminal-mac은 사용하지 않는다.
