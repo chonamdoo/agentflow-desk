@@ -27,17 +27,20 @@ export function planModeUnsupported(role: Role, provider: ProviderInfo | undefin
   return `${provider.displayName} has no plan mode`;
 }
 
-const AUTO_AUTONOMY_PROVIDERS = new Set(["codex", "fake"]);
+function isAutoAutonomyProvider(providerId: string): boolean {
+  if (providerId === "codex") return true;
+  return process.env.VITEST === "true" && providerId === "fake";
+}
 
 export function clampAutonomyForProvider(providerId: string, level: AutonomyLevel): AutonomyLevel {
-  if ((level === "auto" || level === "full") && !AUTO_AUTONOMY_PROVIDERS.has(providerId)) {
+  if ((level === "auto" || level === "full") && !isAutoAutonomyProvider(providerId)) {
     return "supervised";
   }
   return level;
 }
 
 export function autoAutonomyUnsupported(providerId: string, level: AutonomyLevel): string | null {
-  if ((level === "auto" || level === "full") && !AUTO_AUTONOMY_PROVIDERS.has(providerId)) {
+  if ((level === "auto" || level === "full") && !isAutoAutonomyProvider(providerId)) {
     return `${level} autonomy is only supported on Codex sessions`;
   }
   return null;

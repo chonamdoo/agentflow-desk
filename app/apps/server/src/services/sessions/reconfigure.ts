@@ -2,7 +2,7 @@ import type { AutonomyLevel, Session, UpdateSessionRequest } from "@codeden/cont
 import { conflict } from "../errors";
 import { type RunnerPort, runnerErrorCode } from "../runner-port";
 import { withLoopSetting } from "./checks";
-import { autoAutonomyUnsupported } from "./permissions";
+import { autoAutonomyUnsupported, clampAutonomyForProvider } from "./permissions";
 import type { SessionRepo, StoredStartMeta } from "./repo";
 
 /**
@@ -119,7 +119,11 @@ export async function applyPendingConfig(
       return rest;
     });
   try {
-    await runner.request({ name: "session.configure", sessionId: session.id, ...pending });
+    const effective =
+      pending.autonomy !== undefined
+        ? { ...pending, autonomy: clampAutonomyForProvider(session.provider, pending.autonomy) }
+        : pending;
+    await runner.request({ name: "session.configure", sessionId: session.id, ...effective });
     clear();
     return undefined;
   } catch (error) {

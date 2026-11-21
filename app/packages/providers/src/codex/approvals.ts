@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import type { UserQuestion } from "@codeden/contracts";
 import { mostSevere } from "../policy/assessment";
 import { codedenAccess } from "../policy/codeden-home";
@@ -31,18 +31,38 @@ function withRisk(item: ApprovalItem, risk: RiskAssessment): ApprovalItem {
   };
 }
 
-function resolveRealPath(target: string, ctx: RiskContext): string {
+const MAX_SYMLINK_HOPS = 40;
+
+function resolveRealPath(target: string, ctx: RiskContext): string | undefined {
   const p = pathApi(ctx);
-  const abs = p.resolve(target);
-  if (isWin(ctx) && process.platform !== "win32") return abs;
-  const tail: string[] = [];
-  for (let cur = abs; ; ) {
+  let cur = p.resolve(target);
+  if (isWin(ctx) && process.platform !== "win32") return cur;
+  let tail: string[] = [];
+  let hops = 0;
+  for (;;) {
     try {
       const real = realpathSync(cur);
       return tail.length > 0 ? p.join(real, ...tail.reverse()) : real;
-    } catch {
+    } catch (error) {
+      if ((error as { code?: string }).code === "ELOOP") return undefined;
+      try {
+        const stat = lstatSync(cur);
+        if (stat.isSymbolicLink()) {
+          if (++hops > MAX_SYMLINK_HOPS) return undefined;
+          const linkTarget = readlinkSync(cur);
+          const resolved = p.isAbsolute(linkTarget)
+            ? p.resolve(linkTarget)
+            : p.resolve(p.dirname(cur), linkTarget);
+          cur = tail.length > 0 ? p.join(resolved, ...tail.reverse()) : resolved;
+          tail = [];
+          continue;
+        }
+        return undefined;
+      } catch (statError) {
+        if ((statError as { code?: string }).code === "ELOOP") return undefined;
+      }
       const parent = p.dirname(cur);
-      if (parent === cur) return abs;
+      if (parent === cur) return tail.length > 0 ? p.join(cur, ...tail.reverse()) : cur;
       tail.push(p.basename(cur));
       cur = parent;
     }
@@ -70,7 +90,20 @@ function classifyRequestCwd(
   const lexical = p.resolve(trimmed);
   const realRoot = resolveRealPath(risk.cwd, risk);
   const realCwd = resolveRealPath(lexical, risk);
-  const realCodedenHome = risk.codedenHome ? resolveRealPath(risk.codedenHome, risk) : undefined;
+  if (!realRoot || !realCwd) {
+    return {
+      ctx: risk,
+      rejection: {
+        risky: true,
+        action: "outside_worktree",
+        reason: "Codex request cwd failed path resolution",
+        always: true,
+      },
+    };
+  }
+  const realCodedenHome = risk.codedenHome
+    ? (resolveRealPath(risk.codedenHome, risk) ?? risk.codedenHome)
+    : undefined;
   const access =
     codedenAccess(lexical, risk) ??
     codedenAccess(realCwd, { ...risk, cwd: realRoot, codedenHome: realCodedenHome });
@@ -99,9 +132,8 @@ function classifyRequestCwd(
       },
     };
   }
-  const dir = isInside(lexical, risk.cwd, risk)
-    ? lexical
-    : p.join(risk.cwd, p.relative(realRoot, realCwd));
+  const rel = p.relative(realRoot, realCwd);
+  const dir = rel ? p.join(risk.cwd, rel) : risk.cwd;
   return { ctx: { ...risk, dir } };
 }
 

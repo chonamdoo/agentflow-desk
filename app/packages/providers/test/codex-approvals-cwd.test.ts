@@ -201,4 +201,69 @@ describe("Codex approval classifier p.cwd propagation and escape guard (#589)", 
     const symlinkPerm = await runApproval(permReq(symEscape, ["local.ts"]), "full", root);
     expect(symlinkPerm.asked).toBe(true);
   });
+
+  it("refuses intra-worktree symlink pointing back to root when relative path escapes worktree", async () => {
+    const base = tempDir("codex-cwd-intra-");
+    const root = join(base, "wt");
+    const deep = join(root, "a", "b", "c");
+    const codedenHome = join(base, "codeden-home");
+    mkdirSync(deep, { recursive: true });
+    mkdirSync(codedenHome, { recursive: true });
+    writeFileSync(join(codedenHome, "install.token"), "tok");
+    const rootLink = join(deep, "rootlink");
+    symlinkSync(root, rootLink);
+
+    const cmdCred = await runApproval(
+      cmdReq("cat ../codeden-home/install.token", rootLink),
+      "full",
+      root,
+      codedenHome,
+    );
+    expect(cmdCred.asked).toBe(true);
+
+    const cmdEsc = await runApproval(cmdReq("rm ../outside.txt", rootLink), "auto", root);
+    expect(cmdEsc.asked).toBe(true);
+
+    const permEsc = await runApproval(permReq(rootLink, ["../outside.ts"]), "full", root);
+    expect(permEsc.asked).toBe(true);
+  });
+
+  it("refuses dangling symlink or symlink loop escaping worktree in commandExecution and permissions", async () => {
+    const base = tempDir("codex-cwd-dangling-");
+    const root = join(base, "wt");
+    const outside = join(base, "outside");
+    const codedenHome = join(base, "codeden-home");
+    mkdirSync(root, { recursive: true });
+    mkdirSync(codedenHome, { recursive: true });
+    const danglingLink = join(root, "outlink");
+    symlinkSync(join(outside, "future"), danglingLink);
+
+    const danglingCmd = await runApproval(
+      cmdReq("cat local.txt", danglingLink),
+      "full",
+      root,
+      codedenHome,
+    );
+    expect(danglingCmd.asked).toBe(true);
+
+    const danglingPerm = await runApproval(permReq(danglingLink, ["file.txt"]), "full", root);
+    expect(danglingPerm.asked).toBe(true);
+
+    const relDangling = join(root, "rel-cred-link");
+    symlinkSync("../codeden-home/future.token", relDangling);
+    const relDanglingPerm = await runApproval(
+      permReq(relDangling, ["file.txt"]),
+      "full",
+      root,
+      codedenHome,
+    );
+    expect(relDanglingPerm.asked).toBe(true);
+
+    const loopA = join(root, "loop-a");
+    const loopB = join(root, "loop-b");
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    const loopCmd = await runApproval(cmdReq("cat local.txt", loopA), "full", root);
+    expect(loopCmd.asked).toBe(true);
+  });
 });

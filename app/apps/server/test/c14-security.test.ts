@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,9 +11,14 @@ import { RemoteAccessStore } from "../src/network/store";
 import { startServer } from "../src/server";
 import type { RunnerPort } from "../src/services/runner-port";
 import { SessionLauncher } from "../src/services/sessions/launcher";
-import { updateSession } from "../src/services/sessions/reconfigure";
-import { SessionRepo } from "../src/services/sessions/repo";
+import {
+  autoAutonomyUnsupported,
+  clampAutonomyForProvider,
+} from "../src/services/sessions/permissions";
+import { applyPendingConfig, updateSession } from "../src/services/sessions/reconfigure";
+import { SessionRepo, type StoredStartMeta } from "../src/services/sessions/repo";
 import { SessionService, type SessionServiceDeps } from "../src/services/sessions/session-service";
+import { cliEntry, packageRoot, writePointer } from "../src/services/updates/app-dir";
 import { DesktopUpdateService } from "../src/services/updates/desktop";
 import { UpdateService } from "../src/services/updates/service";
 import { sampleSession } from "./helpers";
@@ -145,6 +150,14 @@ describe("C14 security hardening", () => {
 
   it("keeps UpdateService and DesktopUpdateService restart/rollback disabled by default", async () => {
     const dir = tempDir("c14-update-");
+    const root = packageRoot(dir, "0.9.0");
+    mkdirSync(join(root, "dist", "web"), { recursive: true });
+    writeFileSync(join(root, "package.json"), JSON.stringify({ version: "0.9.0" }));
+    writeFileSync(cliEntry(dir, "0.9.0"), "");
+    writeFileSync(join(root, "dist", "runner.js"), "");
+    writeFileSync(join(root, "dist", "web", "index.html"), "");
+    writePointer(dir, "0.9.0", "0.7.7");
+
     const service = new UpdateService({
       home: dir,
       mode: () => "auto",
@@ -176,6 +189,10 @@ describe("C14 security hardening", () => {
     expect(service.snapshot()).toMatchObject({
       enabled: false,
       mode: "off",
+      state: "idle",
+      target: null,
+      installed: [],
+      rollbackTo: null,
       canRestart: false,
       canRollback: false,
     });
@@ -276,6 +293,38 @@ describe("C14 security hardening", () => {
       expect(launcher.sessionOptions(unsafeClaude).autonomy).toBe("supervised");
       const safeCodex: Session = { ...sampleSession, provider: "codex", autonomy: "full" };
       expect(launcher.sessionOptions(safeCodex).autonomy).toBe("full");
+
+      ctx.repo.setStartMeta(
+        started.sessionId,
+        (m) =>
+          ({
+            ...(m ?? {
+              workspaceMode: "worktree",
+              workspaceFallback: null,
+              forced: null,
+              queuedBehind: [],
+            }),
+            pendingConfig: { autonomy: "full" },
+          }) as StoredStartMeta,
+      );
+      const claudeSession = ctx.repo.get(started.sessionId);
+      const warning = await applyPendingConfig(ctx.repo, ctx.runner, claudeSession);
+      expect(warning).toBeUndefined();
+      expect(ctx.commands.at(-1)).toEqual({
+        name: "session.configure",
+        sessionId: started.sessionId,
+        autonomy: "supervised",
+      });
+
+      const savedVitest = process.env.VITEST;
+      try {
+        delete process.env.VITEST;
+        expect(autoAutonomyUnsupported("fake", "full")).toMatch(/Codex/);
+        expect(clampAutonomyForProvider("fake", "auto")).toBe("supervised");
+      } finally {
+        if (savedVitest === undefined) delete process.env.VITEST;
+        else process.env.VITEST = savedVitest;
+      }
     } finally {
       ctx.database.close();
     }
