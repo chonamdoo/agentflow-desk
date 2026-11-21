@@ -281,6 +281,63 @@ async function discoverDrizzleSchemaTables(dbDir: string): Promise<DiscoveredTab
   return tables;
 }
 
+function stripTsComments(source: string): string {
+  let out = "";
+  let quote: string | null = null;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === undefined) continue;
+
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out += ch;
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (quote !== null) {
+      out += ch;
+      if (ch === "\\" && next !== undefined) {
+        out += next;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function scanRawTsSchemaFiles(dbDir: string): DiscoveredTable[] {
   const tsFiles = readdirSync(dbDir)
     .filter((file) => file.endsWith(".ts"))
@@ -292,7 +349,7 @@ function scanRawTsSchemaFiles(dbDir: string): DiscoveredTable[] {
 
   for (const file of tsFiles) {
     const rawContent = readFileSync(join(dbDir, file), "utf8");
-    const content = rawContent.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\r\n]*/g, "");
+    const content = stripTsComments(rawContent);
     for (const match of content.matchAll(tableCallRegex)) {
       const tableName = match[1];
       const startIdx = match.index;

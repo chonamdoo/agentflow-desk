@@ -1,5 +1,21 @@
 import { homedir } from "node:os";
-import { type AfBoardAllSnapshot, type ProjectionDb, parseBoardSnapshot } from "./projection-db";
+import {
+  type AfBoardAllSnapshot,
+  type ProjectionDb,
+  parseBoardSnapshot,
+  SnapshotValidationError,
+} from "./projection-db";
+
+function isValidJsonWatchLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
 
 export interface ProjectorCall {
   argv: string[];
@@ -216,6 +232,7 @@ export class Projector {
     if (this.activeWatch !== null) {
       const current = this.activeWatch;
       this.activeWatch = null;
+      void current.result.catch(() => {});
       current.stop();
     }
 
@@ -240,10 +257,10 @@ export class Projector {
     const run = this.executeRefreshLoop(epoch).finally(() => {
       if (this.inFlightRefresh === run) {
         this.inFlightRefresh = null;
-      }
-      const waiters = this.nextRefreshWaiters.splice(0);
-      for (const resolve of waiters) {
-        resolve();
+        const waiters = this.nextRefreshWaiters.splice(0);
+        for (const resolve of waiters) {
+          resolve();
+        }
       }
     });
     this.inFlightRefresh = run;
@@ -362,9 +379,17 @@ export class Projector {
       }
       const snapshot = parseBoardSnapshot(result.stdout);
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
-      this.db.applySnapshot(snapshot);
-      this.lastRefreshAt = Date.now();
-      this.safeNotifySnapshot(snapshot);
+      try {
+        this.db.applySnapshot(snapshot);
+        this.lastRefreshAt = Date.now();
+        this.safeNotifySnapshot(snapshot);
+      } catch (applyErr) {
+        if (applyErr instanceof SnapshotValidationError) {
+          this.lastRefreshAt = Date.now();
+          this.safeNotifySnapshot(snapshot);
+        }
+        this.safeReportError(applyErr);
+      }
     } catch (err) {
       if (!this.stopped && this.lifecycleEpoch === epoch) {
         this.safeReportError(err);
@@ -439,10 +464,6 @@ export class Projector {
     try {
       await this.runWatchLoop(epoch);
     } catch (err) {
-      if (this.healthyTimer !== null) {
-        clearTimeout(this.healthyTimer);
-        this.healthyTimer = null;
-      }
       if (!this.stopped && this.lifecycleEpoch === epoch) {
         this.safeReportError(err);
       }
@@ -454,13 +475,16 @@ export class Projector {
       this.watchStartCount += 1;
       this.watchStatus = "watching";
       const watchStartedAt = Date.now();
-      let linesReceived = 0;
+      let validJsonLinesReceived = 0;
 
       if (this.healthyTimer !== null) {
         clearTimeout(this.healthyTimer);
-      }
-      this.healthyTimer = setTimeout(() => {
         this.healthyTimer = null;
+      }
+      const localHealthyTimer = setTimeout(() => {
+        if (this.healthyTimer === localHealthyTimer) {
+          this.healthyTimer = null;
+        }
         if (
           !this.stopped &&
           this.lifecycleEpoch === epoch &&
@@ -469,6 +493,7 @@ export class Projector {
           this.resetWatchHealth(epoch);
         }
       }, this.watchHealthyAfterMs);
+      this.healthyTimer = localHealthyTimer;
 
       let processHandle: WatchProcess | null = null;
       let exitResult: ProjectorResult | null = null;
@@ -483,14 +508,17 @@ export class Projector {
           human: false,
           onLine: (line) => {
             if (this.stopped || this.lifecycleEpoch !== epoch || line.trim().length === 0) return;
-            linesReceived += 1;
-            if (this.consecutiveErrors > 0 || this.inboxAlert) {
-              this.resetWatchHealth(epoch);
+            if (isValidJsonWatchLine(line)) {
+              validJsonLinesReceived += 1;
+              if (this.consecutiveErrors > 0 || this.inboxAlert) {
+                this.resetWatchHealth(epoch);
+              }
             }
             void this.refresh(epoch);
           },
         });
         if (this.stopped || this.lifecycleEpoch !== epoch) {
+          void processHandle.result.catch(() => {});
           processHandle.stop();
           break;
         }
@@ -499,8 +527,8 @@ export class Projector {
       } catch (err) {
         thrownError = err;
       } finally {
-        if (this.healthyTimer !== null) {
-          clearTimeout(this.healthyTimer);
+        clearTimeout(localHealthyTimer);
+        if (this.healthyTimer === localHealthyTimer) {
           this.healthyTimer = null;
         }
         if (processHandle !== null && this.activeWatch === processHandle) {
@@ -516,7 +544,7 @@ export class Projector {
         exitResult !== null &&
         exitResult.code === 1 &&
         !exitResult.timedOut &&
-        (linesReceived >= 1 || elapsedMs >= this.watchHealthyAfterMs);
+        (validJsonLinesReceived >= 1 || elapsedMs >= this.watchHealthyAfterMs);
 
       if (isQualifiedExitOne) {
         this.exitOneRestarts += 1;

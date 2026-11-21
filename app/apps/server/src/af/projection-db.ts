@@ -210,6 +210,16 @@ export interface ProjectionDbStats {
   rebuiltOnOpen: boolean;
 }
 
+export class SnapshotValidationError extends Error {
+  readonly projectErrors: string[];
+
+  constructor(projectErrors: string[]) {
+    super(`Invalid snapshot project entries: ${projectErrors.join("; ")}`);
+    this.name = "SnapshotValidationError";
+    this.projectErrors = projectErrors;
+  }
+}
+
 const SCHEMA_STATEMENTS = [
   "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);",
   "CREATE TABLE runs (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));",
@@ -262,6 +272,39 @@ function isNullableString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
 }
 
+function validateRunActions(actions: unknown, projectId: string, runIndex: number): void {
+  if (actions === undefined || actions === null) return;
+  if (!Array.isArray(actions)) {
+    throw new Error(`Invalid snapshot run actions at index ${runIndex} for ${projectId}`);
+  }
+  for (let k = 0; k < actions.length; k += 1) {
+    const action = actions[k];
+    if (!isRecord(action) || typeof action.op !== "string") {
+      throw new Error(`Invalid snapshot run action at ${runIndex}.${k} for ${projectId}`);
+    }
+    if (action.argv !== undefined) {
+      if (!Array.isArray(action.argv) || action.argv.some((arg) => typeof arg !== "string")) {
+        throw new Error(`Invalid snapshot run action argv at ${runIndex}.${k} for ${projectId}`);
+      }
+    }
+    if (action.choices !== undefined) {
+      if (!Array.isArray(action.choices)) {
+        throw new Error(`Invalid snapshot run action choices at ${runIndex}.${k} for ${projectId}`);
+      }
+      for (const choice of action.choices) {
+        if (
+          !isRecord(choice) ||
+          typeof choice.label !== "string" ||
+          !Array.isArray(choice.argv) ||
+          choice.argv.some((arg) => typeof arg !== "string")
+        ) {
+          throw new Error(`Invalid snapshot run choice at ${runIndex}.${k} for ${projectId}`);
+        }
+      }
+    }
+  }
+}
+
 function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntry {
   if (!isRecord(entry)) {
     throw new Error(`Invalid snapshot project at index ${index}`);
@@ -290,6 +333,7 @@ function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntr
     ) {
       throw new Error(`Invalid snapshot run row at index ${j} for ${entry.id}`);
     }
+    validateRunActions(runItem.actions, entry.id, j);
   }
   if (!Array.isArray(entry.board.cards)) {
     throw new Error(`Invalid snapshot board.cards for ${entry.id}`);
@@ -324,9 +368,6 @@ export function parseBoardSnapshot(raw: string): AfBoardAllSnapshot {
   }
   if (!Array.isArray(parsed.projects)) {
     throw new Error("Board snapshot projects must be an array");
-  }
-  for (let i = 0; i < parsed.projects.length; i += 1) {
-    validateProjectEntry(parsed.projects[i], i);
   }
   return parsed as unknown as AfBoardAllSnapshot;
 }
@@ -479,7 +520,8 @@ export class ProjectionDb {
     }
 
     const activeIds = new Set<string>();
-    const projectErrors: string[] = [];
+    const validEntries: AfBoardProjectEntry[] = [];
+    const validationErrors: string[] = [];
 
     for (let i = 0; i < snapshot.projects.length; i += 1) {
       const rawEntry: unknown = snapshot.projects[i];
@@ -491,19 +533,29 @@ export class ProjectionDb {
         activeIds.add(entryId);
       }
       try {
-        const validEntry = validateProjectEntry(rawEntry, i);
-        this.withRecovery(() => {
-          runInTransaction(this.client, () => {
-            this.writeProjectInActiveTxn(validEntry);
-          });
-        });
+        validEntries.push(validateProjectEntry(rawEntry, i));
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
-        projectErrors.push(`${entryId ?? `index:${i}`}: ${detail}`);
+        validationErrors.push(`${entryId ?? `index:${i}`}: ${detail}`);
       }
     }
 
-    this.withRecovery(() => {
+    const writeErrors = this.withRecovery(() => {
+      const attemptErrors: string[] = [];
+      for (const entry of validEntries) {
+        try {
+          runInTransaction(this.client, () => {
+            this.writeProjectInActiveTxn(entry);
+          });
+        } catch (err) {
+          if (isCorruptionOrSchemaError(err)) {
+            throw err;
+          }
+          const detail = err instanceof Error ? err.message : String(err);
+          attemptErrors.push(`${entry.id}: ${detail}`);
+        }
+      }
+
       runInTransaction(this.client, () => {
         const existingProjects = this.client.prepare("SELECT id FROM projects").all() as Array<{
           id: string;
@@ -523,10 +575,12 @@ export class ProjectionDb {
         upsertMeta.run("global_json", JSON.stringify(snapshot.global ?? null));
         upsertMeta.run("self_json", JSON.stringify(snapshot.self ?? null));
       });
+      return attemptErrors;
     });
 
-    if (projectErrors.length > 0) {
-      throw new Error(`Invalid snapshot project entries: ${projectErrors.join("; ")}`);
+    const allErrors = [...validationErrors, ...writeErrors];
+    if (allErrors.length > 0) {
+      throw new SnapshotValidationError(allErrors);
     }
   }
 

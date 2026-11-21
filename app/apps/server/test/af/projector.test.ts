@@ -17,6 +17,7 @@ import {
   type AfBoardAllSnapshot,
   ProjectionDb,
   projectionDbPath,
+  SnapshotValidationError,
 } from "../../src/af/projection-db";
 import {
   Projector,
@@ -1308,11 +1309,229 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
       ],
     };
 
-    expect(() => db.applySnapshot(partialBadSnapshot)).toThrow(/proj-alpha/);
+    expect(() => db.applySnapshot(partialBadSnapshot)).toThrow(SnapshotValidationError);
     expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("WORKING");
     expect(db.getCard("proj-gamma", "card:g-1")?.card_state).toBe("QUEUED");
     expect(db.getProjects().map((p) => p.id)).toEqual(["proj-alpha", "proj-gamma"]);
     expect(db.getMeta("state_root")).toBe("/tmp/updated-state");
+    db.close();
+  });
+
+  it("Projector refresh commits valid projects, prunes stale projects, and notifies snapshot even when one project row is malformed", async () => {
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+    const snapshots: AfBoardAllSnapshot[] = [];
+    const errors: unknown[] = [];
+
+    let pass = 0;
+    const invoke = async (call: ProjectorCall): Promise<ProjectorResult> => {
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        pass += 1;
+        if (pass === 1) {
+          return {
+            code: 0,
+            stdout: JSON.stringify(
+              makeBoardSnapshot({ cardState: "WORKING", includeSecondProject: true }),
+            ),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            schema: "af-board/1",
+            state_root: "/tmp/partial-state",
+            global: { hold: null, roles: [] },
+            projects: [
+              {
+                id: "proj-alpha",
+                path: "/tmp/repos/alpha",
+                kit: null,
+                board: {
+                  schema: "af-board/1",
+                  runs: [
+                    {
+                      run: "",
+                      desired: "live",
+                      intent_pending: false,
+                      origin: "card:c-1",
+                      request_id: null,
+                      attempt: null,
+                      waiting_on: "none",
+                      scope: { frozen: false, leaves: [] },
+                      cleanup: { pending: [], recovery: [] },
+                      lock: { held: false },
+                      card_state: "WORKING",
+                    },
+                  ],
+                  cards: [],
+                },
+              },
+              {
+                id: "proj-gamma",
+                path: "/tmp/repos/gamma",
+                kit: null,
+                board: {
+                  schema: "af-board/1",
+                  runs: [],
+                  cards: [
+                    {
+                      key: "card:g-1",
+                      origin: "card:g-1",
+                      title: "Gamma live",
+                      provider: "codex",
+                      host: "host-local",
+                      request_id: "55555555-5555-4555-8555-555555555555",
+                      run: null,
+                      card_state: "QUEUED",
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+
+    const { watches, watchSpawner } = createControlledWatchFactory();
+    const projector = new Projector({
+      db,
+      invoke,
+      watch: watchSpawner,
+      cwd: home,
+      onSnapshot: (s) => snapshots.push(s),
+      onError: (e) => errors.push(e),
+    });
+
+    await projector.start();
+    expect(db.getProjects().map((p) => p.id)).toEqual(["proj-alpha", "proj-beta"]);
+    expect(snapshots).toHaveLength(1);
+    const firstRefreshAt = projector.getStats().lastRefreshAt;
+
+    watches[0]?.emitLine('{"event":"partial_bad"}');
+    await flushMicrotasks();
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(SnapshotValidationError);
+    expect(snapshots).toHaveLength(2);
+    expect(projector.getStats().lastRefreshAt).not.toBeNull();
+    expect(projector.getStats().lastRefreshAt).toBeGreaterThanOrEqual(firstRefreshAt ?? 0);
+    expect(db.getProjects().map((p) => p.id)).toEqual(["proj-alpha", "proj-gamma"]);
+    expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("WORKING");
+    expect(db.getCard("proj-gamma", "card:g-1")?.card_state).toBe("QUEUED");
+    expect(db.getCard("proj-beta", "card:b-1")).toBeNull();
+    expect(db.getMeta("state_root")).toBe("/tmp/partial-state");
+
+    projector.stop();
+    db.close();
+  });
+
+  it("does not treat repeated non-JSON watch noise lines + exit 1 as healthy rollover and guards stop rejection", async () => {
+    vi.useFakeTimers();
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+
+    const invoke = async (call: ProjectorCall): Promise<ProjectorResult> => {
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify(makeBoardSnapshot()),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+
+    const watchNotices: WatchErrorNotice[] = [];
+    const watches: ControlledWatchStream[] = [];
+    let emitGarbageAndCrash = true;
+
+    const watchSpawner = (call: ProjectorCall): WatchProcess => {
+      const factory = createControlledWatchFactory();
+      const proc = factory.watchSpawner(call);
+      const stream = factory.watches[0];
+      if (stream) {
+        watches.push(stream);
+        if (emitGarbageAndCrash) {
+          queueMicrotask(() => {
+            stream.emitLine("panic: unexpected stderr leaked to stdout");
+            stream.exit(1);
+          });
+        }
+      }
+      return {
+        result: proc.result,
+        stop: () => {
+          stream?.fail(new Error("rejected on stop"));
+        },
+      };
+    };
+
+    const projector = new Projector({
+      db,
+      invoke,
+      watch: watchSpawner,
+      cwd: home,
+      onWatchError: (notice) => watchNotices.push(notice),
+    });
+
+    await projector.start();
+    await flushMicrotasks();
+    expect(watches).toHaveLength(1);
+    expect(projector.getWatchState().exitOneRestarts).toBe(0);
+    expect(projector.getWatchState().consecutiveErrors).toBe(1);
+    expect(projector.getWatchState().status).toBe("backoff");
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushMicrotasks();
+    expect(watches).toHaveLength(2);
+    expect(projector.getWatchState().consecutiveErrors).toBe(2);
+    expect(projector.getWatchState().inboxAlert).toBe(true);
+    expect(watchNotices).toHaveLength(1);
+
+    emitGarbageAndCrash = false;
+    await vi.advanceTimersByTimeAsync(4_000);
+    await flushMicrotasks();
+    expect(watches).toHaveLength(3);
+
+    watches[2]?.emitLine('{"event":"valid_json"}');
+    await flushMicrotasks();
+    expect(projector.getWatchState().consecutiveErrors).toBe(0);
+    expect(projector.getWatchState().inboxAlert).toBe(false);
+
+    projector.stop();
+    await flushMicrotasks();
+    db.close();
+  });
+
+  it("applySnapshot preserves all valid projects across single outer withRecovery rebuild", () => {
+    const home = makeTempHome();
+    const dbPath = projectionDbPath(home);
+    const db = new ProjectionDb(dbPath);
+    const initial = makeBoardSnapshot({ cardState: "WORKING", includeSecondProject: true });
+    db.applySnapshot(initial);
+
+    const saboteur = new DatabaseSync(dbPath);
+    saboteur.exec("DROP TABLE cards;");
+    saboteur.close();
+
+    const updated = makeBoardSnapshot({
+      cardState: "READY_TO_MERGE",
+      desired: "done",
+      includeSecondProject: true,
+    });
+    db.applySnapshot(updated);
+    expect(db.getStats().rebuildCount).toBe(1);
+    expect(db.getProjects().map((p) => p.id)).toEqual(["proj-alpha", "proj-beta"]);
+    expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("READY_TO_MERGE");
+    expect(db.getCard("proj-beta", "card:b-1")?.card_state).toBe("CANCELLED");
+    expect(db.getMeta("board_schema")).toBe("af-board/1");
     db.close();
   });
 });
