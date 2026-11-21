@@ -97,6 +97,7 @@ pub enum Verb {
         drop: Option<u64>,
         dry_run: bool,
     },
+    Help,
 }
 
 fn path_arg(flag: &str, value: &str) -> Result<String, String> {
@@ -132,7 +133,27 @@ fn clean(what: &str, value: &str) -> Result<(), String> {
 
 /// Exact options, each at most once (`--depends-on`/`--select` repeat), no
 /// abbreviation.
+const HELP_VALUE_FLAGS: &[&str] = &[
+    "--run",
+    "--max-depth",
+    "--select",
+    "--profile",
+    "--root",
+    "--provision-root",
+    "--depends-on",
+    "--drop",
+    "--project",
+];
+
+pub fn is_help_args(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("help"))
+        || crate::has_help_flag(args, HELP_VALUE_FLAGS)
+}
+
 pub fn parse(args: &[String]) -> Result<Verb, String> {
+    if is_help_args(args) {
+        return Ok(Verb::Help);
+    }
     let (verb, rest) = args.split_first().ok_or("missing verb")?;
     let mut it = rest.iter();
     let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| -> Result<String, String> {
@@ -1456,6 +1477,7 @@ fn run_verb(args: &[String]) -> Outcome {
         Verb::List { run, json } => list(run.as_deref(), *json),
         Verb::Check => check(),
         Verb::Apply { drop, dry_run } => crate::stack_apply::run(*drop, *dry_run),
+        Verb::Help => Ok((format!("{USAGE}\n"), 0)),
         _ => staging_verb(&verb),
     }
 }

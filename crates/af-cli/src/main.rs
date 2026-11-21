@@ -228,6 +228,7 @@ const HOOK_NAMES: [&str; 10] = [
 enum Command {
     Managed(managed::Options),
     Version,
+    Help(&'static str),
     KitAssetsList,
     /// `composition list --routing`: the kit routing table's bytes
     /// (proposal work-type-router §3.1·§3.3; read only, writes nothing).
@@ -348,6 +349,13 @@ fn parse(args: &[String]) -> Option<Command> {
     }
     match words.as_slice() {
         ["--version"] => Some(Command::Version),
+        ["help" | "--help" | "-h"] => Some(Command::Help(USAGE)),
+        ["help", "skill", ..] => Some(Command::Help(skill_cmd::USAGE)),
+        ["help", "stack", ..] => Some(Command::Help(stack_staging::USAGE)),
+        ["help", "sandbox", ..] => Some(Command::Help(sandbox_cmd::USAGE)),
+        ["help", "install", ..] => Some(Command::Help(inst::USAGE)),
+        ["help", "uninstall", ..] => Some(Command::Help(af_install::uninstall::USAGE)),
+        ["help", ..] => Some(Command::Help(USAGE)),
         ["kit", "assets", "--list"] => Some(Command::KitAssetsList),
         ["composition", "list", "--routing"] => Some(Command::RoutingTable),
         ["composition", "list", "--routing", "--brief"] => Some(Command::RoutingBrief),
@@ -386,6 +394,12 @@ fn parse(args: &[String]) -> Option<Command> {
         ["plan", rest @ ..] => plan::parse(rest).map(Command::PlanSubmit),
         ["render", rest @ ..] => render_cmd::parse(rest).map(Command::Render),
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
+        ["stack", ..] if stack_staging::is_help_args(&args[1..]) => {
+            Some(Command::Help(stack_staging::USAGE))
+        }
+        ["skill", ..] if skill_cmd::is_help_args(&args[1..]) => {
+            Some(Command::Help(skill_cmd::USAGE))
+        }
         ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
         w if is_hook(w) => Some(Command::Hook(
             (*w.get(1)?).to_owned(),
@@ -405,6 +419,9 @@ fn parse(args: &[String]) -> Option<Command> {
 
 /// Whether the origin hands `args` to the installed binary.
 fn relayable(args: &[String]) -> bool {
+    if is_help_request(args) {
+        return false;
+    }
     match args.first().map(String::as_str) {
         None => false,
         Some(first) if SELF_HANDLED.contains(&first) => false,
@@ -413,6 +430,121 @@ fn relayable(args: &[String]) -> bool {
         Some("replay") if args.get(1).is_some_and(|a| a == "--export") => false,
         Some(_) => !is_dir_shorthand(args),
     }
+}
+
+pub(crate) fn has_help_flag(args: &[String], value_flags: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if matches!(a, "--help" | "-h") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Skip leading `--project <val>` / `--project=<val>` tokens before the command
+/// verb for M1 §25.2 forward safety (M0 `parse()` does not implement `--project`).
+/// Never strips mid-argv tokens so flag-value slots cannot shift help parity.
+fn strip_leading_project_args(mut args: &[String]) -> &[String] {
+    while let Some(first) = args.first().map(String::as_str) {
+        if first == "--project" {
+            args = args.get(2..).unwrap_or(&[]);
+        } else if first.starts_with("--project=") {
+            args = &args[1..];
+        } else {
+            break;
+        }
+    }
+    args
+}
+
+fn is_help_request(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("help" | "--help" | "-h") => true,
+        Some("skill") => skill_cmd::is_help_args(&args[1..]),
+        Some("stack") => stack_staging::is_help_args(&args[1..]),
+        _ => false,
+    }
+}
+
+/// Canonical label for the 14 pin-input write verbs gated pre-`relay` when
+/// in-scope (CONTRACTS.md §5.3, M0 DC-1a), including `--dry-run` and bare
+/// `af skill` (`Verb::Pick`). Evaluates `is_help_request(args)` strictly on raw
+/// `args` BEFORE skipping leading `--project` prefixes so help exemption implies
+/// `!relayable(args)` with zero parity differential.
+fn pin_write_verb_label(args: &[String]) -> Option<&'static str> {
+    if is_help_request(args) {
+        return None;
+    }
+    let eff = strip_leading_project_args(args);
+    match eff.first().map(String::as_str) {
+        Some("skill") => match eff.get(1).map(String::as_str) {
+            None => Some("skill"),
+            Some("attach") => Some("skill attach"),
+            Some("detach") => Some("skill detach"),
+            Some("add") => Some("skill add"),
+            Some("apply") => Some("skill apply"),
+            Some("remove") => Some("skill remove"),
+            Some("sync") => Some("skill sync"),
+            Some("update") => Some("skill update"),
+            Some("source") => match eff.get(2).map(String::as_str) {
+                Some("add") => Some("skill source add"),
+                Some("remove") => Some("skill source remove"),
+                _ => None,
+            },
+            _ => None,
+        },
+        Some("stack") => match eff.get(1).map(String::as_str) {
+            Some("confirm") => Some("stack confirm"),
+            Some("set") => Some("stack set"),
+            Some("remove") => Some("stack remove"),
+            Some("apply") => Some("stack apply"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluate the M0 `DC-1a` pre-`relay` pin-verb gate for `args` using `classify`.
+fn gate_pin_verb(
+    args: &[String],
+    classify: impl FnOnce() -> (principal::ScopeClass, Option<String>),
+) -> Option<(u8, String)> {
+    let verb = pin_write_verb_label(args)?;
+    let (cls, detail) = classify();
+    let msg = match cls {
+        principal::ScopeClass::Outside => return None,
+        principal::ScopeClass::RoleScope => format!(
+            "forbidden_role: `{verb}` is forbidden inside a role scope (CONTRACTS.md §5.3); nothing was written"
+        ),
+        principal::ScopeClass::WorkerLeaf => format!(
+            "forbidden_in_leaf: `{verb}` is forbidden inside a worker leaf (CONTRACTS.md §5.3); nothing was written"
+        ),
+        principal::ScopeClass::ControlOrTaskLeaf => format!(
+            "forbidden_in_leaf: `{verb}` is forbidden inside a control/task scope (CONTRACTS.md §5.3); nothing was written"
+        ),
+        principal::ScopeClass::StartScope => format!(
+            "forbidden_in_leaf: `{verb}` is forbidden inside a start scope (CONTRACTS.md §5.3); nothing was written"
+        ),
+        principal::ScopeClass::Error => {
+            let reason = detail
+                .as_deref()
+                .unwrap_or("missing/corrupt scope.json or unreadable /proc/self/cgroup");
+            format!(
+                "forbidden_in_leaf: scope classification failed ({reason}) — failing closed for `{verb}` (CONTRACTS.md §5.3); nothing was written"
+            )
+        }
+    };
+    Some((2, msg))
 }
 
 /// Replace this process with `file` (a verified fd): argv and stdin are
@@ -443,6 +575,7 @@ pub(crate) type Outcome = Result<(String, u8), (String, u8)>;
 fn stub(command: &Command) -> String {
     match command {
         Command::Version => format!("af {VERSION}\n"),
+        Command::Help(usage) => format!("{usage}\n"),
         Command::KitAssetsList => {
             let mut out = String::new();
             for path in af_install::asset_paths() {
@@ -814,10 +947,7 @@ fn main() -> ExitCode {
     // A managed checkout is mutable worker data, including its private Git.
     // Refuse before self-handled mutations and before either relay shortcut.
     // This external, read-only lookup never trusts task-local kit metadata.
-    if !matches!(
-        args.first().map(String::as_str),
-        Some("--version" | "help" | "--help")
-    ) {
+    if !is_help_request(&args) && args.first().map(String::as_str) != Some("--version") {
         let scope = std::env::current_dir()
             .map_err(|_| ())
             .and_then(|cwd| af_git::task::journal::managed_cwd(&cwd).map_err(|_| ()));
@@ -832,6 +962,12 @@ fn main() -> ExitCode {
             }
             return write_all("", &format!("af: {why}\n"), 2);
         }
+    }
+    if !seams::disabled("pin_verb_guard")
+        && let Some((code, why)) =
+            gate_pin_verb(&args, || principal::classify_scope_detail(None, None))
+    {
+        return write_all("", &format!("af: {why}\n"), code);
     }
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
@@ -1090,5 +1226,253 @@ mod tests {
         let ts = now_rfc3339();
         assert_eq!(ts.len(), 20);
         assert!(ts.ends_with('Z') && ts.as_bytes()[10] == b'T');
+    }
+
+    #[test]
+    fn pin_verb_gate_table() {
+        use principal::ScopeClass;
+
+        let write_cases: &[&[&str]] = &[
+            &["skill"],
+            &["skill", "attach", "s1", "--node", "work"],
+            &["skill", "attach", "s1", "--node", "work", "--dry-run"],
+            &["skill", "detach", "s1", "--node", "work"],
+            &["skill", "detach", "s1", "--node", "work", "--dry-run"],
+            &["skill", "add", ".agent-flow/local-skills/s1"],
+            &["skill", "add", ".agent-flow/local-skills/s1", "--dry-run"],
+            &["skill", "add", "s1@src"],
+            &["skill", "add", "s1@src", "--dry-run"],
+            &["skill", "apply"],
+            &["skill", "apply", "--dry-run"],
+            &["skill", "remove", "s1"],
+            &["skill", "remove", "s1", "--dry-run"],
+            &[
+                "skill", "source", "add", "src", "--kind", "path", "--url", "../src",
+            ],
+            &[
+                "skill",
+                "source",
+                "add",
+                "src",
+                "--kind",
+                "path",
+                "--url",
+                "../src",
+                "--dry-run",
+            ],
+            &["skill", "source", "remove", "src"],
+            &["skill", "source", "remove", "src", "--dry-run"],
+            &["skill", "sync"],
+            &["skill", "sync", "--dry-run"],
+            &["skill", "update", "--all"],
+            &["skill", "update", "--all", "--dry-run"],
+            &["stack", "confirm", "--select", "rust"],
+            &["stack", "confirm", "--select", "rust", "--dry-run"],
+            &["stack", "set", "api", "--profile", "rust", "--root", "."],
+            &[
+                "stack",
+                "set",
+                "api",
+                "--profile",
+                "rust",
+                "--root",
+                ".",
+                "--dry-run",
+            ],
+            &["stack", "remove", "api"],
+            &["stack", "remove", "api", "--dry-run"],
+            &["stack", "apply"],
+            &["stack", "apply", "--dry-run"],
+        ];
+
+        let in_scope_classes = [
+            (ScopeClass::RoleScope, "forbidden_role:"),
+            (ScopeClass::WorkerLeaf, "forbidden_in_leaf:"),
+            (ScopeClass::ControlOrTaskLeaf, "forbidden_in_leaf:"),
+            (ScopeClass::StartScope, "forbidden_in_leaf:"),
+            (ScopeClass::Error, "forbidden_in_leaf:"),
+        ];
+
+        for raw in write_cases {
+            let argv = words(raw);
+            assert!(
+                gate_pin_verb(&argv, || (ScopeClass::Outside, None)).is_none(),
+                "Outside must allow write verb {raw:?}"
+            );
+            for (scope, prefix) in in_scope_classes {
+                let res = gate_pin_verb(&argv, || (scope, None));
+                let Some((code, msg)) = res else {
+                    panic!("expected refusal for {raw:?} in {scope:?}");
+                };
+                assert_eq!(code, 2, "{raw:?} in {scope:?}");
+                assert!(
+                    msg.starts_with(prefix),
+                    "expected {prefix:?} for {raw:?} in {scope:?}, got {msg:?}"
+                );
+                if scope == ScopeClass::Error {
+                    assert!(
+                        msg.contains("scope classification failed"),
+                        "Error message must explain scope failure: {msg:?}"
+                    );
+                }
+            }
+        }
+
+        let read_and_help_cases: &[&[&str]] = &[
+            &["skill", "list"],
+            &["skill", "list", "--json"],
+            &["skill", "show", "s1"],
+            &["skill", "check"],
+            &["skill", "search", "term"],
+            &["skill", "source", "list"],
+            &["skill", "completion", "bash"],
+            &["stack", "list"],
+            &["stack", "check"],
+            &["stack", "detect"],
+            &["help"],
+            &["--help"],
+            &["-h"],
+            &["help", "skill"],
+            &["help", "stack"],
+            &["skill", "help"],
+            &["skill", "--help"],
+            &["skill", "-h"],
+            &["skill", "apply", "--help"],
+            &["skill", "attach", "-h"],
+            &["skill", "source", "add", "--help"],
+            &["skill", "source", "help"],
+            &["skill", "show", "help"],
+            &["skill", "search", "help"],
+            &["stack", "help"],
+            &["stack", "--help"],
+            &["stack", "-h"],
+            &["stack", "set", "--help"],
+            &["stack", "confirm", "--help"],
+            &["stack", "detect", "--help"],
+            &["status"],
+            &["continue"],
+            &["abort"],
+        ];
+
+        let all_classes = [
+            ScopeClass::Outside,
+            ScopeClass::RoleScope,
+            ScopeClass::WorkerLeaf,
+            ScopeClass::ControlOrTaskLeaf,
+            ScopeClass::StartScope,
+            ScopeClass::Error,
+        ];
+
+        for raw in read_and_help_cases {
+            let argv = words(raw);
+            for scope in all_classes {
+                assert_eq!(
+                    gate_pin_verb(&argv, || (scope, None)),
+                    None,
+                    "read/help/other verb {raw:?} must be allowed in {scope:?}"
+                );
+            }
+        }
+
+        // Global `--project`, operand `"help"`, and flag value `-h` MUST NOT bypass the pin-verb gate!
+        for bypass_attempt in [
+            &["--project", "p1", "skill", "apply"][..],
+            &[
+                "--project=p1",
+                "stack",
+                "set",
+                "api",
+                "--profile",
+                "rust",
+                "--root",
+                ".",
+            ][..],
+            &["--project", "p1", "skill"][..],
+            &["skill", "add", "help"][..],
+            &["skill", "remove", "help"][..],
+            &["skill", "source", "remove", "help"][..],
+            &["stack", "confirm", "help"][..],
+            &["stack", "remove", "help"][..],
+            &[
+                "skill", "source", "add", "x", "--kind", "path", "--url", "-h",
+            ][..],
+            &[
+                "stack",
+                "set",
+                "default",
+                "--profile",
+                "fixture",
+                "--root",
+                "--project=x",
+                "--provision-root",
+                "-h",
+                "--gates-always",
+            ][..],
+            &[
+                "skill",
+                "add",
+                "s1@src",
+                "--path",
+                "--project=x",
+                "--node",
+                "-h",
+            ][..],
+        ] {
+            let argv = words(bypass_attempt);
+            let res = gate_pin_verb(&argv, || (ScopeClass::WorkerLeaf, None));
+            assert!(
+                matches!(res, Some((2, ref msg)) if msg.starts_with("forbidden_in_leaf:")),
+                "{bypass_attempt:?} -> {res:?}"
+            );
+            assert!(!is_help_request(&argv), "{bypass_attempt:?}");
+        }
+
+        // All valid help requests must run locally (`!relayable`) and match raw `is_help_request`.
+        for h in [
+            &["help"][..],
+            &["--help"][..],
+            &["-h"][..],
+            &["skill", "--help"][..],
+            &["skill", "apply", "--help"][..],
+            &["skill", "source", "help"][..],
+            &["stack", "--help"][..],
+            &["stack", "set", "--help"][..],
+            &["stack", "confirm", "--help"][..],
+        ] {
+            let argv = words(h);
+            assert!(is_help_request(&argv), "{h:?}");
+            assert!(!relayable(&argv), "help command must not relay: {h:?}");
+            assert_eq!(pin_write_verb_label(&argv), None, "{h:?}");
+        }
+
+        // Invariant: `pin_write_verb_label` NEVER exempts a `skill`/`stack` argv as help unless
+        // `is_help_request(raw_args) && !relayable(raw_args)` also holds.
+        for raw in read_and_help_cases {
+            let argv = words(raw);
+            if matches!(argv.first().map(String::as_str), Some("skill" | "stack")) {
+                assert_eq!(pin_write_verb_label(&argv), None);
+                if is_help_request(&argv) {
+                    assert!(!relayable(&argv), "{raw:?}");
+                }
+            }
+        }
+
+        // Top-level & nested help routes cleanly to usage text with rc 0.
+        for (argv, expected) in [
+            (&["help"][..], USAGE),
+            (&["--help"][..], USAGE),
+            (&["-h"][..], USAGE),
+            (&["skill", "--help"][..], skill_cmd::USAGE),
+            (&["skill", "apply", "--help"][..], skill_cmd::USAGE),
+            (&["skill", "source", "add", "-h"][..], skill_cmd::USAGE),
+            (&["stack", "--help"][..], stack_staging::USAGE),
+            (&["stack", "set", "--help"][..], stack_staging::USAGE),
+            (&["stack", "detect", "--help"][..], stack_staging::USAGE),
+        ] {
+            let cmd = parse(&words(argv)).expect("help command must parse");
+            let (out, code) = run(&cmd).expect("help command must succeed");
+            assert_eq!(code, 0, "{argv:?}");
+            assert_eq!(out, format!("{expected}\n"), "{argv:?}");
+        }
     }
 }

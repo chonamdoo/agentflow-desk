@@ -1579,12 +1579,7 @@ fn pid_is_in_scope(pid: u32) -> bool {
     let Ok(text) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
         return true;
     };
-    for line in text.lines() {
-        if let Some(cg) = line.strip_prefix("0::") {
-            return cgroup_path_has_scope_segment(cg.trim());
-        }
-    }
-    true
+    parse_cgroup_v2_path(&text).is_none_or(cgroup_path_has_scope_segment)
 }
 
 impl TimedLock {
@@ -2070,46 +2065,86 @@ pub fn open_root_for_scope_checked(
     }
 }
 
+/// Parse the unified cgroup v2 (`0::`) path from `/proc/<pid>/cgroup` text,
+/// ignoring legacy v1 controller lines on hybrid hosts.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_cgroup_v2_path(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::trim))
+}
+
 /// Read current process's unified cgroup v2 path from `/proc/self/cgroup`.
 #[cfg(target_os = "linux")]
 pub(crate) fn self_cgroup_v2_path() -> io::Result<String> {
     let text = fs::read_to_string("/proc/self/cgroup")?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("0::") {
-            return Ok(rest.trim().to_owned());
-        }
-    }
-    Err(io::Error::other("no v2 entry in /proc/self/cgroup"))
+    parse_cgroup_v2_path(&text)
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("no v2 entry in /proc/self/cgroup"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+fn is_legacy_start_prefix(id: &str) -> bool {
+    id.len() == 12
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_af_id_chars(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_af_role_base(seg: &str) -> bool {
+    let Some(rest) = seg.strip_prefix("role-") else {
+        return false;
+    };
+    is_af_id_chars(rest)
+        && (rest.strip_prefix("pm-").is_some_and(|id| !id.is_empty())
+            || rest
+                .strip_prefix("orchestrator-")
+                .is_some_and(|id| !id.is_empty()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_af_leaf_seg(seg: &str) -> bool {
+    const PREFIXES: [&str; 7] = [
+        "worker-",
+        "task-",
+        "verify-",
+        "provision-",
+        "review-",
+        "control-",
+        "session-",
+    ];
+    PREFIXES
+        .iter()
+        .find_map(|p| seg.strip_prefix(p))
+        .is_some_and(is_af_id_chars)
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn cgroup_path_has_scope_segment(cg: &str) -> bool {
     let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in &segs {
+    for (idx, seg) in segs.iter().enumerate() {
+        let child = segs.get(idx + 1).copied();
         if let Some(id) = seg.strip_prefix("run-")
             && valid_uuid(id)
         {
             return true;
         }
         if let Some(id) = seg.strip_prefix("start-")
-            && (valid_uuid(id)
-                || (id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')))
+            && (valid_uuid(id) || is_legacy_start_prefix(id))
+            && !child.is_some_and(|c| c.contains('.'))
         {
             return true;
         }
-        if seg.starts_with("role-") && seg.len() > 5 {
-            return true;
-        }
-    }
-    for pair in segs.windows(2) {
-        if pair[0].starts_with("role-")
-            && (pair[1].starts_with("worker-")
-                || pair[1].starts_with("task-")
-                || pair[1].starts_with("verify-")
-                || pair[1].starts_with("provision-")
-                || pair[1].starts_with("review-")
-                || pair[1].starts_with("control-"))
-        {
+        if is_af_role_base(seg) && child.is_none_or(is_af_leaf_seg) {
             return true;
         }
     }
@@ -3121,12 +3156,7 @@ fn is_proc_gone(e: &io::Error) -> bool {
 #[cfg(target_os = "linux")]
 pub fn pid_outside_scope_checked(pid: u32) -> io::Result<bool> {
     let cg = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-    for line in cg.lines() {
-        if let Some(path) = line.strip_prefix("0::") {
-            return Ok(!cgroup_path_has_scope_segment(path.trim()));
-        }
-    }
-    Ok(true)
+    Ok(parse_cgroup_v2_path(&cg).is_none_or(|path| !cgroup_path_has_scope_segment(path)))
 }
 
 #[cfg(target_os = "linux")]
@@ -4276,5 +4306,47 @@ mod tests {
         }
         drop(acq);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scope_segment_matching_ignores_v1_lines_and_systemd_unit_suffixes() {
+        let hybrid = "1:name=systemd:/afdesk-dev/run-0194b8c0-1234-7000-8000-000000000099/worker-1\n0::/user.slice/user-501.slice/session-4.scope\n";
+        assert_eq!(
+            parse_cgroup_v2_path(hybrid),
+            Some("/user.slice/user-501.slice/session-4.scope")
+        );
+        assert!(!cgroup_path_has_scope_segment(
+            parse_cgroup_v2_path(hybrid).unwrap()
+        ));
+
+        for non_af in [
+            "/user.slice/role-custom/session-4.scope",
+            "/user.slice/role-custom/session-4",
+            "/afdesk-dev/role-pm-proj1/session-4.scope",
+            "/system.slice/role-pm-proj1.service",
+            "/user.slice/run-u123456.scope",
+            "/system.slice/start-0194b8c0-1234-7000-8000-000000000099/unit.scope",
+            "/afdesk-dev/start-019600000000",
+        ] {
+            assert!(
+                !cgroup_path_has_scope_segment(non_af),
+                "unexpected match for non-af path {non_af:?}"
+            );
+        }
+
+        for af_path in [
+            "/afdesk-dev/run-0194b8c0-1234-7000-8000-000000000099/worker-1",
+            "/user.slice/run-0194b8c0-1234-7000-8000-000000000099/x.scope",
+            "/user.slice/user-1000.slice/afdesk-dev/run-0194b8c0-1234-7000-8000-000000000099",
+            "/afdesk-dev/role-pm-proj1/session-1",
+            "/afdesk-dev/role-orchestrator-global",
+            "/afdesk-dev/start-0194b8c0-1234-7000-8000-000000000099",
+            "/afdesk-dev/start-01960000-000",
+        ] {
+            assert!(
+                cgroup_path_has_scope_segment(af_path),
+                "expected match for AF path {af_path:?}"
+            );
+        }
     }
 }
