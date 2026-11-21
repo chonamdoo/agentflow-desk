@@ -68,6 +68,7 @@ const MAX_BUFFERED_OUTPUT_BYTES = 16 * 1024 * 1024;
 const LOGIN_SHELL_EXIT_GRACE_MS = 100;
 const CLOSE_DRAIN_FAST_MS = 25;
 const CLOSE_DRAIN_NORMAL_MS = 50;
+const CLOSE_DRAIN_MAX_MS = 500;
 
 function resolveAfVerb(argv: readonly string[]): string | undefined {
   for (let i = 0; i < argv.length; i += 1) {
@@ -243,6 +244,7 @@ function resolveStateRootFromLoginShell(
     let stderr = "";
     let settled = false;
     let exited = false;
+    let deadlineHit = false;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     let exitGraceTimer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -315,6 +317,7 @@ function resolveStateRootFromLoginShell(
     }
 
     deadlineTimer = setTimeout(() => {
+      deadlineHit = true;
       scheduleGroupKill(child.pid);
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -341,12 +344,12 @@ function resolveStateRootFromLoginShell(
 
     child.on("exit", () => {
       exited = true;
-      clearKillTimer();
+      if (!deadlineHit) clearKillTimer();
     });
 
     child.on("close", (code) => {
       exited = true;
-      clearKillTimer();
+      if (!deadlineHit) clearKillTimer();
       const value = parseMarkedStateRoot(stdout, mark);
       if (value) {
         finishOk(value, child);
@@ -449,7 +452,26 @@ function spawnAfProcess(
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let closeFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    let drainCode: number | undefined;
+    let drainStartedAt = 0;
     let child: ChildProcess | undefined;
+
+    const armNormalDrain = () => {
+      if (drainCode === undefined || settled || timedOut || aborted) return;
+      if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
+      const code = drainCode;
+      const remaining = CLOSE_DRAIN_MAX_MS - (Date.now() - drainStartedAt);
+      closeFallbackTimer = setTimeout(
+        () => {
+          if (settled) return;
+          child?.stdout?.destroy();
+          child?.stderr?.destroy();
+          finish(code);
+        },
+        Math.max(0, Math.min(CLOSE_DRAIN_NORMAL_MS, remaining)),
+      );
+      closeFallbackTimer.unref?.();
+    };
 
     const scheduleKill = () => {
       if (killTimer || !child) return;
@@ -508,6 +530,7 @@ function spawnAfProcess(
 
     child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
       stdout = appendBounded(stdout, chunk, maxChars);
+      armNormalDrain();
       if (!call.onLine) return;
       lineBuffer += chunk;
       const parts = lineBuffer.split(/\r?\n/);
@@ -519,6 +542,7 @@ function spawnAfProcess(
 
     child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
       stderr = appendBounded(stderr, chunk, maxChars);
+      armNormalDrain();
     });
 
     child.on("error", (error) => {
@@ -545,13 +569,9 @@ function spawnAfProcess(
         closeFallbackTimer.unref?.();
         return;
       }
-      closeFallbackTimer = setTimeout(() => {
-        if (settled) return;
-        child?.stdout?.destroy();
-        child?.stderr?.destroy();
-        finish(code);
-      }, CLOSE_DRAIN_NORMAL_MS);
-      closeFallbackTimer.unref?.();
+      drainCode = code;
+      drainStartedAt = Date.now();
+      armNormalDrain();
     });
 
     child.on("close", (exitCode, signal) => {
@@ -575,12 +595,14 @@ function countExistingLines(logFile: string, onLogError: (error: unknown) => voi
   }
 }
 
-function nextSeqForLog(logFile: string, onLogError: (error: unknown) => void): number {
+function peekNextSeq(logFile: string, onLogError: (error: unknown) => void): number {
   const key = resolvePath(logFile);
   const current = seqByLogFile.get(key) ?? countExistingLines(key, onLogError);
-  const next = current + 1;
-  seqByLogFile.set(key, next);
-  return next;
+  return current + 1;
+}
+
+function commitSeq(logFile: string, seq: number): void {
+  seqByLogFile.set(resolvePath(logFile), seq);
 }
 
 function validateExplicitStateRoot(value: string, sourceLabel: string): string {
@@ -609,13 +631,19 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
   const killGraceMs = opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   const stateRootCooldownMs = opts.stateRootRetryCooldownMs ?? DEFAULT_STATE_ROOT_COOLDOWN_MS;
   const maxStreamingOutputBytes = opts.maxStreamingOutputBytes ?? DEFAULT_STREAMING_OUTPUT_BYTES;
-  const reportLogError =
-    opts.onLogError ??
-    ((error: unknown) => {
+  const reportLogError = (error: unknown): void => {
+    try {
+      if (opts.onLogError) {
+        opts.onLogError(error);
+        return;
+      }
       console.error(
         `af-calls.jsonl write failed: ${error instanceof Error ? error.message : String(error)}`,
       );
-    });
+    } catch {
+      return;
+    }
+  };
 
   const resolveStateRoot = async (): Promise<string> => {
     const env = currentEnv();
@@ -665,7 +693,7 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
     const logPath = join(home, "af-calls.jsonl");
     try {
       mkdirSync(dirname(logPath), { recursive: true });
-      const seq = nextSeqForLog(logPath, reportLogError);
+      const seq = peekNextSeq(logPath, reportLogError);
       const entry = {
         seq,
         kind: call.kind,
@@ -675,6 +703,7 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
         human: call.human === true,
       };
       appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf8");
+      commitSeq(logPath, seq);
     } catch (error) {
       reportLogError(error);
     }

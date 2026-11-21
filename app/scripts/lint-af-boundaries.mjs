@@ -77,7 +77,7 @@ const NON_CALL_KEYWORDS = new Set([
 const EXACT_AF_LITERAL_RE = /["'`]afx?["'`]/;
 const AF_PATH_LITERAL_RE = /["'`][^"'`\n]*[\\/]afx?["'`]/;
 const LOCKED_AF_ARG_RE =
-  /\b(?:afPath|afExe|afBin|afCommand|lockedAf)\b|\.af\.path\b|resolveLockedAfPath|readLockedAfPath|readToolsLock|tools\.lock\.json/;
+  /\b(?:afPath|afExe|afBin|afCommand|lockedAf)\b|\.af\.path\b|resolveLockedAfPath|readLockedAfPath/;
 const STRING_LITERAL_RE = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g;
 
 const SHELL_PREFIX_WORDS = new Set(["exec", "command", "env", "nohup", "time", "nice", "sudo"]);
@@ -252,7 +252,7 @@ function collectTrackedBindings(stripped) {
   }
 
   const reqNsRe =
-    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*(["'])([^"']+)\2\s*\)/g;
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*(["'])([^"']+)\2\s*\)/g;
   for (const match of stripped.matchAll(reqNsRe)) {
     const name = match[1];
     const spec = match[3] ?? "";
@@ -262,7 +262,7 @@ function collectTrackedBindings(stripped) {
   }
 
   const reqDestructRe =
-    /\b(?:const|let|var)\s*\{([\s\S]*?)\}\s*=\s*require\s*\(\s*(["'])([^"']+)\2\s*\)/g;
+    /\b(?:const|let|var)\s*\{([\s\S]*?)\}\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*(["'])([^"']+)\2\s*\)/g;
   for (const match of stripped.matchAll(reqDestructRe)) {
     const body = match[1] ?? "";
     const spec = match[3] ?? "";
@@ -299,9 +299,21 @@ function collectTrackedBindings(stripped) {
 
   const taintedVars = new Set();
   const taintAssignRe =
-    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=[^;\n]*(?:\b(?:resolveLockedAfPath|readLockedAfPath|readToolsLock)\s*\(|tools\.lock\.json|\.af\.path\b)/g;
+    /(?<![.\w$])([A-Za-z_$][\w$]*)\s*(?::[^=;]{1,80})?=(?![=>])[^;]{0,400}?(?:\b(?:resolveLockedAfPath|readLockedAfPath)\s*\(|\.af\.path\b)/g;
   for (const match of stripped.matchAll(taintAssignRe)) {
     if (match[1]) taintedVars.add(match[1]);
+  }
+
+  const taintDestructureRe =
+    /\b(?:const|let|var)\s*\{\s*af\s*:\s*\{\s*path\s*(?::\s*([A-Za-z_$][\w$]*))?\s*[,}][^;]{0,200}?\}\s*=/g;
+  for (const match of stripped.matchAll(taintDestructureRe)) {
+    taintedVars.add(match[1] ?? "path");
+  }
+
+  const taintAfEntryRe =
+    /\b(?:const|let|var)\s*\{[^}]*?\bpath\s*(?::\s*([A-Za-z_$][\w$]*))?[^}]*\}\s*=\s*[\w$.]*\.af\b(?![\w$])/g;
+  for (const match of stripped.matchAll(taintAfEntryRe)) {
+    taintedVars.add(match[1] ?? "path");
   }
 
   return { callables, namespaces, taintedVars };
@@ -409,7 +421,7 @@ function readNextShellToken(segment, startIdx) {
 
 function shellStringInvokesAf(rawBody, depth = 0) {
   if (depth > 4) return false;
-  const body = rawBody.replaceAll("\\n", "\n");
+  const body = rawBody.replaceAll("\\n", "\n").replaceAll('\\"', '"').replaceAll("\\'", "'");
 
   const dashCRe = /(?:^|\s)-[A-Za-z]*c\s+("([^"\\]|\\.)*"|'([^'\\]|\\.)*')/g;
   for (const match of body.matchAll(dashCRe)) {
@@ -532,6 +544,16 @@ export function scanAfBoundaries(rootDir) {
       const idx = match.index ?? 0;
       const openIdx = idx + match[0].length - 1;
       record(idx, target.trim(), openIdx);
+    }
+
+    const inlineModuleRe =
+      /(?:\brequire\s*\(\s*(["'])(?:node:)?child_process\1\s*\)|\(\s*await\s+import\s*\(\s*(["'])(?:node:)?child_process\2\s*\)\s*\))\s*(?:\?\.)?\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:\?\.\s*)?\(/g;
+    for (const match of stripped.matchAll(inlineModuleRe)) {
+      const prop = match[3] ?? "";
+      if (!isTrackedProperty(prop)) continue;
+      const idx = match.index ?? 0;
+      const openIdx = idx + match[0].length - 1;
+      record(idx, `child_process.${prop}`, openIdx);
     }
 
     const bracketRe =
