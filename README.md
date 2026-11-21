@@ -22,7 +22,7 @@ CodeDen(MIT, v0.7.7)의 화면과 러너를 포크해 쓰되, **상태를 바꾸
 
 ## 코드의 위치
 
-- **M0**: agentFlow 저장소(`chonamdoo/agentFlow`)를 고친다. PR도 그 저장소에 연다.
+- **M0**: agentFlow 저장소(`chonamdoo/agentflow-core`)를 고친다. PR도 그 저장소에 연다.
 - **M1부터**: 이 저장소에 CodeDen 포크가 들어온다(기준 커밋 `911551159b30ae44367c1cea5f2ba3fa9f755346`).
 
 ## 라이선스
