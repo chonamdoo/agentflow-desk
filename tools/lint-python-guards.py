@@ -645,8 +645,11 @@ def _check_inline_subprocess_node(
                 lines = arg_src | _node_lines(extra_arg, line_offset)
                 extra_hits.append((arg_hit, lines))
                 extra_src_lines.update(lines)
-        prefix_lines = _node_lines(elts[cmd_idx], line_offset) | _node_lines(flag, line_offset)
-        fallback_lines = _node_lines(code_node, line_offset) | prefix_lines | expr_lines | extra_src_lines
+        code_lines = _node_lines(code_node, line_offset)
+        prefix_lines = (
+            _node_lines(elts[cmd_idx], line_offset) | _node_lines(flag, line_offset) | code_lines
+        )
+        fallback_lines = prefix_lines | expr_lines | extra_src_lines
         lineno = line_offset + getattr(code_node, "lineno", getattr(seq, "lineno", 1))
         if is_python:
             init_taint: dict[str, set[int]] = {}
@@ -1188,6 +1191,7 @@ def _check_py_guard_3(
                 continue
             body = tok.string.lstrip("#").strip()
             noqa_match = NOQA_DIRECTIVE_RE.search(body)
+            pragma_match = PRAGMA_DIRECTIVE_RE.search(body)
             if noqa_match and (
                 noqa_match.start() > 0 or not NOQA_VALID_RE.match(noqa_match.group(1))
             ):
@@ -1208,7 +1212,9 @@ def _check_py_guard_3(
                         message="`# type: ignore` requires `[code]` and explicit reason",
                     )
                 )
-            elif PRAGMA_DIRECTIVE_RE.match(body) and not PRAGMA_VALID_RE.match(body):
+            elif pragma_match and (
+                pragma_match.start() > 0 or not PRAGMA_VALID_RE.match(pragma_match.group(1))
+            ):
                 violations.append(
                     Violation(
                         rule="PY-GUARD-3",

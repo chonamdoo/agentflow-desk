@@ -95,8 +95,8 @@ UNSAFE_IMPL_RE = re.compile(r"\bunsafe\s+impl\b")
 TEST_PATH_ATTR_RE = re.compile(r"^(?:[A-Za-z_]\w*::)*test(?:\s*\(.*\))?$")
 SAFETY_TEXT_RE = re.compile(r"\bSAFETY\s*:", re.IGNORECASE)
 ITEM_DECL_RE = re.compile(
-    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:unsafe\s+)?(?:async\s+)?"
-    r"(?:const\s+)?(?:extern\s+)?(?:fn|struct|enum|union|trait|impl|mod)\b"
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?"
+    r"(?:unsafe\s+)?(?:extern\s+)?(?:fn|struct|enum|union|trait|impl|mod)\b"
 )
 
 

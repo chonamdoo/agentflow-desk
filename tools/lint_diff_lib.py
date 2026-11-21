@@ -17,7 +17,7 @@ TYPE_IGNORE_DIRECTIVE_RE = re.compile(r"^type:\s*ignore\b", re.IGNORECASE)
 TYPE_IGNORE_VALID_RE = re.compile(
     r"^type:\s*ignore\[[A-Za-z0-9_,-]+(?:\s*,\s*[A-Za-z0-9_,-]+)*\]\s+(?:\u2014|--|-|:)\s+\S"
 )
-PRAGMA_DIRECTIVE_RE = re.compile(r"^pragma:\s*no\s+cover\b", re.IGNORECASE)
+PRAGMA_DIRECTIVE_RE = re.compile(r"(?:^|[\s#])(pragma:?\s*no\s+cover\b.*)", re.IGNORECASE)
 PRAGMA_VALID_RE = re.compile(r"^pragma:\s*no\s+cover\s+(?:\u2014|--|-|:)\s+\S")
 
 

@@ -627,25 +627,93 @@ def test_lint_diff_lib_head_parsing_and_missing_blob_fail_closed(tmp_path: Path)
         lint_diff_lib.read_git_blobs(repo, [("nonexistent.py", "HEAD")])
 
 
-def test_r3_rust_test_scope_no_leak_and_match_arm_and_tokio_test(tmp_path: Path) -> None:
-    src = (
+def test_r4_rust_cfg_test_struct_enum_and_match_arm_no_leak(tmp_path: Path) -> None:
+    struct_rs = tmp_path / "struct_leak.rs"
+    struct_rs.write_text(
         "pub struct S {\n"
         "    #[cfg(test)]\n"
         "    a: u8,\n"
         "}\n"
+        "pub fn prod_after_struct(x: Option<u8>) -> u8 {\n"
+        "    x.unwrap()\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_struct = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(struct_rs))
+    assert r_struct.returncode != 0
+    assert "struct_leak.rs:6: [R-INV-5]" in r_struct.stderr
+
+    enum_rs = tmp_path / "enum_leak.rs"
+    enum_rs.write_text(
         "pub enum E {\n"
         "    #[cfg(test)]\n"
         "    Var,\n"
         "}\n"
-        "fn prod_after_struct(x: Option<u8>, res: Result<u8, ()>) -> u8 {\n"
-        "    let _ = match res {\n"
-        "        Ok(v) => v,\n"
-        "        _ => kill_scope(0),\n"
-        "    };\n"
+        "pub fn prod_after_enum(x: Option<u8>) -> u8 {\n"
         "    x.unwrap()\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_enum = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(enum_rs))
+    assert r_enum.returncode != 0
+    assert "enum_leak.rs:6: [R-INV-5]" in r_enum.stderr
+
+    arm_brace_rs = tmp_path / "arm_brace.rs"
+    arm_brace_rs.write_text(
+        "pub fn f(v: u8, x: Option<u8>) -> u8 {\n"
+        "    match v {\n"
+        "        #[cfg(test)]\n"
+        "        0 => 1,\n"
+        "        _ => {\n"
+        "            x.unwrap()\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_arm_brace = _run_tool(
+        "lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(arm_brace_rs)
+    )
+    assert r_arm_brace.returncode != 0
+    assert "arm_brace.rs:6: [R-INV-5]" in r_arm_brace.stderr
+
+    arm_next_rs = tmp_path / "arm_next.rs"
+    arm_next_rs.write_text(
+        "pub fn f(v: u8) -> u8 {\n"
+        "    match v {\n"
+        "        #[cfg(test)]\n"
+        "        0 => 1,\n"
+        "        _ => 2,\n"
+        "    }\n"
+        "}\n"
+        "pub fn prod_after_match(x: Option<u8>) -> u8 {\n"
+        "    x.unwrap()\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_arm_next = _run_tool(
+        "lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(arm_next_rs)
+    )
+    assert r_arm_next.returncode != 0
+    assert "arm_next.rs:9: [R-INV-5]" in r_arm_next.stderr
+
+
+def test_r4_rust_match_arrow_raii_guard_qualifiers_and_tokio(tmp_path: Path) -> None:
+    clean_rs = tmp_path / "crates" / "af-cli" / "src" / "clean_r4.rs"
+    clean_rs.parent.mkdir(parents=True)
+    clean_rs.write_text(
+        "fn handle(res: Result<(), ()>, dir: &Dir, wait: u64) {\n"
+        "    match res {\n"
+        "        Ok(_) => { ok(); }\n"
+        "        _ => kill_scope(0),\n"
+        "    }\n"
+        "    let _guard = match dir.lock_timeout(wait) {\n"
+        "        Ok(g) => g,\n"
+        "        Err(_) => return,\n"
+        "    };\n"
         "}\n"
         "#[cfg(test)]\n"
-        "fn generic_helper<T, U>(x: Option<T>, _u: U) -> T\n"
+        "pub const unsafe fn generic_helper<T, U>(x: Option<T>, _u: U) -> T\n"
         "where\n"
         "    T: Clone,\n"
         "    U: Copy,\n"
@@ -655,20 +723,24 @@ def test_r3_rust_test_scope_no_leak_and_match_arm_and_tokio_test(tmp_path: Path)
         '#[tokio::test(flavor = "multi_thread")]\n'
         "async fn async_test(x: Option<u8>) {\n"
         "    x.unwrap();\n"
-        "}\n"
+        "}\n",
+        encoding="utf-8",
     )
-    target = tmp_path / "crates" / "af-cli" / "src" / "leak.rs"
-    target.parent.mkdir(parents=True)
-    target.write_text(src, encoding="utf-8")
+    r_clean = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(clean_rs))
+    assert r_clean.returncode == 0, r_clean.stderr
 
-    res = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(target))
-    assert res.returncode != 0
-    assert "[R-INV-5]" in res.stderr
-    assert "leak.rs:14: [R-INV-5]" in res.stderr
-    assert "leak.rs:12:" not in res.stderr
-    assert "leak.rs:22:" not in res.stderr
-    assert "leak.rs:26:" not in res.stderr
-    assert "[R-INV-2]" not in res.stderr
+    bad_rs = tmp_path / "crates" / "af-cli" / "src" / "bad_r4.rs"
+    bad_rs.write_text(
+        "fn bad(dir: &Dir, wait: u64) {\n"
+        "    _ = kill_scope(0);\n"
+        "    let _ = dir.lock_timeout(wait);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_bad = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(bad_rs))
+    assert r_bad.returncode != 0
+    assert "bad_r4.rs:2: [R-INV-2]" in r_bad.stderr
+    assert "bad_r4.rs:3: [R-INV-2]" in r_bad.stderr
 
 
 @pytest.mark.parametrize(
@@ -676,9 +748,11 @@ def test_r3_rust_test_scope_no_leak_and_match_arm_and_tokio_test(tmp_path: Path)
     [
         '#[expect(unused, reason = "masking unused_must_use")]',
         '#[expect(warnings, reason = "masking all")]',
+        '#[expect(clippy::correctness, reason = "masking correctness")]',
+        '#[expect(clippy::suspicious, reason = "masking suspicious")]',
         '#[expect(clippy::restriction, reason = "masking unwrap")]',
         '#[expect(clippy::all, reason = "too broad")]',
-        '#[expect(clippy::let_underscore_must_use, reason = "   ")]',
+        '#[expect(clippy::too_many_arguments, reason = "   ")]',
     ],
 )
 def test_r3_r_inv_4_bans_lint_groups_and_blank_reason(tmp_path: Path, expect_attr: str) -> None:
@@ -696,6 +770,7 @@ def test_r3_r_inv_4_bans_lint_groups_and_blank_reason(tmp_path: Path, expect_att
         ("// biome-ignore lint/suspicious/noDoubleEquals: legacy cmp", False),
         ("// biome-ignore lint: whole lint category", False),
         ("// biome-ignore lint/style: missing rule", False),
+        ("// biome-ignore lint/style/useConst:    ", False),
         ("// biome-ignore lint/correctness/noUnusedVariables: unused", False),
         ("// biome-ignore lint/nursery/noFloatingPromises: async", False),
         ("// biome-ignore lint/style/useConst: loop reassignment requires let", True),
@@ -716,21 +791,37 @@ def test_r3_biome_ignore_strict_allowlist(
 
 
 def test_r3_no_comments_sh_heredoc_and_rust_raw_bytes(tmp_path: Path) -> None:
-    sh_file = tmp_path / "run.sh"
-    sh_file.write_text(
+    sh_herestr = tmp_path / "herestr.sh"
+    sh_herestr.write_text(
+        '#!/bin/sh\ncat <<< "$var"\n# ---- leaked after herestr ----\n',
+        encoding="utf-8",
+    )
+    r_herestr = _run_tool("lint-no-comments.py", "--repo", str(tmp_path), "--files", str(sh_herestr))
+    assert r_herestr.returncode != 0
+    assert "herestr.sh:3: [NC-1]" in r_herestr.stderr
+
+    sh_arith = tmp_path / "arith.sh"
+    sh_arith.write_text(
+        "#!/bin/sh\nval=$((a << b))\n# ---- leaked after arith ----\n",
+        encoding="utf-8",
+    )
+    r_arith = _run_tool("lint-no-comments.py", "--repo", str(tmp_path), "--files", str(sh_arith))
+    assert r_arith.returncode != 0
+    assert "arith.sh:3: [NC-1]" in r_arith.stderr
+
+    sh_heredoc = tmp_path / "heredoc.sh"
+    sh_heredoc.write_text(
         "#!/bin/sh\n"
-        'cat <<< "$var"\n'
-        "val=$((1 << 2))\n"
         "cat <<'EOF'\n"
         "# ---- allowed inside heredoc ----\n"
         "EOF\n"
         "# ---- leaked banner ----\n",
         encoding="utf-8",
     )
-    sh_res = _run_tool("lint-no-comments.py", "--repo", str(tmp_path), "--files", str(sh_file))
+    sh_res = _run_tool("lint-no-comments.py", "--repo", str(tmp_path), "--files", str(sh_heredoc))
     assert sh_res.returncode != 0
-    assert "run.sh:7: [NC-1]" in sh_res.stderr
-    assert "run.sh:5:" not in sh_res.stderr
+    assert "heredoc.sh:5: [NC-1]" in sh_res.stderr
+    assert "heredoc.sh:3:" not in sh_res.stderr
 
     rs_file = tmp_path / "raw.rs"
     rs_file.write_bytes(
@@ -780,14 +871,19 @@ def test_r3_py_guard_1_bypasses_and_py_guard_3_noqa_variants(tmp_path: Path) -> 
         "b = 2  # ruff: noqa: F401\n"
         "c = 3  # note # noqa\n"
         "d = 4  # note # noqa: E501 -- late\n"
-        "e = 5  # ruff: noqa: F401 -- explicit test export\n",
+        "e = 5  # ruff: noqa: F401 -- explicit test export\n"
+        "f = 6  # pragma no cover\n"
+        "g = 7  # note # pragma: no cover\n"
+        "h = 8  # note # pragma: no cover -- excuse\n"
+        "j = 9  # pragma: no cover -- unreachable fallback\n",
         encoding="utf-8",
     )
     r4 = _run_tool("lint-python-guards.py", "--repo", str(tmp_path), "--files", str(noqa_bad))
     assert r4.returncode != 0
-    for ln in (1, 2, 3, 4):
+    for ln in (1, 2, 3, 4, 6, 7, 8):
         assert f"bad_noqa.py:{ln}: [PY-GUARD-3]" in r4.stderr
     assert "bad_noqa.py:5:" not in r4.stderr
+    assert "bad_noqa.py:9:" not in r4.stderr
 
 
 def test_r3_p6_if_else_union_read_text_and_shell_redirs(tmp_path: Path) -> None:
@@ -811,12 +907,25 @@ def test_r3_p6_if_else_union_read_text_and_shell_redirs(tmp_path: Path) -> None:
         '    data = (run / "ledger.jsonl").read_text().replace("a", "b")\n'
         '    raw = (run / "ledger.jsonl").read_text()\n'
         '    fixed = raw.replace("a", "b")\n'
-        '    subprocess.run("ls >/dev/null 2>&1 >&2 &>/dev/null 2>>/dev/null", shell=True)\n'
+        '    subprocess.run(\n'
+        '        "cat /tmp/.agent-flow/runs/r1/ledger.jsonl >/dev/null 2>&1 >&2 &>/dev/null 2>>/dev/null",\n'
+        '        shell=True,\n'
+        "    )\n"
         "    return data, fixed\n",
         encoding="utf-8",
     )
     r2 = _run_tool("lint-python-guards.py", "--repo", str(tmp_path), "--files", str(clean_file))
     assert r2.returncode == 0, r2.stderr
+
+    bad_shell = tmp_path / "bad_shell.py"
+    bad_shell.write_text(
+        "import subprocess\n\n"
+        "def f():\n"
+        '    subprocess.run("echo x >> /tmp/.agent-flow/runs/r1/ledger.jsonl", shell=True)\n',
+        encoding="utf-8",
+    )
+    r3 = _run_tool("lint-python-guards.py", "--repo", str(tmp_path), "--files", str(bad_shell))
+    assert r3.returncode != 0 and "[PY-GUARD-2]" in r3.stderr
 
 
 def test_r3_p6_diff_mode_multiline_and_binding_attribution(tmp_path: Path) -> None:
@@ -878,6 +987,49 @@ def test_r3_p6_diff_mode_multiline_and_binding_attribution(tmp_path: Path) -> No
     r_multi = _run_lint_diff("--repo", str(repo), f"{bind_sha}..{multi_sha}")
     assert r_multi.returncode != 0
     assert "test_p6_diff.py:6: [PY-GUARD-2]" in r_multi.stderr
+
+
+def test_r4_p6_diff_mode_inline_python_c_multiline(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "repo")
+    target = repo / "tests" / "afdesk" / "test_inline_diff.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        "import subprocess, sys\n\n"
+        "def test_inline():\n"
+        "    subprocess.run([\n"
+        "        sys.executable,\n"
+        '        "-c",\n'
+        "        (\n"
+        '            "import pathlib; "\n'
+        '            "print(1)"\n'
+        "        ),\n"
+        "    ])\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/afdesk/test_inline_diff.py")
+    _git(repo, "commit", "-q", "-m", "clean inline")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    target.write_text(
+        "import subprocess, sys\n\n"
+        "def test_inline():\n"
+        "    subprocess.run([\n"
+        "        sys.executable,\n"
+        '        "-c",\n'
+        "        (\n"
+        '            "import pathlib; "\n'
+        """            "pathlib.Path('.agent-flow/runs/r1/x').write_text('bad')"\n"""
+        "        ),\n"
+        "    ])\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/afdesk/test_inline_diff.py")
+    _git(repo, "commit", "-q", "-m", "edit inner concatenated line of python -c")
+    inline_sha = _git(repo, "rev-parse", "HEAD")
+
+    r_inline = _run_lint_diff("--repo", str(repo), f"{base_sha}..{inline_sha}")
+    assert r_inline.returncode != 0
+    assert "[PY-GUARD-2]" in r_inline.stderr
 
 
 def test_r3_lint_diff_lib_hunk_old_plus_new_count() -> None:
