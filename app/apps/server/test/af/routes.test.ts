@@ -562,7 +562,15 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
 
     const h = createHarness();
 
-    for (const op of ["unknown", "merge", "status", "toString", "constructor", "__proto__"]) {
+    for (const op of [
+      "unknown",
+      "merge",
+      "hold-global",
+      "status",
+      "toString",
+      "constructor",
+      "__proto__",
+    ]) {
       const res = await postOp(h.app, op, { project: "proj-1" });
       expect(res.status).toBe(404);
       expect(res.json).toMatchObject({ error: { code: "unknown_af_op" } });
@@ -573,8 +581,21 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       { op: "abort", body: ["not", "an", "object"] },
       { op: "abort", body: { project: "proj-1", card: "bad:card" } },
       { op: "abort-run", body: { project: "proj-1", run: "--all" } },
+      { op: "pause", body: { project: "proj-1", run: "run-1", extra: true } },
       { op: "hold", body: { project: "proj-1", mode: "destroy" } },
+      { op: "hold", body: { project: "proj-1", mode: "global" } },
+      { op: "hold", body: { project: "proj-1", mode: "pause", global: true } },
       { op: "start", body: { project: "proj-1", title: "T", provider: "gemini", task: "x" } },
+      {
+        op: "start",
+        body: { project: "proj-1", title: "T", provider: "claude", task: "--no-approval" },
+      },
+      {
+        op: "start",
+        body: { project: "proj-1", title: "T", provider: "claude", task: "--allow-dirty" },
+      },
+      { op: "start", body: { project: "proj-1", title: "T", provider: "claude", task: "-x" } },
+      { op: "start", body: { project: "proj-1", title: "T", provider: "claude", task: " -x" } },
       {
         op: "start",
         body: {
@@ -688,19 +709,22 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     expect(fbRes.status).toBe(200);
     expect(fallbackHarness.calls[0]?.cwd).toBe("/tmp/af-repos/fallback");
     expect(fallbackHarness.calls[0]?.argv).toContain("host-async-1");
+
+    for (const badHostId of ["", "host-1\n", "host 1", "--flag"]) {
+      const badHostHarness = createHarness({ hostId: badHostId });
+      const badHostRes = await postOp(badHostHarness.app, "start", {
+        project: "proj-1",
+        title: "Bad host",
+        provider: "claude",
+        task: "Should fail",
+      });
+      expect(badHostRes.status).toBe(500);
+      expect(badHostRes.json).toMatchObject({ error: { code: "missing_host_id" } });
+      expect(badHostHarness.calls).toHaveLength(0);
+    }
   });
 
   it("start responds after requested line while still observing the in-flight af promise", async () => {
-    const directRouter = afRoutes({
-      af: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
-      projection: { getProjects: () => [], getRun: () => null },
-      hostId: "host-1",
-      homeDir: "/tmp/af-home",
-    });
-    expect(directRouter.routes.map((r) => ({ method: r.method, path: r.path }))).toEqual([
-      { method: "POST", path: "/af/:op" },
-    ]);
-
     const h = createHarness();
     let emitLine: ((line: string) => void) | undefined;
     let finishAf: ((result: AfResult) => void) | undefined;
@@ -810,16 +834,6 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     process.on("unhandledRejection", onUnhandled);
 
     try {
-      const directRouter = afRoutes({
-        af: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
-        projection: { getProjects: () => [], getRun: () => null },
-        hostId: "host-1",
-        homeDir: "/tmp/af-home",
-      });
-      expect(directRouter.routes.map((r) => ({ method: r.method, path: r.path }))).toEqual([
-        { method: "POST", path: "/af/:op" },
-      ]);
-
       const h = createHarness();
       const badPreInvoke = await postOp(h.app, "abort", {
         project: "proj-missing",
@@ -904,6 +918,59 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(abortCompleted).toBe(true);
       expect(h.calls).toHaveLength(1);
       expect(unhandled).toHaveLength(0);
+
+      const preRejectHarness = createHarness();
+      preRejectHarness.setResponder(async () => {
+        throw new Error("spawn ENOENT");
+      });
+      const preRejectRes = await postOp(preRejectHarness.app, "start", {
+        project: "proj-1",
+        card: "c-prerej",
+        title: "Pre-requested reject",
+        provider: "claude",
+        task: "Fail before requested line",
+      });
+      expect(preRejectRes.status).toBe(500);
+      expect(preRejectRes.json).toMatchObject({ error: { code: "internal" } });
+
+      for (const completion of [
+        { code: 2, stdout: "", stderr: "failed after requested", timedOut: false },
+        { code: 0, stdout: "", stderr: "", timedOut: true },
+      ]) {
+        const bgLogs: string[] = [];
+        let emitBgLine: ((line: string) => void) | undefined;
+        let finishBg!: (res: AfResult) => void;
+        const bgHarness = createHarness({
+          onBackgroundError: () => {
+            throw new Error("observer boom");
+          },
+          log: (msg) => bgLogs.push(msg),
+        });
+        bgHarness.setResponder(
+          (call) =>
+            new Promise<AfResult>((resolve) => {
+              emitBgLine = call.onLine;
+              finishBg = resolve;
+            }),
+        );
+        const bgReq = postOp(bgHarness.app, "start", {
+          project: "proj-1",
+          card: "c-bg",
+          title: "Background failure",
+          provider: "claude",
+          task: "Complete with error after requested",
+        });
+        await new Promise((r) => setTimeout(r, 10));
+        emitBgLine?.(
+          '{"requested":"00000000-0000-4000-8000-000000000001","origin":"card:c-bg","run":"run-bg"}',
+        );
+        const bgHttpRes = await bgReq;
+        expect(bgHttpRes.status).toBe(200);
+        finishBg(completion);
+        await new Promise((r) => setTimeout(r, 20));
+        expect(bgLogs.some((line) => line.includes("observer boom"))).toBe(true);
+      }
+      expect(unhandled).toHaveLength(0);
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
@@ -959,29 +1026,43 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
   it("prod ignores body request id and always generates a server UUID", async () => {
     const bodyRequestId = "11111111-1111-4111-8111-111111111111";
     const serverUuid = "22222222-2222-4222-8222-222222222222";
-    const h = createHarness({
-      testMode: false,
-      newRequestId: () => serverUuid,
-    });
-    h.setResponder((call) => {
-      call.onLine?.(`{"requested":"${serverUuid}","origin":"card:c-prod","run":"run-prod-1"}`);
-      return { code: 0, stdout: "", stderr: "", timedOut: false };
-    });
+    const priorEnv = process.env.AFDESK_TEST;
+    process.env.AFDESK_TEST = "1";
 
-    const res = await postOp(h.app, "start", {
-      project: "proj-1",
-      card: "c-prod",
-      request_id: bodyRequestId,
-      title: "Prod start",
-      provider: "codex",
-      task: "Ignore client request id",
-    });
+    try {
+      for (const testMode of [false, undefined] as const) {
+        for (const suppliedReqId of [bodyRequestId, "not-a-uuid"]) {
+          const h = createHarness({
+            testMode,
+            newRequestId: () => serverUuid,
+          });
+          h.setResponder((call) => {
+            call.onLine?.(
+              `{"requested":"${serverUuid}","origin":"card:c-prod","run":"run-prod-1"}`,
+            );
+            return { code: 0, stdout: "", stderr: "", timedOut: false };
+          });
 
-    expect(res.status).toBe(200);
-    expect(h.calls).toHaveLength(1);
-    expect(h.calls[0]?.argv).toContain(serverUuid);
-    expect(h.calls[0]?.argv).not.toContain(bodyRequestId);
-    expect(h.calls[0]?.argv.slice(0, 3)).toEqual(["start", "--request-id", serverUuid]);
+          const res = await postOp(h.app, "start", {
+            project: "proj-1",
+            card: "c-prod",
+            request_id: suppliedReqId,
+            title: "Prod start",
+            provider: "codex",
+            task: "Ignore client request id",
+          });
+
+          expect(res.status).toBe(200);
+          expect(h.calls).toHaveLength(1);
+          expect(h.calls[0]?.argv).toContain(serverUuid);
+          expect(h.calls[0]?.argv).not.toContain(suppliedReqId);
+          expect(h.calls[0]?.argv.slice(0, 3)).toEqual(["start", "--request-id", serverUuid]);
+        }
+      }
+    } finally {
+      if (priorEnv === undefined) delete process.env.AFDESK_TEST;
+      else process.env.AFDESK_TEST = priorEnv;
+    }
   });
 
   it("act uses argv from board as is and source files contain zero forbidden flag assembly or comments", async () => {
@@ -1055,6 +1136,10 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         body: { project: "proj-1", run: "run-act", op: "decide", index: 3, choice: "Fast" },
         expectedArgv: choice0Argv,
       },
+      {
+        body: { project: "proj-1", run: "run-act", op: "decide", index: 3, text: "Safe" },
+        expectedArgv: choice1Argv,
+      },
     ];
 
     for (const item of actCases) {
@@ -1117,11 +1202,24 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
             {
               op: "decide",
               decision: "d1",
+              argv: ["decision", "answer", "--worktree", "/wt", "fallback-never-used"],
               choices: [
                 { label: "Only", argv: ["decision", "answer", "--worktree", "/wt", "only"] },
               ],
             },
           ],
+        },
+        "proj-1:run-malformed": {
+          project: "proj-1",
+          run: "run-malformed",
+          row_json: JSON.stringify({
+            run: "run-malformed",
+            actions: [
+              null,
+              { op: "decide", choices: "not-an-array" },
+              { op: "decide", choices: [null, "bad", { label: "Broken", argv: [] }] },
+            ],
+          }),
         },
       },
     });
@@ -1191,6 +1289,18 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     });
     expect(unmatchedText.status).toBe(409);
     expect(unmatchedText.json).toMatchObject({ error: { code: "action_unavailable" } });
+
+    for (const malformedBody of [
+      { project: "proj-1", run: "run-malformed", op: "approve", index: 0 },
+      { project: "proj-1", run: "run-malformed", op: "decide", index: 1, choice: 0 },
+      { project: "proj-1", run: "run-malformed", op: "decide", index: 2, choice: 0 },
+      { project: "proj-1", run: "run-malformed", op: "decide", index: 2, choice: "Broken" },
+      { project: "proj-1", run: "run-malformed", op: "decide", index: 2, text: "Broken" },
+    ]) {
+      const malformedRes = await postOp(h.app, "act", malformedBody);
+      expect(malformedRes.status).toBe(409);
+      expect(malformedRes.json).toMatchObject({ error: { code: "action_unavailable" } });
+    }
 
     expect(h.calls).toHaveLength(0);
   });

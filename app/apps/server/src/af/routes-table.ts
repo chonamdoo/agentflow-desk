@@ -87,7 +87,7 @@ const UuidSchema = z
 const NonEmptyTextSchema = z.string().refine((v) => v.trim().length > 0 && !v.includes("\0"));
 const SafeNonFlagTextSchema = z
   .string()
-  .refine((v) => v.trim().length > 0 && !v.startsWith("-") && !v.includes("\0"));
+  .refine((v) => v.trim().length > 0 && !v.trimStart().startsWith("-") && !v.includes("\0"));
 
 const ProviderSchema = z.enum(["claude", "codex"]);
 const HoldModeSchema = z.enum(["pause", "cancel", "clear"]);
@@ -99,32 +99,44 @@ const HOLD_MODE_FLAGS: Readonly<Record<z.infer<typeof HoldModeSchema>, string>> 
   clear: "--clear",
 });
 
-const ProjectScopedSchema = z.object({
-  project: SafeIdSchema,
-});
+const ProjectScopedSchema = z
+  .object({
+    project: SafeIdSchema,
+  })
+  .strict();
 
-const RunScopedSchema = z.object({
-  project: SafeIdSchema,
-  run: SafeIdSchema,
-});
+const RunScopedSchema = z
+  .object({
+    project: SafeIdSchema,
+    run: SafeIdSchema,
+  })
+  .strict();
 
-const CardScopedSchema = z.object({
-  project: SafeIdSchema,
-  card: CardIdSchema,
-});
+const CardScopedSchema = z
+  .object({
+    project: SafeIdSchema,
+    card: CardIdSchema,
+  })
+  .strict();
 
-const HoldSchema = z.object({
-  project: SafeIdSchema,
-  mode: HoldModeSchema,
-});
+const HoldSchema = z
+  .object({
+    project: SafeIdSchema,
+    mode: HoldModeSchema,
+  })
+  .strict();
 
-const ProjectAddSchema = z.object({
-  path: SafeNonFlagTextSchema,
-});
+const ProjectAddSchema = z
+  .object({
+    path: SafeNonFlagTextSchema,
+  })
+  .strict();
 
-const ProjectRemoveSchema = z.object({
-  id: SafeIdSchema,
-});
+const ProjectRemoveSchema = z
+  .object({
+    id: SafeIdSchema,
+  })
+  .strict();
 
 const StartSchema = z
   .object({
@@ -133,7 +145,7 @@ const StartSchema = z
     request_id: z.unknown().optional(),
     title: NonEmptyTextSchema,
     provider: ProviderSchema,
-    task: NonEmptyTextSchema,
+    task: SafeNonFlagTextSchema,
     composition: SafeNonFlagTextSchema.optional(),
     route: SafeNonFlagTextSchema.optional(),
     flow: SafeNonFlagTextSchema.optional(),
@@ -177,6 +189,7 @@ const ActSchema = z
     choice: z.union([z.number().int().nonnegative(), NonEmptyTextSchema]).optional(),
     text: NonEmptyTextSchema.optional(),
   })
+  .strict()
   .superRefine((val, ctx) => {
     if (val.op === "decide") {
       const hasChoice = val.choice !== undefined;
@@ -246,34 +259,60 @@ export function extractRunActions(run: ProjectedRun | null | undefined): readonl
   return [];
 }
 
+function isValidChoice(choice: unknown): choice is BoardActionChoice {
+  return (
+    Boolean(choice) &&
+    typeof choice === "object" &&
+    !Array.isArray(choice) &&
+    isValidArgv((choice as { argv?: unknown }).argv)
+  );
+}
+
+function findChoiceByLabel(
+  choices: readonly unknown[],
+  label: string | undefined,
+): BoardActionChoice | undefined {
+  if (label === undefined) return undefined;
+  for (const item of choices) {
+    if (
+      item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      (item as { label?: unknown }).label === label &&
+      isValidChoice(item)
+    ) {
+      return item;
+    }
+  }
+  return undefined;
+}
+
 function resolveActionArgv(
   input: z.infer<typeof ActSchema>,
   actions: readonly BoardAction[],
 ): string[] {
   const action = actions[input.index];
-  if (!action || action.op !== input.op) {
+  if (!action || typeof action !== "object" || Array.isArray(action) || action.op !== input.op) {
     throw conflict("Action is not available in projection", "action_unavailable");
   }
   if (input.op === "decide") {
-    const choices = action.choices ?? [];
-    if (input.choice !== undefined) {
-      const matched =
-        typeof input.choice === "number"
-          ? choices[input.choice]
-          : choices.find((item) => item.label === input.choice);
-      if (!matched || !isValidArgv(matched.argv)) {
+    if (!Array.isArray(action.choices)) {
+      throw conflict("Action choices are not available in projection", "action_unavailable");
+    }
+    const choices: readonly unknown[] = action.choices;
+    if (typeof input.choice === "number") {
+      const matched = choices[input.choice];
+      if (!isValidChoice(matched)) {
         throw conflict("Action choice is not available in projection", "action_unavailable");
       }
       return [...matched.argv];
     }
-    const byLabel = choices.find((item) => item.label === input.text);
-    if (byLabel && isValidArgv(byLabel.argv)) {
-      return [...byLabel.argv];
+    const targetLabel = typeof input.choice === "string" ? input.choice : input.text;
+    const matched = findChoiceByLabel(choices, targetLabel);
+    if (!matched) {
+      throw conflict("Action choice is not available in projection", "action_unavailable");
     }
-    if (isValidArgv(action.argv)) {
-      return [...action.argv];
-    }
-    throw conflict("Action is not available in projection", "action_unavailable");
+    return [...matched.argv];
   }
   if (!isValidArgv(action.argv)) {
     throw conflict("Action is not available in projection", "action_unavailable");
@@ -343,7 +382,7 @@ const ROUTE_DEFINITIONS = {
         requestId = ctx.newRequestId();
       }
       const hostId = await ctx.getHostId();
-      if (!hostId || hostId.startsWith("-")) {
+      if (!hostId || hostId.startsWith("-") || /[\s\0\p{Cc}]/u.test(hostId)) {
         throw new ServiceError(500, "missing_host_id", "Host ID is unavailable");
       }
       const card = input.card ?? ctx.newCardId();

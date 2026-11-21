@@ -25,6 +25,7 @@ export interface AfRouteDeps {
   newRequestId?: () => string;
   newCardId?: () => string;
   onBackgroundError?: (op: string, error: unknown) => void;
+  log?: (message: string) => void;
 }
 
 export interface AfRouteResponse {
@@ -90,10 +91,28 @@ async function invokeUntilExit(invoke: AfInvoker, call: AfCall): Promise<AfRoute
   };
 }
 
+function notifyBackgroundError(
+  onBackgroundError: ((error: unknown) => void) | undefined,
+  log: ((message: string) => void) | undefined,
+  error: unknown,
+): void {
+  if (!onBackgroundError) return;
+  try {
+    onBackgroundError(error);
+  } catch (notifyErr) {
+    log?.(
+      `af background error callback failed: ${
+        notifyErr instanceof Error ? notifyErr.message : String(notifyErr)
+      }`,
+    );
+  }
+}
+
 function invokeUntilRequestedLine(
   invoke: AfInvoker,
   call: AfCall,
   onBackgroundError?: (error: unknown) => void,
+  log?: (message: string) => void,
 ): Promise<AfRouteResponse> {
   return new Promise<AfRouteResponse>((resolve, reject) => {
     let httpSettled = false;
@@ -134,7 +153,9 @@ function invokeUntilRequestedLine(
           return;
         }
         if (result.code !== 0 || result.timedOut) {
-          onBackgroundError?.(
+          notifyBackgroundError(
+            onBackgroundError,
+            log,
             new Error(
               `af background call exited with code=${result.code} timedOut=${String(result.timedOut)}`,
             ),
@@ -147,7 +168,7 @@ function invokeUntilRequestedLine(
           reject(error);
           return;
         }
-        onBackgroundError?.(error);
+        notifyBackgroundError(onBackgroundError, log, error);
       },
     );
   });
@@ -160,17 +181,18 @@ const RESPONSE_EXECUTORS: Readonly<
       invoke: AfInvoker,
       call: AfCall,
       onBackgroundError?: (error: unknown) => void,
+      log?: (message: string) => void,
     ) => Promise<AfRouteResponse>
   >
 > = Object.freeze({
   exit: (invoke, call) => invokeUntilExit(invoke, call),
-  on_requested_line: (invoke, call, onBackgroundError) =>
-    invokeUntilRequestedLine(invoke, call, onBackgroundError),
+  on_requested_line: (invoke, call, onBackgroundError, log) =>
+    invokeUntilRequestedLine(invoke, call, onBackgroundError, log),
 });
 
 export function afRoutes(deps: AfRouteDeps) {
   return new Hono()
-    .onError((error, c) => errorResponse(error, c))
+    .onError((error, c) => errorResponse(error, c, deps.log))
     .post("/af/:op", async (c) => {
       const op = c.req.param("op");
       if (!Object.hasOwn(AF_ROUTES, op)) {
@@ -197,9 +219,14 @@ export function afRoutes(deps: AfRouteDeps) {
           extractRunActions(await deps.projection.getRun(project, run)),
       };
       const call = await entry.buildCall(parsed.data, ctx);
-      const responseBody = await RESPONSE_EXECUTORS[entry.responseMode](deps.af, call, (error) => {
-        deps.onBackgroundError?.(op, error);
-      });
+      const responseBody = await RESPONSE_EXECUTORS[entry.responseMode](
+        deps.af,
+        call,
+        (error) => {
+          deps.onBackgroundError?.(op, error);
+        },
+        deps.log,
+      );
       return c.json(responseBody, 200);
     });
 }
