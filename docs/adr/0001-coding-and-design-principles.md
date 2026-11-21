@@ -6,7 +6,7 @@ scope: agentflow-desk, agentflow-core
 
 # ADR-0001: 기본 점검 기준 및 8가지 설계·작성 원칙
 
-Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React/Electron/문서)와 `agentflow-core`(Rust/Python)를 구현·수정·리뷰할 때 공통으로 준수할 코드 품질·설계 원칙을 본 ADR로 고정한다. 기존 저장소 절대 규칙(`AGENTS.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md`), 형식 모델(`design/model/*.py`)과 함께 적용하며, 계약·불변식과 충돌하는 리팩터링은 금지한다.
+Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React/Electron/문서)와 `agentflow-core`(Rust/Python)를 구현·수정·리뷰할 때 공통으로 준수할 코드 품질·설계 원칙 및 주석 금지(`no-comments`) 원칙을 본 ADR로 고정한다. 기존 저장소 절대 규칙(`AGENTS.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md`), 형식 모델(`design/model/*.py`)과 함께 적용하며, 계약·불변식과 충돌하는 리팩터링은 금지한다.
 
 ## 기본 점검 기준
 
@@ -41,8 +41,21 @@ Fable 5.2로 설계를 완료한 `agentflow-desk`(TypeScript/React/Electron/문�
    어떤 객체의 함수나 속성을 사용하는지 명확히 표현한다. 특히 Kotlin의 중첩된 apply·run 같은 범위 함수에서, 필요한 경우 객체 이름이나 this@라벨로 대상을 분명히 한다.
    - 언어별 적용: Rust(`self`·명시적 모듈/타입 수신자), TypeScript(명시적 객체 참조·스코프 섀도잉 금지), Kotlin(`this@라벨`·명시적 객체 이름)에 동일하게 적용한다.
 
+## 주석 작성 금지 원칙 (No-Comments)
+
+출처: `https://github.com/cursor/plugins/blob/main/pstack/skills/no-comments/SKILL.md` (`pstack/agents/comment-sicko.md`).
+
+- **기본 원칙**: 작업 코드에 불필요한 주석을 달지 않는다. 해설성 주석, 섹션 배너, 주석 처리된 코드, 우회 변명, 우리 코드 내부의 의외의 동작을 산문으로 덮는 주석은 작성하지 않고, 이름·구조·타입으로 의도를 드러낸다.
+- **허용 예외 (5가지만 엄격히 인정, 불명확하면 제거)**:
+  1. 법적·라이선스 헤더
+  2. 우리가 바꿀 수 없는 외부 의존성·OS/커널·벤더·프로토콜로 인해 강제되는 비자명한 동작(우리 코드 내부의 의외성은 리팩터링 대상이지 주석 대상이 아님)
+  3. 포매터 무시(`prettier-ignore`, `rustfmt::skip`) 및 규칙 자체의 결함·과잉·스타일 전용 린트 억제에 한정한 지시어(`#[allow(...)]`, `eslint-disable`, `biome-ignore`, `@ts-ignore`, `@ts-expect-error`, `# noqa` 등으로 **정확성·안전성·버그 탐지 규칙을 억제하는 것은 금지**)
+  4. 공개 API 계약을 정의하는 문서 주석
+  5. 코드로 표현 불가능한 제약을 연결하는 이슈·RFC·SPEC 링크
+- **제약 주석의 승격(Encoding)**: `do not remove`, `IMPORTANT`, `too risky`, `fine for now` 같은 제약·우회 주석은 실제 호출 경로를 검증한 뒤 가능한 가장 저렴한 타입·런타임 검사·테스트·린트로 승격하고 주석을 삭제한다.
+
 ## 적용 및 확인 기준 (Consequences)
 
-- `agentflow-desk`와 `agentflow-core`의 모든 구현·버그 수정·코드 리뷰는 본 ADR의 기본 점검 기준 10항목과 8가지 설계·작성 원칙을 점검한다.
+- `agentflow-desk`와 `agentflow-core`의 모든 구현·버그 수정·코드 리뷰는 본 ADR의 기본 점검 기준 10항목, 8가지 설계·작성 원칙, 주석 작성 금지(`no-comments`) 원칙을 점검한다.
 - 본 ADR은 `design/SPEC/CONTRACTS.md`·`design/model/*.py`·`AGENTS.md` 절대 규칙을 대체하지 않으며, 요청 범위를 벗어난 리팩터링("작업 범위")과 회귀 유발("회귀 방지")을 금지한다.
 - `agentflow-core`에도 동일 파일(`docs/adr/0001-coding-and-design-principles.md`)을 동기화해 두 저장소의 개발·리뷰 기준을 일치시킨다.
