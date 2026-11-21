@@ -1270,6 +1270,20 @@ fn cleanup_stale_files_in_run_dir_inner(
         }
     }
 
+    if !guard_pid_held_by_other
+        && has_timer_unit
+        && !self_holds_guard_lock
+        && let Ok(lfd) = openat(
+            &dir_fd,
+            "guard.lock",
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        && File::from(lfd).try_lock().is_err()
+    {
+        guard_pid_held_by_other = true;
+    }
+
     if guard_pid_held_by_other {
         // Another guard holds `guard.lock` (so `guard.pid` was retained): do NOT stop or unlink
         // `timer.unit` while that guard is active, and record why so cleanup isn't falsely
@@ -2135,31 +2149,23 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
         Some((spid, _)) if spid > 0 => !pid_exists_fallback(spid),
         _ => true,
     };
+    let is_spawner_stopped = || match spawner {
+        Some((spid, _)) if spid > 0 => crate::control::pid_is_stopped(spid),
+        _ => false,
+    };
+
+    // Yield up to one guard tick (2s) before the first pass so a healthy live `af abort`
+    // spawner owns `run.lock`/`claim` cleanup and `reconcile.*` seams without contention,
+    // breaking immediately on spawner exit/death or SIGSTOP (CONTRACTS.md §0, §6.6).
+    if spawner.is_some() {
+        let grace_dl = max_dl.min(started + GUARD_TICK);
+        while Instant::now() < grace_dl && !is_spawner_dead() && !is_spawner_stopped() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
 
     loop {
         let spawner_dead = is_spawner_dead();
-        if !spawner_dead {
-            if Instant::now() >= max_dl {
-                let _ = arm_os_timer_with_deadline(
-                    &w.leader,
-                    &w.common,
-                    run,
-                    Instant::now() + Duration::from_secs(5),
-                    false,
-                );
-                let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
-                drop(lock_file);
-                return Ok((line(&json!({"guard": "handed_to_timer", "run": run})), 0));
-            }
-            let sleep_end = max_dl.min(Instant::now() + GUARD_TICK);
-            while Instant::now() < sleep_end {
-                if is_spawner_dead() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            continue;
-        }
 
         // CONTRACTS.md §12: 10s cap per guard pass (#185 m14).
         let pass_dl = max_dl.min(Instant::now() + GUARD_PASS_CAP);
@@ -2194,15 +2200,17 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
                     let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
                 }
             }
-            let _ = bump_rearm_counter_until(
-                &w.common,
-                run,
-                true,
-                Instant::now() + Duration::from_millis(200),
-            );
-            let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
-            drop(lock_file);
-            return Ok((line(&json!({"guard": "converged", "run": run})), 0));
+            if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_err() {
+                let _ = bump_rearm_counter_until(
+                    &w.common,
+                    run,
+                    true,
+                    Instant::now() + Duration::from_millis(200),
+                );
+                let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+                drop(lock_file);
+                return Ok((line(&json!({"guard": "converged", "run": run})), 0));
+            }
         }
 
         if Instant::now() >= max_dl {
@@ -2218,9 +2226,12 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
             return Ok((line(&json!({"guard": "handed_to_timer", "run": run})), 0));
         }
 
-        // Sleep up to 2s between passes while converged recovery retries.
+        // Sleep up to 2s between passes while unconverged recovery retries (waking early when spawner dies).
         let sleep_end = max_dl.min(Instant::now() + GUARD_TICK);
         while Instant::now() < sleep_end {
+            if !spawner_dead && is_spawner_dead() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -2821,6 +2832,9 @@ pub(crate) fn reconcile_one_run(
             push_pending_item(pending_out, "receipt", format!("{e}"));
         }
         run_step8_stale_with_guard(common, rid, dl, true, from_guard, done_out, pending_out);
+        if !from_guard {
+            cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
+        }
         if pending_out.is_empty() {
             let _ = fs::remove_dir(&run_dir);
         }
@@ -3532,6 +3546,9 @@ fn reconcile_aborted(
         done_out,
         pending_out,
     );
+    if !from_guard {
+        cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
+    }
 }
 
 /// Step 5 start-journal rollback under `worktree-create.lock` (#184 M12):
@@ -3912,6 +3929,9 @@ fn reconcile_done(
         done_out,
         pending_out,
     );
+    if !from_guard && force_all {
+        cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
+    }
 
     "done"
 }
@@ -5051,6 +5071,29 @@ mod k5_reconcile_unit_tests {
         .unwrap();
         assert!(run_dir.join("guard.pid").exists());
         assert!(run_dir.join("timer.unit").exists());
+
+        // Starting-guard window: `guard.lock` held BEFORE `guard.pid` is written MUST STILL
+        // preserve `timer.unit` and report `guard_lock_held_timer_retained`.
+        fs::remove_file(run_dir.join("guard.pid")).unwrap();
+        let mut early_done = Vec::new();
+        let early_err = cleanup_stale_files_in_run_dir(
+            &td,
+            run,
+            Duration::from_millis(200),
+            true,
+            &mut early_done,
+        )
+        .unwrap_err();
+        assert_eq!(early_err, "guard_lock_held_timer_retained");
+        assert!(
+            run_dir.join("timer.unit").exists(),
+            "timer.unit must remain when guard.lock is held before guard.pid exists"
+        );
+        fs::write(
+            run_dir.join("guard.pid"),
+            format!("{{\"pid\":{},\"start_time\":1}}\n", std::process::id()),
+        )
+        .unwrap();
 
         // Once `guard.lock` is released, cleanup removes the orphaned `guard.pid`.
         drop(guard_lock);

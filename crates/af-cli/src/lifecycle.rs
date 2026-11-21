@@ -1573,8 +1573,12 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         ));
     }
     if runsel::ended(&wr.records) {
-        let released = claim::release(&w.leader, &run)
-            .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
+        let released = if !principal::is_in_scope(Some(&w.common), Some(&run)) {
+            claim::release(&w.leader, &run)
+                .map_err(|e| (format!("cannot release the claim: {e}"), 1))?
+        } else {
+            false
+        };
         if !has_done {
             return Err((format!("run_not_live: run {run} is aborted"), 2));
         }
@@ -2873,7 +2877,7 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
     let Some(records) = view.records.as_deref() else {
         if view.claim && !view.active {
             row["hint"] = json!(format!(
-                "the run ended (aborted) but its claim remains (stale) — `af abort --run {0}` or `af reconcile --run {0}` removes it",
+                "the run is not active (ledger unreadable or ended) and its claim remains (stale) — `af abort --run {0}` or `af reconcile --run {0}` removes it",
                 view.run
             ));
         }
@@ -4139,6 +4143,9 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
             if let Err((msg, code)) = crate::seams::fault("abort.killed") {
                 return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
             }
+            if let Err((msg, code)) = crate::seams::fault("reconcile.killed") {
+                return step5_fail_or_reconcile(&mut pending, "rmdir", msg, code);
+            }
         }
     }
 
@@ -4478,22 +4485,16 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5)),
     );
     pending.append(&mut leaf_items);
-    if matches!(scope_lookup, crate::scope::RunScopeLookup::Active { .. })
-        && let Err((msg, code)) = crate::seams::fault("reconcile.killed")
-    {
-        drop(lock);
-        return step5_fail_or_reconcile(&mut pending, "rmdir", msg, code);
-    }
 
     let released = if empty_confirmed {
+        if claim::exists(&w.leader, &run)
+            && let Err((msg, code)) = crate::seams::fault("reconcile.claim")
+        {
+            drop(lock);
+            return step5_fail_or_reconcile(&mut pending, "claim", msg, code);
+        }
         match claim::release(&w.leader, &run) {
-            Ok(r) => {
-                if r && let Err((msg, code)) = crate::seams::fault("reconcile.claim") {
-                    drop(lock);
-                    return step5_fail_or_reconcile(&mut pending, "claim", msg, code);
-                }
-                r
-            }
+            Ok(r) => r,
             Err(e) => {
                 if intent_published {
                     pending.push("claim".to_owned());
@@ -4883,13 +4884,12 @@ fn abort_unreadable_ledger(
     }
     let mut all_pending: Vec<Value> = pending.iter().map(|s| json!(s)).collect();
     all_pending.extend(pending_structured);
-    if all_pending.is_empty() {
-        for (what, why) in
-            crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, run, budget_dl)
-        {
-            all_pending.push(json!({"what": what, "why": why}));
-        }
-    }
+    crate::reconcile::cleanup_converged_abort_actors_if_ready(
+        &w.common,
+        run,
+        budget_dl,
+        &mut all_pending,
+    );
     if !all_pending.is_empty() {
         body["accepted"] = json!(true);
         body["pending"] = json!(all_pending);

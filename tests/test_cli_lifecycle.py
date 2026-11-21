@@ -674,6 +674,7 @@ def test_ended_run_stale_claim_is_removed_by_continue_and_abort(af_bin: Path, tm
     claim_b.write_bytes(saved_b)
     row_b = _row(sh.af(rp, "status"), run_b)
     assert row_b["stale_claim"] is True
+    assert f"af abort --run {run_b}" in row_b["hint"] and f"af continue --run {run_b}" not in row_b["hint"]
     abort_b = sh.af(rp, "abort", "--run", run_b)
     assert abort_b.returncode == 0 and not claim_b.exists()
     assert sh.report(abort_b)["claim_released"] is True
@@ -683,7 +684,9 @@ def test_ended_run_stale_claim_is_removed_by_continue_and_abort(af_bin: Path, tm
     lf.write_run(rp.common, done_run, [*lf.base_run(), lf.rec("run.done", {"sha": lf.SHA_A})])
     claim_d = sh.claim(rp, done_run)
     claim_d.parent.mkdir(parents=True, exist_ok=True)
-    claim_d.write_bytes(saved)
+    claim_obj = json.loads(saved.decode("utf-8"))
+    claim_obj["run"] = done_run
+    claim_d.write_text(json.dumps(claim_obj) + "\n", encoding="utf-8")
     row_d = _row(sh.af(rp, "status"), done_run)
     assert row_d["stale_claim"] is True and f"af continue --run {done_run}" in row_d["hint"]
     cont_d = sh.af(rp, "continue", "--run", done_run)
