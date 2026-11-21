@@ -10,7 +10,7 @@
     "dev": "pnpm --parallel --filter @codeden/server --filter @codeden/web run dev",
     "build": "pnpm -r --filter=!codeden-monorepo run build",
     "typecheck": "pnpm -r run typecheck",
-    "lint": "biome check .",
+    "lint": "biome check . && node scripts/lint-af-boundaries.mjs",
     "format": "biome check --write .",
     "test": "vitest run",
     "test:watch": "vitest",
