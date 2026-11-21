@@ -11,6 +11,7 @@ import {
 } from "@codeden/contracts";
 import { Hono } from "hono";
 import { z } from "zod";
+import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import type { AppServices } from "../services/container";
 import { listFolderFiles } from "../services/files/session-files";
@@ -28,7 +29,8 @@ import { jsonBody, queryOf } from "./validate";
  * the session and its worktree exist: they read the project folder. `checks` lists the project's
  * checks a new session would freeze, for "Keep going until checks pass" (§9 Project checks).
  */
-export function projectRoutes(s: AppServices) {
+export function projectRoutes(s: AppServices, guard?: AfLegacyRouteGuard) {
+  const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   return new Hono()
     .get("/", queryOf(z.object({ archived: z.enum(["true", "false"]).optional() })), (c) =>
       c.json(s.projects.list({ includeArchived: c.req.valid("query").archived === "true" })),
@@ -77,7 +79,15 @@ export function projectRoutes(s: AppServices) {
       c.json(await s.projects.disconnectGithub(c.req.param("id"))),
     )
     .delete("/:id", (c) => {
-      s.projects.archive(c.req.param("id"));
+      const id = c.req.param("id");
+      let projectPath: string | null = null;
+      try {
+        projectPath = s.projects.get(id).path;
+      } catch {
+        projectPath = null;
+      }
+      afGuard.assertProjectDeleteAllowed(id, projectPath);
+      s.projects.archive(id);
       return c.json({ ok: true as const });
     });
 }

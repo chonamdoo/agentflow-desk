@@ -23,6 +23,7 @@ import type {
   UserInput,
   WorkspaceRequest,
 } from "@codeden/contracts";
+import type { AfLegacyRouteGuard } from "../../af/legacy-guard";
 import type { SandboxService } from "../../execution/sandboxes";
 import type { McpTokenStore } from "../../mcp/tokens";
 import type { SettingsStore } from "../../settings-store";
@@ -78,6 +79,7 @@ export interface SessionServiceDeps extends RunnerDeps {
    * hasn't reached it yet (#425). Without it, starts trust the record as it is.
    */
   projectChecks?: Pick<ProjectRedetector, "current">;
+  legacyGuard?: AfLegacyRouteGuard;
 }
 
 /** What the session service needs from the checks loop (`ChecksLoop`). */
@@ -486,6 +488,7 @@ export class SessionService {
     const next = this.deps.outbox.peek(id);
     if (!next) return;
     const session = this.deps.repo.get(id);
+    if (this.deps.legacyGuard && !this.deps.legacyGuard.canAutoDeliverQueue(session)) return;
     if (!FLUSHABLE.has(session.status)) return;
     this.deps.outbox.remove(next, "sent");
     try {

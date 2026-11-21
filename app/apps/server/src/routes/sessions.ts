@@ -20,6 +20,12 @@ import {
   UpdateSessionRequest,
 } from "@codeden/contracts";
 import { Hono } from "hono";
+import {
+  type AfLegacyRouteGuard,
+  DEFAULT_AF_LEGACY_GUARD,
+  isPureSlashCommand,
+  isSessionTurnActive,
+} from "../af/legacy-guard";
 import type { AppServices } from "../services/container";
 import { badRequest, notFound } from "../services/errors";
 import { clientItemRecord } from "../services/sessions/client-items";
@@ -31,12 +37,22 @@ import { jsonBody, queryOf } from "./validate";
  * fork, handoff, review, export as Markdown, archive (removes the worktree, §9), unarchive and the
  * queued-message tray. `installToken` is hidden from exports wherever it appears.
  */
-export function sessionRoutes(s: AppServices, installToken: string) {
+export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLegacyRouteGuard) {
+  const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   return (
     new Hono()
       .get("/", queryOf(ListSessionsQuery), (c) => c.json(s.sessionRepo.list(c.req.valid("query"))))
       .post("/", jsonBody(StartSessionRequest), async (c) => {
         const req = c.req.valid("json");
+        let projectPath: string | null = null;
+        if (req.projectId) {
+          try {
+            projectPath = s.projects.get(req.projectId).path;
+          } catch {
+            projectPath = null;
+          }
+        }
+        afGuard.assertCreateSessionAllowed(req, projectPath);
         const result = await s.sessions.start(req);
         if (result.status !== "conflict") {
           // A new version of a request that had an open conflict: that conflict is done.
@@ -52,11 +68,30 @@ export function sessionRoutes(s: AppServices, installToken: string) {
       .patch("/:id", jsonBody(UpdateSessionRequest), async (c) =>
         c.json(await s.sessions.update(c.req.param("id"), c.req.valid("json"))),
       )
-      .post("/:id/messages", jsonBody(SendMessageRequest), async (c) =>
-        c.json(await s.sessions.send(c.req.param("id"), c.req.valid("json"))),
-      )
+      .post("/:id/messages", jsonBody(SendMessageRequest), async (c) => {
+        const id = c.req.param("id");
+        const session = s.sessionRepo.get(id);
+        afGuard.assertAfSessionLive(session, "messages");
+        const req = c.req.valid("json");
+        const effectiveReq =
+          req.whenBusy === "steer" && isPureSlashCommand(req.input.text)
+            ? { ...req, whenBusy: "queue" as const }
+            : req;
+        return c.json(await s.sessions.send(id, effectiveReq));
+      })
       .post("/:id/steer", jsonBody(SteerRequest), async (c) => {
-        await s.sessions.steer(c.req.param("id"), c.req.valid("json").input);
+        const id = c.req.param("id");
+        const session = s.sessionRepo.get(id);
+        afGuard.assertAfSessionLive(session, "steer");
+        const { input } = c.req.valid("json");
+        if (
+          isPureSlashCommand(input.text) &&
+          isSessionTurnActive(session, s.sessions.isDelivering(id))
+        ) {
+          const sent = await s.sessions.send(id, { input, whenBusy: "queue" });
+          return c.json({ ok: true as const, status: sent.status });
+        }
+        await s.sessions.steer(id, input);
         return c.json({ ok: true as const });
       })
       .post("/:id/interrupt", async (c) => {
@@ -65,36 +100,45 @@ export function sessionRoutes(s: AppServices, installToken: string) {
       })
       // "Compact now": the provider compacts the conversation as a turn of its own; 409 when it can't.
       .post("/:id/compact", async (c) => {
-        const body: CompactSessionResponse = await s.sessions.compact(c.req.param("id"));
+        const id = c.req.param("id");
+        const session = s.sessionRepo.get(id);
+        afGuard.assertAfSessionLive(session, "compact");
+        const body: CompactSessionResponse = await s.sessions.compact(id);
         return c.json(body);
       })
       .post("/:id/respond", jsonBody(RespondRequest), async (c) => {
         await s.sessions.respond(c.req.param("id"), c.req.valid("json"));
         return c.json({ ok: true as const });
       })
-      .post("/:id/stop", async (c) => c.json(await s.sessions.stop(c.req.param("id"))))
+      .post("/:id/stop", async (c) => {
+        const id = c.req.param("id");
+        const session = s.sessionRepo.get(id);
+        const afRun = afGuard.sessionRun(session);
+        if (afRun) {
+          await afGuard.abortRun(afRun, session);
+          return c.json(session);
+        }
+        return c.json(await s.sessions.stop(id));
+      })
       // A new session continuing this one's conversation and code (§9); 409 when it can't.
       .post("/:id/fork", jsonBody(ForkSessionRequest), async (c) => {
-        const body: ForkSessionResponse = await s.sessions.fork(
-          c.req.param("id"),
-          c.req.valid("json"),
-        );
+        const id = c.req.param("id");
+        afGuard.assertNotAfSession(s.sessionRepo.get(id), "fork");
+        const body: ForkSessionResponse = await s.sessions.fork(id, c.req.valid("json"));
         return c.json(body);
       })
       // A new session, on any provider, with this one's code and a brief of its work (§9).
       .post("/:id/handoff", jsonBody(HandoffSessionRequest), async (c) => {
-        const body: HandoffSessionResponse = await s.sessions.handoff(
-          c.req.param("id"),
-          c.req.valid("json"),
-        );
+        const id = c.req.param("id");
+        afGuard.assertNotAfSession(s.sessionRepo.get(id), "handoff");
+        const body: HandoffSessionResponse = await s.sessions.handoff(id, c.req.valid("json"));
         return c.json(body);
       })
       // A read-only session, on any provider, that reviews this one's changes (§9).
       .post("/:id/review", jsonBody(ReviewSessionRequest), async (c) => {
-        const body: ReviewSessionResponse = await s.sessions.review(
-          c.req.param("id"),
-          c.req.valid("json"),
-        );
+        const id = c.req.param("id");
+        afGuard.assertNotAfSession(s.sessionRepo.get(id), "review");
+        const body: ReviewSessionResponse = await s.sessions.review(id, c.req.valid("json"));
         return c.json(body);
       })
       // The transcript as Markdown, secrets redacted, to copy or download and share (§13).
@@ -104,9 +148,22 @@ export function sessionRoutes(s: AppServices, installToken: string) {
         });
         return c.json(body);
       })
-      .post("/:id/archive", jsonBody(ArchiveSessionRequest), async (c) =>
-        c.json(await s.worktreeCleanup.archive(c.req.param("id"), c.req.valid("json"))),
-      )
+      .post("/:id/archive", jsonBody(ArchiveSessionRequest), async (c) => {
+        const id = c.req.param("id");
+        const session = s.sessionRepo.get(id);
+        const afRun = afGuard.assertAfArchiveAllowed(session);
+        if (afRun) {
+          await afGuard.closeRun(afRun, session);
+          const updated = s.sessionRepo.update(id, (curr) =>
+            curr.archivedAt ? curr : { ...curr, archivedAt: new Date().toISOString() },
+          );
+          return c.json({
+            session: updated,
+            worktree: { status: "none" as const, message: null },
+          });
+        }
+        return c.json(await s.worktreeCleanup.archive(id, c.req.valid("json")));
+      })
       .post("/:id/unarchive", (c) => c.json(s.worktreeCleanup.unarchive(c.req.param("id"))))
       // The queued-message tray. Each answers 409 `already_sent` once delivery took the message.
       .get("/:id/queue", (c) => {
@@ -120,9 +177,11 @@ export function sessionRoutes(s: AppServices, installToken: string) {
         s.queue.delete(c.req.param("id"), c.req.param("messageId"));
         return c.json({ ok: true as const });
       })
-      .post("/:id/queue/:messageId/send-now", async (c) =>
-        c.json(await s.queue.sendNow(c.req.param("id"), c.req.param("messageId"))),
-      )
+      .post("/:id/queue/:messageId/send-now", async (c) => {
+        const id = c.req.param("id");
+        afGuard.assertAfSendNowAllowed(s.sessionRepo.get(id));
+        return c.json(await s.queue.sendNow(id, c.req.param("messageId")));
+      })
       .get("/:id/threads/:threadId/items", queryOf(ThreadItemsQuery), (c) => {
         const id = c.req.param("id");
         s.sessionRepo.get(id);
