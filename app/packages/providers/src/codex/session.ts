@@ -9,6 +9,7 @@ import type {
 import { type ProviderSession, ProviderSessionError, type SessionConfigChange } from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
+import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
 import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
@@ -347,7 +348,7 @@ export class CodexSession implements ProviderSession {
               ...(this.opts.ownBranch ? { ownBranch: this.opts.ownBranch } : {}),
               ...(this.opts.codedenHome ? { codedenHome: this.opts.codedenHome } : {}),
               ...(this.opts.artifactsDir ? { artifactsDir: this.opts.artifactsDir } : {}),
-              ...(this.opts.env ? { env: { ...process.env, ...this.opts.env } } : {}),
+              env: agentEnv(this.opts.env),
             },
             autonomy: () => (this.opts.readOnly ? "read_only" : this.autonomy),
             ctx: (threadId, turnId) => this.mapper.requestCtx(threadId, turnId),

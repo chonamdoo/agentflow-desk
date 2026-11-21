@@ -1,6 +1,8 @@
 import type { AutonomyLevel, Session, UpdateSessionRequest } from "@codeden/contracts";
+import { conflict } from "../errors";
 import { type RunnerPort, runnerErrorCode } from "../runner-port";
 import { withLoopSetting } from "./checks";
+import { autoAutonomyUnsupported } from "./permissions";
 import type { SessionRepo, StoredStartMeta } from "./repo";
 
 /**
@@ -55,6 +57,11 @@ export async function updateSession(
   id: string,
   req: UpdateSessionRequest,
 ): Promise<Session> {
+  if (req.autonomy !== undefined) {
+    const current = repo.get(id);
+    const problem = autoAutonomyUnsupported(current.provider, req.autonomy);
+    if (problem) throw conflict(problem, "unsupported");
+  }
   const change: PendingConfig = {};
   if (req.model !== undefined) change.model = req.model;
   if (req.effort !== undefined) change.effort = req.effort;

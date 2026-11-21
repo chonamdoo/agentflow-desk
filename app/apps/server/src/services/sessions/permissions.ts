@@ -26,3 +26,19 @@ export function planModeUnsupported(role: Role, provider: ProviderInfo | undefin
   if (!provider || provider.capabilities.planMode) return null;
   return `${provider.displayName} has no plan mode`;
 }
+
+const AUTO_AUTONOMY_PROVIDERS = new Set(["codex", "fake"]);
+
+export function clampAutonomyForProvider(providerId: string, level: AutonomyLevel): AutonomyLevel {
+  if ((level === "auto" || level === "full") && !AUTO_AUTONOMY_PROVIDERS.has(providerId)) {
+    return "supervised";
+  }
+  return level;
+}
+
+export function autoAutonomyUnsupported(providerId: string, level: AutonomyLevel): string | null {
+  if ((level === "auto" || level === "full") && !AUTO_AUTONOMY_PROVIDERS.has(providerId)) {
+    return `${level} autonomy is only supported on Codex sessions`;
+  }
+  return null;
+}

@@ -1,5 +1,9 @@
+import { realpathSync } from "node:fs";
 import type { UserQuestion } from "@codeden/contracts";
-import type { RiskAssessment } from "../policy/risk";
+import { mostSevere } from "../policy/assessment";
+import { codedenAccess } from "../policy/codeden-home";
+import { isInside, isWin, pathApi } from "../policy/paths";
+import type { RiskAssessment, RiskContext } from "../policy/risk";
 import { shorten } from "../util/text";
 import {
   type ApprovalContext,
@@ -27,6 +31,80 @@ function withRisk(item: ApprovalItem, risk: RiskAssessment): ApprovalItem {
   };
 }
 
+function resolveRealPath(target: string, ctx: RiskContext): string {
+  const p = pathApi(ctx);
+  const abs = p.resolve(target);
+  if (isWin(ctx) && process.platform !== "win32") return abs;
+  const tail: string[] = [];
+  for (let cur = abs; ; ) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length > 0 ? p.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = p.dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(p.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function classifyRequestCwd(
+  rawCwd: string | null | undefined,
+  risk: RiskContext,
+): { ctx: RiskContext; rejection?: RiskAssessment } {
+  const trimmed = rawCwd?.trim();
+  if (!trimmed) return { ctx: risk };
+  const p = pathApi(risk);
+  if (!p.isAbsolute(trimmed)) {
+    return {
+      ctx: risk,
+      rejection: {
+        risky: true,
+        action: "outside_worktree",
+        reason: `Codex request cwd "${trimmed}" is relative`,
+        always: true,
+      },
+    };
+  }
+  const lexical = p.resolve(trimmed);
+  const realRoot = resolveRealPath(risk.cwd, risk);
+  const realCwd = resolveRealPath(lexical, risk);
+  const realCodedenHome = risk.codedenHome ? resolveRealPath(risk.codedenHome, risk) : undefined;
+  const access =
+    codedenAccess(lexical, risk) ??
+    codedenAccess(realCwd, { ...risk, cwd: realRoot, codedenHome: realCodedenHome });
+  if (access) {
+    return {
+      ctx: risk,
+      rejection: {
+        risky: true,
+        action: access === "credentials" ? "secrets" : "outside_worktree",
+        reason:
+          access === "credentials"
+            ? "Codex request cwd points into CodeDen credentials"
+            : "Codex request cwd points into CodeDen home",
+        codeden: true,
+      },
+    };
+  }
+  if (!isInside(realCwd, realRoot, risk)) {
+    return {
+      ctx: risk,
+      rejection: {
+        risky: true,
+        action: "outside_worktree",
+        reason: "Codex request cwd is outside the worktree",
+        always: true,
+      },
+    };
+  }
+  const dir = isInside(lexical, risk.cwd, risk)
+    ? lexical
+    : p.join(risk.cwd, p.relative(realRoot, realCwd));
+  return { ctx: { ...risk, dir } };
+}
+
 /** Handle an app-server -> client request. Resolves with the JSON-RPC result. */
 export async function handleServerRequest(
   req: ServerRequest,
@@ -38,10 +116,12 @@ export async function handleServerRequest(
       const command = p.commandActions?.length
         ? p.commandActions.map((a) => a.command).join(" && ")
         : (p.command ?? "");
-      const risk = commandRisk(
+      const cwdCheck = classifyRequestCwd(p.cwd, ac.risk);
+      const assessed = commandRisk(
         [p.command ?? "", ...(p.commandActions ?? []).map((a) => a.command)],
-        ac.risk,
+        cwdCheck.ctx,
       );
+      const risk = cwdCheck.rejection ? mostSevere([cwdCheck.rejection, assessed]) : assessed;
       const item: ApprovalItem = {
         id: `approval-${p.approvalId ?? p.itemId}`,
         kind: "approval_request",
@@ -117,7 +197,9 @@ export async function handleServerRequest(
         ...(p.permissions.fileSystem ? { fileSystem: p.permissions.fileSystem } : {}),
       };
       // Granted for this turn only, so the next request is judged again.
-      const risk = permissionsRisk(p.permissions, ac.risk);
+      const cwdCheck = classifyRequestCwd(p.cwd, ac.risk);
+      const assessed = permissionsRisk(p.permissions, cwdCheck.ctx);
+      const risk = cwdCheck.rejection ? mostSevere([cwdCheck.rejection, assessed]) : assessed;
       if (approvedByPolicy(ac, p, item, risk)) return { permissions: granted, scope: "turn" };
       const response = await ac.broker.request(ac.ctx(p.threadId, p.turnId), withRisk(item, risk));
       const decision = decisionOf(response);

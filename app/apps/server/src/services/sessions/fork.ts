@@ -13,6 +13,7 @@ import { freezeChecks } from "./checks";
 import { confirmedCheckpoint, forkPointMissing, forkTurn } from "./fork-turn";
 import type { LaunchFork } from "./launcher";
 import { inheritedStarter } from "./origin";
+import { clampAutonomyForProvider } from "./permissions";
 import type { SessionRepo, StoredStartMeta } from "./repo";
 import { requireGitRepo } from "./start-workspace";
 
@@ -218,7 +219,7 @@ export function forkPlan(
     provider: source.provider,
     model: source.model,
     effort: source.effort,
-    autonomy: source.autonomy,
+    autonomy: clampAutonomyForProvider(source.provider, source.autonomy),
     // The fork continues the same conversation: still planning if the source is, implementing
     // (at its permission level) if the source's plan was approved.
     planMode: source.planMode ?? false,

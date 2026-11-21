@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -56,5 +56,22 @@ describe("CLI afdesk feature flag guards", () => {
     const netCode = await networkCommand(home, "on");
     expect(netCode).toBe(1);
     expect(errors.join("\n")).toContain("Remote access is disabled.");
+  });
+
+  it("reports offline network status as off/disabled even when remote-access.json is enabled", async () => {
+    expect(await passwordCommand(home, { generate: true, enabled: true })).toBe(0);
+    expect(await networkCommand(home, "on", { enabled: true })).toBe(0);
+    const saved = JSON.parse(readFileSync(join(home, "remote-access.json"), "utf8")) as {
+      enabled: boolean;
+    };
+    expect(saved.enabled).toBe(true);
+    logs.length = 0;
+
+    expect(await networkCommand(home, undefined)).toBe(0);
+    const statusLine = logs.join("\n");
+    expect(statusLine).toMatch(/is off/i);
+    expect(statusLine).toMatch(/disabled/i);
+    expect(statusLine).not.toMatch(/is on/i);
+    writeFileSync(join(home, "remote-access.json"), JSON.stringify(saved));
   });
 });

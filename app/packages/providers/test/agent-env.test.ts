@@ -37,7 +37,14 @@ const setEnv = (vars: Record<string, string>) => {
   }
 };
 
-beforeEach(() => setEnv({ ...INTERNAL, USER_OWN_VAR: "kept", CI: "from-runner" }));
+beforeEach(() =>
+  setEnv({
+    ...INTERNAL,
+    USER_OWN_VAR: "dropped",
+    AGENT_FLOW_CARD_ID: "kept",
+    CI: "from-runner",
+  }),
+);
 afterEach(() => {
   for (const [key, value] of saved) {
     if (value === undefined) delete process.env[key];
@@ -47,7 +54,7 @@ afterEach(() => {
 });
 
 /** The variables whose values the checks read; every other value stays out of the dump. */
-const SHOWN = ["USER_OWN_VAR", "CODEDEN_SESSION_EXTRA", "CI"];
+const SHOWN = ["USER_OWN_VAR", "AGENT_FLOW_CARD_ID", "CODEDEN_SESSION_EXTRA", "CI"];
 
 /**
  * A script that writes its environment to a file and exits, and how to read what it wrote. It
@@ -128,10 +135,9 @@ describe("agent session environment", () => {
       NOT_CODEDEN_HOME: "kept",
       EMPTY: undefined,
     };
-    expect(agentEnv({}, base)).toEqual({ PATH: "/bin", NOT_CODEDEN_HOME: "kept" });
+    expect(agentEnv({}, base)).toEqual({ PATH: "/bin" });
     expect(agentEnv({ CODEDEN_SESSION_EXTRA: "given", PATH: "/usr/bin" }, base)).toEqual({
       PATH: "/usr/bin",
-      NOT_CODEDEN_HOME: "kept",
       CODEDEN_SESSION_EXTRA: "given",
     });
   });
@@ -145,11 +151,11 @@ describe("agent session environment", () => {
   });
 
   it.each(Object.keys(SPAWN_ENV))(
-    "%s: the agent starts without CodeDen's internal variables",
+    "%s: the agent starts without CodeDen's internal or unlisted host variables",
     async (id) => {
       const env = await SPAWN_ENV[id]?.();
-      // The user's variables and the session's extras are there, the extras on top.
-      expect(env?.USER_OWN_VAR).toBe("kept");
+      expect(env).not.toHaveProperty("USER_OWN_VAR");
+      expect(env?.AGENT_FLOW_CARD_ID).toBe("kept");
       expect(env?.CODEDEN_SESSION_EXTRA).toBe("given");
       expect(env?.CI).toBe("true");
       for (const key of Object.keys(INTERNAL)) expect(env).not.toHaveProperty(key);

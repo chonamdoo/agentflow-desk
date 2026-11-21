@@ -1,5 +1,6 @@
 import type { Server as HttpServer } from "node:http";
 import { createServer, type Server, type Socket } from "node:net";
+import { DEFAULT_AFDESK_FLAGS } from "../afdesk-flags";
 import { isLoopbackAddress } from "./addresses";
 
 export type BindHost = "127.0.0.1" | "0.0.0.0";
@@ -19,7 +20,16 @@ export class HttpListener {
   private boundHost: BindHost = "127.0.0.1";
   private boundPort = 0;
 
-  constructor(private readonly http: HttpServer) {}
+  constructor(
+    private readonly http: HttpServer,
+    private readonly allowNonLoopback = DEFAULT_AFDESK_FLAGS.remoteAccess,
+  ) {}
+
+  private assertHostAllowed(host: BindHost): void {
+    if (!this.allowNonLoopback && host !== "127.0.0.1") {
+      throw new Error(`Refusing non-loopback bind to ${host}: remoteAccess is disabled`);
+    }
+  }
 
   get host(): BindHost {
     return this.boundHost;
@@ -31,6 +41,7 @@ export class HttpListener {
 
   /** Bind for the first time (`port` 0 picks a free port); resolves with the port. */
   async listen(port: number, host: BindHost): Promise<number> {
+    this.assertHostAllowed(host);
     this.server = await this.bind(port, host);
     this.boundHost = host;
     const address = this.server.address();
@@ -40,6 +51,7 @@ export class HttpListener {
 
   /** Move the listener to `host` on the same port. Open connections stay open. */
   async rebind(host: BindHost): Promise<void> {
+    this.assertHostAllowed(host);
     if (host === this.boundHost && this.server) return;
     this.server?.close();
     this.server = undefined;
