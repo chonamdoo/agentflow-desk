@@ -224,6 +224,11 @@ function extractJsonDiagnosticCode(text: string): string | null {
   return null;
 }
 
+function extractAfLineCode(text: string): string | null {
+  const match = /(?:^|\n)\s*af:\s*([a-z0-9_]+)\s*:/i.exec(text);
+  return match?.[1]?.toLowerCase() ?? null;
+}
+
 export function diagnoseAfExit(result: {
   code: number;
   stdout: string;
@@ -232,11 +237,27 @@ export function diagnoseAfExit(result: {
   if (result.code !== 78) return null;
 
   const combined = `${result.stderr}\n${result.stdout}`.trim();
-  const jsonCode =
-    extractJsonDiagnosticCode(result.stdout) ?? extractJsonDiagnosticCode(result.stderr);
+  const explicitCode =
+    extractAfLineCode(result.stderr) ??
+    extractJsonDiagnosticCode(result.stdout) ??
+    extractJsonDiagnosticCode(result.stderr) ??
+    extractAfLineCode(result.stdout);
+
+  if (explicitCode) {
+    for (const entry of KNOWN_EXIT_78_CODES) {
+      if (explicitCode === entry.code) {
+        return {
+          code: entry.code,
+          exitCode: 78,
+          message: combined.split(/\r?\n/)[0] ?? entry.code,
+          hint: entry.hint,
+        };
+      }
+    }
+  }
 
   for (const entry of KNOWN_EXIT_78_CODES) {
-    if (jsonCode === entry.code || combined.includes(entry.code)) {
+    if (combined.includes(entry.code)) {
       return {
         code: entry.code,
         exitCode: 78,
@@ -299,10 +320,28 @@ export function parseProjectAddOutput(result: {
     };
   }
 
-  const parsedJson = JSON.parse(result.stdout.trim()) as unknown;
-  const validated = ProjectAddSuccessSchema.parse(parsedJson);
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(result.stdout.trim()) as unknown;
+  } catch (error) {
+    throw new AfToolsError(
+      "config_error",
+      `Invalid JSON from af project add: ${error instanceof Error ? error.message : String(error)}`,
+      "Verify `af project add` output matches CONTRACTS.md §16.3.",
+    );
+  }
+
+  const validated = ProjectAddSuccessSchema.safeParse(parsedJson);
+  if (!validated.success) {
+    throw new AfToolsError(
+      "config_error",
+      `Invalid af project add output schema: ${validated.error.message}`,
+      "Verify `af project add` output matches CONTRACTS.md §16.3.",
+    );
+  }
+
   return {
     ok: true,
-    ...validated,
+    ...validated.data,
   };
 }

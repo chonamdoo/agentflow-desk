@@ -2,11 +2,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ALLOWED_FILES = new Set([
-  "apps/server/src/af/invoke.ts",
-  "packages/providers/src/util/scope.ts",
-  "scripts/lint-af-boundaries.mjs",
-]);
+const ALLOWED_FILES = new Set(["apps/server/src/af/invoke.ts", "scripts/lint-af-boundaries.mjs"]);
 
 const SKIP_DIRS = new Set([
   "node_modules",
@@ -21,7 +17,7 @@ const SKIP_DIRS = new Set([
   "__tests__",
 ]);
 
-const CHECKED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".mjs"]);
+const CHECKED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".mjs", ".js", ".cjs"]);
 
 const PROCESS_MODULE_SPECIFIER_RE = /^(?:node:)?child_process$|^cross-spawn$|^execa(?:\/.*)?$/;
 
@@ -301,7 +297,14 @@ function collectTrackedBindings(stripped) {
     }
   }
 
-  return { callables, namespaces };
+  const taintedVars = new Set();
+  const taintAssignRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=[^;\n]*(?:\b(?:resolveLockedAfPath|readLockedAfPath|readToolsLock)\s*\(|tools\.lock\.json|\.af\.path\b)/g;
+  for (const match of stripped.matchAll(taintAssignRe)) {
+    if (match[1]) taintedVars.add(match[1]);
+  }
+
+  return { callables, namespaces, taintedVars };
 }
 
 function extractCallArguments(text, openParenIndex) {
@@ -442,11 +445,15 @@ function hasShellAfInvocation(argsText) {
   return false;
 }
 
-function isViolationArgs(argsText) {
+function isViolationArgs(argsText, taintedVars) {
   if (EXACT_AF_LITERAL_RE.test(argsText)) return true;
   if (AF_PATH_LITERAL_RE.test(argsText)) return true;
   if (hasShellAfInvocation(argsText)) return true;
   if (LOCKED_AF_ARG_RE.test(argsText)) return true;
+  for (const name of taintedVars) {
+    const varRe = new RegExp(`(?<![.\\w$])${name}(?![\\w$])`);
+    if (varRe.test(argsText)) return true;
+  }
   return false;
 }
 
@@ -508,7 +515,7 @@ export function scanAfBoundaries(rootDir) {
       if (seenOffsets.has(openParenIndex)) return;
       seenOffsets.add(openParenIndex);
       const argsText = extractCallArguments(stripped, openParenIndex);
-      if (isViolationArgs(argsText)) {
+      if (isViolationArgs(argsText, bindings.taintedVars)) {
         violations.push({
           rule: "no-af-outside-invoker",
           file: relPosix,

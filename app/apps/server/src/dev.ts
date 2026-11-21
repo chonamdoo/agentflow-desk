@@ -4,6 +4,7 @@
  */
 import { resolve } from "node:path";
 import { applyLoginShellPath } from "@codeden/providers";
+import { setDefaultAfHome } from "./af/invoke";
 import { markLoginShellPathApplied } from "./af/tools";
 import { ensureHome } from "./paths";
 import { startServer } from "./server";
@@ -15,6 +16,7 @@ const token = ensureInstallToken(ensureHome(home).token);
 // As the CLI and the desktop app do, so a re-check also picks up tools installed meanwhile.
 await applyLoginShellPath();
 markLoginShellPathApplied();
+setDefaultAfHome(home);
 
 const server = await startServer({
   port,

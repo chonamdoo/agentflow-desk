@@ -5,6 +5,7 @@ import {
   ensureInstallToken,
   markLoginShellPathApplied,
   resolveHome,
+  setDefaultAfHome,
   startServer,
 } from "@codeden/server";
 import { serverLog } from "./log";
@@ -29,6 +30,7 @@ export async function serve(opts: { home?: string; port: number; fake: boolean }
   // PATH: the checks, the runner and agents look for tools on the user's login-shell PATH.
   await applyLoginShellPath();
   markLoginShellPathApplied();
+  setDefaultAfHome(home);
 
   const server = await startServer({
     port: opts.port,

@@ -12,6 +12,7 @@ import {
   markLoginShellPathApplied,
   type RunningServer,
   resolveHome,
+  setDefaultAfHome,
   startServer,
 } from "@codeden/server";
 import { DEFAULT_PORT, HELP, type ParsedCli } from "./args";
@@ -51,6 +52,7 @@ export async function runCommand(args: string[], parsed: ParsedCli): Promise<num
   if (command === undefined || command === "doctor") {
     await applyLoginShellPath();
     markLoginShellPathApplied();
+    setDefaultAfHome(home);
   }
   if (command === "doctor") return doctor(home, { install: values.install, launch });
   if (command === "stop") return stop(home);

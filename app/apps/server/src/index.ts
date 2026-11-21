@@ -4,11 +4,14 @@ export {
   type AfInvoker,
   type AfInvokerOptions,
   type AfResult,
+  type AfStartupCheckResult,
   af,
+  checkAfStartup,
   createAfInvoker,
   defaultTimeoutMs,
   resetDefaultAfInvoker,
   scopeExecArgv,
+  setDefaultAfHome,
 } from "./af/invoke";
 export {
   type AfToolDiagnostic,
