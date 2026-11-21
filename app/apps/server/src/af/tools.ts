@@ -9,14 +9,27 @@ const LockedToolEntrySchema = z.object({
   version: z.string().min(1).optional(),
 });
 
+const OptionalProviderEntrySchema = z.object({
+  path: z
+    .string()
+    .refine(
+      (value) => value.length === 0 || isAbsolute(value),
+      "Provider path must be empty or absolute",
+    )
+    .optional(),
+  sha256: z.string().optional(),
+  version: z.string().optional(),
+});
+
 const ToolsLockSchema = z.object({
   schema: z.literal(1),
   af: LockedToolEntrySchema,
-  providers: z.record(z.string(), LockedToolEntrySchema.nullable()).optional(),
+  providers: z.record(z.string(), OptionalProviderEntrySchema.nullable()).optional(),
   path_env: z.string().optional(),
 });
 
 export type LockedToolEntry = z.infer<typeof LockedToolEntrySchema>;
+export type OptionalProviderEntry = z.infer<typeof OptionalProviderEntrySchema>;
 export type ToolsLock = z.infer<typeof ToolsLockSchema>;
 
 export type AfToolsErrorCode =

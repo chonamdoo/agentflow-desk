@@ -656,14 +656,51 @@ exit 0
     });
     expect(cleanSynth.status).toBe(0);
 
+    const cleanFile = join(synthRoot, "apps/server/src/services/clean.ts");
+    writeFileSync(
+      cleanFile,
+      [
+        'import "reflect-metadata";',
+        'import type { ChildProcess } from "node:child_process";',
+        "declare const app: { route: (p: string, h: unknown) => void };",
+        "declare const db: { exec: (sql: string) => void };",
+        "declare const join: (...p: string[]) => string;",
+        "declare const stateRoot: string;",
+        "declare const afPath: string;",
+        "const re = /af/;",
+        'app.route("/api/af", () => {});',
+        'join(stateRoot, "tools.lock.json");',
+        "re.exec(afPath);",
+        "db.exec(\"SELECT 'af'\");",
+        "export type Kept = ChildProcess;",
+      ].join("\n"),
+      "utf8",
+    );
+    const stillClean = spawnSync(process.execPath, [lintScript, "--root", synthRoot], {
+      encoding: "utf8",
+    });
+    expect(stillClean.status).toBe(0);
+
     const badFile = join(synthRoot, "apps/server/src/services/rogue.ts");
     writeFileSync(
       badFile,
       [
-        'import { spawn, execFile, spawn as runIt } from "node:child_process";',
+        'import { spawn, exec, execFile, spawn as runIt } from "node:child_process";',
+        'import * as cp from "node:child_process";',
+        'import { execa } from "execa";',
         'spawn("af", ["abort"]);',
         'execFile("afx", ["status"]);',
         'runIt("sh", ["-c", "af status --board"]);',
+        'spawn(resolveLockedAfPath(stateRoot), ["abort"]);',
+        'execa("af", ["abort"]);',
+        "exec('sh -c \"af abort\"');",
+        'spawn("sh", ["-c", \'"/usr/local/bin/af" abort\']);',
+        'spawn("sh", ["-c", "FOO=1 af abort"]);',
+        'spawn("sh", ["-c", "exec af abort"]);',
+        'spawn("sh", ["-c", `set -e\\n  exec af abort\\n`]);',
+        'cp["spawn"]("af", ["abort"]);',
+        'cp.spawn?.("af", ["abort"]);',
+        '(0, spawn)("af", ["abort"]);',
       ].join("\n"),
       "utf8",
     );
@@ -672,7 +709,7 @@ exit 0
     });
     expect(failedSynth.status).toBe(1);
     expect(failedSynth.stderr).toContain("apps/server/src/services/rogue.ts");
-    expect(failedSynth.stderr.trim().split(/\r?\n/)).toHaveLength(3);
+    expect(failedSynth.stderr.trim().split(/\r?\n/)).toHaveLength(13);
 
     const realCheck = spawnSync(process.execPath, [lintScript, "--root", appRoot], {
       encoding: "utf8",
@@ -784,6 +821,197 @@ exit 1
     );
     for (const src of [toolsSrc, invokeSrc]) {
       expect(src).not.toMatch(/\.claude|\.codex|auth\.json|auth status|login status/);
+    }
+  });
+
+  it("resolveStateRoot kills hung login shell trapping SIGTERM and parses pretty-printed JSON", async () => {
+    const root = createTempDir();
+    const homeDir = join(root, "home");
+    mkdirSync(homeDir, { recursive: true });
+    const pidFile = join(root, "hung-shell.pid");
+
+    const hungShell = writeExecutable(
+      join(root, "hung-shell"),
+      `#!${process.execPath}
+if (process.argv.includes("--probe")) process.exit(0);
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 1000);
+`,
+    );
+    spawnSync(hungShell, ["--probe"]);
+    markLoginShellPathApplied();
+
+    const hungInvoker = createAfInvoker({
+      home: homeDir,
+      userHome: homeDir,
+      env: { HOME: homeDir, SHELL: hungShell },
+      platform: "darwin",
+      stateRootTimeoutMs: 250,
+      killGraceMs: 200,
+    });
+
+    await expect(hungInvoker.resolveStateRoot()).rejects.toMatchObject({
+      code: "state_root_resolution_failed",
+    });
+
+    const hungPid = Number(readFileSync(pidFile, "utf8").trim());
+    await new Promise((r) => setTimeout(r, 400));
+    let stillAlive = true;
+    try {
+      process.kill(hungPid, 0);
+    } catch {
+      stillAlive = false;
+    }
+    expect(stillAlive).toBe(false);
+
+    const expectedRoot = join(root, "pretty-state-root");
+    const prettyShell = writeExecutable(
+      join(root, "pretty-shell"),
+      `#!/bin/sh
+echo "rc noise"
+eval "$4"
+`,
+    );
+    const prettyAf = writeExecutable(
+      join(root, "pretty-bin", "af"),
+      `#!/bin/sh
+printf '{\n  "resolved": "%s",\n  "source": "xdg"\n}\n' "${expectedRoot}"
+`,
+    );
+    const prettyInvoker = createAfInvoker({
+      home: homeDir,
+      userHome: homeDir,
+      env: { HOME: homeDir, SHELL: prettyShell },
+      bootstrapAfPath: prettyAf,
+      platform: "darwin",
+    });
+    expect(await prettyInvoker.resolveStateRoot()).toBe(expectedRoot);
+  });
+
+  it("handles sync spawn error cleanly, supports AbortSignal and long read timeoutMs, cleans orphan pipes, and allows empty optional providers", async () => {
+    const root = createTempDir();
+    const homeDir = join(root, "home");
+    const stateRoot = join(root, "state");
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(stateRoot, { recursive: true });
+
+    const termMarker = join(root, "abort-term");
+    const orphanPidFile = join(root, "orphan.pid");
+    const markerBeforeSpawn = join(root, "preabort-ran");
+
+    const slowAf = writeExecutable(
+      join(root, "bin", "af"),
+      `#!${process.execPath}
+if (process.argv.includes("--probe")) process.exit(0);
+const fs = require("node:fs");
+const cp = require("node:child_process");
+if (process.argv.includes("--orphan-pipe")) {
+  const bg = cp.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: ["ignore", 1, 2],
+  });
+  fs.writeFileSync(${JSON.stringify(orphanPidFile)}, String(bg.pid));
+  process.on("SIGTERM", () => {});
+  setInterval(() => {}, 1000);
+} else if (process.argv.includes("--preaborted")) {
+  fs.writeFileSync(${JSON.stringify(markerBeforeSpawn)}, "ran");
+} else {
+  process.on("SIGTERM", () => {
+    fs.writeFileSync(${JSON.stringify(termMarker)}, "term");
+  });
+  setInterval(() => {}, 1000);
+}
+`,
+    );
+    spawnSync(slowAf, ["--probe"]);
+
+    writeFileSync(
+      join(stateRoot, "tools.lock.json"),
+      JSON.stringify({
+        schema: 1,
+        af: { path: slowAf },
+        providers: { claude: { path: "" }, codex: {}, cursor: null },
+      }),
+      "utf8",
+    );
+    markLoginShellPathApplied();
+
+    const parsedLock = readToolsLock(stateRoot, { platform: "darwin" });
+    expect(parsedLock.af.path).toBe(slowAf);
+
+    expect(
+      defaultTimeoutMs({
+        kind: "read",
+        argv: ["status", "--all", "--watch", "--events"],
+        timeoutMs: 3_700_000,
+      }),
+    ).toBe(3_700_000);
+    for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        defaultTimeoutMs({ kind: "read", argv: ["status"], timeoutMs: bad }),
+      ).toThrowError(AfToolsError);
+    }
+
+    const invoker = createAfInvoker({
+      home: homeDir,
+      env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot },
+      platform: "darwin",
+      killGraceMs: 200,
+    });
+
+    const syncErrResult = await invoker.af({
+      argv: ["bad\0arg"],
+      cwd: root,
+      kind: "read",
+    });
+    expect(syncErrResult.code).toBe(1);
+    expect(syncErrResult.timedOut).toBe(false);
+    expect(syncErrResult.stderr.length).toBeGreaterThan(0);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preAbortedRes = await invoker.af({
+      argv: ["--preaborted"],
+      cwd: root,
+      kind: "read",
+      signal: preAborted.signal,
+    });
+    expect(preAbortedRes.timedOut).toBe(false);
+    expect(preAbortedRes.code).not.toBe(0);
+    expect(existsSync(markerBeforeSpawn)).toBe(false);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 150);
+    const abortedRes = await invoker.af({
+      argv: ["status", "--all", "--watch", "--events"],
+      cwd: root,
+      kind: "read",
+      timeoutMs: 3_700_000,
+      signal: ac.signal,
+    });
+    expect(abortedRes.timedOut).toBe(false);
+    expect(abortedRes.code).not.toBe(0);
+    expect(existsSync(termMarker)).toBe(true);
+
+    try {
+      const orphanStarted = Date.now();
+      const orphanRes = await invoker.af({
+        argv: ["--orphan-pipe"],
+        cwd: root,
+        kind: "read",
+        timeoutMs: 250,
+      });
+      const orphanElapsed = Date.now() - orphanStarted;
+      expect(orphanRes.timedOut).toBe(true);
+      expect(orphanElapsed).toBeLessThan(2_000);
+    } finally {
+      if (existsSync(orphanPidFile)) {
+        const bgPid = Number(readFileSync(orphanPidFile, "utf8").trim());
+        try {
+          process.kill(bgPid, "SIGKILL");
+        } catch {}
+      }
     }
   });
 });

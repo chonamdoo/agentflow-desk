@@ -18,6 +18,7 @@ export interface AfCall {
   timeoutMs?: number;
   human?: boolean;
   onLine?: (line: string) => void;
+  signal?: AbortSignal;
 }
 
 export interface AfResult {
@@ -51,6 +52,7 @@ const LONG_WRITE_TIMEOUT_MS = 600_000;
 const DEFAULT_KILL_GRACE_MS = 2_000;
 const DEFAULT_STATE_ROOT_TIMEOUT_MS = 10_000;
 const MAX_SHELL_OUTPUT_BYTES = 256 * 1024;
+const CLOSE_DRAIN_FALLBACK_MS = 25;
 
 function resolveAfVerb(argv: readonly string[]): string | undefined {
   for (let i = 0; i < argv.length; i += 1) {
@@ -67,7 +69,20 @@ function resolveAfVerb(argv: readonly string[]): string | undefined {
 }
 
 export function defaultTimeoutMs(call: Pick<AfCall, "kind" | "argv" | "timeoutMs">): number {
-  if (call.timeoutMs !== undefined) return call.timeoutMs;
+  if (call.timeoutMs !== undefined) {
+    if (
+      typeof call.timeoutMs !== "number" ||
+      !Number.isFinite(call.timeoutMs) ||
+      call.timeoutMs <= 0
+    ) {
+      throw new AfToolsError(
+        "config_error",
+        `Invalid af call timeoutMs: ${String(call.timeoutMs)}`,
+        "Provide a positive finite millisecond timeoutMs.",
+      );
+    }
+    return call.timeoutMs;
+  }
   if (call.kind === "read") return READ_TIMEOUT_MS;
   const verb = resolveAfVerb(call.argv);
   if (verb === "start") return LONG_WRITE_TIMEOUT_MS;
@@ -122,6 +137,21 @@ function buildChildEnv(
   return childEnv;
 }
 
+function extractResolvedJson(raw: string): string | null {
+  try {
+    const parsed = JSON.parse(raw) as { resolved?: unknown };
+    if (typeof parsed.resolved === "string") {
+      const candidate = parsed.resolved.trim();
+      if (candidate.length > 0 && isAbsolute(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function parseMarkedStateRoot(output: string, mark: string): string | null {
   const start = output.indexOf(mark);
   if (start < 0) return null;
@@ -129,6 +159,10 @@ function parseMarkedStateRoot(output: string, mark: string): string | null {
   if (end < 0) return null;
   const payload = output.slice(start + mark.length, end).trim();
   if (!payload) return null;
+
+  const whole = extractResolvedJson(payload);
+  if (whole) return whole;
+
   const lines = payload
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -136,16 +170,22 @@ function parseMarkedStateRoot(output: string, mark: string): string | null {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i];
     if (!line?.startsWith("{")) continue;
-    try {
-      const parsed = JSON.parse(line) as { resolved?: unknown };
-      if (typeof parsed.resolved === "string") {
-        const candidate = parsed.resolved.trim();
-        if (candidate.length > 0 && isAbsolute(candidate)) {
-          return candidate;
-        }
-      }
-    } catch {}
+    const found = extractResolvedJson(line);
+    if (found) return found;
   }
+
+  const starts: number[] = [];
+  for (const match of payload.matchAll(/(?:^|\n)\s*\{/g)) {
+    const idx = (match.index ?? 0) + match[0].lastIndexOf("{");
+    starts.push(idx);
+  }
+  for (let i = starts.length - 1; i >= 0; i -= 1) {
+    const startIdx = starts[i];
+    if (startIdx === undefined) continue;
+    const found = extractResolvedJson(payload.slice(startIdx));
+    if (found) return found;
+  }
+
   return null;
 }
 
@@ -186,32 +226,20 @@ function resolveStateRootFromLoginShell(
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
 
-    let child: ChildProcess;
-    try {
-      child = spawn(shell, ["-i", "-l", "-c", script], {
-        cwd: userHome,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        env: shellEnv,
-      });
-    } catch (error) {
-      reject(
-        new AfToolsError(
-          "state_root_resolution_failed",
-          `Failed to start login shell for af state-root: ${error instanceof Error ? error.message : String(error)}`,
-          "Verify SHELL and ensure `af` is available in your login shell PATH.",
-        ),
-      );
-      return;
-    }
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
 
     const finishError = (message: string) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadlineTimer);
-      if (killTimer) clearTimeout(killTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
       reject(
         new AfToolsError(
           "state_root_resolution_failed",
@@ -224,14 +252,33 @@ function resolveStateRootFromLoginShell(
     const finishOk = (resolved: string) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadlineTimer);
-      if (killTimer) clearTimeout(killTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      clearKillTimer();
       resolve(resolved);
     };
 
-    const deadlineTimer = setTimeout(() => {
+    let child: ChildProcess;
+    try {
+      child = spawn(shell, ["-i", "-l", "-c", script], {
+        cwd: userHome,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: shellEnv,
+      });
+    } catch (error) {
+      finishError(
+        `Failed to start login shell for af state-root: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+
+    deadlineTimer = setTimeout(() => {
       stopProcessGroup(child.pid, "SIGTERM");
-      killTimer = setTimeout(() => stopProcessGroup(child.pid, "SIGKILL"), opts.killGraceMs);
+      killTimer = setTimeout(() => {
+        stopProcessGroup(child.pid, "SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, opts.killGraceMs);
       killTimer.unref?.();
       finishError("Timed out resolving AGENT_FLOW_STATE_ROOT via login-shell `af state-root`.");
     }, opts.timeoutMs);
@@ -253,10 +300,16 @@ function resolveStateRootFromLoginShell(
     });
 
     child.on("error", (error) => {
+      clearKillTimer();
       finishError(`Login shell error while running af state-root: ${error.message}`);
     });
 
+    child.on("exit", () => {
+      clearKillTimer();
+    });
+
     child.on("close", (code) => {
+      clearKillTimer();
       const value = parseMarkedStateRoot(stdout, mark);
       if (value) {
         finishOk(value);
@@ -280,18 +333,14 @@ function safeEmitLine(onLine: ((line: string) => void) | undefined, line: string
   if (!onLine) return;
   try {
     onLine(line);
-  } catch {
-    return;
-  }
+  } catch {}
 }
 
 function sendSignal(child: ChildProcess, signal: NodeJS.Signals): void {
   if (child.exitCode !== null || child.signalCode !== null) return;
   try {
     child.kill(signal);
-  } catch {
-    return;
-  }
+  } catch {}
 }
 
 function spawnAfProcess(
@@ -301,19 +350,52 @@ function spawnAfProcess(
   timeoutMs: number,
   killGraceMs: number,
 ): Promise<AfResult> {
+  if (call.signal?.aborted) {
+    return Promise.resolve({
+      code: signalExitCode("SIGTERM"),
+      stdout: "",
+      stderr: "Aborted",
+      timedOut: false,
+    });
+  }
+
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     let lineBuffer = "";
     let timedOut = false;
+    let aborted = false;
     let settled = false;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let closeFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    let child: ChildProcess | undefined;
+
+    const scheduleKill = () => {
+      if (killTimer || !child) return;
+      const target = child;
+      killTimer = setTimeout(() => {
+        sendSignal(target, "SIGKILL");
+      }, killGraceMs);
+      killTimer.unref?.();
+    };
+
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      if (child) {
+        sendSignal(child, "SIGTERM");
+        scheduleKill();
+      }
+    };
 
     const finish = (code: number) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadlineTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
       if (killTimer) clearTimeout(killTimer);
+      if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
+      call.signal?.removeEventListener("abort", onAbort);
       if (lineBuffer.length > 0) {
         safeEmitLine(call.onLine, lineBuffer);
         lineBuffer = "";
@@ -321,7 +403,6 @@ function spawnAfProcess(
       resolve({ code, stdout, stderr, timedOut });
     };
 
-    let child: ChildProcess;
     try {
       child = spawn(exe, call.argv, {
         cwd: call.cwd,
@@ -334,13 +415,14 @@ function spawnAfProcess(
       return;
     }
 
-    const deadlineTimer = setTimeout(() => {
+    call.signal?.addEventListener("abort", onAbort, { once: true });
+
+    deadlineTimer = setTimeout(() => {
       timedOut = true;
-      sendSignal(child, "SIGTERM");
-      killTimer = setTimeout(() => {
-        sendSignal(child, "SIGKILL");
-      }, killGraceMs);
-      killTimer.unref?.();
+      if (child) {
+        sendSignal(child, "SIGTERM");
+        scheduleKill();
+      }
     }, timeoutMs);
     deadlineTimer.unref?.();
 
@@ -362,6 +444,20 @@ function spawnAfProcess(
     child.on("error", (error) => {
       stderr += error.message;
       finish(1);
+    });
+
+    child.on("exit", (exitCode, signal) => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      if ((timedOut || aborted) && !settled) {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+        const code = exitCode !== null ? exitCode : signalExitCode(signal);
+        closeFallbackTimer = setTimeout(() => finish(code), CLOSE_DRAIN_FALLBACK_MS);
+        closeFallbackTimer.unref?.();
+      }
     });
 
     child.on("close", (exitCode, signal) => {
@@ -445,13 +541,13 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
     const checkApplied = currentCheckApplied();
 
     assertLoginShellPathApplied(platform, checkApplied);
+    const timeoutMs = defaultTimeoutMs(call);
     const stateRoot = await resolveStateRoot();
     const exe = resolveLockedAfPath(stateRoot, {
       platform,
       isLoginShellApplied: checkApplied,
     });
     const childEnv = buildChildEnv(env, stateRoot, call.human === true);
-    const timeoutMs = defaultTimeoutMs(call);
     const result = await spawnAfProcess(exe, call, childEnv, timeoutMs, killGraceMs);
     appendCallRecord(call, exe, result.code);
     return result;

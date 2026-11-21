@@ -19,6 +19,7 @@ export {
   isLoginShellPathApplied,
   type LockedToolEntry,
   markLoginShellPathApplied,
+  type OptionalProviderEntry,
   type ProjectAddOutcome,
   parseProjectAddOutput,
   type ReadToolsLockOptions,

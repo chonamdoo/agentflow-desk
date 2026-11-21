@@ -23,18 +23,68 @@ const SKIP_DIRS = new Set([
 
 const CHECKED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".mjs"]);
 
-const CHILD_PROCESS_IMPORT_RE = /["'](?:node:child_process|child_process|cross-spawn)["']/;
-const ANY_CALL_RE = /(?<![.\w$])(?:[\w$]+\.)*([\w$]+)\s*\(/g;
-const PROCESS_OR_LOOKUP_CALL_RE =
-  /(?<![.\w$])(?:[\w$]+\.)*(spawn|spawnSync|exec|execSync|execFile|execFileSync|fork|spawnResolved|runCommand|runTool|runShell|resolveExecutable|resolveTool|findExecutable|quickLocate)\s*\(/g;
+const PROCESS_MODULE_SPECIFIER_RE = /^(?:node:)?child_process$|^cross-spawn$|^execa(?:\/.*)?$/;
+
+const NODE_CP_FNS = new Set([
+  "spawn",
+  "spawnSync",
+  "exec",
+  "execSync",
+  "execFile",
+  "execFileSync",
+  "fork",
+]);
+
+const NODE_CP_NO_EXEC = new Set([
+  "spawn",
+  "spawnSync",
+  "execSync",
+  "execFile",
+  "execFileSync",
+  "fork",
+]);
+
+const KNOWN_HELPERS = new Set([
+  "spawnResolved",
+  "runCommand",
+  "runTool",
+  "runShell",
+  "resolveExecutable",
+  "resolveTool",
+  "findExecutable",
+  "quickLocate",
+  "execa",
+  "execaSync",
+  "execaCommand",
+  "execaCommandSync",
+  "crossSpawn",
+]);
+
+const NON_CALL_KEYWORDS = new Set([
+  "if",
+  "for",
+  "while",
+  "switch",
+  "catch",
+  "return",
+  "throw",
+  "typeof",
+  "await",
+  "yield",
+  "new",
+  "import",
+  "require",
+  "function",
+  "class",
+]);
 
 const EXACT_AF_LITERAL_RE = /["'`]afx?["'`]/;
 const AF_PATH_LITERAL_RE = /["'`][^"'`\n]*[\\/]afx?["'`]/;
-const SHELL_AF_COMMAND_RE =
-  /(?:^|[;|&(\n`]|\b(?:sh|bash|zsh)\s+-[a-z]*c\s+|&&|\|\|)\s*(?:[^\s"'`]*[\\/])?afx?(?=$|\s|[;|&)"'`])/;
 const LOCKED_AF_ARG_RE =
-  /\b(?:afPath|afExe|afBin|afCommand|lockedAf)\b|\.af\.path\b|readLockedAfPath|readToolsLock|tools\.lock\.json/;
+  /\b(?:afPath|afExe|afBin|afCommand|lockedAf)\b|\.af\.path\b|resolveLockedAfPath|readLockedAfPath|readToolsLock|tools\.lock\.json/;
 const STRING_LITERAL_RE = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g;
+
+const SHELL_PREFIX_WORDS = new Set(["exec", "command", "env", "nohup", "time", "nice", "sudo"]);
 
 function shouldCheckFile(relPosix) {
   if (ALLOWED_FILES.has(relPosix)) return false;
@@ -167,6 +217,93 @@ function stripCommentsPreservingStrings(source) {
   return out;
 }
 
+function collectTrackedBindings(stripped) {
+  const callables = new Set();
+  const namespaces = new Set();
+
+  const importRe =
+    /(?:^|[;\n])\s*import\b(?!\s*["'])((?:(?!\bimport\b)[^;])*?)\bfrom\s*(["'])([^"']+)\2/g;
+  for (const match of stripped.matchAll(importRe)) {
+    const clause = match[1]?.trim() ?? "";
+    const spec = match[3] ?? "";
+    if (!PROCESS_MODULE_SPECIFIER_RE.test(spec)) continue;
+    if (/^type(?:\s+|\s*\{)/.test(clause)) continue;
+
+    const isChildProcess = /^(?:node:)?child_process$/.test(spec);
+    const nsMatch = /\*\s+as\s+([A-Za-z_$][\w$]*)/.exec(clause);
+    if (nsMatch?.[1]) {
+      namespaces.add(nsMatch[1]);
+    }
+
+    const defaultMatch = /^([A-Za-z_$][\w$]*)(?:\s*,|$)/.exec(clause);
+    if (defaultMatch?.[1] && defaultMatch[1] !== "type") {
+      if (isChildProcess) namespaces.add(defaultMatch[1]);
+      else callables.add(defaultMatch[1]);
+    }
+
+    const namedMatch = /\{([\s\S]*?)\}/.exec(clause);
+    if (namedMatch?.[1]) {
+      for (const item of namedMatch[1].split(",")) {
+        const trimmed = item.trim();
+        if (!trimmed || /^type\s+/.test(trimmed)) continue;
+        const parts = trimmed.split(/\s+as\s+/);
+        const local = (parts[1] ?? parts[0] ?? "").trim();
+        if (/^[A-Za-z_$][\w$]*$/.test(local)) {
+          callables.add(local);
+        }
+      }
+    }
+  }
+
+  const reqNsRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*(["'])([^"']+)\2\s*\)/g;
+  for (const match of stripped.matchAll(reqNsRe)) {
+    const name = match[1];
+    const spec = match[3] ?? "";
+    if (!name || !PROCESS_MODULE_SPECIFIER_RE.test(spec)) continue;
+    if (/^(?:node:)?child_process$/.test(spec)) namespaces.add(name);
+    else callables.add(name);
+  }
+
+  const reqDestructRe =
+    /\b(?:const|let|var)\s*\{([\s\S]*?)\}\s*=\s*require\s*\(\s*(["'])([^"']+)\2\s*\)/g;
+  for (const match of stripped.matchAll(reqDestructRe)) {
+    const body = match[1] ?? "";
+    const spec = match[3] ?? "";
+    if (!PROCESS_MODULE_SPECIFIER_RE.test(spec)) continue;
+    for (const item of body.split(",")) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\s*:\s*/);
+      const local = (parts[1] ?? parts[0] ?? "").trim();
+      if (/^[A-Za-z_$][\w$]*$/.test(local)) {
+        callables.add(local);
+      }
+    }
+  }
+
+  const promisifyRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[\w$]+\.)?promisify\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)/g;
+  for (const match of stripped.matchAll(promisifyRe)) {
+    const local = match[1];
+    const target = match[2] ?? "";
+    if (!local || !target) continue;
+    const dotParts = target.split(".");
+    const head = dotParts[0] ?? "";
+    const tail = dotParts[dotParts.length - 1] ?? "";
+    if (
+      callables.has(target) ||
+      KNOWN_HELPERS.has(target) ||
+      NODE_CP_FNS.has(target) ||
+      (dotParts.length === 2 && namespaces.has(head) && NODE_CP_FNS.has(tail))
+    ) {
+      callables.add(local);
+    }
+  }
+
+  return { callables, namespaces };
+}
+
 function extractCallArguments(text, openParenIndex) {
   let depth = 0;
   let i = openParenIndex;
@@ -203,22 +340,151 @@ function extractCallArguments(text, openParenIndex) {
   return text.slice(openParenIndex + 1);
 }
 
+function stripOnePairQuotes(token) {
+  if (token.length >= 2) {
+    const first = token[0];
+    const last = token[token.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return token.slice(1, -1);
+    }
+  }
+  return token;
+}
+
+function readNextShellToken(segment, startIdx) {
+  let i = startIdx;
+  while (i < segment.length && /\s/.test(segment[i])) i += 1;
+  if (i >= segment.length) return null;
+
+  const quote = segment[i];
+  if (quote === '"' || quote === "'") {
+    i += 1;
+    let value = "";
+    while (i < segment.length) {
+      const ch = segment[i];
+      if (ch === "\\" && i + 1 < segment.length) {
+        value += segment[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        i += 1;
+        break;
+      }
+      value += ch;
+      i += 1;
+    }
+    return { token: value, quoted: true, nextIndex: i };
+  }
+
+  let value = "";
+  let innerQuote = "";
+  while (i < segment.length) {
+    const ch = segment[i];
+    if (ch === "\\" && i + 1 < segment.length) {
+      value += segment[i + 1];
+      i += 2;
+      continue;
+    }
+    if (innerQuote) {
+      if (ch === innerQuote) innerQuote = "";
+      else value += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      innerQuote = ch;
+      i += 1;
+      continue;
+    }
+    if (/[\s;|&()<>]/.test(ch)) break;
+    value += ch;
+    i += 1;
+  }
+  return { token: value, quoted: false, nextIndex: i };
+}
+
+function shellStringInvokesAf(rawBody, depth = 0) {
+  if (depth > 4) return false;
+  const body = rawBody.replaceAll("\\n", "\n");
+
+  const dashCRe = /(?:^|\s)-[A-Za-z]*c\s+("([^"\\]|\\.)*"|'([^'\\]|\\.)*')/g;
+  for (const match of body.matchAll(dashCRe)) {
+    const inner = stripOnePairQuotes(match[1] ?? "");
+    if (shellStringInvokesAf(inner, depth + 1)) return true;
+  }
+
+  const segments = body.split(/(?:&&|\|\||[;|\n\r`()]|\$\()/);
+  for (const seg of segments) {
+    let cursor = 0;
+    while (cursor < seg.length) {
+      const tok = readNextShellToken(seg, cursor);
+      if (!tok) break;
+      cursor = tok.nextIndex;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok.token)) continue;
+      const base = tok.token.split(/[\\/]/).pop() ?? "";
+      if (SHELL_PREFIX_WORDS.has(base)) continue;
+      if (base === "af" || base === "afx") return true;
+      break;
+    }
+  }
+
+  return false;
+}
+
 function hasShellAfInvocation(argsText) {
   for (const match of argsText.matchAll(STRING_LITERAL_RE)) {
     const body = match[0].slice(1, -1);
-    if (SHELL_AF_COMMAND_RE.test(body)) {
+    if (shellStringInvokesAf(body)) {
       return true;
     }
   }
   return false;
 }
 
-function isViolationArgs(fnName, argsText) {
+function isViolationArgs(argsText) {
   if (EXACT_AF_LITERAL_RE.test(argsText)) return true;
   if (AF_PATH_LITERAL_RE.test(argsText)) return true;
   if (hasShellAfInvocation(argsText)) return true;
-  if (fnName !== "exec" && LOCKED_AF_ARG_RE.test(argsText)) return true;
-  if (fnName === "exec" && LOCKED_AF_ARG_RE.test(argsText)) return true;
+  if (LOCKED_AF_ARG_RE.test(argsText)) return true;
+  return false;
+}
+
+function isTrackedProperty(prop) {
+  return NODE_CP_FNS.has(prop) || KNOWN_HELPERS.has(prop);
+}
+
+function isTrackedTarget(expr, bindings) {
+  const clean = expr.trim().replaceAll("?.", ".");
+  const bracketMatch = /^([A-Za-z_$][\w$]*)\[\s*(["'`])([A-Za-z_$][\w$]*)\2\s*\]$/.exec(clean);
+  if (bracketMatch) {
+    const recv = bracketMatch[1] ?? "";
+    const prop = bracketMatch[3] ?? "";
+    return bindings.namespaces.has(recv) && isTrackedProperty(prop);
+  }
+  const dotParts = clean.split(".");
+  if (dotParts.length === 2) {
+    const recv = (dotParts[0] ?? "").trim();
+    const prop = (dotParts[1] ?? "").trim();
+    if (bindings.namespaces.has(recv) && isTrackedProperty(prop)) return true;
+    if (KNOWN_HELPERS.has(prop)) return true;
+    if ((recv === "this" || recv === "supervisor") && NODE_CP_NO_EXEC.has(prop)) return true;
+    return false;
+  }
+  if (dotParts.length === 1) {
+    const id = dotParts[0] ?? "";
+    return bindings.callables.has(id) || KNOWN_HELPERS.has(id) || NODE_CP_FNS.has(id);
+  }
+  return false;
+}
+
+function isPrecededByMemberOrDecl(text, index) {
+  let i = index - 1;
+  while (i >= 0 && /\s/.test(text[i])) i -= 1;
+  if (i < 0) return false;
+  if (text[i] === ".") return true;
+  const sliceBefore = text.slice(Math.max(0, i - 16), i + 1);
+  if (/\b(?:function|class)\s*$/.test(sliceBefore)) return true;
   return false;
 }
 
@@ -235,23 +501,55 @@ export function scanAfBoundaries(rootDir) {
   for (const { fullPath, relPosix } of collectSourceFiles(rootDir)) {
     const raw = readFileSync(fullPath, "utf8");
     const stripped = stripCommentsPreservingStrings(raw);
-    const hasChildProcess = CHILD_PROCESS_IMPORT_RE.test(stripped);
-    const matcher = hasChildProcess ? ANY_CALL_RE : PROCESS_OR_LOOKUP_CALL_RE;
-    matcher.lastIndex = 0;
-    for (const match of stripped.matchAll(matcher)) {
-      const fnName = match[1];
-      if (fnName === "import" || fnName === "require") continue;
-      const matchIndex = match.index ?? 0;
-      const openParenIndex = matchIndex + match[0].length - 1;
+    const bindings = collectTrackedBindings(stripped);
+    const seenOffsets = new Set();
+
+    const record = (matchIndex, callLabel, openParenIndex) => {
+      if (seenOffsets.has(openParenIndex)) return;
+      seenOffsets.add(openParenIndex);
       const argsText = extractCallArguments(stripped, openParenIndex);
-      if (isViolationArgs(fnName, argsText)) {
+      if (isViolationArgs(argsText)) {
         violations.push({
           rule: "no-af-outside-invoker",
           file: relPosix,
           line: lineNumberAt(stripped, matchIndex),
-          call: fnName,
+          call: callLabel,
         });
       }
+    };
+
+    const indirectRe = /\(\s*0\s*,\s*([^)]+?)\s*\)\s*(?:\?\.\s*)?\(/g;
+    for (const match of stripped.matchAll(indirectRe)) {
+      const target = match[1] ?? "";
+      if (!isTrackedTarget(target, bindings)) continue;
+      const idx = match.index ?? 0;
+      const openIdx = idx + match[0].length - 1;
+      record(idx, target.trim(), openIdx);
+    }
+
+    const bracketRe =
+      /\b([A-Za-z_$][\w$]*)\s*(?:\?\.)?\s*\[\s*(["'`])([A-Za-z_$][\w$]*)\2\s*\]\s*(?:\?\.\s*)?\(/g;
+    for (const match of stripped.matchAll(bracketRe)) {
+      const recv = match[1] ?? "";
+      const prop = match[3] ?? "";
+      if (!bindings.namespaces.has(recv) && !KNOWN_HELPERS.has(prop)) continue;
+      const idx = match.index ?? 0;
+      const openIdx = idx + match[0].length - 1;
+      record(idx, `${recv}["${prop}"]`, openIdx);
+    }
+
+    const dotOrBareRe =
+      /(?:([A-Za-z_$][\w$]*)\s*(?:\?\.)?\s*\.\s*)?([A-Za-z_$][\w$]*)\s*(?:\?\.\s*)?\(/g;
+    for (const match of stripped.matchAll(dotOrBareRe)) {
+      const recv = match[1] ?? "";
+      const prop = match[2] ?? "";
+      const idx = match.index ?? 0;
+      if (NON_CALL_KEYWORDS.has(prop)) continue;
+      if (!recv && isPrecededByMemberOrDecl(stripped, idx)) continue;
+      const expr = recv ? `${recv}.${prop}` : prop;
+      if (!isTrackedTarget(expr, bindings)) continue;
+      const openIdx = idx + match[0].length - 1;
+      record(idx, expr, openIdx);
     }
   }
   return violations;
