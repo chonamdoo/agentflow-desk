@@ -1527,6 +1527,16 @@ pub fn kill_scope(scope: &Scope, common: &Path, run: &str, deadline: Instant) ->
 
 // --- Verify / cache / stale residue cleanup (CONTRACTS.md §6.2) ----------------------------
 
+fn resolved_state_roots(pinned_state_root: Option<&Path>) -> io::Result<Vec<PathBuf>> {
+    if let Some(sr) = pinned_state_root {
+        return Ok(vec![sr.to_path_buf()]);
+    }
+    let env = af_install::state_root::Env::from_process();
+    af_install::state_root::state_root(&env)
+        .map(|sr| vec![sr])
+        .map_err(|e| io::Error::other(format!("state_root: {e}")))
+}
+
 pub fn remove_run_caches_only(
     common: &Path,
     run: &str,
@@ -1536,16 +1546,11 @@ pub fn remove_run_caches_only(
     if let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run) {
         first_err.get_or_insert(e);
     }
-    let state_roots: Vec<PathBuf> = if let Some(sr) = pinned_state_root {
-        vec![sr.to_path_buf()]
-    } else {
-        let env = af_install::state_root::Env::from_process();
-        match af_install::state_root::state_root(&env) {
-            Ok(sr) => vec![sr],
-            Err(e) => {
-                first_err.get_or_insert_with(|| io::Error::other(format!("state_root: {e}")));
-                Vec::new()
-            }
+    let state_roots = match resolved_state_roots(pinned_state_root) {
+        Ok(roots) => roots,
+        Err(e) => {
+            first_err.get_or_insert(e);
+            Vec::new()
         }
     };
     for sr in state_roots {
@@ -1726,7 +1731,7 @@ pub fn remove_run_verify_and_caches(
     }
 }
 
-pub(crate) fn has_residual_verify_or_cache(
+pub(crate) fn has_residual_cache(
     common: &Path,
     run: &str,
     pinned_state_root: Option<&Path>,
@@ -1734,19 +1739,21 @@ pub(crate) fn has_residual_verify_or_cache(
     if common.join("agent-flow").join("cache").join(run).exists() {
         return true;
     }
-    let state_roots: Vec<PathBuf> = if let Some(sr) = pinned_state_root {
-        vec![sr.to_path_buf()]
-    } else {
-        let env = af_install::state_root::Env::from_process();
-        af_install::state_root::state_root(&env)
-            .ok()
-            .into_iter()
-            .collect()
-    };
-    for sr in state_roots {
-        if sr.join("cache").join(run).exists() {
-            return true;
-        }
+    resolved_state_roots(pinned_state_root)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|sr| sr.join("cache").join(run).exists())
+}
+
+pub(crate) fn has_residual_verify_or_cache(
+    common: &Path,
+    run: &str,
+    pinned_state_root: Option<&Path>,
+) -> bool {
+    if has_residual_cache(common, run, pinned_state_root) {
+        return true;
+    }
+    for sr in resolved_state_roots(pinned_state_root).unwrap_or_default() {
         let verify_base = sr.join("verify");
         if let Ok(repos) = fs::read_dir(&verify_base) {
             for repo in repos.flatten() {
@@ -5321,5 +5328,70 @@ mod k4_post_r3_tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lock_run_bounded_ignoring_interrupt_acquires_and_times_out_cleanly() {
+        if let Some(root_raw) = std::env::var_os("AF_PARITY_R2_INT_LOCK_DIR") {
+            let root = PathBuf::from(root_raw);
+            let run = "0192f3a4-5b6c-7000-8000-000000000077";
+            fs::create_dir_all(root.join("agent-flow").join("runs").join(run)).unwrap();
+            let dir = crate::store::RunDir::open(&root, run).unwrap();
+            interrupt_handlers(true);
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
+                .unwrap();
+            for _ in 0..40 {
+                if af_sandbox::interrupted() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(af_sandbox::interrupted());
+
+            let normal = lock_run_bounded(&dir, run);
+            assert!(matches!(normal, Err((_, 130))));
+
+            let lock = lock_run_bounded_ignoring_interrupt(&dir, run).unwrap();
+            drop(lock);
+
+            let holder = std::fs::File::open(
+                root.join("agent-flow")
+                    .join("runs")
+                    .join(run)
+                    .join(crate::store::LOCK),
+            )
+            .unwrap();
+            holder.lock().unwrap();
+            let Err(err) =
+                dir.lock_timeout_with_stale_or_frozen_ignoring_interrupt(Duration::from_millis(60))
+            else {
+                panic!("expected busy lock error while holder holds flock");
+            };
+            let mapped = map_run_lock_err(run, err);
+            assert_eq!(mapped.1, 3);
+            println!("PARITY_R2_INT_LOCK_OK");
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!("af-scope-int-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scope::k4_post_r3_tests::lock_run_bounded_ignoring_interrupt_acquires_and_times_out_cleanly",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AF_PARITY_R2_INT_LOCK_DIR", &tmp)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("PARITY_R2_INT_LOCK_OK"),
+            "child test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

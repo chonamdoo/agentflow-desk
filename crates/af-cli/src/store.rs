@@ -859,9 +859,6 @@ impl RunDir {
                 return self.try_run_lock_timeout_fallback("the run lock is held; try again");
             }
             let (file, held) = self.open_verified_run_lock()?;
-            if file.try_lock().is_ok() {
-                return self.finish_run_lock(file, &held);
-            }
             let slice = deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(200));

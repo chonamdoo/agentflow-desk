@@ -3192,18 +3192,25 @@ fn finish_aborted_post_lock_with_guard(
     if can_run_steps_3_to_7 {
         let unscoped_unreadable =
             matches!(scope_lookup, RunScopeLookup::Unscoped) && ledger_records.is_empty();
-        let had_verify =
-            !unscoped_unreadable && run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
+        let had_verify = if unscoped_unreadable {
+            scope::has_residual_cache(common, rid, pinned_sr.as_deref())
+        } else {
+            run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref())
+        };
         if had_verify {
             if Instant::now() >= dl {
                 push_pending_item(pending_out, "verify_dir", "budget_expired");
             } else {
-                let verify_res = scope::remove_run_verify_and_caches(
-                    common,
-                    rid,
-                    pinned_sr.as_deref(),
-                    ledger_records,
-                );
+                let verify_res = if unscoped_unreadable {
+                    scope::remove_run_caches_only(common, rid, pinned_sr.as_deref())
+                } else {
+                    scope::remove_run_verify_and_caches(
+                        common,
+                        rid,
+                        pinned_sr.as_deref(),
+                        ledger_records,
+                    )
+                };
                 if let Err(e) = verify_res {
                     push_pending_item(pending_out, "verify_dir", format!("{e}"));
                 } else {
@@ -3698,6 +3705,8 @@ fn reconcile_aborted(
             }
         } else if matches!(scope_lookup, RunScopeLookup::Unscoped) {
             let reviewers = crate::review::end_reviewers_by_id_until(Some(common), rid, dl);
+            let pin = crate::scope::read_pinned_state_root_strict(common, rid);
+            crate::verify::remove_ended_run_dirs_by_id_with_pin(&pin, rid, &reviewers.unconfirmed);
             if !reviewers.unconfirmed.is_empty() {
                 budget_orphans_ok = false;
                 push_pending_item(
@@ -5522,5 +5531,93 @@ mod k5_reconcile_unit_tests {
         let _ = cleanup.children[4].wait();
         assert!(abort_pending.is_empty(), "abort_pending={abort_pending:?}");
         assert!(!run_dir.join("guard.pid").exists());
+    }
+
+    #[test]
+    fn reconcile_aborted_unscoped_unreadable_removes_caches_and_ended_verify_keeping_live_owner() {
+        if let Some(base_raw) = std::env::var_os("AF_PARITY_R2_REC_DIR") {
+            let base = PathBuf::from(base_raw);
+            let leader = base.join("leader");
+            let common = base.join("common");
+            let xdg = base.join("xdg");
+            let sr = xdg.join("agent-flow");
+            let rid = "0192f3a4-5b6c-7000-8000-000000000088";
+            let run_dir = common.join("agent-flow").join("runs").join(rid);
+            let sr_cache = sr.join("cache").join(rid);
+            let common_cache = common.join("agent-flow").join("cache").join(rid);
+            let verify_root = sr.join("verify").join("unknown").join(rid);
+            let ended_ctl = verify_root.join("ended").join("ctl");
+            let running_ctl = verify_root.join("running").join("ctl");
+
+            fs::create_dir_all(&leader).unwrap();
+            fs::create_dir_all(run_dir.join("ledger.jsonl")).unwrap();
+            fs::write(
+                run_dir.join("aborted.json"),
+                format!("{{\"run\":\"{rid}\",\"kind\":\"corrupt\",\"corrupt\":true}}\n"),
+            )
+            .unwrap();
+            fs::create_dir_all(&sr_cache).unwrap();
+            fs::write(sr_cache.join("entry.json"), b"{}").unwrap();
+            fs::create_dir_all(&common_cache).unwrap();
+            fs::write(common_cache.join("entry.json"), b"{}").unwrap();
+            fs::create_dir_all(&ended_ctl).unwrap();
+            fs::write(ended_ctl.join("owner"), b"999999999:1").unwrap();
+            fs::create_dir_all(&running_ctl).unwrap();
+
+            let mut sleeper = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let spid = sleeper.id();
+            let sstart = af_sandbox::supervise::start_time_of(spid).unwrap();
+            fs::write(running_ctl.join("owner"), format!("{spid}:{sstart}")).unwrap();
+
+            let mut done = Vec::new();
+            let mut pending = Vec::new();
+            reconcile_aborted(
+                &leader,
+                &common,
+                rid,
+                Instant::now() + Duration::from_secs(5),
+                false,
+                &mut done,
+                &mut pending,
+            );
+
+            let _ = sleeper.kill();
+            let _ = sleeper.wait();
+
+            assert!(pending.is_empty(), "pending={pending:?}");
+            assert!(done.iter().any(|d| d == "verify_dir"), "done={done:?}");
+            assert!(!sr_cache.exists());
+            assert!(!common_cache.exists());
+            assert!(!verify_root.join("ended").exists());
+            assert!(verify_root.join("running").is_dir());
+            println!("PARITY_R2_REC_OK");
+            return;
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("af-reconcile-unscoped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("xdg")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reconcile::k5_reconcile_unit_tests::reconcile_aborted_unscoped_unreadable_removes_caches_and_ended_verify_keeping_live_owner",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AF_PARITY_R2_REC_DIR", &tmp)
+            .env("XDG_STATE_HOME", tmp.join("xdg"))
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("PARITY_R2_REC_OK"),
+            "child test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
