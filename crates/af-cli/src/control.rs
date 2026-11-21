@@ -2148,11 +2148,6 @@ pub(crate) fn cgroup_path_has_scope_segment(cg: &str) -> bool {
             return true;
         }
     }
-    for pair in segs.windows(2) {
-        if is_af_role_base(pair[0]) && is_af_leaf_seg(pair[1]) {
-            return true;
-        }
-    }
     false
 }
 

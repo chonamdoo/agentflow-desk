@@ -107,6 +107,24 @@ pub(crate) fn classify_scope_for_init() -> (ScopeClass, Option<String>) {
     (cls, detail)
 }
 
+#[cfg(test)]
+pub(crate) fn classify_scope_for_init_at(
+    state: &Path,
+    cgroup_text: &str,
+) -> (ScopeClass, Option<String>) {
+    let (cls, _, detail) = inspect_scope_with_cgroup(
+        None,
+        None,
+        Some(state),
+        false,
+        true,
+        cgroup_text,
+        false,
+        false,
+    );
+    (cls, detail)
+}
+
 /// Return both scope class and verified owning run/start identity from kernel cgroups (`#83` B4).
 pub fn caller_scope(common: Option<&Path>, run: Option<&str>) -> CallerScope {
     inspect_scope_detailed(common, run, false).1
@@ -235,7 +253,7 @@ fn inspect_scope_with_cgroup(
                 ) => {}
             Err(e) => {
                 error_detail = Some(format!(
-                    "{} is invalid/unreadable ({e}); recover or close run `{run}` with `af abort --run {run}` or `af reconcile`",
+                    "{} is invalid/unreadable ({e}); run `af reconcile --all` or `af doctor` to inspect/recover",
                     scope_file.display()
                 ));
             }
@@ -745,7 +763,9 @@ mod tests {
         assert_eq!(owner_c, CallerScope::UnownedOrError);
         let msg_c = detail_c.unwrap();
         assert!(
-            msg_c.contains("scope.json") && msg_c.contains("invalid/unreadable"),
+            msg_c.contains("scope.json")
+                && msg_c.contains("invalid/unreadable")
+                && msg_c.contains("af reconcile --all"),
             "{msg_c}"
         );
         assert!(

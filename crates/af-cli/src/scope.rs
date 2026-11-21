@@ -1870,7 +1870,28 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
 // --- `af scope init` -----------------------------------------------------------------------
 
 fn run_init(root_arg: Option<&Path>) -> Outcome {
-    let (cls, detail) = principal::classify_scope_for_init();
+    let env = af_install::state_root::Env::from_process();
+    let state = af_install::state_root::state_root(&env)
+        .map_err(|e| (format!("scope init: cannot resolve state root: {e}"), 1))?;
+    run_init_with(
+        principal::classify_scope_for_init(),
+        &state,
+        root_arg,
+        |st, r| {
+            let root = Root::init_checked(st, r)?;
+            let hint = join_self_hint(&root);
+            Ok((root.path().to_path_buf(), root.grade().to_owned(), hint))
+        },
+    )
+}
+
+fn run_init_with(
+    scope_cls: (principal::ScopeClass, Option<String>),
+    state: &Path,
+    root_arg: Option<&Path>,
+    init_fn: impl FnOnce(&Path, Option<&Path>) -> Result<(PathBuf, String, Option<String>), InitError>,
+) -> Outcome {
+    let (cls, detail) = scope_cls;
     match cls {
         principal::ScopeClass::Outside => {}
         principal::ScopeClass::Error => {
@@ -1887,19 +1908,16 @@ fn run_init(root_arg: Option<&Path>) -> Outcome {
             ));
         }
     }
-    let env = af_install::state_root::Env::from_process();
-    let state = af_install::state_root::state_root(&env)
-        .map_err(|e| (format!("scope init: cannot resolve state root: {e}"), 1))?;
 
-    match Root::init_checked(&state, root_arg) {
-        Ok(root) => {
-            if let Some(hint) = join_self_hint(&root) {
+    match init_fn(state, root_arg) {
+        Ok((root_path, grade, hint)) => {
+            if let Some(hint) = hint {
                 let _ = writeln!(io::stderr().lock(), "af: note: {hint}");
             }
             let body = json!({
                 "schema": SCOPE_SCHEMA,
-                "root": root.path(),
-                "grade": root.grade(),
+                "root": root_path,
+                "grade": grade,
             });
             Ok((line(&body), 0))
         }
@@ -5171,6 +5189,66 @@ mod k4_post_r3_tests {
             .expect("contended unscoped lock must time out");
         assert_eq!(err.1, 3, "timeout must map to exit code 3 (busy): {err:?}");
         drop(held);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scope_init_recovers_corrupt_template_outside_scope_and_refuses_in_scope() {
+        let tmp =
+            std::env::temp_dir().join(format!("af-scope-init-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let scope_file = tmp.join("scope.json");
+        fs::write(&scope_file, b"{corrupt template json").unwrap();
+
+        let in_scope_cg = "0::/afdesk-dev/run-0194b8c0-1234-7000-8000-000000000077/worker-1\n";
+        let in_err = run_init_with(
+            principal::classify_scope_for_init_at(&tmp, in_scope_cg),
+            &tmp,
+            None,
+            |_, _| unreachable!("in-scope caller must not invoke init"),
+        )
+        .unwrap_err();
+        assert_eq!(in_err.1, 1);
+        assert_eq!(fs::read(&scope_file).unwrap(), b"{corrupt template json");
+
+        let outside_cg = "0::/user.slice/user-1000.slice/session-1.scope\n";
+        let cg_target = tmp.join("cg-root");
+        let res = run_init_with(
+            principal::classify_scope_for_init_at(&tmp, outside_cg),
+            &tmp,
+            Some(&cg_target),
+            |st, r| {
+                let target = r.unwrap().to_path_buf();
+                let payload = json!({"schema": SCOPE_SCHEMA, "root": target, "grade": "A"});
+                fs::write(st.join("scope.json"), serde_json::to_vec(&payload).unwrap()).unwrap();
+                Ok((target, "A".to_owned(), None))
+            },
+        )
+        .expect("outside-scope init must proceed over corrupt template");
+        assert_eq!(res.1, 0);
+        let written: Value = serde_json::from_slice(&fs::read(&scope_file).unwrap()).unwrap();
+        assert_eq!(written["schema"], json!(SCOPE_SCHEMA));
+        assert_eq!(written["root"], json!(cg_target));
+
+        // Real `Root::init_checked` is also reached (never trapped at `classify` rc 1).
+        fs::write(&scope_file, b"{corrupt template json").unwrap();
+        let real_res = run_init_with(
+            principal::classify_scope_for_init_at(&tmp, outside_cg),
+            &tmp,
+            Some(Path::new("/nonexistent/af-unit-cg-root")),
+            |st, r| {
+                let root = Root::init_checked(st, r)?;
+                Ok((root.path().to_path_buf(), root.grade().to_owned(), None))
+            },
+        );
+        if let Err((msg, code)) = real_res {
+            assert!(
+                !msg.contains("cannot verify execution scope classification"),
+                "must not trap at classify step: {msg} (code {code})"
+            );
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

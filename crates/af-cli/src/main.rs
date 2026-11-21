@@ -451,23 +451,20 @@ pub(crate) fn has_help_flag(args: &[String], value_flags: &[&str]) -> bool {
     false
 }
 
-/// Strip `--project` pre-relay for M1 §25.2 forward safety (M0 `parse()` does not implement `--project`).
-fn strip_global_project_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--project" {
-            i += 2;
-            continue;
+/// Skip leading `--project <val>` / `--project=<val>` tokens before the command
+/// verb for M1 §25.2 forward safety (M0 `parse()` does not implement `--project`).
+/// Never strips mid-argv tokens so flag-value slots cannot shift help parity.
+fn strip_leading_project_args(mut args: &[String]) -> &[String] {
+    while let Some(first) = args.first().map(String::as_str) {
+        if first == "--project" {
+            args = args.get(2..).unwrap_or(&[]);
+        } else if first.starts_with("--project=") {
+            args = &args[1..];
+        } else {
+            break;
         }
-        if args[i].starts_with("--project=") {
-            i += 1;
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
     }
-    out
+    args
 }
 
 fn is_help_request(args: &[String]) -> bool {
@@ -481,14 +478,14 @@ fn is_help_request(args: &[String]) -> bool {
 
 /// Canonical label for the 14 pin-input write verbs gated pre-`relay` when
 /// in-scope (CONTRACTS.md §5.3, M0 DC-1a), including `--dry-run` and bare
-/// `af skill` (`Verb::Pick`). Skips global `--project` flags and returns `None`
-/// for the 9 read verbs, `--help`/`-h`/`help` (including nested subcommand help),
-/// and all other commands.
+/// `af skill` (`Verb::Pick`). Evaluates `is_help_request(args)` strictly on raw
+/// `args` BEFORE skipping leading `--project` prefixes so help exemption implies
+/// `!relayable(args)` with zero parity differential.
 fn pin_write_verb_label(args: &[String]) -> Option<&'static str> {
-    let eff = strip_global_project_args(args);
-    if is_help_request(&eff) {
+    if is_help_request(args) {
         return None;
     }
+    let eff = strip_leading_project_args(args);
     match eff.first().map(String::as_str) {
         Some("skill") => match eff.get(1).map(String::as_str) {
             None => Some("skill"),
@@ -1399,15 +1396,38 @@ mod tests {
             &[
                 "skill", "source", "add", "x", "--kind", "path", "--url", "-h",
             ][..],
+            &[
+                "stack",
+                "set",
+                "default",
+                "--profile",
+                "fixture",
+                "--root",
+                "--project=x",
+                "--provision-root",
+                "-h",
+                "--gates-always",
+            ][..],
+            &[
+                "skill",
+                "add",
+                "s1@src",
+                "--path",
+                "--project=x",
+                "--node",
+                "-h",
+            ][..],
         ] {
-            let res = gate_pin_verb(&words(bypass_attempt), || (ScopeClass::WorkerLeaf, None));
+            let argv = words(bypass_attempt);
+            let res = gate_pin_verb(&argv, || (ScopeClass::WorkerLeaf, None));
             assert!(
                 matches!(res, Some((2, ref msg)) if msg.starts_with("forbidden_in_leaf:")),
                 "{bypass_attempt:?} -> {res:?}"
             );
+            assert!(!is_help_request(&argv), "{bypass_attempt:?}");
         }
 
-        // All valid help requests must run locally without relaying to repo kit binaries.
+        // All valid help requests must run locally (`!relayable`) and match raw `is_help_request`.
         for h in [
             &["help"][..],
             &["--help"][..],
@@ -1419,7 +1439,22 @@ mod tests {
             &["stack", "set", "--help"][..],
             &["stack", "confirm", "--help"][..],
         ] {
-            assert!(!relayable(&words(h)), "help command must not relay: {h:?}");
+            let argv = words(h);
+            assert!(is_help_request(&argv), "{h:?}");
+            assert!(!relayable(&argv), "help command must not relay: {h:?}");
+            assert_eq!(pin_write_verb_label(&argv), None, "{h:?}");
+        }
+
+        // Invariant: `pin_write_verb_label` NEVER exempts a `skill`/`stack` argv as help unless
+        // `is_help_request(raw_args) && !relayable(raw_args)` also holds.
+        for raw in read_and_help_cases {
+            let argv = words(raw);
+            if matches!(argv.first().map(String::as_str), Some("skill" | "stack")) {
+                assert_eq!(pin_write_verb_label(&argv), None);
+                if is_help_request(&argv) {
+                    assert!(!relayable(&argv), "{raw:?}");
+                }
+            }
         }
 
         // Top-level & nested help routes cleanly to usage text with rc 0.

@@ -1753,6 +1753,8 @@ def test_inscope_pin_verbs_refused(tmp_path: Path) -> None:
             ["skill", "source", "add", "localsrc", "--kind", "path", "--url", "-h"],
             ["--project", "p1", "skill", "apply"],
             ["--project=p1", "stack", "set", "default", "--profile", "fixture", "--root", "."],
+            ["stack", "set", "default", "--profile", "fixture", "--root", "--project=x", "--provision-root", "-h", "--gates-always"],
+            ["skill", "add", "house-rules@localsrc", "--path", "--project=x", "--node", "-h"],
         ]
 
         results_file = tmp_path / "pin_refuse_results.json"
