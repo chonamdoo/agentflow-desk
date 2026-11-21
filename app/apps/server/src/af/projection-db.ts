@@ -212,11 +212,13 @@ export interface ProjectionDbStats {
 
 export class SnapshotValidationError extends Error {
   readonly projectErrors: string[];
+  readonly committedSnapshot: AfBoardAllSnapshot;
 
-  constructor(projectErrors: string[]) {
+  constructor(projectErrors: string[], committedSnapshot: AfBoardAllSnapshot) {
     super(`Invalid snapshot project entries: ${projectErrors.join("; ")}`);
     this.name = "SnapshotValidationError";
     this.projectErrors = projectErrors;
+    this.committedSnapshot = committedSnapshot;
   }
 }
 
@@ -321,6 +323,7 @@ function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntr
   if (!Array.isArray(entry.board.runs)) {
     throw new Error(`Invalid snapshot board.runs for ${entry.id}`);
   }
+  const seenRunIds = new Set<string>();
   for (let j = 0; j < entry.board.runs.length; j += 1) {
     const runItem = entry.board.runs[j];
     if (
@@ -333,11 +336,16 @@ function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntr
     ) {
       throw new Error(`Invalid snapshot run row at index ${j} for ${entry.id}`);
     }
+    if (seenRunIds.has(runItem.run)) {
+      throw new Error(`Duplicate run id ${runItem.run} at index ${j} for ${entry.id}`);
+    }
+    seenRunIds.add(runItem.run);
     validateRunActions(runItem.actions, entry.id, j);
   }
   if (!Array.isArray(entry.board.cards)) {
     throw new Error(`Invalid snapshot board.cards for ${entry.id}`);
   }
+  const seenCardKeys = new Set<string>();
   for (let j = 0; j < entry.board.cards.length; j += 1) {
     const cardItem = entry.board.cards[j];
     if (
@@ -354,6 +362,10 @@ function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntr
     ) {
       throw new Error(`Invalid snapshot card row at index ${j} for ${entry.id}`);
     }
+    if (seenCardKeys.has(cardItem.key)) {
+      throw new Error(`Duplicate card key ${cardItem.key} at index ${j} for ${entry.id}`);
+    }
+    seenCardKeys.add(cardItem.key);
   }
   return entry as unknown as AfBoardProjectEntry;
 }
@@ -374,6 +386,15 @@ export function parseBoardSnapshot(raw: string): AfBoardAllSnapshot {
 
 function isEnoentError(err: unknown): boolean {
   return isRecord(err) && err.code === "ENOENT";
+}
+
+function isConstraintError(err: unknown): boolean {
+  if (!isRecord(err)) return false;
+  const code = typeof err.code === "string" ? err.code : "";
+  const errstr = typeof err.errstr === "string" ? err.errstr : "";
+  const message = typeof err.message === "string" ? err.message : "";
+  const combined = `${code} ${errstr} ${message}`;
+  return /SQLITE_CONSTRAINT|UNIQUE constraint failed|PRIMARY KEY constraint failed/i.test(combined);
 }
 
 function isCorruptionOrSchemaError(err: unknown): boolean {
@@ -540,15 +561,17 @@ export class ProjectionDb {
       }
     }
 
-    const writeErrors = this.withRecovery(() => {
+    const { committedEntries, writeErrors } = this.withRecovery(() => {
+      const attemptCommitted: AfBoardProjectEntry[] = [];
       const attemptErrors: string[] = [];
       for (const entry of validEntries) {
         try {
           runInTransaction(this.client, () => {
             this.writeProjectInActiveTxn(entry);
           });
+          attemptCommitted.push(entry);
         } catch (err) {
-          if (isCorruptionOrSchemaError(err)) {
+          if (!isConstraintError(err)) {
             throw err;
           }
           const detail = err instanceof Error ? err.message : String(err);
@@ -575,12 +598,16 @@ export class ProjectionDb {
         upsertMeta.run("global_json", JSON.stringify(snapshot.global ?? null));
         upsertMeta.run("self_json", JSON.stringify(snapshot.self ?? null));
       });
-      return attemptErrors;
+      return { committedEntries: attemptCommitted, writeErrors: attemptErrors };
     });
 
     const allErrors = [...validationErrors, ...writeErrors];
     if (allErrors.length > 0) {
-      throw new SnapshotValidationError(allErrors);
+      const committedSnapshot: AfBoardAllSnapshot = {
+        ...snapshot,
+        projects: committedEntries,
+      };
+      throw new SnapshotValidationError(allErrors, committedSnapshot);
     }
   }
 

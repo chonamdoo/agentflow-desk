@@ -1419,6 +1419,7 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
     expect(errors).toHaveLength(1);
     expect(errors[0]).toBeInstanceOf(SnapshotValidationError);
     expect(snapshots).toHaveLength(2);
+    expect(snapshots[1]?.projects.map((p) => p.id)).toEqual(["proj-gamma"]);
     expect(projector.getStats().lastRefreshAt).not.toBeNull();
     expect(projector.getStats().lastRefreshAt).toBeGreaterThanOrEqual(firstRefreshAt ?? 0);
     expect(db.getProjects().map((p) => p.id)).toEqual(["proj-alpha", "proj-gamma"]);
@@ -1510,7 +1511,7 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
     db.close();
   });
 
-  it("applySnapshot preserves all valid projects across single outer withRecovery rebuild", () => {
+  it("applySnapshot preserves all valid projects across mid-snapshot corruption firing after proj-alpha commits", () => {
     const home = makeTempHome();
     const dbPath = projectionDbPath(home);
     const db = new ProjectionDb(dbPath);
@@ -1518,7 +1519,9 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
     db.applySnapshot(initial);
 
     const saboteur = new DatabaseSync(dbPath);
-    saboteur.exec("DROP TABLE cards;");
+    saboteur.exec(
+      "CREATE TRIGGER sabotage BEFORE INSERT ON cards WHEN NEW.project = 'proj-beta' BEGIN SELECT RAISE(ABORT, 'malformed disk image'); END;",
+    );
     saboteur.close();
 
     const updated = makeBoardSnapshot({
@@ -1533,5 +1536,112 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
     expect(db.getCard("proj-beta", "card:b-1")?.card_state).toBe("CANCELLED");
     expect(db.getMeta("board_schema")).toBe("af-board/1");
     db.close();
+  });
+
+  it("rethrows non-corruption DB write failures without updating lastRefreshAt or emitting onSnapshot", async () => {
+    const home = makeTempHome();
+    const dbPath = projectionDbPath(home);
+    const db = new ProjectionDb(dbPath);
+
+    let pass = 0;
+    const snapshots: AfBoardAllSnapshot[] = [];
+    const errors: unknown[] = [];
+
+    const invoke = async (call: ProjectorCall): Promise<ProjectorResult> => {
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        pass += 1;
+        return {
+          code: 0,
+          stdout: JSON.stringify(
+            makeBoardSnapshot({ cardState: pass === 1 ? "WORKING" : "NEEDS_YOU" }),
+          ),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+
+    const { watches, watchSpawner } = createControlledWatchFactory();
+    const projector = new Projector({
+      db,
+      invoke,
+      watch: watchSpawner,
+      cwd: home,
+      onSnapshot: (s) => snapshots.push(s),
+      onError: (e) => errors.push(e),
+    });
+
+    await projector.start();
+    const initialRefreshAt = projector.getStats().lastRefreshAt;
+    expect(snapshots).toHaveLength(1);
+
+    const blocker = new DatabaseSync(dbPath);
+    blocker.exec(
+      "CREATE TRIGGER lock_sim BEFORE INSERT ON cards BEGIN SELECT RAISE(ABORT, 'SQLITE_BUSY: database is locked'); END;",
+    );
+    blocker.close();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    watches[0]?.emitLine('{"event":"write_blocked"}');
+    await flushMicrotasks();
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).not.toBeInstanceOf(SnapshotValidationError);
+    expect(snapshots).toHaveLength(1);
+    expect(projector.getStats().lastRefreshAt).toBe(initialRefreshAt);
+    expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("WORKING");
+
+    projector.stop();
+    db.close();
+  });
+
+  it("synchronous post-spawn stop() guards rejecting watch result without unhandledRejection", async () => {
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    let stopCalled = 0;
+    let projector!: Projector;
+
+    try {
+      const invoke = async (call: ProjectorCall): Promise<ProjectorResult> => {
+        if (call.argv[0] === "status" && call.argv.includes("--board")) {
+          return {
+            code: 0,
+            stdout: JSON.stringify(makeBoardSnapshot()),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+      };
+
+      const watchSpawner = (): WatchProcess => {
+        projector.stop();
+        return {
+          result: Promise.reject(new Error("rejected synchronously after stop")),
+          stop: () => {
+            stopCalled += 1;
+          },
+        };
+      };
+
+      projector = new Projector({ db, invoke, watch: watchSpawner, cwd: home });
+      await projector.start();
+      await flushMicrotasks();
+
+      expect(stopCalled).toBe(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      projector?.stop();
+      db.close();
+    }
   });
 });

@@ -254,17 +254,10 @@ export class Projector {
       });
     }
 
-    const run = this.executeRefreshLoop(epoch).finally(() => {
-      if (this.inFlightRefresh === run) {
-        this.inFlightRefresh = null;
-        const waiters = this.nextRefreshWaiters.splice(0);
-        for (const resolve of waiters) {
-          resolve();
-        }
-      }
-    });
-    this.inFlightRefresh = run;
-    return run;
+    let loopPromise: Promise<void> | null = null;
+    loopPromise = this.executeRefreshLoop(epoch, () => this.inFlightRefresh === loopPromise);
+    this.inFlightRefresh = loopPromise;
+    return loopPromise;
   }
 
   reconcile(expectedEpoch?: number): Promise<void> {
@@ -276,13 +269,13 @@ export class Projector {
       return this.inFlightReconcile;
     }
 
-    const run = this.executeReconcile(epoch).finally(() => {
-      if (this.inFlightReconcile === run) {
-        this.inFlightReconcile = null;
-      }
-    });
-    this.inFlightReconcile = run;
-    return run;
+    let reconcilePromise: Promise<void> | null = null;
+    reconcilePromise = this.executeReconcile(
+      epoch,
+      () => this.inFlightReconcile === reconcilePromise,
+    );
+    this.inFlightReconcile = reconcilePromise;
+    return reconcilePromise;
   }
 
   getWatchState(): WatchState {
@@ -341,19 +334,29 @@ export class Projector {
     }
   }
 
-  private async executeRefreshLoop(epoch: number): Promise<void> {
-    while (!this.stopped && this.lifecycleEpoch === epoch) {
-      this.pendingRefresh = false;
-      const waitersForThisPass = this.nextRefreshWaiters.splice(0);
-      try {
-        await this.executeSingleBoardRefresh(epoch);
-      } finally {
-        for (const resolve of waitersForThisPass) {
-          resolve();
+  private async executeRefreshLoop(epoch: number, isCurrentRun: () => boolean): Promise<void> {
+    try {
+      while (!this.stopped && this.lifecycleEpoch === epoch) {
+        this.pendingRefresh = false;
+        const waitersForThisPass = this.nextRefreshWaiters.splice(0);
+        try {
+          await this.executeSingleBoardRefresh(epoch);
+        } finally {
+          for (const resolve of waitersForThisPass) {
+            resolve();
+          }
+        }
+        if (!this.pendingRefresh || this.stopped || this.lifecycleEpoch !== epoch) {
+          break;
         }
       }
-      if (!this.pendingRefresh || this.stopped || this.lifecycleEpoch !== epoch) {
-        break;
+    } finally {
+      if (isCurrentRun()) {
+        this.inFlightRefresh = null;
+        const remainingWaiters = this.nextRefreshWaiters.splice(0);
+        for (const resolve of remainingWaiters) {
+          resolve();
+        }
       }
     }
   }
@@ -386,7 +389,7 @@ export class Projector {
       } catch (applyErr) {
         if (applyErr instanceof SnapshotValidationError) {
           this.lastRefreshAt = Date.now();
-          this.safeNotifySnapshot(snapshot);
+          this.safeNotifySnapshot(applyErr.committedSnapshot);
         }
         this.safeReportError(applyErr);
       }
@@ -397,28 +400,34 @@ export class Projector {
     }
   }
 
-  private async executeReconcile(epoch: number): Promise<void> {
-    if (this.stopped || this.lifecycleEpoch !== epoch) return;
-    this.reconcileCount += 1;
+  private async executeReconcile(epoch: number, isCurrentRun: () => boolean): Promise<void> {
     try {
-      const result = await this.invoke({
-        argv: ["reconcile", "--all", "--timeout", String(this.reconcileTimeoutS)],
-        cwd: this.cwd,
-        kind: "write",
-        human: false,
-      });
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
-      this.lastReconcileAt = Date.now();
-      if (result.timedOut || (result.code !== 0 && result.code !== 4 && result.code !== 3)) {
-        this.safeReportError(
-          new Error(
-            `af reconcile --all failed (code=${result.code}, timedOut=${result.timedOut}): ${result.stderr}`,
-          ),
-        );
+      this.reconcileCount += 1;
+      try {
+        const result = await this.invoke({
+          argv: ["reconcile", "--all", "--timeout", String(this.reconcileTimeoutS)],
+          cwd: this.cwd,
+          kind: "write",
+          human: false,
+        });
+        if (this.stopped || this.lifecycleEpoch !== epoch) return;
+        this.lastReconcileAt = Date.now();
+        if (result.timedOut || (result.code !== 0 && result.code !== 4 && result.code !== 3)) {
+          this.safeReportError(
+            new Error(
+              `af reconcile --all failed (code=${result.code}, timedOut=${result.timedOut}): ${result.stderr}`,
+            ),
+          );
+        }
+      } catch (err) {
+        if (!this.stopped && this.lifecycleEpoch === epoch) {
+          this.safeReportError(err);
+        }
       }
-    } catch (err) {
-      if (!this.stopped && this.lifecycleEpoch === epoch) {
-        this.safeReportError(err);
+    } finally {
+      if (isCurrentRun()) {
+        this.inFlightReconcile = null;
       }
     }
   }
