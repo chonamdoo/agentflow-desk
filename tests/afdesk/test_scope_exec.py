@@ -1606,12 +1606,13 @@ def _setup_pin_fixture_repo(
     *,
     binary: Path,
     name: str = "pin-repo",
-    scoped: bool = True,
     with_reviewers: bool = False,
-):
+) -> harness.RepoContext:
     repo_dir = tmp_path / name
     files = {
         "gate.py": harness.PASS_GATE_SCRIPT,
+        "pyproject.toml": "[project]\nname = \"pin-fixture\"\n",
+        "package.json": "{\"dependencies\": {\"next\": \"14\"}}\n",
         ".agent-flow/profiles/fixture.yaml": harness.FIXTURE_PROFILE_YAML,
         ".agent-flow/team.yaml": _FIXTURE_TEAM_YAML,
         ".agent-flow/local-skills/house-rules/SKILL.md": _SKILL_HOUSE_RULES,
@@ -1626,7 +1627,7 @@ def _setup_pin_fixture_repo(
             "--toolchain",
             f"codex={fixtures['codex']}",
         )
-    ctx = harness.new_repo(
+    return harness.new_repo(
         repo_dir,
         files=files,
         binary=binary,
@@ -1634,433 +1635,657 @@ def _setup_pin_fixture_repo(
         state_root=tmp_path / f"{name}-state",
         install_args=install_args,
     )
-    sroot = harness.scope_root(home=ctx.home, state_root=ctx.state_root, binary=binary) if scoped else None
-    return ctx, sroot
 
 
 def _snapshot_files(paths: list[Path]) -> dict[Path, bytes | None]:
-    return {p: (p.read_bytes() if p.exists() else None) for p in paths}
+    import hashlib
+
+    out: dict[Path, bytes | None] = {}
+    for p in paths:
+        out[p] = hashlib.sha256(p.read_bytes()).digest() if p.exists() else None
+    return out
 
 
-# 20. test_inscope_pin_verbs_refused
-def test_inscope_pin_verbs_refused(tmp_path: Path) -> None:
-    af_bin = harness.default_af_bin()
-    ctx, sroot = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="pin-refuse")
-    assert sroot is not None
-    started = harness.start_run(ctx, composition="core-stage1", profile="fixture", binary=af_bin)
-    assert started.result.returncode == 0, started.result.stdout + started.result.stderr
-    run_id = started.run_id
-    assert run_id is not None
+def _af_run_digest(ctx: harness.RepoContext, run_id: str, binary: Path) -> tuple[str, int, str]:
+    """Read-only verification via `af replay` and `af status` alongside file snapshot."""
+    rep = harness.run_af_env(
+        ["replay", "--run", run_id],
+        cwd=ctx.path,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        binary=binary,
+    )
+    assert rep.returncode == 0, rep.stdout + rep.stderr
+    rdoc = json.loads(rep.stdout)
+    st = harness.run_af_env(
+        ["status", "--run", run_id],
+        cwd=ctx.path,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        binary=binary,
+    )
+    assert st.returncode == 0, st.stdout + st.stderr
+    return (rdoc["decisions_sha256"], int(rdoc["records"]), st.stdout)
 
-    guarded_files = [
+
+def _guarded_repo_files(ctx: harness.RepoContext, run_id: str | None = None) -> list[Path]:
+    paths = [
         ctx.common / "agent-flow" / "skills-staging.json",
         ctx.common / "agent-flow" / "stacks-staging.json",
         ctx.path / ".agent-flow" / "team.yaml",
         ctx.path / ".agent-flow" / "skills.local.yaml",
         ctx.path / ".agent-flow" / "stacks.local.yaml",
-        ctx.common / "agent-flow" / "runs" / run_id / "ledger.jsonl",
     ]
-    before = _snapshot_files(guarded_files)
+    if run_id is not None:
+        paths.append(ctx.common / "agent-flow" / "runs" / run_id / "ledger.jsonl")
+    return paths
 
-    # 14 write verbs (both `skill add` forms + bare `af skill` Verb::Pick + `--dry-run` variants).
-    write_cmds: list[list[str]] = [
-        ["skill", "attach", "house-rules", "--node", "work"],
-        ["skill", "attach", "house-rules", "--node", "work", "--dry-run"],
-        ["skill", "detach", "house-rules", "--node", "work"],
-        ["skill", "detach", "house-rules", "--node", "work", "--dry-run"],
-        ["skill", "add", ".agent-flow/local-skills/house-rules"],
-        ["skill", "add", ".agent-flow/local-skills/house-rules", "--dry-run"],
-        ["skill", "add", "house-rules@localsrc"],
-        ["skill", "add", "house-rules@localsrc", "--dry-run"],
-        ["skill", "apply"],
-        ["skill", "apply", "--dry-run"],
-        ["skill", "remove", "house-rules"],
-        ["skill", "remove", "house-rules", "--dry-run"],
-        ["skill", "source", "add", "localsrc", "--kind", "path", "--url", "../localsrc"],
-        ["skill", "source", "add", "localsrc", "--kind", "path", "--url", "../localsrc", "--dry-run"],
-        ["skill", "source", "remove", "localsrc"],
-        ["skill", "source", "remove", "localsrc", "--dry-run"],
-        ["skill", "sync"],
-        ["skill", "sync", "--dry-run"],
-        ["skill", "update", "--all"],
-        ["skill", "update", "--all", "--dry-run"],
-        ["stack", "confirm", "--select", "fixture"],
-        ["stack", "confirm", "--select", "fixture", "--dry-run"],
-        ["stack", "set", "default", "--profile", "fixture", "--root", ".", "--gates-always"],
-        ["stack", "set", "default", "--profile", "fixture", "--root", ".", "--gates-always", "--dry-run"],
-        ["stack", "remove", "default"],
-        ["stack", "remove", "default", "--dry-run"],
-        ["stack", "apply"],
-        ["stack", "apply", "--dry-run"],
-        ["skill"],
-    ]
 
-    results_file = tmp_path / "pin_refuse_results.json"
-    worker_script = (
-        "import json, os, pathlib, subprocess\n"
-        f"cmds = {write_cmds!r}\n"
-        f"af_bin = {str(af_bin)!r}\n"
-        f"cwd = {str(ctx.path)!r}\n"
-        "env = os.environ.copy()\n"
-        "env['AF_HUMAN_SURFACE'] = '1'\n"
-        "env['CLAUDECODE'] = '1'\n"
-        "is_tty = os.isatty(0)\n"
-        "rows = []\n"
-        "for argv in cmds:\n"
-        "    stdin_mode = None if argv == ['skill'] else subprocess.DEVNULL\n"
-        "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, stdin=stdin_mode, capture_output=True, text=True, timeout=15)\n"
-        "    rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
-        f"pathlib.Path({str(results_file)!r}).write_text(json.dumps({{'is_tty': is_tty, 'rows': rows}}), encoding='utf-8')\n"
+# 20. test_inscope_pin_verbs_refused
+def test_inscope_pin_verbs_refused(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="pin-refuse")
+    # Confirm fixture actually exposes `stack detect` candidates for `stack confirm --from-detect`.
+    det = harness.run_af_env(
+        ["stack", "detect", "--json"],
+        cwd=ctx.path,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        binary=af_bin,
     )
+    assert det.returncode == 0, det.stdout + det.stderr
+    assert json.loads(det.stdout)["candidates"], det.stdout
 
-    master_fd, slave_fd = pty.openpty()
-    proc = None
-    try:
-        env = harness._build_env(
-            _with_inherited_disable({"AF_HUMAN_SURFACE": "1"}),
-            home=ctx.home,
-            state_root=ctx.state_root,
+    with harness.scope_root_ctx(
+        home=ctx.home, state_root=ctx.state_root, binary=af_bin, repo=ctx
+    ) as sroot:
+        started = harness.start_run(ctx, composition="core-stage1", profile="fixture", binary=af_bin)
+        assert started.result.returncode == 0, started.result.stdout + started.result.stderr
+        run_id = started.run_id
+        assert run_id is not None
+
+        guarded = _guarded_repo_files(ctx, run_id)
+        before_files = _snapshot_files(guarded)
+        before_af = _af_run_digest(ctx, run_id, af_bin)
+
+        # 14 write verbs (both `skill add` forms + bare `af skill` Verb::Pick + `--dry-run` variants).
+        write_cmds: list[list[str]] = [
+            ["skill", "attach", "house-rules", "--node", "work"],
+            ["skill", "attach", "house-rules", "--node", "work", "--dry-run"],
+            ["skill", "detach", "house-rules", "--node", "work"],
+            ["skill", "detach", "house-rules", "--node", "work", "--dry-run"],
+            ["skill", "add", ".agent-flow/local-skills/house-rules"],
+            ["skill", "add", ".agent-flow/local-skills/house-rules", "--dry-run"],
+            ["skill", "add", "house-rules@localsrc"],
+            ["skill", "add", "house-rules@localsrc", "--dry-run"],
+            ["skill", "apply"],
+            ["skill", "apply", "--dry-run"],
+            ["skill", "remove", "house-rules"],
+            ["skill", "remove", "house-rules", "--dry-run"],
+            ["skill", "source", "add", "localsrc", "--kind", "path", "--url", "../localsrc"],
+            ["skill", "source", "add", "localsrc", "--kind", "path", "--url", "../localsrc", "--dry-run"],
+            ["skill", "source", "remove", "localsrc"],
+            ["skill", "source", "remove", "localsrc", "--dry-run"],
+            ["skill", "sync"],
+            ["skill", "sync", "--dry-run"],
+            ["skill", "update", "--all"],
+            ["skill", "update", "--all", "--dry-run"],
+            ["stack", "confirm", "--from-detect", "--select", "python:."],
+            ["stack", "confirm", "--from-detect", "--select", "python:.", "--dry-run"],
+            ["stack", "set", "default", "--profile", "fixture", "--root", ".", "--gates-always"],
+            ["stack", "set", "default", "--profile", "fixture", "--root", ".", "--gates-always", "--dry-run"],
+            ["stack", "remove", "default"],
+            ["stack", "remove", "default", "--dry-run"],
+            ["stack", "apply"],
+            ["stack", "apply", "--dry-run"],
+            ["skill"],
+        ]
+
+        results_file = tmp_path / "pin_refuse_results.json"
+        worker_script = (
+            "import fcntl, json, os, pathlib, pty, select, subprocess, termios\n"
+            f"cmds = {write_cmds!r}\n"
+            f"af_bin = {str(af_bin)!r}\n"
+            f"cwd = {str(ctx.path)!r}\n"
+            "env = os.environ.copy()\n"
+            "env['AF_HUMAN_SURFACE'] = '1'\n"
+            "env['CLAUDECODE'] = '1'\n"
+            "env.pop('CI', None)\n"
+            "is_tty = os.isatty(0) and os.isatty(2)\n"
+            "def run_picker_pty():\n"
+            "    m_fd, s_fd = pty.openpty()\n"
+            "    def attach_ctty():\n"
+            "        os.setsid()\n"
+            "        fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+            "    p = subprocess.Popen([af_bin, 'skill'], cwd=cwd, env=env, stdin=s_fd, stdout=subprocess.PIPE, stderr=s_fd, preexec_fn=attach_ctty, close_fds=True)\n"
+            "    os.close(s_fd)\n"
+            "    buf = bytearray()\n"
+            "    prompts = 0\n"
+            "    try:\n"
+            "        while True:\n"
+            "            rlist, _, _ = select.select([m_fd], [], [], 5.0)\n"
+            "            if not rlist:\n"
+            "                if p.poll() is not None:\n"
+            "                    break\n"
+            "                continue\n"
+            "            try:\n"
+            "                chunk = os.read(m_fd, 4096)\n"
+            "            except OSError:\n"
+            "                break\n"
+            "            if not chunk:\n"
+            "                break\n"
+            "            buf.extend(chunk)\n"
+            "            if buf.count(b'empty cancels') > prompts:\n"
+            "                prompts = buf.count(b'empty cancels')\n"
+            "                os.write(m_fd, b'\\x04')\n"
+            "        out_b, _ = p.communicate(timeout=10)\n"
+            "    finally:\n"
+            "        os.close(m_fd)\n"
+            "    return p.returncode, out_b.decode('utf-8', errors='replace'), buf.decode('utf-8', errors='replace')\n"
+            "rows = []\n"
+            "for argv in cmds:\n"
+            "    if argv == ['skill']:\n"
+            "        rc, out_s, err_s = run_picker_pty()\n"
+            "        rows.append({'argv': argv, 'rc': rc, 'stdout': out_s, 'stderr': err_s})\n"
+            "    else:\n"
+            "        r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)\n"
+            "        rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
+            f"pathlib.Path({str(results_file)!r}).write_text(json.dumps({{'is_tty': is_tty, 'rows': rows}}), encoding='utf-8')\n"
         )
 
-        def _attach_ctty() -> None:
-            os.setsid()
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        master_fd, slave_fd = pty.openpty()
+        proc = None
+        try:
+            env = harness._build_env(
+                _with_inherited_disable({"AF_HUMAN_SURFACE": "1"}),
+                home=ctx.home,
+                state_root=ctx.state_root,
+            )
 
-        proc = subprocess.Popen(
-            [
-                str(af_bin),
-                "scope",
-                "exec",
-                "--run",
-                run_id,
-                "--role",
-                "worker",
-                "--attempt",
-                "1",
-                "--stdio",
-                "inherit",
-                "--",
-                sys.executable,
-                "-c",
-                worker_script,
-            ],
-            cwd=str(ctx.path),
-            env=env,
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            preexec_fn=_attach_ctty,
-            close_fds=True,
-        )
-        os.close(slave_fd)
-        slave_fd = -1
-        proc.wait(timeout=45)
-        assert proc.returncode == 0, f"scope exec exited {proc.returncode}"
-        payload = json.loads(results_file.read_text(encoding="utf-8"))
-        assert payload["is_tty"] is True, payload
-        assert len(payload["rows"]) == len(write_cmds)
-        for row in payload["rows"]:
-            assert row["rc"] == 2, f"expected rc=2 for {row['argv']}, got {row}"
-            assert _first_stderr_line(row["stderr"]).startswith("af: forbidden_in_leaf:"), row
-            assert row["stdout"] == "", row
-        assert _snapshot_files(guarded_files) == before
-    finally:
-        if slave_fd >= 0:
+            def _attach_ctty() -> None:
+                os.setsid()
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+            proc = subprocess.Popen(
+                [
+                    str(af_bin),
+                    "scope",
+                    "exec",
+                    "--run",
+                    run_id,
+                    "--role",
+                    "worker",
+                    "--attempt",
+                    "1",
+                    "--stdio",
+                    "inherit",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    worker_script,
+                ],
+                cwd=str(ctx.path),
+                env=env,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                preexec_fn=_attach_ctty,
+                close_fds=True,
+            )
             os.close(slave_fd)
-        os.close(master_fd)
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
-        _cleanup_run_scope_pids(sroot, run_id)
-        harness.cleanup_repo_scopes(ctx, binary=af_bin)
-        harness.cleanup_scope_root(sroot)
+            slave_fd = -1
+            proc.wait(timeout=45)
+            assert proc.returncode == 0, f"scope exec exited {proc.returncode}"
+            payload = json.loads(results_file.read_text(encoding="utf-8"))
+            assert payload["is_tty"] is True, payload
+            assert len(payload["rows"]) == len(write_cmds)
+            for row in payload["rows"]:
+                assert row["rc"] == 2, f"expected rc=2 for {row['argv']}, got {row}"
+                assert _first_stderr_line(row["stderr"]).startswith("af: forbidden_in_leaf:"), row
+                assert row["stdout"] == "", row
+            assert _snapshot_files(guarded) == before_files
+            assert _af_run_digest(ctx, run_id, af_bin) == before_af
+        finally:
+            if slave_fd >= 0:
+                os.close(slave_fd)
+            os.close(master_fd)
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            _cleanup_run_scope_pids(sroot, run_id)
 
 
 # 21. test_inscope_read_verbs_allowed
 def test_inscope_read_verbs_allowed(tmp_path: Path) -> None:
     af_bin = harness.default_af_bin()
-    ctx, sroot = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="pin-read")
-    assert sroot is not None
-    started = harness.start_run(ctx, composition="core-stage1", profile="fixture", binary=af_bin)
-    assert started.result.returncode == 0, started.result.stdout + started.result.stderr
-    run_id = started.run_id
-    assert run_id is not None
+    ctx = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="pin-read")
+    with harness.scope_root_ctx(
+        home=ctx.home, state_root=ctx.state_root, binary=af_bin, repo=ctx
+    ) as sroot:
+        started = harness.start_run(ctx, composition="core-stage1", profile="fixture", binary=af_bin)
+        assert started.result.returncode == 0, started.result.stdout + started.result.stderr
+        run_id = started.run_id
+        assert run_id is not None
 
-    read_cmds: list[list[str]] = [
-        ["skill", "list", "--json"],
-        ["skill", "show", "house-rules"],
-        ["skill", "check"],
-        ["skill", "search", "house", "--json"],
-        ["skill", "source", "list", "--json"],
-        ["skill", "completion", "bash"],
-        ["stack", "list", "--json"],
-        ["stack", "check"],
-        ["stack", "detect", "--json"],
-    ]
+        read_cmds: list[list[str]] = [
+            ["skill", "list", "--json"],
+            ["skill", "show", "house-rules"],
+            ["skill", "check"],
+            ["skill", "search", "house", "--json"],
+            ["skill", "source", "list", "--json"],
+            ["skill", "completion", "bash"],
+            ["stack", "list", "--json"],
+            ["stack", "check"],
+            ["stack", "detect", "--json"],
+        ]
+        help_cmds: list[list[str]] = [
+            ["help"],
+            ["--help"],
+            ["-h"],
+            ["help", "skill"],
+            ["help", "stack"],
+            ["skill", "--help"],
+            ["skill", "help"],
+            ["skill", "apply", "--help"],
+            ["skill", "attach", "-h"],
+            ["skill", "source", "add", "--help"],
+            ["stack", "--help"],
+            ["stack", "help"],
+            ["stack", "set", "--help"],
+            ["stack", "confirm", "--help"],
+            ["stack", "detect", "--help"],
+        ]
 
-    results_file = tmp_path / "pin_read_results.json"
-    help_cmds: list[list[str]] = [["help"], ["--help"], ["skill", "--help"], ["skill", "help"], ["stack", "--help"], ["stack", "help"]]
-    worker_script = (
-        "import json, os, pathlib, subprocess\n"
-        f"cmds = {read_cmds!r}\n"
-        f"help_cmds = {help_cmds!r}\n"
-        f"af_bin = {str(af_bin)!r}\n"
-        f"cwd = {str(ctx.path)!r}\n"
-        "env = os.environ.copy()\n"
-        "read_rows = []\n"
-        "for argv in cmds:\n"
-        "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=15)\n"
-        "    read_rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
-        "help_rows = []\n"
-        "for argv in help_cmds:\n"
-        "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=15)\n"
-        "    help_rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
-        f"pathlib.Path({str(results_file)!r}).write_text(json.dumps({{'read_rows': read_rows, 'help_rows': help_rows}}), encoding='utf-8')\n"
-    )
-    try:
-        res = harness.run_af_env(
-            [
-                "scope",
-                "exec",
-                "--run",
-                run_id,
-                "--role",
-                "worker",
-                "--attempt",
-                "1",
-                "--stdio",
-                "pipe",
-                "--",
-                sys.executable,
-                "-c",
-                worker_script,
-            ],
-            cwd=ctx.path,
-            home=ctx.home,
-            state_root=ctx.state_root,
-            binary=af_bin,
-            env=_with_inherited_disable(),
+        results_file = tmp_path / "pin_read_results.json"
+        worker_script = (
+            "import json, os, pathlib, subprocess\n"
+            f"cmds = {read_cmds!r}\n"
+            f"help_cmds = {help_cmds!r}\n"
+            f"af_bin = {str(af_bin)!r}\n"
+            f"cwd = {str(ctx.path)!r}\n"
+            "env = os.environ.copy()\n"
+            "read_rows = []\n"
+            "for argv in cmds:\n"
+            "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=15)\n"
+            "    read_rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
+            "help_rows = []\n"
+            "for argv in help_cmds:\n"
+            "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=15)\n"
+            "    help_rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
+            f"pathlib.Path({str(results_file)!r}).write_text(json.dumps({{'read_rows': read_rows, 'help_rows': help_rows}}), encoding='utf-8')\n"
         )
-        assert res.returncode == 0, res.stdout + res.stderr
-        payload = json.loads(results_file.read_text(encoding="utf-8"))
-        rows = payload["read_rows"]
-        assert len(rows) == 9
-        for row in rows:
-            assert row["rc"] == 0, f"read verb failed in worker leaf: {row}"
-            assert "forbidden_in_leaf" not in row["stderr"]
-            assert "forbidden_role" not in row["stderr"]
-        for hrow in payload["help_rows"]:
-            assert "forbidden_in_leaf" not in hrow["stderr"], hrow
-            assert "forbidden_role" not in hrow["stderr"], hrow
-    finally:
-        _cleanup_run_scope_pids(sroot, run_id)
-        harness.cleanup_repo_scopes(ctx, binary=af_bin)
-        harness.cleanup_scope_root(sroot)
+        try:
+            res = harness.run_af_env(
+                [
+                    "scope",
+                    "exec",
+                    "--run",
+                    run_id,
+                    "--role",
+                    "worker",
+                    "--attempt",
+                    "1",
+                    "--stdio",
+                    "pipe",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    worker_script,
+                ],
+                cwd=ctx.path,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                binary=af_bin,
+                env=_with_inherited_disable(),
+            )
+            assert res.returncode == 0, res.stdout + res.stderr
+            payload = json.loads(results_file.read_text(encoding="utf-8"))
+            rows = payload["read_rows"]
+            assert len(rows) == 9
+            for row in rows:
+                assert row["rc"] == 0, f"read verb failed in worker leaf: {row}"
+                assert "forbidden_in_leaf" not in row["stderr"]
+                assert "forbidden_role" not in row["stderr"]
+            for hrow in payload["help_rows"]:
+                assert hrow["rc"] == 0, f"help cmd failed in worker leaf: {hrow}"
+                assert hrow["stdout"].startswith("usage:"), hrow
+                assert hrow["stderr"] == "", hrow
+        finally:
+            _cleanup_run_scope_pids(sroot, run_id)
 
 
 # 22. test_scope_error_refuses_pin_verbs
 def test_scope_error_refuses_pin_verbs(tmp_path: Path) -> None:
-    af_bin = harness.default_af_bin()
-    ctx_a, sroot_a = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="scope-err-a", scoped=True)
-    assert sroot_a is not None
-    # Repo B has NO `af scope init` (no template scope.json in state-b, no run scope.json in repo-b).
-    ctx_b, _ = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="scope-err-b", scoped=False)
+    af_bin = harness.seam_af_bin()
+    ctx_a = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="scope-err-a")
+    ctx_b = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="scope-err-b")
+    empty_state = tmp_path / "empty-template-state"
+    empty_state.mkdir(parents=True, exist_ok=True)
+    corrupt_state = tmp_path / "corrupt-template-state"
+    corrupt_state.write_text("not-a-directory", encoding="utf-8")
 
-    started_a = harness.start_run(ctx_a, composition="core-stage1", profile="fixture", binary=af_bin)
-    assert started_a.result.returncode == 0, started_a.result.stdout + started_a.result.stderr
-    run_a = started_a.run_id
-    assert run_a is not None
+    with harness.scope_root_ctx(
+        home=ctx_a.home, state_root=ctx_a.state_root, binary=af_bin, repo=ctx_a
+    ) as sroot_a:
+        started_a = harness.start_run(ctx_a, composition="core-stage1", profile="fixture", binary=af_bin)
+        assert started_a.result.returncode == 0, started_a.result.stdout + started_a.result.stderr
+        run_a = started_a.run_id
+        assert run_a is not None
 
-    b_staging = [
-        ctx_b.common / "agent-flow" / "skills-staging.json",
-        ctx_b.common / "agent-flow" / "stacks-staging.json",
-        ctx_b.path / ".agent-flow" / "team.yaml",
-    ]
-    before_b = _snapshot_files(b_staging)
+        guarded_a = _guarded_repo_files(ctx_a, run_a)
+        guarded_b = _guarded_repo_files(ctx_b)
+        before_a = _snapshot_files(guarded_a)
+        before_b = _snapshot_files(guarded_b)
+        before_af_a = _af_run_digest(ctx_a, run_a, af_bin)
 
-    results_file = tmp_path / "scope_err_results.json"
-    worker_script = (
-        "import json, os, pathlib, subprocess\n"
-        f"af_bin = {str(af_bin)!r}\n"
-        f"cwd_b = {str(ctx_b.path)!r}\n"
-        "env = os.environ.copy()\n"
-        f"env['AGENT_FLOW_STATE_ROOT'] = {str(ctx_b.state_root)!r}\n"
-        f"env['HOME'] = {str(ctx_b.home)!r}\n"
-        "env['AF_HUMAN_SURFACE'] = '1'\n"
-        "env['CLAUDECODE'] = '1'\n"
-        "cg = pathlib.Path('/proc/self/cgroup').read_text(encoding='utf-8').strip()\n"
-        "cmds = [['skill', 'attach', 'house-rules', '--node', 'work'], ['stack', 'set', 'default', '--profile', 'fixture', '--root', '.', '--gates-always']]\n"
-        "rows = []\n"
-        "for argv in cmds:\n"
-        "    r = subprocess.run([af_bin, *argv], cwd=cwd_b, env=env, capture_output=True, text=True, timeout=15)\n"
-        "    rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
-        f"pathlib.Path({str(results_file)!r}).write_text(json.dumps({{'cg': cg, 'rows': rows}}), encoding='utf-8')\n"
-    )
-    try:
-        res = harness.run_af_env(
-            [
-                "scope",
-                "exec",
-                "--run",
-                run_a,
-                "--role",
-                "worker",
-                "--attempt",
-                "1",
-                "--stdio",
-                "pipe",
-                "--",
-                sys.executable,
-                "-c",
-                worker_script,
-            ],
-            cwd=ctx_a.path,
-            home=ctx_a.home,
-            state_root=ctx_a.state_root,
-            binary=af_bin,
-            env=_with_inherited_disable(),
+        results_file = tmp_path / "scope_err_results.json"
+        inherited_disable = os.environ.get("AF_TEST_DISABLE", "").strip()
+        disable_with_pin_absent = (
+            f"{inherited_disable},run_scope_pin" if inherited_disable else "run_scope_pin"
         )
-        assert res.returncode == 0, res.stdout + res.stderr
-        payload = json.loads(results_file.read_text(encoding="utf-8"))
-        assert f"/run-{run_a}/worker-1" in payload["cg"], payload
-        for row in payload["rows"]:
-            assert row["rc"] == 2, f"ScopeClass::Error must fail-closed with rc=2: {row}"
-            first_line = _first_stderr_line(row["stderr"])
-            assert first_line.startswith("af: forbidden_in_leaf:"), row
-            assert "scope" in first_line.lower(), row
-        assert _snapshot_files(b_staging) == before_b
-    finally:
-        _cleanup_run_scope_pids(sroot_a, run_a)
-        harness.cleanup_repo_scopes(ctx_a, binary=af_bin)
-        harness.cleanup_scope_root(sroot_a)
+        worker_script = (
+            "import json, os, pathlib, subprocess\n"
+            f"af_bin = {str(af_bin)!r}\n"
+            f"cwd_a = {str(ctx_a.path)!r}\n"
+            f"cwd_b = {str(ctx_b.path)!r}\n"
+            f"state_b = {str(ctx_b.state_root)!r}\n"
+            f"home_b = {str(ctx_b.home)!r}\n"
+            f"home_a = {str(ctx_a.home)!r}\n"
+            f"empty_state = {str(empty_state)!r}\n"
+            f"corrupt_state = {str(corrupt_state)!r}\n"
+            f"disable_pin_absent = {disable_with_pin_absent!r}\n"
+            "cg = pathlib.Path('/proc/self/cgroup').read_text(encoding='utf-8').strip()\n"
+            "cmds = [['skill', 'attach', 'house-rules', '--node', 'work'], ['stack', 'set', 'default', '--profile', 'fixture', '--root', '.', '--gates-always']]\n"
+            "scenarios = [\n"
+            "    ('cross_repo_missing_pin_and_template', cwd_b, state_b, home_b, None),\n"
+            "    ('corrupt_template_state_in_other_repo', cwd_b, corrupt_state, home_b, None),\n"
+            "    ('same_repo_pin_disabled_and_empty_template', cwd_a, empty_state, home_a, disable_pin_absent),\n"
+            "    ('same_repo_pin_disabled_and_corrupt_template', cwd_a, corrupt_state, home_a, disable_pin_absent),\n"
+            "]\n"
+            "rows = []\n"
+            "for label, cwd, sr, hm, dis in scenarios:\n"
+            "    env = os.environ.copy()\n"
+            "    env['AGENT_FLOW_STATE_ROOT'] = sr\n"
+            "    env['HOME'] = hm\n"
+            "    env['AF_HUMAN_SURFACE'] = '1'\n"
+            "    env['CLAUDECODE'] = '1'\n"
+            "    if dis is not None:\n"
+            "        env['AF_TEST_DISABLE'] = dis\n"
+            "    for argv in cmds:\n"
+            "        r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=15)\n"
+            "        rows.append({'scenario': label, 'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
+            f"pathlib.Path({str(results_file)!r}).write_text(json.dumps({{'cg': cg, 'rows': rows}}), encoding='utf-8')\n"
+        )
+        try:
+            res = harness.run_af_env(
+                [
+                    "scope",
+                    "exec",
+                    "--run",
+                    run_a,
+                    "--role",
+                    "worker",
+                    "--attempt",
+                    "1",
+                    "--stdio",
+                    "pipe",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    worker_script,
+                ],
+                cwd=ctx_a.path,
+                home=ctx_a.home,
+                state_root=ctx_a.state_root,
+                binary=af_bin,
+                env=_with_inherited_disable(),
+            )
+            assert res.returncode == 0, res.stdout + res.stderr
+            payload = json.loads(results_file.read_text(encoding="utf-8"))
+            assert f"/run-{run_a}/worker-1" in payload["cg"], payload
+            assert len(payload["rows"]) == 8
+            for row in payload["rows"]:
+                assert row["rc"] == 2, f"ScopeClass::Error must fail-closed with rc=2: {row}"
+                assert row["stdout"] == "", row
+                first_line = _first_stderr_line(row["stderr"])
+                assert first_line.startswith("af: forbidden_in_leaf:"), row
+                assert "scope classification failed" in first_line.lower(), row
+            assert _snapshot_files(guarded_a) == before_a
+            assert _snapshot_files(guarded_b) == before_b
+            assert _af_run_digest(ctx_a, run_a, af_bin) == before_af_a
+        finally:
+            _cleanup_run_scope_pids(sroot_a, run_a)
+
+
+def _drive_run_done_and_stage(
+    ctx: harness.RepoContext,
+    af_bin: Path,
+    run_id: str,
+) -> None:
+    driver_path = Path(__file__).resolve().parent / "session_driver.py"
+    drv = subprocess.run(
+        [sys.executable, str(driver_path), "--repo", str(ctx.path), "--run", run_id, "--mode", "done"],
+        cwd=str(ctx.path),
+        env=harness._build_env(None, home=ctx.home, state_root=ctx.state_root),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert drv.returncode == 0, drv.stdout + drv.stderr
+    vd = harness.run_af_env(
+        ["verify-done", "--run", run_id],
+        cwd=ctx.path,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        binary=af_bin,
+    )
+    assert vd.returncode == 0, vd.stdout + vd.stderr
+    st_sk = harness.run_af_env(
+        ["skill", "attach", "house-rules", "--node", "work"],
+        cwd=ctx.path,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        binary=af_bin,
+    )
+    assert st_sk.returncode == 0, st_sk.stdout + st_sk.stderr
+    st_st = harness.run_af_env(
+        ["stack", "set", "default", "--profile", "fixture", "--root", ".", "--gates-always"],
+        cwd=ctx.path,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        binary=af_bin,
+    )
+    assert st_st.returncode == 0, st_st.stdout + st_st.stderr
 
 
 # 23. test_apply_requires_human
 def test_apply_requires_human(tmp_path: Path) -> None:
     af_bin = harness.seam_af_bin()
-    ctx, sroot = _setup_pin_fixture_repo(
-        tmp_path, binary=af_bin, name="apply-human", scoped=True, with_reviewers=True
-    )
-    assert sroot is not None
-    started = harness.start_run(
-        ctx,
-        composition="core-stage1",
-        profile="fixture",
-        spec_text=harness.DEFAULT_SPEC,
-        binary=af_bin,
-    )
-    assert started.result.returncode == 0, started.result.stdout + started.result.stderr
-    run_id = started.run_id
-    assert run_id is not None
 
-    ready_file = tmp_path / "apply_worker.ready"
-    go_file = tmp_path / "apply_worker.go"
-    out_file = tmp_path / "apply_worker.json"
-    worker_script = (
-        "import json, os, pathlib, subprocess, time\n"
-        f"pathlib.Path({str(ready_file)!r}).write_text('READY', encoding='utf-8')\n"
-        f"go = pathlib.Path({str(go_file)!r})\n"
-        "deadline = time.monotonic() + 120.0\n"
-        "while not go.exists() and time.monotonic() < deadline:\n"
-        "    time.sleep(0.05)\n"
-        "assert go.exists(), 'timed out waiting for go signal'\n"
-        "env = os.environ.copy()\n"
-        "env['AF_HUMAN_SURFACE'] = '1'\n"
-        "env['CLAUDECODE'] = '1'\n"
-        f"af_bin = {str(af_bin)!r}\n"
-        f"cwd = {str(ctx.path)!r}\n"
-        "rows = []\n"
-        "for argv in (['skill', 'apply'], ['stack', 'apply']):\n"
-        "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)\n"
-        "    rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
-        f"pathlib.Path({str(out_file)!r}).write_text(json.dumps(rows), encoding='utf-8')\n"
-    )
-    sup = None
-    try:
-        sup = harness.popen_af_env(
-            [
-                "scope",
-                "exec",
-                "--run",
-                run_id,
-                "--role",
-                "worker",
-                "--attempt",
-                "1",
-                "--stdio",
-                "pipe",
-                "--",
-                sys.executable,
-                "-c",
-                worker_script,
-            ],
+    # Fixture 1: `pin_verb_guard` disabled ONLY -> worker in finished run leaf reaches `apply` layer
+    # and is refused by `principal != Principal::Human`; then outside-scope `Human` succeeds (rc=0).
+    ctx = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="apply-human", with_reviewers=True)
+    with harness.scope_root_ctx(
+        home=ctx.home, state_root=ctx.state_root, binary=af_bin, repo=ctx
+    ) as sroot:
+        started = harness.start_run(
+            ctx,
+            composition="core-stage1",
+            profile="fixture",
+            spec_text=harness.DEFAULT_SPEC,
+            binary=af_bin,
+        )
+        assert started.result.returncode == 0, started.result.stdout + started.result.stderr
+        run_id = started.run_id
+        assert run_id is not None
+
+        ready_file = tmp_path / "apply_worker.ready"
+        go_file = tmp_path / "apply_worker.go"
+        out_file = tmp_path / "apply_worker.json"
+        worker_script = (
+            "import json, os, pathlib, subprocess, time\n"
+            f"pathlib.Path({str(ready_file)!r}).write_text('READY', encoding='utf-8')\n"
+            f"go = pathlib.Path({str(go_file)!r})\n"
+            "deadline = time.monotonic() + 120.0\n"
+            "while not go.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n"
+            "assert go.exists(), 'timed out waiting for go signal'\n"
+            "env = os.environ.copy()\n"
+            "env['AF_HUMAN_SURFACE'] = '1'\n"
+            "env['CLAUDECODE'] = '1'\n"
+            f"af_bin = {str(af_bin)!r}\n"
+            f"cwd = {str(ctx.path)!r}\n"
+            "rows = []\n"
+            "for argv in (['skill', 'apply'], ['stack', 'apply']):\n"
+            "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)\n"
+            "    rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
+            f"pathlib.Path({str(out_file)!r}).write_text(json.dumps(rows), encoding='utf-8')\n"
+        )
+        sup = None
+        try:
+            sup = harness.popen_af_env(
+                [
+                    "scope",
+                    "exec",
+                    "--run",
+                    run_id,
+                    "--role",
+                    "worker",
+                    "--attempt",
+                    "1",
+                    "--stdio",
+                    "pipe",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    worker_script,
+                ],
+                cwd=ctx.path,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                binary=af_bin,
+                env=_with_inherited_disable({"AF_TEST_DISABLE": "pin_verb_guard"}),
+            )
+            _wait_file(ready_file, timeout_s=10.0)
+            _drive_run_done_and_stage(ctx, af_bin, run_id)
+
+            guarded = _guarded_repo_files(ctx, run_id)
+            before_files = _snapshot_files(guarded)
+            before_af = _af_run_digest(ctx, run_id, af_bin)
+
+            go_file.write_text("GO", encoding="utf-8")
+            out_s, err_s = sup.communicate(timeout=30.0)
+            assert sup.returncode == 0, out_s + err_s
+            rows = json.loads(out_file.read_text(encoding="utf-8"))
+            assert len(rows) == 2
+            for row in rows:
+                assert row["rc"] == 2, f"apply layer must reject non-human worker principal: {row}"
+                assert row["stdout"] == "", row
+                first_line = _first_stderr_line(row["stderr"])
+                assert first_line.startswith("af: forbidden_in_leaf:"), row
+                assert "refused for non-human principal (worker)" in row["stderr"], row
+            assert _snapshot_files(guarded) == before_files
+            assert _af_run_digest(ctx, run_id, af_bin) == before_af
+        finally:
+            if sup is not None and sup.poll() is None:
+                sup.kill()
+                sup.wait(timeout=5)
+            _cleanup_run_scope_pids(sroot, run_id)
+
+    # Positive control: outside-scope Human apply succeeds (rc=0) and consumes staging.
+    for argv in (["skill", "apply"], ["stack", "apply"]):
+        hum = harness.run_af_env(
+            argv,
             cwd=ctx.path,
             home=ctx.home,
             state_root=ctx.state_root,
             binary=af_bin,
-            env=_with_inherited_disable({"AF_TEST_DISABLE": "pin_verb_guard"}),
+            env={"CLAUDECODE": "1", "AF_HUMAN_SURFACE": "1"},
         )
-        _wait_file(ready_file, timeout_s=10.0)
+        assert hum.returncode == 0, f"outside human {argv} failed: {hum.stdout}{hum.stderr}"
+    assert "gates_always: true" in (ctx.path / ".agent-flow" / "team.yaml").read_text(encoding="utf-8")
+    assert not (ctx.common / "agent-flow" / "skills-staging.json").exists()
+    assert not (ctx.common / "agent-flow" / "stacks-staging.json").exists()
 
-        # Drive the run to `run.done` outside scope so `active::runs()` sees 0 active runs,
-        # while the worker remains inside `worker-1` leaf!
-        driver_path = Path(__file__).resolve().parent / "session_driver.py"
-        drv = subprocess.run(
-            [sys.executable, str(driver_path), "--repo", str(ctx.path), "--run", run_id, "--mode", "done"],
-            cwd=str(ctx.path),
-            env=harness._build_env(None, home=ctx.home, state_root=ctx.state_root),
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        assert drv.returncode == 0, drv.stdout + drv.stderr
-        vd = harness.run_af_env(
-            ["verify-done", "--run", run_id],
-            cwd=ctx.path,
-            home=ctx.home,
-            state_root=ctx.state_root,
+    # Fixture 2: disabling BOTH `pin_verb_guard,apply_human_only` lets the worker apply and consume staging.
+    ctx2 = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="apply-both-off", with_reviewers=True)
+    with harness.scope_root_ctx(
+        home=ctx2.home, state_root=ctx2.state_root, binary=af_bin, repo=ctx2
+    ) as sroot2:
+        started2 = harness.start_run(
+            ctx2,
+            composition="core-stage1",
+            profile="fixture",
+            spec_text=harness.DEFAULT_SPEC,
             binary=af_bin,
         )
-        assert vd.returncode == 0, vd.stdout + vd.stderr
+        assert started2.result.returncode == 0, started2.result.stdout + started2.result.stderr
+        run2 = started2.run_id
+        assert run2 is not None
 
-        # Stage real skill + stack edits from outside scope so `apply` would write if allowed.
-        st_sk = harness.run_af_env(
-            ["skill", "attach", "house-rules", "--node", "work"],
-            cwd=ctx.path,
-            home=ctx.home,
-            state_root=ctx.state_root,
-            binary=af_bin,
+        ready2 = tmp_path / "apply2_worker.ready"
+        go2 = tmp_path / "apply2_worker.go"
+        out2 = tmp_path / "apply2_worker.json"
+        worker2_script = (
+            "import json, os, pathlib, subprocess, time\n"
+            f"pathlib.Path({str(ready2)!r}).write_text('READY', encoding='utf-8')\n"
+            f"go = pathlib.Path({str(go2)!r})\n"
+            "deadline = time.monotonic() + 120.0\n"
+            "while not go.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n"
+            "assert go.exists(), 'timed out waiting for go signal'\n"
+            "env = os.environ.copy()\n"
+            "env['AF_HUMAN_SURFACE'] = '1'\n"
+            "env['CLAUDECODE'] = '1'\n"
+            f"af_bin = {str(af_bin)!r}\n"
+            f"cwd = {str(ctx2.path)!r}\n"
+            "rows = []\n"
+            "for argv in (['skill', 'apply'], ['stack', 'apply']):\n"
+            "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)\n"
+            "    rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
+            f"pathlib.Path({str(out2)!r}).write_text(json.dumps(rows), encoding='utf-8')\n"
         )
-        assert st_sk.returncode == 0, st_sk.stdout + st_sk.stderr
-        st_st = harness.run_af_env(
-            ["stack", "set", "default", "--profile", "fixture", "--root", ".", "--gates-always"],
-            cwd=ctx.path,
-            home=ctx.home,
-            state_root=ctx.state_root,
-            binary=af_bin,
-        )
-        assert st_st.returncode == 0, st_st.stdout + st_st.stderr
+        sup2 = None
+        try:
+            sup2 = harness.popen_af_env(
+                [
+                    "scope",
+                    "exec",
+                    "--run",
+                    run2,
+                    "--role",
+                    "worker",
+                    "--attempt",
+                    "1",
+                    "--stdio",
+                    "pipe",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    worker2_script,
+                ],
+                cwd=ctx2.path,
+                home=ctx2.home,
+                state_root=ctx2.state_root,
+                binary=af_bin,
+                env=_with_inherited_disable({"AF_TEST_DISABLE": "pin_verb_guard,apply_human_only"}),
+            )
+            _wait_file(ready2, timeout_s=10.0)
+            _drive_run_done_and_stage(ctx2, af_bin, run2)
 
-        guarded = [
-            ctx.path / ".agent-flow" / "team.yaml",
-            ctx.common / "agent-flow" / "skills-staging.json",
-            ctx.common / "agent-flow" / "stacks-staging.json",
-        ]
-        before = _snapshot_files(guarded)
-
-        go_file.write_text("GO", encoding="utf-8")
-        out_s, err_s = sup.communicate(timeout=30.0)
-        assert sup.returncode == 0, out_s + err_s
-        rows = json.loads(out_file.read_text(encoding="utf-8"))
-        assert len(rows) == 2
-        for row in rows:
-            assert row["rc"] == 2, f"apply layer must reject non-human worker principal: {row}"
-        assert _snapshot_files(guarded) == before
-    finally:
-        if sup is not None and sup.poll() is None:
-            sup.kill()
-            sup.wait(timeout=5)
-        _cleanup_run_scope_pids(sroot, run_id)
-        harness.cleanup_repo_scopes(ctx, binary=af_bin)
-        harness.cleanup_scope_root(sroot)
+            go2.write_text("GO", encoding="utf-8")
+            out2_s, err2_s = sup2.communicate(timeout=30.0)
+            assert sup2.returncode == 0, out2_s + err2_s
+            rows2 = json.loads(out2.read_text(encoding="utf-8"))
+            assert len(rows2) == 2
+            for row in rows2:
+                assert row["rc"] == 0, f"apply must pass when both seams disabled: {row}"
+            assert "gates_always: true" in (ctx2.path / ".agent-flow" / "team.yaml").read_text(encoding="utf-8")
+            assert not (ctx2.common / "agent-flow" / "skills-staging.json").exists()
+            assert not (ctx2.common / "agent-flow" / "stacks-staging.json").exists()
+        finally:
+            if sup2 is not None and sup2.poll() is None:
+                sup2.kill()
+                sup2.wait(timeout=5)
+            _cleanup_run_scope_pids(sroot2, run2)

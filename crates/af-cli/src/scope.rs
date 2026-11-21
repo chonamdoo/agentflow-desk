@@ -1870,11 +1870,13 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
 // --- `af scope init` -----------------------------------------------------------------------
 
 fn run_init(root_arg: Option<&Path>) -> Outcome {
-    match principal::classify_scope(None, None) {
+    let (cls, detail) = principal::classify_scope_detail(None, None);
+    match cls {
         principal::ScopeClass::Outside => {}
         principal::ScopeClass::Error => {
+            let suffix = detail.map(|d| format!(" ({d})")).unwrap_or_default();
             return Err((
-                "scope init: cannot verify execution scope classification".to_owned(),
+                format!("scope init: cannot verify execution scope classification{suffix}"),
                 1,
             ));
         }

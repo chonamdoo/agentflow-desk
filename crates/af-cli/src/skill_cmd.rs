@@ -100,6 +100,7 @@ pub enum Verb {
     /// Team sources, sync/update, search, completion, the picker (§32.x
     /// `feat/1b-skill-sources`).
     Source(crate::skill_source::Verb),
+    Help,
 }
 
 /// A free string the staging layer would store: never a secret-shaped one
@@ -149,7 +150,19 @@ fn composition_arg(value: &str) -> Result<String, String> {
 }
 
 /// Exact options, each at most once, no abbreviation.
+pub fn is_help_args(args: &[String]) -> bool {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    words.iter().any(|w| matches!(*w, "--help" | "-h"))
+        || matches!(
+            words.as_slice(),
+            ["help", ..] | [_, "help"] | ["source", "help", ..] | ["source", _, "help"]
+        )
+}
+
 pub fn parse(args: &[String]) -> Result<Verb, String> {
+    if is_help_args(args) {
+        return Ok(Verb::Help);
+    }
     let Some((verb, rest)) = args.split_first() else {
         // `af skill` alone: the TTY picker (refuses without a terminal).
         return Ok(Verb::Source(crate::skill_source::Verb::Pick));
@@ -1348,6 +1361,7 @@ pub fn run(args: &[String]) -> Outcome {
         Verb::Source(v) => crate::skill_source::run(v),
         Verb::Show { name } => show(name),
         Verb::Check { composition } => check(composition.as_deref()),
+        Verb::Help => Ok((format!("{USAGE}\n"), 0)),
         _ => staging_verb(&verb),
     }
 }

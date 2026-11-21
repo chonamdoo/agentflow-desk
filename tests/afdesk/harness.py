@@ -748,9 +748,11 @@ def scope_root_ctx(
     try:
         yield root
     finally:
-        if repo is not None:
-            cleanup_repo_scopes(repo, binary=binary, state_root=state_root, home=home)
-        cleanup_scope_root(root)
+        try:
+            if repo is not None:
+                cleanup_repo_scopes(repo, binary=binary, state_root=state_root, home=home)
+        finally:
+            cleanup_scope_root(root)
 
 
 def write_fixture_reviewers(directory: Path, review_table: dict | None = None) -> dict[str, Path]:

@@ -87,22 +87,27 @@ fn session_host() -> Option<af_host::Host> {
 ///    targeting a run pinned to root B (or clearing `AGENT_FLOW_STATE_ROOT`)
 ///    cannot escape in-scope classification (CONTRACTS.md §5.3(1)).
 pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
-    inspect_scope(common, run).0
+    inspect_scope_detailed(common, run).0
+}
+
+/// Classify the caller's execution scope and include any failure diagnostic detail (`#65` DC-1a).
+pub(crate) fn classify_scope_detail(
+    common: Option<&Path>,
+    run: Option<&str>,
+) -> (ScopeClass, Option<String>) {
+    let (cls, _, detail) = inspect_scope_detailed(common, run);
+    (cls, detail)
 }
 
 /// Return both scope class and verified owning run/start identity from kernel cgroups (`#83` B4).
 pub fn caller_scope(common: Option<&Path>, run: Option<&str>) -> CallerScope {
-    inspect_scope(common, run).1
+    inspect_scope_detailed(common, run).1
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_text_has_af_scope_shape(text: &str) -> bool {
-    text.lines().any(|line| {
-        line.split_once(':')
-            .and_then(|(_, rest)| rest.split_once(':'))
-            .map(|(_, path)| path.trim())
-            .is_some_and(crate::control::cgroup_path_has_scope_segment)
-    })
+    crate::control::parse_cgroup_v2_path(text)
+        .is_some_and(crate::control::cgroup_path_has_scope_segment)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -117,45 +122,95 @@ fn unresolved_scope_from_cgroup_text(
     }
 }
 
-fn inspect_scope(common: Option<&Path>, run: Option<&str>) -> (ScopeClass, CallerScope) {
+/// Classify scope against kernel `/proc/self/cgroup` and `scope.json` roots.
+///
+/// Uniformly fails closed (`ScopeClass::Error`, `CallerScope::UnownedOrError`) when the
+/// unified `0::` cgroup path matches a real AF scope (`run-<uuid>`, `role-(pm|orchestrator)-<id>`,
+/// `start-<id>`) whose root cannot be resolved — both for runless verbs (`CONTRACTS.md §5.3`
+/// L415) and run-targeted verbs (`abort`, `continue`, `status`), so unresolvable scopes never
+/// downgrade to `Outside`/`Human` or grant ownership from path shape alone.
+fn inspect_scope_detailed(
+    common: Option<&Path>,
+    run: Option<&str>,
+) -> (ScopeClass, CallerScope, Option<String>) {
     // Always verify `/proc/self/cgroup` is readable on Linux so 0 opened roots
     // cannot mask a kernel/procfs read failure (#129 M9). Never cache across calls
     // because K4/K7 migrate processes into `control-*`/`start-*` scopes mid-process (#130 #4).
     #[cfg(target_os = "linux")]
-    let Ok(cgroup_text) = std::fs::read_to_string("/proc/self/cgroup") else {
-        return (ScopeClass::Error, CallerScope::UnownedOrError);
+    let cgroup_text = match std::fs::read_to_string("/proc/self/cgroup") {
+        Ok(text) => text,
+        Err(e) => {
+            return (
+                ScopeClass::Error,
+                CallerScope::UnownedOrError,
+                Some(format!(
+                    "/proc/self/cgroup unreadable ({e}); scope cannot be verified"
+                )),
+            );
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let cgroup_text = String::new();
+
+    inspect_scope_with_cgroup(
+        common,
+        run,
+        None,
+        &cgroup_text,
+        crate::seams::disabled("run_scope_pin"),
+        crate::seams::disabled("pin_verb_guard"),
+    )
+}
+
+fn inspect_scope_with_cgroup(
+    common: Option<&Path>,
+    run: Option<&str>,
+    state_override: Option<&Path>,
+    cgroup_text: &str,
+    run_scope_pin_disabled: bool,
+    pin_verb_guard_disabled: bool,
+) -> (ScopeClass, CallerScope, Option<String>) {
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut error_detail: Option<String> = None;
+    let mut check_root = |root: af_sandbox::cgroup::Root,
+                          err_out: &mut Option<String>,
+                          context: &Path|
+     -> Option<(ScopeClass, CallerScope)> {
+        if !seen_paths.insert(root.path().to_path_buf()) {
+            return None;
+        }
+        match af_sandbox::cgroup::self_scope_rel(&root) {
+            Ok(Some(rel)) => {
+                let inspected = classify_relative_cgroup_with_owner(&rel);
+                (!matches!(inspected.0, ScopeClass::Outside)).then_some(inspected)
+            }
+            Ok(None) => None,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
+            Err(e) => {
+                if err_out.is_none() {
+                    *err_out = Some(format!(
+                        "scope root {} referenced by {} unreadable ({e})",
+                        root.path().display(),
+                        context.display()
+                    ));
+                }
+                None
+            }
+        }
     };
 
-    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut saw_error = false;
-    let mut check_root =
-        |root: af_sandbox::cgroup::Root, saw_err: &mut bool| -> Option<(ScopeClass, CallerScope)> {
-            if !seen_paths.insert(root.path().to_path_buf()) {
-                return None;
-            }
-            match af_sandbox::cgroup::self_scope_rel(&root) {
-                Ok(Some(rel)) => {
-                    let inspected = classify_relative_cgroup_with_owner(&rel);
-                    (!matches!(inspected.0, ScopeClass::Outside)).then_some(inspected)
-                }
-                Ok(None) => None,
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
-                Err(_) => {
-                    *saw_err = true;
-                    None
-                }
-            }
-        };
-
     // 1. Target run's pinned scope.json (fail closed if target run's scope.json is corrupt!).
+    let mut checked_target_run_dir: Option<PathBuf> = None;
     if let (Some(common), Some(run)) = (common, run)
-        && !crate::seams::disabled("run_scope_pin")
+        && !run_scope_pin_disabled
     {
         let run_dir = common.join("agent-flow").join("runs").join(run);
+        checked_target_run_dir = Some(run_dir.clone());
+        let scope_file = run_dir.join("scope.json");
         match af_sandbox::cgroup::Root::from_run(&run_dir) {
             Ok(Some(r)) => {
-                if let Some(res) = check_root(r, &mut saw_error) {
-                    return res;
+                if let Some((cls, owner)) = check_root(r, &mut error_detail, &scope_file) {
+                    return (cls, owner, None);
                 }
             }
             Ok(None) => {}
@@ -164,17 +219,26 @@ fn inspect_scope(common: Option<&Path>, run: Option<&str>) -> (ScopeClass, Calle
                     e.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::Unsupported
                 ) => {}
-            Err(_) => saw_error = true,
+            Err(e) => {
+                error_detail = Some(format!(
+                    "{} is invalid/unreadable ({e}); inspect or remove it and recover the run",
+                    scope_file.display()
+                ));
+            }
         }
     }
 
     // 2. Caller's template scope.json (fail closed if caller template is corrupt/unreadable!).
-    let env = af_install::state_root::Env::from_process();
-    if let Ok(state) = af_install::state_root::state_root(&env) {
+    let template_state = state_override.map(Path::to_path_buf).or_else(|| {
+        let env = af_install::state_root::Env::from_process();
+        af_install::state_root::state_root(&env).ok()
+    });
+    if let Some(state) = template_state {
+        let scope_file = state.join("scope.json");
         match af_sandbox::cgroup::Root::from_template(&state) {
             Ok(Some(r)) => {
-                if let Some(res) = check_root(r, &mut saw_error) {
-                    return res;
+                if let Some((cls, owner)) = check_root(r, &mut error_detail, &scope_file) {
+                    return (cls, owner, None);
                 }
             }
             Ok(None) => {}
@@ -183,47 +247,80 @@ fn inspect_scope(common: Option<&Path>, run: Option<&str>) -> (ScopeClass, Calle
                     e.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::Unsupported
                 ) => {}
-            Err(_) => saw_error = true,
+            Err(e) => {
+                if error_detail.is_none() {
+                    error_detail = Some(format!(
+                        "{} is invalid/unreadable ({e}); inspect or remove it and rerun `af scope init --root <cgroup_dir>`",
+                        scope_file.display()
+                    ));
+                }
+            }
         }
     }
 
     // 3. Other pinned run scope.json entries in the repository (covers cross-root targeting
     //    and callers that omitted `common`/`run` or cleared state_root).
     //    CRITICAL (INV-8, INV-9, #130 B1): a corrupt/unreadable UNRELATED historical run's
-    //    scope.json MUST NOT set `saw_error` or wedge the entire repository into `Worker`!
-    let inferred_common = common.map(Path::to_path_buf).or_else(|| {
-        std::env::current_dir()
-            .ok()
-            .and_then(|d| af_git::common_dir(&d).ok())
-    });
-    if let Some(repo_common) = inferred_common {
-        let runs_dir = repo_common.join("agent-flow").join("runs");
-        if let Ok(entries) = std::fs::read_dir(&runs_dir) {
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                if let Ok(Some(r)) = af_sandbox::cgroup::Root::from_run(&entry.path())
-                    && let Some(res) = check_root(r, &mut saw_error)
-                {
-                    return res;
+    //    scope.json MUST NOT set `error_detail` or wedge the entire repository into `Worker`!
+    #[cfg(target_os = "linux")]
+    let should_scan_runs = !run_scope_pin_disabled
+        && crate::control::parse_cgroup_v2_path(cgroup_text).is_some_and(|p| {
+            p.split('/')
+                .any(|s| s.starts_with("run-") || s.starts_with("role-") || s.starts_with("start-"))
+        });
+    #[cfg(not(target_os = "linux"))]
+    let should_scan_runs = {
+        let _ = cgroup_text;
+        false
+    };
+
+    if should_scan_runs {
+        let inferred_common = common.map(Path::to_path_buf).or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|d| af_git::common_dir(&d).ok())
+        });
+        if let Some(repo_common) = inferred_common {
+            let runs_dir = repo_common.join("agent-flow").join("runs");
+            if let Ok(entries) = std::fs::read_dir(&runs_dir) {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if checked_target_run_dir.as_ref() == Some(&path) {
+                        continue;
+                    }
+                    let scope_file = path.join("scope.json");
+                    if let Ok(Some(r)) = af_sandbox::cgroup::Root::from_run(&path)
+                        && let Some((cls, owner)) = check_root(r, &mut error_detail, &scope_file)
+                    {
+                        return (cls, owner, None);
+                    }
                 }
             }
         }
     }
 
-    if saw_error {
-        (ScopeClass::Error, CallerScope::UnownedOrError)
+    if let Some(detail) = error_detail {
+        (ScopeClass::Error, CallerScope::UnownedOrError, Some(detail))
     } else {
-        #[cfg(target_os = "linux")]
-        {
-            unresolved_scope_from_cgroup_text(
-                &cgroup_text,
-                crate::seams::disabled("pin_verb_guard"),
+        #[cfg(any(target_os = "linux", test))]
+        let unresolved = unresolved_scope_from_cgroup_text(cgroup_text, pin_verb_guard_disabled);
+        #[cfg(not(any(target_os = "linux", test)))]
+        let unresolved = {
+            let _ = pin_verb_guard_disabled;
+            (ScopeClass::Outside, CallerScope::Outside)
+        };
+        if matches!(unresolved.0, ScopeClass::Error) {
+            (
+                unresolved.0,
+                unresolved.1,
+                Some("in-scope cgroup path has no resolvable scope.json root".to_owned()),
             )
+        } else {
+            (unresolved.0, unresolved.1, None)
         }
-        #[cfg(not(target_os = "linux"))]
-        (ScopeClass::Outside, CallerScope::Outside)
     }
 }
 
@@ -310,7 +407,17 @@ pub fn of_run(records: &[Record]) -> Principal {
 /// when `seams::disabled("apply_human_only")`.
 pub(crate) fn check_apply_principal(layer: &str) -> Result<Principal, (String, u8)> {
     let principal = derive();
+    let scope_class = classify_scope(None, None);
     let human_only = !crate::seams::disabled("apply_human_only");
+    check_apply_principal_with(layer, principal, scope_class, human_only)
+}
+
+fn check_apply_principal_with(
+    layer: &str,
+    principal: Principal,
+    scope_class: ScopeClass,
+    human_only: bool,
+) -> Result<Principal, (String, u8)> {
     let refused = if human_only {
         principal != Principal::Human
     } else {
@@ -323,13 +430,13 @@ pub(crate) fn check_apply_principal(layer: &str) -> Result<Principal, (String, u
         format!(
             "{layer}: refused for a CI principal (CI is set, or neither a terminal nor a host session) — applying {layer} declarations is a person's step; nothing was written"
         )
-    } else if matches!(classify_scope(None, None), ScopeClass::RoleScope) {
+    } else if matches!(scope_class, ScopeClass::RoleScope) {
         format!(
-            "{layer}: forbidden_role: applying {layer} declarations is a person's step outside role scopes; nothing was written"
+            "forbidden_role: {layer}: applying {layer} declarations is a person's step outside role scopes; nothing was written"
         )
     } else {
         format!(
-            "{layer}: forbidden_in_leaf: refused for non-human principal ({}) — applying {layer} declarations is a person's step; nothing was written",
+            "forbidden_in_leaf: {layer}: refused for non-human principal ({}) — applying {layer} declarations is a person's step; nothing was written",
             principal.kind()
         )
     };
@@ -544,5 +651,130 @@ mod tests {
                 "unexpected in-scope error on {benign:?}"
             );
         }
+
+        // Hybrid v1+v2 hosts and nested systemd .scope/.service under role-* MUST stay Outside.
+        for hybrid_or_systemd in [
+            "1:name=systemd:/afdesk-dev/run-0194b8c0-1234-7000-8000-000000000099/worker-1\n0::/user.slice/user-501.slice/session-4.scope\n",
+            "0::/user.slice/role-custom/session-4.scope\n",
+            "0::/afdesk-dev/role-pm-proj1/session-4.scope\n",
+            "0::/system.slice/role-pm-proj1.service\n",
+        ] {
+            assert_eq!(
+                unresolved_scope_from_cgroup_text(hybrid_or_systemd, false),
+                (ScopeClass::Outside, CallerScope::Outside),
+                "unexpected in-scope error on {hybrid_or_systemd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_json_deleted_or_corrupt_fails_closed_with_diagnostic_detail() {
+        let tmp = std::env::temp_dir().join(format!("af-principal-sjson-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let run = "0194b8c0-1234-7000-8000-000000000077";
+        let common = tmp.join("repo-git");
+        let run_dir = common.join("agent-flow").join("runs").join(run);
+        let state_empty = tmp.join("state-empty");
+        let state_corrupt = tmp.join("state-corrupt");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&state_empty).unwrap();
+        std::fs::create_dir_all(&state_corrupt).unwrap();
+        let cg_worker = format!("0::/afdesk-dev/run-{run}/worker-1\n");
+
+        // 1. Deleted <run>/scope.json + no template scope.json
+        assert!(!run_dir.join("scope.json").exists());
+        let (cls, owner, detail) =
+            inspect_scope_with_cgroup(None, None, Some(&state_empty), &cg_worker, false, false);
+        assert_eq!(cls, ScopeClass::Error);
+        assert_eq!(owner, CallerScope::UnownedOrError);
+        assert!(detail.is_some());
+
+        // Run-targeted call inside unresolved AF scope also refuses without granting ownership or Outside.
+        let (cls_run, owner_run, _) = inspect_scope_with_cgroup(
+            Some(&common),
+            Some(run),
+            Some(&state_empty),
+            &cg_worker,
+            false,
+            false,
+        );
+        assert_eq!(cls_run, ScopeClass::Error);
+        assert_eq!(owner_run, CallerScope::UnownedOrError);
+
+        // 2. Corrupt <run>/scope.json -> fail closed on run-targeted and runless lookups
+        std::fs::write(run_dir.join("scope.json"), b"{bad json").unwrap();
+        let (cls_c, owner_c, detail_c) = inspect_scope_with_cgroup(
+            Some(&common),
+            Some(run),
+            Some(&state_empty),
+            &cg_worker,
+            false,
+            false,
+        );
+        assert_eq!(cls_c, ScopeClass::Error);
+        assert_eq!(owner_c, CallerScope::UnownedOrError);
+        assert!(detail_c.unwrap().contains("scope.json"));
+
+        // 3. Corrupt <state>/scope.json names file & recovery hint
+        std::fs::write(state_corrupt.join("scope.json"), b"{bad template").unwrap();
+        let (cls_t, owner_t, detail_t) = inspect_scope_with_cgroup(
+            None,
+            None,
+            Some(&state_corrupt),
+            "0::/user.slice/session-1.scope\n",
+            false,
+            false,
+        );
+        assert_eq!(cls_t, ScopeClass::Error);
+        assert_eq!(owner_t, CallerScope::UnownedOrError);
+        let msg_t = detail_t.unwrap();
+        assert!(
+            msg_t.contains("scope.json") && msg_t.contains("af scope init"),
+            "{msg_t}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_apply_principal_table_and_seam_revert() {
+        assert_eq!(
+            check_apply_principal_with("skill", Principal::Human, ScopeClass::Outside, true),
+            Ok(Principal::Human)
+        );
+        assert_eq!(
+            check_apply_principal_with("skill", Principal::Human, ScopeClass::Outside, false),
+            Ok(Principal::Human)
+        );
+        let worker_err =
+            check_apply_principal_with("skill", Principal::Worker, ScopeClass::WorkerLeaf, true)
+                .unwrap_err();
+        assert_eq!(worker_err.1, 2);
+        assert!(worker_err.0.starts_with("forbidden_in_leaf:"));
+        assert!(worker_err.0.contains("non-human principal (worker)"));
+
+        let role_err =
+            check_apply_principal_with("stack", Principal::Worker, ScopeClass::RoleScope, true)
+                .unwrap_err();
+        assert_eq!(role_err.1, 2);
+        assert!(role_err.0.starts_with("forbidden_role:"));
+
+        let ci_err = check_apply_principal_with("skill", Principal::Ci, ScopeClass::Outside, true)
+            .unwrap_err();
+        assert_eq!(ci_err.1, 2);
+        assert!(ci_err.0.contains("CI principal"));
+
+        // With `apply_human_only` seam disabled (`human_only=false`), Worker/Harness revert to allowed while Ci stays refused.
+        assert_eq!(
+            check_apply_principal_with("skill", Principal::Worker, ScopeClass::WorkerLeaf, false),
+            Ok(Principal::Worker)
+        );
+        assert_eq!(
+            check_apply_principal_with("stack", Principal::Harness, ScopeClass::Outside, false),
+            Ok(Principal::Harness)
+        );
+        assert!(
+            check_apply_principal_with("stack", Principal::Ci, ScopeClass::Outside, false).is_err()
+        );
     }
 }
