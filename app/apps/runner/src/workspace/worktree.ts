@@ -72,7 +72,10 @@ async function resolveBase(
   let fetched = false;
   const hasOrigin = await gitOk(repo, ["remote", "get-url", "origin"]);
   if (cmd.fetch && hasOrigin) {
-    fetched = await git(repo, ["fetch", "--prune", "origin"], { timeoutMs: 120_000 }).then(
+    fetched = await git(repo, ["fetch", "--prune", "origin"], {
+      timeoutMs: 120_000,
+      sessionId: cmd.sessionId,
+    }).then(
       () => true,
       () => false,
     );
@@ -145,12 +148,16 @@ async function createWorktree(
   await mkdir(dirname(path), { recursive: true });
   const base = await resolveBase(repo, cmd);
   if (cmd.branch && (await branchExists(repo, cmd.branch))) {
-    await git(repo, ["worktree", "add", path, cmd.branch], { timeoutMs: 10 * 60_000 });
+    await git(repo, ["worktree", "add", path, cmd.branch], {
+      timeoutMs: 10 * 60_000,
+      sessionId: cmd.sessionId,
+    });
     return { cwd: path, branch: cmd.branch, created: true };
   }
   const branch = cmd.branch ?? (await uniqueBranch(repo, `codeden/${short}`));
   await git(repo, ["worktree", "add", "--no-track", "-b", branch, path, base], {
     timeoutMs: 10 * 60_000,
+    sessionId: cmd.sessionId,
   });
   return { cwd: path, branch, created: true, newBranch: true };
 }

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import type { Options, Query } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvent, SessionOptions } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { buildQueryOptions } from "../src/claude/options";
 import { ClaudeSession } from "../src/claude/session";
 
 function stubSdk() {
@@ -209,5 +210,62 @@ describe("Claude worker under af scope exec", () => {
     const options = sdk.launches[0] as Options;
     expect(options.pathToClaudeCodeExecutable).toBe("/bin/claude");
     expect(options.spawnClaudeCodeProcess).toBeUndefined();
+  });
+
+  it("spawnClaudeCodeProcess drains >100KB stderr without deadlocking the child process", async () => {
+    let captured = "";
+    const options = buildQueryOptions({
+      session: base({
+        sessionId: "s-stderr",
+        afScope: { run: "r1", task: "t1", attempt: 1, statusFile, afPath: "/bin/af" },
+      }),
+      executable: { kind: "native", path: "/bin/claude" },
+      stderr: (chunk) => {
+        captured += chunk;
+      },
+    });
+
+    const spawner = options.spawnClaudeCodeProcess;
+    expect(spawner).toBeDefined();
+    if (!spawner) throw new Error("spawner missing");
+
+    const script = `process.stderr.write("X".repeat(128 * 1024));`;
+    const child = spawner({
+      command: process.execPath,
+      args: ["-e", script],
+      cwd: dir,
+      env: process.env,
+      signal: new AbortController().signal,
+    });
+
+    const exitCode = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    expect(exitCode).toBe(0);
+    expect(captured.length).toBe(128 * 1024);
+  });
+
+  it("spawnClaudeCodeProcess ignores stderr when no handler provided so >100KB output completes cleanly", async () => {
+    const options = buildQueryOptions({
+      session: base({
+        sessionId: "s-stderr-ignore",
+        afScope: { run: "r1", task: "t1", attempt: 1, statusFile, afPath: "/bin/af" },
+      }),
+      executable: { kind: "native", path: "/bin/claude" },
+    });
+
+    const spawner = options.spawnClaudeCodeProcess;
+    expect(spawner).toBeDefined();
+    if (!spawner) throw new Error("spawner missing");
+
+    const script = `process.stderr.write("X".repeat(128 * 1024));`;
+    const child = spawner({
+      command: process.execPath,
+      args: ["-e", script],
+      cwd: dir,
+      env: process.env,
+      signal: new AbortController().signal,
+    });
+
+    const exitCode = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    expect(exitCode).toBe(0);
   });
 });

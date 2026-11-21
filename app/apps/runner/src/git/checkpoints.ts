@@ -62,20 +62,19 @@ async function copyIndex(realIndex: string, tmp: string): Promise<void> {
  * using a temporary index seeded from a copy of the real one (for its stat cache). The
  * user's index, HEAD and branch are never modified.
  */
-export async function snapshotTree(cwd: string): Promise<string> {
+export async function snapshotTree(cwd: string, sessionId?: string): Promise<string> {
   const top = await topLevel(cwd);
-  const realIndex = await gitText(top, [
-    "rev-parse",
-    "--path-format=absolute",
-    "--git-path",
-    "index",
-  ]);
+  const realIndex = await gitText(
+    top,
+    ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    { sessionId },
+  );
   const tmp = join(tmpdir(), `codeden-index-${randomBytes(8).toString("hex")}`);
   try {
     await copyIndex(realIndex, tmp);
     const env = { GIT_INDEX_FILE: tmp };
-    await git(top, ["add", "-A", "--", "."], { env, timeoutMs: 10 * 60_000 });
-    return await gitText(top, ["write-tree"], { env });
+    await git(top, ["add", "-A", "--", "."], { env, timeoutMs: 10 * 60_000, sessionId });
+    return await gitText(top, ["write-tree"], { env, sessionId });
   } finally {
     await rm(tmp, { force: true });
     await rm(`${tmp}.lock`, { force: true });
@@ -83,9 +82,15 @@ export async function snapshotTree(cwd: string): Promise<string> {
 }
 
 /** Resolve a ref to a commit id, or undefined when it doesn't exist. */
-async function resolveCommit(cwd: string, ref: string): Promise<string | undefined> {
+async function resolveCommit(
+  cwd: string,
+  ref: string,
+  sessionId?: string,
+): Promise<string | undefined> {
   try {
-    return await gitText(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+    return await gitText(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], {
+      sessionId,
+    });
   } catch {
     return undefined;
   }
@@ -94,11 +99,11 @@ async function resolveCommit(cwd: string, ref: string): Promise<string | undefin
 /** Existing checkpoints of a session, ordered by index. */
 export async function listCheckpoints(cwd: string, sessionId: string): Promise<CheckpointInfo[]> {
   const prefix = `${CHECKPOINT_ROOT}/${refComponent(sessionId)}/`;
-  const out = await git(cwd, [
-    "for-each-ref",
-    "--format=%(refname)%00%(objectname)%00%(creatordate:iso-strict)",
-    prefix,
-  ]);
+  const out = await git(
+    cwd,
+    ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(creatordate:iso-strict)", prefix],
+    { sessionId },
+  );
   const result: CheckpointInfo[] = [];
   for (const line of out.stdout.toString("utf8").split("\n")) {
     if (!line) continue;
@@ -127,10 +132,11 @@ export async function createCheckpoint(
   index: number,
   turnId?: string,
 ): Promise<CheckpointInfo> {
-  const tree = await snapshotTree(cwd);
+  const tree = await snapshotTree(cwd, sessionId);
   const parent =
-    (index > 0 ? await resolveCommit(cwd, checkpointRef(sessionId, index - 1)) : undefined) ??
-    (await resolveCommit(cwd, "HEAD"));
+    (index > 0
+      ? await resolveCommit(cwd, checkpointRef(sessionId, index - 1), sessionId)
+      : undefined) ?? (await resolveCommit(cwd, "HEAD", sessionId));
   const message = [
     `CodeDen checkpoint ${index}`,
     "",
@@ -140,15 +146,15 @@ export async function createCheckpoint(
   const commit = await gitText(
     cwd,
     ["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-F", "-"],
-    { env: IDENTITY, input: `${message}\n` },
+    { env: IDENTITY, input: `${message}\n`, sessionId },
   );
   const ref = checkpointRef(sessionId, index);
-  await git(cwd, ["update-ref", "-m", "codeden checkpoint", ref, commit]);
+  await git(cwd, ["update-ref", "-m", "codeden checkpoint", ref, commit], { sessionId });
   return { index, ref, commit, createdAt: new Date().toISOString() };
 }
 
 async function checkpointCommit(cwd: string, sessionId: string, index: number): Promise<string> {
-  const commit = await resolveCommit(cwd, checkpointRef(sessionId, index));
+  const commit = await resolveCommit(cwd, checkpointRef(sessionId, index), sessionId);
   if (!commit) {
     throw new CommandError("unknown_checkpoint", `Checkpoint ${index} of ${sessionId} not found`);
   }
@@ -164,7 +170,9 @@ export async function diffCheckpoints(
 ): Promise<{ diff: string; files: DiffFileStat[] }> {
   const fromCommit = await checkpointCommit(cwd, sessionId, from);
   const target =
-    to === undefined ? await snapshotTree(cwd) : await checkpointCommit(cwd, sessionId, to);
+    to === undefined
+      ? await snapshotTree(cwd, sessionId)
+      : await checkpointCommit(cwd, sessionId, to);
   return diffTrees(cwd, fromCommit, target);
 }
 
@@ -182,12 +190,13 @@ export async function restoreFiles(
 ): Promise<{ restored: string[]; deleted: string[] }> {
   const top = await topLevel(cwd);
   const commit = await checkpointCommit(top, sessionId, index);
-  const current = await snapshotTree(top);
+  const current = await snapshotTree(top, sessionId);
   const spec = paths && paths.length > 0 ? ["--", ...paths] : [];
   const changes = parseNameStatus(
     (
       await git(top, ["diff", "--name-status", "-z", "--no-renames", current, commit, ...spec], {
         env: { GIT_LITERAL_PATHSPECS: "1" },
+        sessionId,
       })
     ).stdout,
   );
@@ -199,10 +208,11 @@ export async function restoreFiles(
     const tmp = join(tmpdir(), `codeden-index-${randomBytes(8).toString("hex")}`);
     try {
       const env = { GIT_INDEX_FILE: tmp };
-      await git(top, ["read-tree", commit], { env });
+      await git(top, ["read-tree", commit], { env, sessionId });
       await git(top, ["checkout-index", "-f", "-z", "--stdin"], {
         env,
         input: `${restored.join("\0")}\0`,
+        sessionId,
       });
     } finally {
       await rm(tmp, { force: true });
@@ -217,5 +227,6 @@ export async function deleteCheckpoints(cwd: string, sessionId: string): Promise
   if (refs.length === 0) return;
   await git(cwd, ["update-ref", "--stdin", "-z"], {
     input: refs.map((r) => `delete ${r}\0\0`).join(""),
+    sessionId,
   });
 }

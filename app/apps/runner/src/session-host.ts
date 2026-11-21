@@ -394,8 +394,7 @@ export class SessionHost {
         kind: "session.process",
         sessionId,
         state: isAf ? "exited" : "crashed",
-        exitCode: 1,
-        ...(isAf ? { reason: "ended" } : {}),
+        ...(isAf ? { exitCode: 1, reason: "ended" } : {}),
         error: { code: "provider_crashed", message },
       });
     } finally {

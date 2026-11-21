@@ -20,6 +20,7 @@ export interface McpStdioParams {
   cwd: string;
   onStderr: (chunk: string) => void;
   spawn?: SpawnServer;
+  sessionId?: string;
 }
 
 /**
@@ -61,7 +62,7 @@ export class McpStdioTransport implements Transport {
       });
       child.once("spawn", () => {
         this.pid = child.pid ?? null;
-        logSpawn(child.pid, this.params.command);
+        logSpawn(child.pid, this.params.command, this.params.sessionId);
         resolve();
       });
       child.once("close", () => {

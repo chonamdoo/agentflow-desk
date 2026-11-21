@@ -5,7 +5,12 @@ import type {
   RunnerCommandResult,
   RunnerEvent,
 } from "@codeden/contracts";
-import { FORK_POINT_MISSING, type ProviderRegistry, refreshProcessPath } from "@codeden/providers";
+import {
+  FORK_POINT_MISSING,
+  type ProviderRegistry,
+  refreshProcessPath,
+  withSession,
+} from "@codeden/providers";
 import type { BrowserCommandHandlers } from "./browser";
 import { CommandError } from "./errors";
 import {
@@ -62,6 +67,15 @@ type AnyResult = RunnerCommandResult<RunnerCommand["name"]>;
 
 /** Execute one server command (§4.3). Throws `CommandError` for expected failures. */
 export async function executeCommand(core: RunnerCore, command: RunnerCommand): Promise<AnyResult> {
+  const sessionId =
+    "sessionId" in command && typeof command.sessionId === "string" ? command.sessionId : undefined;
+  if (sessionId) {
+    return withSession(sessionId, () => executeCommandInner(core, command));
+  }
+  return executeCommandInner(core, command);
+}
+
+async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Promise<AnyResult> {
   const { host, journal, registry, terminals } = core;
   switch (command.name) {
     case "runner.status":

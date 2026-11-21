@@ -62,6 +62,7 @@ export {
   wrapCommand,
   wrapperScript,
 } from "./util/scope";
+export { currentSession, withSession } from "./util/session-context";
 export {
   defaultShell,
   quoteForShell,

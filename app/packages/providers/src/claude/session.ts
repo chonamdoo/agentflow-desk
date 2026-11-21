@@ -381,6 +381,8 @@ export class ClaudeSession implements ProviderSession {
       q = this.config.query({ prompt: prompts, options });
     } catch (error) {
       this.mcpConfig.remove();
+      for (const dir of this.wrapperDirs) rmSync(dir, { recursive: true, force: true });
+      this.wrapperDirs.clear();
       throw error;
     }
     this.q = q;

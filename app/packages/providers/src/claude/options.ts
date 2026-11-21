@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -110,9 +110,9 @@ export function claudeEnv(
 export interface QueryOptionsInput {
   session: SessionOptions;
   executable: ResolvedCommand;
-  canUseTool: CanUseTool;
-  hooks: Partial<Record<HookEvent, HookCallbackMatcher[]>>;
-  abortController: AbortController;
+  canUseTool?: CanUseTool;
+  hooks?: Partial<Record<HookEvent, HookCallbackMatcher[]>>;
+  abortController?: AbortController;
   resume?: string;
   stderr?: (data: string) => void;
   /**
@@ -178,14 +178,17 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
     ...(pinnedPath || process.env.AFDESK_TEST === "1"
       ? {
           spawnClaudeCodeProcess: (spawnOpts: SpawnOptionsLike) => {
-            const child = spawn(spawnOpts.command, spawnOpts.args, {
+            const child: ChildProcess = spawn(spawnOpts.command, spawnOpts.args, {
               cwd: spawnOpts.cwd,
               env: pinnedPath ? withoutPath(spawnOpts.env) : spawnOpts.env,
               signal: spawnOpts.signal,
-              stdio: ["pipe", "pipe", "pipe"],
+              stdio: input.stderr ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "ignore"],
             });
+            if (input.stderr) {
+              child.stderr?.on("data", (chunk: Buffer | string) => input.stderr?.(String(chunk)));
+            }
             logSpawn(child.pid, spawnOpts.command, session.sessionId);
-            return child;
+            return child as unknown as ReturnType<NonNullable<Options["spawnClaudeCodeProcess"]>>;
           },
         }
       : {}),

@@ -71,10 +71,11 @@ export class BrowserManager {
   }
 
   /** Launch the browser if it is not running yet. */
-  async ensureBrowser(): Promise<LaunchedBrowser> {
+  async ensureBrowser(sessionId?: string): Promise<LaunchedBrowser> {
     if (this.shuttingDown) throw new CommandError("unavailable", "The browser is shutting down");
     if (this.launched?.browser.isConnected()) return this.launched;
-    this.launching ??= (this.opts.launch ?? launchChromium)(this.opts)
+    const launchOpts = sessionId ? { ...this.opts, sessionId } : this.opts;
+    this.launching ??= (this.opts.launch ?? launchChromium)(launchOpts)
       .then((launched) => {
         this.launched = launched;
         launched.browser.on("disconnected", () => this.onDisconnected(launched));
@@ -210,7 +211,7 @@ export class BrowserManager {
   }
 
   private async openRunner(sessionId: string): Promise<BrowserSession> {
-    const { browser } = await this.ensureBrowser();
+    const { browser } = await this.ensureBrowser(sessionId);
     // A reopened browser comes back at the size the panel last gave it.
     const viewport =
       this.lastViewport.get(sessionId) ?? fitViewport(this.opts.viewport ?? DEFAULT_VIEWPORT);

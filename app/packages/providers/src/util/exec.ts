@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "n
 import { homedir } from "node:os";
 import path from "node:path";
 import { type AfScope, wrapCommand } from "./scope";
+import { currentSession } from "./session-context";
 
 /**
  * How to launch a resolved executable. On Windows, npm-style `.cmd` shims cannot be spawned
@@ -177,7 +178,6 @@ export function quoteCmdArg(arg: string): string {
   return `"${arg.replace(/(["^%!])/g, "^$1")}"`;
 }
 
-/** Spawn a resolved executable. Uses `windowsVerbatimArguments` for the cmd.exe fallback. */
 export function logSpawn(pid: number | undefined, argv0: string, session?: string | null): void {
   if (pid === undefined) return;
   if (process.env.AFDESK_TEST !== "1") return;
@@ -185,11 +185,12 @@ export function logSpawn(pid: number | undefined, argv0: string, session?: strin
   const file = path.join(home, "spawn-log.jsonl");
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    const line = `${JSON.stringify({ pid, argv0, session: session ?? null })}\n`;
+    const line = `${JSON.stringify({ pid, argv0, session: session ?? currentSession() ?? null })}\n`;
     appendFileSync(file, line);
   } catch {}
 }
 
+/** Spawn a resolved executable. Uses `windowsVerbatimArguments` for the cmd.exe fallback. */
 export function spawnResolved(
   cmd: ResolvedCommand,
   args: readonly string[],

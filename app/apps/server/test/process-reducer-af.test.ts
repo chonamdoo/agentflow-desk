@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Session } from "@codeden/contracts";
+import { type AgentEvent, agentEventToNewEvent, type Session } from "@codeden/contracts";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Database, openDatabase } from "../src/db/client";
@@ -293,6 +293,92 @@ describe("real SQLite integration for af_run and afScope", () => {
     expect(found?.startMeta).not.toHaveProperty("afScope");
     expect(found?.session.af_run).toBeUndefined();
     expect(found?.session.afScope).toBeUndefined();
+  });
+
+  const turnFailsThenExits = (sessionId: string, code: string) => {
+    store.append(
+      [
+        { type: "thread.started", thread: { id: "t-root" } },
+        { type: "turn.started", threadId: "t-root", turnId: "u1" },
+        {
+          type: "turn.failed",
+          threadId: "t-root",
+          turnId: "u1",
+          error: { code, message: `worker ${code}`, retryable: false, kind: "fatal" },
+        },
+      ].map((e) => agentEventToNewEvent(sessionId, e as AgentEvent)),
+    );
+    store.appendFrom((reader) =>
+      derivedEvents(
+        reduceProcessEvent(
+          reader,
+          { kind: "session.process", sessionId, state: "exited", exitCode: 1, reason: "ended" },
+          store.listAfter(0).length + 1,
+          new Date().toISOString(),
+        ),
+      ),
+    );
+  };
+
+  const runFailedRows = (sessionId: string) =>
+    database.db.select().from(inboxItems).where(eq(inboxItems.sessionId, sessionId)).all();
+
+  it("a worker killed or refused mid-turn leaves an af session stopped with no run_failed row", () => {
+    for (const code of ["provider_exited", "scope_refused"]) {
+      const id = `s-af-turn-${code}`;
+      repo.create(
+        { ...sampleSession, id, af_run: `run-${code}`, status: "running" },
+        { workspaceMode: "worktree", workspaceFallback: null, forced: null, queuedBehind: [] },
+      );
+
+      turnFailsThenExits(id, code);
+
+      const session = repo.get(id);
+      expect(session.status).toBe("stopped");
+      expect(session.endedAt).not.toBeNull();
+      expect(runFailedRows(id)).toHaveLength(0);
+    }
+  });
+
+  it("an af session non-exit turn failure transitions to idle without failing or raising run_failed", () => {
+    const id = "s-af-turn-other";
+    repo.create(
+      { ...sampleSession, id, af_run: "run-other", status: "running" },
+      { workspaceMode: "worktree", workspaceFallback: null, forced: null, queuedBehind: [] },
+    );
+
+    store.append(
+      [
+        { type: "thread.started", thread: { id: "t-root" } },
+        { type: "turn.started", threadId: "t-root", turnId: "u1" },
+        {
+          type: "turn.failed",
+          threadId: "t-root",
+          turnId: "u1",
+          error: {
+            code: "context_window_exceeded",
+            message: "too long",
+            retryable: false,
+            kind: "fatal",
+          },
+        },
+      ].map((e) => agentEventToNewEvent(id, e as AgentEvent)),
+    );
+
+    expect(repo.get(id).status).toBe("idle");
+    expect(runFailedRows(id)).toHaveLength(0);
+  });
+
+  it("disable proof: the same fatal turn failure of a regular session fails it and raises run_failed", () => {
+    repo.create(
+      { ...sampleSession, id: "s-regular-turn", status: "running" },
+      { workspaceMode: "worktree", workspaceFallback: null, forced: null, queuedBehind: [] },
+    );
+
+    turnFailsThenExits("s-regular-turn", "provider_exited");
+
+    expect(repo.get("s-regular-turn").status).toBe("failed");
+    expect(runFailedRows("s-regular-turn").map((row) => row.kind)).toEqual(["run_failed"]);
   });
 
   it("disable proof: non-af session crash on real SQLite marks failed and creates run_failed inbox item", () => {

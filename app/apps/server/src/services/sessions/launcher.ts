@@ -238,6 +238,7 @@ export class SessionLauncher {
     }
     const project = this.deps.projects.get(session.projectId);
     const runner = runnerForSession(this.deps, session.id);
+    const isAf = Boolean(session.af_run || session.afScope);
     const result = await runner.request(
       {
         name: "workspace.prepare",
@@ -249,6 +250,7 @@ export class SessionLauncher {
         baseRef: session.baseBranch ?? project.defaultBranch ?? undefined,
         setupCommands: [],
         seenSetups: seenSetups(project),
+        ...(isAf ? { runProjectSetup: false } : {}),
       },
       PREPARE_TIMEOUT_MS,
     );
@@ -262,7 +264,7 @@ export class SessionLauncher {
     }));
     return {
       session: updated,
-      setupNote: await settleSetup(this.gate(runner), updated, project, result),
+      setupNote: isAf ? null : await settleSetup(this.gate(runner), updated, project, result),
     };
   }
 
@@ -517,6 +519,7 @@ export class SessionLauncher {
     // local one is merely behind (§9); the pull request still targets the default branch.
     const fetch =
       req.fetch ?? (project.kind === "github" && req.mode === "worktree" && !req.baseRef);
+    const isAf = Boolean(session.af_run || session.afScope);
     try {
       const result = await runner.request(
         {
@@ -527,8 +530,9 @@ export class SessionLauncher {
           path,
           branch,
           baseRef,
-          setupCommands: req.setupCommands ?? [],
+          setupCommands: isAf ? [] : (req.setupCommands ?? []),
           seenSetups: seenSetups(project),
+          ...(isAf ? { runProjectSetup: false } : {}),
           ...(fetch ? { fetch: true } : {}),
           ...(fork?.restoreCheckpoint ? { restoreCheckpoint: fork.restoreCheckpoint } : {}),
         },
@@ -540,7 +544,7 @@ export class SessionLauncher {
         branch: result.branch,
         baseBranch: fork ? fork.baseBranch : (baseRef ?? null),
         fallback: null,
-        setupNote: await settleSetup(this.gate(runner), session, project, result),
+        setupNote: isAf ? null : await settleSetup(this.gate(runner), session, project, result),
       };
     } catch (error) {
       // A fork needs its own worktree (the source's code); it never falls back to the root.

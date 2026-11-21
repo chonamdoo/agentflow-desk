@@ -18,6 +18,7 @@ export interface GitOptions {
   okCodes?: number[];
   /** A brokered credential for this git process only (`./credentials`). */
   credential?: GitCredential;
+  sessionId?: string;
 }
 
 export interface GitResult {
@@ -68,7 +69,7 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise
       }),
       stdio: ["pipe", "pipe", "pipe"],
     });
-    logSpawn(child.pid, "git");
+    logSpawn(child.pid, "git", opts.sessionId);
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let timedOut = false;

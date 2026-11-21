@@ -23,6 +23,7 @@ export interface LaunchOptions {
   /** Default true. */
   headless?: boolean;
   log?: (message: string) => void;
+  sessionId?: string;
 }
 
 export interface LaunchedBrowser {
@@ -99,7 +100,11 @@ const CHROMIUM_ARGS = [
   `--force-device-scale-factor=${VIEWPORT_LIMITS.maxDeviceScaleFactor}`,
 ];
 
-async function launchTarget(target: Target, headless: boolean): Promise<LaunchedBrowser> {
+async function launchTarget(
+  target: Target,
+  headless: boolean,
+  sessionId?: string,
+): Promise<LaunchedBrowser> {
   const browser = await chromium.launch({
     ...(target.channel ? { channel: target.channel } : {}),
     ...(target.executablePath ? { executablePath: target.executablePath } : {}),
@@ -110,7 +115,7 @@ async function launchTarget(target: Target, headless: boolean): Promise<Launched
     args: [...CHROMIUM_ARGS],
   });
   const pid = await browserPid(browser);
-  if (pid) logSpawn(pid, target.label);
+  if (pid) logSpawn(pid, target.label, sessionId);
   return { browser, channel: target.label, pid };
 }
 
@@ -120,12 +125,13 @@ export function installChromium(log?: (message: string) => void): Promise<void> 
   const cli = join(dirname(require.resolve("playwright-core/package.json")), "cli.js");
   log?.("downloading Chromium (consented fallback)");
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       process.execPath,
       [cli, "install", "chromium"],
       { windowsHide: true, timeout: 10 * 60_000, env: ownNodeEnv() },
       (error) => (error ? reject(error) : resolve()),
     );
+    logSpawn(child.pid, process.execPath);
   });
 }
 
@@ -143,7 +149,7 @@ export async function launchChromium(opts: LaunchOptions = {}): Promise<Launched
 
   for (const target of targets) {
     try {
-      const launched = await launchTarget(target, headless);
+      const launched = await launchTarget(target, headless, opts.sessionId);
       opts.log?.(`browser: launched ${launched.channel} (pid ${launched.pid})`);
       return launched;
     } catch (error) {
@@ -153,7 +159,7 @@ export async function launchChromium(opts: LaunchOptions = {}): Promise<Launched
 
   if (opts.allowDownloadedChromium) {
     if (!existsSync(chromium.executablePath())) await installChromium(opts.log);
-    return launchTarget({ label: "chromium" }, headless);
+    return launchTarget({ label: "chromium" }, headless, opts.sessionId);
   }
   throw new CommandError(
     "browser_unavailable",

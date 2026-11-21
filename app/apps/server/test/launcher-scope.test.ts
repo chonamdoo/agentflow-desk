@@ -30,6 +30,9 @@ describe("SessionLauncher afScope and auxiliary process controls", () => {
       waitForConnection: async () => true,
       request: (async (command: RunnerCommandOf<RunnerCommandName>) => {
         calls.push(command);
+        if (command.name === "workspace.prepare") {
+          return { cwd: join(env.dir, "wt", "prepared"), branch: null, created: true, setup: [] };
+        }
         return { resumeToken: null };
       }) as RunnerPort["request"],
     } as unknown as RunnerPort;
@@ -164,6 +167,54 @@ describe("SessionLauncher afScope and auxiliary process controls", () => {
         }),
       ]),
     );
+  });
+
+  it("no aux process after exit: an af session's workspace prepare carries no setup scripts", async () => {
+    const af = env.addSession({
+      status: "starting",
+      projectId: env.githubProject.id,
+      afScope: { run: "r-prep", task: "t1", attempt: 1, statusFile: join(env.dir, "s.json") },
+    });
+    const regular = env.addSession({ status: "starting", projectId: env.githubProject.id });
+
+    for (const session of [af, regular]) {
+      await launcher.launch(session.id, {
+        workspace: { mode: "worktree", setupCommands: ["echo setup"] },
+      });
+    }
+
+    const prepares = calls.filter((c) => c.name === "workspace.prepare");
+    const forAf = prepares.find((c) => c.sessionId === af.id);
+    const forRegular = prepares.find((c) => c.sessionId === regular.id);
+    expect(forAf).toMatchObject({ setupCommands: [], runProjectSetup: false });
+    expect(forRegular).toMatchObject({ setupCommands: ["echo setup"] });
+    expect(forRegular).not.toHaveProperty("runProjectSetup");
+  });
+
+  it("no aux process after exit: an af session's restoreWorktree carries no setup scripts", async () => {
+    const af = env.addSession({
+      status: "stopped",
+      projectId: env.githubProject.id,
+      worktreePath: join(env.dir, "wt", "prepared-af"),
+      worktreeRemovedAt: new Date().toISOString(),
+      af_run: "r-restore",
+    });
+    const regular = env.addSession({
+      status: "stopped",
+      projectId: env.githubProject.id,
+      worktreePath: join(env.dir, "wt", "prepared-reg"),
+      worktreeRemovedAt: new Date().toISOString(),
+    });
+
+    await launcher.restoreWorktree(af);
+    await launcher.restoreWorktree(regular);
+
+    const prepares = calls.filter((c) => c.name === "workspace.prepare");
+    const forAf = prepares.find((c) => c.sessionId === af.id);
+    const forRegular = prepares.find((c) => c.sessionId === regular.id);
+    expect(forAf).toMatchObject({ setupCommands: [], runProjectSetup: false });
+    expect(forRegular).toMatchObject({ setupCommands: [] });
+    expect(forRegular).not.toHaveProperty("runProjectSetup");
   });
 
   it("non-af ECONNREFUSED still fails and creates run_failed inbox item", () => {
