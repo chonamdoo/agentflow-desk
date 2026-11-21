@@ -223,12 +223,12 @@ flowchart LR
 | `rust.unused_must_use` | `"deny"` | `Result` 반환값 미처리 | 점검 4·7 · 원칙 5 | **0건** (오탐 0) | **Phase 1 즉시** |
 | `clippy.dbg_macro` | `"deny"` | 디버그 출력 잔류 | 점검 6 | **0건** (기적용 유지) | Phase 1 (유지) |
 | `clippy.todo` / `clippy.unimplemented` | `"deny"` | 미완성 스텁 커밋 | 점검 1·4 | **0건** (`30f3ae00` 전수 0건 확인, 오탐 0) | **Phase 1 즉시** |
-| `clippy.panic` | `"deny"` (`allow-panic-in-tests = true`) | 비테스트 경로 `panic!` | 점검 4 · 원칙 5 | **비테스트 0건** (`revision_interleavings`는 `#[cfg(test)]` 하위라 면제, 오탐 0) | **Phase 1 즉시** |
-| `clippy.allow_attributes` | `"deny"` | 영구 방치되는 `#[allow(...)]` (대신 `#[expect(...)]` 강제) | 점검 5 · 주석 예외 3 | 기존 **`#[allow]` 73건** (오탐 0 — `#[expect]` 일괄 치환 시 유령 억제 자동 적발) | Phase 1(신규 diff 차단) → Phase 2(`deny`) |
-| `clippy.allow_attributes_without_reason` | `"deny"` | 사유 없는 `#[expect(lint)]` (반드시 `reason = "..."` 요구) | 주석 예외 3 | 기존 **73건 중 인라인 사유 없는 70건** (오탐 0) | Phase 1(신규 diff 차단) → Phase 2(`deny`) |
-| `clippy.undocumented_unsafe_blocks` | `"deny"` | `// SAFETY:` 불변식 증명이 빠진 `unsafe` 블록 | 점검 8 · 주석 예외 2 | **4건** (`landlock.rs:760,766`, `supervise.rs:215,706`) + 간격 불일치 1건(`:2912`). 오탐 0 | Phase 2 소각 즉시 `deny` |
-| `clippy.unwrap_used` | `"deny"` (`allow-unwrap-in-tests = true`) | 비테스트 프로덕션 `.unwrap()` 패닉 | 점검 4 · 원칙 5 | **비테스트 단 3건** (`start.rs:1790`, `supervise.rs:2565, 2600`). 오탐 0 | Phase 2(3건 수정 즉시 `deny`) |
-| `clippy.fn_params_excessive_bools` | `"deny"` (`max-fn-params-bools = 3`) | 위치 기반 `bool` 플래그 조합 폭발 | 점검 2 · 원칙 6 | **비테스트 4건** (`reconcile.rs:3101, 3133`, `principal.rs:195`, `status.rs:395`). 오탐 낮음 | Phase 1(신규 차단) → Phase 2(`deny`) |
+| `clippy.panic` | Phase 1: `R-INV-5` 정적 게이트(`tools/lint-rust-invariants.py`) → Phase 2: `Cargo.toml` `"deny"` | 비테스트 경로 `panic!` | 점검 4 · 원칙 5 | 비테스트 0건이나 `origin/main`의 `crates/af-git/tests/{task_journal,task_launch}.rs`가 `panic!`을 사용해 `--all-targets`에서 걸리므로 Phase 1은 `R-INV-5`로 차단 (`allow-panic-in-tests` 7개 항목만 `clippy.toml` 적용) | **Phase 1(`R-INV-5`) → Phase 2(`Cargo.toml`)** |
+| `clippy.allow_attributes` | Phase 1: `R-INV-4` 신규 차단 → Phase 2: `"deny"` | 영구 방치되는 `#[allow(...)]` (대신 `#[expect(...)]` 강제) | 점검 5 · 주석 예외 3 | 기존 **`#[allow]` 73건** (오탐 0 — `#[expect]` 일괄 치환 시 유령 억제 자동 적발) | Phase 1(신규 diff 차단) → Phase 2(`deny`) |
+| `clippy.allow_attributes_without_reason` | Phase 1: `R-INV-4` (`#[expect]` 사유 공백 금지) → Phase 2: `"deny"` | 사유 없는 `#[expect(lint)]` (반드시 `reason = "..."` 요구) | 주석 예외 3 | 기존 **73건 중 인라인 사유 없는 70건** (오탐 0) | Phase 1(신규 diff 차단) → Phase 2(`deny`) |
+| `clippy.undocumented_unsafe_blocks` | Phase 1: `R-INV-5` (`// SAFETY:` 검증) → Phase 2: `"deny"` | `// SAFETY:` 불변식 증명이 빠진 `unsafe` 블록 | 점검 8 · 주석 예외 2 | **4건** (`landlock.rs:760,766`, `supervise.rs:215,706`) + 간격 불일치 1건(`:2912`). 오탐 0 | Phase 1(diff/신규 차단) → Phase 2(`deny`) |
+| `clippy.unwrap_used` | Phase 1: `R-INV-5` 신규 차단 → Phase 2: `"deny"` (`allow-unwrap-in-tests = true`) | 비테스트 프로덕션 `.unwrap()` 패닉 | 점검 4 · 원칙 5 | **비테스트 단 3건** (`start.rs:1790`, `supervise.rs:2565, 2600`). 오탐 0 | Phase 1(`R-INV-5`) → Phase 2(3건 수정 즉시 `deny`) |
+| `clippy.fn_params_excessive_bools` | `clippy.toml` `max-fn-params-bools = 3` → Phase 2: `"deny"` | 위치 기반 `bool` 플래그 조합 폭발 | 점검 2 · 원칙 6 | **비테스트 4건** (`reconcile.rs:3101, 3133`, `principal.rs:195`, `status.rs:395`). 오탐 낮음 | Phase 1(임계값 구성) → Phase 2(`deny`) |
 | `clippy.too_many_arguments` | `"warn"` + `-D warnings` (`too-many-arguments-threshold = 7`) | 8개 이상 인자 나열 | 점검 2 · 원칙 4 | **28건** (기존 30건 `allow`로 은폐 중). 신규 함수 억제 금지 래칫과 결합 | Phase 1(신규 억제 금지) → Phase 2 감축 |
 | `clippy.too_many_lines` | `"warn"` (`too-many-lines-threshold = 100`) | 100줄 초과 거대 함수 및 SLAP 혼재 | 점검 3 · 원칙 2·4 | **122건** (`>200`줄 32건). 기존 함수 리팩터 강제 시 작업 범위 위반이므로 diff/baseline 래칫 적용 | Phase 1(신규 함수 `<=100`줄) → Phase 2 |
 | `clippy.cognitive_complexity` | `"warn"` (`cognitive-complexity-threshold = 25`) | 깊은 분기·루프 중첩 (`depth >= 6` 75건) | 점검 2 · 원칙 2 | 정적 중첩 `>=6` **75건** (정확 수치는 `cargo clippy` 확인 후 baseline 고정) | Phase 2 baseline 래칫 |
@@ -238,13 +238,12 @@ flowchart LR
 | `clippy.cast_lossless` / `cast_possible_truncation` / `cast_sign_loss` | `"warn"` | 무검증 `as` 수치 캐스트 (`meta.pid as i32` 등) | 점검 4·8 · 원칙 6 | prod 수치 `as` **196건**. `try_from` 전환 대상 | Phase 2 크레이트별 래칫 |
 | `clippy.disallowed_methods` (`clippy.toml`) | `"deny"` (보안 경계 모듈 적용) | `std::fs::File::open`/`create`, `OpenOptions::open` 직접 호출로 `O_CLOEXEC`/`O_NOFOLLOW`/권한 누락 | 점검 8 · §1.C 패턴 3·4 | 신규 코드 오탐 0 (`store`/`control`/`scope`/`cgroup`에서는 검증된 dirfd 헬퍼만 사용하도록 유도) | Phase 2 |
 
-권장 `clippy.toml` 초안:
+적용된 `clippy.toml` (`agentflow-core#172`, Rust `1.97.0`은 `allow-wildcard-imports-in-tests` 키를 거부하므로 제외):
 
 ```toml
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
-allow-wildcard-imports-in-tests = true
 too-many-arguments-threshold = 7
 too-many-lines-threshold = 100
 cognitive-complexity-threshold = 25
@@ -255,11 +254,11 @@ max-fn-params-bools = 3
 
 표준 Clippy만으로는 §1.C에서 실측된 **커널 FD 누수·파서 차분·장애점 삼킴**을 잡을 수 없으므로, 외부 의존성 없는 Python 표준 라이브러리 스크립트로 아래 5개 규칙(`R-INV-1..5`)을 `tools/local-ci.sh` 최상단에서 강제한다.
 
-1. **`R-INV-1` (`require-oflags-cloexec`)**: `rustix::fs::open` / `openat` 호출 및 `OFlags` 상수 정의에서 열기 모드(`RDONLY | WRONLY | RDWR | DIRECTORY | CREATE`)가 쓰일 때 동일 식/상수에 `OFlags::CLOEXEC`가 없으면 실패한다(기존 8개 `DIR_FLAGS` 상수는 수정 전까지 baseline 고정, 신규 위반 0건 강제).
-2. **`R-INV-2` (`ban-critical-let-underscore`)**: `let _ = <expr>` 또는 `<expr>.ok();`의 대상이 `seams::fault*`, `fsync`, `sync_all`, `write_*_atomic*`, `kill_scope`, `reconcile_one_run*`, `lock_timeout`, `confirm_durable`이면 즉시 실패한다. 또한 비-Linux 미사용 인자 회피용 `let _ = (a, b);` 패턴을 금지한다(`_param` 접두사 또는 플랫폼 모듈 분리 강제).
+1. **`R-INV-1` (`require-oflags-cloexec`)**: `rustix::fs::open` / `openat` 호출, `libc::O_*` 플래그, 및 `OFlags` 상수 정의에서 열기 모드(`RDONLY | WRONLY | RDWR | DIRECTORY | CREATE | PATH`)가 쓰일 때 동일 식/상수에 `OFlags::CLOEXEC`(`O_CLOEXEC`)가 없으면 실패한다.
+2. **`R-INV-2` (`ban-critical-let-underscore`)**: `let _ = <expr>`, `_ = <expr>` 또는 `<expr>.ok();` / `fsync*` / `sync_all*` discard 대상이 `seams::fault*`, `fsync`, `sync_all`, `write_*_atomic*`, `kill_scope`, `reconcile_one_run*`, `lock_timeout`, `confirm_durable`이면 즉시 실패한다. 또한 비-Linux 미사용 인자 회피용 `let _ = (a, b);` 패턴을 금지한다(`_param` 접두사 또는 플랫폼 모듈 분리 강제).
 3. **`R-INV-3` (`single-proc-parser-ssot`)**: `/proc/locks`, `/proc/self/mountinfo`, `/proc/self/cgroup`, `/proc/<pid>/stat`, `/proc/sys/kernel/random/boot_id` 문자열 리터럴을 지정된 단일 정규 파서 모듈 외의 신규 파일에서 직접 여는 것을 차단하여 §1.C 파서 차분 재발을 원천 봉쇄한다.
-4. **`R-INV-4` (`no-new-allow-or-dead-code-suppression`)**: diff 또는 baseline 대비 `#[allow(...)]` 신규 추가를 0건으로 차단하고, `dead_code` 억제는 `#[expect]`로도 원칙 금지한다(플랫폼 차이는 정확한 `#[cfg(target_os = "linux")]`로만 분기).
-5. **`R-INV-5` (`max-nesting-and-fn-ratchet`)**: 신규/수정 Rust 함수의 최대 중괄호 중첩 깊이 `> 5` 및 프로덕션 함수 코드 줄 수 `> 100` 신규 유입을 baseline 대비 래칫으로 차단한다.
+4. **`R-INV-4` (`no-new-allow-or-dead-code-suppression`)**: `#[allow(...)]` 및 안전·정확성/린트 그룹(`unused`, `warnings`, `clippy::all`, `clippy::correctness`, `clippy::suspicious`, `clippy::restriction`, `dead_code`, `clippy::unwrap_used` 등) 억제, 그리고 공백/빈 `reason = "..."`을 diff 기준으로 차단한다(플랫폼 차이는 정확한 `#[cfg(target_os = "linux")]`로만 분기).
+5. **`R-INV-5` (`no-prod-unwrap-panic-or-bad-safety`)**: Phase 1에서는 `#[cfg(test)]` / `#[test]` / `#[*::test]`(구조체/열거형/매치 암 비누출 경계 추적 포함) 밖 프로덕션 코드의 `.unwrap()`, `panic!()`, `// SAFETY:` 미기재·인라인 혼재·`>1`빈줄 이격 `unsafe {` / `unsafe impl`을 diff 기준으로 차단한다. (함수 100줄·중첩 > 5 래칫은 Phase 2에서 추가한다.)
 
 #### 2.1.3 `no-comments` 게이트 (`tools/lint-no-comments.py`) 및 `crates/af-boundary/src/comment.rs` 정합화
 
@@ -354,14 +353,14 @@ max-fn-params-bools = 3
 
 ADR-0001 기본 점검 기준 6번(*"요청받지 않은 주변 코드 정리나 리팩터링을 섞지 않았는가"*)과 `AGENTS.md` 규칙 2번(*"하위 이슈 하나 = 패키지 하나 = 브랜치 하나 = PR 하나"*)을 엄격히 지키기 위해, 기존 코드 대규모 일괄 수정 없이 **신규 유입 즉시 차단(Diff Gate) → 수치 고정(Ratchet) → 소단위 이슈 소각** 3단계로 도입한다.
 
-#### Phase 1: M0 종료 직후 즉시 활성화 (기존 프로덕션 로직 변경 0줄)
-- **적용 대상**: `agentFlow` (`Cargo.toml`, `clippy.toml`, `tools/local-ci.sh`, `tools/lint-*.py`, `tests/test_lint_gates.py`).
+#### Phase 1: M0 종료 직후 즉시 활성화 (`agentflow-core#172`, 기존 프로덕션 로직 변경 0줄)
+- **적용 대상**: `agentFlow` (`Cargo.toml`, `clippy.toml`, `tools/local-ci.sh`, `tools/lint-diff.sh`, `tools/lint_diff_lib.py`, `tools/lint-no-comments.py`, `tools/lint-rust-invariants.py`, `tools/lint_rust_lex.py`, `tools/lint-python-guards.py`, `tests/test_lint_gates.py`).
 - **즉시 `deny` 전환 린트 (기존 위반 0건 실측 완료)**:
-  - Rust: `unsafe_op_in_unsafe_fn`, `unfulfilled_lint_expectations`, `unused_must_use`, `dbg_macro`, `todo`, `unimplemented`, `panic` (`allow-panic-in-tests = true`).
-  - Python: `PY-GUARD-1` (`tests/afdesk/` 내 `skip`/`xfail` = 0 강제, 레거시 `tests/` 현재치 상한 동결), `E722`(bare `except` = 0).
-- **Diff / Baseline Ratchet 즉시 활성화 (`tools/lint-baseline.json` 기록)**:
-  - `tools/lint-no-comments.py --diff <merge-base>..HEAD`: 신규/수정 줄에서 섹션 배너, 비공개 `///`, 산문 제약 주석, 우회 변명 즉시 차단(기존 3,372줄 `//` 주석은 건드리지 않음).
-  - `tools/lint-rust-invariants.py --baseline tools/lint-baseline.json`: 신규 `#[allow]` 추가 **0건**, 위험 함수 `let _ =` 신규 추가 **0건**, `OFlags::CLOEXEC` 누락 신규 추가 **0건**, `/proc` 파서 신규 파일 분산 **0건** 강제.
+  - Rust (`Cargo.toml`): `unsafe_op_in_unsafe_fn`, `unfulfilled_lint_expectations`, `unused_must_use`, `dbg_macro`, `todo`, `unimplemented`. (`panic!`은 `origin/main` `af-git/tests` 호환을 위해 Phase 1에서 `R-INV-5` 정적 게이트로 집행한다.)
+  - Python (`lint-python-guards.py`): `PY-GUARD-1` (`tests/afdesk/` 내 `skip`/`xfail` = 0 강제), `PY-GUARD-2` (`--diff`/`--staged` 시 변경 줄 + 변조 바인딩 범위로 한정해 기존 부채 `test_reconcile.py:1707` 오탐 없이 신규 P6 직접 변조 즉시 차단), `PY-GUARD-3` (무사유 `noqa`/`type: ignore`/`pragma` 및 무음 `except Exception` 차단).
+- **Diff 게이트 즉시 활성화 (`sh tools/lint-diff.sh origin/main...HEAD` / `sh tools/local-ci.sh lint-static`)**:
+  - `tools/lint-no-comments.py`: `--diff <merge-base>..HEAD` (기본값 `origin/main...HEAD`) 및 `--staged` 지원 — 신규/수정 줄에서 섹션 배너, 비공개 `///`, 산문 제약 주석, `biome-ignore` non-style/complexity·공백 사유·우회 변명 즉시 차단(기존 3,372줄 `//` 주석은 건드리지 않음).
+  - `tools/lint-rust-invariants.py`: 신규 추가 줄/블록 기준으로 `[R-INV-1..5]`(`OFlags::CLOEXEC`, 위험 discard `let _ =` / `_ =`, `/proc` 파서 SSOT, 금지 억제·공백 `reason`, 비테스트 `.unwrap()`/`panic!()`/`SAFETY:`) 즉시 차단. (`lint-baseline.json` 전체 파일 래칫과 Phase 2 잔여 항목(`NamedExpr`/컴프리헨션 `P6`, `(( ))`/`cat<<EOF`, `panic!{}`/`Option::unwrap`)은 Phase 2에서 추가한다.)
 
 #### Phase 2: 실측 부채의 패키지/이슈 단위 Ratchet 소각
 `tools/lint-baseline.json`에 파일·규칙별 상한선(`max_count`)을 기록하고, **현재 건수가 기준선보다 줄어들면 기준선을 하향 갱신하되 단 1건이라도 증가하면 `local-ci.sh`가 즉시 실패**한다. 소각은 아래 우선순위의 독립 소형 이슈로 분리한다:
