@@ -1765,7 +1765,35 @@ pub(crate) fn has_residual_verify_or_cache(
 /// Drive aborted-run convergence (`reconcile_one_run`): retries up to 60s when
 /// `LockHolderPending` (CONTRACTS.md §4.5, §12), and strictly bounds non-lock
 /// retries to 10s (passing `non_lock_cap` into each non-lock attempt, #129 M8).
-fn drive_intent_takeover(leader: &Path, common: &Path, run: &str) -> LeafCleanupStatus {
+#[cfg(target_os = "linux")]
+fn is_live_non_stopped_abort_process(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(close) = stat.rfind(')') else {
+        return false;
+    };
+    let state = stat[close + 1..].trim_start().as_bytes().first().copied();
+    if matches!(state, None | Some(b'Z' | b'X' | b'x' | b'T' | b't')) {
+        return false;
+    }
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    cmdline.split(|&b| b == 0).any(|arg| arg == b"abort")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_live_non_stopped_abort_process(_pid: u32) -> bool {
+    false
+}
+
+fn drive_intent_takeover(
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    yield_for_live_abort: bool,
+) -> LeafCleanupStatus {
     if af_sandbox::interrupted() {
         return LeafCleanupStatus {
             emptied: false,
@@ -1773,7 +1801,21 @@ fn drive_intent_takeover(leader: &Path, common: &Path, run: &str) -> LeafCleanup
         };
     }
     let lock_cap = Instant::now() + SUP_RECONCILE_CAP;
-    let non_lock_cap = Instant::now() + Duration::from_secs(10);
+    if yield_for_live_abort
+        && let Ok(Some(intent)) = read_abort_intent(common, run)
+        && intent.by.as_deref() != Some("worker")
+        && let Some(ab_pid) = intent.pid
+        && ab_pid != std::process::id()
+    {
+        let yield_dl = lock_cap.min(Instant::now() + Duration::from_secs(2));
+        while Instant::now() < yield_dl
+            && !af_sandbox::interrupted()
+            && is_live_non_stopped_abort_process(ab_pid)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let non_lock_cap = lock_cap.min(Instant::now() + Duration::from_secs(10));
     let mut saw_non_lock = false;
     loop {
         let attempt_dl = if saw_non_lock {
@@ -2693,7 +2735,12 @@ fn execute_gated(
                     req.run,
                     Instant::now() + KILL_TIMEOUT,
                 );
-                return Ok(drive_intent_takeover(&repo.leader, &repo.common, req.run));
+                return Ok(drive_intent_takeover(
+                    &repo.leader,
+                    &repo.common,
+                    req.run,
+                    true,
+                ));
             }
 
             // Normal (no-intent) cleanup path (§4.5).
@@ -2738,7 +2785,12 @@ fn execute_gated(
                     req.run,
                     Instant::now() + KILL_TIMEOUT,
                 );
-                return Ok(drive_intent_takeover(&repo.leader, &repo.common, req.run));
+                return Ok(drive_intent_takeover(
+                    &repo.leader,
+                    &repo.common,
+                    req.run,
+                    true,
+                ));
             }
 
             // Verify receipt ownership under `run.lock` (both supervisor stamp AND child stamp!).
@@ -2956,7 +3008,7 @@ fn execute_gated(
                 // CONTRACTS.md §5.1 step 6: if Step 6 saw `abort.intent`, this process
                 // drives full convergence takeover cleanly (regardless of `sup_watch`!).
                 if intent_seen_step6.load(Ordering::Acquire) {
-                    let _ = drive_intent_takeover(&repo.leader, &repo.common, req.run);
+                    let _ = drive_intent_takeover(&repo.leader, &repo.common, req.run, false);
                 }
                 return Err((
                     format!("run_not_live: run {} became non-live before admit", req.run),
@@ -3838,7 +3890,7 @@ impl ControlLeafGuard {
             && self.takeover_on_drop.load(Ordering::Acquire)
             && !principal::is_in_scope(Some(&self.common), Some(&self.run))
         {
-            let _ = drive_intent_takeover(&self.leader, &self.common, &self.run);
+            let _ = drive_intent_takeover(&self.leader, &self.common, &self.run, false);
         }
     }
 
@@ -4146,7 +4198,7 @@ pub fn execute_in_run_leaf(
                     flag.store(true, Ordering::Release);
                 }
             } else if !principal::is_in_scope(Some(common), Some(run)) {
-                let _ = drive_intent_takeover(leader, common, run);
+                let _ = drive_intent_takeover(leader, common, run, false);
             }
             return refused_clean(
                 format!("run_not_live: run {run} has pending abort intent"),
@@ -4594,7 +4646,7 @@ pub fn execute_in_run_leaf(
                 flag.store(true, Ordering::Release);
             }
         } else if !principal::is_in_scope(Some(common), Some(run)) {
-            let _ = drive_intent_takeover(leader, common, run);
+            let _ = drive_intent_takeover(leader, common, run, false);
         }
     }
 

@@ -1129,11 +1129,23 @@ fn sweep_common_agent_flow_stale_owners(common: &Path) {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 pub fn cleanup_stale_files_in_run_dir(
     common: &Path,
     rid: &str,
     timer_cap: Duration,
     stop_active_timer: bool,
+    done_out: &mut Vec<String>,
+) -> Result<(), String> {
+    cleanup_stale_files_in_run_dir_inner(common, rid, timer_cap, stop_active_timer, false, done_out)
+}
+
+fn cleanup_stale_files_in_run_dir_inner(
+    common: &Path,
+    rid: &str,
+    timer_cap: Duration,
+    stop_active_timer: bool,
+    self_holds_guard_lock: bool,
     done_out: &mut Vec<String>,
 ) -> Result<(), String> {
     let dir_fd = match open_run_dirfd_nofollow(common, rid) {
@@ -1165,6 +1177,8 @@ pub fn cleanup_stale_files_in_run_dir(
     drop(dir);
 
     let mut removed_any = cleanup_owner_files_in_dirfd(&dir_fd, &names, &mut first_err);
+    let mut guard_pid_held_by_other = false;
+    let mut has_timer_unit = false;
     for name in names {
         if name.starts_with("abort.intent.") && name.ends_with(".tmp") {
             if intent_tmp_owner_dead(&name) {
@@ -1189,6 +1203,11 @@ pub fn cleanup_stale_files_in_run_dir(
             continue;
         }
         if name == "guard.pid" {
+            if self_holds_guard_lock {
+                // The running guard itself holds `guard.lock` and unlinks `guard.pid` + stops
+                // `timer.unit` upon exiting after convergence.
+                continue;
+            }
             // Hold `guard.lock` via `try_lock()` BEFORE unlinking `guard.pid` so a newly-starting
             // guard's `guard.pid` can NEVER be deleted out from under it (#184 B7)!
             match openat(
@@ -1208,6 +1227,8 @@ pub fn cleanup_stale_files_in_run_dir(
                             }
                         }
                         drop(lfile);
+                    } else {
+                        guard_pid_held_by_other = true;
                     }
                 }
                 Err(rustix::io::Errno::NOENT) => {
@@ -1225,66 +1246,101 @@ pub fn cleanup_stale_files_in_run_dir(
                                     }
                                 }
                                 drop(lfile);
+                            } else {
+                                guard_pid_held_by_other = true;
                             }
                         }
                         Err(e) => {
+                            guard_pid_held_by_other = true;
                             first_err.get_or_insert_with(|| format!("open guard.lock: {e}"));
                         }
                     }
                 }
                 Err(e) => {
+                    guard_pid_held_by_other = true;
                     first_err.get_or_insert_with(|| format!("open guard.lock: {e}"));
                 }
             }
             continue;
         }
         if name == "timer.unit" {
-            let timer_dl = Instant::now() + timer_cap;
-            let _rearm_lock = match acquire_rearm_lock_in_dirfd(&dir_fd, timer_dl) {
-                Ok(l) => l,
-                Err(e) => {
-                    first_err.get_or_insert(e);
-                    continue;
-                }
-            };
-            let rem_stop = timer_dl.saturating_duration_since(Instant::now());
-            let stop_ok = if stop_active_timer {
-                stop_os_timer_in_dirfd(&dir_fd, rid, rem_stop)
+            // Defer `timer.unit` handling until after the full directory scan so `readdir`
+            // entry order never races against `guard.pid` / `guard.lock` inspection.
+            has_timer_unit = true;
+        }
+    }
+
+    if !guard_pid_held_by_other
+        && has_timer_unit
+        && !self_holds_guard_lock
+        && let Ok(lfd) = openat(
+            &dir_fd,
+            "guard.lock",
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        && File::from(lfd).try_lock().is_err()
+    {
+        guard_pid_held_by_other = true;
+    }
+
+    if guard_pid_held_by_other {
+        // Another guard holds `guard.lock` (so `guard.pid` was retained): do NOT stop or unlink
+        // `timer.unit` while that guard is active, and record why so cleanup isn't falsely
+        // treated as timer-safe/converged if that guard later crashes.
+        first_err.get_or_insert_with(|| {
+            if has_timer_unit {
+                "guard_lock_held_timer_retained".to_owned()
             } else {
-                true
-            };
-            let rem_state = timer_dl.saturating_duration_since(Instant::now());
-            match timer_unit_state_bounded_in_dirfd(&dir_fd, Some(rid), rem_state) {
-                TimerUnitState::Inactive => {
-                    match unlinkat(&dir_fd, "timer.unit", AtFlags::empty()) {
-                        Ok(()) => removed_any = true,
-                        Err(rustix::io::Errno::NOENT) => {}
-                        Err(e) => {
-                            first_err.get_or_insert_with(|| format!("unlink timer.unit: {e}"));
+                "guard_lock_held".to_owned()
+            }
+        });
+    } else if has_timer_unit && !self_holds_guard_lock {
+        let timer_dl = Instant::now() + timer_cap;
+        match acquire_rearm_lock_in_dirfd(&dir_fd, timer_dl) {
+            Ok(_rearm_lock) => {
+                let rem_stop = timer_dl.saturating_duration_since(Instant::now());
+                let stop_ok = if stop_active_timer {
+                    stop_os_timer_in_dirfd(&dir_fd, rid, rem_stop)
+                } else {
+                    true
+                };
+                let rem_state = timer_dl.saturating_duration_since(Instant::now());
+                match timer_unit_state_bounded_in_dirfd(&dir_fd, Some(rid), rem_state) {
+                    TimerUnitState::Inactive => {
+                        match unlinkat(&dir_fd, "timer.unit", AtFlags::empty()) {
+                            Ok(()) => removed_any = true,
+                            Err(rustix::io::Errno::NOENT) => {}
+                            Err(e) => {
+                                first_err.get_or_insert_with(|| format!("unlink timer.unit: {e}"));
+                            }
                         }
                     }
-                }
-                TimerUnitState::Indeterminate => {
-                    first_err.get_or_insert_with(|| {
-                        if !stop_ok {
-                            "timer_stop_failed".to_owned()
-                        } else {
-                            "timer_state_indeterminate".to_owned()
-                        }
-                    });
-                }
-                TimerUnitState::Active => {
-                    if stop_active_timer {
+                    TimerUnitState::Indeterminate => {
                         first_err.get_or_insert_with(|| {
                             if !stop_ok {
                                 "timer_stop_failed".to_owned()
                             } else {
-                                "timer_still_active".to_owned()
+                                "timer_state_indeterminate".to_owned()
                             }
                         });
                     }
+                    TimerUnitState::Active => {
+                        if stop_active_timer {
+                            first_err.get_or_insert_with(|| {
+                                if !stop_ok {
+                                    "timer_stop_failed".to_owned()
+                                } else {
+                                    "timer_still_active".to_owned()
+                                }
+                            });
+                        }
+                    }
+                    TimerUnitState::Absent => {}
                 }
-                TimerUnitState::Absent => {}
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
             }
         }
     }
@@ -1793,6 +1849,95 @@ pub fn evict_invalid_guard_if_present(common: &Path, run: &str, deadline: Instan
     killed
 }
 
+/// Keep only `guard.*` fault injections when spawning `--internal-run-guard`, stripping
+/// `reconcile.*` / `abort.*` / etc. so foreground fault tests do not kill the recovery guard.
+#[cfg(any(feature = "test-seams", test))]
+fn filter_guard_fault_env(spec: &str) -> Option<String> {
+    let kept: Vec<&str> = spec
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && entry.starts_with("guard."))
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(","))
+    }
+}
+
+/// True when `pending` entry is solely Step 8 reporting `guard.lock` held by a live guard.
+pub(crate) fn is_guard_lock_held_stale_pending(v: &Value) -> bool {
+    v.get("what").and_then(Value::as_str) == Some("stale_files")
+        && matches!(
+            v.get("why").and_then(Value::as_str),
+            Some("guard_lock_held" | "guard_lock_held_timer_retained")
+        )
+}
+
+/// Cleanup recovery actors (`timer.unit` + live guard) ONLY when all non-guard-lock items are
+/// already clean; otherwise leave `guard` and `timer` armed so background recovery finishes.
+pub(crate) fn cleanup_converged_abort_actors_if_ready(
+    common: &Path,
+    run: &str,
+    dl: Instant,
+    all_pending: &mut Vec<Value>,
+) {
+    let non_guard_pending = all_pending
+        .iter()
+        .any(|v| !is_guard_lock_held_stale_pending(v));
+    if non_guard_pending {
+        return;
+    }
+    all_pending.clear();
+    for (what, why) in cleanup_recovery_actors_on_converged_abort(common, run, dl) {
+        all_pending.push(json!({"what": what, "why": why}));
+    }
+}
+
+/// Variant for converged `af abort`: preserves another active non-stopped spawner's guard
+/// (`CONTRACTS.md §6.6`) while briefly awaiting that concurrent spawner's own finish/cleanup
+/// before reporting `guard_cleanup_pending` (`rc=4`).
+pub(crate) fn cleanup_converged_abort_actors_for_abort(
+    common: &Path,
+    run: &str,
+    dl: Instant,
+    all_pending: &mut Vec<Value>,
+) {
+    cleanup_converged_abort_actors_if_ready(common, run, dl, all_pending);
+    if all_pending.is_empty() {
+        return;
+    }
+    let wait_dl = dl.min(Instant::now() + Duration::from_secs(5));
+    while Instant::now() < wait_dl
+        && all_pending.iter().all(|v| {
+            matches!(
+                v.get("what").and_then(Value::as_str),
+                Some("timer" | "guard")
+            )
+        })
+        && all_pending
+            .iter()
+            .any(|v| v.get("what").and_then(Value::as_str) == Some("guard"))
+    {
+        let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
+            break;
+        };
+        let active_other = guard_owned_by_other_active_spawner(&dir_fd);
+        drop(dir_fd);
+        if active_other {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let rem_actors = cleanup_recovery_actors_on_converged_abort(common, run, dl);
+        all_pending.clear();
+        for (what, why) in rem_actors {
+            all_pending.push(json!({"what": what, "why": why}));
+        }
+        if !active_other {
+            break;
+        }
+    }
+}
+
 /// Ensure a valid detached run guard daemon is running for `run` (CONTRACTS.md §6.6),
 /// strictly bounded by `deadline`.
 pub fn ensure_run_guard(
@@ -1877,6 +2022,17 @@ pub fn ensure_run_guard(
     {
         cmd.env("AGENT_FLOW_STATE_ROOT", sr);
     }
+    #[cfg(feature = "test-seams")]
+    if let Ok(raw) = std::env::var("AF_TEST_FAULT") {
+        match filter_guard_fault_env(&raw) {
+            Some(filtered) => {
+                cmd.env("AF_TEST_FAULT", filtered);
+            }
+            None => {
+                cmd.env_remove("AF_TEST_FAULT");
+            }
+        }
+    }
     if af_sandbox::spawn_detached(&mut cmd).is_err() {
         return false;
     }
@@ -1890,16 +2046,51 @@ pub fn ensure_run_guard(
     run_guard_is_valid(&run_dir)
 }
 
-/// Called by `af abort` ONLY right before returning converged `Ok(..., 0)`:
+fn spawner_actively_running(meta: &RunGuardPidMeta) -> bool {
+    let Some(spid) = meta
+        .spawner_pid
+        .filter(|&p| p > 0 && p != std::process::id())
+    else {
+        return false;
+    };
+    if crate::control::pid_is_stopped(spid) {
+        return false;
+    }
+    match meta.spawner_start_time.filter(|&st| st > 0) {
+        Some(st) => af_sandbox::still_running(spid, st),
+        None => false,
+    }
+}
+
+fn guard_owned_by_other_active_spawner(dir_fd: &rustix::fd::OwnedFd) -> bool {
+    if let Ok(bytes) = read_regular_in_dirfd(dir_fd, "guard.pid", 4096)
+        && let Ok(meta) = serde_json::from_slice::<RunGuardPidMeta>(&bytes)
+        && meta.start_time > 0
+        && !meta.boot_id.is_empty()
+        && meta.boot_id == current_boot_id()
+        && af_sandbox::still_running(meta.pid, meta.start_time)
+        && spawner_actively_running(&meta)
+    {
+        return true;
+    }
+    statat(dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_err()
+        && open_existing_run_guard_lock_in_dirfd(dir_fd)
+            .is_ok_and(|lock_file| lock_file.try_lock().is_err())
+}
+
+/// Called right before returning converged `Ok(..., 0)` from `af abort` or non-guard `reconcile`:
+/// - Protects a valid guard and its `timer.unit` while another active (non-dead, non-stopped)
+///   spawner is still running (`CONTRACTS.md §6.6` L527), while allowing self-spawned or
+///   dead/stopped-spawner guards to be cleaned up.
 /// - Stops the run's OS timer (unlinks `timer.unit` ONLY when confirmed stopped/inactive, #184 M14).
 /// - Verifies `guard.pid` matches the live FLOCK holder of `guard.lock` via `pidfd` before
 ///   terminating it cleanly, then acquires `guard.lock` `try_lock()` BEFORE unlinking `guard.pid`
 ///   (and NEVER unlinks `guard.lock` inode, #184 B7).
 ///
-/// Bounded by `dl` (`#51` B2, M1). Returns any cleanup items (`"timer"`, `"guard"`)
-/// that remain active/unconfirmed so `af abort` exits `4` with accurate
-/// `pending`/`recovery` instead of silently hiding leftover actors.
-pub fn cleanup_recovery_actors_on_converged_abort(
+/// Bounded by `dl` (`#51` B2, M1). Returns any cleanup items (`"timer"`, `"guard"`, `"stale_files"`)
+/// that remain active/unconfirmed so callers exit `4` with accurate `pending`/`recovery` instead of
+/// silently hiding leftover actors.
+pub(crate) fn cleanup_recovery_actors_on_converged_abort(
     common: &Path,
     run: &str,
     dl: Instant,
@@ -1908,6 +2099,17 @@ pub fn cleanup_recovery_actors_on_converged_abort(
     let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
         return left;
     };
+
+    // CONTRACTS.md §6.6 (L527): keep a valid guard and its timer untouched while a different active
+    // (non-dead, non-stopped) spawner is still running; allow self or dead/stopped spawner cleanup.
+    if guard_owned_by_other_active_spawner(&dir_fd) {
+        if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            left.push(("timer", "timer_stop_pending".to_owned()));
+        }
+        left.push(("guard", "guard_cleanup_pending".to_owned()));
+        return left;
+    }
+
     if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         let timer_dl = dl.min(Instant::now() + Duration::from_millis(500));
         if Instant::now() < timer_dl
@@ -1929,6 +2131,9 @@ pub fn cleanup_recovery_actors_on_converged_abort(
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut guard_killed = false;
+    let mut guard_unlinked = false;
     if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         let guard_dl = dl.min(Instant::now() + Duration::from_millis(600));
         if Instant::now() < guard_dl {
@@ -1966,7 +2171,10 @@ pub fn cleanup_recovery_actors_on_converged_abort(
                             rustix::event::PollFlags::IN,
                         )];
                         match rustix::event::poll(&mut fds, Some(&ts)) {
-                            Ok(n) if n > 0 => break,
+                            Ok(n) if n > 0 => {
+                                guard_killed = true;
+                                break;
+                            }
                             Ok(_) => {}
                             Err(rustix::io::Errno::INTR) => continue,
                             Err(_) => break,
@@ -1979,13 +2187,45 @@ pub fn cleanup_recovery_actors_on_converged_abort(
             {
                 let lock_dl = guard_dl.min(Instant::now() + Duration::from_millis(100));
                 let slice = lock_dl.saturating_duration_since(Instant::now());
-                if af_sandbox::flock_exclusive_slice(&lock_file, slice).unwrap_or(false) {
-                    let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+                if af_sandbox::flock_exclusive_slice(&lock_file, slice).unwrap_or(false)
+                    && unlinkat(&dir_fd, "guard.pid", AtFlags::empty()).is_ok()
+                {
+                    guard_unlinked = true;
                 }
             }
         }
         if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
             left.push(("guard", "guard_cleanup_pending".to_owned()));
+        } else if guard_killed || guard_unlinked {
+            // A killed or exiting guard may have held `run.lock` / `ledger.lock` mid-pass and left
+            // a dead `*.owner` sidecar behind; immediately sweep dead-owner files now that it exited.
+            let rem = dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200));
+            let mut stale_done = Vec::new();
+            let sweep_res = cleanup_stale_files_in_run_dir_inner(
+                common,
+                run,
+                rem,
+                false,
+                false,
+                &mut stale_done,
+            );
+            if matches!(
+                statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW),
+                Err(rustix::io::Errno::NOENT)
+            ) {
+                left.retain(|(w, _)| *w != "timer");
+            }
+            if let Err(e) = sweep_res
+                && !(left.iter().any(|(w, _)| *w == "timer")
+                    && matches!(
+                        e.as_str(),
+                        "timer_stop_failed" | "timer_state_indeterminate" | "timer_still_active"
+                    ))
+            {
+                left.push(("stale_files", e));
+            }
         }
     }
     left
@@ -2022,6 +2262,8 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
         start_time: my_start,
         since_boottime_ns: boottime_ns(),
         boot_id: current_boot_id(),
+        spawner_pid: spawner.map(|(pid, _)| pid),
+        spawner_start_time: spawner.and_then(|(_, st)| (st > 0).then_some(st)),
     };
     if let Ok(mut bytes) = serde_json::to_vec(&meta) {
         bytes.push(b'\n');
@@ -2032,14 +2274,28 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
     let started = Instant::now();
     let max_dl = started + GUARD_MAX_RUN;
 
+    let is_spawner_dead = || match spawner {
+        Some((spid, sstart)) if spid > 0 && sstart > 0 => !af_sandbox::still_running(spid, sstart),
+        Some((spid, _)) if spid > 0 => !pid_exists_fallback(spid),
+        _ => true,
+    };
+    let is_spawner_stopped = || match spawner {
+        Some((spid, _)) if spid > 0 => crate::control::pid_is_stopped(spid),
+        _ => false,
+    };
+
+    // Yield up to one guard tick (2s) before the first pass so a healthy live `af abort`
+    // spawner owns `run.lock`/`claim` cleanup and `reconcile.*` seams without contention,
+    // breaking immediately on spawner exit/death or SIGSTOP (CONTRACTS.md §0, §6.6).
+    if spawner.is_some() {
+        let grace_dl = max_dl.min(started + GUARD_TICK);
+        while Instant::now() < grace_dl && !is_spawner_dead() && !is_spawner_stopped() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     loop {
-        let spawner_dead = match spawner {
-            Some((spid, sstart)) if spid > 0 && sstart > 0 => {
-                !af_sandbox::still_running(spid, sstart)
-            }
-            Some((spid, _)) if spid > 0 => !pid_exists_fallback(spid),
-            _ => true,
-        };
+        let spawner_dead = is_spawner_dead();
 
         // CONTRACTS.md §12: 10s cap per guard pass (#185 m14).
         let pass_dl = max_dl.min(Instant::now() + GUARD_PASS_CAP);
@@ -2074,15 +2330,20 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
                     let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
                 }
             }
-            let _ = bump_rearm_counter_until(
-                &w.common,
-                run,
-                true,
-                Instant::now() + Duration::from_millis(200),
-            );
-            let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
-            drop(lock_file);
-            return Ok((line(&json!({"guard": "converged", "run": run})), 0));
+            if matches!(
+                statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW),
+                Err(rustix::io::Errno::NOENT)
+            ) {
+                let _ = bump_rearm_counter_until(
+                    &w.common,
+                    run,
+                    true,
+                    Instant::now() + Duration::from_millis(200),
+                );
+                let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+                drop(lock_file);
+                return Ok((line(&json!({"guard": "converged", "run": run})), 0));
+            }
         }
 
         if Instant::now() >= max_dl {
@@ -2098,18 +2359,11 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
             return Ok((line(&json!({"guard": "handed_to_timer", "run": run})), 0));
         }
 
-        // Sleep up to 2s between passes (waking early when spawner dies).
+        // Sleep up to 2s between passes while unconverged recovery retries (waking early when spawner dies).
         let sleep_end = max_dl.min(Instant::now() + GUARD_TICK);
         while Instant::now() < sleep_end {
-            if let Some((spid, sstart)) = spawner {
-                let now_dead = if sstart > 0 {
-                    !af_sandbox::still_running(spid, sstart)
-                } else {
-                    !pid_exists_fallback(spid)
-                };
-                if now_dead && !spawner_dead {
-                    break;
-                }
+            if !spawner_dead && is_spawner_dead() {
+                break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -2563,6 +2817,54 @@ pub(crate) fn reconcile_one_run(
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) -> &'static str {
+    reconcile_one_run_with_actor_cleanup(
+        leader,
+        common,
+        rid,
+        end_workers,
+        dl,
+        from_guard,
+        !from_guard,
+        done_out,
+        pending_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_one_run_no_actor_cleanup(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    end_workers: bool,
+    dl: Instant,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) -> &'static str {
+    reconcile_one_run_with_actor_cleanup(
+        leader,
+        common,
+        rid,
+        end_workers,
+        dl,
+        false,
+        false,
+        done_out,
+        pending_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_one_run_with_actor_cleanup(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    end_workers: bool,
+    dl: Instant,
+    from_guard: bool,
+    cleanup_actors: bool,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) -> &'static str {
     let run_dir = common.join("agent-flow").join("runs").join(rid);
 
     // Step 1: initial unlocked observation of ledger + abort.intent + aborted.json.
@@ -2710,14 +3012,17 @@ pub(crate) fn reconcile_one_run(
         if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
             push_pending_item(pending_out, "receipt", format!("{e}"));
         }
-        run_step8_stale(common, rid, dl, true, done_out, pending_out);
+        run_step8_stale_with_guard(common, rid, dl, true, from_guard, done_out, pending_out);
+        if cleanup_actors && !from_guard {
+            cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
+        }
         if pending_out.is_empty() {
             let _ = fs::remove_dir(&run_dir);
         }
         return "aborted";
     }
 
-    match initial_desired {
+    let final_desired = match initial_desired {
         "aborted" => {
             reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
             "aborted"
@@ -2752,19 +3057,29 @@ pub(crate) fn reconcile_one_run(
             } else if !run_dir.join("ledger.jsonl").exists() && !has_intent && !has_aborted_marker {
                 push_pending_item(pending_out, "ledger_unreadable", "missing_genesis");
             }
-            if let Err(se) = cleanup_stale_files_in_run_dir(
+            if let Err(se) = cleanup_stale_files_in_run_dir_inner(
                 common,
                 rid,
                 dl.saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(200)),
                 false,
+                from_guard,
                 done_out,
             ) {
                 push_pending_item(pending_out, "stale_files", se);
             }
             "unknown"
         }
+    };
+    if cleanup_actors
+        && !from_guard
+        && (final_desired == "aborted"
+            || (final_desired == "done"
+                && pending_out.iter().any(is_guard_lock_held_stale_pending)))
+    {
+        cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
     }
+    final_desired
 }
 
 /// Snapshot leaf names whose owners appear dead before lock acquisition (for `relock_recheck`).
@@ -2783,18 +3098,21 @@ fn snapshot_dead_leaves_ro(common: &Path, rid: &str) -> BTreeSet<String> {
 }
 
 /// Helper to run Step 8 (`stale_files`) on every exit path of `reconcile_aborted` (#185 m8).
-fn run_step8_stale(
+fn run_step8_stale_with_guard(
     common: &Path,
     rid: &str,
     dl: Instant,
     stop_timer: bool,
+    from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
     let timer_cap = dl
         .saturating_duration_since(Instant::now())
         .min(Duration::from_millis(250));
-    if let Err(e) = cleanup_stale_files_in_run_dir(common, rid, timer_cap, stop_timer, done_out) {
+    if let Err(e) = cleanup_stale_files_in_run_dir_inner(
+        common, rid, timer_cap, stop_timer, from_guard, done_out,
+    ) {
         push_pending_item(pending_out, "stale_files", e);
     }
 }
@@ -2834,6 +3152,39 @@ pub(crate) fn finish_aborted_post_lock(
     empty_ok: bool,
     allow_stop_timer: bool,
     run_step8: bool,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    finish_aborted_post_lock_with_guard(
+        leader,
+        common,
+        rid,
+        scope_lookup,
+        ledger_records,
+        dl,
+        can_run_steps_3_to_7,
+        empty_ok,
+        allow_stop_timer,
+        run_step8,
+        false,
+        done_out,
+        pending_out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_aborted_post_lock_with_guard(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    scope_lookup: &RunScopeLookup,
+    ledger_records: &[Record],
+    dl: Instant,
+    can_run_steps_3_to_7: bool,
+    empty_ok: bool,
+    allow_stop_timer: bool,
+    run_step8: bool,
+    from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
@@ -2932,7 +3283,15 @@ pub(crate) fn finish_aborted_post_lock(
     if run_step8 {
         let stop_timer =
             allow_stop_timer && pending_out.is_empty() && can_run_steps_3_to_7 && empty_ok;
-        run_step8_stale(common, rid, dl, stop_timer, done_out, pending_out);
+        run_step8_stale_with_guard(
+            common,
+            rid,
+            dl,
+            stop_timer,
+            from_guard,
+            done_out,
+            pending_out,
+        );
     }
 }
 
@@ -2989,7 +3348,7 @@ fn reconcile_aborted(
         Ok(d) => d,
         Err(e) => {
             push_pending_item(pending_out, "ledger_unreadable", format!("open_run:{e}"));
-            run_step8_stale(common, rid, dl, false, done_out, pending_out);
+            run_step8_stale_with_guard(common, rid, dl, false, from_guard, done_out, pending_out);
             return;
         }
     };
@@ -3013,12 +3372,12 @@ fn reconcile_aborted(
                 return;
             }
             push_pending_item(pending_out, "lock_holder", "run_lock_held");
-            run_step8_stale(common, rid, dl, false, done_out, pending_out);
+            run_step8_stale_with_guard(common, rid, dl, false, from_guard, done_out, pending_out);
             return;
         }
         Err(e) => {
             push_pending_item(pending_out, "lock_holder", format!("run_lock:{e}"));
-            run_step8_stale(common, rid, dl, false, done_out, pending_out);
+            run_step8_stale_with_guard(common, rid, dl, false, from_guard, done_out, pending_out);
             return;
         }
     };
@@ -3035,7 +3394,7 @@ fn reconcile_aborted(
                 "intent_durability",
                 format!("intent_check:{e}"),
             );
-            run_step8_stale(common, rid, dl, false, done_out, pending_out);
+            run_step8_stale_with_guard(common, rid, dl, false, from_guard, done_out, pending_out);
             return;
         }
     };
@@ -3048,7 +3407,7 @@ fn reconcile_aborted(
                 "ledger_unreadable",
                 format!("aborted_check:{e}"),
             );
-            run_step8_stale(common, rid, dl, false, done_out, pending_out);
+            run_step8_stale_with_guard(common, rid, dl, false, from_guard, done_out, pending_out);
             return;
         }
     };
@@ -3362,7 +3721,7 @@ fn reconcile_aborted(
     crate::managed::abort_stop_until(rid, managed_dl);
 
     let steps_3_to_7 = promoted_or_ended && empty_ok && budget_orphans_ok && !intent_still_pending;
-    finish_aborted_post_lock(
+    finish_aborted_post_lock_with_guard(
         leader,
         common,
         rid,
@@ -3373,6 +3732,7 @@ fn reconcile_aborted(
         empty_ok,
         true,
         true,
+        from_guard,
         done_out,
         pending_out,
     );
@@ -3747,8 +4107,15 @@ fn reconcile_done(
     // Stop active timer ONLY when converged AND `force_all` (so a plain `done` pass never stops
     // a timer armed by a concurrent `abort` that hasn't published `abort.intent` yet, #184 M16)!
     let stop_timer = pending_out.is_empty() && force_all;
-    run_step8_stale(common, rid, dl, stop_timer, done_out, pending_out);
-
+    run_step8_stale_with_guard(
+        common,
+        rid,
+        dl,
+        stop_timer,
+        from_guard,
+        done_out,
+        pending_out,
+    );
     "done"
 }
 
@@ -4832,5 +5199,325 @@ mod k5_reconcile_unit_tests {
         );
         drop(live_lock);
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timer_unit_preserved_when_guard_lock_is_held() {
+        let td =
+            std::env::temp_dir().join(format!("af-k5-timer-guard-test-{}", std::process::id()));
+        let run = "0192f3a4-5b6c-7001-8000-000000000087";
+        let run_dir = td.join("agent-flow").join("runs").join(run);
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let guard_lock = File::create(run_dir.join("guard.lock")).unwrap();
+        guard_lock.lock().unwrap();
+        fs::write(
+            run_dir.join("guard.pid"),
+            format!("{{\"pid\":{},\"start_time\":1}}\n", std::process::id()),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("timer.unit"),
+            format!("afdesk-reconcile-{run}\n"),
+        )
+        .unwrap();
+
+        // Non-guard cleanup while `guard.lock` is held MUST preserve `timer.unit` and `guard.pid`
+        // AND report why (`guard_lock_held_timer_retained`) instead of falsely converging.
+        let mut done = Vec::new();
+        let err =
+            cleanup_stale_files_in_run_dir(&td, run, Duration::from_millis(200), true, &mut done)
+                .unwrap_err();
+        assert_eq!(err, "guard_lock_held_timer_retained");
+        assert!(
+            run_dir.join("guard.pid").exists(),
+            "held guard.pid must remain"
+        );
+        assert!(
+            run_dir.join("timer.unit").exists(),
+            "timer.unit must remain while guard.lock is held"
+        );
+
+        // Self-guard pass (`self_holds_guard_lock = true`) leaves own `guard.pid` and `timer.unit`
+        // intact without reporting an error so `run_guard_main` can converge and stop the timer itself.
+        let mut guard_done = Vec::new();
+        cleanup_stale_files_in_run_dir_inner(
+            &td,
+            run,
+            Duration::from_millis(200),
+            true,
+            true,
+            &mut guard_done,
+        )
+        .unwrap();
+        assert!(run_dir.join("guard.pid").exists());
+        assert!(run_dir.join("timer.unit").exists());
+
+        // Starting-guard window: `guard.lock` held BEFORE `guard.pid` is written MUST STILL
+        // preserve `timer.unit` and report `guard_lock_held_timer_retained`.
+        fs::remove_file(run_dir.join("guard.pid")).unwrap();
+        let mut early_done = Vec::new();
+        let early_err = cleanup_stale_files_in_run_dir(
+            &td,
+            run,
+            Duration::from_millis(200),
+            true,
+            &mut early_done,
+        )
+        .unwrap_err();
+        assert_eq!(early_err, "guard_lock_held_timer_retained");
+        assert!(
+            run_dir.join("timer.unit").exists(),
+            "timer.unit must remain when guard.lock is held before guard.pid exists"
+        );
+        fs::write(
+            run_dir.join("guard.pid"),
+            format!("{{\"pid\":{},\"start_time\":1}}\n", std::process::id()),
+        )
+        .unwrap();
+
+        // Explicitly unlock before drop so a concurrent test thread mid-`fork()` before
+        // `O_CLOEXEC` finishes `execve()` cannot keep the `flock` file description locked.
+        guard_lock.unlock().unwrap();
+        drop(guard_lock);
+        let mut after_done = Vec::new();
+        let _ = cleanup_stale_files_in_run_dir(
+            &td,
+            run,
+            Duration::from_millis(200),
+            true,
+            &mut after_done,
+        );
+        assert!(
+            !run_dir.join("guard.pid").exists(),
+            "unheld guard.pid must be removed"
+        );
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn filter_guard_fault_env_keeps_only_guard_entries() {
+        assert_eq!(
+            filter_guard_fault_env("guard.started:hang"),
+            Some("guard.started:hang".to_owned())
+        );
+        assert_eq!(filter_guard_fault_env("reconcile.residue:kill"), None);
+        assert_eq!(
+            filter_guard_fault_env("reconcile.killed:kill,abort.frozen:fail"),
+            None
+        );
+        assert_eq!(filter_guard_fault_env(" ,  "), None);
+        assert_eq!(
+            filter_guard_fault_env(
+                "abort.intent_written:kill, guard.promoting:hang, reconcile.claim:kill, guard.started:kill"
+            ),
+            Some("guard.promoting:hang,guard.started:kill".to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn third_party_cleanup_preserves_active_spawner_guard_and_sweeps_owner_after_kill() {
+        struct TestGuard {
+            children: Vec<std::process::Child>,
+            root: std::path::PathBuf,
+        }
+        impl Drop for TestGuard {
+            fn drop(&mut self) {
+                for ch in &mut self.children {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        fn spawn_guard_holder(lock_path: &Path) -> std::process::Child {
+            let child = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(
+                    "import fcntl, sys, time\nf = open(sys.argv[1], 'a+')\nfcntl.flock(f.fileno(), fcntl.LOCK_EX)\ntime.sleep(20)\n",
+                )
+                .arg(lock_path)
+                .spawn()
+                .unwrap();
+            let wait_dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let probe = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(lock_path)
+                    .unwrap();
+                if probe.try_lock().is_err() {
+                    break;
+                }
+                drop(probe);
+                assert!(
+                    Instant::now() < wait_dl,
+                    "guard child failed to acquire guard.lock"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            child
+        }
+
+        let td =
+            std::env::temp_dir().join(format!("af-k5-spawner-protect-test-{}", std::process::id()));
+        let run = "0192f3a4-5b6c-7001-8000-000000000086";
+        let run_dir = td.join("agent-flow").join("runs").join(run);
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&run_dir).unwrap();
+        let mut cleanup = TestGuard {
+            children: Vec::new(),
+            root: td.clone(),
+        };
+
+        let spawner_child = std::process::Command::new("/bin/sleep")
+            .arg("20")
+            .spawn()
+            .unwrap();
+        let spid = spawner_child.id();
+        let sstart = af_sandbox::supervise::start_time_of(spid).unwrap();
+        cleanup.children.push(spawner_child);
+
+        let lock_path = run_dir.join("guard.lock");
+        let guard_child = spawn_guard_holder(&lock_path);
+        let gpid = guard_child.id();
+        let gstart = af_sandbox::supervise::start_time_of(gpid).unwrap();
+        cleanup.children.push(guard_child);
+
+        let meta = RunGuardPidMeta {
+            pid: gpid,
+            start_time: gstart,
+            since_boottime_ns: boottime_ns(),
+            boot_id: current_boot_id(),
+            spawner_pid: Some(spid),
+            spawner_start_time: Some(sstart),
+        };
+        fs::write(
+            run_dir.join("guard.pid"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("timer.unit"),
+            format!("afdesk-reconcile-{run}\n"),
+        )
+        .unwrap();
+        fs::File::create(run_dir.join("ledger.lock")).unwrap();
+        fs::write(
+            run_dir.join("ledger.lock.owner"),
+            format!("{{\"pid\":{gpid},\"start_time\":{gstart}}}\n"),
+        )
+        .unwrap();
+
+        // 1) Active other spawner protects valid guard, timer.unit, and sidecars.
+        let dl = Instant::now() + Duration::from_secs(3);
+        let left = cleanup_recovery_actors_on_converged_abort(&td, run, dl);
+        assert!(left.iter().any(|(w, _)| *w == "guard"), "left={left:?}");
+        assert!(run_dir.join("guard.pid").exists());
+        assert!(run_dir.join("timer.unit").exists());
+        assert!(af_sandbox::still_running(gpid, gstart));
+
+        // 2) Once that spawner ends, cleanup kills the guard and sweeps ledger.lock.owner.
+        let _ = cleanup.children[0].kill();
+        let _ = cleanup.children[0].wait();
+        let _ = fs::remove_file(run_dir.join("timer.unit"));
+        let mut pending = vec![json!({"what": "stale_files", "why": "guard_lock_held"})];
+        cleanup_converged_abort_actors_if_ready(
+            &td,
+            run,
+            Instant::now() + Duration::from_secs(3),
+            &mut pending,
+        );
+        let _ = cleanup.children[1].wait();
+        assert!(pending.is_empty(), "pending={pending:?}");
+        assert!(!run_dir.join("guard.pid").exists());
+        assert!(
+            !run_dir.join("ledger.lock.owner").exists(),
+            "stale *.owner from killed guard must be swept immediately"
+        );
+
+        // 3) Self-spawned guard (spawner_pid == self) is cleaned up uniformly without bypass.
+        let guard_self = spawn_guard_holder(&lock_path);
+        let g2pid = guard_self.id();
+        let g2start = af_sandbox::supervise::start_time_of(g2pid).unwrap();
+        cleanup.children.push(guard_self);
+        let self_pid = std::process::id();
+        let self_start = af_sandbox::supervise::start_time_of(self_pid).unwrap();
+        let self_meta = RunGuardPidMeta {
+            pid: g2pid,
+            start_time: g2start,
+            since_boottime_ns: boottime_ns(),
+            boot_id: current_boot_id(),
+            spawner_pid: Some(self_pid),
+            spawner_start_time: Some(self_start),
+        };
+        fs::write(
+            run_dir.join("guard.pid"),
+            serde_json::to_vec(&self_meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("ledger.lock.owner"),
+            format!("{{\"pid\":{g2pid},\"start_time\":{g2start}}}\n"),
+        )
+        .unwrap();
+        let mut self_pending = vec![json!({"what": "stale_files", "why": "guard_lock_held"})];
+        cleanup_converged_abort_actors_if_ready(
+            &td,
+            run,
+            Instant::now() + Duration::from_secs(3),
+            &mut self_pending,
+        );
+        let _ = cleanup.children[2].wait();
+        assert!(self_pending.is_empty(), "self_pending={self_pending:?}");
+        assert!(!run_dir.join("guard.pid").exists());
+        assert!(!run_dir.join("ledger.lock.owner").exists());
+
+        // 4) Abort grace path awaits a short-lived concurrent spawner cleanly without killing its guard.
+        let short_spawner = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import time; time.sleep(0.15)")
+            .spawn()
+            .unwrap();
+        let sh_pid = short_spawner.id();
+        let sh_start = af_sandbox::supervise::start_time_of(sh_pid).unwrap();
+        cleanup.children.push(short_spawner);
+        let guard_short = spawn_guard_holder(&lock_path);
+        let gs_pid = guard_short.id();
+        let gs_start = af_sandbox::supervise::start_time_of(gs_pid).unwrap();
+        cleanup.children.push(guard_short);
+        let short_meta = RunGuardPidMeta {
+            pid: gs_pid,
+            start_time: gs_start,
+            since_boottime_ns: boottime_ns(),
+            boot_id: current_boot_id(),
+            spawner_pid: Some(sh_pid),
+            spawner_start_time: Some(sh_start),
+        };
+        fs::write(
+            run_dir.join("guard.pid"),
+            serde_json::to_vec(&short_meta).unwrap(),
+        )
+        .unwrap();
+        let mut abort_pending = vec![json!({"what": "stale_files", "why": "guard_lock_held"})];
+        cleanup_converged_abort_actors_for_abort(
+            &td,
+            run,
+            Instant::now() + Duration::from_secs(3),
+            &mut abort_pending,
+        );
+        assert!(
+            cleanup.children[3].try_wait().unwrap().is_some(),
+            "spawner must have exited before abort grace cleaned up its guard"
+        );
+        let _ = cleanup.children[4].wait();
+        assert!(abort_pending.is_empty(), "abort_pending={abort_pending:?}");
+        assert!(!run_dir.join("guard.pid").exists());
     }
 }

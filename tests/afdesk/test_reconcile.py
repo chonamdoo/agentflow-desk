@@ -2559,3 +2559,187 @@ def test_timer_unit_name_uses_full_run_id(tmp_path: Path) -> None:
                 state_root=ctx.state_root,
             )
         harness.cleanup_scope_root(sroot)
+
+
+# ---------------------------------------------------------------------------
+# 25. test_guard_reconciles_when_spawner_stopped_at_intent_written
+# ---------------------------------------------------------------------------
+def test_guard_reconciles_when_spawner_stopped_at_intent_written(tmp_path: Path) -> None:
+    seam_bin = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=seam_bin, subdir="guard_stopped_spawner")
+    task, att = _advance_to_attempt(ctx, started.run_id, seam_bin)
+    report = tmp_path / "guard_stopped_spawner" / "worker.json"
+    status_file = tmp_path / "guard_stopped_spawner" / "status.jsonl"
+    fault_log = tmp_path / "guard_stopped_spawner" / "fault.log"
+    wproc = _spawn_worker(
+        ctx,
+        started.run_id,
+        task,
+        att,
+        binary=seam_bin,
+        worker_args=["--report", str(report)],
+        status_file=status_file,
+        extra_env={"AF_TEST_DISABLE": "sup_watch"},
+    )
+    ab_proc = None
+    try:
+        winfo = _wait_worker_report(report, wproc)
+        wpid = int(winfo["pid"])
+
+        # SIGSTOP foreground `af abort` right after `abort.intent_written`; ONLY guard is active!
+        ab_proc = harness.popen_af_env(
+            ["abort", "--run", started.run_id],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    "AF_TEST_FAULT": "abort.intent_written:hang",
+                    "AF_TEST_FAULT_LOG": str(fault_log),
+                    "AF_TEST_DISABLE": "sup_watch,timer,sweep",
+                }
+            ),
+        )
+        harness.wait_fault(fault_log, "abort.intent_written", timeout=15.0)
+        _wait_stopped(ab_proc.pid)
+
+        # Even while spawner remains SIGSTOP'd (alive, NOT dead), guard MUST NOT wait 120s:
+        # it converges worker/scope/claim/ledger promptly (<15s) while staying alive until spawner exits!
+        claim_path = ctx.path / ".agent-flow" / "runs" / started.run_id / "active"
+
+        def _converged_except_actors() -> tuple[bool, str]:
+            ok_p1a, why_p1a = harness.p1a_members_dead([wpid], sroot / f"run-{started.run_id}")
+            if not ok_p1a:
+                return False, f"P1a: {why_p1a}"
+            ok_p1b, why_p1b = harness.p1b_scope_and_cwd_clear(sroot, started.run_id, started.ws_path)
+            if not ok_p1b:
+                return False, f"P1b: {why_p1b}"
+            if claim_path.exists():
+                return False, "claim still exists"
+            ok_p3, why_p3 = harness.p3_ledger_aborted(
+                seam_bin, ctx.path, ctx.common, started.run_id, state_root=ctx.state_root, home=ctx.home
+            )
+            if not ok_p3:
+                return False, f"P3: {why_p3}"
+            return True, "ok"
+
+        harness.wait_until(_converged_except_actors, timeout_s=15.0, interval_s=0.1)
+        gpid_file = ctx.common / "agent-flow" / "runs" / started.run_id / "guard.pid"
+        assert gpid_file.is_file(), "guard must stay alive while spawner is still alive"
+        gpid = int(json.loads(gpid_file.read_text(encoding="utf-8"))["pid"])
+        assert _pid_alive(gpid), f"guard {gpid} exited before spawner terminated"
+
+        # Kill stopped spawner -> guard exits cleanly and full P1a-P3 converges.
+        ab_proc.kill()
+        ab_proc.wait(timeout=10)
+        _wait_p1_to_p3(seam_bin, ctx, sroot, started.run_id, Path(started.ws_path), [wpid], timeout_s=15.0)
+        wproc.wait(timeout=10)
+    finally:
+        _kill_proc(ab_proc)
+        _kill_proc(wproc)
+        gpid_file = ctx.common / "agent-flow" / "runs" / started.run_id / "guard.pid"
+        if gpid_file.is_file():
+            try:
+                gmeta = json.loads(gpid_file.read_text(encoding="utf-8"))
+                if isinstance(gmeta.get("pid"), int) and isinstance(gmeta.get("start_time"), int):
+                    _safe_kill_pid(int(gmeta["pid"]), int(gmeta["start_time"]), signal.SIGKILL)
+            except Exception:
+                pass
+        _stop_timer_unit(started.run_id)
+        harness.cleanup_scope_root(sroot)
+
+
+# ---------------------------------------------------------------------------
+# 26. test_reconcile_converges_when_live_guard_holds_lock
+# ---------------------------------------------------------------------------
+def test_reconcile_converges_when_live_guard_holds_lock(tmp_path: Path) -> None:
+    seam_bin = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=seam_bin, subdir="reconcile_live_guard")
+    task, att = _advance_to_attempt(ctx, started.run_id, seam_bin)
+    report = tmp_path / "reconcile_live_guard" / "worker.json"
+    status_file = tmp_path / "reconcile_live_guard" / "status.jsonl"
+    fault_log = tmp_path / "reconcile_live_guard" / "fault.log"
+    wproc = _spawn_worker(
+        ctx,
+        started.run_id,
+        task,
+        att,
+        binary=seam_bin,
+        worker_args=["--report", str(report)],
+        status_file=status_file,
+        extra_env={"AF_TEST_DISABLE": "sup_watch"},
+    )
+    ab_proc = None
+    try:
+        winfo = _wait_worker_report(report, wproc)
+        wpid = int(winfo["pid"])
+
+        # Pause `af abort` after `abort.intent_written` (with guard + timer armed); guard finishes
+        # Steps 0-7 and stays live holding `guard.lock` because spawner `ab_proc` has not exited yet.
+        ab_proc = harness.popen_af_env(
+            ["abort", "--run", started.run_id],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    "AF_TEST_FAULT": "abort.intent_written:hang",
+                    "AF_TEST_FAULT_LOG": str(fault_log),
+                    "AF_TEST_DISABLE": "sup_watch",
+                }
+            ),
+        )
+        harness.wait_fault(fault_log, "abort.intent_written", timeout=15.0)
+        _wait_stopped(ab_proc.pid)
+
+        def _ready_with_live_guard() -> tuple[bool, str]:
+            ok_p1b, why_p1b = harness.p1b_scope_and_cwd_clear(sroot, started.run_id, started.ws_path)
+            if not ok_p1b:
+                return False, f"P1b: {why_p1b}"
+            ok_p3, why_p3 = harness.p3_ledger_aborted(
+                seam_bin, ctx.path, ctx.common, started.run_id, state_root=ctx.state_root, home=ctx.home
+            )
+            if not ok_p3:
+                return False, f"P3: {why_p3}"
+            gpid_file = ctx.common / "agent-flow" / "runs" / started.run_id / "guard.pid"
+            if not gpid_file.is_file():
+                return False, "guard.pid missing"
+            gpid = int(json.loads(gpid_file.read_text(encoding="utf-8"))["pid"])
+            if not _pid_alive(gpid):
+                return False, f"guard {gpid} not alive"
+            return True, "ok"
+
+        harness.wait_until(_ready_with_live_guard, timeout_s=15.0, interval_s=0.1)
+
+        # `af reconcile --run <id>` MUST converge (`rc == 0`, `converged == True`) by cleaning up
+        # the redundant live guard & timer instead of failing with `guard_lock_held*` (`rc == 4`).
+        rec = harness.run_af_env(
+            ["reconcile", "--run", started.run_id],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
+        assert rec.returncode == 0, rec.stdout + rec.stderr
+        body = json.loads(rec.stdout)
+        assert body["converged"] is True, body
+        assert body["pending"] == [], body
+        assert not list((ctx.common / "agent-flow" / "runs" / started.run_id).glob("*.owner"))
+
+        _wait_p1_to_p3(seam_bin, ctx, sroot, started.run_id, Path(started.ws_path), [wpid], timeout_s=15.0)
+        wproc.wait(timeout=10)
+    finally:
+        _kill_proc(ab_proc)
+        _kill_proc(wproc)
+        gpid_file = ctx.common / "agent-flow" / "runs" / started.run_id / "guard.pid"
+        if gpid_file.is_file():
+            try:
+                gmeta = json.loads(gpid_file.read_text(encoding="utf-8"))
+                if isinstance(gmeta.get("pid"), int) and isinstance(gmeta.get("start_time"), int):
+                    _safe_kill_pid(int(gmeta["pid"]), int(gmeta["start_time"]), signal.SIGKILL)
+            except Exception:
+                pass
+        _stop_timer_unit(started.run_id)
+        harness.cleanup_scope_root(sroot)
