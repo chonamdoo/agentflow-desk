@@ -19,6 +19,8 @@ export interface WorkspaceContext {
   home: string;
   supervisor: ProcessSupervisor;
   emit: (event: RunnerEvent) => void;
+  isAfSession?: (sessionId: string) => boolean;
+  isAfWorktree?: (worktreePath: string) => boolean;
 }
 
 /** Short, path-safe form of a session id (worktree directory and default branch name). */
@@ -234,7 +236,10 @@ export async function prepareWorkspace(
       output: error,
     });
   }
-  const isAf = target.cwd.split(sep).some((s) => s.startsWith("int-"));
+  const isAf =
+    (ctx.isAfSession?.(cmd.sessionId) ?? false) ||
+    (ctx.isAfWorktree?.(target.cwd) ?? false) ||
+    target.cwd.split(sep).includes(".agent-flow");
   const project =
     !isAf && target.created && cmd.runProjectSetup !== false ? (config?.setup ?? []) : [];
   const held = project.length > 0 && !seen(project, cmd.seenSetups);

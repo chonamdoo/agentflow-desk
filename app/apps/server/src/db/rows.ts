@@ -90,7 +90,26 @@ export function sessionToRow(s: Session): Omit<SessionRow, "usage" | "startMeta"
 }
 
 export function rowToSession(r: SessionRow): Session {
-  return Session.parse(r);
+  const session = Session.parse(r);
+  const meta = r.startMeta as
+    | {
+        af_run?: string;
+        afScope?: Session["afScope"];
+        meta?: { af_run?: string; afScope?: Session["afScope"] };
+      }
+    | null
+    | undefined;
+  if (!meta) return session;
+  const af_run = meta.af_run ?? meta.meta?.af_run;
+  const afScope = meta.afScope ?? meta.meta?.afScope;
+  if (af_run !== undefined || afScope !== undefined) {
+    return {
+      ...session,
+      ...(af_run !== undefined ? { af_run } : {}),
+      ...(afScope !== undefined ? { afScope } : {}),
+    };
+  }
+  return session;
 }
 
 export function inboxToRow(i: InboxItem): InboxRow {

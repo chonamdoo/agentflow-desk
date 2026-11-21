@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -38,10 +38,36 @@ describe("AfScope contract and worker wrapping", () => {
       "exec",
       "--run",
       "01934e6f-7b2a-7c91-8e34-112233445566",
+      "--role",
+      "worker",
       "--task",
       "t1",
       "--attempt",
       "1",
+      "--status-file",
+      join(testDir, "status.json"),
+      "--",
+      "codex",
+      "app-server",
+    ]);
+  });
+
+  it("wrapCommand omits --task when empty or undefined", () => {
+    const scope: AfScope = {
+      run: "run-no-task",
+      attempt: 0,
+      statusFile: join(testDir, "status.json"),
+    };
+    const wrapped = wrapCommand(scope, "codex", ["app-server"]);
+    expect(wrapped.args).toEqual([
+      "scope",
+      "exec",
+      "--run",
+      "run-no-task",
+      "--role",
+      "worker",
+      "--attempt",
+      "0",
       "--status-file",
       join(testDir, "status.json"),
       "--",
@@ -73,8 +99,10 @@ describe("AfScope contract and worker wrapping", () => {
     };
     const script = wrapperScript(scope, "/usr/local/bin/claude");
     expect(script.startsWith("#!/bin/sh\n")).toBe(true);
-    expect(script).toContain("exec 'af' scope exec --run 'run-1' --task 't1' --attempt '1'");
-    expect(script).toContain(`--status-file '${join(testDir, "status.json")}'`);
+    expect(script).toContain(
+      "exec 'af' 'scope' 'exec' '--run' 'run-1' '--role' 'worker' '--task' 't1' '--attempt' '1'",
+    );
+    expect(script).toContain(`'--status-file' '${join(testDir, "status.json")}'`);
     expect(script).toContain("'/usr/local/bin/claude' \"$@\"");
   });
 
@@ -132,10 +160,10 @@ describe("AfScope contract and worker wrapping", () => {
       "exec",
       "--run",
       "run-leaf-test",
+      "--role",
+      "worker",
       "--task",
       "t1",
-      "--attempt",
-      "1",
     ]);
 
     const claudeOptions = executableOptions(
@@ -147,31 +175,76 @@ describe("AfScope contract and worker wrapping", () => {
     if (execPath) {
       expect(existsSync(execPath)).toBe(true);
       const scriptContent = readFileSync(execPath, "utf8");
-      expect(scriptContent).toContain("scope exec --run 'run-leaf-test'");
+      expect(scriptContent).toContain("'scope' 'exec' '--run' 'run-leaf-test' '--role' 'worker'");
     }
   });
 
-  it("worker path is pinned", () => {
+  it("worker path is pinned: child observes pinned PATH and ignores mutated host PATH", async () => {
+    const fakeAfPath = join(testDir, "fake-af.sh");
+    writeFileSync(
+      fakeAfPath,
+      '#!/bin/sh\nexport PATH="/pinned/bin:$PATH"\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--" ]; then\n    shift\n    exec "$@"\n  fi\n  shift\ndone\n',
+    );
+    chmodSync(fakeAfPath, 0o755);
+
+    const printScript = join(testDir, "print-path.sh");
+    writeFileSync(printScript, '#!/bin/sh\necho "$PATH"\n');
+    chmodSync(printScript, 0o755);
+
     const scope: AfScope = {
       run: "run-path-test",
       task: "t1",
       attempt: 1,
       statusFile: join(testDir, "status.json"),
+      afPath: fakeAfPath,
     };
+
     const originalPath = process.env.PATH;
     process.env.PATH = "/mutated/runner/path:/usr/bin";
     try {
-      const child = spawnResolved(
-        { kind: "native", path: "echo" },
-        ["hello"],
-        { env: { PATH: "/mutated/runner/path:/usr/bin", FOO: "bar" } },
-        { scope, afPath: "echo" },
-      );
-      expect(child.spawnargs[0]).toBe("echo");
-      expect(child.spawnargs).toContain("scope");
-      expect(child.spawnargs).toContain("exec");
-      expect(child.spawnargs).toContain("run-path-test");
-      child.kill();
+      const wrapped = wrapCommand(scope, printScript, [], fakeAfPath);
+      const child = spawnResolved({ kind: "native", path: wrapped.command }, wrapped.args, {
+        env: { PATH: process.env.PATH },
+      });
+
+      let stdout = "";
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+
+      await new Promise<void>((resolve) => {
+        child.on("close", () => resolve());
+      });
+
+      expect(stdout.trim().startsWith("/pinned/bin:")).toBe(true);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+  });
+
+  it("disable proof: worker path is NOT pinned when wrapping is bypassed", async () => {
+    const printScript = join(testDir, "print-path.sh");
+    writeFileSync(printScript, '#!/bin/sh\necho "$PATH"\n');
+    chmodSync(printScript, 0o755);
+
+    const originalPath = process.env.PATH;
+    process.env.PATH = "/mutated/runner/path:/usr/bin";
+    try {
+      const child = spawnResolved({ kind: "native", path: printScript }, [], {
+        env: { PATH: process.env.PATH },
+      });
+
+      let stdout = "";
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+
+      await new Promise<void>((resolve) => {
+        child.on("close", () => resolve());
+      });
+
+      expect(stdout.trim().startsWith("/pinned/bin:")).toBe(false);
+      expect(stdout.trim().startsWith("/mutated/runner/path:")).toBe(true);
     } finally {
       process.env.PATH = originalPath;
     }

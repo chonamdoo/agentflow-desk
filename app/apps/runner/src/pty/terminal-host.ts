@@ -82,6 +82,7 @@ export interface TerminalHostOptions {
   stream: (stream: RunnerStream) => void;
   maxLines?: number;
   maxChars?: number;
+  isAfWorktree?: (cwd: string) => boolean;
 }
 
 /**
@@ -110,8 +111,8 @@ export class TerminalHost {
     }
     if (!existsSync(cmd.cwd)) throw cwdMissing(cmd.cwd);
     const resolvedCwd = resolve(cmd.cwd);
-    if (resolvedCwd.split(sep).some((seg) => seg.startsWith("int-") || seg === ".agent-flow")) {
-      throw new CommandError("409", "Cannot open terminal inside af worktree");
+    if (this.opts.isAfWorktree?.(cmd.cwd) || resolvedCwd.split(sep).includes(".agent-flow")) {
+      throw new CommandError("af_worktree_forbidden", "Cannot open terminal inside af worktree");
     }
     const shellExe = cmd.shell ?? defaultShell();
     const pty = ptyModule.spawn(shellExe, cmd.args ?? [], {

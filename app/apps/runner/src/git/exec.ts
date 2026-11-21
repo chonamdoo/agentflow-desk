@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { GitCredential } from "@codeden/contracts";
+import { logSpawn } from "@codeden/providers";
 import { CommandError } from "../errors";
 import { childEnv } from "../process/env";
 import { killTree } from "../process/tree";
@@ -67,6 +68,7 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise
       }),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    logSpawn(child.pid, "git");
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let timedOut = false;

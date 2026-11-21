@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, unlinkSync } from "node:fs";
 import os from "node:os";
+import { join } from "node:path";
 import type {
   CanUseTool,
   PermissionResult,
@@ -21,6 +23,7 @@ import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
 import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
+import { readScopeStatus } from "../util/scope";
 import { str, toJson } from "../util/text";
 import { policyHook, type ShellState } from "./hook";
 import { ClaudeEventMapper } from "./mapper";
@@ -279,6 +282,17 @@ export class ClaudeSession implements ProviderSession {
       this.abort?.abort();
     }
     this.mcpConfig.remove();
+    if (this.opts.afScope) {
+      try {
+        const safeRun = this.opts.afScope.run.replace(/[^a-zA-Z0-9_-]/g, "_");
+        const safeTask = (this.opts.afScope.task ?? "default").replace(/[^a-zA-Z0-9_-]/g, "_");
+        const wrapperPath = join(
+          os.tmpdir(),
+          `claude-wrapper-${safeRun}-${safeTask}-${this.opts.afScope.attempt}.sh`,
+        );
+        if (existsSync(wrapperPath)) unlinkSync(wrapperPath);
+      } catch {}
+    }
     this.events.close();
   }
 
@@ -428,6 +442,21 @@ export class ClaudeSession implements ProviderSession {
     if (this.closed) return;
     this.broker.cancelAll();
     if (this.mapper.turnId) {
+      if (this.opts.afScope) {
+        const scopeStatus = readScopeStatus(this.opts.afScope.statusFile);
+        if (scopeStatus?.scope === "refused") {
+          this.mapper.endTurn({
+            type: "failed",
+            error: {
+              code: "scope_refused",
+              message: `Scope execution refused: ${scopeStatus.code ?? "scope_refused"}`,
+              retryable: false,
+              kind: "fatal",
+            },
+          });
+          return;
+        }
+      }
       const message =
         failure instanceof Error ? failure.message : "Claude Code exited unexpectedly";
       this.mapper.endTurn({

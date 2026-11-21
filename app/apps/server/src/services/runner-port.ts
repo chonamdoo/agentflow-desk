@@ -126,7 +126,8 @@ export function toServiceError(error: unknown): ServiceError {
     code === "dialog_open" ||
     code === "no_dialog" ||
     // A git request for a session that runs in place in a folder without git (#409).
-    code === "not_a_repo"
+    code === "not_a_repo" ||
+    code === "af_worktree_forbidden"
   ) {
     return new ServiceError(409, code, message);
   }

@@ -277,13 +277,13 @@ export class SessionLauncher {
    * (or updated the session's open one), so no second item is raised for the same failure.
    */
   fail(sessionId: string, key: string, error: unknown): void {
-    if (this.isScopeRefused(sessionId, error)) {
+    const found = this.deps.repo.find(sessionId);
+    if (found && (found.session.af_run || found.session.afScope)) {
       this.handleScopeRefused(sessionId);
       return;
     }
     const message = errorMessage(error);
     this.deps.log?.(`session ${sessionId}: ${message}`);
-    const found = this.deps.repo.find(sessionId);
     if (!found) return;
     const session = this.deps.repo.update(sessionId, (s) =>
       s.status === "stopped" ? s : { ...s, status: "failed" },
@@ -293,16 +293,13 @@ export class SessionLauncher {
   }
 
   private isScopeRefused(sessionId: string, error: unknown): boolean {
-    const code = runnerErrorCode(error);
-    if (code === "scope_refused") return true;
-    const msg = errorMessage(error);
-    if (msg.includes("scope_refused") || msg.includes("refused")) return true;
     const found = this.deps.repo.find(sessionId);
     const scope = found?.session.afScope;
-    if (scope) {
-      const status = readScopeStatus(scope.statusFile);
-      if (status?.scope === "refused") return true;
-    }
+    if (!scope) return false;
+    const code = runnerErrorCode(error);
+    if (code === "scope_refused") return true;
+    const status = readScopeStatus(scope.statusFile);
+    if (status?.scope === "refused") return true;
     return false;
   }
 

@@ -2,65 +2,71 @@ import { existsSync, readFileSync } from "node:fs";
 
 export interface AfScope {
   run: string;
-  task: string;
+  task?: string;
+  role?: "worker" | "planner" | "reviewer";
   attempt: number;
   statusFile: string;
+  afPath?: string;
 }
 
 export function shellQuote(arg: string): string {
-  return `'${arg.replace(/'/g, "'\\''")}'`;
+  if (arg.length === 0) return "''";
+  return `'${arg.replaceAll("'", "'\\''")}'`;
 }
 
 export function wrapCommand(
   scope: AfScope,
   exe: string,
-  args: string[],
+  args: readonly string[] = [],
   afPath?: string,
 ): { command: string; args: string[] } {
+  const binary = scope.afPath ?? afPath ?? "af";
+  const cmdArgs = [
+    "scope",
+    "exec",
+    "--run",
+    scope.run,
+    "--role",
+    scope.role ?? "worker",
+    ...(scope.task && scope.task.length > 0 ? ["--task", scope.task] : []),
+    "--attempt",
+    String(scope.attempt),
+    "--status-file",
+    scope.statusFile,
+    "--",
+    exe,
+    ...args,
+  ];
   return {
-    command: afPath ?? "af",
-    args: [
-      "scope",
-      "exec",
-      "--run",
-      scope.run,
-      "--task",
-      scope.task,
-      "--attempt",
-      String(scope.attempt),
-      "--status-file",
-      scope.statusFile,
-      "--",
-      exe,
-      ...args,
-    ],
+    command: binary,
+    args: cmdArgs,
   };
 }
 
 export function wrapperScript(scope: AfScope, exe: string, afPath?: string): string {
-  const af = afPath ?? "af";
-  const commonArgs = [
-    shellQuote(af),
+  const binary = scope.afPath ?? afPath ?? "af";
+  const parts = [
     "scope",
     "exec",
     "--run",
-    shellQuote(scope.run),
-    "--task",
-    shellQuote(scope.task),
+    scope.run,
+    "--role",
+    scope.role ?? "worker",
+    ...(scope.task && scope.task.length > 0 ? ["--task", scope.task] : []),
     "--attempt",
-    shellQuote(String(scope.attempt)),
+    String(scope.attempt),
     "--status-file",
-    shellQuote(scope.statusFile),
+    scope.statusFile,
     "--",
   ];
-  let target: string;
+  const prefix = parts.map(shellQuote).join(" ");
+  const escapedBinary = shellQuote(binary);
+
   if (exe.startsWith("node ") || /\.[cm]?js$/i.test(exe)) {
     const script = exe.startsWith("node ") ? exe.slice(5).trim() : exe;
-    target = `node ${shellQuote(script)}`;
-  } else {
-    target = shellQuote(exe);
+    return `#!/bin/sh\nexec ${escapedBinary} ${prefix} node ${shellQuote(script)} "$@"\n`;
   }
-  return `#!/bin/sh\nexec ${commonArgs.join(" ")} ${target} "$@"\n`;
+  return `#!/bin/sh\nexec ${escapedBinary} ${prefix} ${shellQuote(exe)} "$@"\n`;
 }
 
 export function readScopeStatus(

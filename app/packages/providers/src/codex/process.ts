@@ -5,7 +5,6 @@ import { type AfScope, readScopeStatus } from "../util/scope";
 import type { InitializeParams, InitializeResponse } from "./protocol";
 import { CodexRpc, type CodexRpcHandlers } from "./rpc";
 
-/** Notifications CodeDen never uses; opting out keeps the stdio stream small. */
 const OPT_OUT = [
   "rawResponseItem/completed",
   "rawResponse/completed",
@@ -14,10 +13,6 @@ const OPT_OUT = [
   "fuzzyFileSearch/sessionCompleted",
 ];
 
-/**
- * Spawn `codex app-server` (stdio) and complete the `initialize` handshake. Aborting `signal`
- * stops the process at any point, including during the handshake.
- */
 export async function startAppServer(
   exe: ResolvedCommand,
   handlers: CodexRpcHandlers,
@@ -26,14 +21,10 @@ export async function startAppServer(
     cwd?: string;
     signal?: AbortSignal;
     scope?: AfScope;
-    afPath?: string;
     session?: string;
   } = {},
 ): Promise<{ rpc: CodexRpc; info: InitializeResponse }> {
   const env = agentEnv(opts.env);
-  if (opts.scope) {
-    delete env.PATH;
-  }
   const child = spawnResolved(
     exe,
     ["app-server"],
@@ -43,15 +34,11 @@ export async function startAppServer(
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
     },
     {
-      scope: opts.scope,
-      afPath: opts.afPath,
       session: opts.session,
+      scope: opts.scope,
     },
   );
-  let exitCode: number | null = null;
-  child.once("exit", (code) => {
-    exitCode = code;
-  });
+  child.once("exit", () => {});
   const rpc = new CodexRpc(child, handlers);
   if (opts.signal) {
     if (opts.signal.aborted) void rpc.close();
@@ -73,8 +60,8 @@ export async function startAppServer(
     rpc.close();
     if (opts.scope) {
       const status = readScopeStatus(opts.scope.statusFile);
-      if (status?.scope === "refused" || exitCode === 2 || exitCode === 3) {
-        const err = new Error(status?.code ?? "scope_refused");
+      if (status?.scope === "refused") {
+        const err = new Error(status.code ?? "scope_refused");
         (err as { code?: string }).code = "scope_refused";
         throw err;
       }

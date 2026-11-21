@@ -1,5 +1,7 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { spawn } from "node:child_process";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
   CanUseTool,
   EffortLevel,
@@ -17,7 +19,7 @@ import {
   type UserInput,
 } from "@codeden/contracts";
 import { agentEnv } from "../util/agent-env";
-import type { ResolvedCommand } from "../util/exec";
+import { logSpawn, type ResolvedCommand } from "../util/exec";
 import { explicitModel } from "../util/model";
 import type { AfScope } from "../util/scope";
 import { wrapperScript } from "../util/scope";
@@ -66,10 +68,14 @@ export function executableOptions(
   afPath?: string,
 ): Pick<Options, "pathToClaudeCodeExecutable" | "executable"> {
   if (scope) {
-    const script = wrapperScript(scope, cmd.kind === "node-script" ? cmd.script : cmd.path, afPath);
-    const wrapperDir = dirname(scope.statusFile);
-    mkdirSync(wrapperDir, { recursive: true });
-    const wrapperPath = join(wrapperDir, `claude-wrapper-${scope.run}.sh`);
+    const script = wrapperScript(
+      scope,
+      cmd.kind === "node-script" ? cmd.script : cmd.path,
+      scope.afPath ?? afPath,
+    );
+    const safeRun = scope.run.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeTask = (scope.task ?? "default").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const wrapperPath = join(tmpdir(), `claude-wrapper-${safeRun}-${safeTask}-${scope.attempt}.sh`);
     writeFileSync(wrapperPath, script, { mode: 0o755 });
     chmodSync(wrapperPath, 0o755);
     return { pathToClaudeCodeExecutable: wrapperPath };
@@ -90,17 +96,12 @@ export function executableOptions(
  */
 export function claudeEnv(
   extra: Record<string, string> | undefined,
-  isScoped = false,
 ): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = {
+  return {
     ...agentEnv(extra),
     CLAUDE_AGENT_SDK_CLIENT_APP: `codeden/${CODEDEN_VERSION}`,
     CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
   };
-  if (isScoped) {
-    delete env.PATH;
-  }
-  return env;
 }
 
 export interface QueryOptionsInput {
@@ -140,7 +141,7 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
   const bypass = permissionModeFor(session.autonomy, false) === "bypassPermissions";
   const effort = claudeEffort(session.effort);
   return {
-    ...executableOptions(input.executable, session.afScope),
+    ...executableOptions(input.executable, session.afScope, session.afScope?.afPath),
     cwd: session.cwd,
     additionalDirectories: session.additionalDirectories,
     ...(explicitModel(session.model) ? { model: explicitModel(session.model) } : {}),
@@ -161,7 +162,17 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
       preset: "claude_code",
       ...(session.systemPrompt ? { append: session.systemPrompt } : {}),
     },
-    env: claudeEnv(session.env, Boolean(session.afScope)),
+    env: claudeEnv(session.env),
+    spawnClaudeCodeProcess: (spawnOpts) => {
+      const child = spawn(spawnOpts.command, spawnOpts.args, {
+        cwd: spawnOpts.cwd,
+        env: spawnOpts.env,
+        signal: spawnOpts.signal,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      logSpawn(child.pid, spawnOpts.command, session.sessionId);
+      return child;
+    },
     canUseTool: input.canUseTool,
     hooks: input.hooks,
     abortController: input.abortController,

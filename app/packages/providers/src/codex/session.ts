@@ -13,6 +13,7 @@ import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
 import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
+import { readScopeStatus } from "../util/scope";
 import { handleServerRequest } from "./approvals";
 import {
   codexConfigOverrides,
@@ -465,11 +466,22 @@ export class CodexSession implements ProviderSession {
   private onExit(code: number | null, stderr: string, exited?: CodexRpc): void {
     if (this.closed) return;
     this.broker.cancelAll();
-    // Sub-agents ran in the same process: their turns end with it.
+    if (this.opts.afScope) {
+      const scopeStatus = readScopeStatus(this.opts.afScope.statusFile);
+      if (scopeStatus?.scope === "refused") {
+        this.mapper.endAll({
+          type: "failed",
+          code: "scope_refused",
+          kind: "fatal",
+          message: `Scope execution refused: ${scopeStatus.code ?? "scope_refused"}`,
+        });
+        this.turnPending = false;
+        return;
+      }
+    }
     this.mapper.endAll({
       type: "failed",
       code: "provider_exited",
-      // The next message starts app-server again and resumes the thread.
       kind: "transient",
       message: `codex app-server exited (code ${code ?? "unknown"})`,
       ...(stderr ? { detail: stderr.slice(-2000) } : {}),

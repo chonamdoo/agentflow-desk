@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync, unlinkSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import type {
   AgentEvent,
   RunnerCommandOf,
@@ -57,6 +58,8 @@ export class SessionHost {
   private readonly sessions = new Map<string, Hosted>();
   /** Sessions a `start` is opening, until they are hosted. */
   private readonly opening = new Set<string>();
+  private readonly afSessionIds = new Set<string>();
+  private readonly afWorktrees = new Set<string>();
 
   constructor(
     private readonly registry: ProviderRegistry,
@@ -83,8 +86,39 @@ export class SessionHost {
     return [...this.sessions.values()].filter((h) => h.state === "running").length;
   }
 
+  registerAfSession(sessionId: string, worktreePath?: string): void {
+    this.afSessionIds.add(sessionId);
+    if (worktreePath) {
+      try {
+        const canonical = existsSync(worktreePath)
+          ? realpathSync(worktreePath)
+          : resolve(worktreePath);
+        this.afWorktrees.add(canonical);
+      } catch {
+        this.afWorktrees.add(resolve(worktreePath));
+      }
+    }
+  }
+
   isAfSession(sessionId: string): boolean {
-    return Boolean(this.sessions.get(sessionId)?.afScope);
+    return this.afSessionIds.has(sessionId) || Boolean(this.sessions.get(sessionId)?.afScope);
+  }
+
+  isAfWorktree(worktreePath: string): boolean {
+    try {
+      const realTarget = existsSync(worktreePath)
+        ? realpathSync(worktreePath)
+        : resolve(worktreePath);
+      for (const wt of this.afWorktrees) {
+        const realWt = existsSync(wt) ? realpathSync(wt) : resolve(wt);
+        if (realTarget === realWt) return true;
+        const rel = relative(realWt, realTarget);
+        if (!rel.startsWith("..") && !isAbsolute(rel)) return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -104,6 +138,14 @@ export class SessionHost {
         `Provider ${cmd.providerId} is not available on this runner` +
           (available.length > 0 ? ` (available: ${available.join(", ")})` : ""),
       );
+    }
+    if (cmd.options.afScope) {
+      this.registerAfSession(cmd.sessionId, cmd.options.cwd);
+      if (cmd.options.afScope.statusFile && existsSync(cmd.options.afScope.statusFile)) {
+        try {
+          unlinkSync(cmd.options.afScope.statusFile);
+        } catch {}
+      }
     }
     // A folder that isn't there (a host path sent to a sandbox, a removed worktree) is named as
     // such instead of failing later as a provider's `spawn ENOENT`.
@@ -370,9 +412,9 @@ export class SessionHost {
         kind: "session.process",
         sessionId,
         state: isAf ? "exited" : "crashed",
-        ...(isAf
-          ? { exitCode: 0, reason: "ended" }
-          : { error: { code: "provider_crashed", message } }),
+        exitCode: 1,
+        ...(isAf ? { reason: "ended" } : {}),
+        error: { code: "provider_crashed", message },
       });
     } finally {
       this.sessions.delete(sessionId);

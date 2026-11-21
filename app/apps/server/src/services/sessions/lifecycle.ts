@@ -105,7 +105,7 @@ export class SessionLifecycle {
   private async titleFromFirstMessage(sessionId: string, text: string): Promise<void> {
     if (this.titling.has(sessionId)) return;
     const session = this.deps.repo.find(sessionId)?.session;
-    if (!session || session.title) return;
+    if (!session || session.title || session.af_run || session.afScope) return;
     this.titling.add(sessionId);
     try {
       const title = await this.deps.utility.sessionTitle({

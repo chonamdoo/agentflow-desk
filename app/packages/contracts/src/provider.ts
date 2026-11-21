@@ -221,9 +221,11 @@ export const CODEDEN_MCP_CONFIG_DIR = "runner/mcp";
 
 export const AfScope = z.object({
   run: z.string(),
-  task: z.string(),
-  attempt: z.number(),
+  task: z.string().optional(),
+  role: z.enum(["worker", "planner", "reviewer"]).optional(),
+  attempt: z.number().int().nonnegative(),
   statusFile: z.string(),
+  afPath: z.string().optional(),
 });
 export type AfScope = z.infer<typeof AfScope>;
 

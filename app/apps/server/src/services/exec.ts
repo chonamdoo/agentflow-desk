@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, extname, isAbsolute, join } from "node:path";
-import { knownLocations } from "@codeden/providers";
+import { knownLocations, logSpawn } from "@codeden/providers";
 
 /** Result of running a tool. Output is capped; never log it when it may hold secrets. */
 export interface ExecResult {
@@ -160,6 +160,7 @@ export const runTool: Exec = (command, args, opts = {}) => {
       windowsVerbatimArguments: isShim,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    logSpawn(child.pid, file);
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;

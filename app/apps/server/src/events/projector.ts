@@ -17,6 +17,7 @@ import {
 } from "../services/github/projection";
 import { applyOrchestrationProjection } from "../services/orchestration/projection";
 import { indexUnfinishedItems } from "../services/search/index-writer";
+import type { StoredStartMeta } from "../services/sessions/repo";
 import { applyUsageReport } from "../services/usage/ledger";
 import { applyMutations, DbProjectionReader, derivedEvents, type Tx } from "./projection-db";
 import { reduceAgentEvent } from "./reducer/agent";
@@ -64,7 +65,23 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
     case "session.created":
     case "session.updated": {
       const row = sessionToRow(e.payload.session);
-      tx.insert(sessions).values(row).onConflictDoUpdate({ target: sessions.id, set: row }).run();
+      const af_run = e.payload.session.af_run;
+      const afScope = e.payload.session.afScope;
+      const startMeta =
+        af_run !== undefined || afScope !== undefined
+          ? ({
+              workspaceMode: "worktree",
+              workspaceFallback: null,
+              forced: null,
+              queuedBehind: [],
+              ...(af_run !== undefined ? { af_run } : {}),
+              ...(afScope !== undefined ? { afScope } : {}),
+            } as StoredStartMeta)
+          : undefined;
+      tx.insert(sessions)
+        .values({ ...row, ...(startMeta ? { startMeta } : {}) })
+        .onConflictDoUpdate({ target: sessions.id, set: row })
+        .run();
       return [];
     }
     case "inbox.created":

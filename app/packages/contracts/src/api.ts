@@ -17,7 +17,7 @@ import { ItemRecord, Session, SessionStatus, Thread, Turn } from "./entities/ses
 import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem } from "./items";
-import { BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
+import { AfScope, BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
 import { ConflictDecision, StartedBy, StartWorkResult, WorkKey } from "./work";
 import { SetupStep } from "./workbench";
 import { ClientSubscribe, ClientToServerMessage, ServerToClientMessage } from "./ws";
@@ -209,14 +209,7 @@ export const StartSessionRequest = z.object({
    */
   replacesConflict: Id.optional(),
   af_run: z.string().optional(),
-  afScope: z
-    .object({
-      run: z.string(),
-      task: z.string(),
-      attempt: z.number(),
-      statusFile: z.string(),
-    })
-    .optional(),
+  afScope: AfScope.optional(),
 });
 export type StartSessionRequest = z.infer<typeof StartSessionRequest>;
 export type StartSessionRequestInit = z.input<typeof StartSessionRequest>;

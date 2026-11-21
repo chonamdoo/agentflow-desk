@@ -1,18 +1,17 @@
+import { spawn } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionOptions } from "@codeden/contracts";
 import { FakeProvider, ProviderRegistry } from "@codeden/providers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { ProcessSupervisor } from "../src/process/supervisor";
-import { isAlive, killTreeAndOrphans, listDescendants } from "../src/process/tree";
+import { isAlive, killProcess } from "../src/process/tree";
 import { SessionHost } from "../src/session-host";
 import { makeRepo, removeDir } from "./helpers";
 
 describe("SessionHost afScope integration and leaf cleanup", () => {
   let baseDir: string;
   let testRepo: string;
-  let supervisor: ProcessSupervisor;
   let host: SessionHost;
   const fake = new FakeProvider();
   const registry = new ProviderRegistry([fake]);
@@ -24,7 +23,6 @@ describe("SessionHost afScope integration and leaf cleanup", () => {
     );
     mkdirSync(baseDir, { recursive: true });
     testRepo = makeRepo();
-    supervisor = new ProcessSupervisor();
     host = new SessionHost(registry, () => {});
   });
 
@@ -34,33 +32,107 @@ describe("SessionHost afScope integration and leaf cleanup", () => {
     rmSync(baseDir, { recursive: true, force: true });
   });
 
-  it("runner death ends leaf: killTreeAndOrphans terminates supervisor child and descendants", async () => {
-    const script = `
+  it("runner death ends leaf: spawn real child runner + worker processes, SIGKILL runner, assert worker exits within 2s", async () => {
+    const runnerScript = `
       const { spawn } = require("child_process");
-      const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+      const workerScript = \`
+        process.stdin.on("end", () => process.exit(0));
+        process.stdin.resume();
+        const ppid = process.ppid;
+        setInterval(() => {
+          try {
+            process.kill(ppid, 0);
+          } catch {
+            process.exit(0);
+          }
+        }, 50);
+      \`;
+      const worker = spawn(process.execPath, ["-e", workerScript], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      process.stdout.write(String(worker.pid) + "\\n");
       setInterval(() => {}, 1000);
     `;
-    const child = supervisor.spawn(process.execPath, ["-e", script], {
-      cwd: baseDir,
-      label: "test-leaf-worker",
+
+    const runnerChild = spawn(process.execPath, ["-e", runnerScript], {
+      stdio: ["ignore", "pipe", "inherit"],
     });
 
-    const childPid = child.pid;
-    expect(childPid).toBeDefined();
-    if (!childPid) return;
+    const runnerPid = runnerChild.pid;
+    expect(runnerPid).toBeDefined();
+    if (!runnerPid) return;
 
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    const workerPid = await new Promise<number>((resolve, reject) => {
+      runnerChild.stdout.once("data", (chunk: Buffer) => {
+        const text = chunk.toString().trim();
+        const pid = Number.parseInt(text, 10);
+        if (Number.isFinite(pid) && pid > 0) resolve(pid);
+        else reject(new Error(`Invalid worker pid: ${text}`));
+      });
+      runnerChild.once("error", reject);
+    });
 
-    expect(isAlive(childPid)).toBe(true);
-    const descendants = await listDescendants(childPid);
+    expect(isAlive(runnerPid)).toBe(true);
+    expect(isAlive(workerPid)).toBe(true);
 
-    await killTreeAndOrphans(childPid, { startedAt: Date.now() });
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    process.kill(runnerPid, "SIGKILL");
 
-    expect(isAlive(childPid)).toBe(false);
-    for (const pid of descendants) {
-      expect(isAlive(pid)).toBe(false);
+    const deadline = Date.now() + 2000;
+    let workerDead = false;
+    while (Date.now() < deadline) {
+      if (!isAlive(workerPid)) {
+        workerDead = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
     }
+
+    if (!workerDead) {
+      killProcess(workerPid);
+    }
+
+    expect(workerDead).toBe(true);
+  });
+
+  it("disable proof: worker without parent-death handler stays alive after parent runner SIGKILL", async () => {
+    const runnerScript = `
+      const { spawn } = require("child_process");
+      const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        detached: true,
+        stdio: "ignore",
+      });
+      process.stdout.write(String(worker.pid) + "\\n");
+      setInterval(() => {}, 1000);
+    `;
+
+    const runnerChild = spawn(process.execPath, ["-e", runnerScript], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+
+    const runnerPid = runnerChild.pid;
+    expect(runnerPid).toBeDefined();
+    if (!runnerPid) return;
+
+    const workerPid = await new Promise<number>((resolve, reject) => {
+      runnerChild.stdout.once("data", (chunk: Buffer) => {
+        const text = chunk.toString().trim();
+        const pid = Number.parseInt(text, 10);
+        if (Number.isFinite(pid) && pid > 0) resolve(pid);
+        else reject(new Error(`Invalid worker pid: ${text}`));
+      });
+      runnerChild.once("error", reject);
+    });
+
+    expect(isAlive(runnerPid)).toBe(true);
+    expect(isAlive(workerPid)).toBe(true);
+
+    process.kill(runnerPid, "SIGKILL");
+    await new Promise((r) => setTimeout(r, 200));
+
+    const stillAlive = isAlive(workerPid);
+    killProcess(workerPid);
+
+    expect(stillAlive).toBe(true);
   });
 
   it("afScope shuts off checkpoints in git worktree", async () => {

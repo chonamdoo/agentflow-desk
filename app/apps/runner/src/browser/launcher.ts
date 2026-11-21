@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { ownNodeEnv } from "@codeden/providers";
+import { logSpawn, ownNodeEnv } from "@codeden/providers";
 import { type Browser, chromium } from "playwright-core";
 import { CommandError } from "../errors";
 import { VIEWPORT_LIMITS } from "./viewport";
@@ -109,7 +109,9 @@ async function launchTarget(target: Target, headless: boolean): Promise<Launched
     handleSIGHUP: false,
     args: [...CHROMIUM_ARGS],
   });
-  return { browser, channel: target.label, pid: await browserPid(browser) };
+  const pid = await browserPid(browser);
+  if (pid) logSpawn(pid, target.label);
+  return { browser, channel: target.label, pid };
 }
 
 /** Download Playwright's Chromium build with the bundled playwright-core CLI. */

@@ -1,5 +1,5 @@
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { type AfScope, wrapCommand } from "./scope";
@@ -181,9 +181,10 @@ export function quoteCmdArg(arg: string): string {
 export function logSpawn(pid: number | undefined, argv0: string, session?: string | null): void {
   if (pid === undefined) return;
   if (process.env.AFDESK_TEST !== "1") return;
-  const home = process.env.HOME ?? homedir();
+  const home = process.env.CODEDEN_HOME ?? process.env.HOME ?? homedir();
   const file = path.join(home, "spawn-log.jsonl");
   try {
+    mkdirSync(path.dirname(file), { recursive: true });
     const line = `${JSON.stringify({ pid, argv0, session: session ?? null })}\n`;
     appendFileSync(file, line);
   } catch {}
@@ -193,29 +194,28 @@ export function spawnResolved(
   cmd: ResolvedCommand,
   args: readonly string[],
   options: SpawnOptions = {},
-  extra?: { scope?: AfScope; afPath?: string; session?: string },
+  extra?: { session?: string; scope?: AfScope },
 ): ChildProcess {
   let [file, argv] = spawnArgs(cmd, args);
-  let asNode = cmd.kind === "node-script" && scriptRuntime().electron;
-  let verbatim = cmd.kind === "shell-script";
-
-  let spawnOpts = options;
+  let effectiveEnv = options.env ?? process.env;
   if (extra?.scope) {
-    const wrapped = wrapCommand(extra.scope, file, argv, extra.afPath);
+    const wrapped = wrapCommand(extra.scope, file, argv, extra.scope.afPath);
     file = wrapped.command;
     argv = wrapped.args;
-    asNode = false;
-    verbatim = false;
-    if (spawnOpts.env && "PATH" in spawnOpts.env) {
-      const { PATH: _ignored, ...rest } = spawnOpts.env as Record<string, string | undefined>;
-      spawnOpts = { ...spawnOpts, env: rest };
+    if (extra.scope.afPath && path.isAbsolute(extra.scope.afPath)) {
+      const sanitized = { ...effectiveEnv };
+      delete sanitized.PATH;
+      effectiveEnv = sanitized;
     }
   }
+  const asNode = cmd.kind === "node-script" && scriptRuntime().electron;
+  const verbatim = cmd.kind === "shell-script";
 
   const child = spawn(file, argv, {
     windowsHide: true,
-    ...spawnOpts,
-    ...(asNode ? { env: ownNodeEnv(spawnOpts.env ?? process.env) } : {}),
+    ...options,
+    env: effectiveEnv,
+    ...(asNode ? { env: ownNodeEnv(effectiveEnv) } : {}),
     ...(verbatim ? { windowsVerbatimArguments: true } : {}),
   });
 

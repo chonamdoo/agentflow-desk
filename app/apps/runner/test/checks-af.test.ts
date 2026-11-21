@@ -1,6 +1,6 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { executeCommand, type RunnerCore } from "../src/commands";
 import { CommandError } from "../src/errors";
@@ -23,12 +23,29 @@ describe("Checks and browser auxiliary shutoff for af sessions", () => {
     rmSync(baseDir, { recursive: true, force: true });
   });
 
-  const makeCore = (afSessionIds: Set<string>): RunnerCore => ({
+  const makeCore = (
+    afSessionIds: Set<string>,
+    afWorktrees: Set<string> = new Set(),
+  ): RunnerCore => ({
     home: baseDir,
     backend: "local",
     version: "1.0.0",
     host: {
       isAfSession: (id: string) => afSessionIds.has(id),
+      isAfWorktree: (cwd: string) => {
+        try {
+          const canonical = existsSync(cwd) ? realpathSync(cwd) : cwd;
+          for (const wt of afWorktrees) {
+            const canonicalWt = existsSync(wt) ? realpathSync(wt) : wt;
+            if (canonical === canonicalWt) return true;
+            const rel = relative(canonicalWt, canonical);
+            if (!rel.startsWith("..") && !isAbsolute(rel)) return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      },
     } as unknown as RunnerCore["host"],
     checks,
     browser: {
@@ -75,15 +92,31 @@ describe("Checks and browser auxiliary shutoff for af sessions", () => {
   });
 
   it("checks loop is off for af session: refuses check.run for af worktree directory", async () => {
-    const core = makeCore(new Set());
-    const afWorktreeDir = join(baseDir, "int-run-xyz");
+    const afWorktreeDir = join(baseDir, "registered-af-wt");
     mkdirSync(afWorktreeDir, { recursive: true });
+    const core = makeCore(new Set(), new Set([afWorktreeDir]));
 
     await expect(
       executeCommand(core, {
         name: "check.run",
         sessionId: "s-normal-1",
         cwd: afWorktreeDir,
+        command: "echo test",
+        timeoutMs: 5000,
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  it("checks loop is off for af session: refuses check.run for .agent-flow directory", async () => {
+    const afDir = join(baseDir, ".agent-flow", "runs", "r1");
+    mkdirSync(afDir, { recursive: true });
+    const core = makeCore(new Set());
+
+    await expect(
+      executeCommand(core, {
+        name: "check.run",
+        sessionId: "s-normal-af-dir",
+        cwd: afDir,
         command: "echo test",
         timeoutMs: 5000,
       }),
@@ -98,6 +131,22 @@ describe("Checks and browser auxiliary shutoff for af sessions", () => {
         sessionId: "s-af-browser",
       } as unknown as Parameters<typeof executeCommand>[1]),
     ).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  it("allows check.run in legitimate user directory with int-* prefix", async () => {
+    const legitDir = join(baseDir, "int-api-service");
+    mkdirSync(legitDir, { recursive: true });
+    const core = makeCore(new Set());
+
+    const result = await executeCommand(core, {
+      name: "check.run",
+      sessionId: "s-legit-int",
+      cwd: legitDir,
+      command: "node -e 'process.exit(0)'",
+      timeoutMs: 5000,
+    });
+
+    expect(result).toMatchObject({ exitCode: 0 });
   });
 
   it("disable proof: check.run succeeds for regular non-af session in normal directory", async () => {

@@ -164,6 +164,8 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
         home: core.home,
         supervisor: core.supervisor,
         emit: core.emit,
+        isAfSession: (id) => host.isAfSession(id),
+        isAfWorktree: (p) => host.isAfWorktree(p),
       });
     case "workspace.remove":
       return removeWithLeftovers(command, {
@@ -223,7 +225,7 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
       const isAf =
         host.isAfSession(command.sessionId) ||
         (command.cwd
-          ? command.cwd.split(sep).some((s) => s.startsWith("int-") || s === ".agent-flow")
+          ? host.isAfWorktree(command.cwd) || command.cwd.split(sep).includes(".agent-flow")
           : false);
       if (isAf) {
         throw new CommandError("unsupported", "Checks are disabled for af sessions");
@@ -290,10 +292,19 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
     default: {
       // Only `browser.*` commands reach here (checked by the type below).
       const browserCommand: Extract<RunnerCommand, { name: `browser.${string}` }> = command;
-      if ("sessionId" in browserCommand && typeof browserCommand.sessionId === "string") {
-        if (host.isAfSession(browserCommand.sessionId)) {
-          throw new CommandError("unsupported", "Browser is disabled for af sessions");
-        }
+      const sessionId =
+        "sessionId" in browserCommand && typeof browserCommand.sessionId === "string"
+          ? browserCommand.sessionId
+          : undefined;
+      const cwd =
+        "cwd" in browserCommand && typeof browserCommand.cwd === "string"
+          ? browserCommand.cwd
+          : undefined;
+      const isAf =
+        (sessionId ? host.isAfSession(sessionId) : false) ||
+        (cwd ? host.isAfWorktree(cwd) || cwd.split(sep).includes(".agent-flow") : false);
+      if (isAf) {
+        throw new CommandError("unsupported", "Browser is disabled for af sessions");
       }
       return core.browser.execute(browserCommand);
     }

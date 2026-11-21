@@ -1,6 +1,6 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CommandError } from "../src/errors";
 import { ProcessSupervisor } from "../src/process/supervisor";
@@ -11,6 +11,7 @@ describe("TerminalHost af worktree protection", () => {
   let supervisor: ProcessSupervisor;
   let terminalHost: TerminalHost;
   const openedPtyIds: string[] = [];
+  const registeredWorktrees = new Set<string>();
 
   beforeAll(() => {
     baseDir = join(
@@ -26,6 +27,20 @@ describe("TerminalHost af worktree protection", () => {
       supervisor,
       maxLines: 100,
       maxChars: 1000,
+      isAfWorktree: (cwd: string) => {
+        try {
+          const canonical = existsSync(cwd) ? realpathSync(cwd) : cwd;
+          for (const wt of registeredWorktrees) {
+            const canonicalWt = existsSync(wt) ? realpathSync(wt) : wt;
+            if (canonical === canonicalWt) return true;
+            const rel = relative(canonicalWt, canonical);
+            if (!rel.startsWith("..") && !isAbsolute(rel)) return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      },
     });
   });
 
@@ -36,15 +51,16 @@ describe("TerminalHost af worktree protection", () => {
     rmSync(baseDir, { recursive: true, force: true });
   });
 
-  it("terminal refuses worktree cwd matching int-*", () => {
-    const afWorktreeDir = join(baseDir, "int-run-abc");
+  it("terminal refuses registered af worktree cwd", () => {
+    const afWorktreeDir = join(baseDir, "af-worktree-alpha");
     mkdirSync(afWorktreeDir, { recursive: true });
+    registeredWorktrees.add(afWorktreeDir);
 
     let thrown: unknown;
     try {
       terminalHost.open({
         name: "pty.open",
-        ptyId: "pty-refused-1",
+        ptyId: "pty-refused-registered",
         cwd: afWorktreeDir,
         cols: 80,
         rows: 24,
@@ -54,20 +70,46 @@ describe("TerminalHost af worktree protection", () => {
     }
 
     expect(thrown).toBeInstanceOf(CommandError);
-    expect((thrown as CommandError).code).toBe("409");
-    expect(terminalHost.ids()).not.toContain("pty-refused-1");
+    expect((thrown as CommandError).code).toBe("af_worktree_forbidden");
+    expect(terminalHost.ids()).not.toContain("pty-refused-registered");
+  });
+
+  it("terminal refuses symlink pointing to registered af worktree", () => {
+    const targetDir = join(baseDir, "af-worktree-beta");
+    mkdirSync(targetDir, { recursive: true });
+    registeredWorktrees.add(targetDir);
+
+    const symlinkDir = join(baseDir, "symlink-to-beta");
+    symlinkSync(targetDir, symlinkDir);
+
+    let thrown: unknown;
+    try {
+      terminalHost.open({
+        name: "pty.open",
+        ptyId: "pty-refused-symlink",
+        cwd: symlinkDir,
+        cols: 80,
+        rows: 24,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(CommandError);
+    expect((thrown as CommandError).code).toBe("af_worktree_forbidden");
+    expect(terminalHost.ids()).not.toContain("pty-refused-symlink");
   });
 
   it("terminal refuses worktree cwd inside .agent-flow directory", () => {
-    const afWorktreeDir = join(baseDir, ".agent-flow", "worktrees", "worker-1");
-    mkdirSync(afWorktreeDir, { recursive: true });
+    const afInternalDir = join(baseDir, ".agent-flow", "worktrees", "worker-1");
+    mkdirSync(afInternalDir, { recursive: true });
 
     let thrown: unknown;
     try {
       terminalHost.open({
         name: "pty.open",
-        ptyId: "pty-refused-2",
-        cwd: afWorktreeDir,
+        ptyId: "pty-refused-agent-flow",
+        cwd: afInternalDir,
         cols: 80,
         rows: 24,
       });
@@ -76,15 +118,33 @@ describe("TerminalHost af worktree protection", () => {
     }
 
     expect(thrown).toBeInstanceOf(CommandError);
-    expect((thrown as CommandError).code).toBe("409");
-    expect(terminalHost.ids()).not.toContain("pty-refused-2");
+    expect((thrown as CommandError).code).toBe("af_worktree_forbidden");
+    expect(terminalHost.ids()).not.toContain("pty-refused-agent-flow");
   });
 
-  it("disable proof: opening terminal in regular directory succeeds without 409", async () => {
-    const regularDir = join(baseDir, "regular-dir");
+  it("terminal allows legitimate user directory matching int-* prefix", async () => {
+    const legitDir = join(baseDir, "int-api-gateway");
+    mkdirSync(legitDir, { recursive: true });
+
+    const result = terminalHost.open({
+      name: "pty.open",
+      ptyId: "pty-legit-int",
+      cwd: legitDir,
+      cols: 80,
+      rows: 24,
+    });
+
+    openedPtyIds.push("pty-legit-int");
+    expect(result.pid).toBeDefined();
+    expect(terminalHost.ids()).toContain("pty-legit-int");
+    await terminalHost.close("pty-legit-int");
+  });
+
+  it("disable proof: opening terminal succeeds when directory is not registered as af worktree", async () => {
+    const regularDir = join(baseDir, "regular-allowed-dir");
     mkdirSync(regularDir, { recursive: true });
 
-    terminalHost.open({
+    const result = terminalHost.open({
       name: "pty.open",
       ptyId: "pty-normal-1",
       cwd: regularDir,
@@ -93,6 +153,7 @@ describe("TerminalHost af worktree protection", () => {
     });
 
     openedPtyIds.push("pty-normal-1");
+    expect(result.pid).toBeDefined();
     expect(terminalHost.ids()).toContain("pty-normal-1");
     await terminalHost.close("pty-normal-1");
   });

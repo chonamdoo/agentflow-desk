@@ -1,4 +1,5 @@
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+import { logSpawn } from "@codeden/providers";
 import { isInside } from "../util/paths";
 import { childEnv } from "./env";
 import {
@@ -83,6 +84,7 @@ export class ProcessSupervisor {
     });
     const pid = child.pid;
     if (pid !== undefined) {
+      logSpawn(pid, command);
       this.tracked.set(pid, { pid, label: opts.label ?? command, cwd: opts.cwd });
       child.once("exit", () => this.tracked.delete(pid));
     }

@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { RunnerCommandName, RunnerCommandOf, Session } from "@codeden/contracts";
+import type { RunnerCommandName, RunnerCommandOf } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { McpTokenStore } from "../src/mcp/tokens";
 import { RunnerCommandError } from "../src/runner/client";
@@ -9,7 +9,6 @@ import type { RunnerPort } from "../src/services/runner-port";
 import { planRetry } from "../src/services/sessions/auto-retry";
 import { ChecksLoop } from "../src/services/sessions/checks-loop";
 import { SessionLauncher } from "../src/services/sessions/launcher";
-import { sampleSession } from "./helpers";
 import { createGithubEnv, type GithubEnv } from "./support/github-env";
 
 describe("SessionLauncher afScope and auxiliary process controls", () => {
@@ -24,8 +23,8 @@ describe("SessionLauncher afScope and auxiliary process controls", () => {
       isConnected: () => true,
       runnerId: () => "r1",
       providers: () => [
-        { id: "codex", displayName: "Codex" },
-        { id: "claude", displayName: "Claude" },
+        { id: "codex", displayName: "Codex", capabilities: { vendorHistory: false } },
+        { id: "claude", displayName: "Claude", capabilities: { vendorHistory: false } },
       ],
       mcpProxyUrl: () => null,
       waitForConnection: async () => true,
@@ -125,26 +124,63 @@ describe("SessionLauncher afScope and auxiliary process controls", () => {
     expect(runFailedItems).toHaveLength(1);
   });
 
-  it("uses requested provider", () => {
-    const codexSession: Session = {
-      ...sampleSession,
-      id: "s-codex",
+  it("uses requested provider", async () => {
+    const codexSession = env.addSession({
+      status: "idle",
       provider: "codex",
-      afScope: { run: "r1", task: "t1", attempt: 1, statusFile: "/tmp/status.json" },
-    };
+      afScope: { run: "r1", task: "t1", attempt: 1, statusFile: join(env.dir, "status.json") },
+    });
     const codexOpts = launcher.sessionOptions(codexSession);
     expect(codexOpts.afScope).toBeDefined();
     expect(codexOpts.afScope?.run).toBe("r1");
 
-    const claudeSession: Session = {
-      ...sampleSession,
-      id: "s-claude",
+    await launcher.resume(codexSession);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: "session.start",
+          sessionId: codexSession.id,
+          providerId: "codex",
+        }),
+      ]),
+    );
+
+    const claudeSession = env.addSession({
+      status: "idle",
       provider: "claude",
-      afScope: { run: "r2", task: "t2", attempt: 2, statusFile: "/tmp/status.json" },
-    };
+      afScope: { run: "r2", task: "t2", attempt: 2, statusFile: join(env.dir, "status.json") },
+    });
     const claudeOpts = launcher.sessionOptions(claudeSession);
     expect(claudeOpts.afScope).toBeDefined();
     expect(claudeOpts.afScope?.run).toBe("r2");
+
+    await launcher.resume(claudeSession);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: "session.start",
+          sessionId: claudeSession.id,
+          providerId: "claude",
+        }),
+      ]),
+    );
+  });
+
+  it("non-af ECONNREFUSED still fails and creates run_failed inbox item", () => {
+    const normal = env.addSession({
+      status: "starting",
+      afScope: undefined,
+      af_run: undefined,
+    });
+
+    launcher.fail(normal.id, "start", new Error("connect ECONNREFUSED 127.0.0.1:8080"));
+
+    const updated = env.repo.get(normal.id);
+    expect(updated.status).toBe("failed");
+    const runFailedItems = env.inbox
+      .list({ sessionId: normal.id })
+      .filter((i) => i.kind === "run_failed");
+    expect(runFailedItems).toHaveLength(1);
   });
 
   it("no aux process after exit: checks loop is off for af session", async () => {
