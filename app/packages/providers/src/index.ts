@@ -30,6 +30,7 @@ export { brokenInstallMessage } from "./util/detect-exe";
 export { type DiskStat, DiskWorkspace, tempPathFor } from "./util/disk-workspace";
 export {
   isElectronRuntime,
+  logSpawn,
   ownNodeEnv,
   type ResolvedCommand,
   resolveExecutable,
@@ -54,6 +55,13 @@ export {
 } from "./util/login-shell-path";
 export { resolveNpm } from "./util/npm";
 export { npmFailure, type RunNpmOptions, runNpm } from "./util/npm-run";
+export {
+  type AfScope,
+  readScopeStatus,
+  shellQuote,
+  wrapCommand,
+  wrapperScript,
+} from "./util/scope";
 export {
   defaultShell,
   quoteForShell,

@@ -8,6 +8,7 @@ import {
   type UserInput,
   type WorkspaceRequest,
 } from "@codeden/contracts";
+import { readScopeStatus } from "@codeden/providers";
 import type { SandboxService } from "../../execution/sandboxes";
 import { codedenSystemPrompt, MCP_SERVER_NAME } from "../../mcp/prompt";
 import type { McpTokenStore } from "../../mcp/tokens";
@@ -108,6 +109,10 @@ export class SessionLauncher {
     try {
       await this.start(sessionId, opts);
     } catch (error) {
+      if (this.isScopeRefused(sessionId, error)) {
+        this.handleScopeRefused(sessionId);
+        return;
+      }
       const code = unansweredCode(error);
       if (code) setUnanswered(this.deps.repo, sessionId, { code, at: new Date().toISOString() });
       this.fail(sessionId, "start", error);
@@ -272,6 +277,10 @@ export class SessionLauncher {
    * (or updated the session's open one), so no second item is raised for the same failure.
    */
   fail(sessionId: string, key: string, error: unknown): void {
+    if (this.isScopeRefused(sessionId, error)) {
+      this.handleScopeRefused(sessionId);
+      return;
+    }
     const message = errorMessage(error);
     this.deps.log?.(`session ${sessionId}: ${message}`);
     const found = this.deps.repo.find(sessionId);
@@ -281,6 +290,29 @@ export class SessionLauncher {
     );
     if (runnerErrorCode(error) === "open_failed") return;
     this.deps.inbox.raiseRunFailed(session, key, message);
+  }
+
+  private isScopeRefused(sessionId: string, error: unknown): boolean {
+    const code = runnerErrorCode(error);
+    if (code === "scope_refused") return true;
+    const msg = errorMessage(error);
+    if (msg.includes("scope_refused") || msg.includes("refused")) return true;
+    const found = this.deps.repo.find(sessionId);
+    const scope = found?.session.afScope;
+    if (scope) {
+      const status = readScopeStatus(scope.statusFile);
+      if (status?.scope === "refused") return true;
+    }
+    return false;
+  }
+
+  private handleScopeRefused(sessionId: string): void {
+    this.deps.log?.(`session ${sessionId}: scope execution refused`);
+    this.deps.repo.update(sessionId, (s) => ({
+      ...s,
+      status: "stopped",
+      endedAt: s.endedAt ?? new Date().toISOString(),
+    }));
   }
 
   /**
@@ -385,6 +417,7 @@ export class SessionLauncher {
       mcpServers,
       ...(ownBranch(session) ? { ownBranch: ownBranch(session) } : {}),
       ...(project?.agentCiEnv === false ? { ciEnv: false } : {}),
+      ...(session.afScope ? { afScope: session.afScope } : {}),
     });
   }
 

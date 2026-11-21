@@ -32,6 +32,17 @@ export function reduceProcessEvent(
     d.putInbox(closeInbox(inbox, "dismissed", { status: "cancelled", reason: event.state }, ts));
   }
 
+  const isAf = Boolean(session.af_run || session.afScope);
+  if (isAf) {
+    if (!FINAL.has(session.status)) {
+      d.putSession(
+        { ...session, status: "stopped", endedAt: session.endedAt ?? ts, updatedAt: ts },
+        record.usage,
+      );
+    }
+    return d.mutations();
+  }
+
   if (event.state === "exited" && event.reason === "runner_exit") {
     // The runner is draining or shutting down: the session stays resumable (§4.2). A turn
     // that was cut off is marked interrupted so recovery continues it after the restart.

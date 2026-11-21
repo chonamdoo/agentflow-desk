@@ -171,6 +171,10 @@ export class SessionLifecycle {
         changedFiles: [...new Set(changedFiles)],
       };
 
+      if (session.af_run || session.afScope) {
+        return;
+      }
+
       if (
         !session.title &&
         !this.titling.has(sessionId) &&

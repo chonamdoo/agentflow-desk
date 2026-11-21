@@ -69,13 +69,15 @@ export class SessionRecovery {
     // arrive in the same read as the reply) and must not be mistaken for a cut-off one.
     const candidates = repo
       .list({ status: [...CUT_OFF] })
-      .filter((s) => !sessions.launching.has(s.id) && onThisRunner(s.id))
+      .filter((s) => !s.af_run && !s.afScope && !sessions.launching.has(s.id) && onThisRunner(s.id))
       .map((s) => s.id);
     // Still cut off: not being started, and no message, Retry or queued delivery on its way.
     const stillCutOff = (id: string) => {
       const session = repo.find(id)?.session;
       return (
         !!session &&
+        !session.af_run &&
+        !session.afScope &&
         isCutOff(session.status) &&
         !sessions.launching.has(id) &&
         !sessions.isDelivering(id)

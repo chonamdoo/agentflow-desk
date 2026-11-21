@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { RunnerCommandOf, RunnerCommandResult, RunnerEvent } from "@codeden/contracts";
 import { CommandError } from "../errors";
 import { restoreFiles, topLevel } from "../git/checkpoints";
@@ -234,9 +234,11 @@ export async function prepareWorkspace(
       output: error,
     });
   }
-  const project = target.created && cmd.runProjectSetup !== false ? (config?.setup ?? []) : [];
+  const isAf = target.cwd.split(sep).some((s) => s.startsWith("int-"));
+  const project =
+    !isAf && target.created && cmd.runProjectSetup !== false ? (config?.setup ?? []) : [];
   const held = project.length > 0 && !seen(project, cmd.seenSetups);
-  const commands = [...(held ? [] : project), ...cmd.setupCommands];
+  const commands = isAf ? [] : [...(held ? [] : project), ...cmd.setupCommands];
   let setup: SetupStep[] = [];
   if (commands.length > 0) {
     setup = await runSetup({

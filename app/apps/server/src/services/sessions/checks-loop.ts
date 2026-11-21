@@ -131,6 +131,7 @@ export class ChecksLoop {
     const session = this.deps.repo.find(sessionId)?.session;
     const checks = session?.checks;
     if (!session || !checks || session.rootThreadId !== event.threadId) return;
+    if (session.af_run || session.afScope) return;
     // A compaction changes no files and finishes no work: nothing to check, no round to start.
     if (this.deps.repo.turn(sessionId, event.turnId)?.kind === "compact") return;
     if (loopSkipReason(session) || this.deps.hasPendingMessage(sessionId)) return;

@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type {
   CanUseTool,
   EffortLevel,
@@ -18,6 +19,8 @@ import {
 import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
 import { explicitModel } from "../util/model";
+import type { AfScope } from "../util/scope";
+import { wrapperScript } from "../util/scope";
 import { permissionModeFor } from "./permissions";
 import { EDIT_TOOLS } from "./tools";
 
@@ -59,7 +62,18 @@ export function trustedMcpTools(
 /** Point the SDK at the user's installed `claude` (native binary or JS entry point). */
 export function executableOptions(
   cmd: ResolvedCommand,
+  scope?: AfScope,
+  afPath?: string,
 ): Pick<Options, "pathToClaudeCodeExecutable" | "executable"> {
+  if (scope) {
+    const script = wrapperScript(scope, cmd.kind === "node-script" ? cmd.script : cmd.path, afPath);
+    const wrapperDir = dirname(scope.statusFile);
+    mkdirSync(wrapperDir, { recursive: true });
+    const wrapperPath = join(wrapperDir, `claude-wrapper-${scope.run}.sh`);
+    writeFileSync(wrapperPath, script, { mode: 0o755 });
+    chmodSync(wrapperPath, 0o755);
+    return { pathToClaudeCodeExecutable: wrapperPath };
+  }
   if (cmd.kind === "native") return { pathToClaudeCodeExecutable: cmd.path };
   if (cmd.kind === "node-script")
     return { pathToClaudeCodeExecutable: cmd.script, executable: "node" };
@@ -76,12 +90,17 @@ export function executableOptions(
  */
 export function claudeEnv(
   extra: Record<string, string> | undefined,
+  isScoped = false,
 ): Record<string, string | undefined> {
-  return {
+  const env: Record<string, string | undefined> = {
     ...agentEnv(extra),
     CLAUDE_AGENT_SDK_CLIENT_APP: `codeden/${CODEDEN_VERSION}`,
     CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
   };
+  if (isScoped) {
+    delete env.PATH;
+  }
+  return env;
 }
 
 export interface QueryOptionsInput {
@@ -121,7 +140,7 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
   const bypass = permissionModeFor(session.autonomy, false) === "bypassPermissions";
   const effort = claudeEffort(session.effort);
   return {
-    ...executableOptions(input.executable),
+    ...executableOptions(input.executable, session.afScope),
     cwd: session.cwd,
     additionalDirectories: session.additionalDirectories,
     ...(explicitModel(session.model) ? { model: explicitModel(session.model) } : {}),
@@ -142,7 +161,7 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
       preset: "claude_code",
       ...(session.systemPrompt ? { append: session.systemPrompt } : {}),
     },
-    env: claudeEnv(session.env),
+    env: claudeEnv(session.env, Boolean(session.afScope)),
     canUseTool: input.canUseTool,
     hooks: input.hooks,
     abortController: input.abortController,

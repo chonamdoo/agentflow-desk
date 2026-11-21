@@ -1,6 +1,8 @@
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
+import { type AfScope, wrapCommand } from "./scope";
 
 /**
  * How to launch a resolved executable. On Windows, npm-style `.cmd` shims cannot be spawned
@@ -176,19 +178,50 @@ export function quoteCmdArg(arg: string): string {
 }
 
 /** Spawn a resolved executable. Uses `windowsVerbatimArguments` for the cmd.exe fallback. */
+export function logSpawn(pid: number | undefined, argv0: string, session?: string | null): void {
+  if (pid === undefined) return;
+  if (process.env.AFDESK_TEST !== "1") return;
+  const home = process.env.HOME ?? homedir();
+  const file = path.join(home, "spawn-log.jsonl");
+  try {
+    const line = `${JSON.stringify({ pid, argv0, session: session ?? null })}\n`;
+    appendFileSync(file, line);
+  } catch {}
+}
+
 export function spawnResolved(
   cmd: ResolvedCommand,
   args: readonly string[],
   options: SpawnOptions = {},
+  extra?: { scope?: AfScope; afPath?: string; session?: string },
 ): ChildProcess {
-  const [file, argv] = spawnArgs(cmd, args);
-  const asNode = cmd.kind === "node-script" && scriptRuntime().electron;
-  return spawn(file, argv, {
+  let [file, argv] = spawnArgs(cmd, args);
+  let asNode = cmd.kind === "node-script" && scriptRuntime().electron;
+  let verbatim = cmd.kind === "shell-script";
+
+  let spawnOpts = options;
+  if (extra?.scope) {
+    const wrapped = wrapCommand(extra.scope, file, argv, extra.afPath);
+    file = wrapped.command;
+    argv = wrapped.args;
+    asNode = false;
+    verbatim = false;
+    if (spawnOpts.env && "PATH" in spawnOpts.env) {
+      const { PATH: _ignored, ...rest } = spawnOpts.env as Record<string, string | undefined>;
+      spawnOpts = { ...spawnOpts, env: rest };
+    }
+  }
+
+  const child = spawn(file, argv, {
     windowsHide: true,
-    ...options,
-    ...(asNode ? { env: ownNodeEnv(options.env ?? process.env) } : {}),
-    ...(cmd.kind === "shell-script" ? { windowsVerbatimArguments: true } : {}),
+    ...spawnOpts,
+    ...(asNode ? { env: ownNodeEnv(spawnOpts.env ?? process.env) } : {}),
+    ...(verbatim ? { windowsVerbatimArguments: true } : {}),
   });
+
+  logSpawn(child.pid, file, extra?.session);
+
+  return child;
 }
 
 export interface RunResult {

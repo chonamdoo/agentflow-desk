@@ -208,6 +208,15 @@ export const StartSessionRequest = z.object({
    * a conflict that is closed already or belongs to another project is left alone.
    */
   replacesConflict: Id.optional(),
+  af_run: z.string().optional(),
+  afScope: z
+    .object({
+      run: z.string(),
+      task: z.string(),
+      attempt: z.number(),
+      statusFile: z.string(),
+    })
+    .optional(),
 });
 export type StartSessionRequest = z.infer<typeof StartSessionRequest>;
 export type StartSessionRequestInit = z.input<typeof StartSessionRequest>;

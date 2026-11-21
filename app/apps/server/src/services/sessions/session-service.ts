@@ -798,6 +798,8 @@ export class SessionService {
       createdAt: now,
       updatedAt: now,
       endedAt: null,
+      af_run: req.af_run ?? req.afScope?.run ?? null,
+      afScope: req.afScope ?? null,
     };
   }
 

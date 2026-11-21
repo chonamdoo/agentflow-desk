@@ -356,7 +356,12 @@ export class CodexSession implements ProviderSession {
           }),
         onExit: (code, stderr) => this.onExit(code, stderr, started),
       },
-      { env: this.opts.env, cwd: this.opts.cwd },
+      {
+        env: this.opts.env,
+        cwd: this.opts.cwd,
+        scope: this.opts.afScope,
+        session: this.opts.sessionId,
+      },
     );
     started = rpc;
     this.rpc = rpc;
@@ -470,7 +475,9 @@ export class CodexSession implements ProviderSession {
       ...(stderr ? { detail: stderr.slice(-2000) } : {}),
     });
     this.turnPending = false;
-    this.archiveAfterExit(exited);
+    if (!this.opts.afScope) {
+      this.archiveAfterExit(exited);
+    }
   }
 
   /**
@@ -480,6 +487,7 @@ export class CodexSession implements ProviderSession {
    * still writes to the thread). The next start waits for this archive (`boot`).
    */
   private archiveAfterExit(exited: CodexRpc | undefined): void {
+    if (this.opts.afScope) return;
     const threadId = this.mapper.codexThreadId;
     if (!exited || exited !== this.openedOn || !threadId) return;
     this.openedOn = undefined;

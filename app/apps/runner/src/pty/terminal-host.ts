@@ -1,13 +1,13 @@
 import { accessSync, chmodSync, constants, existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import type {
   RunnerCommandOf,
   RunnerCommandResult,
   RunnerEvent,
   RunnerStream,
 } from "@codeden/contracts";
-import { defaultShell } from "@codeden/providers";
+import { defaultShell, logSpawn } from "@codeden/providers";
 import type * as NodePty from "node-pty";
 import { CommandError } from "../errors";
 import { cwdMissing } from "../git/exec";
@@ -109,13 +109,19 @@ export class TerminalHost {
       throw new CommandError("pty_exists", `Terminal ${cmd.ptyId} already exists`);
     }
     if (!existsSync(cmd.cwd)) throw cwdMissing(cmd.cwd);
-    const pty = ptyModule.spawn(cmd.shell ?? defaultShell(), cmd.args ?? [], {
+    const resolvedCwd = resolve(cmd.cwd);
+    if (resolvedCwd.split(sep).some((seg) => seg.startsWith("int-") || seg === ".agent-flow")) {
+      throw new CommandError("409", "Cannot open terminal inside af worktree");
+    }
+    const shellExe = cmd.shell ?? defaultShell();
+    const pty = ptyModule.spawn(shellExe, cmd.args ?? [], {
       name: "xterm-256color",
       cols: cmd.cols,
       rows: cmd.rows,
       cwd: cmd.cwd,
       env: childEnv({ TERM: "xterm-256color", COLORTERM: "truecolor", ...cmd.env }),
     });
+    logSpawn(pty.pid, shellExe, cmd.sessionId);
     const term: Terminal = {
       pty,
       cwd: resolve(cmd.cwd),

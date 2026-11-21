@@ -1,3 +1,4 @@
+import { sep } from "node:path";
 import type {
   McpLinkResponse,
   RunnerBackendId,
@@ -218,8 +219,17 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
       await terminals.close(command.ptyId);
       return {};
 
-    case "check.run":
+    case "check.run": {
+      const isAf =
+        host.isAfSession(command.sessionId) ||
+        (command.cwd
+          ? command.cwd.split(sep).some((s) => s.startsWith("int-") || s === ".agent-flow")
+          : false);
+      if (isAf) {
+        throw new CommandError("unsupported", "Checks are disabled for af sessions");
+      }
       return core.checks.run(command);
+    }
     case "check.cancel":
       return { cancelled: core.checks.cancel(command.sessionId) };
 
@@ -280,6 +290,11 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
     default: {
       // Only `browser.*` commands reach here (checked by the type below).
       const browserCommand: Extract<RunnerCommand, { name: `browser.${string}` }> = command;
+      if ("sessionId" in browserCommand && typeof browserCommand.sessionId === "string") {
+        if (host.isAfSession(browserCommand.sessionId)) {
+          throw new CommandError("unsupported", "Browser is disabled for af sessions");
+        }
+      }
       return core.browser.execute(browserCommand);
     }
   }
