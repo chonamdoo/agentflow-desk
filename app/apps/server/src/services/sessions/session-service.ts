@@ -333,6 +333,7 @@ export class SessionService {
     from: QueueSender = "user",
   ): Promise<SendMessageResponse> {
     const session = this.deps.repo.get(id);
+    this.deps.legacyGuard?.assertAfSessionLive(session, "messages");
     if (NOT_STARTED.has(session.status)) return this.enqueue(id, req.input, from);
     // A turn on its way to the runner counts as running, though there is nothing to steer yet.
     const delivering = this.delivering.has(id);
@@ -375,6 +376,7 @@ export class SessionService {
 
   async steer(id: string, raw: UserInput): Promise<void> {
     const session = this.deps.repo.get(id);
+    this.deps.legacyGuard?.assertAfSessionLive(session, "steer");
     if (!BUSY.has(session.status)) throw conflict("No turn is running", "no_turn");
     if (!this.provider(session.provider, id)?.capabilities.steer) {
       throw conflict("This provider cannot steer a running turn", "unsupported");
@@ -408,6 +410,7 @@ export class SessionService {
    */
   async compact(id: string): Promise<CompactSessionResponse> {
     const session = this.deps.repo.get(id);
+    this.deps.legacyGuard?.assertAfSessionLive(session, "compact");
     const refusal = compactRefusal(session, this.provider(session.provider, id), {
       delivering: this.delivering.has(id),
       queued: this.deps.outbox.count(id),
@@ -459,6 +462,11 @@ export class SessionService {
    */
   async stop(id: string): Promise<Session> {
     const session = this.deps.repo.get(id);
+    const afRun = this.deps.legacyGuard?.sessionRun(session) ?? null;
+    if (afRun) {
+      await this.deps.legacyGuard?.abortRun(afRun, session);
+      return this.deps.repo.get(id);
+    }
     this.deps.outbox.clear(id);
     this.holds.release(id);
     if (session.status !== "queued" && session.status !== "created") {

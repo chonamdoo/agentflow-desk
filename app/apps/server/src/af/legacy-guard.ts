@@ -25,9 +25,11 @@ export interface AfLegacyGuardBacking {
   isAfProject?(projectId: string, projectPath?: string | null): boolean;
   inboxOrigin?(id: string): AfInboxOriginInfo | null | undefined;
   afInboxIdsForFilter?(filter: InboxDismissFilter): readonly string[];
-  abortRun?(runId: string, session: Session): Promise<unknown> | unknown;
-  closeRun?(runId: string, session: Session): Promise<unknown> | unknown;
+  abortRun?(runId: string, session: Session): Promise<void> | void;
+  closeRun?(runId: string, session: Session): Promise<void> | void;
 }
+
+export type AfGuardedSessionAction = "fork" | "handoff" | "review" | "restore" | "commit" | "push";
 
 export interface AfLegacyRouteGuard {
   sessionRun(session: Session): string | null;
@@ -35,7 +37,7 @@ export interface AfLegacyRouteGuard {
   isAfWorktreePath(targetPath: string): boolean;
   assertCreateSessionAllowed(req: StartSessionRequest, projectPath: string | null): void;
   assertTerminalOpenAllowed(cwd: string): void;
-  assertNotAfSession(session: Session, action: "fork" | "handoff" | "review"): void;
+  assertNotAfSession(session: Session, action: AfGuardedSessionAction): void;
   assertAfSessionLive(session: Session, action: "messages" | "steer" | "compact"): void;
   assertAfSendNowAllowed(session: Session): void;
   canAutoDeliverQueue(session: Session): boolean;
@@ -53,13 +55,25 @@ type SessionWithAfRun = Session & { af_run?: string | null };
 const ACTIVE_TURN_STATUSES = new Set<string>(["running", "waiting"]);
 const ENDED_DESIRED = new Set<AfRunDesired>(["done", "aborted"]);
 const SLASH_COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9:_-]*$/;
+const FILESYSTEM_ROOT_SEGMENTS = new Set([
+  "tmp",
+  "var",
+  "etc",
+  "usr",
+  "home",
+  "Users",
+  "opt",
+  "bin",
+  "dev",
+]);
 
 export function isPureSlashCommand(text: string): boolean {
   const trimmed = text.trim();
-  if (!trimmed.startsWith("/")) return false;
+  if (!trimmed.startsWith("/") || trimmed.includes("\n")) return false;
   const spaceIdx = trimmed.search(/\s/);
   const token = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
-  return SLASH_COMMAND_NAME.test(token.slice(1));
+  const name = token.slice(1);
+  return SLASH_COMMAND_NAME.test(name) && !FILESYSTEM_ROOT_SEGMENTS.has(name);
 }
 
 export function isSessionTurnActive(
@@ -160,7 +174,7 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
         );
       }
     },
-    assertNotAfSession(session: Session, action: "fork" | "handoff" | "review"): void {
+    assertNotAfSession(session: Session, action: AfGuardedSessionAction): void {
       if (sessionRun(session)) {
         throw conflict(
           `Cannot ${action} an af session through legacy CodeDen routes`,

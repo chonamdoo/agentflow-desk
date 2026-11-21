@@ -9,7 +9,7 @@ import type {
 import type { AfLegacyRouteGuard } from "../../af/legacy-guard";
 import type { EventStore } from "../../events/store";
 import type { SandboxService } from "../../execution/sandboxes";
-import { badRequest, errorMessage } from "../errors";
+import { badRequest, conflict, errorMessage } from "../errors";
 import type { InboxService } from "../inbox-service";
 import type { ProjectService } from "../projects/project-service";
 import { type RunnerDeps, runnerErrorCode, runnerForSession } from "../runner-port";
@@ -153,6 +153,12 @@ export class WorktreeCleanup {
    */
   async archive(id: string, opts: { force?: boolean } = {}): Promise<ArchiveSessionResponse> {
     const current = this.deps.repo.get(id);
+    if (this.isAfProtected(current)) {
+      throw conflict(
+        "af sessions are archived through their run, never through worktree cleanup",
+        "af_session_unsupported",
+      );
+    }
     if (current.role !== "agent") {
       throw badRequest("Only agent sessions can be archived", "not_archivable");
     }

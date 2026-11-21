@@ -78,7 +78,9 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         afGuard.assertAfSessionLive(session, "messages");
         const req = c.req.valid("json");
         const effectiveReq =
-          req.whenBusy === "steer" && isPureSlashCommand(req.input.text)
+          afGuard.sessionRun(session) !== null &&
+          req.whenBusy === "steer" &&
+          isPureSlashCommand(req.input.text)
             ? { ...req, whenBusy: "queue" as const }
             : req;
         return c.json(await s.sessions.send(id, effectiveReq));
@@ -89,6 +91,7 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         afGuard.assertAfSessionLive(session, "steer");
         const { input } = c.req.valid("json");
         if (
+          afGuard.sessionRun(session) !== null &&
           isPureSlashCommand(input.text) &&
           isSessionTurnActive(session, s.sessions.isDelivering(id))
         ) {
@@ -120,7 +123,7 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         const afRun = afGuard.sessionRun(session);
         if (afRun) {
           await afGuard.abortRun(afRun, session);
-          return c.json(session);
+          return c.json(s.sessionRepo.get(id));
         }
         return c.json(await s.sessions.stop(id));
       })
@@ -188,6 +191,7 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         afGuard.assertAfSendNowAllowed(session);
         const queued = s.queue.list(id).find((m) => m.id === messageId);
         if (
+          afGuard.sessionRun(session) !== null &&
           queued &&
           isPureSlashCommand(queued.input.text) &&
           isSessionTurnActive(session, s.sessions.isDelivering(id))

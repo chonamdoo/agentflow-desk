@@ -24,6 +24,7 @@ import { inboxRoutes } from "../src/routes/inbox";
 import { projectRoutes } from "../src/routes/projects";
 import { sessionRoutes } from "../src/routes/sessions";
 import { errorResponse } from "../src/routes/validate";
+import { workbenchRoutes } from "../src/routes/workbench";
 import { type RunningServer, startServer } from "../src/server";
 import { createServices } from "../src/services/container";
 import type { Exec } from "../src/services/exec";
@@ -288,10 +289,11 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     const dir = createTempDir();
     const srv = await startTestServer(dir);
     const sessionsRouter = sessionRoutes(srv.services, TOKEN, DEFAULT_AF_LEGACY_GUARD);
+    const workbenchRouter = workbenchRoutes(srv.services, DEFAULT_AF_LEGACY_GUARD);
     const inboxRouter = inboxRoutes(srv.services, DEFAULT_AF_LEGACY_GUARD);
     const projectsRouter = projectRoutes(srv.services, DEFAULT_AF_LEGACY_GUARD);
 
-    const registeredSessions = sessionsRouter.routes
+    const registeredSessions = [...sessionsRouter.routes, ...workbenchRouter.routes]
       .filter((r) => r.method !== "GET" && r.method !== "HEAD")
       .map((r) => `${r.method} /api/sessions${r.path === "/" ? "" : r.path}`);
     const registeredInbox = inboxRouter.routes
@@ -318,6 +320,10 @@ describe("M1 C7 legacy CodeDen route guards", () => {
       "PATCH /api/sessions/:id/queue/:messageId",
       "DELETE /api/sessions/:id/queue/:messageId",
       "POST /api/sessions/:id/queue/:messageId/send-now",
+      "POST /api/sessions/:id/diff",
+      "POST /api/sessions/:id/restore",
+      "POST /api/sessions/:id/git/commit",
+      "POST /api/sessions/:id/git/push",
       "POST /api/inbox/dismiss",
       "POST /api/inbox/restore",
       "POST /api/inbox/:id/resolve",
@@ -461,6 +467,38 @@ describe("M1 C7 legacy CodeDen route guards", () => {
         nonAfExpectedStatus: 200,
       },
       {
+        route: "POST /api/sessions/:id/diff",
+        method: "POST",
+        path: ({ afLive }) => `/sessions/${afLive}/diff`,
+        body: { kind: "session" },
+        afExpectedStatus: 200,
+        nonAfExpectedStatus: 200,
+      },
+      {
+        route: "POST /api/sessions/:id/restore",
+        method: "POST",
+        path: ({ afLive }) => `/sessions/${afLive}/restore`,
+        body: { paths: ["a.ts"], index: 1 },
+        afExpectedStatus: 409,
+        nonAfExpectedStatus: 200,
+      },
+      {
+        route: "POST /api/sessions/:id/git/commit",
+        method: "POST",
+        path: ({ afLive }) => `/sessions/${afLive}/git/commit`,
+        body: { message: "c" },
+        afExpectedStatus: 409,
+        nonAfExpectedStatus: 200,
+      },
+      {
+        route: "POST /api/sessions/:id/git/push",
+        method: "POST",
+        path: ({ afLive }) => `/sessions/${afLive}/git/push`,
+        body: {},
+        afExpectedStatus: 409,
+        nonAfExpectedStatus: 200,
+      },
+      {
         route: "POST /api/inbox/dismiss",
         method: "POST",
         path: () => "/inbox/dismiss",
@@ -586,11 +624,19 @@ describe("M1 C7 legacy CodeDen route guards", () => {
       }),
       vi.spyOn(tblSrv.services.queue, "delete").mockReturnValue(undefined),
       vi.spyOn(tblSrv.services.queue, "sendNow").mockResolvedValue({ status: "steered" }),
+      vi.spyOn(tblSrv.services.workbench, "diff").mockResolvedValue({} as never),
+      vi.spyOn(tblSrv.services.workbench, "restore").mockResolvedValue({} as never),
+      vi.spyOn(tblSrv.services.workbench, "commit").mockResolvedValue({ commit: null }),
+      vi.spyOn(tblSrv.services.workbench, "push").mockResolvedValue({
+        remote: "origin",
+        branch: "main",
+      }),
     ];
 
     const tableRouter = new Hono()
       .onError((err, c) => errorResponse(err, c))
       .route("/sessions", sessionRoutes(tblSrv.services, TOKEN, tblGuard))
+      .route("/sessions", workbenchRoutes(tblSrv.services, tblGuard))
       .route("/inbox", inboxRoutes(tblSrv.services, tblGuard))
       .route("/projects", projectRoutes(tblSrv.services, tblGuard));
 
@@ -1139,10 +1185,13 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     });
     const queuedId = srv.services.queue.list("q-with-worker")[0]?.id ?? "";
 
+    const pausedRun = state.runs.get("run-paused");
+    if (pausedRun) pausedRun.desired = "live";
     const pausedOutboxMsg = await srv.services.sessions.send("q-paused", {
       input: { text: "stay-queued", attachments: [] },
       whenBusy: "queue",
     });
+    if (pausedRun) pausedRun.desired = "paused";
     expect(pausedOutboxMsg).toEqual({ status: "queued" });
     srv.services.sessionRepo.update("q-paused", (s) => ({ ...s, status: "idle" }));
     await srv.services.sessions.flushOutbox("q-paused");
@@ -1228,7 +1277,7 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     expect(queuedId).toBeTruthy();
   });
 
-  it("enforces t3code #40316: queues pure slash commands on steer/messages during active turn while steering paths", async () => {
+  it("enforces t3code #40316 for af sessions only: queues pure slash commands on steer/messages/send-now during active turn, steers paths, and leaves non-af sessions untouched", async () => {
     expect(isPureSlashCommand("/compact")).toBe(true);
     expect(isPureSlashCommand("  /context  ")).toBe(true);
     expect(isPureSlashCommand("/compact focus on tests")).toBe(true);
@@ -1239,6 +1288,11 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     expect(isPureSlashCommand("hello /compact")).toBe(false);
     expect(isPureSlashCommand("$skill")).toBe(false);
     expect(isPureSlashCommand("/")).toBe(false);
+    expect(isPureSlashCommand("/tmp")).toBe(false);
+    expect(isPureSlashCommand("/Users")).toBe(false);
+    expect(isPureSlashCommand("/etc check this")).toBe(false);
+    expect(isPureSlashCommand("/compact\nfoo")).toBe(false);
+    expect(isPureSlashCommand("/compact\n")).toBe(true);
 
     const dir = createTempDir();
     const repoDir = join(dir, "repo");
@@ -1298,17 +1352,36 @@ describe("M1 C7 legacy CodeDen route guards", () => {
       whenBusy: "steer",
     });
     expect(msgSteerSlash.status).toBe(200);
-    expect(msgSteerSlash.body).toEqual({ status: "queued" });
-    expect(steerSpy).not.toHaveBeenCalled();
-    expect(srv.services.queue.list("slash-non-af").map((m) => m.input.text)).toEqual(["/context"]);
+    expect(msgSteerSlash.body).toEqual({ status: "steered" });
+    expect(steerSpy).toHaveBeenCalledWith("slash-non-af", { text: "/context", attachments: [] });
+    expect(srv.services.queue.list("slash-non-af")).toEqual([]);
+    steerSpy.mockClear();
 
+    const steerNonAfSlash = await api(srv, "POST", "/sessions/slash-non-af/steer", {
+      input: { text: "/compact", attachments: [] },
+    });
+    expect(steerNonAfSlash.status).toBe(200);
+    expect(steerNonAfSlash.body).toEqual({ ok: true });
+    expect(steerSpy).toHaveBeenCalledWith("slash-non-af", { text: "/compact", attachments: [] });
+    expect(srv.services.queue.list("slash-non-af")).toEqual([]);
+    steerSpy.mockClear();
+
+    await srv.services.sessions.send("slash-non-af", {
+      input: { text: "/context", attachments: [] },
+      whenBusy: "queue",
+    });
     const nonAfQueuedSlashId = srv.services.queue.list("slash-non-af")[0]?.id ?? "";
+    const nonAfSendNowSpy = vi
+      .spyOn(srv.services.queue, "sendNow")
+      .mockResolvedValue({ status: "steered" });
     const sendNowNonAfSlash = await api(
       srv,
       "POST",
       `/sessions/slash-non-af/queue/${nonAfQueuedSlashId}/send-now`,
     );
-    expect(sendNowNonAfSlash.status).toBe(409);
+    expect(sendNowNonAfSlash.status).toBe(200);
+    expect(nonAfSendNowSpy).toHaveBeenCalledWith("slash-non-af", nonAfQueuedSlashId);
+    nonAfSendNowSpy.mockRestore();
     expect(steerSpy).not.toHaveBeenCalled();
 
     await srv.services.sessions.send("slash-af", {
@@ -1880,5 +1953,103 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     } finally {
       sendSpy.mockRestore();
     }
+  });
+
+  it("enforces af guards directly in SessionService send/steer/compact/stop, inbox retry, WorktreeCleanup.archive and workbench mutations", async () => {
+    const dir = createTempDir();
+    const repoDir = join(dir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+
+    const { state, guard } = createTestBacking();
+    state.runs.set("run-svc-paused", {
+      run: "run-svc-paused",
+      desired: "paused",
+      hasLiveWorker: false,
+      worktree: join(dir, "wt", "int-svc-paused"),
+    });
+    state.runs.set("run-svc-live", {
+      run: "run-svc-live",
+      desired: "live",
+      hasLiveWorker: true,
+      worktree: join(dir, "wt", "int-svc-live"),
+    });
+
+    const srv = await startTestServer(dir, guard);
+    for (const [id, status] of [
+      ["svc-af-paused", "running"],
+      ["svc-af-live", "running"],
+      ["svc-non-af", "running"],
+    ] as const) {
+      srv.services.sessionRepo.create(makeSessionRecord({ id, cwd: repoDir, status }), {
+        workspaceMode: "worktree",
+        workspaceFallback: null,
+        forced: null,
+        queuedBehind: [],
+      });
+    }
+    state.sessionToRun.set("svc-af-paused", "run-svc-paused");
+    state.sessionToRun.set("svc-af-live", "run-svc-live");
+
+    const input = { text: "direct service call", attachments: [] };
+    await expect(
+      srv.services.sessions.send("svc-af-paused", { input, whenBusy: "queue" }),
+    ).rejects.toMatchObject({ status: 409, code: "af_run_not_live" });
+    await expect(srv.services.sessions.steer("svc-af-paused", input)).rejects.toMatchObject({
+      status: 409,
+      code: "af_run_not_live",
+    });
+    await expect(srv.services.sessions.compact("svc-af-paused")).rejects.toMatchObject({
+      status: 409,
+      code: "af_run_not_live",
+    });
+    expect(srv.services.queue.list("svc-af-paused")).toEqual([]);
+
+    await expect(
+      srv.services.sessions.send("svc-non-af", { input, whenBusy: "queue" }),
+    ).resolves.toEqual({ status: "queued" });
+
+    const stoppedAf = await srv.services.sessions.stop("svc-af-live");
+    expect(stoppedAf.status).toBe("running");
+    expect(state.abortedRuns).toEqual(["run-svc-live"]);
+    const stoppedNonAf = await srv.services.sessions.stop("svc-non-af");
+    expect(stoppedNonAf.status).toBe("stopped");
+    expect(state.abortedRuns).toEqual(["run-svc-live"]);
+
+    seedInboxItem(srv, "cd-svc-failed", {
+      kind: "run_failed",
+      notify: "failure",
+      sessionId: "svc-af-paused",
+    });
+    const runnableSpy = vi.spyOn(srv.services.factory, "providerRunnableNow").mockResolvedValue({
+      runnable: true,
+      reason: null,
+      until: null,
+      detail: null,
+      fix: null,
+      message: null,
+    });
+    try {
+      const retryRes = await api(srv, "POST", "/inbox/cd-svc-failed/retry");
+      expect(retryRes.status).toBe(409);
+      expect(retryRes.body).toMatchObject({ error: { code: "retry_failed" } });
+      expect(srv.services.queue.list("svc-af-paused")).toEqual([]);
+    } finally {
+      runnableSpy.mockRestore();
+    }
+
+    await expect(srv.services.worktreeCleanup.archive("svc-af-paused")).rejects.toMatchObject({
+      status: 409,
+      code: "af_session_unsupported",
+    });
+    expect(srv.services.sessionRepo.get("svc-af-paused").archivedAt).toBeNull();
+
+    const restoreRes = await api(srv, "POST", "/sessions/svc-af-live/restore", { index: 1 });
+    expect(restoreRes.status).toBe(409);
+    const commitRes = await api(srv, "POST", "/sessions/svc-af-live/git/commit", {
+      message: "must not commit",
+    });
+    expect(commitRes.status).toBe(409);
+    const pushRes = await api(srv, "POST", "/sessions/svc-af-live/git/push", {});
+    expect(pushRes.status).toBe(409);
   });
 });
