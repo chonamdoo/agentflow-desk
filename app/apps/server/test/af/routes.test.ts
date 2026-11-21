@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   AF_ROUTES,
   type AfCall,
-  type AfInvoker,
+  type AfInvokeFn,
   type AfResult,
   type BoardAction,
   type ProjectedProject,
@@ -38,6 +38,28 @@ const ALL_OPS = [
   "install",
 ] as const;
 
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(rounds = 6): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
 interface TestHarness {
   app: Hono;
   calls: AfCall[];
@@ -66,7 +88,7 @@ function createHarness(
     timedOut: false,
   });
 
-  const af: AfInvoker = async (call) => {
+  const af: AfInvokeFn = async (call) => {
     calls.push(call);
     return responder(call);
   };
@@ -134,6 +156,7 @@ async function postOp(
 interface ScannedTokens {
   comments: string[];
   strings: string[];
+  nonIndexedStrings: string[];
   identifiers: string[];
   imports: string[];
 }
@@ -141,15 +164,41 @@ interface ScannedTokens {
 function scanTypeScriptSource(source: string): ScannedTokens {
   const comments: string[] = [];
   const strings: string[] = [];
+  const nonIndexedStrings: string[] = [];
   const identifiers: string[] = [];
   const imports: string[] = [];
   let i = 0;
   let expectRegex = true;
   const templateDepths: number[] = [];
   let braceDepth = 0;
+  let prevTokenKind: "ident" | "close" | "openBracket" | "other" = "other";
+  let openBracketWasIndexed = false;
 
   const isIdentStart = (ch: string) => /[A-Za-z_$]/.test(ch);
   const isIdentPart = (ch: string) => /[A-Za-z0-9_$]/.test(ch);
+
+  const peekNextNonWs = (from: number): string => {
+    let pos = from;
+    while (pos < source.length) {
+      const c = source[pos] ?? "";
+      if (c === " " || c === "\t" || c === "\n" || c === "\r") {
+        pos += 1;
+        continue;
+      }
+      return c;
+    }
+    return "";
+  };
+
+  const recordString = (text: string) => {
+    strings.push(text);
+    const isIndexedAccess =
+      prevTokenKind === "openBracket" && openBracketWasIndexed && peekNextNonWs(i) === "]";
+    if (!isIndexedAccess) {
+      nonIndexedStrings.push(text);
+    }
+    prevTokenKind = "other";
+  };
 
   const readTemplateChunk = () => {
     let text = "";
@@ -162,13 +211,13 @@ function scanTypeScriptSource(source: string): ScannedTokens {
       }
       if (ch === "`") {
         i += 1;
-        strings.push(text);
+        recordString(text);
         expectRegex = false;
         return;
       }
       if (ch === "$" && source[i + 1] === "{") {
         i += 2;
-        strings.push(text);
+        recordString(text);
         braceDepth += 1;
         templateDepths.push(braceDepth);
         expectRegex = true;
@@ -219,7 +268,7 @@ function scanTypeScriptSource(source: string): ScannedTokens {
         }
       }
       i += 1;
-      strings.push(text);
+      recordString(text);
       expectRegex = false;
       continue;
     }
@@ -249,6 +298,7 @@ function scanTypeScriptSource(source: string): ScannedTokens {
         i += 1;
       }
       expectRegex = false;
+      prevTokenKind = "other";
       continue;
     }
 
@@ -259,6 +309,7 @@ function scanTypeScriptSource(source: string): ScannedTokens {
       const ident = source.slice(start, i);
       identifiers.push(ident);
       expectRegex = ident === "return" || ident === "throw" || ident === "case";
+      prevTokenKind = "ident";
       continue;
     }
 
@@ -266,6 +317,7 @@ function scanTypeScriptSource(source: string): ScannedTokens {
       braceDepth += 1;
       i += 1;
       expectRegex = true;
+      prevTokenKind = "other";
       continue;
     }
 
@@ -281,23 +333,35 @@ function scanTypeScriptSource(source: string): ScannedTokens {
       braceDepth = Math.max(0, braceDepth - 1);
       i += 1;
       expectRegex = false;
+      prevTokenKind = "other";
+      continue;
+    }
+
+    if (ch === "[") {
+      openBracketWasIndexed = prevTokenKind === "ident" || prevTokenKind === "close";
+      prevTokenKind = "openBracket";
+      i += 1;
+      expectRegex = true;
       continue;
     }
 
     if (ch === ")" || ch === "]") {
       i += 1;
       expectRegex = false;
+      prevTokenKind = "close";
       continue;
     }
 
     if (/[0-9]/.test(ch)) {
       while (i < source.length && /[0-9a-fA-FxXoObBn_.]/.test(source[i] ?? "")) i += 1;
       expectRegex = false;
+      prevTokenKind = "other";
       continue;
     }
 
     i += 1;
     expectRegex = "([,;:=!&|?+-*%^~<>".includes(ch);
+    prevTokenKind = "other";
   }
 
   for (const match of source.matchAll(/\bimport\s+[\s\S]*?\bfrom\s+["']([^"']+)["']/g)) {
@@ -305,7 +369,20 @@ function scanTypeScriptSource(source: string): ScannedTokens {
     if (spec) imports.push(spec);
   }
 
-  return { comments, strings, identifiers, imports };
+  return { comments, strings, nonIndexedStrings, identifiers, imports };
+}
+
+function collectTsFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectTsFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+      results.push(full);
+    }
+  }
+  return results;
 }
 
 const activeServers: Array<{ close: () => Promise<void> }> = [];
@@ -544,6 +621,29 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       timedOut: false,
     });
     expect(h.calls).toHaveLength(1);
+
+    const invokerObjCalls: AfCall[] = [];
+    const objApp = new Hono().route(
+      "/api",
+      afRoutes({
+        af: {
+          af: async (call) => {
+            invokerObjCalls.push(call);
+            return { code: 0, stdout: "ok\n", stderr: "", timedOut: false };
+          },
+        },
+        projection: {
+          getProjects: () => [{ id: "proj-1", path: "/tmp/af-repos/proj-1" }],
+          getRun: () => null,
+        },
+        hostId: "host-desktop-1",
+        homeDir: "/tmp/af-home",
+      }),
+    );
+    const objRes = await postOp(objApp, "pause", { project: "proj-1", run: "run-obj" });
+    expect(objRes.status).toBe(200);
+    expect(invokerObjCalls).toHaveLength(1);
+    expect(invokerObjCalls[0]?.argv).toEqual(["pause", "--run", "run-obj"]);
   });
 
   it("table is closed: rejects unknown ops, prototype keys, invalid payloads, and missing projects with zero af calls", async () => {
@@ -585,17 +685,101 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       { op: "hold", body: { project: "proj-1", mode: "destroy" } },
       { op: "hold", body: { project: "proj-1", mode: "global" } },
       { op: "hold", body: { project: "proj-1", mode: "pause", global: true } },
-      { op: "start", body: { project: "proj-1", title: "T", provider: "gemini", task: "x" } },
       {
         op: "start",
-        body: { project: "proj-1", title: "T", provider: "claude", task: "--no-approval" },
+        body: {
+          project: "proj-1",
+          title: "T",
+          provider: "gemini",
+          composition: "core-stage1",
+          task: "x",
+        },
+      },
+      { op: "start", body: { project: "proj-1", title: "T", provider: "claude", task: "x" } },
+      {
+        op: "start",
+        body: {
+          project: "proj-1",
+          title: "T",
+          provider: "claude",
+          composition: "core-stage1",
+          host: "extra-host",
+          task: "x",
+        },
       },
       {
         op: "start",
-        body: { project: "proj-1", title: "T", provider: "claude", task: "--allow-dirty" },
+        body: {
+          project: "proj-1",
+          title: "T",
+          provider: "claude",
+          composition: "core-stage1",
+          exec_arg: "--unsafe",
+          task: "x",
+        },
       },
-      { op: "start", body: { project: "proj-1", title: "T", provider: "claude", task: "-x" } },
-      { op: "start", body: { project: "proj-1", title: "T", provider: "claude", task: " -x" } },
+      {
+        op: "start",
+        body: {
+          project: "proj-1",
+          title: "T",
+          provider: "claude",
+          composition: "core-stage1",
+          allow_dirty: true,
+          task: "x",
+        },
+      },
+      {
+        op: "start",
+        body: {
+          project: "proj-1",
+          title: "T",
+          provider: "claude",
+          composition: "core-stage1",
+          global: true,
+          task: "x",
+        },
+      },
+      {
+        op: "start",
+        body: {
+          project: "proj-1",
+          title: "T",
+          provider: "claude",
+          composition: "core-stage1",
+          task: "--no-approval",
+        },
+      },
+      {
+        op: "start",
+        body: {
+          project: "proj-1",
+          title: "T",
+          provider: "claude",
+          composition: "core-stage1",
+          task: "--allow-dirty",
+        },
+      },
+      {
+        op: "start",
+        body: {
+          project: "proj-1",
+          title: "T",
+          provider: "claude",
+          composition: "core-stage1",
+          task: "-x",
+        },
+      },
+      {
+        op: "start",
+        body: {
+          project: "proj-1",
+          title: "T",
+          provider: "claude",
+          composition: "core-stage1",
+          task: " -x",
+        },
+      },
       {
         op: "start",
         body: {
@@ -704,6 +888,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       card: "c-fb",
       title: "Fallback project",
       provider: "claude",
+      composition: "core-stage1",
       task: "Run fallback",
     });
     expect(fbRes.status).toBe(200);
@@ -716,6 +901,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         project: "proj-1",
         title: "Bad host",
         provider: "claude",
+        composition: "core-stage1",
         task: "Should fail",
       });
       expect(badHostRes.status).toBe(500);
@@ -726,6 +912,8 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
 
   it("start responds after requested line while still observing the in-flight af promise", async () => {
     const h = createHarness();
+    const invokeStarted = createDeferred<void>();
+    const afSettled = createDeferred<void>();
     let emitLine: ((line: string) => void) | undefined;
     let finishAf: ((result: AfResult) => void) | undefined;
     let afCompleted = false;
@@ -737,20 +925,22 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
           finishAf = (result) => {
             afCompleted = true;
             resolve(result);
+            afSettled.resolve();
           };
+          invokeStarted.resolve();
         }),
     );
 
     const responsePromise = postOp(h.app, "start", {
       project: "proj-1",
-      title: "Async start",
+      title: "- Async start",
       provider: "codex",
       flow: "bugfix@1",
-      reason: "repro",
+      reason: "- repro",
       task: "Fix race",
     });
 
-    await new Promise((r) => setTimeout(r, 15));
+    await invokeStarted.promise;
     expect(h.calls).toHaveLength(1);
     expect(h.calls[0]?.argv).toEqual([
       "start",
@@ -761,13 +951,13 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       "--host",
       "host-desktop-1",
       "--title",
-      "Async start",
+      "- Async start",
       "--provider",
       "codex",
       "--flow",
       "bugfix@1",
       "--reason",
-      "repro",
+      "- repro",
       "Fix race",
     ]);
 
@@ -778,7 +968,10 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
 
     emitLine?.("not-json-diagnostic-line");
     emitLine?.('{"stage":"validating"}');
-    await new Promise((r) => setTimeout(r, 15));
+    emitLine?.(
+      '{"requested":"99999999-9999-4999-8999-999999999999","origin":"card:other","run":"r0"}',
+    );
+    await flushMicrotasks();
     expect(resolvedEarly).toBe(false);
 
     const requestedLine =
@@ -799,7 +992,8 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     });
 
     finishAf?.({ code: 0, stdout: `${requestedLine}\n`, stderr: "", timedOut: false });
-    await new Promise((r) => setTimeout(r, 15));
+    await afSettled.promise;
+    await flushMicrotasks();
     expect(afCompleted).toBe(true);
     expect(h.backgroundErrors).toHaveLength(0);
 
@@ -815,6 +1009,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       card: "c-held",
       title: "Held",
       provider: "claude",
+      composition: "core-stage1",
       task: "Should return 2",
     });
     expect(earlyFail.status).toBe(200);
@@ -826,7 +1021,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     });
   });
 
-  it("server crash mid-op (X10): pre-invoke failures trigger zero calls, and mid-flight disconnects or post-requested rejections avoid compensating calls and unhandled rejections", async () => {
+  it("client disconnect and mid-flight promise error handling avoid compensating calls and unhandled rejections (real SIGKILL X10 awaits C9)", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
       unhandled.push(reason);
@@ -842,13 +1037,19 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(badPreInvoke.status).toBe(404);
       expect(h.calls).toHaveLength(0);
 
+      const startInvoked = createDeferred<void>();
+      const startRejected = createDeferred<void>();
       let emitStartLine: ((line: string) => void) | undefined;
       let rejectStart: ((err: Error) => void) | undefined;
       h.setResponder(
         (call) =>
           new Promise<AfResult>((_resolve, reject) => {
             emitStartLine = call.onLine;
-            rejectStart = reject;
+            rejectStart = (err) => {
+              reject(err);
+              startRejected.resolve();
+            };
+            startInvoked.resolve();
           }),
       );
 
@@ -857,9 +1058,10 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         card: "c-crash",
         title: "Crash after requested",
         provider: "claude",
+        composition: "core-stage1",
         task: "Do work",
       });
-      await new Promise((r) => setTimeout(r, 10));
+      await startInvoked.promise;
       emitStartLine?.(
         '{"requested":"00000000-0000-4000-8000-000000000001","origin":"card:c-crash","run":"run-c"}',
       );
@@ -867,13 +1069,16 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(startRes.status).toBe(200);
 
       rejectStart?.(new Error("af process exited abnormally"));
-      await new Promise((r) => setTimeout(r, 20));
+      await startRejected.promise;
+      await flushMicrotasks();
       expect(h.calls).toHaveLength(1);
       expect(h.backgroundErrors).toHaveLength(1);
       expect(h.backgroundErrors[0]?.op).toBe("start");
       expect(unhandled).toHaveLength(0);
 
       h.calls.length = 0;
+      const abortInvoked = createDeferred<void>();
+      const abortFinished = createDeferred<void>();
       let finishAbort!: (r: AfResult) => void;
       let abortCompleted = false;
       h.setResponder(
@@ -882,7 +1087,9 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
             finishAbort = (r) => {
               abortCompleted = true;
               resolve(r);
+              abortFinished.resolve();
             };
+            abortInvoked.resolve();
           }),
       );
 
@@ -906,7 +1113,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         signal: ac.signal,
       }).catch((err: unknown) => err);
 
-      await new Promise((r) => setTimeout(r, 20));
+      await abortInvoked.promise;
       expect(h.calls).toHaveLength(1);
       ac.abort();
       httpServer.closeAllConnections();
@@ -914,7 +1121,8 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
 
       expect(abortCompleted).toBe(false);
       finishAbort({ code: 0, stdout: "", stderr: "", timedOut: false });
-      await new Promise((r) => setTimeout(r, 20));
+      await abortFinished.promise;
+      await flushMicrotasks();
       expect(abortCompleted).toBe(true);
       expect(h.calls).toHaveLength(1);
       expect(unhandled).toHaveLength(0);
@@ -928,6 +1136,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         card: "c-prerej",
         title: "Pre-requested reject",
         provider: "claude",
+        composition: "core-stage1",
         task: "Fail before requested line",
       });
       expect(preRejectRes.status).toBe(500);
@@ -938,19 +1147,25 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         { code: 0, stdout: "", stderr: "", timedOut: true },
       ]) {
         const bgLogs: string[] = [];
+        const bgInvoked = createDeferred<void>();
+        const bgLogged = createDeferred<void>();
         let emitBgLine: ((line: string) => void) | undefined;
         let finishBg!: (res: AfResult) => void;
         const bgHarness = createHarness({
           onBackgroundError: () => {
             throw new Error("observer boom");
           },
-          log: (msg) => bgLogs.push(msg),
+          log: (msg) => {
+            bgLogs.push(msg);
+            bgLogged.resolve();
+          },
         });
         bgHarness.setResponder(
           (call) =>
             new Promise<AfResult>((resolve) => {
               emitBgLine = call.onLine;
               finishBg = resolve;
+              bgInvoked.resolve();
             }),
         );
         const bgReq = postOp(bgHarness.app, "start", {
@@ -958,18 +1173,60 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
           card: "c-bg",
           title: "Background failure",
           provider: "claude",
+          composition: "core-stage1",
           task: "Complete with error after requested",
         });
-        await new Promise((r) => setTimeout(r, 10));
+        await bgInvoked.promise;
         emitBgLine?.(
           '{"requested":"00000000-0000-4000-8000-000000000001","origin":"card:c-bg","run":"run-bg"}',
         );
         const bgHttpRes = await bgReq;
         expect(bgHttpRes.status).toBe(200);
         finishBg(completion);
-        await new Promise((r) => setTimeout(r, 20));
+        await bgLogged.promise;
         expect(bgLogs.some((line) => line.includes("observer boom"))).toBe(true);
       }
+
+      const defaultLogErrors: string[] = [];
+      const defaultLogInvoked = createDeferred<void>();
+      const defaultLogDone = createDeferred<void>();
+      let emitDefaultLine: ((line: string) => void) | undefined;
+      let finishDefault!: (res: AfResult) => void;
+      const defaultLogHarness = createHarness({
+        onBackgroundError: undefined,
+        log: {
+          error: (msg) => {
+            defaultLogErrors.push(msg);
+            defaultLogDone.resolve();
+          },
+        },
+      });
+      defaultLogHarness.setResponder(
+        (call) =>
+          new Promise<AfResult>((resolve) => {
+            emitDefaultLine = call.onLine;
+            finishDefault = resolve;
+            defaultLogInvoked.resolve();
+          }),
+      );
+      const defaultLogReq = postOp(defaultLogHarness.app, "start", {
+        project: "proj-1",
+        card: "c-deflog",
+        title: "Default logger fallback",
+        provider: "claude",
+        composition: "core-stage1",
+        task: "Log without onBackgroundError",
+      });
+      await defaultLogInvoked.promise;
+      emitDefaultLine?.(
+        '{"requested":"00000000-0000-4000-8000-000000000001","origin":"card:c-deflog","run":"run-dl"}',
+      );
+      expect((await defaultLogReq).status).toBe(200);
+      finishDefault({ code: 2, stdout: "", stderr: "background error", timedOut: false });
+      await defaultLogDone.promise;
+      expect(
+        defaultLogErrors.some((msg) => msg.includes("af background call failed for start")),
+      ).toBe(true);
       expect(unhandled).toHaveLength(0);
     } finally {
       process.off("unhandledRejection", onUnhandled);
@@ -990,6 +1247,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       request_id: bodyRequestId,
       title: "Deterministic test",
       provider: "claude",
+      composition: "core-stage1",
       task: "Run S0",
     });
 
@@ -1007,6 +1265,8 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       "Deterministic test",
       "--provider",
       "claude",
+      "--composition",
+      "core-stage1",
       "Run S0",
     ]);
 
@@ -1017,6 +1277,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       request_id: "not-a-uuid",
       title: "Bad UUID",
       provider: "claude",
+      composition: "core-stage1",
       task: "Fail",
     });
     expect(badUuid.status).toBe(400);
@@ -1049,6 +1310,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
             request_id: suppliedReqId,
             title: "Prod start",
             provider: "codex",
+            composition: "core-stage1",
             task: "Ignore client request id",
           });
 
@@ -1065,7 +1327,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     }
   });
 
-  it("act uses argv from board as is and source files contain zero forbidden flag assembly or comments", async () => {
+  it("act uses argv from board as is and server src has zero forbidden flag assembly or comments", async () => {
     const approveArgv = ["continue", "--run", "run-act", "--approve", "opaque-token-xyz"];
     const specApproveArgv = [
       "spec",
@@ -1091,27 +1353,33 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       "opt-1",
     ];
 
-    const rowJson = JSON.stringify({
-      run: "run-act",
-      actions: [
-        { op: "approve", label: "Approve", argv: approveArgv },
-        { op: "spec_approve", label: "Approve spec", rev: 3, argv: specApproveArgv },
-        { op: "spec_confirm", label: "Confirm spec", argv: specConfirmArgv },
-        {
-          op: "decide",
-          decision: "d1",
-          question: "Pick strategy",
-          choices: [
-            { label: "Fast", argv: choice0Argv },
-            { label: "Safe", argv: choice1Argv },
-          ],
-        },
-      ],
-    });
+    const parsedActions: BoardAction[] = [
+      { op: "approve", label: "Approve", argv: approveArgv },
+      { op: "spec_approve", label: "Approve spec", rev: 3, argv: specApproveArgv },
+      { op: "spec_confirm", label: "Confirm spec", argv: specConfirmArgv },
+      {
+        op: "decide",
+        decision: "d1",
+        question: "Pick strategy",
+        choices: [
+          { label: "Fast", argv: choice0Argv },
+          { label: "Safe", argv: choice1Argv },
+        ],
+      },
+    ];
+    const rowJson = JSON.stringify({ run: "run-act", actions: parsedActions });
 
     const h = createHarness({
       runs: {
         "proj-1:run-act": { project: "proj-1", run: "run-act", row_json: rowJson },
+        "proj-1:run-c4": {
+          project: "proj-1",
+          run: "run-c4",
+          origin: "card:c4",
+          card_state: "NEEDS_YOU",
+          desired: "live",
+          row: { actions: parsedActions },
+        },
       },
     });
 
@@ -1140,6 +1408,14 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         body: { project: "proj-1", run: "run-act", op: "decide", index: 3, text: "Safe" },
         expectedArgv: choice1Argv,
       },
+      {
+        body: { project: "proj-1", run: "run-c4", op: "approve", index: 0 },
+        expectedArgv: approveArgv,
+      },
+      {
+        body: { project: "proj-1", run: "run-c4", op: "decide", index: 3, choice: 0 },
+        expectedArgv: choice0Argv,
+      },
     ];
 
     for (const item of actCases) {
@@ -1151,15 +1427,22 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(h.calls[0]?.human).toBe(true);
     }
 
+    const routesSchemasPath = join(SERVER_SRC_DIR, "af/routes-schemas.ts");
     const routesTablePath = join(SERVER_SRC_DIR, "af/routes-table.ts");
     const routesAfPath = join(SERVER_SRC_DIR, "routes/af.ts");
     const testSelfPath = join(TEST_DIR, "routes.test.ts");
 
-    for (const filePath of [routesTablePath, routesAfPath]) {
+    for (const filePath of collectTsFiles(SERVER_SRC_DIR)) {
       const scanned = scanTypeScriptSource(readFileSync(filePath, "utf8"));
       expect(scanned.strings).not.toContain("--approve");
       expect(scanned.strings).not.toContain("--override");
       expect(scanned.strings).not.toContain("--take-over");
+      expect(scanned.nonIndexedStrings).not.toContain("spec");
+      expect(scanned.nonIndexedStrings).not.toContain("decision");
+    }
+
+    for (const filePath of [routesSchemasPath, routesTablePath, routesAfPath]) {
+      const scanned = scanTypeScriptSource(readFileSync(filePath, "utf8"));
       expect(scanned.strings).not.toContain("spec");
       expect(scanned.strings).not.toContain("decision");
       expect(scanned.strings).not.toContain("--choice");
@@ -1180,7 +1463,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(routesAfScanned.strings).not.toContain(op);
     }
 
-    for (const filePath of [routesTablePath, routesAfPath, testSelfPath]) {
+    for (const filePath of [routesSchemasPath, routesTablePath, routesAfPath, testSelfPath]) {
       const scanned = scanTypeScriptSource(readFileSync(filePath, "utf8"));
       expect(scanned.comments).toEqual([]);
     }
@@ -1301,6 +1584,29 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(malformedRes.status).toBe(409);
       expect(malformedRes.json).toMatchObject({ error: { code: "action_unavailable" } });
     }
+
+    const throwingProjectionApp = new Hono().route(
+      "/api",
+      afRoutes({
+        af: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+        projection: {
+          getProjects: () => [{ id: "proj-1", path: "/tmp/af-repos/proj-1" }],
+          getRun: () => {
+            throw new SyntaxError("corrupt row_json");
+          },
+        },
+        hostId: "host-1",
+        homeDir: "/tmp/af-home",
+      }),
+    );
+    const throwingRes = await postOp(throwingProjectionApp, "act", {
+      project: "proj-1",
+      run: "run-corrupt",
+      op: "approve",
+      index: 0,
+    });
+    expect(throwingRes.status).toBe(409);
+    expect(throwingRes.json).toMatchObject({ error: { code: "action_unavailable" } });
 
     expect(h.calls).toHaveLength(0);
   });

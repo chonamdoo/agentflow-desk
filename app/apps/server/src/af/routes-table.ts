@@ -1,5 +1,18 @@
-import { z } from "zod";
-import { badRequest, conflict, ServiceError } from "../services/errors";
+import type { z } from "zod";
+import { conflict, ServiceError } from "../services/errors";
+import {
+  type ActInput,
+  ActSchema,
+  CardScopedSchema,
+  type HoldMode,
+  HoldSchema,
+  ProjectAddSchema,
+  ProjectRemoveSchema,
+  ProjectScopedSchema,
+  RunScopedSchema,
+  type StartInput,
+  StartSchema,
+} from "./routes-schemas";
 
 export interface AfCall {
   argv: string[];
@@ -8,6 +21,7 @@ export interface AfCall {
   timeoutMs?: number;
   human?: boolean;
   onLine?: (line: string) => void;
+  signal?: AbortSignal;
 }
 
 export interface AfResult {
@@ -17,7 +31,8 @@ export interface AfResult {
   timedOut: boolean;
 }
 
-export type AfInvoker = (call: AfCall) => Promise<AfResult>;
+export type AfInvokeFn = (call: AfCall) => Promise<AfResult>;
+export type AfInvokerLike = AfInvokeFn | { readonly af: AfInvokeFn };
 
 export interface ProjectedProject {
   id: string;
@@ -43,6 +58,9 @@ export interface BoardAction {
 export interface ProjectedRun {
   project?: string;
   run?: string;
+  origin?: string | null;
+  card_state?: string;
+  desired?: string;
   actions?: readonly BoardAction[];
   row_json?: string;
   rowJson?: string;
@@ -63,8 +81,7 @@ export type AfResponseMode = "on_requested_line" | "exit";
 export interface AfBuildContext {
   cwd: string;
   getHostId: () => Promise<string>;
-  testMode: boolean;
-  newRequestId: () => string;
+  resolveRequestId: (candidate: unknown) => string;
   newCardId: () => string;
   readRunActions: (project: string, run: string) => Promise<readonly BoardAction[]>;
 }
@@ -79,138 +96,13 @@ export interface AfRouteEntry<TInput = unknown> {
 const AF_WRITE_TIMEOUT_MS = 60_000;
 const AF_START_TIMEOUT_MS = 600_000;
 
-const SafeIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/);
-const CardIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
-const UuidSchema = z
-  .string()
-  .regex(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/);
-const NonEmptyTextSchema = z.string().refine((v) => v.trim().length > 0 && !v.includes("\0"));
-const SafeNonFlagTextSchema = z
-  .string()
-  .refine((v) => v.trim().length > 0 && !v.trimStart().startsWith("-") && !v.includes("\0"));
-
-const ProviderSchema = z.enum(["claude", "codex"]);
-const HoldModeSchema = z.enum(["pause", "cancel", "clear"]);
-const ActOpSchema = z.enum(["approve", "spec_approve", "spec_confirm", "decide"]);
-
-const HOLD_MODE_FLAGS: Readonly<Record<z.infer<typeof HoldModeSchema>, string>> = Object.freeze({
+const HOLD_MODE_FLAGS: Readonly<Record<HoldMode, string>> = Object.freeze({
   pause: "--pause",
   cancel: "--cancel",
   clear: "--clear",
 });
 
-const ProjectScopedSchema = z
-  .object({
-    project: SafeIdSchema,
-  })
-  .strict();
-
-const RunScopedSchema = z
-  .object({
-    project: SafeIdSchema,
-    run: SafeIdSchema,
-  })
-  .strict();
-
-const CardScopedSchema = z
-  .object({
-    project: SafeIdSchema,
-    card: CardIdSchema,
-  })
-  .strict();
-
-const HoldSchema = z
-  .object({
-    project: SafeIdSchema,
-    mode: HoldModeSchema,
-  })
-  .strict();
-
-const ProjectAddSchema = z
-  .object({
-    path: SafeNonFlagTextSchema,
-  })
-  .strict();
-
-const ProjectRemoveSchema = z
-  .object({
-    id: SafeIdSchema,
-  })
-  .strict();
-
-const StartSchema = z
-  .object({
-    project: SafeIdSchema,
-    card: CardIdSchema.optional(),
-    request_id: z.unknown().optional(),
-    title: NonEmptyTextSchema,
-    provider: ProviderSchema,
-    task: SafeNonFlagTextSchema,
-    composition: SafeNonFlagTextSchema.optional(),
-    route: SafeNonFlagTextSchema.optional(),
-    flow: SafeNonFlagTextSchema.optional(),
-    reason: NonEmptyTextSchema.optional(),
-    spec: SafeNonFlagTextSchema.optional(),
-    profile: SafeNonFlagTextSchema.optional(),
-    model: z.union([SafeNonFlagTextSchema, z.array(SafeNonFlagTextSchema)]).optional(),
-    allowDirty: z.boolean().optional(),
-    reuseExistingWorktree: z.boolean().optional(),
-    noApproval: z.boolean().optional(),
-    budget: z.number().positive().finite().optional(),
-    managed: z.boolean().optional(),
-  })
-  .superRefine((val, ctx) => {
-    if (val.composition !== undefined && val.flow !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "composition and flow are mutually exclusive",
-      });
-    }
-    if (val.route !== undefined && val.composition === undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "route requires composition",
-      });
-    }
-    if ((val.flow !== undefined) !== (val.reason !== undefined)) {
-      ctx.addIssue({
-        code: "custom",
-        message: "flow and reason must be provided together",
-      });
-    }
-  });
-
-const ActSchema = z
-  .object({
-    project: SafeIdSchema,
-    run: SafeIdSchema,
-    op: ActOpSchema,
-    index: z.number().int().nonnegative(),
-    choice: z.union([z.number().int().nonnegative(), NonEmptyTextSchema]).optional(),
-    text: NonEmptyTextSchema.optional(),
-  })
-  .strict()
-  .superRefine((val, ctx) => {
-    if (val.op === "decide") {
-      const hasChoice = val.choice !== undefined;
-      const hasText = val.text !== undefined;
-      if (hasChoice === hasText) {
-        ctx.addIssue({
-          code: "custom",
-          message: "decide requires exactly one of choice or text",
-        });
-      }
-      return;
-    }
-    if (val.choice !== undefined || val.text !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "choice and text are only valid for decide",
-      });
-    }
-  });
-
-function buildStartS2Args(input: z.infer<typeof StartSchema>): string[] {
+function buildStartS2Args(input: StartInput): string[] {
   const args: string[] = [];
   if (input.composition !== undefined) args.push("--composition", input.composition);
   if (input.route !== undefined) args.push("--route", input.route);
@@ -287,10 +179,7 @@ function findChoiceByLabel(
   return undefined;
 }
 
-function resolveActionArgv(
-  input: z.infer<typeof ActSchema>,
-  actions: readonly BoardAction[],
-): string[] {
+function resolveActionArgv(input: ActInput, actions: readonly BoardAction[]): string[] {
   const action = actions[input.index];
   if (!action || typeof action !== "object" || Array.isArray(action) || action.op !== input.op) {
     throw conflict("Action is not available in projection", "action_unavailable");
@@ -315,7 +204,7 @@ function resolveActionArgv(
     return [...matched.argv];
   }
   if (!isValidArgv(action.argv)) {
-    throw conflict("Action is not available in projection", "action_unavailable");
+    throw conflict("Action argv is not available in projection", "action_unavailable");
   }
   return [...action.argv];
 }
@@ -330,10 +219,7 @@ function defineRoute<TSchema extends z.ZodType>(entry: {
     schema: entry.schema,
     cwdScope: entry.cwdScope,
     responseMode: entry.responseMode,
-    buildCall: (rawInput: unknown, ctx: AfBuildContext) => {
-      const validated = entry.schema.parse(rawInput);
-      return entry.buildCall(validated, ctx);
-    },
+    buildCall: entry.buildCall as (input: unknown, ctx: AfBuildContext) => AfCall | Promise<AfCall>,
   });
 }
 
@@ -371,16 +257,7 @@ const ROUTE_DEFINITIONS = {
     cwdScope: "project",
     responseMode: "on_requested_line",
     buildCall: async (input, ctx) => {
-      let requestId: string;
-      if (ctx.testMode && input.request_id !== undefined) {
-        const parsedReqId = UuidSchema.safeParse(input.request_id);
-        if (!parsedReqId.success) {
-          throw badRequest("Invalid request_id UUID");
-        }
-        requestId = parsedReqId.data;
-      } else {
-        requestId = ctx.newRequestId();
-      }
+      const requestId = ctx.resolveRequestId(input.request_id);
       const hostId = await ctx.getHostId();
       if (!hostId || hostId.startsWith("-") || /[\s\0\p{Cc}]/u.test(hostId)) {
         throw new ServiceError(500, "missing_host_id", "Host ID is unavailable");

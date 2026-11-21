@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { z } from "zod";
+import { UuidSchema } from "../af/routes-schemas";
 import {
   AF_ROUTES,
   type AfBuildContext,
   type AfCall,
   type AfCwdScope,
-  type AfInvoker,
+  type AfInvokeFn,
+  type AfInvokerLike,
   type AfOp,
   type AfResponseMode,
   extractRunActions,
@@ -15,8 +17,10 @@ import {
 import { badRequest, notFound } from "../services/errors";
 import { errorResponse } from "./validate";
 
+export type AfLogger = ((message: string) => void) | { readonly error: (message: string) => void };
+
 export interface AfRouteDeps {
-  af: AfInvoker;
+  af: AfInvokerLike;
   projection: ProjectionReader;
   hostId: string | (() => string | Promise<string>);
   homeDir: string;
@@ -25,7 +29,7 @@ export interface AfRouteDeps {
   newRequestId?: () => string;
   newCardId?: () => string;
   onBackgroundError?: (op: string, error: unknown) => void;
-  log?: (message: string) => void;
+  log?: AfLogger;
 }
 
 export interface AfRouteResponse {
@@ -44,7 +48,16 @@ interface RequestedLine {
   run?: string;
 }
 
-function parseRequestedLine(line: string): RequestedLine | null {
+function writeLog(logger: AfLogger | undefined, message: string): void {
+  if (!logger) return;
+  if (typeof logger === "function") {
+    logger(message);
+    return;
+  }
+  logger.error(message);
+}
+
+function parseRequestedLine(line: string, expectedRequestId?: string): RequestedLine | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith("{")) return null;
   let parsed: unknown;
@@ -56,6 +69,7 @@ function parseRequestedLine(line: string): RequestedLine | null {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const record = parsed as Record<string, unknown>;
   if (typeof record.requested !== "string" || record.requested.length === 0) return null;
+  if (expectedRequestId !== undefined && record.requested !== expectedRequestId) return null;
   return {
     requested: record.requested,
     origin: typeof record.origin === "string" ? record.origin : undefined,
@@ -81,7 +95,25 @@ async function resolveCwd(
   throw notFound(`Unknown project: ${project}`, "project_not_found");
 }
 
-async function invokeUntilExit(invoke: AfInvoker, call: AfCall): Promise<AfRouteResponse> {
+function notifyBackgroundError(
+  deps: Pick<AfRouteDeps, "onBackgroundError" | "log">,
+  op: string,
+  error: unknown,
+): void {
+  const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  if (deps.onBackgroundError) {
+    try {
+      deps.onBackgroundError(op, error);
+    } catch (notifyErr) {
+      const notifyMsg = notifyErr instanceof Error ? notifyErr.message : String(notifyErr);
+      writeLog(deps.log, `af background error callback failed for ${op}: ${notifyMsg}`);
+    }
+    return;
+  }
+  writeLog(deps.log, `af background call failed for ${op}: ${detail}`);
+}
+
+async function invokeUntilExit(invoke: AfInvokeFn, call: AfCall): Promise<AfRouteResponse> {
   const result = await invoke({ ...call, human: true });
   return {
     code: result.code,
@@ -91,28 +123,11 @@ async function invokeUntilExit(invoke: AfInvoker, call: AfCall): Promise<AfRoute
   };
 }
 
-function notifyBackgroundError(
-  onBackgroundError: ((error: unknown) => void) | undefined,
-  log: ((message: string) => void) | undefined,
-  error: unknown,
-): void {
-  if (!onBackgroundError) return;
-  try {
-    onBackgroundError(error);
-  } catch (notifyErr) {
-    log?.(
-      `af background error callback failed: ${
-        notifyErr instanceof Error ? notifyErr.message : String(notifyErr)
-      }`,
-    );
-  }
-}
-
 function invokeUntilRequestedLine(
-  invoke: AfInvoker,
+  invoke: AfInvokeFn,
   call: AfCall,
-  onBackgroundError?: (error: unknown) => void,
-  log?: (message: string) => void,
+  expectedRequestId: string | undefined,
+  onBackgroundFailure: (error: unknown) => void,
 ): Promise<AfRouteResponse> {
   return new Promise<AfRouteResponse>((resolve, reject) => {
     let httpSettled = false;
@@ -124,7 +139,7 @@ function invokeUntilRequestedLine(
         onLine: (line) => {
           call.onLine?.(line);
           if (httpSettled) return;
-          const requested = parseRequestedLine(line);
+          const requested = parseRequestedLine(line, expectedRequestId);
           if (!requested) return;
           httpSettled = true;
           resolve({
@@ -153,9 +168,7 @@ function invokeUntilRequestedLine(
           return;
         }
         if (result.code !== 0 || result.timedOut) {
-          notifyBackgroundError(
-            onBackgroundError,
-            log,
+          onBackgroundFailure(
             new Error(
               `af background call exited with code=${result.code} timedOut=${String(result.timedOut)}`,
             ),
@@ -168,7 +181,7 @@ function invokeUntilRequestedLine(
           reject(error);
           return;
         }
-        notifyBackgroundError(onBackgroundError, log, error);
+        onBackgroundFailure(error);
       },
     );
   });
@@ -178,21 +191,27 @@ const RESPONSE_EXECUTORS: Readonly<
   Record<
     AfResponseMode,
     (
-      invoke: AfInvoker,
+      invoke: AfInvokeFn,
       call: AfCall,
-      onBackgroundError?: (error: unknown) => void,
-      log?: (message: string) => void,
+      expectedRequestId: string | undefined,
+      onBackgroundFailure: (error: unknown) => void,
     ) => Promise<AfRouteResponse>
   >
 > = Object.freeze({
   exit: (invoke, call) => invokeUntilExit(invoke, call),
-  on_requested_line: (invoke, call, onBackgroundError, log) =>
-    invokeUntilRequestedLine(invoke, call, onBackgroundError, log),
+  on_requested_line: (invoke, call, expectedRequestId, onBackgroundFailure) =>
+    invokeUntilRequestedLine(invoke, call, expectedRequestId, onBackgroundFailure),
 });
 
 export function afRoutes(deps: AfRouteDeps) {
+  const invokeFn: AfInvokeFn =
+    typeof deps.af === "function"
+      ? deps.af
+      : (call) => (deps.af as { readonly af: AfInvokeFn }).af(call);
+  const logFn = deps.log ? (message: string) => writeLog(deps.log, message) : undefined;
+
   return new Hono()
-    .onError((error, c) => errorResponse(error, c, deps.log))
+    .onError((error, c) => errorResponse(error, c, logFn))
     .post("/af/:op", async (c) => {
       const op = c.req.param("op");
       if (!Object.hasOwn(AF_ROUTES, op)) {
@@ -209,23 +228,41 @@ export function afRoutes(deps: AfRouteDeps) {
       }
       const inputRecord = parsed.data as Record<string, unknown>;
       const cwd = await resolveCwd(entry.cwdScope, inputRecord, deps);
+      let expectedRequestId: string | undefined;
       const ctx: AfBuildContext = {
         cwd,
         getHostId: async () => (typeof deps.hostId === "function" ? deps.hostId() : deps.hostId),
-        testMode: deps.testMode === true,
-        newRequestId: deps.newRequestId ?? randomUUID,
+        resolveRequestId: (candidate) => {
+          let resolved: string;
+          if (deps.testMode === true && candidate !== undefined) {
+            const parsedReqId = UuidSchema.safeParse(candidate);
+            if (!parsedReqId.success) {
+              throw badRequest("Invalid request_id UUID");
+            }
+            resolved = parsedReqId.data;
+          } else {
+            resolved = (deps.newRequestId ?? randomUUID)();
+          }
+          expectedRequestId = resolved;
+          return resolved;
+        },
         newCardId: deps.newCardId ?? randomUUID,
-        readRunActions: async (project, run) =>
-          extractRunActions(await deps.projection.getRun(project, run)),
+        readRunActions: async (project, run) => {
+          try {
+            return extractRunActions(await deps.projection.getRun(project, run));
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            writeLog(deps.log, `projection getRun failed for ${project}/${run}: ${detail}`);
+            return [];
+          }
+        },
       };
       const call = await entry.buildCall(parsed.data, ctx);
       const responseBody = await RESPONSE_EXECUTORS[entry.responseMode](
-        deps.af,
+        invokeFn,
         call,
-        (error) => {
-          deps.onBackgroundError?.(op, error);
-        },
-        deps.log,
+        expectedRequestId,
+        (error) => notifyBackgroundError(deps, op, error),
       );
       return c.json(responseBody, 200);
     });
