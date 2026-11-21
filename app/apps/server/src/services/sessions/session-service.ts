@@ -49,7 +49,12 @@ import type { InputDecorator } from "./input-decorator";
 import type { LaunchFork, SessionLauncher } from "./launcher";
 import type { Outbox } from "./outbox";
 import { isTransientRunnerError, isTurnRunningError, OutboxHolds } from "./outbox-holds";
-import { planModeUnsupported, readOnlyUnsupported } from "./permissions";
+import {
+  autoAutonomyUnsupported,
+  clampAutonomyForProvider,
+  planModeUnsupported,
+  readOnlyUnsupported,
+} from "./permissions";
 import type { Answerer, QuestionBroker } from "./questions";
 import { applyPendingConfig, updateSession } from "./reconfigure";
 import type { SessionRepo, StoredStartMeta } from "./repo";
@@ -137,7 +142,7 @@ export class SessionService {
    * Model and effort (applied on the next turn), autonomy and plan mode (pushed to the runner)
    * or title.
    */
-  update(id: string, req: UpdateSessionRequest): Promise<Session> {
+  async update(id: string, req: UpdateSessionRequest): Promise<Session> {
     if (req.untilChecksPass !== undefined || req.checkRounds !== undefined) {
       const session = this.deps.repo.get(id);
       if (session.role !== "agent" || !session.checks?.commands.length) {
@@ -147,8 +152,11 @@ export class SessionService {
         );
       }
     }
-    if (req.autonomy === "read_only" || req.planMode !== undefined) {
+    if (req.autonomy !== undefined || req.planMode !== undefined) {
       const session = this.deps.repo.get(id);
+      if (req.autonomy !== undefined) {
+        this.assertAutonomySupported(session.provider, req.autonomy);
+      }
       if (req.autonomy === "read_only") {
         this.assertReadOnlySupported(session.role, session.provider, req.autonomy, id);
       }
@@ -157,6 +165,11 @@ export class SessionService {
       }
     }
     return updateSession(this.deps.repo, this.runnerOf(id), id, req);
+  }
+
+  private assertAutonomySupported(providerId: string, level: AutonomyLevel) {
+    const problem = autoAutonomyUnsupported(providerId, level);
+    if (problem) throw conflict(problem, "unsupported");
   }
 
   /**
@@ -726,7 +739,12 @@ export class SessionService {
       provider,
       this.provider(provider),
     );
-    const autonomy = req.autonomy ?? project?.autonomy ?? settings.autonomy.default;
+    if (req.autonomy !== undefined) {
+      this.assertAutonomySupported(provider, req.autonomy);
+    }
+    const autonomy =
+      req.autonomy ??
+      clampAutonomyForProvider(provider, project?.autonomy ?? settings.autonomy.default);
     // A `docker` project's sessions run in containers, which no provider credentials reach yet.
     this.deps.sandboxes?.assertStartable(req.role, project, this.provider(provider));
     this.assertReadOnlySupported(req.role, provider, autonomy);

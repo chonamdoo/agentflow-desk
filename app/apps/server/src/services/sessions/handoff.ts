@@ -14,7 +14,7 @@ import { freezeChecks } from "./checks";
 import type { ForkStart } from "./fork";
 import { buildHandoffBrief, handoffTranscript } from "./handoff-brief";
 import { inheritedStarter } from "./origin";
-import { planModeUnsupported, readOnlyUnsupported } from "./permissions";
+import { clampAutonomyForProvider, planModeUnsupported, readOnlyUnsupported } from "./permissions";
 import type { SessionRepo, StoredStartMeta } from "./repo";
 import { requireGitRepo } from "./start-workspace";
 
@@ -188,7 +188,7 @@ export function handoffPlan(
     provider: target.id,
     model: req.model ?? (same ? source.model : null),
     effort: req.effort ?? (same ? source.effort : null),
-    autonomy: source.autonomy,
+    autonomy: clampAutonomyForProvider(target.id, source.autonomy),
     planMode: source.planMode ?? false,
     // Read again from the project's own folder, never the source's worktree (§9 Project checks).
     checks: freezeChecks(project.path, "agent", {

@@ -153,10 +153,20 @@ describe("urls", () => {
     expect(devServerUrl(5173, "app")).toBe("http://localhost:5173/app");
   });
 
-  it("refuses browser-internal and script URLs", () => {
-    for (const url of ["edge://settings", "chrome://flags", "javascript:alert(1)", " "]) {
+  it("refuses browser-internal, file:, and script URLs", () => {
+    for (const url of [
+      "edge://settings",
+      "chrome://flags",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "file://localhost/tmp/x",
+      "FILE:///etc/passwd",
+      " ",
+    ]) {
       expect(() => normalizeUrl(url)).toThrow();
     }
+    expect(normalizeUrl("http://example.com/a")).toBe("http://example.com/a");
+    expect(normalizeUrl("https://example.com/b")).toBe("https://example.com/b");
   });
 });
 

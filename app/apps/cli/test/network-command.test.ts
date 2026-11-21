@@ -41,9 +41,9 @@ describe("codeden network / password (server stopped)", () => {
     expect(await networkCommand(home, "on", { enabled: true })).toBe(0);
     expect(RemoteAccessFile.parse(JSON.parse(readFileSync(file(), "utf8"))).enabled).toBe(true);
     expect(out.join("\n")).toMatch(/localhost:4317/);
-    expect(await networkCommand(home, undefined)).toBe(0);
+    expect(await networkCommand(home, undefined, { enabled: true })).toBe(0);
     expect(out.at(-1)).toMatch(/is on/);
-    expect(await networkCommand(home, "off")).toBe(0);
+    expect(await networkCommand(home, "off", { enabled: true })).toBe(0);
     expect(RemoteAccessFile.parse(JSON.parse(readFileSync(file(), "utf8"))).enabled).toBe(false);
   });
 
@@ -53,7 +53,7 @@ describe("codeden network / password (server stopped)", () => {
     const errors: string[] = [];
     vi.mocked(console.error).mockImplementation((...a) => void errors.push(a.join(" ")));
 
-    expect(await networkCommand(home, "off")).toBe(0);
+    expect(await networkCommand(home, "off", { enabled: true })).toBe(0);
     const copies = readdirSync(home).filter((n) => n.startsWith("remote-access.json.invalid-"));
     expect(copies).toHaveLength(1);
     expect(readFileSync(join(home, copies[0] as string), "utf8")).toBe(text);

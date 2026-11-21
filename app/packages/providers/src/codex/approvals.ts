@@ -1,5 +1,9 @@
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import type { UserQuestion } from "@codeden/contracts";
-import type { RiskAssessment } from "../policy/risk";
+import { mostSevere } from "../policy/assessment";
+import { codedenAccess } from "../policy/codeden-home";
+import { isInside, isWin, pathApi } from "../policy/paths";
+import type { RiskAssessment, RiskContext } from "../policy/risk";
 import { shorten } from "../util/text";
 import {
   type ApprovalContext,
@@ -27,6 +31,134 @@ function withRisk(item: ApprovalItem, risk: RiskAssessment): ApprovalItem {
   };
 }
 
+const MAX_SYMLINK_HOPS = 40;
+
+function splitSegments(raw: string, win: boolean): string[] {
+  return raw.split(win ? /[/\\]+/ : /\/+/).filter(Boolean);
+}
+
+function realRootPath(root: string): string {
+  try {
+    return realpathSync(root);
+  } catch {
+    return root;
+  }
+}
+
+function resolveRealPath(target: string, ctx: RiskContext): string | undefined {
+  const p = pathApi(ctx);
+  const win = isWin(ctx);
+  if (win && process.platform !== "win32") return p.resolve(target);
+  const parsed = p.parse(target);
+  if (!parsed.root) return undefined;
+  let cur = realRootPath(parsed.root);
+  const queue = splitSegments(target.slice(parsed.root.length), win);
+  let hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift() as string;
+    if (seg === ".") continue;
+    if (seg === "..") {
+      const parent = p.dirname(cur);
+      cur = parent || cur;
+      continue;
+    }
+    const cand = p.join(cur, seg);
+    try {
+      const stat = lstatSync(cand);
+      if (stat.isSymbolicLink()) {
+        if (++hops > MAX_SYMLINK_HOPS) return undefined;
+        const linkTarget = readlinkSync(cand);
+        let parentReal: string;
+        try {
+          parentReal = realpathSync(p.dirname(cand));
+        } catch {
+          return undefined;
+        }
+        if (p.isAbsolute(linkTarget)) {
+          const linkParsed = p.parse(linkTarget);
+          cur = realRootPath(linkParsed.root);
+          queue.unshift(...splitSegments(linkTarget.slice(linkParsed.root.length), win));
+        } else {
+          cur = parentReal;
+          queue.unshift(...splitSegments(linkTarget, win));
+        }
+        continue;
+      }
+      cur = cand;
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+      cur = cand;
+    }
+  }
+  return cur;
+}
+
+function classifyRequestCwd(
+  rawCwd: string | null | undefined,
+  risk: RiskContext,
+): { ctx: RiskContext; rejection?: RiskAssessment } {
+  const trimmed = rawCwd?.trim();
+  if (!trimmed) return { ctx: risk };
+  const p = pathApi(risk);
+  if (!p.isAbsolute(trimmed)) {
+    return {
+      ctx: risk,
+      rejection: {
+        risky: true,
+        action: "outside_worktree",
+        reason: `Codex request cwd "${trimmed}" is relative`,
+        always: true,
+      },
+    };
+  }
+  const realRoot = resolveRealPath(risk.cwd, risk);
+  const realCwd = resolveRealPath(trimmed, risk);
+  const realCodedenHome = risk.codedenHome ? resolveRealPath(risk.codedenHome, risk) : undefined;
+  if (!realRoot || !realCwd || (risk.codedenHome && !realCodedenHome)) {
+    return {
+      ctx: risk,
+      rejection: {
+        risky: true,
+        action: "outside_worktree",
+        reason: "Codex request cwd failed path resolution",
+        always: true,
+      },
+    };
+  }
+  const access =
+    codedenAccess(trimmed, risk) ??
+    codedenAccess(realCwd, { ...risk, cwd: realRoot, codedenHome: realCodedenHome });
+  if (access) {
+    return {
+      ctx: risk,
+      rejection: {
+        risky: true,
+        action: access === "credentials" ? "secrets" : "outside_worktree",
+        reason:
+          access === "credentials"
+            ? "Codex request cwd points into CodeDen credentials"
+            : "Codex request cwd points into CodeDen home",
+        codeden: true,
+      },
+    };
+  }
+  if (!isInside(realCwd, realRoot, risk)) {
+    return {
+      ctx: risk,
+      rejection: {
+        risky: true,
+        action: "outside_worktree",
+        reason: "Codex request cwd is outside the worktree",
+        always: true,
+      },
+    };
+  }
+  const rel = p.relative(realRoot, realCwd);
+  const dir = rel ? p.join(risk.cwd, rel) : risk.cwd;
+  return { ctx: { ...risk, dir } };
+}
+
 /** Handle an app-server -> client request. Resolves with the JSON-RPC result. */
 export async function handleServerRequest(
   req: ServerRequest,
@@ -38,10 +170,12 @@ export async function handleServerRequest(
       const command = p.commandActions?.length
         ? p.commandActions.map((a) => a.command).join(" && ")
         : (p.command ?? "");
-      const risk = commandRisk(
+      const cwdCheck = classifyRequestCwd(p.cwd, ac.risk);
+      const assessed = commandRisk(
         [p.command ?? "", ...(p.commandActions ?? []).map((a) => a.command)],
-        ac.risk,
+        cwdCheck.ctx,
       );
+      const risk = cwdCheck.rejection ? mostSevere([cwdCheck.rejection, assessed]) : assessed;
       const item: ApprovalItem = {
         id: `approval-${p.approvalId ?? p.itemId}`,
         kind: "approval_request",
@@ -117,7 +251,9 @@ export async function handleServerRequest(
         ...(p.permissions.fileSystem ? { fileSystem: p.permissions.fileSystem } : {}),
       };
       // Granted for this turn only, so the next request is judged again.
-      const risk = permissionsRisk(p.permissions, ac.risk);
+      const cwdCheck = classifyRequestCwd(p.cwd, ac.risk);
+      const assessed = permissionsRisk(p.permissions, cwdCheck.ctx);
+      const risk = cwdCheck.rejection ? mostSevere([cwdCheck.rejection, assessed]) : assessed;
       if (approvedByPolicy(ac, p, item, risk)) return { permissions: granted, scope: "turn" };
       const response = await ac.broker.request(ac.ctx(p.threadId, p.turnId), withRisk(item, risk));
       const decision = decisionOf(response);

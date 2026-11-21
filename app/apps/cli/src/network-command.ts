@@ -150,7 +150,8 @@ export async function networkCommand(
     console.error("Usage: codeden network [on|off]");
     return 2;
   }
-  if (action === "on" && !(opts?.enabled ?? DEFAULT_AFDESK_FLAGS.remoteAccess)) {
+  const featureEnabled = opts?.enabled ?? DEFAULT_AFDESK_FLAGS.remoteAccess;
+  if (action === "on" && !featureEnabled) {
     console.error("Remote access is disabled.");
     return 1;
   }
@@ -179,6 +180,12 @@ export async function networkCommand(
     return 0;
   }
 
+  if (action === undefined && !featureEnabled) {
+    console.log(
+      "Network access is off (remote access is disabled; AgentFlow Desk is not running).",
+    );
+    return 0;
+  }
   const store = openStore(home);
   if (action === undefined) {
     console.log(

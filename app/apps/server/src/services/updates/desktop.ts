@@ -109,31 +109,35 @@ export class DesktopUpdateService {
   snapshot(): UpdateStatus {
     const d = this.deps.desktop.state();
     const enabled = this.enabled;
-    const latestIsNewer = d.latest !== null && isNewerVersion(d.latest, this.current);
+    const selfUpdate = this.selfUpdateEnabled;
+    const latest = selfUpdate ? d.latest : null;
+    const latestIsNewer = latest !== null && isNewerVersion(latest, this.current);
     let state: UpdateState = "idle";
     let progress: string | null = null;
-    if (d.phase === "downloading") {
-      state = "installing";
-      progress = d.percent === null ? "Downloading" : `Downloading ${Math.floor(d.percent)}%`;
-    } else if (d.phase === "downloaded") state = "installed";
-    else if (d.phase === "installing") state = "restarting";
-    else if (d.phase === "error" && this.installFailed) state = "failed";
-    const checkError = d.phase === "error" && !this.installFailed ? d.error : null;
+    if (selfUpdate) {
+      if (d.phase === "downloading") {
+        state = "installing";
+        progress = d.percent === null ? "Downloading" : `Downloading ${Math.floor(d.percent)}%`;
+      } else if (d.phase === "downloaded") state = "installed";
+      else if (d.phase === "installing") state = "restarting";
+      else if (d.phase === "error" && this.installFailed) state = "failed";
+    }
+    const checkError = selfUpdate && d.phase === "error" && !this.installFailed ? d.error : null;
     return {
       current: this.current,
-      latest: d.latest,
+      latest,
       updateAvailable: enabled && latestIsNewer && d.unsupported === null,
       enabled,
-      mode: this.deps.mode(),
-      checkedAt: d.checkedAt,
+      mode: selfUpdate ? this.deps.mode() : "off",
+      checkedAt: selfUpdate ? d.checkedAt : null,
       error: enabled ? (d.unsupported ?? checkError) : null,
       command: DESKTOP_RELEASES_URL,
       source: "desktop",
       state,
-      target: state === "idle" ? null : d.latest,
+      target: state === "idle" ? null : latest,
       progress,
       installError: state === "failed" ? (d.error ?? "The update could not be downloaded") : null,
-      canRestart: d.unsupported === null,
+      canRestart: selfUpdate && d.unsupported === null,
       restartCommand: "Quit AgentFlow Desk from the tray and open it again",
       installed: [],
       rollbackTo: null,

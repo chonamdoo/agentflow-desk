@@ -9,6 +9,7 @@ import {
   type RiskAssessment,
   type RiskContext,
 } from "../policy/risk";
+import { agentEnv } from "../util/agent-env";
 import { str } from "../util/text";
 import { type AcpToolState, commandOf, mcpOf, pathsOf, workdirOf } from "./items";
 
@@ -29,7 +30,7 @@ export function policyFor(opts: SessionOptions): AcpPolicy {
       extraRoots: opts.additionalDirectories,
       ...(opts.codedenHome ? { codedenHome: opts.codedenHome } : {}),
       ...(opts.artifactsDir ? { artifactsDir: opts.artifactsDir } : {}),
-      ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+      env: agentEnv(opts.env),
     },
     opts.readOnly ?? false,
     trustedServers(opts),

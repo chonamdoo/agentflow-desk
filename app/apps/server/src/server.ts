@@ -304,7 +304,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // The HTTP server never listens itself: `HttpListener` hands it connections, so network
   // access can move between 127.0.0.1 and 0.0.0.0 without touching open connections.
   const httpServer = createAdaptorServer({ fetch: app.fetch, websocket: { server: wss } });
-  const listener = new HttpListener(httpServer as import("node:http").Server);
+  const listener = new HttpListener(
+    httpServer as import("node:http").Server,
+    isAfdeskFeatureEnabled(flags, "remoteAccess"),
+  );
   const network = new NetworkAccess({
     store: new RemoteAccessStore(paths.remoteAccess, Date.now, (reset) =>
       reportFileReset(reset, FILE_RESET_NOTICES.remoteAccess, { store, log }),

@@ -104,7 +104,7 @@ export const Settings = z.object({
   /** Default autonomy level (§11.2), overridable per project and session. */
   autonomy: z
     .object({
-      default: AutonomyLevel.default("auto"),
+      default: AutonomyLevel.default("supervised"),
     })
     .prefault({}),
   providers: z

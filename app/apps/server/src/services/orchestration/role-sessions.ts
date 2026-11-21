@@ -95,7 +95,7 @@ export class RoleSessions {
       workKey: project ? `pm:${project.slug}` : "orchestrator:main",
       startedBy: { kind: "user" },
       title: project ? `PM · ${project.name}` : "Orchestrator",
-      autonomy: "auto",
+      autonomy: "supervised",
     });
     const result = await this.deps.sessions.start(request);
     if (result.status !== "started") {
