@@ -69,7 +69,7 @@ export function isSessionTurnActive(
   return isDelivering || ACTIVE_TURN_STATUSES.has(session.status);
 }
 
-function canonicalPath(target: string): string {
+export function canonicalPath(target: string): string {
   const resolved = resolve(target);
   const tail: string[] = [];
   let current = resolved;
@@ -174,10 +174,7 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
     assertAfSendNowAllowed(session: Session): void {
       const status = assertAfRunLive(session, "send-now on");
       if (!status) return;
-      if (
-        status.hasLiveWorker === false ||
-        (status.hasLiveWorker === undefined && !ACTIVE_TURN_STATUSES.has(session.status))
-      ) {
+      if (status.hasLiveWorker !== true) {
         throw conflict(
           "Cannot send queued message: af session has no live worker",
           "af_no_live_worker",
@@ -249,7 +246,11 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
       return [...new Set(backing.afInboxIdsForFilter?.(filter) ?? [])];
     },
     assertProjectDeleteAllowed(projectId: string, projectPath?: string | null): void {
-      if (backing.isAfProject?.(projectId, projectPath)) {
+      const normalizedPath =
+        typeof projectPath === "string" && projectPath.trim().length > 0
+          ? canonicalPath(projectPath)
+          : projectPath;
+      if (backing.isAfProject?.(projectId, normalizedPath)) {
         throw conflict(
           "af-managed projects cannot be archived via DELETE /api/projects/:id; use POST /api/af/project-remove",
           "af_project_managed",

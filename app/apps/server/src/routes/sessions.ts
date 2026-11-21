@@ -27,7 +27,7 @@ import {
   isSessionTurnActive,
 } from "../af/legacy-guard";
 import type { AppServices } from "../services/container";
-import { badRequest, notFound } from "../services/errors";
+import { badRequest, conflict, notFound } from "../services/errors";
 import { clientItemRecord } from "../services/sessions/client-items";
 import { exportSessionTranscript } from "../services/sessions/transcript-export";
 import { jsonBody, queryOf } from "./validate";
@@ -53,6 +53,10 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
           }
         }
         afGuard.assertCreateSessionAllowed(req, projectPath);
+        if (req.conflict?.resolution === "join") {
+          const joinTarget = s.sessionRepo.find(req.conflict.sessionId)?.session;
+          if (joinTarget) afGuard.assertAfSessionLive(joinTarget, "messages");
+        }
         const result = await s.sessions.start(req);
         if (result.status !== "conflict") {
           // A new version of a request that had an open conflict: that conflict is done.
@@ -179,8 +183,21 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
       })
       .post("/:id/queue/:messageId/send-now", async (c) => {
         const id = c.req.param("id");
-        afGuard.assertAfSendNowAllowed(s.sessionRepo.get(id));
-        return c.json(await s.queue.sendNow(id, c.req.param("messageId")));
+        const messageId = c.req.param("messageId");
+        const session = s.sessionRepo.get(id);
+        afGuard.assertAfSendNowAllowed(session);
+        const queued = s.queue.list(id).find((m) => m.id === messageId);
+        if (
+          queued &&
+          isPureSlashCommand(queued.input.text) &&
+          isSessionTurnActive(session, s.sessions.isDelivering(id))
+        ) {
+          throw conflict(
+            "Pure slash commands stay queued until the active turn finishes",
+            "af_slash_command_queued",
+          );
+        }
+        return c.json(await s.queue.sendNow(id, messageId));
       })
       .get("/:id/threads/:threadId/items", queryOf(ThreadItemsQuery), (c) => {
         const id = c.req.param("id");

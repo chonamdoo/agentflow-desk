@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -25,6 +25,7 @@ import { projectRoutes } from "../src/routes/projects";
 import { sessionRoutes } from "../src/routes/sessions";
 import { errorResponse } from "../src/routes/validate";
 import { type RunningServer, startServer } from "../src/server";
+import { createServices } from "../src/services/container";
 import type { Exec } from "../src/services/exec";
 import type { RunnerPort, RunnerRouter } from "../src/services/runner-port";
 
@@ -65,7 +66,7 @@ interface TestAfRunRecord {
   origin?: string;
   projectId?: string;
   desired: AfRunDesired;
-  hasLiveWorker: boolean;
+  hasLiveWorker?: boolean;
   worktree: string;
 }
 
@@ -549,6 +550,11 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     tblState.sessionToRun.set("row-af-paused", "run-row-paused");
     tblState.sessionToRun.set("row-af-done", "run-row-done");
     seedInboxItem(tblSrv, "cd:row:1");
+    seedInboxItem(tblSrv, "cd:row:failed", {
+      kind: "run_failed",
+      notify: "failure",
+      sessionId: "row-non-af",
+    });
 
     const spies = [
       vi.spyOn(tblSrv.services.sessions, "send").mockResolvedValue({ status: "sent" }),
@@ -559,6 +565,14 @@ describe("M1 C7 legacy CodeDen route guards", () => {
       vi.spyOn(tblSrv.services.sessions, "fork").mockResolvedValue({ sessionId: "f" }),
       vi.spyOn(tblSrv.services.sessions, "handoff").mockResolvedValue({ sessionId: "h" }),
       vi.spyOn(tblSrv.services.sessions, "review").mockResolvedValue({ sessionId: "r" }),
+      vi.spyOn(tblSrv.services.factory, "providerRunnableNow").mockResolvedValue({
+        runnable: true,
+        reason: null,
+        until: null,
+        detail: null,
+        fix: null,
+        message: null,
+      }),
       vi.spyOn(tblSrv.services.worktreeCleanup, "archive").mockResolvedValue({
         session: tblSrv.services.sessionRepo.get("row-non-af"),
         worktree: { status: "none", message: null },
@@ -608,21 +622,19 @@ describe("M1 C7 legacy CodeDen route guards", () => {
             : policy.route === "POST /api/inbox/:id/resolve"
               ? "/inbox/cd:row:1/resolve"
               : policy.route === "POST /api/inbox/:id/retry"
-                ? undefined
+                ? "/inbox/cd:row:failed/retry"
                 : policy.path({
                     afLive: "row-non-af",
                     afPaused: "row-non-af",
                     afDone: "row-non-af",
                     nonAf: "row-non-af",
                   });
-        if (nonAfPath) {
-          const nonAfRes = await tableRouter.request(nonAfPath, {
-            method: policy.method,
-            headers: policy.body !== undefined ? { "content-type": "application/json" } : undefined,
-            body: policy.body !== undefined ? JSON.stringify(policy.body) : undefined,
-          });
-          expect(nonAfRes.status, `${policy.route} non-af`).toBe(policy.nonAfExpectedStatus);
-        }
+        const nonAfRes = await tableRouter.request(nonAfPath, {
+          method: policy.method,
+          headers: policy.body !== undefined ? { "content-type": "application/json" } : undefined,
+          body: policy.body !== undefined ? JSON.stringify(policy.body) : undefined,
+        });
+        expect(nonAfRes.status, `${policy.route} non-af`).toBe(policy.nonAfExpectedStatus);
       }
     } finally {
       for (const s of spies) s.mockRestore();
@@ -1154,6 +1166,27 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     const resStaleRunning = await api(srv, "POST", "/sessions/q-stale-running/queue/m1/send-now");
     expect(resStaleRunning.status).toBe(409);
 
+    state.runs.set("run-undef-worker", {
+      run: "run-undef-worker",
+      desired: "live",
+      worktree: join(dir, "wt", "int-run-undef-worker"),
+    });
+    const undefWorkerRunning = makeSessionRecord({
+      id: "q-undef-worker",
+      cwd: repoDir,
+      status: "running",
+    });
+    srv.services.sessionRepo.create(undefWorkerRunning, {
+      workspaceMode: "worktree",
+      workspaceFallback: null,
+      forced: null,
+      queuedBehind: [],
+    });
+    state.sessionToRun.set("q-undef-worker", "run-undef-worker");
+    const resUndefWorker = await api(srv, "POST", "/sessions/q-undef-worker/queue/m1/send-now");
+    expect(resUndefWorker.status).toBe(409);
+    expect(guard.canAutoDeliverQueue(undefWorkerRunning)).toBe(false);
+
     expect(guard.canAutoDeliverQueue(withWorkerSess)).toBe(true);
     expect(guard.canAutoDeliverQueue(makeSessionRecord({ id: "non-af-q", cwd: repoDir }))).toBe(
       true,
@@ -1250,6 +1283,16 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     expect(steerSpy).not.toHaveBeenCalled();
     expect(srv.services.queue.list("slash-af").map((m) => m.input.text)).toEqual(["/compact"]);
 
+    const queuedSlashId = srv.services.queue.list("slash-af")[0]?.id ?? "";
+    const sendNowSlash = await api(
+      srv,
+      "POST",
+      `/sessions/slash-af/queue/${queuedSlashId}/send-now`,
+    );
+    expect(sendNowSlash.status).toBe(409);
+    expect(steerSpy).not.toHaveBeenCalled();
+    expect(srv.services.queue.list("slash-af").map((m) => m.input.text)).toEqual(["/compact"]);
+
     const msgSteerSlash = await api(srv, "POST", "/sessions/slash-non-af/messages", {
       input: { text: "/context", attachments: [] },
       whenBusy: "steer",
@@ -1258,6 +1301,29 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     expect(msgSteerSlash.body).toEqual({ status: "queued" });
     expect(steerSpy).not.toHaveBeenCalled();
     expect(srv.services.queue.list("slash-non-af").map((m) => m.input.text)).toEqual(["/context"]);
+
+    const nonAfQueuedSlashId = srv.services.queue.list("slash-non-af")[0]?.id ?? "";
+    const sendNowNonAfSlash = await api(
+      srv,
+      "POST",
+      `/sessions/slash-non-af/queue/${nonAfQueuedSlashId}/send-now`,
+    );
+    expect(sendNowNonAfSlash.status).toBe(409);
+    expect(steerSpy).not.toHaveBeenCalled();
+
+    await srv.services.sessions.send("slash-af", {
+      input: { text: "/home/a.ts", attachments: [] },
+      whenBusy: "queue",
+    });
+    const queuedPathId =
+      srv.services.queue.list("slash-af").find((m) => m.input.text === "/home/a.ts")?.id ?? "";
+    const sendNowSpy = vi
+      .spyOn(srv.services.queue, "sendNow")
+      .mockResolvedValue({ status: "steered" });
+    const sendNowPath = await api(srv, "POST", `/sessions/slash-af/queue/${queuedPathId}/send-now`);
+    expect(sendNowPath.status).toBe(200);
+    expect(sendNowSpy).toHaveBeenCalledWith("slash-af", queuedPathId);
+    sendNowSpy.mockRestore();
 
     const steerPath = await api(srv, "POST", "/sessions/slash-af/steer", {
       input: { text: "/home/a.ts", attachments: [] },
@@ -1387,8 +1453,12 @@ describe("M1 C7 legacy CodeDen route guards", () => {
   it("blocks DELETE /api/projects/:id with 409 pointing to POST /api/af/project-remove for af-managed projects (#587)", async () => {
     const dir = createTempDir();
     const afRepo = join(dir, "af-repo");
+    const afRealForSym = join(dir, "af-real-for-sym");
+    const symAfRepo = join(dir, "af-repo-link");
     const nonAfRepo = join(dir, "non-af-repo");
     mkdirSync(afRepo, { recursive: true });
+    mkdirSync(afRealForSym, { recursive: true });
+    symlinkSync(afRealForSym, symAfRepo);
     mkdirSync(nonAfRepo, { recursive: true });
 
     const { state, guard } = createTestBacking();
@@ -1400,6 +1470,12 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     const afProjId = (afProjRes.body.project as { id: string }).id;
     state.afProjects.add(afProjId);
 
+    const symProjRes = await api(srv, "POST", "/projects", {
+      source: { type: "local", path: symAfRepo },
+    });
+    const symProjId = (symProjRes.body.project as { id: string }).id;
+    state.afProjectPaths.add(realpathSync.native(afRealForSym));
+
     const nonAfProjRes = await api(srv, "POST", "/projects", {
       source: { type: "local", path: nonAfRepo },
     });
@@ -1409,6 +1485,12 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     expect(delAf.status).toBe(409);
     expect(JSON.stringify(delAf.body)).toContain("POST /api/af/project-remove");
     expect(srv.services.projects.get(afProjId).archivedAt).toBeNull();
+
+    const delSymAf = await api(srv, "DELETE", `/projects/${symProjId}`);
+    expect(delSymAf.status).toBe(409);
+    expect(JSON.stringify(delSymAf.body)).toContain("POST /api/af/project-remove");
+    expect(() => guard.assertProjectDeleteAllowed("unlisted-id", `${symAfRepo}/`)).toThrow();
+    expect(srv.services.projects.get(symProjId).archivedAt).toBeNull();
 
     const delNonAf = await api(srv, "DELETE", `/projects/${nonAfProjId}`);
     expect(delNonAf.status).toBe(200);
@@ -1521,5 +1603,282 @@ describe("M1 C7 legacy CodeDen route guards", () => {
 
     expect(() => DEFAULT_AF_LEGACY_GUARD.assertTerminalOpenAllowed(wtDir)).not.toThrow();
     expect(() => guard.assertTerminalOpenAllowed(wtDir)).toThrow();
+  });
+
+  it("preserves archived and aged af run worktrees in WorktreeCleanup sweep(), cleanProject(), and tryRemove()", async () => {
+    const dir = createTempDir();
+    const repoDir = join(dir, "repo");
+    const afWtArchived = join(dir, "wt", "int-run-arch");
+    const afWtAged = join(dir, "wt", "int-run-aged");
+    const nonAfWt = join(dir, "wt", "codeden-aged");
+    const nonAfProjWt = join(dir, "wt", "codeden-proj");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(afWtArchived, { recursive: true });
+    mkdirSync(afWtAged, { recursive: true });
+    mkdirSync(nonAfWt, { recursive: true });
+    mkdirSync(nonAfProjWt, { recursive: true });
+
+    const { state, guard } = createTestBacking();
+    state.runs.set("run-arch", {
+      run: "run-arch",
+      desired: "done",
+      hasLiveWorker: false,
+      worktree: afWtArchived,
+    });
+    state.runs.set("run-aged", {
+      run: "run-aged",
+      desired: "paused",
+      hasLiveWorker: false,
+      worktree: afWtAged,
+    });
+
+    const srv = await startTestServer(dir, guard);
+    const projRes = await api(srv, "POST", "/projects", {
+      source: { type: "local", path: repoDir },
+    });
+    const projectId = (projRes.body.project as { id: string }).id;
+    const oldDate = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
+    srv.services.settings.update({ worktrees: { cleanup: true, afterDays: 30 } });
+
+    const afArchived = makeSessionRecord({
+      id: "wt-af-archived",
+      projectId,
+      cwd: repoDir,
+      worktreePath: afWtArchived,
+      status: "idle",
+      archivedAt: null,
+      updatedAt: oldDate,
+    });
+    const afPathOnly = makeSessionRecord({
+      id: "wt-af-path-only",
+      projectId,
+      cwd: repoDir,
+      worktreePath: afWtAged,
+      status: "idle",
+      updatedAt: oldDate,
+    });
+    const nonAfAged = makeSessionRecord({
+      id: "wt-non-af-aged",
+      projectId,
+      cwd: repoDir,
+      worktreePath: nonAfWt,
+      status: "idle",
+      updatedAt: oldDate,
+    });
+    for (const sess of [afArchived, afPathOnly, nonAfAged]) {
+      srv.services.sessionRepo.create(sess, {
+        workspaceMode: "worktree",
+        workspaceFallback: null,
+        forced: null,
+        queuedBehind: [],
+      });
+    }
+    state.sessionToRun.set("wt-af-archived", "run-arch");
+
+    const archiveRes = await api(srv, "POST", "/sessions/wt-af-archived/archive", {});
+    expect(archiveRes.status).toBe(200);
+    expect(srv.services.sessionRepo.get("wt-af-archived").archivedAt).toBeTruthy();
+    expect(srv.services.sessionRepo.get("wt-af-archived").worktreeRemovedAt).toBeNull();
+
+    const calls: RunnerCommand[] = [];
+    const services = createServices({
+      db: srv.services.db,
+      store: srv.services.store,
+      settings: srv.services.settings,
+      paths: srv.services.paths,
+      secrets: srv.services.secrets,
+      runner: createFakeRunnerPort(calls),
+      exec: noopExec,
+      afLegacyGuard: guard,
+      worktreeCleanup: { now: () => new Date() },
+    });
+
+    const removedInSweep = await services.worktreeCleanup.sweep();
+    expect(removedInSweep).toEqual(["wt-non-af-aged"]);
+    expect(srv.services.sessionRepo.get("wt-af-archived").worktreeRemovedAt).toBeNull();
+    expect(srv.services.sessionRepo.get("wt-af-path-only").worktreeRemovedAt).toBeNull();
+
+    const directTryRemove = await services.worktreeCleanup.removeWorktree("wt-af-archived", {
+      force: true,
+    });
+    expect(directTryRemove).toEqual({ status: "none", message: null });
+
+    srv.services.sessionRepo.create(
+      makeSessionRecord({
+        id: "wt-non-af-proj",
+        projectId,
+        cwd: repoDir,
+        worktreePath: nonAfProjWt,
+        status: "idle",
+        updatedAt: oldDate,
+      }),
+      {
+        workspaceMode: "worktree",
+        workspaceFallback: null,
+        forced: null,
+        queuedBehind: [],
+      },
+    );
+    const cleanedProj = await services.worktreeCleanup.cleanProject(projectId);
+    expect(cleanedProj.removed).toEqual(["wt-non-af-proj"]);
+    expect(srv.services.sessionRepo.get("wt-af-archived").worktreeRemovedAt).toBeNull();
+    expect(srv.services.sessionRepo.get("wt-af-path-only").worktreeRemovedAt).toBeNull();
+
+    const removedPaths = calls
+      .filter(
+        (c): c is Extract<RunnerCommand, { name: "workspace.remove" }> =>
+          c.name === "workspace.remove",
+      )
+      .map((c) => c.path);
+    expect(removedPaths).not.toContain(afWtArchived);
+    expect(removedPaths).not.toContain(afWtAged);
+    expect(removedPaths).toContain(nonAfWt);
+    expect(removedPaths).toContain(nonAfProjWt);
+  });
+
+  it("enforces af guards on POST /api/sessions conflict join and POST /api/conflicts/:id/resolve", async () => {
+    const dir = createTempDir();
+    const repoDir = join(dir, "repo");
+    const afWt = join(dir, "wt", "int-conflict-wt");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(afWt, { recursive: true });
+
+    const { state, guard } = createTestBacking();
+    state.runs.set("run-conflict-paused", {
+      run: "run-conflict-paused",
+      desired: "paused",
+      hasLiveWorker: false,
+      worktree: afWt,
+    });
+
+    const srv = await startTestServer(dir, guard);
+    const projRes = await api(srv, "POST", "/projects", {
+      source: { type: "local", path: repoDir },
+    });
+    const projectId = (projRes.body.project as { id: string }).id;
+
+    const afPaused = makeSessionRecord({
+      id: "sess-af-join-paused",
+      projectId,
+      cwd: repoDir,
+      workKey: "work:join-paused",
+      scope: { projectId },
+      status: "running",
+    });
+    const nonAfTarget = makeSessionRecord({
+      id: "sess-non-af-join",
+      projectId,
+      cwd: repoDir,
+      workKey: "work:join-non-af",
+      scope: { projectId },
+      status: "running",
+    });
+    for (const sess of [afPaused, nonAfTarget]) {
+      srv.services.sessionRepo.create(sess, {
+        workspaceMode: "worktree",
+        workspaceFallback: null,
+        forced: null,
+        queuedBehind: [],
+      });
+    }
+    state.sessionToRun.set("sess-af-join-paused", "run-conflict-paused");
+
+    const sendSpy = vi.spyOn(srv.services.sessions, "send").mockResolvedValue({ status: "sent" });
+    try {
+      const joinPausedRes = await api(srv, "POST", "/sessions", {
+        projectId,
+        workKey: "work:join-paused",
+        workspace: { mode: "repo_root" },
+        conflict: { resolution: "join", sessionId: "sess-af-join-paused" },
+        input: { text: "bypass paused guard", attachments: [] },
+      });
+      expect(joinPausedRes.status).toBe(409);
+      expect(joinPausedRes.body).toMatchObject({ error: { code: "af_run_not_live" } });
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      const routeDir = createTempDir();
+      const routeRepoDir = join(routeDir, "repo");
+      mkdirSync(routeRepoDir, { recursive: true });
+      const noGuardSrv = await startTestServer(routeDir);
+      const routeProjRes = await api(noGuardSrv, "POST", "/projects", {
+        source: { type: "local", path: routeRepoDir },
+      });
+      const routeProjId = (routeProjRes.body.project as { id: string }).id;
+      noGuardSrv.services.sessionRepo.create(
+        makeSessionRecord({
+          id: "sess-af-join-paused",
+          projectId: routeProjId,
+          cwd: routeRepoDir,
+          workKey: "work:join-paused",
+          scope: { projectId: routeProjId },
+          status: "running",
+        }),
+        {
+          workspaceMode: "worktree",
+          workspaceFallback: null,
+          forced: null,
+          queuedBehind: [],
+        },
+      );
+      const explicitRouter = new Hono()
+        .onError((err, c) => errorResponse(err, c))
+        .route("/sessions", sessionRoutes(noGuardSrv.services, TOKEN, guard));
+      const explicitJoinRes = await explicitRouter.request("/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          projectId: routeProjId,
+          workKey: "work:join-paused",
+          workspace: { mode: "repo_root" },
+          conflict: { resolution: "join", sessionId: "sess-af-join-paused" },
+          input: { text: "route guard check", attachments: [] },
+        }),
+      });
+      expect(explicitJoinRes.status).toBe(409);
+
+      const conflictRes = await api(srv, "POST", "/sessions", {
+        projectId,
+        workKey: "work:join-paused",
+        workspace: { mode: "repo_root" },
+      });
+      expect(conflictRes.status).toBe(409);
+      expect(conflictRes.body.status).toBe("conflict");
+      const conflictId = conflictRes.body.conflictId as string;
+
+      const resolveWorktreeRes = await api(srv, "POST", `/conflicts/${conflictId}/resolve`, {
+        resolution: "force",
+        reason: "bypass via conflict resolve",
+        start: {
+          projectId,
+          workKey: "work:join-paused",
+          workspace: { mode: "existing", path: afWt },
+        },
+      });
+      expect(resolveWorktreeRes.status).toBe(409);
+      expect(resolveWorktreeRes.body).toMatchObject({ error: { code: "af_worktree_forbidden" } });
+      expect(srv.services.orchestration.conflicts.get(conflictId).status).toBe("open");
+
+      const resolveJoinPausedRes = await api(srv, "POST", `/conflicts/${conflictId}/resolve`, {
+        resolution: "join",
+        sessionId: "sess-af-join-paused",
+      });
+      expect(resolveJoinPausedRes.status).toBe(409);
+      expect(resolveJoinPausedRes.body).toMatchObject({ error: { code: "af_run_not_live" } });
+      expect(srv.services.orchestration.conflicts.get(conflictId).status).toBe("open");
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      const joinNonAfRes = await api(srv, "POST", "/sessions", {
+        projectId,
+        workKey: "work:join-non-af",
+        workspace: { mode: "repo_root" },
+        conflict: { resolution: "join", sessionId: "sess-non-af-join" },
+        input: { text: "legit non-af join", attachments: [] },
+      });
+      expect(joinNonAfRes.status).toBe(200);
+      expect(joinNonAfRes.body).toEqual({ status: "joined", sessionId: "sess-non-af-join" });
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      sendSpy.mockRestore();
+    }
   });
 });

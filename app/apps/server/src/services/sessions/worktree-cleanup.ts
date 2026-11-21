@@ -6,6 +6,7 @@ import type {
   Settings,
   WorktreeCleanupOutcome,
 } from "@codeden/contracts";
+import type { AfLegacyRouteGuard } from "../../af/legacy-guard";
 import type { EventStore } from "../../events/store";
 import type { SandboxService } from "../../execution/sandboxes";
 import { badRequest, errorMessage } from "../errors";
@@ -37,6 +38,7 @@ export interface WorktreeCleanupDeps extends RunnerDeps {
   intervalMs?: number;
   /** Delay before the first sweep after start (default one minute). */
   initialDelayMs?: number;
+  legacyGuard?: AfLegacyRouteGuard;
   log?: (message: string) => void;
 }
 
@@ -97,6 +99,15 @@ export class WorktreeCleanup {
   private readonly forced = new Set<string>();
 
   constructor(private readonly deps: WorktreeCleanupDeps) {}
+
+  private isAfProtected(session: Session): boolean {
+    const guard = this.deps.legacyGuard;
+    if (!guard) return false;
+    return (
+      guard.sessionRun(session) !== null ||
+      Boolean(session.worktreePath && guard.isAfWorktreePath(session.worktreePath))
+    );
+  }
 
   /**
    * Whether another live agent session works in the same folder (never removed under it), however
@@ -202,6 +213,9 @@ export class WorktreeCleanup {
   }> {
     const done = (o: WorktreeCleanupOutcome) => ({ outcome: o });
     const session = this.deps.repo.get(id);
+    if (this.isAfProtected(session)) {
+      return done(outcome("none"));
+    }
     if (!session.worktreePath || session.worktreeRemovedAt || !session.projectId) {
       return done(outcome("none"));
     }
@@ -274,6 +288,7 @@ export class WorktreeCleanup {
       const now = this.now();
       const settings = this.deps.settings().worktrees;
       for (const session of this.deps.repo.withWorktrees()) {
+        if (this.isAfProtected(session)) continue;
         if (!cleanupDue(session, now, settings)) continue;
         if (this.kept.get(session.id) === session.updatedAt) continue;
         const force = Boolean(session.archivedAt) && this.forced.has(session.id);
@@ -302,7 +317,7 @@ export class WorktreeCleanup {
     const removed: string[] = [];
     const kept: Array<{ sessionId: string; message: string | null }> = [];
     for (const session of this.deps.repo.agentsOf(projectId)) {
-      if (IN_USE.has(session.status)) continue;
+      if (IN_USE.has(session.status) || this.isAfProtected(session)) continue;
       const sandbox = await this.deps.sandboxes?.release(session, { force: false });
       if (sandbox?.status === "removed") {
         removed.push(session.id);

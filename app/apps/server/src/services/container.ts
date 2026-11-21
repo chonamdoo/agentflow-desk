@@ -423,6 +423,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     stopSession: (id) => (sessions as SessionService).stop(id),
     sandboxes,
     inbox,
+    legacyGuard: opts.afLegacyGuard,
     ...opts.worktreeCleanup,
     log: opts.log,
   });
