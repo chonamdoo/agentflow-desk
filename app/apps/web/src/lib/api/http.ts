@@ -42,13 +42,21 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
     }
     if (!res.ok) {
       const payload = (await res.json().catch(() => null)) as {
-        error?: { code?: string; message?: string };
+        error?: string | { code?: string; message?: string };
+        feature?: string;
       } | null;
-      if (res.status === 401) onUnauthorized(payload?.error?.code ?? "unauthorized");
+      const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
+      const errMessage =
+        typeof payload?.error === "string"
+          ? payload.error === "feature_disabled" && payload.feature
+            ? `Feature "${payload.feature}" is disabled`
+            : payload.error
+          : payload?.error?.message;
+      if (res.status === 401) onUnauthorized(errCode ?? "unauthorized");
       throw new ApiRequestError(
         res.status,
-        payload?.error?.code ?? (res.status === 404 ? "not_found" : "http_error"),
-        payload?.error?.message ?? `${method} ${path} failed (${res.status})`,
+        errCode ?? (res.status === 404 ? "not_found" : "http_error"),
+        errMessage ?? `${method} ${path} failed (${res.status})`,
       );
     }
     return res;

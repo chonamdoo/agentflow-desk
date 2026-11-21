@@ -5,6 +5,7 @@ import {
   AutomationTrigger,
 } from "@codeden/contracts";
 import { z } from "zod";
+import { isAfdeskFeatureEnabled } from "../../../afdesk-flags";
 import { pmChangeInbox } from "../../../services/automations/pm-change-notice";
 import { defineTool, ToolError } from "../../define";
 
@@ -45,6 +46,9 @@ export const createAutomation = defineTool({
     allProjects: z.boolean().optional(),
   }),
   handler: async ({ allProjects, ...input }, { services, projectId }) => {
+    if (!isAfdeskFeatureEnabled(services.flags, "automations")) {
+      throw new ToolError("Automations are disabled");
+    }
     const created = services.automations.definitions.create(
       { ...input, projectId: allProjects ? undefined : projectId, enabled: false },
       { createdBy: "pm" },
@@ -75,6 +79,9 @@ export const updateAutomation = defineTool({
     workKey: fields.workKey.optional(),
   }),
   handler: async ({ automationId, ...patch }, { services, projectId, sessionId }) => {
+    if (!isAfdeskFeatureEnabled(services.flags, "automations")) {
+      throw new ToolError("Automations are disabled");
+    }
     const current = services.automations.definitions.get(automationId);
     if (current.target.type === "all_projects") {
       throw new ToolError(

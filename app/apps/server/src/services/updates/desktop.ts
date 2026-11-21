@@ -9,7 +9,7 @@ import {
   type UpdateStatus,
 } from "@codeden/contracts";
 import { DEFAULT_AFDESK_FLAGS } from "../../afdesk-flags";
-import { conflict, errorMessage } from "../errors";
+import { conflict, errorMessage, featureDisabledError } from "../errors";
 import { fetchReleaseNotes, type NotesSources } from "./registry";
 
 /**
@@ -63,20 +63,20 @@ export class DesktopUpdateService {
     this.stopDesktopEvents = deps.desktop.onChange((state) => this.onDesktopState(state));
   }
 
+  private get selfUpdateEnabled(): boolean {
+    return this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate;
+  }
+
   private get current(): string {
     return this.deps.current ?? CODEDEN_VERSION;
   }
 
   get enabled(): boolean {
-    return (
-      (this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate) &&
-      this.deps.mode() !== "off" &&
-      !this.deps.checksDisabled
-    );
+    return this.selfUpdateEnabled && this.deps.mode() !== "off" && !this.deps.checksDisabled;
   }
 
   start(): void {
-    if (!(this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate)) return;
+    if (!this.selfUpdateEnabled) return;
     void this.checkAndMaybeDownload();
     this.timer = setInterval(
       () => void this.checkAndMaybeDownload(),
@@ -134,7 +134,7 @@ export class DesktopUpdateService {
       progress,
       installError: state === "failed" ? (d.error ?? "The update could not be downloaded") : null,
       canRestart: d.unsupported === null,
-      restartCommand: "Quit CodeDen from the tray and open it again",
+      restartCommand: "Quit AgentFlow Desk from the tray and open it again",
       installed: [],
       rollbackTo: null,
       canRollback: false,
@@ -147,8 +147,8 @@ export class DesktopUpdateService {
    * app once downloaded. Returns at once; progress follows through `onChange`.
    */
   install(opts: { version?: string; restart?: boolean } = {}): UpdateStatus {
-    if (!(this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate)) {
-      throw conflict("Self-update is disabled", "feature_disabled");
+    if (!this.selfUpdateEnabled) {
+      throw featureDisabledError("selfUpdate", "Self-update is disabled");
     }
     const d = this.deps.desktop.state();
     if (d.unsupported) throw conflict(d.unsupported, "updates_unsupported");
@@ -171,8 +171,8 @@ export class DesktopUpdateService {
 
   /** Install the downloaded update and restart the app. */
   restartNow(): UpdateStatus {
-    if (!(this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate)) {
-      throw conflict("Self-update is disabled", "feature_disabled");
+    if (!this.selfUpdateEnabled) {
+      throw featureDisabledError("selfUpdate", "Self-update is disabled");
     }
     if (this.deps.desktop.state().phase !== "downloaded") {
       throw conflict("No downloaded update is waiting for a restart", "nothing_to_restart");
@@ -182,8 +182,8 @@ export class DesktopUpdateService {
   }
 
   rollback(): UpdateStatus {
-    if (!(this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate)) {
-      throw conflict("Self-update is disabled", "feature_disabled");
+    if (!this.selfUpdateEnabled) {
+      throw featureDisabledError("selfUpdate", "Self-update is disabled");
     }
     throw conflict(
       "The desktop app can't roll back by itself; install an older release from GitHub.",

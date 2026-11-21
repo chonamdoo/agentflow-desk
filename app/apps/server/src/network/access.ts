@@ -1,7 +1,7 @@
 import { appendFileSync } from "node:fs";
 import type { NetworkAddress, NetworkStatus } from "@codeden/contracts";
 import { DEFAULT_AFDESK_FLAGS } from "../afdesk-flags";
-import { conflict } from "../services/errors";
+import { featureDisabledError } from "../services/errors";
 import { type InterfaceMap, listAddresses } from "./addresses";
 import type { BindHost, HttpListener } from "./listener";
 import { generatePassphrase } from "./password";
@@ -113,7 +113,7 @@ export class NetworkAccess {
   /** Turn network access on (needs a password) or off, and move the listener to match. */
   async setEnabled(enabled: boolean): Promise<void> {
     if (!this.featureEnabled && enabled) {
-      throw conflict("Remote access is disabled", "feature_disabled");
+      throw featureDisabledError("remoteAccess", "Remote access is disabled");
     }
     this.store.setEnabled(enabled);
     await this.applyBinding();
@@ -137,7 +137,7 @@ export class NetworkAccess {
   /** Set (or generate) the password; signs out every remote device. Returns a generated one. */
   async setPassword(input: { password: string } | { generate: true }): Promise<string | null> {
     if (!this.featureEnabled) {
-      throw conflict("Remote access is disabled", "feature_disabled");
+      throw featureDisabledError("remoteAccess", "Remote access is disabled");
     }
     const generated = "generate" in input ? generatePassphrase() : null;
     await this.store.setPassword(generated ?? (input as { password: string }).password);

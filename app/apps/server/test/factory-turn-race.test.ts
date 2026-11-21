@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FactoryItem, Session, UserInput } from "@codeden/contracts";
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveAfdeskFlags } from "../src/afdesk-flags";
 import { ToolRegistry } from "../src/mcp/registry";
 import { factoryReportReproduction, factorySubmitAnalysis } from "../src/mcp/tools/factory/builder";
 import { RunnerCommandError } from "../src/runner/client";
@@ -396,6 +397,7 @@ describe("a recovered builder's factory tools (#96)", () => {
   /** CodeDen's builder tools behind the real availability checks, as the MCP server lists them. */
   function builderTools() {
     const registry = new ToolRegistry([factoryReportReproduction, factorySubmitAnalysis], {
+      flags: resolveAfdeskFlags({ factory: true }),
       factory: env.factory,
       sessionRepo: env.repo,
     } as unknown as AppServices);

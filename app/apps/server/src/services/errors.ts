@@ -1,3 +1,5 @@
+import type { AfdeskFeature } from "../afdesk-flags";
+
 /** HTTP status codes services may signal. */
 export type ServiceStatus = 400 | 403 | 404 | 409 | 413 | 415 | 422 | 500 | 502 | 503;
 
@@ -24,6 +26,22 @@ export const conflict = (message: string, code = "conflict") =>
   new ServiceError(409, code, message);
 export const forbidden = (message: string, code = "forbidden") =>
   new ServiceError(403, code, message);
+
+export class FeatureDisabledError extends ServiceError {
+  readonly feature: AfdeskFeature;
+
+  constructor(feature: AfdeskFeature, message: string, status: 404 | 409 = 409) {
+    super(status, "feature_disabled", message);
+    this.name = "FeatureDisabledError";
+    this.feature = feature;
+  }
+}
+
+export const featureDisabledError = (
+  feature: AfdeskFeature,
+  message: string,
+  status: 404 | 409 = 409,
+) => new FeatureDisabledError(feature, message, status);
 
 /** Human-readable message of any thrown value. */
 export function errorMessage(error: unknown): string {

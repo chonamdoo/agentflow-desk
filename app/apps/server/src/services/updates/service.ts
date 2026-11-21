@@ -9,7 +9,7 @@ import {
   type UpdateStatus,
 } from "@codeden/contracts";
 import { DEFAULT_AFDESK_FLAGS } from "../../afdesk-flags";
-import { conflict, errorMessage } from "../errors";
+import { conflict, errorMessage, featureDisabledError } from "../errors";
 import {
   applyRollback,
   installProblem,
@@ -115,8 +115,12 @@ export class UpdateService {
     if (last && !last.ok) {
       this.state = "failed";
       this.target = last.to;
-      this.installError = last.error ?? `CodeDen ${last.to} did not start`;
+      this.installError = last.error ?? `AgentFlow Desk ${last.to} did not start`;
     }
+  }
+
+  private get selfUpdateEnabled(): boolean {
+    return this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate;
   }
 
   private get current(): string {
@@ -124,16 +128,12 @@ export class UpdateService {
   }
 
   get enabled(): boolean {
-    return (
-      (this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate) &&
-      this.deps.mode() !== "off" &&
-      !this.deps.checksDisabled
-    );
+    return this.selfUpdateEnabled && this.deps.mode() !== "off" && !this.deps.checksDisabled;
   }
 
   /** Check now, then every 6 hours; `auto` mode installs what it finds for the next launch. */
   start(): void {
-    if (!(this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate)) return;
+    if (!this.selfUpdateEnabled) return;
     void this.checkAndMaybeInstall();
     this.timer = setInterval(
       () => void this.checkAndMaybeInstall(),
@@ -205,12 +205,12 @@ export class UpdateService {
    * Returns at once with the `installing` status; progress follows through `onChange`.
    */
   install(opts: { version?: string; restart?: boolean } = {}): UpdateStatus {
-    if (!(this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate)) {
-      throw conflict("Self-update is disabled", "feature_disabled");
+    if (!this.selfUpdateEnabled) {
+      throw featureDisabledError("selfUpdate", "Self-update is disabled");
     }
     if (this.host.source !== "packaged") {
       throw conflict(
-        "You're running CodeDen from source: pull and rebuild to update.",
+        "You're running AgentFlow Desk from source: pull and rebuild to update.",
         "running_from_source",
       );
     }
@@ -227,8 +227,8 @@ export class UpdateService {
 
   /** Hand over to the installed version waiting for a restart. */
   restartNow(): UpdateStatus {
-    if (!(this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate)) {
-      throw conflict("Self-update is disabled", "feature_disabled");
+    if (!this.selfUpdateEnabled) {
+      throw featureDisabledError("selfUpdate", "Self-update is disabled");
     }
     const snap = this.snapshot();
     if (snap.state !== "installed" || !snap.target) {
@@ -240,8 +240,8 @@ export class UpdateService {
 
   /** Point the launcher back at the previous version and restart into it. */
   rollback(): UpdateStatus {
-    if (!(this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate)) {
-      throw conflict("Self-update is disabled", "feature_disabled");
+    if (!this.selfUpdateEnabled) {
+      throw featureDisabledError("selfUpdate", "Self-update is disabled");
     }
     if (this.host.source === "source" || !readPointer(this.deps.home)) {
       throw conflict("There is no previous version to roll back to", "nothing_to_roll_back");

@@ -15,9 +15,9 @@ const root = resolve(import.meta.dirname, "..");
 /** The unpacked app electron-builder made for this OS (`pnpm desktop:build`). */
 export function unpackedApp(): string {
   const candidates = {
-    win32: [join(root, "release", "win-unpacked", "CodeDen.exe")],
+    win32: [join(root, "release", "win-unpacked", "AgentFlow Desk.exe")],
     darwin: ["mac-arm64", "mac", "mac-universal"].map((d) =>
-      join(root, "release", d, "CodeDen.app", "Contents", "MacOS", "CodeDen"),
+      join(root, "release", d, "AgentFlow Desk.app", "Contents", "MacOS", "AgentFlow Desk"),
     ),
     linux: [join(root, "release", "linux-unpacked", "codeden")],
   }[process.platform as "win32" | "darwin" | "linux"];
@@ -44,7 +44,7 @@ export function makeRepo(dir: string): string {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
   execFileSync("git", ["init", "-q", "-b", "main", dir], { stdio: "ignore" });
   git("config", "user.email", "e2e@codeden.test");
-  git("config", "user.name", "CodeDen E2E");
+  git("config", "user.name", "AgentFlow Desk E2E");
   writeFileSync(join(dir, "README.md"), "# Demo\n");
   git("add", ".");
   git("commit", "-q", "-m", "Initial commit");

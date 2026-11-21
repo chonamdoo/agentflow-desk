@@ -25,20 +25,20 @@ const file = () => join(home, "remote-access.json");
 
 describe("codeden network / password (server stopped)", () => {
   it("refuses to turn network access on before a password is set", async () => {
-    expect(await networkCommand(home, "on")).toBe(1);
+    expect(await networkCommand(home, "on", { enabled: true })).toBe(1);
     expect(out.join("\n")).toMatch(/codeden password/);
     expect(await networkCommand(home, "sideways")).toBe(2);
   });
 
   it("generates a password once, stores only its hash, then switches on and off", async () => {
-    expect(await passwordCommand(home, { generate: true })).toBe(0);
+    expect(await passwordCommand(home, { generate: true, enabled: true })).toBe(0);
     const phrase = out.find((l) => /^ {2}[a-z]+(-[a-z]+){4}$/.test(l))?.trim() as string;
     expect(phrase).toBeDefined();
     const raw = readFileSync(file(), "utf8");
     expect(raw).not.toContain(phrase);
     expect(await new RemoteAccessStore(file()).checkPassword(phrase)).toBe(true);
 
-    expect(await networkCommand(home, "on")).toBe(0);
+    expect(await networkCommand(home, "on", { enabled: true })).toBe(0);
     expect(RemoteAccessFile.parse(JSON.parse(readFileSync(file(), "utf8"))).enabled).toBe(true);
     expect(out.join("\n")).toMatch(/localhost:4317/);
     expect(await networkCommand(home, undefined)).toBe(0);

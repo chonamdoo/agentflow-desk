@@ -1,12 +1,12 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Project } from "@codeden/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { UpdateController, type Updater } from "../../desktop/src/main/updates/controller";
 import { DEFAULT_AFDESK_FLAGS } from "../src/afdesk-flags";
 import { openDatabase } from "../src/db/client";
 import { EventStore } from "../src/events/store";
-import { startServer } from "../src/server";
+import { type RunningServer, startServer } from "../src/server";
 import type { FactoryContext } from "../src/services/factory/context";
 import { briefLessons } from "../src/services/factory/lessons";
 import { FactoryStore } from "../src/services/factory/store";
@@ -17,6 +17,22 @@ function createTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "afdesk-flags-test-"));
   tempDirs.push(dir);
   return dir;
+}
+
+function startFlagTestServer(
+  dataDir: string,
+  token: string,
+  extra: Partial<Parameters<typeof startServer>[0]> = {},
+): Promise<RunningServer> {
+  return startServer({
+    port: 0,
+    dataDir,
+    token,
+    runner: false,
+    secrets: "memory",
+    checkSetupOnStart: false,
+    ...extra,
+  });
 }
 
 async function apiJson(
@@ -35,23 +51,23 @@ async function apiJson(
   return { status: res.status, body };
 }
 
-function createFakeUpdater(): { updater: () => Promise<Updater>; calls: () => number } {
-  let invoked = 0;
-  const fake: Updater = {
-    autoDownload: true,
-    autoInstallOnAppQuit: true,
-    on: () => fake,
-    checkForUpdates: async () => ({ updateInfo: { version: "9.9.9" } }),
-    downloadUpdate: async () => {},
-    quitAndInstall: () => {},
-  };
-  return {
-    updater: async () => {
-      invoked += 1;
-      return fake;
-    },
-    calls: () => invoked,
-  };
+async function createLocalProject(
+  running: RunningServer,
+  token: string,
+  dir: string,
+  name: string,
+): Promise<Project> {
+  const projectDir = join(dir, name);
+  mkdirSync(projectDir, { recursive: true });
+  const createRes = await apiJson(running.url, token, "/api/projects", {
+    method: "POST",
+    body: JSON.stringify({
+      source: { type: "local", path: projectDir },
+      name,
+    }),
+  });
+  expect(createRes.status).toBe(201);
+  return (createRes.body as { project: Project }).project;
 }
 
 afterEach(() => {
@@ -74,17 +90,11 @@ describe("afdesk feature flags SSOT", () => {
     });
   });
 
-  it("disables factory HTTP routes and prevents background factory scheduling", async () => {
+  it("disables factory HTTP routes, service mutations, tickAll, and factory MCP tools", async () => {
     const dir = createTempDir();
     const token = "afdesk-test-token";
-    const running = await startServer({
-      port: 0,
-      dataDir: dir,
-      token,
-      enableFakeProvider: true,
-    });
+    const running = await startFlagTestServer(dir, token);
     try {
-      const startSpy = vi.spyOn(running.services.factory, "checkNow");
       const getRes = await apiJson(running.url, token, "/api/projects/missing/factory");
       expect([404, 409]).toContain(getRes.status);
       expect(getRes.body).toEqual({ error: "feature_disabled", feature: "factory" });
@@ -102,30 +112,52 @@ describe("afdesk feature flags SSOT", () => {
       });
       expect([404, 409]).toContain(killRes.status);
       expect(killRes.body).toEqual({ error: "feature_disabled", feature: "factory" });
-      expect(startSpy).not.toHaveBeenCalled();
+
+      const created = await createLocalProject(running, token, dir, "factory-proj");
+      await expect(
+        running.services.factory.setMode(created.id, { mode: "software_factory" }),
+      ).rejects.toMatchObject({ code: "feature_disabled", feature: "factory" });
+      await expect(running.services.factory.tick(created.id)).rejects.toMatchObject({
+        code: "feature_disabled",
+        feature: "factory",
+      });
+      await expect(
+        running.services.factory.admit(created.id, { itemId: "item-1" }, "user"),
+      ).rejects.toMatchObject({ code: "feature_disabled", feature: "factory" });
+
+      running.services.store.append([
+        {
+          type: "project.updated",
+          sessionId: null,
+          payload: { project: { ...created, autonomyMode: "software_factory" } },
+        },
+      ]);
+      const tickSpy = vi.spyOn(running.services.factory, "tick");
+      await running.services.factory.tickAll();
+      expect(tickSpy).not.toHaveBeenCalled();
+      expect(running.services.factory.loopSummary(created.id)).toBeNull();
+
+      const pmTools = running.services.tools.list("pm", { projectId: created.id, sessionId: null });
+      expect(pmTools.some((t) => t.name.startsWith("factory_"))).toBe(false);
     } finally {
-      await running.close({ stopRunner: false });
+      await running.close();
     }
   });
 
-  it("disables automations HTTP routes and scheduler execution", async () => {
+  it("disables automations HTTP routes, scheduler execution, service mutations, and MCP write tools", async () => {
     const dir = createTempDir();
     const token = "afdesk-test-token";
-    const running = await startServer({
-      port: 0,
-      dataDir: dir,
-      token,
-      enableFakeProvider: true,
-    });
+    const running = await startFlagTestServer(dir, token);
     try {
       const listRes = await apiJson(running.url, token, "/api/automations");
       expect([404, 409]).toContain(listRes.status);
       expect(listRes.body).toEqual({ error: "feature_disabled", feature: "automations" });
 
+      const created = await createLocalProject(running, token, dir, "auto-proj");
       const starterRes = await apiJson(
         running.url,
         token,
-        "/api/projects/proj-1/automations/starter",
+        `/api/projects/${created.id}/automations/starter`,
         {
           method: "POST",
           body: JSON.stringify({ enable: true }),
@@ -133,22 +165,53 @@ describe("afdesk feature flags SSOT", () => {
       );
       expect([404, 409]).toContain(starterRes.status);
       expect(starterRes.body).toEqual({ error: "feature_disabled", feature: "automations" });
+
       await expect(
         running.services.automations.run(
           "nonexistent",
-          { projectId: "proj-1" },
+          { projectId: created.id },
           { byPerson: false },
         ),
-      ).rejects.toThrow(/Automations are disabled/);
+      ).rejects.toMatchObject({ code: "feature_disabled", feature: "automations" });
+      await expect(
+        running.services.automations.pause("nonexistent", created.id),
+      ).rejects.toMatchObject({ code: "feature_disabled", feature: "automations" });
+      await expect(
+        running.services.automations.resume("nonexistent", created.id),
+      ).rejects.toMatchObject({ code: "feature_disabled", feature: "automations" });
+      await expect(
+        running.services.automations.skipNextRun("nonexistent", created.id),
+      ).rejects.toMatchObject({ code: "feature_disabled", feature: "automations" });
+
+      const toolResult = await running.services.tools.call(
+        "create_automation",
+        {
+          name: "daily-check",
+          trigger: { type: "manual" },
+          action: { type: "message_pm", message: "hello" },
+        },
+        {
+          role: "pm",
+          caller: "mcp",
+          signal: new AbortController().signal,
+          sessionId: "pm-sess",
+          projectId: created.id,
+        },
+      );
+      expect(toolResult.isError).toBe(true);
+      expect(toolResult.text).toMatch(/Automations are disabled/);
     } finally {
-      await running.close({ stopRunner: false });
+      await running.close();
     }
   });
 
-  it("blocks factory lessons auto-injection by default even when project tuning allows it", async () => {
+  it("blocks factory lessons auto-injection by default through server container flags wiring", async () => {
     const dir = createTempDir();
+    const token = "afdesk-test-token";
+    const running = await startFlagTestServer(dir, token);
     const database = openDatabase(join(dir, "lessons.db"));
     try {
+      expect(running.services.flags).toEqual(DEFAULT_AFDESK_FLAGS);
       const events = new EventStore(database.db);
       const store = new FactoryStore(database.db, events);
       const now = new Date();
@@ -186,12 +249,14 @@ describe("afdesk feature flags SSOT", () => {
         store,
         github: { isGithubProject: () => false },
         now: () => now,
+        flags: running.services.flags,
       } as unknown as FactoryContext;
 
       const injected = await briefLessons(ctx, item);
       expect(injected).toEqual({ lessons: [], learn: false, untrusted: [] });
     } finally {
       database.close();
+      await running.close();
     }
   });
 
@@ -202,12 +267,7 @@ describe("afdesk feature flags SSOT", () => {
       JSON.stringify({ enabled: true, passwordHash: "fake-hash", sessions: [] }),
     );
     const token = "afdesk-test-token";
-    const running = await startServer({
-      port: 0,
-      dataDir: dir,
-      token,
-      enableFakeProvider: true,
-    });
+    const running = await startFlagTestServer(dir, token);
     try {
       expect(new URL(running.url).hostname).toBe("127.0.0.1");
       expect(running.network.enabled).toBe(false);
@@ -223,35 +283,20 @@ describe("afdesk feature flags SSOT", () => {
       expect([404, 409]).toContain(enableRes.status);
       expect(enableRes.body).toEqual({ error: "feature_disabled", feature: "remoteAccess" });
     } finally {
-      await running.close({ stopRunner: false });
+      await running.close();
     }
   });
 
-  it("disables docker backend endpoints and blocks project switching to docker", async () => {
+  it("disables docker backend endpoints, project switching, and pre-existing docker sessions", async () => {
     const dir = createTempDir();
-    const projectDir = join(dir, "repo");
-    mkdirSync(projectDir, { recursive: true });
     const token = "afdesk-test-token";
-    const running = await startServer({
-      port: 0,
-      dataDir: dir,
-      token,
-      enableFakeProvider: true,
-    });
+    const running = await startFlagTestServer(dir, token);
     try {
       const backendsRes = await apiJson(running.url, token, "/api/execution/backends");
       expect([404, 409]).toContain(backendsRes.status);
       expect(backendsRes.body).toEqual({ error: "feature_disabled", feature: "dockerBackend" });
 
-      const createRes = await apiJson(running.url, token, "/api/projects", {
-        method: "POST",
-        body: JSON.stringify({
-          source: { type: "local", path: projectDir },
-          name: "local-proj",
-        }),
-      });
-      expect(createRes.status).toBe(201);
-      const created = createRes.body as { id: string };
+      const created = await createLocalProject(running, token, dir, "docker-proj");
 
       const patchRes = await apiJson(running.url, token, `/api/projects/${created.id}`, {
         method: "PATCH",
@@ -259,19 +304,30 @@ describe("afdesk feature flags SSOT", () => {
       });
       expect([404, 409]).toContain(patchRes.status);
       expect(patchRes.body).toEqual({ error: "feature_disabled", feature: "dockerBackend" });
+
+      running.services.store.append([
+        {
+          type: "project.updated",
+          sessionId: null,
+          payload: { project: { ...created, execution: { backend: "docker" } } },
+        },
+      ]);
+
+      const sessionRes = await apiJson(running.url, token, "/api/sessions", {
+        method: "POST",
+        body: JSON.stringify({ projectId: created.id, role: "agent" }),
+      });
+      expect(sessionRes.status).toBe(409);
+      expect(sessionRes.body).toEqual({ error: "feature_disabled", feature: "dockerBackend" });
     } finally {
-      await running.close({ stopRunner: false });
+      await running.close();
     }
   });
 
-  it("disables server self-update endpoints and desktop UpdateController invocations", async () => {
+  it("disables server self-update endpoints and update service mutations", async () => {
     const dir = createTempDir();
     const token = "afdesk-test-token";
-    const running = await startServer({
-      port: 0,
-      dataDir: dir,
-      token,
-      enableFakeProvider: true,
+    const running = await startFlagTestServer(dir, token, {
       selfUpdate: {
         source: "packaged",
         launcherVersion: "0.7.7",
@@ -280,6 +336,14 @@ describe("afdesk feature flags SSOT", () => {
     });
     try {
       expect(running.services.updates.enabled).toBe(false);
+      expect(running.services.updates.snapshot()).toMatchObject({
+        enabled: false,
+        updateAvailable: false,
+      });
+      expect(() => running.services.updates.install()).toThrow(/Self-update is disabled/);
+      expect(() => running.services.updates.restartNow()).toThrow(/Self-update is disabled/);
+      expect(() => running.services.updates.rollback()).toThrow(/Self-update is disabled/);
+
       const statusRes = await apiJson(running.url, token, "/api/updates");
       expect([404, 409]).toContain(statusRes.status);
       expect(statusRes.body).toEqual({ error: "feature_disabled", feature: "selfUpdate" });
@@ -291,19 +355,7 @@ describe("afdesk feature flags SSOT", () => {
       expect([404, 409]).toContain(installRes.status);
       expect(installRes.body).toEqual({ error: "feature_disabled", feature: "selfUpdate" });
     } finally {
-      await running.close({ stopRunner: false });
+      await running.close();
     }
-
-    const fake = createFakeUpdater();
-    const controller = new UpdateController({
-      current: "0.7.7",
-      unsupported: null,
-      updater: fake.updater,
-      beforeInstall: async () => {},
-    });
-    await expect(controller.run("check")).rejects.toThrow(/disabled/i);
-    await expect(controller.run("download")).rejects.toThrow(/disabled/i);
-    await controller.installOnQuit();
-    expect(fake.calls()).toBe(0);
   });
 });

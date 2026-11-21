@@ -39,7 +39,7 @@ import { type AfdeskFlags, DEFAULT_AFDESK_FLAGS, isAfdeskFeatureEnabled } from "
 import type { Db } from "../../db/client";
 import type { EventStore } from "../../events/store";
 import type { SettingsStore } from "../../settings-store";
-import { badRequest, conflict, errorMessage, notFound } from "../errors";
+import { badRequest, conflict, errorMessage, featureDisabledError, notFound } from "../errors";
 import type { Exec } from "../exec";
 import type { InboxService } from "../inbox-service";
 import type { NoticeDraft } from "../orchestration/notices";
@@ -229,6 +229,7 @@ export class FactoryService {
    * asks, at most one tick waits, so the agents' reports never queue behind a backlog of ticks.
    */
   tick(projectId: string): Promise<FactoryLoop> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return this.disabledPromise();
     const queued = this.queuedTicks.get(projectId);
     if (queued) return queued;
     const next = this.serialize(projectId, "tick", () => {
@@ -248,6 +249,7 @@ export class FactoryService {
    * loop step runs.
    */
   checkNow(projectId: string): Promise<FactoryLoop> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return this.disabledPromise();
     this.ctx.sessions.recheckProviders();
     return this.tick(projectId);
   }
@@ -290,6 +292,7 @@ export class FactoryService {
 
   /** Tick every project in a factory mode (and loops that need to wind down). */
   async tickAll(): Promise<void> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return;
     let projects: ReturnType<FactoryServiceDeps["projects"]["list"]>;
     try {
       projects = this.deps.projects.list();
@@ -306,6 +309,7 @@ export class FactoryService {
 
   /** Schedule a tick soon (debounced), e.g. after a factory session changed. */
   soon(projectId: string, delayMs = 500): void {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return;
     if (this.deps.options?.autoTick === false) return;
     if (this.timers.has(projectId)) return;
     const t = setTimeout(() => {
@@ -352,6 +356,7 @@ export class FactoryService {
    * saved one after the ticks already queued, so a tick in flight never overwrites it.
    */
   setMode(projectId: string, req: SetAutonomyModeRequest): Promise<SetAutonomyModeResponse> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return this.disabledPromise();
     const project = this.deps.projects.get(projectId);
     const entering = isFactoryMode(req.mode);
     const wasFactory = isFactoryMode(project.autonomyMode);
@@ -394,6 +399,7 @@ export class FactoryService {
    * the backlog threshold. Throws `scout_unavailable` (409) with the reason when it can't.
    */
   async runScout(projectId: string): Promise<FactoryLoop> {
+    this.assertFactoryEnabled();
     const loop = await this.serialize(projectId, "run scout", async () => {
       const project = this.deps.projects.get(projectId);
       const current = this.data.loopOrNew(projectId, this.ctx.now());
@@ -414,6 +420,7 @@ export class FactoryService {
     on: boolean,
     opts: { mode?: KillSwitchMode; drainLimitMin?: number | null } = {},
   ): Promise<KillSwitchResponse> {
+    this.assertFactoryEnabled();
     if (on && opts.mode === "drain") return this.drain(projectId, opts.drainLimitMin);
     this.writeKillSwitch(projectId, on);
     if (on)
@@ -434,6 +441,7 @@ export class FactoryService {
     on: boolean,
     mode: KillSwitchMode = "now",
   ): Promise<KillSwitchResponse> {
+    this.assertFactoryEnabled();
     if (on && mode === "drain") {
       throw badRequest(
         "Finishing current work before stopping is per project; the global switch stops every factory now",
@@ -457,6 +465,7 @@ export class FactoryService {
    * to normal. Runs after the ticks already queued, so a tick in flight never brings either back.
    */
   resume(projectId: string): Promise<FactoryLoop> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return this.disabledPromise();
     const next = this.serialize(projectId, "resume", () => {
       const loop = this.data.loopOrNew(projectId, this.ctx.now());
       // Work whose revert merged goes back to its builder, also when CI never said green.
@@ -479,6 +488,7 @@ export class FactoryService {
   loopSummary(
     projectId: string,
   ): { loopState: FactoryLoopState; drainInFlight: number | null } | null {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return null;
     const project = this.deps.projects.get(projectId);
     if (!isFactoryMode(project.autonomyMode)) return null;
     const loop = this.data.loopOrNew(projectId, this.ctx.now());
@@ -526,6 +536,7 @@ export class FactoryService {
     req: FactoryAdmitRequest,
     by: decisions.DecidedBy,
   ): Promise<FactoryItem> {
+    this.assertFactoryEnabled();
     const item = await decisions.admit(this.ctx, projectId, req, by);
     this.soon(projectId);
     return item;
@@ -537,6 +548,7 @@ export class FactoryService {
     req: FactorySetTypeRequest,
     by: decisions.DecidedBy,
   ): Promise<FactoryItem> {
+    this.assertFactoryEnabled();
     const item = await decisions.setType(this.ctx, projectId, req, by);
     this.soon(projectId);
     return item;
@@ -552,6 +564,7 @@ export class FactoryService {
     mode?: FactoryRetryMode,
     by: decisions.DecidedBy = "user",
   ): FactoryItem {
+    this.assertFactoryEnabled();
     const item = decisions.retry(this.ctx, projectId, itemId, mode, by);
     this.soon(projectId);
     return item;
@@ -563,6 +576,7 @@ export class FactoryService {
    * title). Filing it again changes nothing.
    */
   fileFollowUp(projectId: string, itemId: string, index: number): Promise<FactoryItem> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return this.disabledPromise();
     return this.serialize(projectId, "file follow-up", () =>
       fileFollowUp(
         this.ctx,
@@ -578,6 +592,7 @@ export class FactoryService {
    * item keeps it, so "File issue" can still file it). 409 `follow_up_filed` once it has one.
    */
   dismissFollowUp(projectId: string, itemId: string, index: number): Promise<FactoryItem> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return this.disabledPromise();
     return this.serialize(projectId, "dismiss follow-up", () =>
       dismissFollowUp(this.ctx, this.item(projectId, itemId), index),
     );
@@ -592,6 +607,7 @@ export class FactoryService {
     itemId: string,
     req: FactorySpotCheckRequest,
   ): Promise<FactorySpotCheckResponse> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return this.disabledPromise();
     return this.serialize(projectId, "spot-check", () =>
       decideSpotCheck(this.ctx, this.deps.projects.get(projectId), itemId, req),
     );
@@ -599,6 +615,7 @@ export class FactoryService {
 
   /** "File issue": the follow-up issue of a spot-check problem recorded without one. */
   fileSpotCheckIssue(projectId: string, itemId: string): Promise<FactorySpotCheckResponse> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return this.disabledPromise();
     return this.serialize(projectId, "spot-check issue", () =>
       fileSpotCheckIssue(this.ctx, this.deps.projects.get(projectId), itemId),
     );
@@ -611,6 +628,7 @@ export class FactoryService {
     req: FactoryDismissRequest,
     by: decisions.DecidedBy,
   ): FactoryItem {
+    this.assertFactoryEnabled();
     const item = decisions.dismiss(this.ctx, projectId, itemId, req, by);
     this.soon(projectId);
     return item;
@@ -625,6 +643,7 @@ export class FactoryService {
     itemId: string,
     req: FactorySpecDecisionRequest,
   ): Promise<FactoryItem> {
+    this.assertFactoryEnabled();
     const item = await decideSpec(this.ctx, projectId, itemId, req);
     this.soon(projectId);
     return item;
@@ -632,6 +651,7 @@ export class FactoryService {
 
   /** Forget one of the project's lessons: it leaves the briefs and is never learned again. */
   forgetLesson(projectId: string, lessonId: string): FactoryLesson {
+    this.assertFactoryEnabled();
     this.deps.projects.get(projectId);
     return forgetLesson(this.ctx, projectId, lessonId);
   }
@@ -640,6 +660,7 @@ export class FactoryService {
 
   /** `factory_report_reproduction`; the answer is the builder's next step. */
   async reportReproduction(session: Session, report: FactoryReproductionReport) {
+    this.assertFactoryEnabled();
     const res = await reportReproduction(this.ctx, session, report);
     if (session.projectId) this.soon(session.projectId);
     return res;
@@ -647,6 +668,7 @@ export class FactoryService {
 
   /** `factory_submit_analysis`; the answer is the builder's next step. */
   async submitAnalysis(session: Session, report: FactoryAnalysisReport) {
+    this.assertFactoryEnabled();
     const res = await submitAnalysis(this.ctx, session, report);
     if (session.projectId) this.soon(session.projectId);
     return res;
@@ -654,6 +676,7 @@ export class FactoryService {
 
   /** `factory_plan_round`: the scout's review areas for this round; the next tick starts them. */
   async planRound(session: Session, req: FactoryPlanRoundRequest) {
+    this.assertFactoryEnabled();
     const projectId = session.projectId ?? "";
     const res = await this.serializeReport(projectId, "plan round", () =>
       planRound(this.ctx, session, req),
@@ -664,6 +687,7 @@ export class FactoryService {
 
   /** `factory_report_findings`: an area reviewer's findings. */
   async reportFindings(session: Session, findings: FactoryFinding[]) {
+    this.assertFactoryEnabled();
     const projectId = session.projectId ?? "";
     const res = await this.serializeReport(projectId, "findings", () =>
       reportFindings(this.ctx, session, findings),
@@ -674,6 +698,7 @@ export class FactoryService {
 
   /** `factory_file_issue`: the scout files one piece of work. */
   async fileIssue(session: Session, req: FactoryFileIssueRequest) {
+    this.assertFactoryEnabled();
     const projectId = session.projectId ?? "";
     const res = await this.serializeReport(projectId, "file issue", () =>
       fileIssue(this.ctx, session, req),
@@ -702,6 +727,7 @@ export class FactoryService {
 
   /** Whether a session is a factory builder (it may report a reproduction or analysis). */
   isBuilder(sessionId: string): boolean {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return false;
     const s = this.deps.repo.find(sessionId)?.session;
     if (!s?.projectId || !isFactorySession(s)) return false;
     return this.data.items(s.projectId, ["building"]).some((i) => i.builderSessionId === s.id);
@@ -713,6 +739,7 @@ export class FactoryService {
    * `409 pr_merged` for the agent of an item whose PR already merged (`pr-gone.ts`).
    */
   assertMayOpenPr(sessionId: string): void {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return;
     const s = this.deps.repo.find(sessionId)?.session;
     if (!s || !isFactorySession(s)) return;
     assertSpecAllowsPr(this.ctx, s);
@@ -721,12 +748,14 @@ export class FactoryService {
 
   /** Whether a session is the dark factory's scout. */
   isScout(sessionId: string): boolean {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return false;
     const s = this.deps.repo.find(sessionId)?.session;
     return s !== undefined && isFactorySession(s) && s.workKey === SCOUT_WORK_KEY;
   }
 
   /** Whether a session is one of the scout's area reviewers (lenses). */
   isLens(sessionId: string): boolean {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return false;
     const s = this.deps.repo.find(sessionId)?.session;
     return s !== undefined && isFactorySession(s) && s.workKey.startsWith(LENS_WORK_KEY_PREFIX);
   }
@@ -739,6 +768,7 @@ export class FactoryService {
     session: Session,
     verdict: ReviewVerdict,
   ): Promise<Omit<decisions.ReviewOutcome, "forward">> {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return this.disabledPromise();
     const { forward, item, ...res } = decisions.submitReview(this.ctx, session, verdict);
     // A verdict that came after a revise round started: its findings go to the author.
     if (forward) {
@@ -756,6 +786,7 @@ export class FactoryService {
 
   /** `factory_allow_large_change`: the PM lets an item over the size limit merge. */
   allowLargeChange(projectId: string, req: FactoryAllowLargeChangeRequest): FactoryItem {
+    this.assertFactoryEnabled();
     const item = allowLargeChange(this.ctx, projectId, req);
     this.soon(projectId);
     return item;
@@ -763,12 +794,24 @@ export class FactoryService {
 
   /** `factory_record_decision`: a decision an unattended agent made instead of asking. */
   recordDecision(session: Session, req: FactoryDecisionRequest) {
+    this.assertFactoryEnabled();
     return recordDecision(this.ctx, { projectId: session.projectId, sessionId: session.id }, req);
   }
 
   /** True when nobody answers this session's questions (dark factory PM or factory agent). */
   isUnattended(sessionId: string): boolean {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return false;
     return unattendedSession(this.ctx, sessionId) !== undefined;
+  }
+
+  private assertFactoryEnabled(): void {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) {
+      throw featureDisabledError("factory", "Factory is disabled");
+    }
+  }
+
+  private disabledPromise<T>(): Promise<T> {
+    return Promise.reject(featureDisabledError("factory", "Factory is disabled"));
   }
 
   // ------------------------------------------------------------ internals
@@ -843,6 +886,7 @@ export class FactoryService {
   }
 
   private onEvents(events: RawEventEnvelope[]): void {
+    if (!isAfdeskFeatureEnabled(this.ctx.flags, "factory")) return;
     for (const e of events) {
       if (e.type === "agent.item.started") {
         if ((e.payload as { item?: { kind?: string } }).item?.kind !== "user_question") continue;

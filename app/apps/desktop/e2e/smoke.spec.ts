@@ -127,7 +127,9 @@ test("the desktop app starts, bridges, tracks, follows links and quits cleanly",
   await test.step("the tray reads live counts from the server", async () => {
     await expect
       .poll(() => hook(app as ElectronApplication, "trayLabels"), { timeout: 30_000 })
-      .toEqual(expect.arrayContaining(["No agents running", "Open CodeDen", "Quit CodeDen"]));
+      .toEqual(
+        expect.arrayContaining(["No agents running", "Open AgentFlow Desk", "Quit AgentFlow Desk"]),
+      );
     expect(await (await api("/api/activity")).json()).toEqual({ running: 0, waiting: 0, inbox: 0 });
     expect(await hook(app as ElectronApplication, "keepAwake")).toBe(false);
   });

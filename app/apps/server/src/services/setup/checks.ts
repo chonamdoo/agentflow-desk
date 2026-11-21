@@ -175,7 +175,7 @@ export async function checkOpenCode({
     return {
       ...installed,
       state: "missing",
-      message: `OpenCode ${found} is OpenCode 1, which CodeDen does not support; install OpenCode 2`,
+      message: `OpenCode ${found} is OpenCode 1, which AgentFlow Desk does not support; install OpenCode 2`,
       fix: installFix("opencode", platform),
     };
   }

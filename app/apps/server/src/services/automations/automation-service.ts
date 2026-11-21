@@ -14,7 +14,7 @@ import { DEFAULT_AFDESK_FLAGS } from "../../afdesk-flags";
 import type { Db } from "../../db/client";
 import type { EventStore } from "../../events/store";
 import type { SettingsStore } from "../../settings-store";
-import { conflict, errorMessage, notFound } from "../errors";
+import { conflict, errorMessage, featureDisabledError, notFound } from "../errors";
 import type { InboxService } from "../inbox-service";
 import type { OrchestrationService } from "../orchestration/orchestration-service";
 import type { AutomationPort } from "../orchestration/ports";
@@ -282,6 +282,7 @@ export class AutomationService implements AutomationPort {
   }
 
   async skipNextRun(automationId: string, projectId: string): Promise<ScheduledRun | null> {
+    if (!this.featureEnabled) throw featureDisabledError("automations", "Automations are disabled");
     this.inProject(automationId, projectId);
     if (!this.scheduler.skipNext(automationId, projectId)) return null;
     return (
@@ -291,6 +292,7 @@ export class AutomationService implements AutomationPort {
 
   /** Undo `skipNextRun`; returns the next run (now not skipped), or null when none was skipped. */
   async unskipNextRun(automationId: string, projectId: string): Promise<ScheduledRun | null> {
+    if (!this.featureEnabled) throw featureDisabledError("automations", "Automations are disabled");
     this.inProject(automationId, projectId);
     if (!this.scheduler.unskipNext(automationId, projectId)) return null;
     return (
@@ -299,12 +301,14 @@ export class AutomationService implements AutomationPort {
   }
 
   async pause(automationId: string, projectId: string): Promise<void> {
+    if (!this.featureEnabled) throw featureDisabledError("automations", "Automations are disabled");
     this.inProject(automationId, projectId);
     this.schedules.upsert(automationId, projectId, { paused: true });
     this.scheduler.refresh();
   }
 
   async resume(automationId: string, projectId: string): Promise<void> {
+    if (!this.featureEnabled) throw featureDisabledError("automations", "Automations are disabled");
     this.inProject(automationId, projectId);
     this.schedules.upsert(automationId, projectId, {
       paused: false,
@@ -315,6 +319,7 @@ export class AutomationService implements AutomationPort {
   }
 
   async cancelQueuedRun(runId: string, projectId: string): Promise<void> {
+    if (!this.featureEnabled) throw featureDisabledError("automations", "Automations are disabled");
     const run = this.runs.get(runId);
     if (run.projectId !== projectId)
       throw notFound(`No automation run ${runId}`, "automation_run_not_found");
@@ -336,7 +341,7 @@ export class AutomationService implements AutomationPort {
     req: RunAutomationRequest,
     opts: { byPerson?: boolean } = {},
   ): Promise<RunAutomationResponse> {
-    if (!this.featureEnabled) throw conflict("Automations are disabled", "feature_disabled");
+    if (!this.featureEnabled) throw featureDisabledError("automations", "Automations are disabled");
     const { automation, project } = this.inProject(automationId, req.projectId);
     const fire = this.fireRequest(automation, project, "manual", req.context);
     const autonomy = this.runAutonomy(automation, project, opts.byPerson);

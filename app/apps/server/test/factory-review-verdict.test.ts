@@ -1,6 +1,7 @@
 import { REVIEW_SUMMARY_MAX, ReviewVerdict } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
+import { resolveAfdeskFlags } from "../src/afdesk-flags";
 import { type AnyServerTool, defineTool } from "../src/mcp/define";
 import { describeTool, ToolRegistry } from "../src/mcp/registry";
 import { factorySubmitReview } from "../src/mcp/tools/factory/builder";
@@ -18,6 +19,7 @@ function reviewTool(extra: AnyServerTool[] = []) {
   const submitted: ReviewVerdict[] = [];
   const session = { id: REVIEWER, projectId: "p1", workKey: "factory:review:i1" };
   const services = {
+    flags: resolveAfdeskFlags({ factory: true }),
     sessionRepo: {
       find: (id: string) => (id === REVIEWER ? { session } : undefined),
       get: () => session,

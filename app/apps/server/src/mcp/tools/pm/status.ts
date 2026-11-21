@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isAfdeskFeatureEnabled } from "../../../afdesk-flags";
 import { renderProjectDigest } from "../../../services/orchestration/digest";
 import { defineTool, ToolError } from "../../define";
 
@@ -43,6 +44,9 @@ export const skipNextRun = defineTool({
   alwaysLoad: true,
   input: z.object({ automationId: z.string().min(1) }),
   handler: async ({ automationId }, { services, projectId }) => {
+    if (!isAfdeskFeatureEnabled(services.flags, "automations")) {
+      throw new ToolError("Automations are disabled");
+    }
     const run = await services.orchestration.automation.skipNextRun(automationId, projectId);
     if (!run) throw new ToolError("That automation has no upcoming run");
     return { skipped: run };
@@ -58,6 +62,9 @@ export const pauseAutomation = defineTool({
   alwaysLoad: true,
   input: z.object({ automationId: z.string().min(1) }),
   handler: async ({ automationId }, { services, projectId }) => {
+    if (!isAfdeskFeatureEnabled(services.flags, "automations")) {
+      throw new ToolError("Automations are disabled");
+    }
     await services.orchestration.automation.pause(automationId, projectId);
     return "Automation paused.";
   },
@@ -72,6 +79,9 @@ export const resumeAutomation = defineTool({
   alwaysLoad: true,
   input: z.object({ automationId: z.string().min(1) }),
   handler: async ({ automationId }, { services, projectId }) => {
+    if (!isAfdeskFeatureEnabled(services.flags, "automations")) {
+      throw new ToolError("Automations are disabled");
+    }
     await services.orchestration.automation.resume(automationId, projectId);
     return "Automation resumed.";
   },
@@ -86,6 +96,9 @@ export const cancelQueuedRun = defineTool({
   alwaysLoad: true,
   input: z.object({ runId: z.string().min(1) }),
   handler: async ({ runId }, { services, projectId }) => {
+    if (!isAfdeskFeatureEnabled(services.flags, "automations")) {
+      throw new ToolError("Automations are disabled");
+    }
     await services.orchestration.automation.cancelQueuedRun(runId, projectId);
     return "Queued run cancelled.";
   },

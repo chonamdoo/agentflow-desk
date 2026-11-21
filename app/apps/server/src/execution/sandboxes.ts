@@ -16,7 +16,7 @@ import { DEFAULT_AFDESK_FLAGS } from "../afdesk-flags";
 import type { Db } from "../db/client";
 import { findRunnerByRunnerId, listRunnerRecords } from "../events/runner-projection";
 import type { RunnerHub } from "../runner/hub";
-import { errorMessage, ServiceError } from "../services/errors";
+import { errorMessage, featureDisabledError, ServiceError } from "../services/errors";
 import type { RunnerPort } from "../services/runner-port";
 import { BackendError, type ExecutionBackend } from "./backend";
 import { checkClone, deletedMessage, keptOutcome } from "./clone-check";
@@ -150,7 +150,7 @@ export class SandboxService {
   async assertUsable(project: Project, backend: ProjectExecutionBackend): Promise<void> {
     if (backend === "local" || project.execution.backend === backend) return;
     if (!this.dockerEnabled) {
-      throw new ServiceError(409, "feature_disabled", "Docker backend is disabled");
+      throw featureDisabledError("dockerBackend", "Docker backend is disabled");
     }
     const status = await this.dockerStatus(project, { refresh: true });
     if (!status.available) {
@@ -172,7 +172,7 @@ export class SandboxService {
   assertStartable(role: Role, project: Project | null, provider: ProviderInfo | undefined): void {
     if (!project || !this.sandboxed(role, project)) return;
     if (!this.dockerEnabled) {
-      throw new ServiceError(409, "feature_disabled", "Docker backend is disabled");
+      throw featureDisabledError("dockerBackend", "Docker backend is disabled");
     }
     if (project.kind !== "github") throw new ServiceError(400, "backend_unavailable", NOT_GITHUB);
     if (provider && !provider.capabilities.credentialFree) {
@@ -201,7 +201,7 @@ export class SandboxService {
     home: Pick<ProviderInfo, "capabilities"> | undefined,
   ): Promise<string> {
     if (!this.dockerEnabled) {
-      throw new ServiceError(409, "feature_disabled", "Docker backend is disabled");
+      throw featureDisabledError("dockerBackend", "Docker backend is disabled");
     }
     const docker = this.deps.docker;
     const status = await this.dockerStatus(project);

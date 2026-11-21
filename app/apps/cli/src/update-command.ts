@@ -1,6 +1,7 @@
 import { CODEDEN_VERSION, isNewerVersion, UpdateStatus } from "@codeden/contracts";
 import {
   applyRollback,
+  DEFAULT_AFDESK_FLAGS,
   ensureInstallToken,
   fetchLatestVersion,
   homePaths,
@@ -13,7 +14,7 @@ import type { LaunchInfo } from "./launcher";
 import { findRunningServer } from "./running";
 
 const FROM_SOURCE =
-  "You're running CodeDen from source: update with `git pull`, `pnpm install` and `pnpm build`.";
+  "You're running AgentFlow Desk from source: update with `git pull`, `pnpm install` and `pnpm build`.";
 
 /**
  * `codeden update [--rollback]` (§16). With a server running it asks that server to update or
@@ -22,8 +23,12 @@ const FROM_SOURCE =
  */
 export async function updateCommand(
   home: string,
-  opts: { rollback: boolean; launch: LaunchInfo },
+  opts: { rollback: boolean; launch: LaunchInfo; enabled?: boolean },
 ): Promise<number> {
+  if (!(opts.enabled ?? DEFAULT_AFDESK_FLAGS.selfUpdate)) {
+    console.error("Self-update is disabled.");
+    return 1;
+  }
   if (opts.launch.source === "source") {
     console.error(FROM_SOURCE);
     return 1;
@@ -39,7 +44,7 @@ export async function updateCommand(
       return 1;
     }
     console.log(
-      `Rolled back. CodeDen ${result.next} starts next time (${opts.launch.restartCommand}).`,
+      `Rolled back. AgentFlow Desk ${result.next} starts next time (${opts.launch.restartCommand}).`,
     );
     return 0;
   }
@@ -53,10 +58,10 @@ export async function updateCommand(
     return 1;
   }
   if (!isNewerVersion(latest, CODEDEN_VERSION)) {
-    console.log(`CodeDen ${CODEDEN_VERSION} is the latest version.`);
+    console.log(`AgentFlow Desk ${CODEDEN_VERSION} is the latest version.`);
     return 0;
   }
-  console.log(`Installing CodeDen ${latest} ...`);
+  console.log(`Installing AgentFlow Desk ${latest} ...`);
   try {
     await installAppVersion({
       home,
@@ -70,7 +75,7 @@ export async function updateCommand(
   }
   writePointer(home, latest, CODEDEN_VERSION);
   pruneInstalled(home, [CODEDEN_VERSION]);
-  console.log(`Updated to ${latest}. Start CodeDen with \`${opts.launch.restartCommand}\`.`);
+  console.log(`Updated to ${latest}. Start AgentFlow Desk with \`${opts.launch.restartCommand}\`.`);
   return 0;
 }
 
@@ -84,12 +89,23 @@ async function viaServer(port: number, token: string, rollback: boolean): Promis
     body: "{}",
   });
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-    console.error(body.error?.message ?? `The server answered ${res.status}`);
+    const body = (await res.json().catch(() => ({}))) as {
+      error?: string | { message?: string };
+      feature?: string;
+    };
+    const message =
+      typeof body.error === "string"
+        ? body.error === "feature_disabled" && body.feature
+          ? `Feature "${body.feature}" is disabled.`
+          : body.error
+        : (body.error?.message ?? `The server answered ${res.status}`);
+    console.error(message);
     return 1;
   }
   console.log(
-    rollback ? "Rolling back the running CodeDen ..." : "Updating the running CodeDen ...",
+    rollback
+      ? "Rolling back the running AgentFlow Desk ..."
+      : "Updating the running AgentFlow Desk ...",
   );
   let last = "";
   for (let i = 0; i < 1200; i++) {

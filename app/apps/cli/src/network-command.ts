@@ -7,6 +7,7 @@ import {
   SetNetworkPasswordResponse,
 } from "@codeden/contracts";
 import {
+  DEFAULT_AFDESK_FLAGS,
   ensureHome,
   ensureInstallToken,
   FILE_RESET_NOTICES,
@@ -49,7 +50,11 @@ async function callServer(
 }
 
 function errorMessage(body: unknown): string {
-  const message = (body as { error?: { message?: unknown } } | null)?.error?.message;
+  const data = body as { error?: unknown; feature?: unknown } | null;
+  if (data?.error === "feature_disabled" && typeof data.feature === "string") {
+    return `Feature "${data.feature}" is disabled.`;
+  }
+  const message = (data?.error as { message?: unknown } | undefined)?.message;
   return typeof message === "string" ? message : "The server refused the request.";
 }
 
@@ -80,7 +85,14 @@ async function readSecret(question: string): Promise<string> {
  * `codeden password [--generate]`: set the network-access password (signs out every remote
  * device). Through the running server when there is one, else straight into the home.
  */
-export async function passwordCommand(home: string, opts: { generate: boolean }): Promise<number> {
+export async function passwordCommand(
+  home: string,
+  opts: { generate: boolean; enabled?: boolean },
+): Promise<number> {
+  if (!(opts.enabled ?? DEFAULT_AFDESK_FLAGS.remoteAccess)) {
+    console.error("Remote access is disabled.");
+    return 1;
+  }
   let password: string | null = null;
   if (!opts.generate) {
     console.log(PASSWORD_RULE_TEXT);
@@ -129,10 +141,18 @@ export async function passwordCommand(home: string, opts: { generate: boolean })
 }
 
 /** `codeden network [on|off]`: switch network access, or show its state. */
-export async function networkCommand(home: string, action: string | undefined): Promise<number> {
+export async function networkCommand(
+  home: string,
+  action: string | undefined,
+  opts?: { enabled?: boolean },
+): Promise<number> {
   if (action !== undefined && action !== "on" && action !== "off") {
     console.error("Usage: codeden network [on|off]");
     return 2;
+  }
+  if (action === "on" && !(opts?.enabled ?? DEFAULT_AFDESK_FLAGS.remoteAccess)) {
+    console.error("Remote access is disabled.");
+    return 1;
   }
   const viaServer = await callServer(
     home,
@@ -149,10 +169,12 @@ export async function networkCommand(home: string, action: string | undefined): 
     }
     const status = NetworkStatus.parse(viaServer.body);
     if (status.enabled) {
-      console.log("Network access is on. Open CodeDen on your phone at:");
+      console.log("Network access is on. Open AgentFlow Desk on your phone at:");
       printAddresses(status.addresses);
     } else {
-      console.log("Network access is off: CodeDen only answers on this computer (127.0.0.1).");
+      console.log(
+        "Network access is off: AgentFlow Desk only answers on this computer (127.0.0.1).",
+      );
     }
     return 0;
   }
@@ -160,7 +182,7 @@ export async function networkCommand(home: string, action: string | undefined): 
   const store = openStore(home);
   if (action === undefined) {
     console.log(
-      `Network access is ${store.enabled && store.passwordSet ? "on" : "off"} (CodeDen is not running).`,
+      `Network access is ${store.enabled && store.passwordSet ? "on" : "off"} (AgentFlow Desk is not running).`,
     );
     return 0;
   }
@@ -172,7 +194,7 @@ export async function networkCommand(home: string, action: string | undefined): 
     return 1;
   }
   if (action === "on") {
-    console.log("Network access is on. When CodeDen starts it will answer on:");
+    console.log("Network access is on. When AgentFlow Desk starts it will answer on:");
     printAddresses(listAddresses(DEFAULT_PORT));
   } else {
     console.log("Network access is off.");

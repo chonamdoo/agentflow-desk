@@ -50,7 +50,7 @@ writeFileSync(
   `${JSON.stringify(
     {
       name: "codeden",
-      productName: "CodeDen",
+      productName: "AgentFlow Desk",
       version: pkg.version,
       description: "A local-first harness for coding agents.",
       author: "Leon van Zyl",

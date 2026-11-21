@@ -162,6 +162,20 @@ describe("update controller", () => {
     await Promise.all([controller.run("check"), controller.run("check")]);
     expect(calls).toEqual(["check"]);
   });
+
+  it("refuses checks, downloads, and quit installs by default under DEFAULT_AFDESK_FLAGS", async () => {
+    const load = vi.fn();
+    const controller = new UpdateController({
+      current: "0.1.1",
+      unsupported: null,
+      updater: load,
+      beforeInstall: async () => {},
+    });
+    await expect(controller.run("check")).rejects.toThrow(/disabled/i);
+    await expect(controller.run("download")).rejects.toThrow(/disabled/i);
+    await controller.installOnQuit();
+    expect(load).not.toHaveBeenCalled();
+  });
 });
 
 describe("server <-> main update bridge", () => {

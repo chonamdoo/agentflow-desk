@@ -178,8 +178,10 @@ export function automationRoutes(s: AppServices) {
 /** `/api/projects/:id/automations/...`: the starter set and the project's automation switch. */
 export function projectAutomationRoutes(s: AppServices) {
   const a = s.automations;
+  const guard = featureGateMiddleware(s.flags, "automations");
   return new Hono()
-    .use("/:projectId/automations/*", featureGateMiddleware(s.flags, "automations"))
+    .use("/:projectId/automations", guard)
+    .use("/:projectId/automations/*", guard)
     .post("/:projectId/automations/starter", jsonBody(StarterSetRequest), (c) => {
       const body: StarterSetResponse = {
         automations: a.definitions.starterSet(c.req.param("projectId"), c.req.valid("json").enable),

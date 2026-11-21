@@ -29,6 +29,7 @@ describe("contentDisposition", () => {
   it("always answers a valid header value that can't end the quoted name or the line", () => {
     const names = [
       "résumé.png",
+      "리뷰-결과.md",
       "スクリーンショット 2026-11-02.png",
       "party 🎉.gif",
       'a"; filename="evil.html',

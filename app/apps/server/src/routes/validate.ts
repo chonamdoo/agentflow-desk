@@ -1,7 +1,8 @@
 import { zValidator } from "@hono/zod-validator";
 import type { Context } from "hono";
 import { z } from "zod";
-import { ServiceError } from "../services/errors";
+import { disabledFeatureBody } from "../afdesk-flags";
+import { FeatureDisabledError, ServiceError } from "../services/errors";
 
 /** Validation failures become `400 { error: { code: "bad_request", message } }`. */
 function onInvalid(result: { success: boolean; error?: unknown }, c: Context) {
@@ -20,6 +21,9 @@ export const queryOf = <T extends z.ZodType>(schema: T) => zValidator("query", s
 
 /** Map thrown errors to JSON responses; `ServiceError` keeps its status and code. */
 export function errorResponse(error: unknown, c: Context, log?: (m: string) => void) {
+  if (error instanceof FeatureDisabledError) {
+    return c.json(disabledFeatureBody(error.feature), error.status);
+  }
   if (error instanceof ServiceError) {
     return c.json({ error: { code: error.code, message: error.message } }, error.status);
   }

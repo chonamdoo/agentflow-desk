@@ -1,5 +1,6 @@
 import { FOLLOW_UP_LABEL } from "@codeden/contracts";
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveAfdeskFlags } from "../src/afdesk-flags";
 import { ToolRegistry } from "../src/mcp/registry";
 import { factorySubmitReview } from "../src/mcp/tools/factory/builder";
 import { FACTORY_LABEL } from "../src/services/factory/intake";
@@ -19,7 +20,11 @@ const s = factorySteps(() => env);
 
 /** The reviewer's `factory_submit_review` call, through the MCP tool over the real factory. */
 function submit(id: string, args: Record<string, unknown>) {
-  const services = { sessionRepo: env.repo, factory: env.factory };
+  const services = {
+    flags: resolveAfdeskFlags({ factory: true }),
+    sessionRepo: env.repo,
+    factory: env.factory,
+  };
   const registry = new ToolRegistry([factorySubmitReview], services as never);
   return registry.call("factory_submit_review", args, {
     role: "agent",

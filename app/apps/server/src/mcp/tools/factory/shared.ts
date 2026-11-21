@@ -1,10 +1,12 @@
 import { isFactoryMode } from "@codeden/contracts";
+import { isAfdeskFeatureEnabled } from "../../../afdesk-flags";
 import type { AppServices } from "../../../services/container";
 import { ServiceError } from "../../../services/errors";
 import { type ToolAvailabilityContext, ToolError } from "../../define";
 
 /** Whether the caller works in a project running the software or dark factory. */
 export function inFactoryProject(services: AppServices, caller?: ToolAvailabilityContext): boolean {
+  if (!isAfdeskFeatureEnabled(services.flags, "factory")) return false;
   if (!caller) return true;
   if (!caller.projectId) return false;
   try {
@@ -17,6 +19,7 @@ export function inFactoryProject(services: AppServices, caller?: ToolAvailabilit
 /** Listed only to sessions `test` accepts (every session when listing the whole registry). */
 export function forSession(test: (services: AppServices, sessionId: string) => boolean) {
   return (services: AppServices, caller?: ToolAvailabilityContext): boolean => {
+    if (!isAfdeskFeatureEnabled(services.flags, "factory")) return false;
     if (!caller) return true;
     return caller.sessionId !== null && test(services, caller.sessionId);
   };

@@ -1,6 +1,7 @@
 import { ConflictDecision, TriageReport } from "@codeden/contracts";
 import { z } from "zod";
-import { defineTool } from "../../define";
+import { isAfdeskFeatureEnabled } from "../../../afdesk-flags";
+import { defineTool, ToolError } from "../../define";
 import { inGithubProject } from "../github/available";
 import { githubProject } from "../shared/helpers";
 
@@ -62,6 +63,10 @@ export const reportTriage = defineTool({
   scope: "project",
   isAvailable: inGithubProject,
   input: TriageReport,
-  handler: async (report, { services, projectId }) =>
-    services.automations.triage.report(githubProject(services, projectId), report),
+  handler: async (report, { services, projectId }) => {
+    if (!isAfdeskFeatureEnabled(services.flags, "automations")) {
+      throw new ToolError("Automations are disabled");
+    }
+    return services.automations.triage.report(githubProject(services, projectId), report);
+  },
 });
