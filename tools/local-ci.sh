@@ -6,9 +6,9 @@
 #   sh tools/local-ci.sh [job ...]
 #
 # Jobs (default: required jobs this system can run):
-#   Linux:  rust cargo-deny build-linux-x64 build-linux-arm64
+#   Linux:  lint-static rust cargo-deny build-linux-x64 build-linux-arm64
 #           landlock pytest install-smoke v1-roundtrip install-smoke-npm
-#   macOS:  rust cargo-deny build-darwin-arm64
+#   macOS:  lint-static rust cargo-deny build-darwin-arm64
 #   Optional: darwin-check (cross-compilation checks the port's types;
 #             runtime/sandbox acceptance runs on the user's Mac last).
 #
@@ -47,6 +47,18 @@ darwin=aarch64-apple-darwin
 . "$root/tools/local-ci-lib.sh"
 
 af_x64() { echo "$root/target/$linux_x64/release/af"; }
+
+job_lint_static() (
+    command -v python3 > /dev/null 2>&1 || skip "python3 not installed"
+    command -v uv > /dev/null 2>&1 || skip "uv not installed"
+    set -e
+    base=${LINT_BASE:-origin/main}
+    if git -C "$root" rev-parse --verify "$base" > /dev/null 2>&1; then
+        sh "$root/tools/lint-diff.sh" --repo "$root" "${base}..HEAD"
+    fi
+    uv run --project "$root/tests" --locked pytest -q -p no:cacheprovider \
+        --basetemp "$work/pytest-lint" "$root/tests/test_lint_gates.py"
+)
 
 job_rust() (
     set -e
@@ -234,14 +246,15 @@ job_install_smoke_npm() (
 )
 
 if [ "$os" = "Darwin" ]; then
-    all="rust cargo-deny build-darwin-arm64"
+    all="lint-static rust cargo-deny build-darwin-arm64"
 else
-    all="rust cargo-deny build-linux-x64 build-linux-arm64 landlock pytest install-smoke v1-roundtrip install-smoke-npm"
+    all="lint-static rust cargo-deny build-linux-x64 build-linux-arm64 landlock pytest install-smoke v1-roundtrip install-smoke-npm"
 fi
 jobs=${*:-$all}
 
 for job in $jobs; do
     case "$job" in
+        lint-static) run_job "$job" job_lint_static ;;
         rust) run_job rust job_rust ;;
         cargo-deny) run_job "$job" job_cargo_deny ;;
         build-linux-x64) run_job "$job" job_build_linux_x64 ;;
