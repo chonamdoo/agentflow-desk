@@ -1582,7 +1582,7 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
     );
     blocker.close();
 
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flushMicrotasks();
     watches[0]?.emitLine('{"event":"write_blocked"}');
     await flushMicrotasks();
 
@@ -1643,5 +1643,126 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
       projector?.stop();
       db.close();
     }
+  });
+
+  it("synchronously throwing invoke does not wedge reconcile single-flight", async () => {
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+    let reconcileCalls = 0;
+    const errors: unknown[] = [];
+    const invoke = (call: ProjectorCall): Promise<ProjectorResult> => {
+      if (call.argv[0] === "reconcile") {
+        reconcileCalls += 1;
+        throw new Error("sync invoke failure");
+      }
+      return Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify(makeBoardSnapshot()),
+        stderr: "",
+        timedOut: false,
+      });
+    };
+    const { watchSpawner } = createControlledWatchFactory();
+    const projector = new Projector({
+      db,
+      invoke,
+      watch: watchSpawner,
+      cwd: home,
+      onError: (e) => errors.push(e),
+    });
+
+    await projector.start();
+    await projector.reconcile();
+    await projector.reconcile();
+
+    expect(reconcileCalls).toBe(2);
+    expect(errors).toHaveLength(2);
+    expect(projector.getStats().reconcileCount).toBe(2);
+
+    projector.stop();
+    db.close();
+  });
+
+  it("synchronously throwing invoke does not wedge refresh single-flight", async () => {
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+    let boardCalls = 0;
+    const invoke = (call: ProjectorCall): Promise<ProjectorResult> => {
+      if (call.argv[0] === "status") {
+        boardCalls += 1;
+        if (boardCalls <= 2) {
+          throw new Error("sync invoke failure");
+        }
+      }
+      return Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify(makeBoardSnapshot()),
+        stderr: "",
+        timedOut: false,
+      });
+    };
+    const { watchSpawner } = createControlledWatchFactory();
+    const projector = new Projector({
+      db,
+      invoke,
+      watch: watchSpawner,
+      cwd: home,
+      onError: () => {},
+    });
+
+    await projector.start();
+    await projector.refresh();
+    await projector.refresh();
+
+    expect(boardCalls).toBe(3);
+    expect(db.getProjects()).toHaveLength(1);
+
+    projector.stop();
+    db.close();
+  });
+
+  it("stop() called inside the watch spawner leaves no poll or reconcile timers", async () => {
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    let projector!: Projector;
+    try {
+      const invoke = async (): Promise<ProjectorResult> => ({
+        code: 0,
+        stdout: JSON.stringify(makeBoardSnapshot()),
+        stderr: "",
+        timedOut: false,
+      });
+      const watchSpawner = (): WatchProcess => {
+        projector.stop();
+        return { result: new Promise<never>(() => {}), stop: () => {} };
+      };
+      projector = new Projector({ db, invoke, watch: watchSpawner, cwd: home });
+      await projector.start();
+      await flushMicrotasks();
+
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+    } finally {
+      setIntervalSpy.mockRestore();
+      projector?.stop();
+      db.close();
+    }
+  });
+
+  it("duplicate project ids in one snapshot are rejected instead of overwritten", () => {
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+    const base = makeBoardSnapshot();
+    const first = base.projects[0];
+    if (first === undefined) throw new Error("fixture has no project");
+    const duplicate = { ...first, runs: [], cards: [] };
+
+    expect(() => db.applySnapshot({ ...base, projects: [first, duplicate] })).toThrow(
+      SnapshotValidationError,
+    );
+    expect(db.getProjects()).toHaveLength(1);
+    expect(db.getCards().length).toBeGreaterThan(0);
+
+    db.close();
   });
 });

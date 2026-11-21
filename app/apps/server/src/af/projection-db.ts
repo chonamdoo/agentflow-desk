@@ -550,6 +550,10 @@ export class ProjectionDb {
         isRecord(rawEntry) && typeof rawEntry.id === "string" && rawEntry.id.length > 0
           ? rawEntry.id
           : null;
+      if (entryId !== null && activeIds.has(entryId)) {
+        validationErrors.push(`${entryId}: duplicate project id at index ${i}`);
+        continue;
+      }
       if (entryId !== null) {
         activeIds.add(entryId);
       }

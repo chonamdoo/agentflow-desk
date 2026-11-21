@@ -130,6 +130,8 @@ export class Projector {
   private pendingRefresh = false;
   private nextRefreshWaiters: Array<() => void> = [];
   private inFlightReconcile: Promise<void> | null = null;
+  private refreshToken: symbol | null = null;
+  private reconcileToken: symbol | null = null;
 
   private watchStatus: WatchState["status"] = "idle";
   private consecutiveErrors = 0;
@@ -183,6 +185,7 @@ export class Projector {
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
 
       void this.runWatchLoopSafely(epoch);
+      if (this.stopped || this.lifecycleEpoch !== epoch) return;
 
       this.pollTimer = setInterval(() => {
         if (this.stopped || this.lifecycleEpoch !== epoch) return;
@@ -207,6 +210,8 @@ export class Projector {
     this.pendingRefresh = false;
     this.inFlightRefresh = null;
     this.inFlightReconcile = null;
+    this.refreshToken = null;
+    this.reconcileToken = null;
 
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
@@ -254,9 +259,12 @@ export class Projector {
       });
     }
 
-    let loopPromise: Promise<void> | null = null;
-    loopPromise = this.executeRefreshLoop(epoch, () => this.inFlightRefresh === loopPromise);
-    this.inFlightRefresh = loopPromise;
+    const token = Symbol("refresh");
+    this.refreshToken = token;
+    const loopPromise = this.executeRefreshLoop(epoch, token);
+    if (this.refreshToken === token) {
+      this.inFlightRefresh = loopPromise;
+    }
     return loopPromise;
   }
 
@@ -269,12 +277,12 @@ export class Projector {
       return this.inFlightReconcile;
     }
 
-    let reconcilePromise: Promise<void> | null = null;
-    reconcilePromise = this.executeReconcile(
-      epoch,
-      () => this.inFlightReconcile === reconcilePromise,
-    );
-    this.inFlightReconcile = reconcilePromise;
+    const token = Symbol("reconcile");
+    this.reconcileToken = token;
+    const reconcilePromise = this.executeReconcile(epoch, token);
+    if (this.reconcileToken === token) {
+      this.inFlightReconcile = reconcilePromise;
+    }
     return reconcilePromise;
   }
 
@@ -334,7 +342,7 @@ export class Projector {
     }
   }
 
-  private async executeRefreshLoop(epoch: number, isCurrentRun: () => boolean): Promise<void> {
+  private async executeRefreshLoop(epoch: number, token: symbol): Promise<void> {
     try {
       while (!this.stopped && this.lifecycleEpoch === epoch) {
         this.pendingRefresh = false;
@@ -351,7 +359,8 @@ export class Projector {
         }
       }
     } finally {
-      if (isCurrentRun()) {
+      if (this.refreshToken === token) {
+        this.refreshToken = null;
         this.inFlightRefresh = null;
         const remainingWaiters = this.nextRefreshWaiters.splice(0);
         for (const resolve of remainingWaiters) {
@@ -400,7 +409,7 @@ export class Projector {
     }
   }
 
-  private async executeReconcile(epoch: number, isCurrentRun: () => boolean): Promise<void> {
+  private async executeReconcile(epoch: number, token: symbol): Promise<void> {
     try {
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
       this.reconcileCount += 1;
@@ -426,7 +435,8 @@ export class Projector {
         }
       }
     } finally {
-      if (isCurrentRun()) {
+      if (this.reconcileToken === token) {
+        this.reconcileToken = null;
         this.inFlightReconcile = null;
       }
     }
