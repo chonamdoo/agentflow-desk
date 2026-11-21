@@ -95,14 +95,36 @@ pub fn caller_scope(common: Option<&Path>, run: Option<&str>) -> CallerScope {
     inspect_scope(common, run).1
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_text_has_af_scope_shape(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.split_once(':')
+            .and_then(|(_, rest)| rest.split_once(':'))
+            .map(|(_, path)| path.trim())
+            .is_some_and(crate::control::cgroup_path_has_scope_segment)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unresolved_scope_from_cgroup_text(
+    cgroup_text: &str,
+    pin_verb_guard_disabled: bool,
+) -> (ScopeClass, CallerScope) {
+    if !pin_verb_guard_disabled && cgroup_text_has_af_scope_shape(cgroup_text) {
+        (ScopeClass::Error, CallerScope::UnownedOrError)
+    } else {
+        (ScopeClass::Outside, CallerScope::Outside)
+    }
+}
+
 fn inspect_scope(common: Option<&Path>, run: Option<&str>) -> (ScopeClass, CallerScope) {
     // Always verify `/proc/self/cgroup` is readable on Linux so 0 opened roots
     // cannot mask a kernel/procfs read failure (#129 M9). Never cache across calls
     // because K4/K7 migrate processes into `control-*`/`start-*` scopes mid-process (#130 #4).
     #[cfg(target_os = "linux")]
-    if std::fs::read_to_string("/proc/self/cgroup").is_err() {
+    let Ok(cgroup_text) = std::fs::read_to_string("/proc/self/cgroup") else {
         return (ScopeClass::Error, CallerScope::UnownedOrError);
-    }
+    };
 
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut saw_error = false;
@@ -193,6 +215,14 @@ fn inspect_scope(common: Option<&Path>, run: Option<&str>) -> (ScopeClass, Calle
     if saw_error {
         (ScopeClass::Error, CallerScope::UnownedOrError)
     } else {
+        #[cfg(target_os = "linux")]
+        {
+            unresolved_scope_from_cgroup_text(
+                &cgroup_text,
+                crate::seams::disabled("pin_verb_guard"),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
         (ScopeClass::Outside, CallerScope::Outside)
     }
 }
@@ -273,6 +303,37 @@ pub fn derive_scoped(common: Option<&Path>, run: Option<&str>) -> Principal {
 /// The principal of a call on a run (step 0 scope-first, step 1 run pin, then [`derive`]).
 pub fn of_run(records: &[Record]) -> Principal {
     of_run_scoped(None, None, records)
+}
+
+/// Enforce `apply` layer principal check (CONTRACTS.md §5.3, M0 DC-1a):
+/// requires [`Principal::Human`], reverting to rejecting only [`Principal::Ci`]
+/// when `seams::disabled("apply_human_only")`.
+pub(crate) fn check_apply_principal(layer: &str) -> Result<Principal, (String, u8)> {
+    let principal = derive();
+    let human_only = !crate::seams::disabled("apply_human_only");
+    let refused = if human_only {
+        principal != Principal::Human
+    } else {
+        principal == Principal::Ci
+    };
+    if !refused {
+        return Ok(principal);
+    }
+    let msg = if principal == Principal::Ci {
+        format!(
+            "{layer}: refused for a CI principal (CI is set, or neither a terminal nor a host session) — applying {layer} declarations is a person's step; nothing was written"
+        )
+    } else if matches!(classify_scope(None, None), ScopeClass::RoleScope) {
+        format!(
+            "{layer}: forbidden_role: applying {layer} declarations is a person's step outside role scopes; nothing was written"
+        )
+    } else {
+        format!(
+            "{layer}: forbidden_in_leaf: refused for non-human principal ({}) — applying {layer} declarations is a person's step; nothing was written",
+            principal.kind()
+        )
+    };
+    Err((msg, 2))
 }
 
 /// Scope-aware principal of a call on a specific run (CONTRACTS.md §5.3(1)).
@@ -424,5 +485,64 @@ mod tests {
             ScopeClass::Outside
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unresolved_af_cgroup_shape_fails_closed_while_systemd_and_docker_stay_outside() {
+        let af_run = "0::/afdesk-dev/run-0194b8c0-1234-7000-8000-000000000099/worker-1
+";
+        assert_eq!(
+            unresolved_scope_from_cgroup_text(af_run, false),
+            (ScopeClass::Error, CallerScope::UnownedOrError)
+        );
+        assert_eq!(
+            unresolved_scope_from_cgroup_text(af_run, true),
+            (ScopeClass::Outside, CallerScope::Outside)
+        );
+
+        let af_role = "0::/afdesk-dev/role-pm-proj1/session-1
+";
+        assert_eq!(
+            unresolved_scope_from_cgroup_text(af_role, false),
+            (ScopeClass::Error, CallerScope::UnownedOrError)
+        );
+
+        let af_orch = "0::/afdesk-dev/role-orchestrator-global
+";
+        assert_eq!(
+            unresolved_scope_from_cgroup_text(af_orch, false),
+            (ScopeClass::Error, CallerScope::UnownedOrError)
+        );
+
+        let af_start = "0::/afdesk-dev/start-0194b8c0-1234-7000-8000-000000000099
+";
+        assert_eq!(
+            unresolved_scope_from_cgroup_text(af_start, false),
+            (ScopeClass::Error, CallerScope::UnownedOrError)
+        );
+
+        // Non-af Docker/systemd cgroup slices MUST NEVER false-positive into Error!
+        for benign in [
+            "0::/user.slice/user-501.slice/user@501.service/app.slice/session-4.scope
+",
+            "0::/system.slice/docker-0194b8c0-1234-7000-8000-000000000099.scope
+",
+            "0::/user.slice/user-501.slice/user@501.service/run-u123456.scope
+",
+            "0::/system.slice/role-daemon.service
+",
+            "0::/kubepods/burstable/pod123/role-worker
+",
+            "0::/docker/start-not-a-uuid
+",
+            "0::/
+",
+        ] {
+            assert_eq!(
+                unresolved_scope_from_cgroup_text(benign, false),
+                (ScopeClass::Outside, CallerScope::Outside),
+                "unexpected in-scope error on {benign:?}"
+            );
+        }
     }
 }

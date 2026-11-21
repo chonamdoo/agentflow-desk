@@ -75,6 +75,8 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "start_scope_unique",
     "origin_single_run",
     "relay_capability",
+    "pin_verb_guard",
+    "apply_human_only",
 ];
 
 #[cfg(all(target_os = "linux", feature = "test-seams"))]
@@ -627,6 +629,9 @@ mod tests {
         assert!(!parse_disable_spec(None, "landlock").unwrap());
         assert!(!parse_disable_spec(Some("   "), "landlock").unwrap());
         assert!(parse_disable_spec(Some("start_scope_unique"), "start_scope_unique").unwrap());
+        assert!(parse_disable_spec(Some("pin_verb_guard"), "pin_verb_guard").unwrap());
+        assert!(parse_disable_spec(Some("apply_human_only"), "apply_human_only").unwrap());
+        assert!(parse_disable_spec(Some("pin_write_guard"), "landlock").is_err());
         assert!(parse_disable_spec(Some("landlock"), "landlock").unwrap());
         assert!(parse_disable_spec(Some("guard, landlock"), "landlock").unwrap());
         assert!(!parse_disable_spec(Some("guard"), "landlock").unwrap());

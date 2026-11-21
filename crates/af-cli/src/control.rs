@@ -2082,7 +2082,30 @@ pub(crate) fn self_cgroup_v2_path() -> io::Result<String> {
     Err(io::Error::other("no v2 entry in /proc/self/cgroup"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+fn is_legacy_start_prefix(id: &str) -> bool {
+    id.len() == 12
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_af_role_base(seg: &str) -> Option<&str> {
+    let rest = seg.strip_prefix("role-")?;
+    if rest.is_empty()
+        || rest.contains('.')
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn cgroup_path_has_scope_segment(cg: &str) -> bool {
     let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
     for seg in &segs {
@@ -2092,23 +2115,28 @@ pub(crate) fn cgroup_path_has_scope_segment(cg: &str) -> bool {
             return true;
         }
         if let Some(id) = seg.strip_prefix("start-")
-            && (valid_uuid(id)
-                || (id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')))
+            && (valid_uuid(id) || is_legacy_start_prefix(id))
         {
             return true;
         }
-        if seg.starts_with("role-") && seg.len() > 5 {
+        if let Some(rest) = is_af_role_base(seg)
+            && (rest.strip_prefix("pm-").is_some_and(|id| !id.is_empty())
+                || rest
+                    .strip_prefix("orchestrator-")
+                    .is_some_and(|id| !id.is_empty()))
+        {
             return true;
         }
     }
     for pair in segs.windows(2) {
-        if pair[0].starts_with("role-")
+        if is_af_role_base(pair[0]).is_some()
             && (pair[1].starts_with("worker-")
                 || pair[1].starts_with("task-")
                 || pair[1].starts_with("verify-")
                 || pair[1].starts_with("provision-")
                 || pair[1].starts_with("review-")
-                || pair[1].starts_with("control-"))
+                || pair[1].starts_with("control-")
+                || pair[1].starts_with("session-"))
         {
             return true;
         }

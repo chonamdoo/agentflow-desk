@@ -85,13 +85,7 @@ pub(crate) fn ready(dry_run: bool) -> Result<Ready, (String, u8)> {
             2,
         ));
     }
-    let principal = principal::derive();
-    if principal == Principal::Ci {
-        return Err((
-            "skill: refused for a CI principal (CI is set, or neither a terminal nor a host session) — applying skill declarations is a person's step; nothing was written".to_owned(),
-            2,
-        ));
-    }
+    let principal = principal::check_apply_principal("skill")?;
     let layout = Layout::new(&h.leader, &h.common);
     let record = match af_install::kitjson::read(&layout) {
         Installed::Present(record) => record,

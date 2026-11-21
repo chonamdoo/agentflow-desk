@@ -54,7 +54,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "reconcile.emptied",
 ];
 
-/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 23 devices).
+/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
 pub const DISABLE_DEVICES: &[&str] = &[
     "sweep",
@@ -85,6 +85,8 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "start_scope_unique",
     "origin_single_run",
     "relay_capability",
+    "pin_verb_guard",
+    "apply_human_only",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -646,11 +648,14 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 40);
-        assert_eq!(devices.len(), 28);
+        assert_eq!(devices.len(), 30);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(devices.contains("origin_single_run"));
         assert!(devices.contains("start_scope_unique"));
+        assert!(devices.contains("pin_verb_guard"));
+        assert!(devices.contains("apply_human_only"));
+        assert!(!devices.contains("pin_write_guard"));
     }
 
     #[cfg(not(feature = "test-seams"))]

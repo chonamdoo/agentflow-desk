@@ -77,13 +77,7 @@ fn ready(dry_run: bool) -> Result<Ready, (String, u8)> {
             2,
         ));
     }
-    let principal = principal::derive();
-    if principal == Principal::Ci {
-        return Err((
-            "stack: refused for a CI principal (CI is set, or neither a terminal nor a host session) — applying stack declarations is a person's step; nothing was written".to_owned(),
-            2,
-        ));
-    }
+    let principal = principal::check_apply_principal("stack")?;
     let layout = Layout::new(&h.leader, &h.common);
     match af_install::kitjson::read(&layout) {
         Installed::Present(_) => {}

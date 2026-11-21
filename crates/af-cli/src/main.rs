@@ -415,6 +415,66 @@ fn relayable(args: &[String]) -> bool {
     }
 }
 
+/// Canonical label for the 14 pin-input write verbs gated pre-`relay` when
+/// in-scope (CONTRACTS.md §5.3, M0 DC-1a), including `--dry-run` and bare
+/// `af skill` (`Verb::Pick`). Returns `None` for the 9 read verbs, `--help`/
+/// `help`, and all other commands.
+fn pin_write_verb_label(args: &[String]) -> Option<&'static str> {
+    match args.first().map(String::as_str) {
+        Some("skill") => match args.get(1).map(String::as_str) {
+            None => Some("skill"),
+            Some("attach") => Some("skill attach"),
+            Some("detach") => Some("skill detach"),
+            Some("add") => Some("skill add"),
+            Some("apply") => Some("skill apply"),
+            Some("remove") => Some("skill remove"),
+            Some("sync") => Some("skill sync"),
+            Some("update") => Some("skill update"),
+            Some("source") => match args.get(2).map(String::as_str) {
+                Some("add") => Some("skill source add"),
+                Some("remove") => Some("skill source remove"),
+                _ => None,
+            },
+            _ => None,
+        },
+        Some("stack") => match args.get(1).map(String::as_str) {
+            Some("confirm") => Some("stack confirm"),
+            Some("set") => Some("stack set"),
+            Some("remove") => Some("stack remove"),
+            Some("apply") => Some("stack apply"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluate the M0 `DC-1a` pre-`relay` pin-verb gate for `args` using `classify`.
+fn gate_pin_verb(
+    args: &[String],
+    classify: impl FnOnce() -> principal::ScopeClass,
+) -> Option<(u8, String)> {
+    let verb = pin_write_verb_label(args)?;
+    let msg = match classify() {
+        principal::ScopeClass::Outside => return None,
+        principal::ScopeClass::RoleScope => format!(
+            "forbidden_role: `{verb}` is forbidden inside a role scope (CONTRACTS.md §5.3); nothing was written"
+        ),
+        principal::ScopeClass::WorkerLeaf => format!(
+            "forbidden_in_leaf: `{verb}` is forbidden inside a worker leaf (CONTRACTS.md §5.3); nothing was written"
+        ),
+        principal::ScopeClass::ControlOrTaskLeaf => format!(
+            "forbidden_in_leaf: `{verb}` is forbidden inside a control/task scope (CONTRACTS.md §5.3); nothing was written"
+        ),
+        principal::ScopeClass::StartScope => format!(
+            "forbidden_in_leaf: `{verb}` is forbidden inside a start scope (CONTRACTS.md §5.3); nothing was written"
+        ),
+        principal::ScopeClass::Error => format!(
+            "forbidden_in_leaf: scope classification failed (missing/corrupt scope.json or unreadable /proc/self/cgroup) — failing closed for `{verb}` (CONTRACTS.md §5.3); nothing was written"
+        ),
+    };
+    Some((2, msg))
+}
+
 /// Replace this process with `file` (a verified fd): argv and stdin are
 /// passed unchanged (#137). Returns only on failure.
 fn exec_fd(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Error {
@@ -833,6 +893,11 @@ fn main() -> ExitCode {
             return write_all("", &format!("af: {why}\n"), 2);
         }
     }
+    if !seams::disabled("pin_verb_guard")
+        && let Some((code, why)) = gate_pin_verb(&args, || principal::classify_scope(None, None))
+    {
+        return write_all("", &format!("af: {why}\n"), code);
+    }
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
         // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
@@ -1090,5 +1155,138 @@ mod tests {
         let ts = now_rfc3339();
         assert_eq!(ts.len(), 20);
         assert!(ts.ends_with('Z') && ts.as_bytes()[10] == b'T');
+    }
+
+    #[test]
+    fn pin_verb_gate_table() {
+        use principal::ScopeClass;
+
+        let write_cases: &[&[&str]] = &[
+            &["skill"],
+            &["skill", "attach", "s1", "--node", "work"],
+            &["skill", "attach", "s1", "--node", "work", "--dry-run"],
+            &["skill", "detach", "s1", "--node", "work"],
+            &["skill", "detach", "s1", "--node", "work", "--dry-run"],
+            &["skill", "add", ".agent-flow/local-skills/s1"],
+            &["skill", "add", ".agent-flow/local-skills/s1", "--dry-run"],
+            &["skill", "add", "s1@src"],
+            &["skill", "add", "s1@src", "--dry-run"],
+            &["skill", "apply"],
+            &["skill", "apply", "--dry-run"],
+            &["skill", "remove", "s1"],
+            &["skill", "remove", "s1", "--dry-run"],
+            &[
+                "skill", "source", "add", "src", "--kind", "path", "--url", "../src",
+            ],
+            &[
+                "skill",
+                "source",
+                "add",
+                "src",
+                "--kind",
+                "path",
+                "--url",
+                "../src",
+                "--dry-run",
+            ],
+            &["skill", "source", "remove", "src"],
+            &["skill", "source", "remove", "src", "--dry-run"],
+            &["skill", "sync"],
+            &["skill", "sync", "--dry-run"],
+            &["skill", "update", "--all"],
+            &["skill", "update", "--all", "--dry-run"],
+            &["stack", "confirm", "--select", "rust"],
+            &["stack", "confirm", "--select", "rust", "--dry-run"],
+            &["stack", "set", "api", "--profile", "rust", "--root", "."],
+            &[
+                "stack",
+                "set",
+                "api",
+                "--profile",
+                "rust",
+                "--root",
+                ".",
+                "--dry-run",
+            ],
+            &["stack", "remove", "api"],
+            &["stack", "remove", "api", "--dry-run"],
+            &["stack", "apply"],
+            &["stack", "apply", "--dry-run"],
+        ];
+
+        let in_scope_classes = [
+            (ScopeClass::RoleScope, "forbidden_role:"),
+            (ScopeClass::WorkerLeaf, "forbidden_in_leaf:"),
+            (ScopeClass::ControlOrTaskLeaf, "forbidden_in_leaf:"),
+            (ScopeClass::StartScope, "forbidden_in_leaf:"),
+            (ScopeClass::Error, "forbidden_in_leaf:"),
+        ];
+
+        for raw in write_cases {
+            let argv = words(raw);
+            assert!(
+                gate_pin_verb(&argv, || ScopeClass::Outside).is_none(),
+                "Outside must allow write verb {raw:?}"
+            );
+            for (scope, prefix) in in_scope_classes {
+                let res = gate_pin_verb(&argv, || scope);
+                let Some((code, msg)) = res else {
+                    panic!("expected refusal for {raw:?} in {scope:?}");
+                };
+                assert_eq!(code, 2, "{raw:?} in {scope:?}");
+                assert!(
+                    msg.starts_with(prefix),
+                    "expected {prefix:?} for {raw:?} in {scope:?}, got {msg:?}"
+                );
+                if scope == ScopeClass::Error {
+                    assert!(
+                        msg.contains("scope classification failed"),
+                        "Error message must explain scope failure: {msg:?}"
+                    );
+                }
+            }
+        }
+
+        let read_and_help_cases: &[&[&str]] = &[
+            &["skill", "list"],
+            &["skill", "list", "--json"],
+            &["skill", "show", "s1"],
+            &["skill", "check"],
+            &["skill", "search", "term"],
+            &["skill", "source", "list"],
+            &["skill", "completion", "bash"],
+            &["stack", "list"],
+            &["stack", "check"],
+            &["stack", "detect"],
+            &["help"],
+            &["--help"],
+            &["skill", "help"],
+            &["skill", "--help"],
+            &["stack", "help"],
+            &["stack", "--help"],
+            &["status"],
+            &["continue"],
+            &["abort"],
+        ];
+
+        let all_classes = [
+            ScopeClass::Outside,
+            ScopeClass::RoleScope,
+            ScopeClass::WorkerLeaf,
+            ScopeClass::ControlOrTaskLeaf,
+            ScopeClass::StartScope,
+            ScopeClass::Error,
+        ];
+
+        for raw in read_and_help_cases {
+            let argv = words(raw);
+            for scope in all_classes {
+                assert_eq!(
+                    gate_pin_verb(&argv, || scope),
+                    None,
+                    "read/help/other verb {raw:?} must be allowed in {scope:?}"
+                );
+            }
+        }
     }
 }
