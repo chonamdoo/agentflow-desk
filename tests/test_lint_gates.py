@@ -627,75 +627,100 @@ def test_lint_diff_lib_head_parsing_and_missing_blob_fail_closed(tmp_path: Path)
         lint_diff_lib.read_git_blobs(repo, [("nonexistent.py", "HEAD")])
 
 
-def test_r4_rust_cfg_test_struct_enum_and_match_arm_no_leak(tmp_path: Path) -> None:
-    struct_rs = tmp_path / "struct_leak.rs"
-    struct_rs.write_text(
-        "pub struct S {\n"
-        "    #[cfg(test)]\n"
-        "    a: u8,\n"
-        "}\n"
-        "pub fn prod_after_struct(x: Option<u8>) -> u8 {\n"
-        "    x.unwrap()\n"
-        "}\n",
-        encoding="utf-8",
-    )
-    r_struct = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(struct_rs))
-    assert r_struct.returncode != 0
-    assert "struct_leak.rs:6: [R-INV-5]" in r_struct.stderr
-
-    enum_rs = tmp_path / "enum_leak.rs"
-    enum_rs.write_text(
-        "pub enum E {\n"
-        "    #[cfg(test)]\n"
-        "    Var,\n"
-        "}\n"
-        "pub fn prod_after_enum(x: Option<u8>) -> u8 {\n"
-        "    x.unwrap()\n"
-        "}\n",
-        encoding="utf-8",
-    )
-    r_enum = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(enum_rs))
-    assert r_enum.returncode != 0
-    assert "enum_leak.rs:6: [R-INV-5]" in r_enum.stderr
-
-    arm_brace_rs = tmp_path / "arm_brace.rs"
-    arm_brace_rs.write_text(
-        "pub fn f(v: u8, x: Option<u8>) -> u8 {\n"
-        "    match v {\n"
-        "        #[cfg(test)]\n"
-        "        0 => 1,\n"
-        "        _ => {\n"
-        "            x.unwrap()\n"
-        "        }\n"
-        "    }\n"
-        "}\n",
-        encoding="utf-8",
-    )
-    r_arm_brace = _run_tool(
-        "lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(arm_brace_rs)
-    )
-    assert r_arm_brace.returncode != 0
-    assert "arm_brace.rs:6: [R-INV-5]" in r_arm_brace.stderr
-
-    arm_next_rs = tmp_path / "arm_next.rs"
-    arm_next_rs.write_text(
-        "pub fn f(v: u8) -> u8 {\n"
-        "    match v {\n"
-        "        #[cfg(test)]\n"
-        "        0 => 1,\n"
-        "        _ => 2,\n"
-        "    }\n"
-        "}\n"
-        "pub fn prod_after_match(x: Option<u8>) -> u8 {\n"
-        "    x.unwrap()\n"
-        "}\n",
-        encoding="utf-8",
-    )
-    r_arm_next = _run_tool(
-        "lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(arm_next_rs)
-    )
-    assert r_arm_next.returncode != 0
-    assert "arm_next.rs:9: [R-INV-5]" in r_arm_next.stderr
+@pytest.mark.parametrize(
+    ("filename", "source", "expected_line"),
+    [
+        (
+            "struct_leak.rs",
+            (
+                "pub struct S {\n"
+                "    #[cfg(test)]\n"
+                "    a: u8\n"
+                "}\n"
+                "pub fn prod_after_struct(c: bool, x: Option<u8>) -> u8 {\n"
+                "    if c { x.unwrap() } else { 0 }\n"
+                "}\n"
+            ),
+            6,
+        ),
+        (
+            "enum_leak.rs",
+            (
+                "#[cfg(test)]\n"
+                "pub enum TestOnlyEnum<T, U> {\n"
+                '    A = { panic!("test"); 0 },\n'
+                "}\n"
+                "pub enum E {\n"
+                "    #[cfg(test)]\n"
+                "    Var\n"
+                "}\n"
+                "pub fn prod_after_enum(c: bool, x: Option<u8>) -> u8 {\n"
+                "    if c { x.unwrap() } else { 0 }\n"
+                "}\n"
+            ),
+            10,
+        ),
+        (
+            "arm_brace.rs",
+            (
+                "pub fn f(v: u8, x: Option<u8>) -> u8 {\n"
+                "    match v {\n"
+                "        #[cfg(test)]\n"
+                "        0 => 1,\n"
+                "        _ => {\n"
+                "            x.unwrap()\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
+            ),
+            6,
+        ),
+        (
+            "arm_next.rs",
+            (
+                "pub fn f(v: u8) -> u8 {\n"
+                "    match v {\n"
+                "        #[cfg(test)]\n"
+                "        0 => 1\n"
+                "    }\n"
+                "}\n"
+                "pub fn prod_after_match(c: bool, d: bool, x: Option<u8>) -> u8 {\n"
+                "    if c {\n"
+                "        if d {\n"
+                "            x.unwrap()\n"
+                "        } else {\n"
+                "            0\n"
+                "        }\n"
+                "    } else {\n"
+                "        0\n"
+                "    }\n"
+                "}\n"
+            ),
+            10,
+        ),
+        (
+            "bracket_leak.rs",
+            (
+                "pub fn prod_after_bracket(x: Option<u8>) -> [u8; 1] {\n"
+                "    let _arr = [#[cfg(test)] 1];\n"
+                "    [{\n"
+                "        x.unwrap()\n"
+                "    }]\n"
+                "}\n"
+            ),
+            4,
+        ),
+    ],
+)
+def test_r4_rust_cfg_test_struct_enum_and_match_arm_no_leak(
+    tmp_path: Path, filename: str, source: str, expected_line: int
+) -> None:
+    rs_file = tmp_path / filename
+    rs_file.write_text(source, encoding="utf-8")
+    res = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(rs_file))
+    assert res.returncode != 0
+    assert f"{filename}:{expected_line}: [R-INV-5]" in res.stderr
+    assert sum(1 for ln in res.stderr.splitlines() if "[R-INV-" in ln) == 1
 
 
 def test_r4_rust_match_arrow_raii_guard_qualifiers_and_tokio(tmp_path: Path) -> None:
@@ -734,6 +759,7 @@ def test_r4_rust_match_arrow_raii_guard_qualifiers_and_tokio(tmp_path: Path) -> 
         "fn bad(dir: &Dir, wait: u64) {\n"
         "    _ = kill_scope(0);\n"
         "    let _ = dir.lock_timeout(wait);\n"
+        "    let _ = match dir.lock_timeout(wait) { Ok(g) => g, Err(_) => return };\n"
         "}\n",
         encoding="utf-8",
     )
@@ -741,6 +767,7 @@ def test_r4_rust_match_arrow_raii_guard_qualifiers_and_tokio(tmp_path: Path) -> 
     assert r_bad.returncode != 0
     assert "bad_r4.rs:2: [R-INV-2]" in r_bad.stderr
     assert "bad_r4.rs:3: [R-INV-2]" in r_bad.stderr
+    assert "bad_r4.rs:4: [R-INV-2]" in r_bad.stderr
 
 
 @pytest.mark.parametrize(
