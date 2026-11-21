@@ -315,6 +315,8 @@ pub struct AbortIntent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }
 
@@ -1113,6 +1115,7 @@ pub fn publish_abort_intent_with_opts_status(
         cause,
         ts: now_unix_secs(),
         pid: Some(stamp.pid),
+        start_time: (stamp.start_time > 0).then_some(stamp.start_time),
         by: by.map(str::to_owned),
     };
     let mut bytes = serde_json::to_vec(&intent).map_err(io::Error::other)?;
@@ -1771,6 +1774,21 @@ fn drive_intent_takeover(leader: &Path, common: &Path, run: &str) -> LeafCleanup
             emptied: false,
             removed: false,
         };
+    }
+    if let Ok(Some(intent)) = read_abort_intent(common, run)
+        && intent.by.as_deref() != Some("worker")
+        && let Some(ab_pid) = intent.pid
+        && ab_pid != std::process::id()
+        && let Some(ab_start) = intent.start_time
+    {
+        let yield_dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < yield_dl
+            && !af_sandbox::interrupted()
+            && af_sandbox::still_running(ab_pid, ab_start)
+            && matches!(read_abort_intent(common, run), Ok(Some(_)))
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     let lock_cap = Instant::now() + SUP_RECONCILE_CAP;
     let non_lock_cap = Instant::now() + Duration::from_secs(10);

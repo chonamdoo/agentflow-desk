@@ -650,7 +650,7 @@ def test_continue_regenerates_a_lost_claim_and_int_ws_loss_is_claim_missing(af_b
 
 
 def test_ended_run_stale_claim_is_removed_by_continue_and_abort(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §7.1·multi r1 D-M16: ledger tail이 종결된 run의 stale claim은 `status`가 안내하고 `continue`/`abort` 재실행이 멱등 제거."""
+    """원장 해당 없음 — 설계 §7.1·multi r1 D-M16·afdesk/1 X19: 종결된 run의 stale claim은 `status`가 안내하고, `run.aborted` run의 `continue`는 `run_not_live`(rc 2)로 거부하며 stale claim을 제거하고 `abort`가 멱등 정리하며, `run.done` run의 `continue`는 rc 0(`claim_released: true`)으로 제거한다."""
     rp, a, _ = _started(af_bin, tmp_path)
     run = a["run"]
     claim = sh.claim(rp, run)
@@ -659,10 +659,36 @@ def test_ended_run_stale_claim_is_removed_by_continue_and_abort(af_bin: Path, tm
     claim.parent.mkdir(parents=True, exist_ok=True)
     claim.write_bytes(saved)  # the claim survived (death between append and release)
     row = _row(sh.af(rp, "status"), run)
-    assert row["stale_claim"] is True and f"af continue --run {run}" in row["hint"]
+    assert row["stale_claim"] is True
+    assert f"af abort --run {run}" in row["hint"] and f"af continue --run {run}" not in row["hint"]
     result = sh.af(rp, "continue", "--run", run)
-    assert result.returncode == 0 and not claim.exists()
-    assert sh.report(result)["claim_released"] is True
+    assert result.returncode == 2 and "run_not_live" in result.stderr and not claim.exists()
+
+    # Separate aborted run: `af abort --run <run>` removes restored stale claim with rc=0 (`claim_released=True`).
+    b, _ = sh.ok_start(rp)
+    run_b = b["run"]
+    claim_b = sh.claim(rp, run_b)
+    saved_b = claim_b.read_bytes()
+    assert sh.af(rp, "abort", "--run", run_b).returncode == 0
+    claim_b.parent.mkdir(parents=True, exist_ok=True)
+    claim_b.write_bytes(saved_b)
+    row_b = _row(sh.af(rp, "status"), run_b)
+    assert row_b["stale_claim"] is True
+    abort_b = sh.af(rp, "abort", "--run", run_b)
+    assert abort_b.returncode == 0 and not claim_b.exists()
+    assert sh.report(abort_b)["claim_released"] is True
+
+    # `run.done` run: `status` suggests `af continue --run <run>`, and `af continue` exits 0 with `claim_released=True`.
+    done_run = lf.run_id(99)
+    lf.write_run(rp.common, done_run, [*lf.base_run(), lf.rec("run.done", {"sha": lf.SHA_A})])
+    claim_d = sh.claim(rp, done_run)
+    claim_d.parent.mkdir(parents=True, exist_ok=True)
+    claim_d.write_bytes(saved)
+    row_d = _row(sh.af(rp, "status"), done_run)
+    assert row_d["stale_claim"] is True and f"af continue --run {done_run}" in row_d["hint"]
+    cont_d = sh.af(rp, "continue", "--run", done_run)
+    assert cont_d.returncode == 0 and not claim_d.exists(), cont_d.stdout + cont_d.stderr
+    assert sh.report(cont_d)["claim_released"] is True
 
 
 def test_abort_records_the_principal_and_seals_damaged_ledgers_in_the_state_root(af_bin: Path, tmp_path: Path):

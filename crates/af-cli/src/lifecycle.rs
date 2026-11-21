@@ -1575,6 +1575,9 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     if runsel::ended(&wr.records) {
         let released = claim::release(&w.leader, &run)
             .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
+        if !has_done {
+            return Err((format!("run_not_live: run {run} is aborted"), 2));
+        }
         let decision = af_core::decide_read(&read_records(&dir)?);
         return Ok((
             line(
@@ -2868,6 +2871,12 @@ fn host_card(records: &[Record], silent: bool) -> Option<String> {
 
 fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
     let Some(records) = view.records.as_deref() else {
+        if view.claim && !view.active {
+            row["hint"] = json!(format!(
+                "the run ended (aborted) but its claim remains (stale) — `af abort --run {0}` or `af reconcile --run {0}` removes it",
+                view.run
+            ));
+        }
         return;
     };
     row["label"] = json!(project::label(records));
@@ -3019,10 +3028,20 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
     row["elapsed"] = project::elapsed(records);
     row["kit_version"] = json!({"running": VERSION, "pinned": pinned_kit(records)});
     if view.claim && !view.active {
-        row["hint"] = json!(format!(
-            "the run ended but its claim remains (stale) — `af continue --run {0}` or `af abort --run {0}` removes it",
-            view.run
-        ));
+        let has_done = records
+            .iter()
+            .any(|r| matches!(r.payload, Payload::RunDone(_)));
+        row["hint"] = json!(if has_done {
+            format!(
+                "the run ended but its claim remains (stale) — `af continue --run {0}` or `af abort --run {0}` removes it",
+                view.run
+            )
+        } else {
+            format!(
+                "the run ended (aborted) but its claim remains (stale) — `af abort --run {0}` or `af reconcile --run {0}` removes it",
+                view.run
+            )
+        });
     }
 }
 
@@ -4051,22 +4070,22 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
             );
             let mut all_pending: Vec<Value> = pending_list.iter().map(|s| json!(s)).collect();
             all_pending.extend(rec_pending);
-            if all_pending.is_empty() && final_desired == "aborted" {
-                let left = crate::reconcile::cleanup_recovery_actors_on_converged_abort(
-                    &w.common, &run, budget_dl,
+            if final_desired == "aborted" {
+                crate::reconcile::cleanup_converged_abort_actors_if_ready(
+                    &w.common,
+                    &run,
+                    budget_dl,
+                    &mut all_pending,
                 );
-                if left.is_empty() {
-                    let body = json!({
-                        "run": run,
-                        "action": "already_ended",
-                        "appended": Vec::<u64>::new(),
-                        "claim_released": !claim::exists(&w.leader, &run),
-                    });
-                    return Ok((line(&body), 0));
-                }
-                for (what, why) in left {
-                    all_pending.push(json!({"what": what, "why": why}));
-                }
+            }
+            if all_pending.is_empty() && final_desired == "aborted" {
+                let body = json!({
+                    "run": run,
+                    "action": "already_ended",
+                    "appended": Vec::<u64>::new(),
+                    "claim_released": !claim::exists(&w.leader, &run),
+                });
+                return Ok((line(&body), 0));
             } else if !all_pending.iter().any(|p| {
                 p.as_str() == Some(reason_item)
                     || p.get("what").and_then(Value::as_str) == Some(reason_item)
@@ -4459,10 +4478,22 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5)),
     );
     pending.append(&mut leaf_items);
+    if matches!(scope_lookup, crate::scope::RunScopeLookup::Active { .. })
+        && let Err((msg, code)) = crate::seams::fault("reconcile.killed")
+    {
+        drop(lock);
+        return step5_fail_or_reconcile(&mut pending, "rmdir", msg, code);
+    }
 
     let released = if empty_confirmed {
         match claim::release(&w.leader, &run) {
-            Ok(r) => r,
+            Ok(r) => {
+                if r && let Err((msg, code)) = crate::seams::fault("reconcile.claim") {
+                    drop(lock);
+                    return step5_fail_or_reconcile(&mut pending, "claim", msg, code);
+                }
+                r
+            }
             Err(e) => {
                 if intent_published {
                     pending.push("claim".to_owned());
@@ -4535,13 +4566,12 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
 
     let mut all_pending: Vec<Value> = pending.iter().map(|s| json!(s)).collect();
     all_pending.extend(pending_structured);
-    if all_pending.is_empty() {
-        for (what, why) in
-            crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, &run, budget_dl)
-        {
-            all_pending.push(json!({"what": what, "why": why}));
-        }
-    }
+    crate::reconcile::cleanup_converged_abort_actors_if_ready(
+        &w.common,
+        &run,
+        budget_dl,
+        &mut all_pending,
+    );
     if !all_pending.is_empty() {
         let body = json!({
             "accepted": true,
