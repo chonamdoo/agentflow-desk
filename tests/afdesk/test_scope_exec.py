@@ -1646,7 +1646,7 @@ def _snapshot_files(paths: list[Path]) -> dict[Path, bytes | None]:
     return out
 
 
-def _af_run_digest(ctx: harness.RepoContext, run_id: str, binary: Path) -> tuple[str, int, str]:
+def _af_run_digest(ctx: harness.RepoContext, run_id: str, binary: Path) -> tuple[str, int, dict]:
     """Read-only verification via `af replay` and `af status` alongside file snapshot."""
     rep = harness.run_af_env(
         ["replay", "--run", run_id],
@@ -1665,7 +1665,11 @@ def _af_run_digest(ctx: harness.RepoContext, run_id: str, binary: Path) -> tuple
         binary=binary,
     )
     assert st.returncode == 0, st.stdout + st.stderr
-    return (rdoc["decisions_sha256"], int(rdoc["records"]), st.stdout)
+    sdoc = json.loads(st.stdout.splitlines()[0])
+    for row in sdoc.get("runs", []):
+        row.pop("idle_for_s", None)
+        row.pop("elapsed", None)
+    return (rdoc["decisions_sha256"], int(rdoc["records"]), sdoc)
 
 
 def _guarded_repo_files(ctx: harness.RepoContext, run_id: str | None = None) -> list[Path]:
@@ -1694,7 +1698,8 @@ def test_inscope_pin_verbs_refused(tmp_path: Path) -> None:
         binary=af_bin,
     )
     assert det.returncode == 0, det.stdout + det.stderr
-    assert json.loads(det.stdout)["candidates"], det.stdout
+    cands = json.loads(det.stdout)["candidates"]
+    assert any(c.get("profile") == "python" and c.get("root") == "." for c in cands), cands
 
     with harness.scope_root_ctx(
         home=ctx.home, state_root=ctx.state_root, binary=af_bin, repo=ctx
@@ -1739,6 +1744,15 @@ def test_inscope_pin_verbs_refused(tmp_path: Path) -> None:
             ["stack", "apply"],
             ["stack", "apply", "--dry-run"],
             ["skill"],
+            # B1 regression: operand `"help"`, option value `-h`, and `--project` MUST NOT bypass gate.
+            ["skill", "add", "help"],
+            ["skill", "remove", "help"],
+            ["skill", "source", "remove", "help"],
+            ["stack", "confirm", "help"],
+            ["stack", "remove", "help"],
+            ["skill", "source", "add", "localsrc", "--kind", "path", "--url", "-h"],
+            ["--project", "p1", "skill", "apply"],
+            ["--project=p1", "stack", "set", "default", "--profile", "fixture", "--root", "."],
         ]
 
         results_file = tmp_path / "pin_refuse_results.json"
@@ -1854,6 +1868,79 @@ def test_inscope_pin_verbs_refused(tmp_path: Path) -> None:
                 proc.wait(timeout=5)
             _cleanup_run_scope_pids(sroot, run_id)
 
+    # Positive control (Opus M2): with `AF_TEST_DISABLE=pin_verb_guard`, valid staging calls
+    # from inside the worker leaf pass (`rc == 0`) and actually mutate staging digests.
+    ctx_off = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="pin-allow-off")
+    with harness.scope_root_ctx(
+        home=ctx_off.home, state_root=ctx_off.state_root, binary=af_bin, repo=ctx_off
+    ) as sroot_off:
+        st_off = harness.start_run(ctx_off, composition="core-stage1", profile="fixture", binary=af_bin)
+        assert st_off.result.returncode == 0, st_off.result.stdout + st_off.result.stderr
+        run_off = st_off.run_id
+        assert run_off is not None
+
+        staging_paths = [
+            ctx_off.common / "agent-flow" / "skills-staging.json",
+            ctx_off.common / "agent-flow" / "stacks-staging.json",
+        ]
+        before_off = _snapshot_files(staging_paths)
+        off_results = tmp_path / "pin_off_results.json"
+        off_cmds = [
+            ["skill", "attach", "house-rules", "--node", "work"],
+            ["stack", "confirm", "--from-detect", "--select", "python:."],
+            ["stack", "set", "default", "--profile", "fixture", "--root", ".", "--gates-always"],
+        ]
+        off_script = (
+            "import json, os, pathlib, subprocess\n"
+            f"cmds = {off_cmds!r}\n"
+            f"af_bin = {str(af_bin)!r}\n"
+            f"cwd = {str(ctx_off.path)!r}\n"
+            "env = os.environ.copy()\n"
+            "env['AF_HUMAN_SURFACE'] = '1'\n"
+            "env['CLAUDECODE'] = '1'\n"
+            "rows = []\n"
+            "for argv in cmds:\n"
+            "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=15)\n"
+            "    rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
+            f"pathlib.Path({str(off_results)!r}).write_text(json.dumps(rows), encoding='utf-8')\n"
+        )
+        try:
+            res_off = harness.run_af_env(
+                [
+                    "scope",
+                    "exec",
+                    "--run",
+                    run_off,
+                    "--role",
+                    "worker",
+                    "--attempt",
+                    "1",
+                    "--stdio",
+                    "pipe",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    off_script,
+                ],
+                cwd=ctx_off.path,
+                home=ctx_off.home,
+                state_root=ctx_off.state_root,
+                binary=af_bin,
+                env=_with_inherited_disable({"AF_TEST_DISABLE": "pin_verb_guard"}),
+            )
+            assert res_off.returncode == 0, res_off.stdout + res_off.stderr
+            off_rows = json.loads(off_results.read_text(encoding="utf-8"))
+            assert len(off_rows) == 3
+            for row in off_rows:
+                assert row["rc"] == 0, f"expected mutant staging pass with pin_verb_guard off: {row}"
+                assert row["stderr"] == "", row
+                assert json.loads(row["stdout"]).get("staged"), row
+            after_off = _snapshot_files(staging_paths)
+            assert after_off != before_off
+            assert all(after_off[sp] is not None for sp in staging_paths), after_off
+        finally:
+            _cleanup_run_scope_pids(sroot_off, run_off)
+
 
 # 21. test_inscope_read_verbs_allowed
 def test_inscope_read_verbs_allowed(tmp_path: Path) -> None:
@@ -1877,6 +1964,8 @@ def test_inscope_read_verbs_allowed(tmp_path: Path) -> None:
             ["stack", "list", "--json"],
             ["stack", "check"],
             ["stack", "detect", "--json"],
+            # B1 check: operand `"help"` on read verb stays a read command (not hijacked to help text).
+            ["skill", "search", "help", "--json"],
         ]
         help_cmds: list[list[str]] = [
             ["help"],
@@ -1941,17 +2030,39 @@ def test_inscope_read_verbs_allowed(tmp_path: Path) -> None:
             assert res.returncode == 0, res.stdout + res.stderr
             payload = json.loads(results_file.read_text(encoding="utf-8"))
             rows = payload["read_rows"]
-            assert len(rows) == 9
+            assert len(rows) == 10
             for row in rows:
                 assert row["rc"] == 0, f"read verb failed in worker leaf: {row}"
                 assert "forbidden_in_leaf" not in row["stderr"]
                 assert "forbidden_role" not in row["stderr"]
+            search_help_doc = json.loads(rows[-1]["stdout"])
+            assert search_help_doc.get("search") == "help" and "results" in search_help_doc, search_help_doc
             for hrow in payload["help_rows"]:
                 assert hrow["rc"] == 0, f"help cmd failed in worker leaf: {hrow}"
                 assert hrow["stdout"].startswith("usage:"), hrow
                 assert hrow["stderr"] == "", hrow
         finally:
             _cleanup_run_scope_pids(sroot, run_id)
+
+    # B1 pre-R2 kit relay safety: a repo installed with baseline AF_OLD_BIN (lacking `afdesk/1`
+    # and `is_help_args`) must still render help in origin (`rc == 0`) without relaying or `kit_too_old`.
+    ctx_old = harness.new_repo(
+        tmp_path / "old-kit-repo",
+        binary=harness.old_af_bin(),
+        home=tmp_path / "old-kit-home",
+        state_root=tmp_path / "old-kit-state",
+    )
+    for h_argv in (["skill", "apply", "--help"], ["stack", "set", "--help"]):
+        h_res = harness.run_af_env(
+            h_argv,
+            cwd=ctx_old.path,
+            home=ctx_old.home,
+            state_root=ctx_old.state_root,
+            binary=af_bin,
+        )
+        assert h_res.returncode == 0, f"old-kit help must run in origin: {h_argv} -> {h_res.stdout}{h_res.stderr}"
+        assert h_res.stdout.startswith("usage:"), h_res.stdout
+        assert h_res.stderr == "", h_res.stderr
 
 
 # 22. test_scope_error_refuses_pin_verbs
@@ -1961,6 +2072,9 @@ def test_scope_error_refuses_pin_verbs(tmp_path: Path) -> None:
     ctx_b = _setup_pin_fixture_repo(tmp_path, binary=af_bin, name="scope-err-b")
     empty_state = tmp_path / "empty-template-state"
     empty_state.mkdir(parents=True, exist_ok=True)
+    # Under `harness.py` P6 AST rules, tests in `tests/afdesk/` cannot directly write or delete `"scope.json"`.
+    # A non-directory `AGENT_FLOW_STATE_ROOT` triggers `Root::from_template` error (`ENOTDIR` -> `ScopeClass::Error`);
+    # malformed JSON in `<run>/scope.json` and `<state>/scope.json` is verified directly in `principal::tests`.
     corrupt_state = tmp_path / "corrupt-template-state"
     corrupt_state.write_text("not-a-directory", encoding="utf-8")
 

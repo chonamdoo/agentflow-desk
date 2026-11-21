@@ -419,9 +419,11 @@ fn parse(args: &[String]) -> Option<Command> {
 
 /// Whether the origin hands `args` to the installed binary.
 fn relayable(args: &[String]) -> bool {
+    if is_help_request(args) {
+        return false;
+    }
     match args.first().map(String::as_str) {
         None => false,
-        Some("--help" | "-h") => false,
         Some(first) if SELF_HANDLED.contains(&first) => false,
         Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
         // §32.x feat/1b-export: an export archive is checked without a repository.
@@ -430,6 +432,26 @@ fn relayable(args: &[String]) -> bool {
     }
 }
 
+pub(crate) fn has_help_flag(args: &[String], value_flags: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if matches!(a, "--help" | "-h") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strip `--project` pre-relay for M1 §25.2 forward safety (M0 `parse()` does not implement `--project`).
 fn strip_global_project_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0;
@@ -449,11 +471,10 @@ fn strip_global_project_args(args: &[String]) -> Vec<String> {
 }
 
 fn is_help_request(args: &[String]) -> bool {
-    let eff = strip_global_project_args(args);
-    match eff.first().map(String::as_str) {
+    match args.first().map(String::as_str) {
         Some("help" | "--help" | "-h") => true,
-        Some("skill") => skill_cmd::is_help_args(&eff[1..]),
-        Some("stack") => stack_staging::is_help_args(&eff[1..]),
+        Some("skill") => skill_cmd::is_help_args(&args[1..]),
+        Some("stack") => stack_staging::is_help_args(&args[1..]),
         _ => false,
     }
 }
@@ -464,10 +485,10 @@ fn is_help_request(args: &[String]) -> bool {
 /// for the 9 read verbs, `--help`/`-h`/`help` (including nested subcommand help),
 /// and all other commands.
 fn pin_write_verb_label(args: &[String]) -> Option<&'static str> {
-    if is_help_request(args) {
+    let eff = strip_global_project_args(args);
+    if is_help_request(&eff) {
         return None;
     }
-    let eff = strip_global_project_args(args);
     match eff.first().map(String::as_str) {
         Some("skill") => match eff.get(1).map(String::as_str) {
             None => Some("skill"),
@@ -1323,11 +1344,13 @@ mod tests {
             &["skill", "attach", "-h"],
             &["skill", "source", "add", "--help"],
             &["skill", "source", "help"],
+            &["skill", "show", "help"],
+            &["skill", "search", "help"],
             &["stack", "help"],
             &["stack", "--help"],
             &["stack", "-h"],
             &["stack", "set", "--help"],
-            &["stack", "confirm", "help"],
+            &["stack", "confirm", "--help"],
             &["stack", "detect", "--help"],
             &["status"],
             &["continue"],
@@ -1354,8 +1377,8 @@ mod tests {
             }
         }
 
-        // Global `--project` flag forms must NOT bypass the pre-relay pin-verb gate.
-        for global in [
+        // Global `--project`, operand `"help"`, and flag value `-h` MUST NOT bypass the pin-verb gate!
+        for bypass_attempt in [
             &["--project", "p1", "skill", "apply"][..],
             &[
                 "--project=p1",
@@ -1368,12 +1391,35 @@ mod tests {
                 ".",
             ][..],
             &["--project", "p1", "skill"][..],
+            &["skill", "add", "help"][..],
+            &["skill", "remove", "help"][..],
+            &["skill", "source", "remove", "help"][..],
+            &["stack", "confirm", "help"][..],
+            &["stack", "remove", "help"][..],
+            &[
+                "skill", "source", "add", "x", "--kind", "path", "--url", "-h",
+            ][..],
         ] {
-            let res = gate_pin_verb(&words(global), || (ScopeClass::WorkerLeaf, None));
+            let res = gate_pin_verb(&words(bypass_attempt), || (ScopeClass::WorkerLeaf, None));
             assert!(
                 matches!(res, Some((2, ref msg)) if msg.starts_with("forbidden_in_leaf:")),
-                "{global:?} -> {res:?}"
+                "{bypass_attempt:?} -> {res:?}"
             );
+        }
+
+        // All valid help requests must run locally without relaying to repo kit binaries.
+        for h in [
+            &["help"][..],
+            &["--help"][..],
+            &["-h"][..],
+            &["skill", "--help"][..],
+            &["skill", "apply", "--help"][..],
+            &["skill", "source", "help"][..],
+            &["stack", "--help"][..],
+            &["stack", "set", "--help"][..],
+            &["stack", "confirm", "--help"][..],
+        ] {
+            assert!(!relayable(&words(h)), "help command must not relay: {h:?}");
         }
 
         // Top-level & nested help routes cleanly to usage text with rc 0.

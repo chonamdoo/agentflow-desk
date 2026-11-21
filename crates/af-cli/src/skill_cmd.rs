@@ -150,13 +150,27 @@ fn composition_arg(value: &str) -> Result<String, String> {
 }
 
 /// Exact options, each at most once, no abbreviation.
+const HELP_VALUE_FLAGS: &[&str] = &[
+    "--node",
+    "--composition",
+    "--path",
+    "--run",
+    "--kind",
+    "--url",
+    "--ref",
+    "--sha256",
+    "--to",
+    "--drop",
+    "--project",
+];
+
 pub fn is_help_args(args: &[String]) -> bool {
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    words.iter().any(|w| matches!(*w, "--help" | "-h"))
+    matches!(args.first().map(String::as_str), Some("help"))
         || matches!(
-            words.as_slice(),
-            ["help", ..] | [_, "help"] | ["source", "help", ..] | ["source", _, "help"]
+            args.get(..2),
+            Some([a, b]) if a == "source" && b == "help"
         )
+        || crate::has_help_flag(args, HELP_VALUE_FLAGS)
 }
 
 pub fn parse(args: &[String]) -> Result<Verb, String> {

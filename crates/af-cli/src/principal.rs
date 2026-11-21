@@ -87,7 +87,7 @@ fn session_host() -> Option<af_host::Host> {
 ///    targeting a run pinned to root B (or clearing `AGENT_FLOW_STATE_ROOT`)
 ///    cannot escape in-scope classification (CONTRACTS.md §5.3(1)).
 pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
-    inspect_scope_detailed(common, run).0
+    inspect_scope_detailed(common, run, false).0
 }
 
 /// Classify the caller's execution scope and include any failure diagnostic detail (`#65` DC-1a).
@@ -95,13 +95,21 @@ pub(crate) fn classify_scope_detail(
     common: Option<&Path>,
     run: Option<&str>,
 ) -> (ScopeClass, Option<String>) {
-    let (cls, _, detail) = inspect_scope_detailed(common, run);
+    let (cls, _, detail) = inspect_scope_detailed(common, run, false);
+    (cls, detail)
+}
+
+/// Classify caller execution scope for `af scope init` recovery: ignores corrupt template
+/// `<state>/scope.json` when `/proc/self/cgroup` is readable and genuinely outside AF scopes,
+/// allowing outside-scope `af scope init --root <dir>` to overwrite/recover a damaged template.
+pub(crate) fn classify_scope_for_init() -> (ScopeClass, Option<String>) {
+    let (cls, _, detail) = inspect_scope_detailed(None, None, true);
     (cls, detail)
 }
 
 /// Return both scope class and verified owning run/start identity from kernel cgroups (`#83` B4).
 pub fn caller_scope(common: Option<&Path>, run: Option<&str>) -> CallerScope {
-    inspect_scope_detailed(common, run).1
+    inspect_scope_detailed(common, run, false).1
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -132,6 +140,7 @@ fn unresolved_scope_from_cgroup_text(
 fn inspect_scope_detailed(
     common: Option<&Path>,
     run: Option<&str>,
+    ignore_corrupt_template: bool,
 ) -> (ScopeClass, CallerScope, Option<String>) {
     // Always verify `/proc/self/cgroup` is readable on Linux so 0 opened roots
     // cannot mask a kernel/procfs read failure (#129 M9). Never cache across calls
@@ -156,16 +165,21 @@ fn inspect_scope_detailed(
         common,
         run,
         None,
+        true,
+        ignore_corrupt_template,
         &cgroup_text,
         crate::seams::disabled("run_scope_pin"),
         crate::seams::disabled("pin_verb_guard"),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_scope_with_cgroup(
     common: Option<&Path>,
     run: Option<&str>,
     state_override: Option<&Path>,
+    allow_cwd_common: bool,
+    ignore_corrupt_template: bool,
     cgroup_text: &str,
     run_scope_pin_disabled: bool,
     pin_verb_guard_disabled: bool,
@@ -221,7 +235,7 @@ fn inspect_scope_with_cgroup(
                 ) => {}
             Err(e) => {
                 error_detail = Some(format!(
-                    "{} is invalid/unreadable ({e}); inspect or remove it and recover the run",
+                    "{} is invalid/unreadable ({e}); recover or close run `{run}` with `af abort --run {run}` or `af reconcile`",
                     scope_file.display()
                 ));
             }
@@ -248,9 +262,9 @@ fn inspect_scope_with_cgroup(
                     io::ErrorKind::NotFound | io::ErrorKind::Unsupported
                 ) => {}
             Err(e) => {
-                if error_detail.is_none() {
+                if !ignore_corrupt_template && error_detail.is_none() {
                     error_detail = Some(format!(
-                        "{} is invalid/unreadable ({e}); inspect or remove it and rerun `af scope init --root <cgroup_dir>`",
+                        "{} is invalid/unreadable ({e}); rerun `af scope init --root <cgroup_dir>` to recover",
                         scope_file.display()
                     ));
                 }
@@ -276,9 +290,13 @@ fn inspect_scope_with_cgroup(
 
     if should_scan_runs {
         let inferred_common = common.map(Path::to_path_buf).or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|d| af_git::common_dir(&d).ok())
+            allow_cwd_common
+                .then(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|d| af_git::common_dir(&d).ok())
+                })
+                .flatten()
         });
         if let Some(repo_common) = inferred_common {
             let runs_dir = repo_common.join("agent-flow").join("runs");
@@ -683,8 +701,16 @@ mod tests {
 
         // 1. Deleted <run>/scope.json + no template scope.json
         assert!(!run_dir.join("scope.json").exists());
-        let (cls, owner, detail) =
-            inspect_scope_with_cgroup(None, None, Some(&state_empty), &cg_worker, false, false);
+        let (cls, owner, detail) = inspect_scope_with_cgroup(
+            None,
+            None,
+            Some(&state_empty),
+            false,
+            false,
+            &cg_worker,
+            false,
+            false,
+        );
         assert_eq!(cls, ScopeClass::Error);
         assert_eq!(owner, CallerScope::UnownedOrError);
         assert!(detail.is_some());
@@ -694,6 +720,8 @@ mod tests {
             Some(&common),
             Some(run),
             Some(&state_empty),
+            false,
+            false,
             &cg_worker,
             false,
             false,
@@ -701,26 +729,39 @@ mod tests {
         assert_eq!(cls_run, ScopeClass::Error);
         assert_eq!(owner_run, CallerScope::UnownedOrError);
 
-        // 2. Corrupt <run>/scope.json -> fail closed on run-targeted and runless lookups
+        // 2. Corrupt <run>/scope.json -> fail closed with INV-9-safe `af` recovery guidance
         std::fs::write(run_dir.join("scope.json"), b"{bad json").unwrap();
         let (cls_c, owner_c, detail_c) = inspect_scope_with_cgroup(
             Some(&common),
             Some(run),
             Some(&state_empty),
+            false,
+            false,
             &cg_worker,
             false,
             false,
         );
         assert_eq!(cls_c, ScopeClass::Error);
         assert_eq!(owner_c, CallerScope::UnownedOrError);
-        assert!(detail_c.unwrap().contains("scope.json"));
+        let msg_c = detail_c.unwrap();
+        assert!(
+            msg_c.contains("scope.json") && msg_c.contains("invalid/unreadable"),
+            "{msg_c}"
+        );
+        assert!(
+            !msg_c.contains("remove"),
+            "INV-9 forbids advising manual file deletion: {msg_c}"
+        );
 
-        // 3. Corrupt <state>/scope.json names file & recovery hint
+        // 3. Corrupt <state>/scope.json names file & `af scope init` recovery (INV-9 safe),
+        //    while `ignore_corrupt_template=true` lets outside-scope `af scope init` recover.
         std::fs::write(state_corrupt.join("scope.json"), b"{bad template").unwrap();
         let (cls_t, owner_t, detail_t) = inspect_scope_with_cgroup(
             None,
             None,
             Some(&state_corrupt),
+            false,
+            false,
             "0::/user.slice/session-1.scope\n",
             false,
             false,
@@ -729,9 +770,41 @@ mod tests {
         assert_eq!(owner_t, CallerScope::UnownedOrError);
         let msg_t = detail_t.unwrap();
         assert!(
-            msg_t.contains("scope.json") && msg_t.contains("af scope init"),
+            msg_t.contains("scope.json")
+                && msg_t.contains("invalid/unreadable")
+                && msg_t.contains("af scope init"),
             "{msg_t}"
         );
+        assert!(
+            !msg_t.contains("remove"),
+            "INV-9 forbids advising manual file deletion: {msg_t}"
+        );
+
+        // Outside-scope `af scope init` recovery check ignores corrupt template so it can overwrite.
+        let (cls_init_out, _, _) = inspect_scope_with_cgroup(
+            None,
+            None,
+            Some(&state_corrupt),
+            false,
+            true,
+            "0::/user.slice/session-1.scope\n",
+            false,
+            false,
+        );
+        assert_eq!(cls_init_out, ScopeClass::Outside);
+
+        // In-scope `af scope init` MUST still refuse even when template is corrupt.
+        let (cls_init_in, _, _) = inspect_scope_with_cgroup(
+            None,
+            None,
+            Some(&state_corrupt),
+            false,
+            true,
+            &cg_worker,
+            false,
+            false,
+        );
+        assert_eq!(cls_init_in, ScopeClass::Error);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

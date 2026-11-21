@@ -1870,7 +1870,7 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
 // --- `af scope init` -----------------------------------------------------------------------
 
 fn run_init(root_arg: Option<&Path>) -> Outcome {
-    let (cls, detail) = principal::classify_scope_detail(None, None);
+    let (cls, detail) = principal::classify_scope_for_init();
     match cls {
         principal::ScopeClass::Outside => {}
         principal::ScopeClass::Error => {

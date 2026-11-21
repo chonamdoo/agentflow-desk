@@ -133,10 +133,21 @@ fn clean(what: &str, value: &str) -> Result<(), String> {
 
 /// Exact options, each at most once (`--depends-on`/`--select` repeat), no
 /// abbreviation.
+const HELP_VALUE_FLAGS: &[&str] = &[
+    "--run",
+    "--max-depth",
+    "--select",
+    "--profile",
+    "--root",
+    "--provision-root",
+    "--depends-on",
+    "--drop",
+    "--project",
+];
+
 pub fn is_help_args(args: &[String]) -> bool {
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    words.iter().any(|w| matches!(*w, "--help" | "-h"))
-        || matches!(words.as_slice(), ["help", ..] | [_, "help"])
+    matches!(args.first().map(String::as_str), Some("help"))
+        || crate::has_help_flag(args, HELP_VALUE_FLAGS)
 }
 
 pub fn parse(args: &[String]) -> Result<Verb, String> {

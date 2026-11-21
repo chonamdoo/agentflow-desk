@@ -2133,16 +2133,14 @@ pub(crate) fn cgroup_path_has_scope_segment(cg: &str) -> bool {
     let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
     for (idx, seg) in segs.iter().enumerate() {
         let child = segs.get(idx + 1).copied();
-        let has_dotted_child = child.is_some_and(|c| c.contains('.'));
         if let Some(id) = seg.strip_prefix("run-")
             && valid_uuid(id)
-            && !has_dotted_child
         {
             return true;
         }
         if let Some(id) = seg.strip_prefix("start-")
             && (valid_uuid(id) || is_legacy_start_prefix(id))
-            && !has_dotted_child
+            && !child.is_some_and(|c| c.contains('.'))
         {
             return true;
         }
@@ -3163,12 +3161,7 @@ fn is_proc_gone(e: &io::Error) -> bool {
 #[cfg(target_os = "linux")]
 pub fn pid_outside_scope_checked(pid: u32) -> io::Result<bool> {
     let cg = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-    for line in cg.lines() {
-        if let Some(path) = line.strip_prefix("0::") {
-            return Ok(!cgroup_path_has_scope_segment(path.trim()));
-        }
-    }
-    Ok(true)
+    Ok(parse_cgroup_v2_path(&cg).is_none_or(|path| !cgroup_path_has_scope_segment(path)))
 }
 
 #[cfg(target_os = "linux")]
@@ -4336,7 +4329,8 @@ mod tests {
             "/user.slice/role-custom/session-4",
             "/afdesk-dev/role-pm-proj1/session-4.scope",
             "/system.slice/role-pm-proj1.service",
-            "/user.slice/run-0194b8c0-1234-7000-8000-000000000099/worker-1.scope",
+            "/user.slice/run-u123456.scope",
+            "/system.slice/start-0194b8c0-1234-7000-8000-000000000099/unit.scope",
             "/afdesk-dev/start-019600000000",
         ] {
             assert!(
@@ -4347,6 +4341,7 @@ mod tests {
 
         for af_path in [
             "/afdesk-dev/run-0194b8c0-1234-7000-8000-000000000099/worker-1",
+            "/user.slice/run-0194b8c0-1234-7000-8000-000000000099/x.scope",
             "/user.slice/user-1000.slice/afdesk-dev/run-0194b8c0-1234-7000-8000-000000000099",
             "/afdesk-dev/role-pm-proj1/session-1",
             "/afdesk-dev/role-orchestrator-global",
