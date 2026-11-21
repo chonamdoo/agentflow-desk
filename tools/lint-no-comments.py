@@ -50,18 +50,8 @@ SPEC_RE = re.compile(
     re.IGNORECASE,
 )
 FORMATTER_RE = re.compile(r"^(?:fmt:\s*(?:off|on|skip)|prettier-ignore|rustfmt::skip)\b")
-BIOME_IGNORE_VALID_RE = re.compile(r"^biome-ignore\s+([^\s:]+):\s+\S")
-BIOME_BANNED_RULES = (
-    "correctness/",
-    "lint/correctness/",
-    "security/",
-    "lint/security/",
-    "suspicious/noExplicitAny",
-    "lint/suspicious/noExplicitAny",
-    "suspicious/noEmptyBlockStatements",
-    "lint/suspicious/noEmptyBlockStatements",
-    "nursery/noFloatingPromises",
-    "lint/nursery/noFloatingPromises",
+BIOME_IGNORE_ALLOWED_RE = re.compile(
+    r"^biome-ignore\s+(?:lint/)?(?:style|complexity)/[A-Za-z0-9_-]+:\s+\S"
 )
 
 CODE_DECL_RE = re.compile(
@@ -127,7 +117,7 @@ PUB_ITEM_RE = re.compile(r"^pub(?!\s*\()\b")
 PUB_ENUM_SCOPE_RE = re.compile(r"^pub\s+enum\b")
 PUB_TRAIT_SCOPE_RE = re.compile(r"^pub\s+(?:unsafe\s+)?trait\b")
 TRAIT_IMPL_SCOPE_RE = re.compile(r"^impl(?:\s*<[^>]*>)?\s+.*\bfor\b")
-HEREDOC_OP_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
+HEREDOC_AT_RE = re.compile(r"<<(-?)(?!<)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
 
 
 @dataclass(frozen=True)
@@ -560,6 +550,100 @@ def _extract_ts_comments(content: str) -> list[CommentEntry]:
     return entries
 
 
+def _scan_sh_line(
+    line_text: str,
+    line_no: int,
+    in_single: bool,
+    in_double: bool,
+    seen_code: bool,
+) -> tuple[CommentEntry | None, list[tuple[str, bool]], bool, bool, bool]:
+    n = len(line_text)
+    i = 0
+    escaped = False
+    arith_depth = 0
+    entry: CommentEntry | None = None
+    heredocs: list[tuple[str, bool]] = []
+
+    while i < n:
+        ch = line_text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            seen_code = True
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            seen_code = True
+            in_double = True
+            i += 1
+            continue
+        if arith_depth > 0:
+            if ch == "(":
+                arith_depth += 1
+            elif ch == ")":
+                arith_depth -= 1
+            i += 1
+            continue
+        if line_text.startswith("$((", i):
+            seen_code = True
+            arith_depth = 2
+            i += 3
+            continue
+        if line_text.startswith("<<", i):
+            seen_code = True
+            at_boundary = i == 0 or line_text[i - 1].isspace() or line_text[i - 1] in ";|&("
+            if line_text.startswith("<<<", i) or not at_boundary:
+                while i < n and line_text[i] == "<":
+                    i += 1
+                continue
+            hm = HEREDOC_AT_RE.match(line_text, i)
+            if hm:
+                delim = hm.group(2) or hm.group(3) or hm.group(4)
+                if delim:
+                    heredocs.append((delim, hm.group(1) == "-"))
+                i = hm.end()
+                continue
+            i += 2
+            continue
+        if ch == "#":
+            prev = line_text[i - 1] if i > 0 else "\n"
+            if i == 0 or prev.isspace() or prev in ";|&()":
+                raw = line_text[i:]
+                entry = CommentEntry(
+                    line=line_no,
+                    raw=raw,
+                    text=_strip_comment_text(raw),
+                    in_leading_header=not seen_code,
+                )
+                break
+        if not ch.isspace():
+            seen_code = True
+        i += 1
+
+    return entry, heredocs, in_single, in_double, seen_code
+
+
 def _extract_sh_comments(content: str) -> list[CommentEntry]:
     entries: list[CommentEntry] = []
     lines = content.splitlines(keepends=True)
@@ -577,67 +661,12 @@ def _extract_sh_comments(content: str) -> list[CommentEntry]:
                 heredoc_queue.pop(0)
             continue
 
-        n = len(line_text)
-        i = 0
-        escaped = False
-        comment_idx: int | None = None
-        while i < n:
-            ch = line_text[i]
-            if in_single:
-                if ch == "'":
-                    in_single = False
-                i += 1
-                continue
-            if in_double:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_double = False
-                i += 1
-                continue
-            if escaped:
-                escaped = False
-                i += 1
-                continue
-            if ch == "\\":
-                escaped = True
-                i += 1
-                continue
-            if ch == "'":
-                seen_code = True
-                in_single = True
-                i += 1
-                continue
-            if ch == '"':
-                seen_code = True
-                in_double = True
-                i += 1
-                continue
-            if ch == "#":
-                prev = line_text[i - 1] if i > 0 else "\n"
-                if i == 0 or prev.isspace() or prev in ";|&()":
-                    raw = line_text[i:]
-                    comment_idx = i
-                    entries.append(
-                        CommentEntry(
-                            line=line_no,
-                            raw=raw,
-                            text=_strip_comment_text(raw),
-                            in_leading_header=not seen_code,
-                        )
-                    )
-                    break
-            if not ch.isspace():
-                seen_code = True
-            i += 1
-
-        code_segment = line_text if comment_idx is None else line_text[:comment_idx]
-        for hm in HEREDOC_OP_RE.finditer(code_segment):
-            delim = hm.group(2) or hm.group(3) or hm.group(4)
-            if delim:
-                heredoc_queue.append((delim, hm.group(1) == "-"))
+        entry, heredocs, in_single, in_double, seen_code = _scan_sh_line(
+            line_text, line_no, in_single, in_double, seen_code
+        )
+        if entry is not None:
+            entries.append(entry)
+        heredoc_queue.extend(heredocs)
 
     return entries
 
@@ -656,11 +685,7 @@ def extract_comments(path: str, content: str) -> tuple[list[CommentEntry], list[
 
 
 def _is_valid_biome_ignore(text: str) -> bool:
-    m = BIOME_IGNORE_VALID_RE.match(text)
-    if not m:
-        return False
-    rule = m.group(1)
-    return not any(rule.startswith(prefix) for prefix in BIOME_BANNED_RULES)
+    return bool(BIOME_IGNORE_ALLOWED_RE.match(text))
 
 
 def _is_exempt_general(entry: CommentEntry) -> bool:

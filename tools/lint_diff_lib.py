@@ -7,11 +7,11 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
-NOQA_DIRECTIVE_RE = re.compile(r"^noqa\b", re.IGNORECASE)
+NOQA_DIRECTIVE_RE = re.compile(r"(?:^|[\s#])((?:ruff:\s*)?noqa\b.*)", re.IGNORECASE)
 NOQA_VALID_RE = re.compile(
-    r"^noqa:\s*[A-Z]{1,6}\d+(?:\s*,\s*[A-Z]{1,6}\d+)*\s+(?:\u2014|--|-|:)\s+\S"
+    r"^(?:ruff:\s*)?noqa:\s*[A-Z]{1,6}\d+(?:\s*,\s*[A-Z]{1,6}\d+)*\s+(?:\u2014|--|-|:)\s+\S"
 )
 TYPE_IGNORE_DIRECTIVE_RE = re.compile(r"^type:\s*ignore\b", re.IGNORECASE)
 TYPE_IGNORE_VALID_RE = re.compile(
@@ -129,7 +129,7 @@ def _parse_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
     in_header = True
     remaining_hunk_lines = 0
 
-    for line in diff_text.splitlines():
+    for line in diff_text.split("\n"):
         if remaining_hunk_lines > 0:
             if line.startswith("\\"):
                 continue
@@ -144,32 +144,24 @@ def _parse_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
             current_path = None
             continue
 
-        if in_header:
-            if line.startswith("+++ "):
-                target = line[4:]
-                if target.rstrip("\t") == "/dev/null":
-                    current_path = None
-                else:
-                    current_path = _unquote_git_path(target)
-                    added.setdefault(current_path, set())
-                continue
-            match = HUNK_RE.match(line)
-            if match and current_path is not None:
-                start = int(match.group(1))
-                count = int(match.group(2)) if match.group(2) is not None else 1
-                if count > 0:
-                    added[current_path].update(range(start, start + count))
-                remaining_hunk_lines = count
-                in_header = False
+        if in_header and line.startswith("+++ "):
+            target = line[4:]
+            if target.rstrip("\t") == "/dev/null":
+                current_path = None
+            else:
+                current_path = _unquote_git_path(target)
+                added.setdefault(current_path, set())
             continue
 
         match = HUNK_RE.match(line)
         if match and current_path is not None:
-            start = int(match.group(1))
-            count = int(match.group(2)) if match.group(2) is not None else 1
+            old_count = int(match.group(1)) if match.group(1) is not None else 1
+            start = int(match.group(2))
+            count = int(match.group(3)) if match.group(3) is not None else 1
             if count > 0:
                 added[current_path].update(range(start, start + count))
-            remaining_hunk_lines = count
+            remaining_hunk_lines = old_count + count
+            in_header = False
 
     return added
 
@@ -179,7 +171,7 @@ def _read_working_tree(repo: Path, paths: list[str]) -> dict[str, str]:
     for rel in paths:
         full = repo / rel
         if full.is_file():
-            out[rel] = full.read_text(encoding="utf-8", errors="replace")
+            out[rel] = full.read_bytes().decode("utf-8", errors="replace")
     return out
 
 
@@ -207,7 +199,7 @@ def collect_targets(
             targets.append(
                 LintTarget(
                     path=rel,
-                    content=full.read_text(encoding="utf-8", errors="replace"),
+                    content=full.read_bytes().decode("utf-8", errors="replace"),
                     added_lines=None,
                 )
             )
@@ -221,7 +213,7 @@ def collect_targets(
         "--src-prefix=a/",
         "--dst-prefix=b/",
         "--unified=0",
-        "--diff-filter=AMCR",
+        "--diff-filter=AMCRT",
     ]
     if mode == "staged":
         diff_args.append("--cached")
@@ -274,7 +266,7 @@ def collect_subdir_python_files(
         if "__pycache__" in fpath.parts:
             continue
         rel = fpath.relative_to(repo).as_posix()
-        out[rel] = fpath.read_text(encoding="utf-8", errors="replace")
+        out[rel] = fpath.read_bytes().decode("utf-8", errors="replace")
     return out
 
 

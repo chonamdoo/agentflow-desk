@@ -123,7 +123,7 @@ def _scan_rust_block_comment(
         else:
             j += 1
     block = content[i:j]
-    for offset, part in enumerate(block.splitlines()):
+    for offset, part in enumerate(block.split("\n")):
         comments.append(
             RustComment(
                 line=start_line + offset,
@@ -201,4 +201,8 @@ def scan_rust_source(content: str) -> RustLexResult:
         code_chars[i] = ch
         i += 1
 
-    return RustLexResult(comments=comments, code_lines="".join(code_chars).splitlines(), strings=strings)
+    return RustLexResult(
+        comments=comments,
+        code_lines="".join(code_chars).split("\n"),
+        strings=strings,
+    )

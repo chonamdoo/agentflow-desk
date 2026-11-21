@@ -34,7 +34,7 @@ CRITICAL_CALL_RE = re.compile(
     r"confirm_durable"
     r")\b"
 )
-DISCARD_ASSIGN_RE = re.compile(r"(?:^|[;{}])\s*(?:let\s+)?(_[A-Za-z0-9_]*)(?:\s*:\s*[^=]+)?\s*=")
+DISCARD_ASSIGN_RE = re.compile(r"(?:^|[;{}])\s*(?:let\s+)?(_[A-Za-z0-9_]*)(?:\s*:\s*[^=]+)?\s*=(?!>)")
 TUPLE_HIDE_RE = re.compile(r"^\(\s*[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+\s*,?\s*\)$")
 OK_CALL_RE = re.compile(r"\.ok\s*\(\s*\)")
 
@@ -61,12 +61,18 @@ PROC_SSOT_MODULES: dict[str, frozenset[str]] = {
 ATTR_START_RE = re.compile(r"#!?\[")
 ALLOW_IN_ATTR_RE = re.compile(r"\ballow\s*\(")
 EXPECT_IN_ATTR_RE = re.compile(r"\bexpect\s*\(")
-REASON_STR_RE = re.compile(r'\breason\s*=\s*"[^"]+"')
+REASON_STR_RE = re.compile(r'\breason\s*=\s*"[^"]*\S[^"]*"')
 BANNED_SUPPRESS_LINTS = (
     "dead_code",
+    "unused",
+    "warnings",
     "unsafe_op_in_unsafe_fn",
     "unused_must_use",
     "unfulfilled_lint_expectations",
+    "clippy::all",
+    "clippy::correctness",
+    "clippy::suspicious",
+    "clippy::restriction",
     "clippy::unwrap_used",
     "clippy::expect_used",
     "clippy::undocumented_unsafe_blocks",
@@ -86,8 +92,25 @@ UNWRAP_RE = re.compile(r"\.\s*unwrap\s*\(")
 PANIC_MACRO_RE = re.compile(r"\bpanic!\s*\(")
 UNSAFE_BLOCK_RE = re.compile(r"\bunsafe\s*\{")
 UNSAFE_IMPL_RE = re.compile(r"\bunsafe\s+impl\b")
-TEST_PATH_ATTR_RE = re.compile(r"^(?:[A-Za-z_]\w*::)*test$")
+TEST_PATH_ATTR_RE = re.compile(r"^(?:[A-Za-z_]\w*::)*test(?:\s*\(.*\))?$")
 SAFETY_TEXT_RE = re.compile(r"\bSAFETY\s*:", re.IGNORECASE)
+ITEM_DECL_RE = re.compile(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:unsafe\s+)?(?:async\s+)?"
+    r"(?:const\s+)?(?:extern\s+)?(?:fn|struct|enum|union|trait|impl|mod)\b"
+)
+
+
+def _starts_item_decl(code_text: str, pos: int) -> bool:
+    n = len(code_text)
+    k = pos
+    while k < n:
+        if code_text[k].isspace():
+            k += 1
+        elif code_text.startswith("#[", k):
+            k = _balanced_end(code_text, k + 1, "[", "]")
+        else:
+            break
+    return bool(ITEM_DECL_RE.match(code_text, k))
 
 
 def _line_starts(lines: list[str]) -> list[int]:
@@ -216,7 +239,8 @@ def _collect_test_lines(path: str, code_lines: list[str]) -> set[int]:
     i = 0
     brace_depth = 0
     inner_test_depths: list[int] = []
-    pending_test_start: int | None = None
+    pending_test: tuple[int, int, int, int] | None = None
+    pending_is_item = False
     paren_depth = 0
     bracket_depth = 0
 
@@ -232,11 +256,12 @@ def _collect_test_lines(path: str, code_lines: list[str]) -> set[int]:
             i = attr_end
             continue
 
-        if code_text.startswith("#[", i) and paren_depth == 0 and bracket_depth == 0:
+        if code_text.startswith("#[", i):
             attr_start_line = _offset_to_line(starts, i)
             attr_end = _balanced_end(code_text, i + 1, "[", "]")
-            if _is_test_only_attr(code_text[i + 2 : attr_end - 1]) and pending_test_start is None:
-                pending_test_start = attr_start_line
+            if _is_test_only_attr(code_text[i + 2 : attr_end - 1]) and pending_test is None:
+                pending_test = (attr_start_line, paren_depth, bracket_depth, brace_depth)
+                pending_is_item = _starts_item_decl(code_text, attr_end)
             i = attr_end
             continue
 
@@ -247,29 +272,53 @@ def _collect_test_lines(path: str, code_lines: list[str]) -> set[int]:
         if ch == "(":
             paren_depth += 1
         elif ch == ")":
+            if pending_test is not None and paren_depth <= pending_test[1] and bracket_depth <= pending_test[2] and brace_depth == pending_test[3]:
+                end_line = _offset_to_line(starts, i)
+                test_lines.update(range(pending_test[0], end_line + 1))
+                pending_test = None
+                pending_is_item = False
             paren_depth = max(0, paren_depth - 1)
         elif ch == "[":
             bracket_depth += 1
         elif ch == "]":
+            if pending_test is not None and bracket_depth <= pending_test[2] and paren_depth <= pending_test[1] and brace_depth == pending_test[3]:
+                end_line = _offset_to_line(starts, i)
+                test_lines.update(range(pending_test[0], end_line + 1))
+                pending_test = None
+                pending_is_item = False
             bracket_depth = max(0, bracket_depth - 1)
         elif ch == "{":
             brace_depth += 1
-            if pending_test_start is not None and paren_depth == 0 and bracket_depth == 0:
+            if pending_test is not None and (paren_depth, bracket_depth, brace_depth - 1) == pending_test[1:]:
                 block_end = _balanced_end(code_text, i, "{", "}")
                 end_line = _offset_to_line(starts, max(0, block_end - 1))
-                test_lines.update(range(pending_test_start, end_line + 1))
-                pending_test_start = None
+                test_lines.update(range(pending_test[0], end_line + 1))
+                pending_test = None
+                pending_is_item = False
                 brace_depth -= 1
                 i = block_end
                 continue
         elif ch == "}":
+            if pending_test is not None and brace_depth <= pending_test[3]:
+                end_line = _offset_to_line(starts, i)
+                if end_line > pending_test[0]:
+                    test_lines.update(range(pending_test[0], end_line))
+                else:
+                    test_lines.add(pending_test[0])
+                pending_test = None
+                pending_is_item = False
             if inner_test_depths and brace_depth == inner_test_depths[-1]:
                 inner_test_depths.pop()
             brace_depth = max(0, brace_depth - 1)
-        elif ch == ";" and pending_test_start is not None and paren_depth == 0 and bracket_depth == 0:
+        elif (
+            (ch == ";" or (ch == "," and not pending_is_item))
+            and pending_test is not None
+            and (paren_depth, bracket_depth, brace_depth) == pending_test[1:]
+        ):
             end_line = _offset_to_line(starts, i)
-            test_lines.update(range(pending_test_start, end_line + 1))
-            pending_test_start = None
+            test_lines.update(range(pending_test[0], end_line + 1))
+            pending_test = None
+            pending_is_item = False
 
         i += 1
 
@@ -357,6 +406,8 @@ def _check_r_inv_2(
                 rhs = rhs[:-1].rstrip()
             assign_line = _offset_to_line(starts, stmt_start + dm.start(1))
             if not rhs.endswith("?"):
+                if dm.group(1) != "_" and rhs.lstrip().startswith("match "):
+                    continue
                 if CRITICAL_CALL_RE.search(rhs):
                     seen_lines.add(assign_line)
                     violations.append(

@@ -625,3 +625,283 @@ def test_lint_diff_lib_head_parsing_and_missing_blob_fail_closed(tmp_path: Path)
     repo = _init_git_repo(tmp_path / "repo")
     with pytest.raises(RuntimeError, match="missing git blob"):
         lint_diff_lib.read_git_blobs(repo, [("nonexistent.py", "HEAD")])
+
+
+def test_r3_rust_test_scope_no_leak_and_match_arm_and_tokio_test(tmp_path: Path) -> None:
+    src = (
+        "pub struct S {\n"
+        "    #[cfg(test)]\n"
+        "    a: u8,\n"
+        "}\n"
+        "pub enum E {\n"
+        "    #[cfg(test)]\n"
+        "    Var,\n"
+        "}\n"
+        "fn prod_after_struct(x: Option<u8>, res: Result<u8, ()>) -> u8 {\n"
+        "    let _ = match res {\n"
+        "        Ok(v) => v,\n"
+        "        _ => kill_scope(0),\n"
+        "    };\n"
+        "    x.unwrap()\n"
+        "}\n"
+        "#[cfg(test)]\n"
+        "fn generic_helper<T, U>(x: Option<T>, _u: U) -> T\n"
+        "where\n"
+        "    T: Clone,\n"
+        "    U: Copy,\n"
+        "{\n"
+        "    x.unwrap()\n"
+        "}\n"
+        '#[tokio::test(flavor = "multi_thread")]\n'
+        "async fn async_test(x: Option<u8>) {\n"
+        "    x.unwrap();\n"
+        "}\n"
+    )
+    target = tmp_path / "crates" / "af-cli" / "src" / "leak.rs"
+    target.parent.mkdir(parents=True)
+    target.write_text(src, encoding="utf-8")
+
+    res = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(target))
+    assert res.returncode != 0
+    assert "[R-INV-5]" in res.stderr
+    assert "leak.rs:14: [R-INV-5]" in res.stderr
+    assert "leak.rs:12:" not in res.stderr
+    assert "leak.rs:22:" not in res.stderr
+    assert "leak.rs:26:" not in res.stderr
+    assert "[R-INV-2]" not in res.stderr
+
+
+@pytest.mark.parametrize(
+    "expect_attr",
+    [
+        '#[expect(unused, reason = "masking unused_must_use")]',
+        '#[expect(warnings, reason = "masking all")]',
+        '#[expect(clippy::restriction, reason = "masking unwrap")]',
+        '#[expect(clippy::all, reason = "too broad")]',
+        '#[expect(clippy::let_underscore_must_use, reason = "   ")]',
+    ],
+)
+def test_r3_r_inv_4_bans_lint_groups_and_blank_reason(tmp_path: Path, expect_attr: str) -> None:
+    target = tmp_path / "crates" / "af-cli" / "src" / "supp.rs"
+    target.parent.mkdir(parents=True)
+    target.write_text(f"{expect_attr}\nfn helper() {{}}\n", encoding="utf-8")
+    res = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(target))
+    assert res.returncode != 0
+    assert "[R-INV-4]" in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("comment_line", "should_pass"),
+    [
+        ("// biome-ignore lint/suspicious/noDoubleEquals: legacy cmp", False),
+        ("// biome-ignore lint: whole lint category", False),
+        ("// biome-ignore lint/style: missing rule", False),
+        ("// biome-ignore lint/correctness/noUnusedVariables: unused", False),
+        ("// biome-ignore lint/nursery/noFloatingPromises: async", False),
+        ("// biome-ignore lint/style/useConst: loop reassignment requires let", True),
+        ("// biome-ignore complexity/noForEach: imperative mutation clearer", True),
+    ],
+)
+def test_r3_biome_ignore_strict_allowlist(
+    tmp_path: Path, comment_line: str, should_pass: bool
+) -> None:
+    target = tmp_path / "app.ts"
+    target.write_text(f"{comment_line}\nexport const x = 1;\n", encoding="utf-8")
+    res = _run_tool("lint-no-comments.py", "--repo", str(tmp_path), "--files", str(target))
+    if should_pass:
+        assert res.returncode == 0, res.stderr
+    else:
+        assert res.returncode != 0
+        assert "[NC-5]" in res.stderr
+
+
+def test_r3_no_comments_sh_heredoc_and_rust_raw_bytes(tmp_path: Path) -> None:
+    sh_file = tmp_path / "run.sh"
+    sh_file.write_text(
+        "#!/bin/sh\n"
+        'cat <<< "$var"\n'
+        "val=$((1 << 2))\n"
+        "cat <<'EOF'\n"
+        "# ---- allowed inside heredoc ----\n"
+        "EOF\n"
+        "# ---- leaked banner ----\n",
+        encoding="utf-8",
+    )
+    sh_res = _run_tool("lint-no-comments.py", "--repo", str(tmp_path), "--files", str(sh_file))
+    assert sh_res.returncode != 0
+    assert "run.sh:7: [NC-1]" in sh_res.stderr
+    assert "run.sh:5:" not in sh_res.stderr
+
+    rs_file = tmp_path / "raw.rs"
+    rs_file.write_bytes(
+        b'pub fn ok() -> (&[u8], &core::ffi::CStr) {\n'
+        b'    (br#"// ---- byte raw ----"#, cr#"// ---- c raw ----"#)\n'
+        b"}\n"
+        b"/* ok\rstill\x0cinside */\n"
+        b"// ---- real banner ----\n"
+        b"fn prod() { x.unwrap(); }\n"
+    )
+    rs_res = _run_tool("lint-no-comments.py", "--repo", str(tmp_path), "--files", str(rs_file))
+    assert rs_res.returncode != 0
+    assert "raw.rs:5: [NC-1]" in rs_res.stderr
+    r_inv_res = _run_tool("lint-rust-invariants.py", "--repo", str(tmp_path), "--files", str(rs_file))
+    assert r_inv_res.returncode != 0
+    assert "raw.rs:6: [R-INV-5]" in r_inv_res.stderr
+
+
+def test_r3_py_guard_1_bypasses_and_py_guard_3_noqa_variants(tmp_path: Path) -> None:
+    skip_test = tmp_path / "test_skiptest.py"
+    skip_test.write_text(
+        "from unittest import SkipTest\n\ndef test_a() -> None:\n    raise SkipTest\n",
+        encoding="utf-8",
+    )
+    r1 = _run_tool("lint-python-guards.py", "--repo", str(tmp_path), "--files", str(skip_test))
+    assert r1.returncode != 0 and "[PY-GUARD-1]" in r1.stderr
+
+    mark_alias = tmp_path / "test_mark_alias.py"
+    mark_alias.write_text(
+        'from pytest import mark as m\n\n@m.skip("nope")\ndef test_b() -> None:\n    assert True\n',
+        encoding="utf-8",
+    )
+    r2 = _run_tool("lint-python-guards.py", "--repo", str(tmp_path), "--files", str(mark_alias))
+    assert r2.returncode != 0 and "[PY-GUARD-1]" in r2.stderr
+
+    var_alias = tmp_path / "test_var_alias.py"
+    var_alias.write_text(
+        'import pytest\n\ndef test_c() -> None:\n    s = pytest.skip\n    s("bypass")\n',
+        encoding="utf-8",
+    )
+    r3 = _run_tool("lint-python-guards.py", "--repo", str(tmp_path), "--files", str(var_alias))
+    assert r3.returncode != 0 and "[PY-GUARD-1]" in r3.stderr
+
+    noqa_bad = tmp_path / "bad_noqa.py"
+    noqa_bad.write_text(
+        "a = 1  # ruff: noqa\n"
+        "b = 2  # ruff: noqa: F401\n"
+        "c = 3  # note # noqa\n"
+        "d = 4  # note # noqa: E501 -- late\n"
+        "e = 5  # ruff: noqa: F401 -- explicit test export\n",
+        encoding="utf-8",
+    )
+    r4 = _run_tool("lint-python-guards.py", "--repo", str(tmp_path), "--files", str(noqa_bad))
+    assert r4.returncode != 0
+    for ln in (1, 2, 3, 4):
+        assert f"bad_noqa.py:{ln}: [PY-GUARD-3]" in r4.stderr
+    assert "bad_noqa.py:5:" not in r4.stderr
+
+
+def test_r3_p6_if_else_union_read_text_and_shell_redirs(tmp_path: Path) -> None:
+    union_file = tmp_path / "union.py"
+    union_file.write_text(
+        "def f(cond, ctx, tmp_path):\n"
+        "    if cond:\n"
+        '        p = ctx.common / ".agent-flow/runs"\n'
+        "    else:\n"
+        '        p = tmp_path / "safe"\n'
+        '    p.write_text("x")\n',
+        encoding="utf-8",
+    )
+    r1 = _run_tool("lint-python-guards.py", "--repo", str(tmp_path), "--files", str(union_file))
+    assert r1.returncode != 0 and "[PY-GUARD-2]" in r1.stderr
+
+    clean_file = tmp_path / "clean_ops.py"
+    clean_file.write_text(
+        "import subprocess\n\n"
+        "def f(run):\n"
+        '    data = (run / "ledger.jsonl").read_text().replace("a", "b")\n'
+        '    raw = (run / "ledger.jsonl").read_text()\n'
+        '    fixed = raw.replace("a", "b")\n'
+        '    subprocess.run("ls >/dev/null 2>&1 >&2 &>/dev/null 2>>/dev/null", shell=True)\n'
+        "    return data, fixed\n",
+        encoding="utf-8",
+    )
+    r2 = _run_tool("lint-python-guards.py", "--repo", str(tmp_path), "--files", str(clean_file))
+    assert r2.returncode == 0, r2.stderr
+
+
+def test_r3_p6_diff_mode_multiline_and_binding_attribution(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "repo")
+    target = repo / "tests" / "afdesk" / "test_p6_diff.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        "import shutil\n\n"
+        "def test_cases(ctx, tmp_path):\n"
+        '    p = tmp_path / "safe_file"\n'
+        '    p.write_text("ok")\n'
+        "    shutil.rmtree(\n"
+        '        tmp_path / "safe_dir",\n'
+        "    )\n"
+        '    q = tmp_path / "other"\n'
+        "    return q\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/afdesk/test_p6_diff.py")
+    _git(repo, "commit", "-q", "-m", "clean base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    target.write_text(
+        "import shutil\n\n"
+        "def test_cases(ctx, tmp_path):\n"
+        '    p = ctx.common / ".agent-flow/runs/r1"\n'
+        '    p.write_text("ok")\n'
+        "    shutil.rmtree(\n"
+        '        tmp_path / "safe_dir",\n'
+        "    )\n"
+        '    q = tmp_path / "other"\n'
+        "    return q\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/afdesk/test_p6_diff.py")
+    _git(repo, "commit", "-q", "-m", "taint binding above untouched write")
+    bind_sha = _git(repo, "rev-parse", "HEAD")
+
+    r_bind = _run_lint_diff("--repo", str(repo), f"{base_sha}..{bind_sha}")
+    assert r_bind.returncode != 0
+    assert "test_p6_diff.py:5: [PY-GUARD-2]" in r_bind.stderr
+
+    target.write_text(
+        "import shutil\n\n"
+        "def test_cases(ctx, tmp_path):\n"
+        '    p = tmp_path / "safe_file"\n'
+        '    p.write_text("ok")\n'
+        "    shutil.rmtree(\n"
+        '        ctx.common / ".agent-flow/runs",\n'
+        "    )\n"
+        '    q = tmp_path / "other"\n'
+        "    return q\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tests/afdesk/test_p6_diff.py")
+    _git(repo, "commit", "-q", "-m", "edit inner arg of multiline call")
+    multi_sha = _git(repo, "rev-parse", "HEAD")
+
+    r_multi = _run_lint_diff("--repo", str(repo), f"{bind_sha}..{multi_sha}")
+    assert r_multi.returncode != 0
+    assert "test_p6_diff.py:6: [PY-GUARD-2]" in r_multi.stderr
+
+
+def test_r3_lint_diff_lib_hunk_old_plus_new_count() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("lint_diff_lib", TOOLS_DIR / "lint_diff_lib.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["lint_diff_lib"] = mod
+    spec.loader.exec_module(mod)
+
+    diff = (
+        "diff --git a/real.py b/real.py\n"
+        "--- a/real.py\n"
+        "+++ b/real.py\n"
+        "@@ -1,3 +1 @@\n"
+        "-+++ b/hijack.py\n"
+        "-old2\n"
+        "-old3\n"
+        "+new1\n"
+        "@@ -10,0 +9,2 @@\n"
+        "+new9\n"
+        "+new10\n"
+    )
+    parsed = mod._parse_diff_added_lines(diff)
+    assert list(parsed.keys()) == ["real.py"]
+    assert parsed["real.py"] == {1, 9, 10}
