@@ -141,7 +141,8 @@ export class SessionLifecycle {
   private async afterTurn(sessionId: string, event: AgentEventOf<"turn.completed">): Promise<void> {
     try {
       const session = this.deps.repo.find(sessionId)?.session;
-      if (!session || session.rootThreadId !== event.threadId) return;
+      if (!session || session.af_run || session.afScope) return;
+      if (session.rootThreadId !== event.threadId) return;
       if (this.deps.repo.turn(sessionId, event.turnId)?.kind === "compact") return;
       const settings = this.deps.settings.get();
       const turnItems = this.deps.db
@@ -170,10 +171,6 @@ export class SessionLifecycle {
         firstMessage: first?.data.kind === "user_message" ? first.data.input.text : null,
         changedFiles: [...new Set(changedFiles)],
       };
-
-      if (session.af_run || session.afScope) {
-        return;
-      }
 
       if (
         !session.title &&

@@ -3,13 +3,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Session } from "@codeden/contracts";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Database, openDatabase } from "../src/db/client";
 import { inboxItems } from "../src/db/schema-core";
 import { DbProjectionReader, derivedEvents } from "../src/events/projection-db";
 import { reduceProcessEvent } from "../src/events/reducer/process";
 import { EventStore } from "../src/events/store";
-import { SessionRepo } from "../src/services/sessions/repo";
+import type { RunnerPort } from "../src/services/runner-port";
+import type { SessionLauncher } from "../src/services/sessions/launcher";
+import { SessionRecovery } from "../src/services/sessions/recovery";
+import { SessionRepo, type StoredStartMeta } from "../src/services/sessions/repo";
+import type { SessionService } from "../src/services/sessions/session-service";
 import { sampleSession } from "./helpers";
 import { MemoryProjection } from "./support/memory-projection";
 import { removeTree } from "./support/remove-tree";
@@ -214,40 +218,81 @@ describe("real SQLite integration for af_run and afScope", () => {
     expect(rows.length).toBe(0);
   });
 
-  it("SessionRecovery filters out cut-off af sessions on real SQLite", () => {
-    const afSession: Session = {
-      ...sampleSession,
-      id: "s-af-cutoff",
-      af_run: "run-cutoff-alpha",
-      status: "running",
-    };
-    const normalSession: Session = {
-      ...sampleSession,
-      id: "s-normal-cutoff",
-      status: "running",
-    };
-
-    repo.create(afSession, {
+  it("SessionRecovery resumes the cut-off regular session and leaves the af session alone on real SQLite", async () => {
+    const meta: StoredStartMeta = {
       workspaceMode: "worktree",
       workspaceFallback: null,
       forced: null,
       queuedBehind: [],
+    };
+    repo.create(
+      {
+        ...sampleSession,
+        id: "s-af-cutoff",
+        af_run: "run-cutoff-alpha",
+        status: "running",
+        provider: "fake",
+        resumeToken: "tok-af",
+      },
+      meta,
+    );
+    repo.create(
+      {
+        ...sampleSession,
+        id: "s-normal-cutoff",
+        status: "running",
+        provider: "fake",
+        resumeToken: "tok-normal",
+      },
+      meta,
+    );
+    const continueAfterRestart = vi.fn(async (_id: string, _text: string): Promise<void> => {});
+    const fail = vi.fn();
+    const runner = {
+      request: vi.fn(async () => ({
+        sessions: [],
+        ptys: [],
+        journal: { lastSeq: 0, unacked: 0 },
+        draining: false,
+      })),
+      providers: () => [{ id: "fake", capabilities: { resume: true } }],
+    } as unknown as RunnerPort;
+    const recovery = new SessionRecovery({
+      repo,
+      sessions: {
+        launching: new Map<string, Promise<void>>(),
+        isDelivering: () => false,
+        continueAfterRestart,
+        sessionsWithQueuedMessages: () => [],
+        releaseOutboxes: () => undefined,
+      } as unknown as SessionService,
+      launcher: { fail } as unknown as SessionLauncher,
+      runner,
     });
-    repo.create(normalSession, {
-      workspaceMode: "worktree",
+
+    await recovery.onRunnerReady();
+
+    expect(continueAfterRestart.mock.calls.map((call) => call[0])).toEqual(["s-normal-cutoff"]);
+    expect(fail).not.toHaveBeenCalled();
+    expect(repo.get("s-af-cutoff").status).toBe("running");
+  });
+
+  it("keeps a regular session's start metadata free of af keys through updates", () => {
+    const regular: Session = { ...sampleSession, id: "s-regular-meta", status: "running" };
+    repo.create(regular, {
+      workspaceMode: "existing",
       workspaceFallback: null,
       forced: null,
       queuedBehind: [],
     });
+    repo.update("s-regular-meta", (s) => ({ ...s, status: "idle" }));
 
-    const CUT_OFF = ["running", "waiting", "interrupted"] as const;
-    const candidates = repo
-      .list({ status: [...CUT_OFF] })
-      .filter((s) => !s.af_run && !s.afScope)
-      .map((s) => s.id);
-
-    expect(candidates).toContain("s-normal-cutoff");
-    expect(candidates).not.toContain("s-af-cutoff");
+    const found = repo.find("s-regular-meta");
+    expect(found?.startMeta?.workspaceMode).toBe("existing");
+    expect(found?.startMeta).not.toHaveProperty("af_run");
+    expect(found?.startMeta).not.toHaveProperty("afScope");
+    expect(found?.session.af_run).toBeUndefined();
+    expect(found?.session.afScope).toBeUndefined();
   });
 
   it("disable proof: non-af session crash on real SQLite marks failed and creates run_failed inbox item", () => {

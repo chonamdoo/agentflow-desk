@@ -209,7 +209,7 @@ export function spawnResolved(
     }
   }
   const asNode = cmd.kind === "node-script" && scriptRuntime().electron;
-  const verbatim = cmd.kind === "shell-script";
+  const verbatim = !extra?.scope && cmd.kind === "shell-script";
 
   const child = spawn(file, argv, {
     windowsHide: true,

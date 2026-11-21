@@ -68,14 +68,14 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
       const af_run = e.payload.session.af_run;
       const afScope = e.payload.session.afScope;
       const startMeta =
-        af_run !== undefined || afScope !== undefined
+        af_run || afScope
           ? ({
               workspaceMode: "worktree",
               workspaceFallback: null,
               forced: null,
               queuedBehind: [],
-              ...(af_run !== undefined ? { af_run } : {}),
-              ...(afScope !== undefined ? { afScope } : {}),
+              ...(af_run ? { af_run } : {}),
+              ...(afScope ? { afScope } : {}),
             } as StoredStartMeta)
           : undefined;
       tx.insert(sessions)

@@ -1,5 +1,4 @@
-import { existsSync, realpathSync, unlinkSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { existsSync, unlinkSync } from "node:fs";
 import type {
   AgentEvent,
   RunnerCommandOf,
@@ -15,6 +14,7 @@ import { CommandError } from "./errors";
 import { createCheckpoint, nextCheckpointIndex } from "./git/checkpoints";
 import { cwdMissing, isWorkTree } from "./git/exec";
 import { agentSessionOptions } from "./session-env";
+import { canonicalPath, insideAgentFlow, isPathWithin } from "./util/af-paths";
 
 export { CommandError };
 
@@ -88,37 +88,17 @@ export class SessionHost {
 
   registerAfSession(sessionId: string, worktreePath?: string): void {
     this.afSessionIds.add(sessionId);
-    if (worktreePath) {
-      try {
-        const canonical = existsSync(worktreePath)
-          ? realpathSync(worktreePath)
-          : resolve(worktreePath);
-        this.afWorktrees.add(canonical);
-      } catch {
-        this.afWorktrees.add(resolve(worktreePath));
-      }
-    }
+    if (worktreePath) this.afWorktrees.add(canonicalPath(worktreePath));
   }
 
   isAfSession(sessionId: string): boolean {
     return this.afSessionIds.has(sessionId) || Boolean(this.sessions.get(sessionId)?.afScope);
   }
 
-  isAfWorktree(worktreePath: string): boolean {
-    try {
-      const realTarget = existsSync(worktreePath)
-        ? realpathSync(worktreePath)
-        : resolve(worktreePath);
-      for (const wt of this.afWorktrees) {
-        const realWt = existsSync(wt) ? realpathSync(wt) : resolve(wt);
-        if (realTarget === realWt) return true;
-        const rel = relative(realWt, realTarget);
-        if (!rel.startsWith("..") && !isAbsolute(rel)) return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
+  isAfWorktree(path: string): boolean {
+    if (insideAgentFlow(path)) return true;
+    for (const worktree of this.afWorktrees) if (isPathWithin(worktree, path)) return true;
+    return false;
   }
 
   /**
@@ -173,6 +153,8 @@ export class SessionHost {
           });
           throw new CommandError("scope_refused", `Scope execution refused: ${message}`);
         }
+        // How the provider classified it (a CLI too old, not signed in): the server keeps new
+        // work off the provider instead of trying it again.
         const kind = error instanceof ProviderSessionError ? error.kind : undefined;
         this.emit({
           kind: "session.process",

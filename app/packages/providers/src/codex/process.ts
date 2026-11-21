@@ -5,6 +5,7 @@ import { type AfScope, readScopeStatus } from "../util/scope";
 import type { InitializeParams, InitializeResponse } from "./protocol";
 import { CodexRpc, type CodexRpcHandlers } from "./rpc";
 
+/** Notifications CodeDen never uses; opting out keeps the stdio stream small. */
 const OPT_OUT = [
   "rawResponseItem/completed",
   "rawResponse/completed",
@@ -13,6 +14,10 @@ const OPT_OUT = [
   "fuzzyFileSearch/sessionCompleted",
 ];
 
+/**
+ * Spawn `codex app-server` (stdio) and complete the `initialize` handshake. Aborting `signal`
+ * stops the process at any point, including during the handshake.
+ */
 export async function startAppServer(
   exe: ResolvedCommand,
   handlers: CodexRpcHandlers,
@@ -38,7 +43,6 @@ export async function startAppServer(
       scope: opts.scope,
     },
   );
-  child.once("exit", () => {});
   const rpc = new CodexRpc(child, handlers);
   if (opts.signal) {
     if (opts.signal.aborted) void rpc.close();

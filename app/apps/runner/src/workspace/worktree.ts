@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { RunnerCommandOf, RunnerCommandResult, RunnerEvent } from "@codeden/contracts";
 import { CommandError } from "../errors";
 import { restoreFiles, topLevel } from "../git/checkpoints";
@@ -9,6 +9,7 @@ import { git, gitOk, isWorkTree } from "../git/exec";
 import { currentBranch, defaultBranch } from "../git/ops";
 import type { ProcessSupervisor } from "../process/supervisor";
 import { endProcessesInside } from "../process/worktree-processes";
+import { insideAgentFlow } from "../util/af-paths";
 import { prepareClone } from "./clone";
 import { PROJECT_CONFIG_PATH, readProjectConfig } from "./project-config";
 import { pruneWorktrees, removeWorkspace, worktreeState } from "./removal";
@@ -239,7 +240,7 @@ export async function prepareWorkspace(
   const isAf =
     (ctx.isAfSession?.(cmd.sessionId) ?? false) ||
     (ctx.isAfWorktree?.(target.cwd) ?? false) ||
-    target.cwd.split(sep).includes(".agent-flow");
+    insideAgentFlow(target.cwd);
   const project =
     !isAf && target.created && cmd.runProjectSetup !== false ? (config?.setup ?? []) : [];
   const held = project.length > 0 && !seen(project, cmd.seenSetups);

@@ -122,11 +122,8 @@ export class SessionRepo {
   ): { session: Session; usage: Usage | null; startMeta: StoredStartMeta | null } | undefined {
     const row = this.db.select().from(sessions).where(eq(sessions.id, id)).get();
     if (!row) return undefined;
-    const session = rowToSession(row);
-    if (row.startMeta?.afScope) session.afScope = row.startMeta.afScope;
-    if (row.startMeta?.af_run) session.af_run = row.startMeta.af_run;
     return {
-      session,
+      session: rowToSession(row),
       usage: row.usage ?? null,
       startMeta: row.startMeta ?? null,
     };

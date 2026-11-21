@@ -1,6 +1,6 @@
 import { accessSync, chmodSync, constants, existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type {
   RunnerCommandOf,
   RunnerCommandResult,
@@ -83,6 +83,7 @@ export interface TerminalHostOptions {
   maxLines?: number;
   maxChars?: number;
   isAfWorktree?: (cwd: string) => boolean;
+  isAfSession?: (sessionId: string) => boolean;
 }
 
 /**
@@ -110,8 +111,10 @@ export class TerminalHost {
       throw new CommandError("pty_exists", `Terminal ${cmd.ptyId} already exists`);
     }
     if (!existsSync(cmd.cwd)) throw cwdMissing(cmd.cwd);
-    const resolvedCwd = resolve(cmd.cwd);
-    if (this.opts.isAfWorktree?.(cmd.cwd) || resolvedCwd.split(sep).includes(".agent-flow")) {
+    if (
+      this.opts.isAfWorktree?.(cmd.cwd) ||
+      (cmd.sessionId && this.opts.isAfSession?.(cmd.sessionId))
+    ) {
       throw new CommandError("af_worktree_forbidden", "Cannot open terminal inside af worktree");
     }
     const shellExe = cmd.shell ?? defaultShell();

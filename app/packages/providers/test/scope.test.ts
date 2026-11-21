@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { executableOptions } from "../src/claude/options";
 import { spawnResolved } from "../src/util/exec";
@@ -176,77 +176,118 @@ describe("AfScope contract and worker wrapping", () => {
       expect(existsSync(execPath)).toBe(true);
       const scriptContent = readFileSync(execPath, "utf8");
       expect(scriptContent).toContain("'scope' 'exec' '--run' 'run-leaf-test' '--role' 'worker'");
+      rmSync(dirname(execPath), { recursive: true, force: true });
     }
   });
 
-  it("worker path is pinned: child observes pinned PATH and ignores mutated host PATH", async () => {
-    const fakeAfPath = join(testDir, "fake-af.sh");
-    writeFileSync(
-      fakeAfPath,
-      '#!/bin/sh\nexport PATH="/pinned/bin:$PATH"\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--" ]; then\n    shift\n    exec "$@"\n  fi\n  shift\ndone\n',
+  const pinningAf =
+    '#!/bin/sh\nexport PATH="/pinned/bin:$PATH"\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--" ]; then\n    shift\n    exec "$@"\n  fi\n  shift\ndone\n';
+
+  async function runPrintPath(
+    scope: AfScope,
+    env: NodeJS.ProcessEnv,
+    printScript: string,
+  ): Promise<string> {
+    const child = spawnResolved(
+      { kind: "native", path: printScript },
+      [],
+      { env, stdio: ["ignore", "pipe", "inherit"] },
+      { session: "s-path", scope },
     );
-    chmodSync(fakeAfPath, 0o755);
+    let stdout = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    await new Promise<void>((resolve) => child.on("close", () => resolve()));
+    return stdout.trim();
+  }
 
+  it("worker path is pinned: the runner PATH never reaches af when its path is locked", async () => {
+    const fakeAfPath = join(testDir, "fake-af.sh");
+    writeFileSync(fakeAfPath, pinningAf);
+    chmodSync(fakeAfPath, 0o755);
     const printScript = join(testDir, "print-path.sh");
     writeFileSync(printScript, '#!/bin/sh\necho "$PATH"\n');
     chmodSync(printScript, 0o755);
 
-    const scope: AfScope = {
-      run: "run-path-test",
-      task: "t1",
-      attempt: 1,
-      statusFile: join(testDir, "status.json"),
-      afPath: fakeAfPath,
-    };
+    const seen = await runPrintPath(
+      {
+        run: "run-path-test",
+        task: "t1",
+        attempt: 1,
+        statusFile: join(testDir, "status.json"),
+        afPath: fakeAfPath,
+      },
+      { PATH: "/mutated/runner/path:/usr/bin:/bin" },
+      printScript,
+    );
 
-    const originalPath = process.env.PATH;
-    process.env.PATH = "/mutated/runner/path:/usr/bin";
-    try {
-      const wrapped = wrapCommand(scope, printScript, [], fakeAfPath);
-      const child = spawnResolved({ kind: "native", path: wrapped.command }, wrapped.args, {
-        env: { PATH: process.env.PATH },
-      });
-
-      let stdout = "";
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-      });
-
-      await new Promise<void>((resolve) => {
-        child.on("close", () => resolve());
-      });
-
-      expect(stdout.trim().startsWith("/pinned/bin:")).toBe(true);
-    } finally {
-      process.env.PATH = originalPath;
-    }
+    expect(seen.startsWith("/pinned/bin")).toBe(true);
+    expect(seen).not.toContain("/mutated/runner/path");
   });
 
-  it("disable proof: worker path is NOT pinned when wrapping is bypassed", async () => {
+  it("disable proof: without a locked absolute af path the runner PATH leaks into the worker", async () => {
+    const binDir = join(testDir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const onPathAf = join(binDir, "af");
+    writeFileSync(onPathAf, pinningAf);
+    chmodSync(onPathAf, 0o755);
     const printScript = join(testDir, "print-path.sh");
     writeFileSync(printScript, '#!/bin/sh\necho "$PATH"\n');
     chmodSync(printScript, 0o755);
 
-    const originalPath = process.env.PATH;
-    process.env.PATH = "/mutated/runner/path:/usr/bin";
+    const seen = await runPrintPath(
+      { run: "run-path-leak", task: "t1", attempt: 1, statusFile: join(testDir, "status.json") },
+      { PATH: `${binDir}:/mutated/runner/path:/usr/bin:/bin` },
+      printScript,
+    );
+
+    expect(seen.startsWith("/pinned/bin")).toBe(true);
+    expect(seen).toContain("/mutated/runner/path");
+  });
+
+  it("refuses a relative af path and an empty or NUL status file before building any command", () => {
+    const scope: AfScope = { run: "r", attempt: 1, statusFile: join(testDir, "s.json") };
+    expect(() => wrapCommand({ ...scope, afPath: "bin/af" }, "codex")).toThrow(/absolute/);
+    expect(() => wrapperScript(scope, "codex", "./af")).toThrow(/absolute/);
+    expect(() => wrapCommand({ ...scope, statusFile: "" }, "codex")).toThrow(/status file/);
+    expect(() => wrapCommand({ ...scope, statusFile: "a\0b" }, "codex")).toThrow(/status file/);
+  });
+
+  it("spawnResolved logs the af-wrapped worker under its session in <home>/spawn-log.jsonl", async () => {
+    const previousHome = process.env.CODEDEN_HOME;
+    const previousTest = process.env.AFDESK_TEST;
+    process.env.CODEDEN_HOME = join(testDir, "home");
+    process.env.AFDESK_TEST = "1";
     try {
-      const child = spawnResolved({ kind: "native", path: printScript }, [], {
-        env: { PATH: process.env.PATH },
-      });
+      const fakeAfPath = join(testDir, "fake-af.sh");
+      writeFileSync(fakeAfPath, pinningAf);
+      chmodSync(fakeAfPath, 0o755);
+      const printScript = join(testDir, "print-path.sh");
+      writeFileSync(printScript, '#!/bin/sh\necho "$PATH"\n');
+      chmodSync(printScript, 0o755);
 
-      let stdout = "";
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-      });
+      await runPrintPath(
+        {
+          run: "run-log",
+          attempt: 1,
+          statusFile: join(testDir, "status.json"),
+          afPath: fakeAfPath,
+        },
+        { PATH: "/usr/bin:/bin" },
+        printScript,
+      );
 
-      await new Promise<void>((resolve) => {
-        child.on("close", () => resolve());
-      });
-
-      expect(stdout.trim().startsWith("/pinned/bin:")).toBe(false);
-      expect(stdout.trim().startsWith("/mutated/runner/path:")).toBe(true);
+      const lines = readFileSync(join(testDir, "home", "spawn-log.jsonl"), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      expect(lines).toEqual([{ pid: expect.any(Number), argv0: fakeAfPath, session: "s-path" }]);
     } finally {
-      process.env.PATH = originalPath;
+      if (previousHome === undefined) delete process.env.CODEDEN_HOME;
+      else process.env.CODEDEN_HOME = previousHome;
+      if (previousTest === undefined) delete process.env.AFDESK_TEST;
+      else process.env.AFDESK_TEST = previousTest;
     }
   });
 });

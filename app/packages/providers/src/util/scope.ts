@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 
 export interface AfScope {
   run: string;
@@ -7,6 +8,17 @@ export interface AfScope {
   attempt: number;
   statusFile: string;
   afPath?: string;
+}
+
+export function lockedAfBinary(scope: AfScope, afPath?: string): string {
+  const explicit = scope.afPath ?? afPath;
+  if (explicit !== undefined && !isAbsolute(explicit)) {
+    throw new Error(`af path must be absolute: ${explicit}`);
+  }
+  if (scope.statusFile.length === 0 || scope.statusFile.includes("\0")) {
+    throw new Error("scope status file path is empty or contains NUL");
+  }
+  return explicit ?? "af";
 }
 
 export function shellQuote(arg: string): string {
@@ -20,7 +32,7 @@ export function wrapCommand(
   args: readonly string[] = [],
   afPath?: string,
 ): { command: string; args: string[] } {
-  const binary = scope.afPath ?? afPath ?? "af";
+  const binary = lockedAfBinary(scope, afPath);
   const cmdArgs = [
     "scope",
     "exec",
@@ -44,7 +56,7 @@ export function wrapCommand(
 }
 
 export function wrapperScript(scope: AfScope, exe: string, afPath?: string): string {
-  const binary = scope.afPath ?? afPath ?? "af";
+  const binary = lockedAfBinary(scope, afPath);
   const parts = [
     "scope",
     "exec",

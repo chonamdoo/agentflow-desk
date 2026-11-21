@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type {
   CanUseTool,
   EffortLevel,
@@ -75,7 +75,10 @@ export function executableOptions(
     );
     const safeRun = scope.run.replace(/[^a-zA-Z0-9_-]/g, "_");
     const safeTask = (scope.task ?? "default").replace(/[^a-zA-Z0-9_-]/g, "_");
-    const wrapperPath = join(tmpdir(), `claude-wrapper-${safeRun}-${safeTask}-${scope.attempt}.sh`);
+    const wrapperDir = mkdtempSync(
+      join(tmpdir(), `af-wrap-${safeRun}-${safeTask}-${scope.attempt}-`),
+    );
+    const wrapperPath = join(wrapperDir, "wrapper.sh");
     writeFileSync(wrapperPath, script, { mode: 0o755 });
     chmodSync(wrapperPath, 0o755);
     return { pathToClaudeCodeExecutable: wrapperPath };
@@ -132,6 +135,14 @@ function mcpConfigArgs(input: QueryOptionsInput): Pick<Options, "extraArgs"> {
   return { extraArgs: { "mcp-config": input.mcpConfigFile } };
 }
 
+type SpawnOptionsLike = Parameters<NonNullable<Options["spawnClaudeCodeProcess"]>>[0];
+
+function withoutPath(env: SpawnOptionsLike["env"]): SpawnOptionsLike["env"] {
+  const rest = { ...env };
+  delete rest.PATH;
+  return rest;
+}
+
 /** Build the `query()` options for a session (§7.2). */
 export function buildQueryOptions(input: QueryOptionsInput): Options {
   const { session } = input;
@@ -140,6 +151,7 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
   // plan is approved, which the CLI only accepts when it was launched allowing it.
   const bypass = permissionModeFor(session.autonomy, false) === "bypassPermissions";
   const effort = claudeEffort(session.effort);
+  const pinnedPath = Boolean(session.afScope?.afPath && isAbsolute(session.afScope.afPath));
   return {
     ...executableOptions(input.executable, session.afScope, session.afScope?.afPath),
     cwd: session.cwd,
@@ -163,16 +175,20 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
       ...(session.systemPrompt ? { append: session.systemPrompt } : {}),
     },
     env: claudeEnv(session.env),
-    spawnClaudeCodeProcess: (spawnOpts) => {
-      const child = spawn(spawnOpts.command, spawnOpts.args, {
-        cwd: spawnOpts.cwd,
-        env: spawnOpts.env,
-        signal: spawnOpts.signal,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      logSpawn(child.pid, spawnOpts.command, session.sessionId);
-      return child;
-    },
+    ...(pinnedPath || process.env.AFDESK_TEST === "1"
+      ? {
+          spawnClaudeCodeProcess: (spawnOpts: SpawnOptionsLike) => {
+            const child = spawn(spawnOpts.command, spawnOpts.args, {
+              cwd: spawnOpts.cwd,
+              env: pinnedPath ? withoutPath(spawnOpts.env) : spawnOpts.env,
+              signal: spawnOpts.signal,
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            logSpawn(child.pid, spawnOpts.command, session.sessionId);
+            return child;
+          },
+        }
+      : {}),
     canUseTool: input.canUseTool,
     hooks: input.hooks,
     abortController: input.abortController,

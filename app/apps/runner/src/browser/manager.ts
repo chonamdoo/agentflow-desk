@@ -25,6 +25,7 @@ export interface BrowserManagerOptions extends LaunchOptions {
   /** Default timeout for navigation and agent actions. Default 30s. */
   timeoutMs?: number;
   evaluate?: Partial<EvaluateGuard>;
+  isAfSession?: (sessionId: string) => boolean;
   /** Replace the launcher (tests). */
   launch?: (opts: LaunchOptions) => Promise<LaunchedBrowser>;
   /** Replace the relay connection (tests). */
@@ -193,6 +194,9 @@ export class BrowserManager {
     sessionId: string,
     relay?: BrowserRelayEndpoint,
   ): Promise<BrowserSession> {
+    if (this.opts.isAfSession?.(sessionId)) {
+      throw new CommandError("unsupported", "Browser is disabled for af sessions");
+    }
     const existing = this.sessions.get(sessionId);
     if (existing && !existing.isClosed) return existing;
     let pending = this.opening.get(sessionId);

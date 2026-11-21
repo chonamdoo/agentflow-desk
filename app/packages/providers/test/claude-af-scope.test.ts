@@ -1,0 +1,213 @@
+import type { ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { Options, Query } from "@anthropic-ai/claude-agent-sdk";
+import type { AgentEvent, SessionOptions } from "@codeden/contracts";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ClaudeSession } from "../src/claude/session";
+
+function stubSdk() {
+  const launches: Options[] = [];
+  let exit = () => {};
+  const query = ((params: { options: Options }) => {
+    launches.push(params.options);
+    let finish = () => {};
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    exit = () => finish();
+    const q = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          await done;
+          return { done: true as const, value: undefined };
+        },
+      }),
+      setPermissionMode: async () => undefined,
+      interrupt: async () => undefined,
+      supportedModels: async () => [],
+      supportedCommands: async () => [],
+      close: () => finish(),
+    };
+    return q as unknown as Query;
+  }) as unknown as ConstructorParameters<typeof ClaudeSession>[1]["query"];
+  return { query, launches, exit: () => exit() };
+}
+
+describe("Claude worker under af scope exec", () => {
+  let dir: string;
+  let statusFile: string;
+  let previousHome: string | undefined;
+  let previousTest: string | undefined;
+  const sessions: ClaudeSession[] = [];
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-af-scope-"));
+    statusFile = join(dir, "status.json");
+    previousHome = process.env.CODEDEN_HOME;
+    previousTest = process.env.AFDESK_TEST;
+    process.env.CODEDEN_HOME = dir;
+    process.env.AFDESK_TEST = "1";
+  });
+
+  afterEach(async () => {
+    await Promise.all(sessions.splice(0).map((s) => s.close()));
+    if (previousHome === undefined) delete process.env.CODEDEN_HOME;
+    else process.env.CODEDEN_HOME = previousHome;
+    if (previousTest === undefined) delete process.env.AFDESK_TEST;
+    else process.env.AFDESK_TEST = previousTest;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const base = (extra: Partial<SessionOptions> = {}): SessionOptions => ({
+    sessionId: "s1",
+    role: "agent",
+    cwd: dir,
+    autonomy: "auto",
+    mcpServers: [],
+    additionalDirectories: [],
+    planMode: false,
+    ...extra,
+  });
+
+  const scoped = (afPath?: string): Partial<SessionOptions> => ({
+    afScope: {
+      run: "run/with spaces",
+      task: "t1",
+      attempt: 2,
+      statusFile,
+      ...(afPath ? { afPath } : {}),
+    },
+  });
+
+  const open = (sdk: ReturnType<typeof stubSdk>, extra: Partial<SessionOptions>) => {
+    const events: AgentEvent[] = [];
+    const session = new ClaudeSession(base(extra), {
+      executable: { kind: "native", path: "/bin/claude" } as never,
+      query: sdk.query,
+    });
+    sessions.push(session);
+    const drained = (async () => {
+      for await (const e of session.events) events.push(e);
+    })();
+    return { session, events, drained };
+  };
+
+  it("worker is in leaf: the launcher is a private wrapper script that execs af scope exec", async () => {
+    const sdk = stubSdk();
+    const { session } = open(sdk, scoped("/opt/af/bin/af"));
+    const wrapper = sdk.launches[0]?.pathToClaudeCodeExecutable as string;
+
+    expect(wrapper).toContain("af-wrap-run_with_spaces-t1-2-");
+    expect(statSync(dirname(wrapper)).mode & 0o777).toBe(0o700);
+    expect(statSync(wrapper).mode & 0o111).not.toBe(0);
+    const script = readFileSync(wrapper, "utf8");
+    expect(script).toContain("exec '/opt/af/bin/af' 'scope' 'exec' '--run' 'run/with spaces'");
+    expect(script).toContain("'--role' 'worker' '--task' 't1' '--attempt' '2'");
+    expect(script).toContain("'/bin/claude' \"$@\"");
+
+    await session.close();
+    expect(existsSync(dirname(wrapper))).toBe(false);
+  });
+
+  it("worker path is pinned: the SDK spawn drops the runner PATH and logs the child under the session", async () => {
+    const sdk = stubSdk();
+    open(sdk, scoped("/opt/af/bin/af"));
+    const spawnOpts = sdk.launches[0]?.spawnClaudeCodeProcess;
+    expect(spawnOpts).toBeDefined();
+
+    const controller = new AbortController();
+    const child = spawnOpts?.({
+      command: "/usr/bin/env",
+      args: [],
+      cwd: dir,
+      env: { PATH: "/mutated/runner/path", KEEP_ME: "1" },
+      signal: controller.signal,
+    }) as unknown as ChildProcess;
+    let out = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    await new Promise<void>((resolve) => child.on("close", () => resolve()));
+
+    expect(out).toContain("KEEP_ME=1");
+    expect(out).not.toContain("/mutated/runner/path");
+    const logged = readFileSync(join(dir, "spawn-log.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { pid: number; session: string | null });
+    expect(logged).toContainEqual(expect.objectContaining({ pid: child.pid, session: "s1" }));
+  });
+
+  it("disable proof: without a locked af path the runner PATH reaches the worker", async () => {
+    const sdk = stubSdk();
+    open(sdk, scoped());
+    const child = sdk.launches[0]?.spawnClaudeCodeProcess?.({
+      command: "/usr/bin/env",
+      args: [],
+      cwd: dir,
+      env: { PATH: "/mutated/runner/path" },
+      signal: new AbortController().signal,
+    }) as unknown as ChildProcess;
+    let out = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    await new Promise<void>((resolve) => child.on("close", () => resolve()));
+
+    expect(out).toContain("PATH=/mutated/runner/path");
+  });
+
+  it("a refusal before any turn ends the session and removes the wrapper instead of leaving it live", async () => {
+    const sdk = stubSdk();
+    const { events, drained } = open(sdk, scoped("/opt/af/bin/af"));
+    const wrapper = sdk.launches[0]?.pathToClaudeCodeExecutable as string;
+    writeFileSync(statusFile, JSON.stringify({ scope: "refused", code: "busy" }));
+
+    sdk.exit();
+    await drained;
+
+    expect(events.some((e) => e.type === "turn.failed")).toBe(false);
+    expect(existsSync(dirname(wrapper))).toBe(false);
+  });
+
+  it("a refusal during a turn fails it as scope_refused, not provider_exited", async () => {
+    const sdk = stubSdk();
+    const { session, events, drained } = open(sdk, scoped("/opt/af/bin/af"));
+    await session.send({ text: "hello", attachments: [] });
+    writeFileSync(statusFile, JSON.stringify({ scope: "refused", code: "busy" }));
+
+    sdk.exit();
+    await drained;
+
+    const failed = events.find((e) => e.type === "turn.failed");
+    expect(failed).toMatchObject({ error: { code: "scope_refused", retryable: false } });
+    expect(events.some((e) => e.type === "turn.failed" && e.error.code === "provider_exited")).toBe(
+      false,
+    );
+  });
+
+  it("disable proof: an admitted scope that dies mid-turn is still provider_exited", async () => {
+    const sdk = stubSdk();
+    const { session, events } = open(sdk, scoped("/opt/af/bin/af"));
+    await session.send({ text: "hello", attachments: [] });
+    writeFileSync(statusFile, JSON.stringify({ scope: "admitted" }));
+
+    sdk.exit();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(events.find((e) => e.type === "turn.failed")).toMatchObject({
+      error: { code: "provider_exited" },
+    });
+  });
+
+  it("opens a regular session with the SDK's own spawn and no wrapper", () => {
+    const sdk = stubSdk();
+    process.env.AFDESK_TEST = "";
+    open(sdk, {});
+    const options = sdk.launches[0] as Options;
+    expect(options.pathToClaudeCodeExecutable).toBe("/bin/claude");
+    expect(options.spawnClaudeCodeProcess).toBeUndefined();
+  });
+});

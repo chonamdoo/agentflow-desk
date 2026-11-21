@@ -466,30 +466,28 @@ export class CodexSession implements ProviderSession {
   private onExit(code: number | null, stderr: string, exited?: CodexRpc): void {
     if (this.closed) return;
     this.broker.cancelAll();
-    if (this.opts.afScope) {
-      const scopeStatus = readScopeStatus(this.opts.afScope.statusFile);
-      if (scopeStatus?.scope === "refused") {
-        this.mapper.endAll({
-          type: "failed",
-          code: "scope_refused",
-          kind: "fatal",
-          message: `Scope execution refused: ${scopeStatus.code ?? "scope_refused"}`,
-        });
-        this.turnPending = false;
-        return;
-      }
+    const scopeStatus = this.opts.afScope ? readScopeStatus(this.opts.afScope.statusFile) : null;
+    if (scopeStatus?.scope === "refused") {
+      this.mapper.endAll({
+        type: "failed",
+        code: "scope_refused",
+        kind: "fatal",
+        message: `Scope execution refused: ${scopeStatus.code ?? "scope_refused"}`,
+      });
+      this.turnPending = false;
+      return;
     }
+    // Sub-agents ran in the same process: their turns end with it.
     this.mapper.endAll({
       type: "failed",
       code: "provider_exited",
+      // The next message starts app-server again and resumes the thread.
       kind: "transient",
       message: `codex app-server exited (code ${code ?? "unknown"})`,
       ...(stderr ? { detail: stderr.slice(-2000) } : {}),
     });
     this.turnPending = false;
-    if (!this.opts.afScope) {
-      this.archiveAfterExit(exited);
-    }
+    this.archiveAfterExit(exited);
   }
 
   /**

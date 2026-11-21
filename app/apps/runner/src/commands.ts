@@ -1,4 +1,3 @@
-import { sep } from "node:path";
 import type {
   McpLinkResponse,
   RunnerBackendId,
@@ -114,6 +113,7 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
         );
       }
       const model = command.model ?? utility.defaultModel;
+      if (command.sessionId && host.isAfSession(command.sessionId)) return { text: "", model };
       const text = await utility.runOneShot({
         prompt: command.prompt,
         system: command.system,
@@ -222,12 +222,7 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
       return {};
 
     case "check.run": {
-      const isAf =
-        host.isAfSession(command.sessionId) ||
-        (command.cwd
-          ? host.isAfWorktree(command.cwd) || command.cwd.split(sep).includes(".agent-flow")
-          : false);
-      if (isAf) {
+      if (host.isAfSession(command.sessionId) || host.isAfWorktree(command.cwd)) {
         throw new CommandError("unsupported", "Checks are disabled for af sessions");
       }
       return core.checks.run(command);
@@ -300,10 +295,7 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
         "cwd" in browserCommand && typeof browserCommand.cwd === "string"
           ? browserCommand.cwd
           : undefined;
-      const isAf =
-        (sessionId ? host.isAfSession(sessionId) : false) ||
-        (cwd ? host.isAfWorktree(cwd) || cwd.split(sep).includes(".agent-flow") : false);
-      if (isAf) {
+      if ((sessionId && host.isAfSession(sessionId)) || (cwd && host.isAfWorktree(cwd))) {
         throw new CommandError("unsupported", "Browser is disabled for af sessions");
       }
       return core.browser.execute(browserCommand);

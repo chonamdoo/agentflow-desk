@@ -19,10 +19,7 @@ export class CodexUtilityModel implements UtilityModel {
 
   constructor(private readonly resolveExecutable: () => ResolvedCommand | undefined) {}
 
-  async runOneShot(
-    request: OneShotRequest & { afScope?: unknown; af_run?: unknown },
-  ): Promise<string> {
-    if (request.afScope || request.af_run) return "";
+  async runOneShot(request: OneShotRequest): Promise<string> {
     const exe = this.resolveExecutable();
     if (!exe) throw new Error("Codex is not installed");
     const { signal, dispose } = oneShotSignal(request);
