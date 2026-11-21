@@ -1061,6 +1061,16 @@ fn cleanup_owner_files_in_dirfd(
                             Some(pid) => !holders.contains(&pid),
                             None => holders.is_empty(),
                         },
+                        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                            serde_json::from_slice::<crate::control::LockOwner>(&bytes).is_ok_and(
+                                |o| {
+                                    let boot = current_boot_id();
+                                    (!boot.is_empty() && !o.boot_id.is_empty() && o.boot_id != boot)
+                                        || (o.start_time > 0
+                                            && !af_sandbox::still_running(o.pid, o.start_time))
+                                },
+                            )
+                        }
                         Err(e) => {
                             first_err.get_or_insert_with(|| format!("proc_locks:{name}:{e}"));
                             false
@@ -2830,59 +2840,90 @@ pub(crate) fn finish_aborted_post_lock(
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
     if can_run_steps_3_to_7 {
         let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
-        let verify_res = if matches!(scope_lookup, RunScopeLookup::Unscoped)
-            && ledger_records.is_empty()
-        {
-            scope::remove_run_caches_only(common, rid, pinned_sr.as_deref())
-        } else {
-            scope::remove_run_verify_and_caches(common, rid, pinned_sr.as_deref(), ledger_records)
-        };
-        if let Err(e) = verify_res {
-            push_pending_item(pending_out, "verify_dir", format!("{e}"));
-        } else if had_verify {
-            push_done_once(done_out, "verify_dir");
+        if had_verify {
+            if Instant::now() >= dl {
+                push_pending_item(pending_out, "verify_dir", "budget_expired");
+            } else {
+                let verify_res = scope::remove_run_verify_and_caches(
+                    common,
+                    rid,
+                    pinned_sr.as_deref(),
+                    ledger_records,
+                );
+                if let Err(e) = verify_res {
+                    push_pending_item(pending_out, "verify_dir", format!("{e}"));
+                } else {
+                    push_done_once(done_out, "verify_dir");
+                }
+            }
         }
 
         let had_receipts = run_has_any_receipts(common, rid);
-        if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
-            push_pending_item(pending_out, "receipt", format!("{e}"));
-        } else if had_receipts {
-            push_done_once(done_out, "receipt");
+        if had_receipts {
+            if Instant::now() >= dl {
+                push_pending_item(pending_out, "receipt", "budget_expired");
+            } else if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
+                push_pending_item(pending_out, "receipt", format!("{e}"));
+            } else {
+                push_done_once(done_out, "receipt");
+            }
         }
 
         // Step 5: start journal rollback under `worktree-create.lock` (keep open if git missing or `left > 0`, #184 M12).
-        reconcile_start_journal(leader, common, rid, dl, done_out, pending_out);
+        if matches!(journal::exists_checked(common, rid), Ok(true) | Err(_)) {
+            if Instant::now() >= dl {
+                push_pending_item(pending_out, "start_journal", "budget_expired");
+            } else {
+                reconcile_start_journal(leader, common, rid, dl, done_out, pending_out);
+            }
+        }
 
         // Step 6: 3-condition `index.lock` cleanup.
         let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
-        let _ = cleanup_index_lock_3cond(
-            common,
-            rid,
-            ledger_records,
-            grade_a_empty,
-            done_out,
-            pending_out,
-        );
-        if let Err((msg, _)) = seams::fault("reconcile.residue") {
-            push_pending_item(pending_out, "index_lock", msg);
-            return;
+        if Instant::now() >= dl {
+            if let Some((_, wt_path, _, _)) = runsel::integration_ws(ledger_records)
+                && let Ok(Some((wt_dirfd, _))) = open_registered_worktree_dirfd(common, &wt_path)
+                && !matches!(
+                    statat(&wt_dirfd, "index.lock", AtFlags::SYMLINK_NOFOLLOW),
+                    Err(rustix::io::Errno::NOENT)
+                )
+            {
+                push_pending_item(pending_out, "index_lock", "budget_expired");
+            }
+        } else {
+            let _ = cleanup_index_lock_3cond(
+                common,
+                rid,
+                ledger_records,
+                grade_a_empty,
+                done_out,
+                pending_out,
+            );
+            if let Err((msg, _)) = seams::fault("reconcile.residue") {
+                push_pending_item(pending_out, "index_lock", msg);
+                return;
+            }
         }
 
         // Step 7: rmdir empty leaves & run scope.
         if let RunScopeLookup::Active { scope: sc, .. } = scope_lookup {
-            match sc.remove() {
-                Ok(true) => {
-                    push_done_once(done_out, "rmdir");
-                    if let Err((msg, _)) = seams::fault("reconcile.rmdir") {
-                        push_pending_item(pending_out, "rmdir", msg);
-                        return;
+            if Instant::now() >= dl {
+                push_pending_item(pending_out, "rmdir", "budget_expired");
+            } else {
+                match sc.remove() {
+                    Ok(true) => {
+                        push_done_once(done_out, "rmdir");
+                        if let Err((msg, _)) = seams::fault("reconcile.rmdir") {
+                            push_pending_item(pending_out, "rmdir", msg);
+                            return;
+                        }
                     }
-                }
-                Ok(false) => {
-                    push_pending_item(pending_out, "rmdir", "scope_not_empty");
-                }
-                Err(e) => {
-                    push_pending_item(pending_out, "rmdir", format!("{e}"));
+                    Ok(false) => {
+                        push_pending_item(pending_out, "rmdir", "scope_not_empty");
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "rmdir", format!("{e}"));
+                    }
                 }
             }
         }
@@ -3278,22 +3319,40 @@ fn reconcile_aborted(
     }
 
     let mut budget_orphans_ok = true;
-    if promoted_or_ended
-        && empty_ok
-        && !ledger_records.is_empty()
-        && let Err(e) = crate::review::end_budget_orphans_until(
-            &dir,
-            common,
-            &lock,
-            &ledger_records,
-            rid,
-            "abort",
-            empty_ok,
-            Some(dl),
-        )
-    {
-        budget_orphans_ok = false;
-        push_pending_item(pending_out, "verify_dir", e.0);
+    if promoted_or_ended && empty_ok {
+        if !ledger_records.is_empty() {
+            if let Err(e) = crate::review::end_budget_orphans_until(
+                &dir,
+                common,
+                &lock,
+                &ledger_records,
+                rid,
+                "abort",
+                empty_ok,
+                Some(dl),
+            ) {
+                budget_orphans_ok = false;
+                push_pending_item(pending_out, "verify_dir", e.0);
+            }
+        } else if matches!(scope_lookup, RunScopeLookup::Unscoped) {
+            let reviewers = crate::review::end_reviewers_by_id_until(Some(common), rid, dl);
+            if !reviewers.unconfirmed.is_empty() {
+                budget_orphans_ok = false;
+                push_pending_item(
+                    pending_out,
+                    "verify_dir",
+                    format!(
+                        "unconfirmed_reviewers:{}",
+                        reviewers
+                            .unconfirmed
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                );
+            }
+        }
     }
 
     drop(lock);

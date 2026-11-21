@@ -1112,6 +1112,7 @@ _P6_FORBIDDEN_TOKENS = (
     "control.jsonl",
     "abort.intent",
     "aborted.json",
+    "leader_ff.pending",
     "commit.gate",
     "scope.json",
     "guard.pid",
@@ -1134,7 +1135,7 @@ _P6_WRITE_METHODS = frozenset(
     {"write_text", "write_bytes", "unlink", "rmdir", "mkdir", "chmod", "lchmod", "rename", "replace", "symlink_to", "hardlink_to", "touch"}
 )
 _P6_OS_WRITE_FUNCS = frozenset(
-    {"unlink", "remove", "rmdir", "removedirs", "mkdir", "makedirs", "chmod", "lchmod", "rename", "replace", "link", "symlink", "rmtree", "copy", "copy2", "copyfile", "move"}
+    {"unlink", "remove", "rmdir", "removedirs", "mkdir", "makedirs", "chmod", "lchmod", "rename", "replace", "link", "symlink", "rmtree", "copy", "copy2", "copyfile", "copytree", "move", "truncate", "utime", "mkfifo", "mknod", "renames", "chown"}
 )
 _P6_OS_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"})
 
@@ -1306,6 +1307,13 @@ def check_p6_source(source: str, label: str) -> tuple[bool, str]:
                                 hit = _expr_contains_forbidden(path_arg, local_tainted)
                                 if hit:
                                     return False, f"P6 AST violation in {label}:{sub.lineno}: os.open(write) on {hit!r}"
+                        elif isinstance(sub.func.value, ast.Name) and sub.func.value.id == "io":
+                            path_arg = sub.args[0] if sub.args else next((k.value for k in sub.keywords if k.arg == "file"), None)
+                            mode_arg = sub.args[1] if len(sub.args) >= 2 else next((k.value for k in sub.keywords if k.arg == "mode"), None)
+                            if path_arg is not None and _is_write_mode_expr(mode_arg, local_modes):
+                                hit = _expr_contains_forbidden(path_arg, local_tainted)
+                                if hit:
+                                    return False, f"P6 AST violation in {label}:{sub.lineno}: io.open(write) on {hit!r}"
                         else:
                             mode_arg = sub.args[0] if sub.args else next((k.value for k in sub.keywords if k.arg == "mode"), None)
                             if _is_write_mode_expr(mode_arg, local_modes):

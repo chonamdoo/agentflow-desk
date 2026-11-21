@@ -331,23 +331,6 @@ fn run_verify_dir_or_cache_exists(common: &Path, run_id: &str, state_root: Optio
     scope::has_residual_verify_or_cache(common, run_id, state_root)
 }
 
-fn run_cache_only_exists(common: &Path, run_id: &str, state_root: Option<&Path>) -> bool {
-    if fs::symlink_metadata(common.join("agent-flow").join("cache").join(run_id)).is_ok() {
-        return true;
-    }
-    let fallback_sr = if state_root.is_none() {
-        af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok()
-    } else {
-        None
-    };
-    if let Some(sr) = state_root.or(fallback_sr.as_deref())
-        && fs::symlink_metadata(sr.join("cache").join(run_id)).is_ok()
-    {
-        return true;
-    }
-    false
-}
-
 fn run_orphaned_dead_receipts_exist(
     common: &Path,
     run_id: &str,
@@ -684,12 +667,7 @@ fn run_cleanup_ro(
             if !matches!(crate::journal::exists_checked(common, run_id), Ok(false)) {
                 pending.push("start_journal".to_owned());
             }
-            let check_verify = if scope_view.unscoped && records.is_none() {
-                run_cache_only_exists(common, run_id, scope_view.state_root.as_deref())
-            } else {
-                run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref())
-            };
-            if check_verify {
+            if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref()) {
                 pending.push("verify_dir".to_owned());
             }
             if run_receipts_exist(common, run_id) {

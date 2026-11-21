@@ -11,13 +11,17 @@
 //! is CAS'd back. The Decision never depends on the outcome: the run is DONE
 //! either way (`next()` does not read the policy key).
 
+use std::ffi::OsStr;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use af_core::ledger::Record;
 use af_core::policy::LeaderFf;
 use af_core::record::{LeaderFfSkipReason, Payload};
 
 use crate::gitctl::{Ctl, Mode};
+
+const ROLLBACK_MUTATE_HEADROOM: Duration = Duration::from_secs(2);
 
 /// What the done transition did with the leader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,28 +69,58 @@ fn base_of(records: &[Record]) -> Option<String> {
     })
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 mod pending_io {
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::os::fd::OwnedFd;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, openat, renameat, statat, unlinkat};
+    use rustix::fs::{
+        AtFlags, FileType, Mode, OFlags, fstat, fsync, openat, renameat, statat, unlinkat,
+    };
 
     pub const PENDING_FILE: &str = "leader_ff.pending";
+    const MAX_PENDING_BYTES: usize = 64 * 1024;
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     const DIR_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
 
-    #[derive(serde::Serialize, serde::Deserialize)]
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
     pub struct PendingLeaderFf {
         pub schema: u32,
         pub branch: String,
         pub base: String,
         pub sha: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tx: Option<String>,
+        #[serde(default, skip_serializing_if = "super::is_false")]
+        pub must_rollback: bool,
+    }
+
+    #[derive(Debug)]
+    pub enum ReadPending {
+        Absent,
+        Valid(PendingLeaderFf),
+        Corrupt(String),
+        Io(io::Error),
+    }
+
+    pub fn new_tx_id() -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let pid = std::process::id();
+        let start = af_sandbox::supervise::start_time_of(pid).unwrap_or(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("{nanos}.{pid}.{start}.{seq}")
     }
 
     pub fn open_run_dir_nofollow(run_dir: &Path) -> io::Result<OwnedFd> {
@@ -127,7 +161,7 @@ mod pending_io {
     pub fn exists_in(dir_fd: &OwnedFd) -> io::Result<bool> {
         match statat(dir_fd, PENDING_FILE, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => {
-                if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+                if !FileType::from_raw_mode(st.st_mode).is_file() {
                     return Err(io::Error::other(format!(
                         "{PENDING_FILE} is not a regular file"
                     )));
@@ -157,7 +191,16 @@ mod pending_io {
         clear_in(&dir_fd)
     }
 
-    pub fn read(dir_fd: &OwnedFd) -> Result<Option<PendingLeaderFf>, String> {
+    pub fn read_state(dir_fd: &OwnedFd) -> ReadPending {
+        match statat(dir_fd, PENDING_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                if !FileType::from_raw_mode(st.st_mode).is_file() {
+                    return ReadPending::Corrupt(format!("{PENDING_FILE} is not a regular file"));
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => return ReadPending::Absent,
+            Err(e) => return ReadPending::Io(io::Error::from(e)),
+        }
         let fd = match openat(
             dir_fd,
             PENDING_FILE,
@@ -165,25 +208,71 @@ mod pending_io {
             Mode::empty(),
         ) {
             Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(e) => return Err(format!("open {PENDING_FILE}: {e}")),
+            Err(rustix::io::Errno::NOENT) => return ReadPending::Absent,
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) => {
+                return ReadPending::Corrupt(format!("{PENDING_FILE} is not a regular file"));
+            }
+            Err(e) => return ReadPending::Io(io::Error::from(e)),
         };
-        let st = fstat(&fd).map_err(|e| format!("stat {PENDING_FILE}: {e}"))?;
-        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
-            return Err(format!("{PENDING_FILE} is not a regular file"));
+        let st = match fstat(&fd) {
+            Ok(st) => st,
+            Err(e) => return ReadPending::Io(io::Error::from(e)),
+        };
+        if !FileType::from_raw_mode(st.st_mode).is_file() {
+            return ReadPending::Corrupt(format!("{PENDING_FILE} is not a regular file"));
         }
         let mut bytes = Vec::new();
-        File::from(fd)
-            .take(64 * 1024)
+        if let Err(e) = File::from(fd)
+            .take((MAX_PENDING_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("read {PENDING_FILE}: {e}"))?;
-        let p: PendingLeaderFf =
-            serde_json::from_slice(&bytes).map_err(|e| format!("parse {PENDING_FILE}: {e}"))?;
-        if p.schema != 1 || p.branch.is_empty() || p.base.is_empty() || p.sha.is_empty() {
-            return Err(format!("invalid {PENDING_FILE} schema/fields"));
+        {
+            return ReadPending::Io(e);
         }
-        Ok(Some(p))
+        if bytes.len() > MAX_PENDING_BYTES {
+            return ReadPending::Corrupt(format!(
+                "{PENDING_FILE} exceeds {MAX_PENDING_BYTES} bytes"
+            ));
+        }
+        let p: PendingLeaderFf = match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(e) => return ReadPending::Corrupt(format!("parse {PENDING_FILE}: {e}")),
+        };
+        if p.schema != 1 || p.branch.is_empty() || p.base.is_empty() || p.sha.is_empty() {
+            return ReadPending::Corrupt(format!("invalid {PENDING_FILE} schema/fields"));
+        }
+        ReadPending::Valid(p)
     }
+
+    pub fn quarantine_corrupt_in(dir_fd: &OwnedFd) -> io::Result<String> {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut qname = format!("{PENDING_FILE}.corrupt-{ts}");
+        match statat(dir_fd, qname.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => {}
+            _ => {
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                qname = format!("{PENDING_FILE}.corrupt-{ts}-{}-{seq}", std::process::id());
+            }
+        }
+        renameat(dir_fd, PENDING_FILE, dir_fd, qname.as_str()).map_err(io::Error::from)?;
+        fsync(dir_fd).map_err(io::Error::from)?;
+        Ok(qname)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RollbackOutcome {
+    Reverted,
+    ExternalFastForward,
+    NotMovedByUs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TxProof {
+    Proven,
+    NotOurs,
+    Ambiguous(String),
 }
 
 /// Undo token returned when [`attempt_reversible`] moved the leader ref,
@@ -197,6 +286,22 @@ pub struct FastForwardUndo {
     branch: String,
     base: String,
     sha: String,
+    tx: String,
+}
+
+fn has_mutate_headroom() -> bool {
+    crate::gitctl::deadline_remaining().is_none_or(|rem| rem >= ROLLBACK_MUTATE_HEADROOM)
+}
+
+fn check_mutate_headroom(phase: &str) -> Result<(), String> {
+    if !has_mutate_headroom() {
+        return Err(format!(
+            "insufficient budget headroom (<{}s) before leader_ff {phase}; keeping {}",
+            ROLLBACK_MUTATE_HEADROOM.as_secs(),
+            pending_io::PENDING_FILE
+        ));
+    }
+    Ok(())
 }
 
 fn symbolic_head(ctl: &Ctl, leader: &Path) -> Result<Option<String>, String> {
@@ -214,6 +319,71 @@ fn symbolic_head(ctl: &Ctl, leader: &Path) -> Result<Option<String>, String> {
     }
 }
 
+fn expected_ff_reflog_msg(run: &str, tx: Option<&str>) -> String {
+    match tx {
+        Some(tx) => format!("agent-flow: leader_ff {run} tx:{tx}"),
+        None => format!("agent-flow: leader_ff {run}"),
+    }
+}
+
+fn branch_reflog_proves_ff(
+    ctl: &Ctl,
+    leader: &Path,
+    branch: &str,
+    run: &str,
+    sha: &str,
+    tx: Option<&str>,
+    top_only: bool,
+) -> TxProof {
+    let limit = if top_only { "2" } else { "32" };
+    let out = match ctl.run(
+        leader,
+        Mode::Observe,
+        &["log", "-g", "-n", limit, "--format=%H%x00%gs", branch, "--"],
+    ) {
+        Ok((0, out, _)) => out,
+        Ok((code, _, err)) => {
+            return TxProof::Ambiguous(format!(
+                "git log -g {branch} exited {code}: {}",
+                String::from_utf8_lossy(&err).trim()
+            ));
+        }
+        Err(e) => return TxProof::Ambiguous(e.to_string()),
+    };
+    let lines: Vec<&[u8]> = out
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return TxProof::Ambiguous(format!("empty reflog for {branch}"));
+    }
+    let needle = expected_ff_reflog_msg(run, tx);
+    let matches_entry = |line: &[u8]| -> bool {
+        let Some(sep) = line.iter().position(|b| *b == 0) else {
+            return false;
+        };
+        let oid = &line[..sep];
+        let gs = &line[sep + 1..];
+        oid == sha.as_bytes() && gs == needle.as_bytes()
+    };
+    if top_only {
+        if matches_entry(lines[0]) {
+            TxProof::Proven
+        } else {
+            TxProof::NotOurs
+        }
+    } else if tx.is_some() {
+        if lines.iter().any(|l| matches_entry(l)) {
+            TxProof::Proven
+        } else {
+            TxProof::NotOurs
+        }
+    } else {
+        TxProof::Ambiguous("legacy leader_ff.pending without tx id".to_owned())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rollback_checked(
     ctl: &Ctl,
     leader: &Path,
@@ -221,8 +391,9 @@ fn rollback_checked(
     branch: &str,
     base: &str,
     sha: &str,
+    tx: Option<&str>,
     reason: &str,
-) -> Result<(), String> {
+) -> Result<RollbackOutcome, String> {
     if crate::gitctl::deadline_expired() {
         return Err("deadline exceeded before leader_ff rollback".to_owned());
     }
@@ -232,92 +403,144 @@ fn rollback_checked(
         .map_err(|e| format!("inspect leader branch {branch}: {e}"))?;
     match cur.as_deref() {
         Some(c) if c == sha => {
+            match branch_reflog_proves_ff(ctl, leader, branch, run, sha, tx, true) {
+                TxProof::Proven => {}
+                TxProof::NotOurs => {
+                    return Ok(RollbackOutcome::ExternalFastForward);
+                }
+                TxProof::Ambiguous(why) => {
+                    return Err(format!(
+                        "cannot verify leader_ff CAS ownership on {branch} ({why}); keeping {}",
+                        pending_io::PENDING_FILE
+                    ));
+                }
+            }
             if head.as_deref() != Some(branch) {
                 return Err(format!(
-                    "leader HEAD ({}) does not match pending branch {branch}; keeping leader_ff.pending",
-                    head.as_deref().unwrap_or("detached")
+                    "leader HEAD ({}) does not match pending branch {branch}; keeping {}",
+                    head.as_deref().unwrap_or("detached"),
+                    pending_io::PENDING_FILE
                 ));
             }
-            if !leader_follows(ctl, leader, base, sha) {
-                if crate::gitctl::deadline_expired() {
-                    return Err("deadline exceeded before leader_ff read-tree rollback".to_owned());
+            if !tree_at(ctl, leader, sha, base) {
+                if !leader_follows(ctl, leader, sha, base) {
+                    return Err(format!(
+                        "leader worktree/index conflicts or has user/ignored bytes before leader_ff read-tree rollback; keeping {}",
+                        pending_io::PENDING_FILE
+                    ));
                 }
+                check_mutate_headroom("read-tree rollback")?;
                 let _ = ctl.run(leader, Mode::Mutate, &["update-index", "-q", "--refresh"]);
                 match ctl.run(leader, Mode::Mutate, &["read-tree", "-m", "-u", sha, base]) {
                     Ok((0, _, _)) => {}
                     Ok((_, _, err)) => {
                         return Err(format!(
-                            "leader_ff rollback read-tree failed (keeping leader_ff.pending): {}",
+                            "leader_ff rollback read-tree failed (keeping {}): {}",
+                            pending_io::PENDING_FILE,
                             String::from_utf8_lossy(&err).trim()
                         ));
                     }
                     Err(e) => return Err(format!("leader_ff rollback read-tree failed: {e}")),
                 }
-                if !leader_follows(ctl, leader, base, sha) {
-                    return Err(
-                        "leader worktree/index still differs from base after read-tree rollback; keeping leader_ff.pending"
-                            .to_owned(),
-                    );
+                if !tree_at(ctl, leader, sha, base) {
+                    return Err(format!(
+                        "leader worktree/index still differs from base after read-tree rollback; keeping {}",
+                        pending_io::PENDING_FILE
+                    ));
                 }
             }
-            if crate::gitctl::deadline_expired() {
-                return Err("deadline exceeded before leader_ff update-ref rollback".to_owned());
-            }
+            check_mutate_headroom("update-ref rollback")?;
             let msg = format!("agent-flow: leader_ff {run} rollback ({reason})");
-            let upd = ctl.mutate(leader, &["update-ref", "-m", &msg, branch, base, sha]);
+            let upd = ctl.mutate(
+                leader,
+                &[
+                    "-c",
+                    "core.logAllRefUpdates=always",
+                    "update-ref",
+                    "-m",
+                    &msg,
+                    branch,
+                    base,
+                    sha,
+                ],
+            );
             let after = ctl
                 .commit_of(leader, branch)
                 .map_err(|e| format!("re-inspect leader branch {branch}: {e}"))?;
             if upd.is_err() || after.as_deref() != Some(base) {
-                if after.as_deref() == Some(sha) && !crate::gitctl::deadline_expired() {
+                if after.as_deref() == Some(sha)
+                    && has_mutate_headroom()
+                    && leader_follows(ctl, leader, base, sha)
+                {
                     let _ = ctl.run(leader, Mode::Mutate, &["read-tree", "-m", "-u", base, sha]);
                 }
                 return Err(format!(
-                    "leader_ff CAS rollback failed on {branch}; keeping leader_ff.pending"
+                    "leader_ff CAS rollback failed on {branch}; keeping {}",
+                    pending_io::PENDING_FILE
                 ));
             }
-            if !leader_follows(ctl, leader, base, sha) {
-                return Err(
-                    "leader worktree/index changed during rollback; keeping leader_ff.pending"
-                        .to_owned(),
-                );
+            if !tree_at(ctl, leader, sha, base) {
+                return Err(format!(
+                    "leader worktree/index changed during rollback; keeping {}",
+                    pending_io::PENDING_FILE
+                ));
             }
-            Ok(())
+            Ok(RollbackOutcome::Reverted)
         }
         Some(c) if c == base => {
-            if !leader_follows(ctl, leader, base, sha) {
-                if head.as_deref() != Some(branch) {
+            if tree_at(ctl, leader, sha, base) {
+                return Ok(RollbackOutcome::Reverted);
+            }
+            match branch_reflog_proves_ff(ctl, leader, branch, run, sha, tx, false) {
+                TxProof::Proven => {}
+                TxProof::NotOurs => {
+                    return Ok(RollbackOutcome::NotMovedByUs);
+                }
+                TxProof::Ambiguous(why) => {
                     return Err(format!(
-                        "leader HEAD ({}) does not match pending branch {branch} for tree recovery; keeping leader_ff.pending",
-                        head.as_deref().unwrap_or("detached")
+                        "cannot verify whether leader_ff moved {branch} before crash ({why}); keeping {}",
+                        pending_io::PENDING_FILE
                     ));
                 }
-                if crate::gitctl::deadline_expired() {
-                    return Err("deadline exceeded before leader_ff tree recovery".to_owned());
-                }
-                let _ = ctl.run(leader, Mode::Mutate, &["update-index", "-q", "--refresh"]);
-                match ctl.run(leader, Mode::Mutate, &["read-tree", "-m", "-u", sha, base]) {
-                    Ok((0, _, _)) => {}
-                    Ok((_, _, err)) => {
-                        return Err(format!(
-                            "leader_ff tree recovery failed (keeping leader_ff.pending): {}",
-                            String::from_utf8_lossy(&err).trim()
-                        ));
-                    }
-                    Err(e) => return Err(format!("leader_ff tree recovery failed: {e}")),
-                }
-                if !leader_follows(ctl, leader, base, sha) {
-                    return Err(
-                        "leader worktree/index still differs from base after recovery; keeping leader_ff.pending"
-                            .to_owned(),
-                    );
-                }
             }
-            Ok(())
+            if head.as_deref() != Some(branch) {
+                return Err(format!(
+                    "leader HEAD ({}) does not match pending branch {branch} for tree recovery; keeping {}",
+                    head.as_deref().unwrap_or("detached"),
+                    pending_io::PENDING_FILE
+                ));
+            }
+            if !leader_follows(ctl, leader, sha, base) {
+                return Err(format!(
+                    "leader worktree/index conflicts or has user/ignored bytes before leader_ff tree recovery; keeping {}",
+                    pending_io::PENDING_FILE
+                ));
+            }
+            check_mutate_headroom("tree recovery")?;
+            let _ = ctl.run(leader, Mode::Mutate, &["update-index", "-q", "--refresh"]);
+            match ctl.run(leader, Mode::Mutate, &["read-tree", "-m", "-u", sha, base]) {
+                Ok((0, _, _)) => {}
+                Ok((_, _, err)) => {
+                    return Err(format!(
+                        "leader_ff tree recovery failed (keeping {}): {}",
+                        pending_io::PENDING_FILE,
+                        String::from_utf8_lossy(&err).trim()
+                    ));
+                }
+                Err(e) => return Err(format!("leader_ff tree recovery failed: {e}")),
+            }
+            if !tree_at(ctl, leader, sha, base) {
+                return Err(format!(
+                    "leader worktree/index still differs from base after recovery; keeping {}",
+                    pending_io::PENDING_FILE
+                ));
+            }
+            Ok(RollbackOutcome::Reverted)
         }
         other => Err(format!(
-            "leader branch {branch} moved externally ({}); keeping leader_ff.pending",
-            other.unwrap_or("missing")
+            "leader branch {branch} moved externally ({}); keeping {}",
+            other.unwrap_or("missing"),
+            pending_io::PENDING_FILE
         )),
     }
 }
@@ -331,6 +554,7 @@ impl FastForwardUndo {
             &self.branch,
             &self.base,
             &self.sha,
+            Some(&self.tx),
             "run.done failed",
         )?;
         if let Some(ref rd) = self.run_dir {
@@ -358,11 +582,12 @@ pub fn clear_pending_in_run_dir(run_dir: &Path) -> std::io::Result<()> {
 
 /// Recover or clear any `<common>/agent-flow/runs/<run>/leader_ff.pending` under `run.lock`
 /// with an optional overall budget deadline (`#51` B1, CONTRACTS §0 / §2.3 / §3.5 / INV-3).
-pub fn reconcile_pending_for_run_until(
+fn reconcile_pending_with_ctl(
     common: &Path,
     run: &str,
     run_done_present: bool,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
+    ctl_override: Option<(&Ctl, &Path)>,
 ) -> Result<(), String> {
     let _gd = deadline.map(crate::gitctl::DeadlineGuard::enter);
     let run_dir = common.join("agent-flow").join("runs").join(run);
@@ -371,12 +596,23 @@ pub fn reconcile_pending_for_run_until(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("open run dir: {e}")),
     };
-    if run_done_present {
-        if !pending_io::exists_in(&dir_fd)
-            .map_err(|e| format!("stat {}: {e}", pending_io::PENDING_FILE))?
-        {
+    let pending = match pending_io::read_state(&dir_fd) {
+        pending_io::ReadPending::Absent => return Ok(()),
+        pending_io::ReadPending::Corrupt(why) => {
+            let qname = pending_io::quarantine_corrupt_in(&dir_fd)
+                .map_err(|e| format!("quarantine corrupt {}: {e}", pending_io::PENDING_FILE))?;
+            eprintln!(
+                "af: quarantined corrupt {} as {qname}: {why}",
+                pending_io::PENDING_FILE
+            );
             return Ok(());
         }
+        pending_io::ReadPending::Io(e) => {
+            return Err(format!("read {}: {e}", pending_io::PENDING_FILE));
+        }
+        pending_io::ReadPending::Valid(p) => p,
+    };
+    if run_done_present && !pending.must_rollback {
         rustix::fs::fsync(&dir_fd).map_err(|e| {
             format!(
                 "fsync run dir before clearing {}: {e}",
@@ -386,26 +622,40 @@ pub fn reconcile_pending_for_run_until(
         return pending_io::clear_in(&dir_fd)
             .map_err(|e| format!("clear {}: {e}", pending_io::PENDING_FILE));
     }
-    let Some(pending) = pending_io::read(&dir_fd)? else {
-        return Ok(());
-    };
-    let Some(leader) = af_install::target::leader_of(common) else {
-        return Err("leader_of unavailable for leader_ff rollback".to_owned());
-    };
-    let ctl = crate::lifecycle::ctl(common);
-    let Some(ctl) = ctl else {
-        return Err("git control unavailable for leader_ff rollback".to_owned());
+    let resolved;
+    let (ctl, leader) = match ctl_override {
+        Some((ctl, leader)) => (ctl, leader),
+        None => {
+            let Some(leader) = af_install::target::leader_of(common) else {
+                return Err("leader_of unavailable for leader_ff rollback".to_owned());
+            };
+            let Some(ctl) = crate::lifecycle::ctl(common) else {
+                return Err("git control unavailable for leader_ff rollback".to_owned());
+            };
+            resolved = (ctl, leader);
+            (&resolved.0, resolved.1.as_path())
+        }
     };
     rollback_checked(
-        &ctl,
-        &leader,
+        ctl,
+        leader,
         run,
         &pending.branch,
         &pending.base,
         &pending.sha,
+        pending.tx.as_deref(),
         "interrupted before run.done",
     )?;
     pending_io::clear_in(&dir_fd).map_err(|e| format!("clear {}: {e}", pending_io::PENDING_FILE))
+}
+
+pub fn reconcile_pending_for_run_until(
+    common: &Path,
+    run: &str,
+    run_done_present: bool,
+    deadline: Option<Instant>,
+) -> Result<(), String> {
+    reconcile_pending_with_ctl(common, run, run_done_present, deadline, None)
 }
 
 /// Recover or clear any `<common>/agent-flow/runs/<run>/leader_ff.pending` under `run.lock`.
@@ -474,16 +724,65 @@ fn fast_forward_reversible(
     base: &str,
     sha: &str,
 ) -> (Outcome, Option<FastForwardUndo>) {
-    let (outcome, moved_branch) = fast_forward_inner(&ctl, &leader, run_dir, run, base, sha);
-    let undo = moved_branch.map(|branch| FastForwardUndo {
+    let (outcome, moved) = fast_forward_inner(&ctl, &leader, run_dir, run, base, sha);
+    let undo = moved.map(|(branch, tx)| FastForwardUndo {
         ctl,
         leader,
         run_dir: run_dir.map(Path::to_path_buf),
         branch,
         base: base.to_owned(),
         sha: sha.to_owned(),
+        tx,
     });
     (outcome, undo)
+}
+
+fn finish_forward_tree_after_cas(
+    ctl: &Ctl,
+    leader: &Path,
+    run_dir: Option<&Path>,
+    run: &str,
+    pending: &pending_io::PendingLeaderFf,
+) -> (Outcome, Option<(String, String)>) {
+    let branch = pending.branch.as_str();
+    let base = pending.base.as_str();
+    let sha = pending.sha.as_str();
+    let tx = pending.tx.as_deref().unwrap_or("");
+    // (6) the index and working tree follow; git refuses to touch user bytes.
+    match ctl.run(leader, Mode::Mutate, &["read-tree", "-m", "-u", base, sha]) {
+        Ok((0, _, _)) => (
+            Outcome::FastForwarded,
+            Some((branch.to_owned(), tx.to_owned())),
+        ),
+        _ => {
+            let back = format!("agent-flow: leader_ff {run} undone (leader_dirty)");
+            let back_res = ctl.mutate(
+                leader,
+                &[
+                    "-c",
+                    "core.logAllRefUpdates=always",
+                    "update-ref",
+                    "-m",
+                    &back,
+                    branch,
+                    base,
+                    sha,
+                ],
+            );
+            let after = ctl.commit_of(leader, branch).ok().flatten();
+            let ref_reverted = back_res.is_ok() || after.as_deref() == Some(base);
+            if let Some(rdir) = run_dir {
+                if ref_reverted && !tree_at(ctl, leader, base, sha) {
+                    let _ = pending_io::clear(rdir);
+                } else if after.as_deref() == Some(sha) {
+                    let mut rollback_marker = pending.clone();
+                    rollback_marker.must_rollback = true;
+                    let _ = pending_io::write_atomic(rdir, &rollback_marker);
+                }
+            }
+            (Outcome::Skipped(LeaderFfSkipReason::LeaderDirty), None)
+        }
+    }
 }
 
 fn fast_forward_inner(
@@ -493,7 +792,7 @@ fn fast_forward_inner(
     run: &str,
     base: &str,
     sha: &str,
-) -> (Outcome, Option<String>) {
+) -> (Outcome, Option<(String, String)>) {
     use LeaderFfSkipReason::*;
     // (1) the leader HEAD must be a branch.
     let Ok(head) = ctl.observe(leader, &["symbolic-ref", "-q", "HEAD"]) else {
@@ -507,26 +806,38 @@ fn fast_forward_inner(
         return (Outcome::Skipped(LeaderMoved), None);
     };
     // (2) when the branch already points to `sha`, only treat it as ours if
-    // our run holds a matching `leader_ff.pending` marker, or in non-run-dir unit calls
-    // where the tree is already at `sha` (never reverse-CAS a ref we did not move).
+    // our run holds a matching `leader_ff.pending` marker AND reflog proves our tx,
+    // or in non-run-dir unit calls where the tree is already at `sha`.
     if now == sha {
         if let Some(rdir) = run_dir {
-            let owned = pending_io::open_run_dir_nofollow(rdir)
-                .ok()
-                .and_then(|fd| pending_io::read(&fd).ok().flatten())
-                .is_some_and(|p| p.branch == branch && p.base == base && p.sha == sha);
-            if !owned {
+            let pending = pending_io::open_run_dir_nofollow(rdir).ok().and_then(|fd| {
+                match pending_io::read_state(&fd) {
+                    pending_io::ReadPending::Valid(p) => Some(p),
+                    _ => None,
+                }
+            });
+            let Some(p) = pending else {
+                return (Outcome::Skipped(LeaderMoved), None);
+            };
+            let matches_marker = p.branch == branch && p.base == base && p.sha == sha;
+            let proven = matches_marker
+                && matches!(
+                    branch_reflog_proves_ff(ctl, leader, &branch, run, sha, p.tx.as_deref(), true),
+                    TxProof::Proven
+                );
+            if !proven {
                 return (Outcome::Skipped(LeaderMoved), None);
             }
-            if tree_at_sha(ctl, leader, base, sha) {
-                return (Outcome::FastForwarded, Some(branch));
+            let tx = p.tx.clone().unwrap_or_else(pending_io::new_tx_id);
+            if tree_at(ctl, leader, base, sha) {
+                return (Outcome::FastForwarded, Some((branch, tx)));
             }
             if !leader_follows(ctl, leader, base, sha) {
                 return (Outcome::Skipped(LeaderDirty), None);
             }
             return match ctl.run(leader, Mode::Mutate, &["read-tree", "-m", "-u", base, sha]) {
-                Ok((0, _, _)) if tree_at_sha(ctl, leader, base, sha) => {
-                    (Outcome::FastForwarded, Some(branch))
+                Ok((0, _, _)) if tree_at(ctl, leader, base, sha) => {
+                    (Outcome::FastForwarded, Some((branch, tx)))
                 }
                 _ => {
                     if rollback_checked(
@@ -536,17 +847,30 @@ fn fast_forward_inner(
                         &branch,
                         base,
                         sha,
+                        p.tx.as_deref(),
                         "undone (leader_dirty)",
                     )
                     .is_ok()
                     {
                         let _ = pending_io::clear(rdir);
+                    } else {
+                        let _ = pending_io::write_atomic(
+                            rdir,
+                            &pending_io::PendingLeaderFf {
+                                schema: 1,
+                                branch: branch.clone(),
+                                base: base.to_owned(),
+                                sha: sha.to_owned(),
+                                tx: p.tx.clone(),
+                                must_rollback: true,
+                            },
+                        );
                     }
                     (Outcome::Skipped(LeaderDirty), None)
                 }
             };
         }
-        return if tree_at_sha(ctl, leader, base, sha) {
+        return if tree_at(ctl, leader, base, sha) {
             (Outcome::FastForwarded, None)
         } else {
             (Outcome::Skipped(LeaderMoved), None)
@@ -595,152 +919,184 @@ fn fast_forward_inner(
     if !leader_follows(ctl, leader, base, sha) {
         return (Outcome::Skipped(LeaderDirty), None);
     }
-    // Durable pending marker BEFORE mutating leader HEAD (`#51` B1).
+    // Durable pending marker with unique tx id BEFORE mutating leader HEAD (`#51` B1, `#83` B3).
+    let tx = pending_io::new_tx_id();
+    let pending_marker = pending_io::PendingLeaderFf {
+        schema: 1,
+        branch: branch.clone(),
+        base: base.to_owned(),
+        sha: sha.to_owned(),
+        tx: Some(tx.clone()),
+        must_rollback: false,
+    };
     if let Some(rdir) = run_dir
-        && pending_io::write_atomic(
-            rdir,
-            &pending_io::PendingLeaderFf {
-                schema: 1,
-                branch: branch.clone(),
-                base: base.to_owned(),
-                sha: sha.to_owned(),
-            },
-        )
-        .is_err()
+        && pending_io::write_atomic(rdir, &pending_marker).is_err()
     {
         return (Outcome::ControlUnavailable, None);
     }
-    // (5) the CAS.
-    let message = format!("agent-flow: leader_ff {run}");
+    // (5) the CAS with explicit tx proof in reflog (`#83` B3).
+    let message = expected_ff_reflog_msg(run, Some(&tx));
     if ctl
-        .mutate(leader, &["update-ref", "-m", &message, &branch, sha, base])
+        .mutate(
+            leader,
+            &[
+                "-c",
+                "core.logAllRefUpdates=always",
+                "update-ref",
+                "-m",
+                &message,
+                &branch,
+                sha,
+                base,
+            ],
+        )
         .is_err()
     {
-        if let Some(rdir) = run_dir {
-            let _ = pending_io::clear(rdir);
-        }
-        return (Outcome::Skipped(CasLost), None);
-    }
-    // (6) the index and working tree follow; git refuses to touch user bytes.
-    match ctl.run(leader, Mode::Mutate, &["read-tree", "-m", "-u", base, sha]) {
-        Ok((0, _, _)) => (Outcome::FastForwarded, Some(branch)),
-        _ => {
-            let back = format!("agent-flow: leader_ff {run} undone (leader_dirty)");
-            let back_res = ctl.mutate(leader, &["update-ref", "-m", &back, &branch, base, sha]);
-            let ref_reverted = back_res.is_ok()
-                || ctl.commit_of(leader, &branch).ok().flatten().as_deref() == Some(base);
-            if let Some(rdir) = run_dir
-                && ref_reverted
-                && !tree_at_sha(ctl, leader, base, sha)
-            {
-                let _ = pending_io::clear(rdir);
+        // Re-inspect before touching leader_ff.pending: if outcome is ambiguous, preserve marker.
+        let cur_after = ctl.commit_of(leader, &branch);
+        let proof = branch_reflog_proves_ff(ctl, leader, &branch, run, sha, Some(&tx), true);
+        match (cur_after, proof) {
+            (Ok(Some(ref c)), TxProof::Proven) if c == sha => {
+                return finish_forward_tree_after_cas(ctl, leader, run_dir, run, &pending_marker);
             }
-            (Outcome::Skipped(LeaderDirty), None)
+            (Ok(Some(ref c)), TxProof::NotOurs) if c != sha => {
+                if let Some(rdir) = run_dir {
+                    let _ = pending_io::clear(rdir);
+                }
+                return (Outcome::Skipped(CasLost), None);
+            }
+            _ => {
+                return (Outcome::ControlUnavailable, None);
+            }
         }
+    }
+    finish_forward_tree_after_cas(ctl, leader, run_dir, run, &pending_marker)
+}
+
+fn raw_path_from_bytes(bytes: &[u8]) -> Option<&Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(Path::new(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(Path::new)
     }
 }
 
-/// Whether the leader's index and working tree can follow `base..sha`
-/// without touching user bytes: every changed path holds the base content
-/// (index and working tree) and every added path is absent.
-fn leader_follows(ctl: &Ctl, leader: &Path, base: &str, sha: &str) -> bool {
-    let Ok(out) = ctl.observe(
-        leader,
-        &[
-            "diff",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            base,
-            sha,
-            "--",
-        ],
-    ) else {
-        return false;
-    };
-    let fields: Vec<&[u8]> = out.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
-    let mut changed: Vec<String> = Vec::new();
-    for pair in fields.chunks(2) {
-        let [status, path] = pair else {
-            return false;
-        };
-        let path = String::from_utf8_lossy(path).into_owned();
-        if status.first() == Some(&b'A') {
-            if std::fs::symlink_metadata(leader.join(&path)).is_ok() {
-                return false;
-            }
-        } else {
-            changed.push(path);
-        }
-    }
-    if changed.is_empty() {
+fn path_or_ancestor_collision(leader: &Path, rel: &Path) -> bool {
+    if !matches!(
+        std::fs::symlink_metadata(leader.join(rel)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
         return true;
     }
-    let mut worktree = vec!["diff", "--quiet", "--no-ext-diff", base, "--"];
-    let mut index = vec!["diff", "--cached", "--quiet", "--no-ext-diff", base, "--"];
-    for path in &changed {
-        worktree.push(path);
-        index.push(path);
+    for anc in rel.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(leader.join(anc)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+            _ => return true,
+        }
     }
-    matches!(ctl.run(leader, Mode::Observe, &worktree), Ok((0, _, _)))
-        && matches!(ctl.run(leader, Mode::Observe, &index), Ok((0, _, _)))
+    false
 }
 
-fn tree_at_sha(ctl: &Ctl, leader: &Path, base: &str, sha: &str) -> bool {
-    let Ok(out) = ctl.observe(
+fn diff_name_status_z(ctl: &Ctl, leader: &Path, other: &str, expected: &str) -> Option<Vec<u8>> {
+    ctl.observe(
         leader,
         &[
             "diff",
             "--no-renames",
             "--name-status",
             "-z",
-            base,
-            sha,
+            other,
+            expected,
             "--",
         ],
-    ) else {
+    )
+    .ok()
+}
+
+fn run_diff_quiet(ctl: &Ctl, leader: &Path, cached: bool, tree: &str, paths: &[&OsStr]) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    let mut args: Vec<&OsStr> = Vec::with_capacity(paths.len() + 6);
+    args.push(OsStr::new("diff"));
+    if cached {
+        args.push(OsStr::new("--cached"));
+    }
+    args.push(OsStr::new("--quiet"));
+    args.push(OsStr::new("--no-ext-diff"));
+    args.push(OsStr::new(tree));
+    args.push(OsStr::new("--"));
+    args.extend_from_slice(paths);
+    matches!(ctl.run_os(leader, Mode::Observe, &args), Ok((0, _, _)))
+}
+
+/// Whether the leader's index and working tree can follow `from..to`
+/// without touching user bytes: every changed path holds `from`'s content
+/// (index and working tree) and every added path is absent on disk and index.
+fn leader_follows(ctl: &Ctl, leader: &Path, from: &str, to: &str) -> bool {
+    let Some(out) = diff_name_status_z(ctl, leader, from, to) else {
         return false;
     };
     let fields: Vec<&[u8]> = out.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
-    let mut work_paths: Vec<String> = Vec::new();
-    let mut idx_paths: Vec<String> = Vec::new();
+    let mut changed: Vec<&OsStr> = Vec::new();
+    let mut index_only: Vec<&OsStr> = Vec::new();
     for pair in fields.chunks(2) {
-        let [status, path] = pair else {
+        let [status, path_bytes] = pair else {
             return false;
         };
-        let path = String::from_utf8_lossy(path).into_owned();
-        if status.first() == Some(&b'D') {
-            if !matches!(
-                std::fs::symlink_metadata(leader.join(&path)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            ) {
+        let Some(rel) = raw_path_from_bytes(path_bytes) else {
+            return false;
+        };
+        if status.first() == Some(&b'A') {
+            if path_or_ancestor_collision(leader, rel) {
                 return false;
             }
-            idx_paths.push(path);
+            index_only.push(rel.as_os_str());
         } else {
-            work_paths.push(path.clone());
-            idx_paths.push(path);
+            changed.push(rel.as_os_str());
+            index_only.push(rel.as_os_str());
         }
     }
-    if !work_paths.is_empty() {
-        let mut wt = vec!["diff", "--quiet", "--no-ext-diff", sha, "--"];
-        for p in &work_paths {
-            wt.push(p);
-        }
-        if !matches!(ctl.run(leader, Mode::Observe, &wt), Ok((0, _, _))) {
+    run_diff_quiet(ctl, leader, false, from, &changed)
+        && run_diff_quiet(ctl, leader, true, from, &index_only)
+}
+
+/// Whether the leader's index and working tree already match `expected` on all
+/// paths changed in `other..expected`.
+fn tree_at(ctl: &Ctl, leader: &Path, other: &str, expected: &str) -> bool {
+    let Some(out) = diff_name_status_z(ctl, leader, other, expected) else {
+        return false;
+    };
+    let fields: Vec<&[u8]> = out.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
+    let mut work_paths: Vec<&OsStr> = Vec::new();
+    let mut idx_paths: Vec<&OsStr> = Vec::new();
+    for pair in fields.chunks(2) {
+        let [status, path_bytes] = pair else {
             return false;
-        }
-    }
-    if !idx_paths.is_empty() {
-        let mut ix = vec!["diff", "--cached", "--quiet", "--no-ext-diff", sha, "--"];
-        for p in &idx_paths {
-            ix.push(p);
-        }
-        if !matches!(ctl.run(leader, Mode::Observe, &ix), Ok((0, _, _))) {
+        };
+        let Some(rel) = raw_path_from_bytes(path_bytes) else {
             return false;
+        };
+        if status.first() == Some(&b'D') {
+            if path_or_ancestor_collision(leader, rel) {
+                return false;
+            }
+            idx_paths.push(rel.as_os_str());
+        } else {
+            work_paths.push(rel.as_os_str());
+            idx_paths.push(rel.as_os_str());
         }
     }
-    true
+    run_diff_quiet(ctl, leader, false, expected, &work_paths)
+        && run_diff_quiet(ctl, leader, true, expected, &idx_paths)
 }
 
 #[cfg(test)]
@@ -874,8 +1230,22 @@ mod tests {
 ",
         )
         .unwrap();
-        let err =
-            rollback_checked(&ctl, &dir, "r", "refs/heads/main", &base, &sha, "test").unwrap_err();
+        let pending_tx =
+            match pending_io::read_state(&pending_io::open_run_dir_nofollow(&run_dir).unwrap()) {
+                pending_io::ReadPending::Valid(p) => p.tx,
+                other => panic!("expected valid pending, got {other:?}"),
+            };
+        let err = rollback_checked(
+            &ctl,
+            &dir,
+            "r",
+            "refs/heads/main",
+            &base,
+            &sha,
+            pending_tx.as_deref(),
+            "test",
+        )
+        .unwrap_err();
         assert!(err.contains("does not match pending branch"), "{err}");
         assert_eq!(git(&dir, &["rev-parse", "main"]), sha);
         assert_eq!(
@@ -899,9 +1269,21 @@ mod tests {
 ",
         )
         .unwrap();
-        let err2 =
-            rollback_checked(&ctl, &dir, "r", "refs/heads/main", &base, &sha, "test").unwrap_err();
-        assert!(err2.contains("read-tree failed"), "{err2}");
+        let err2 = rollback_checked(
+            &ctl,
+            &dir,
+            "r",
+            "refs/heads/main",
+            &base,
+            &sha,
+            pending_tx.as_deref(),
+            "test",
+        )
+        .unwrap_err();
+        assert!(
+            err2.contains("conflicts") || err2.contains("read-tree"),
+            "{err2}"
+        );
         assert_eq!(git(&dir, &["rev-parse", "main"]), sha);
         assert_eq!(
             std::fs::read_to_string(dir.join("added.txt")).unwrap(),
@@ -928,6 +1310,166 @@ mod tests {
         assert_eq!(out2, Outcome::Skipped(LeaderFfSkipReason::LeaderMoved));
         assert!(undo2.is_none());
         assert_eq!(git(&dir, &["rev-parse", "main"]), sha);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_preserves_ignored_file_at_ff_deleted_path() {
+        let dir = std::env::temp_dir().join(format!("af-leader-ff-ign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join(".gitignore"), "del.txt\n").unwrap();
+        std::fs::write(dir.join("del.txt"), "base-tracked\n").unwrap();
+        git(&dir, &["add", "-f", ".gitignore", "del.txt"]);
+        git(&dir, &["commit", "-q", "-m", "base"]);
+        let base = git(&dir, &["rev-parse", "HEAD"]);
+        git(&dir, &["checkout", "-q", "-b", "int-r"]);
+        git(&dir, &["rm", "-q", "del.txt"]);
+        git(&dir, &["commit", "-q", "-m", "delete del.txt"]);
+        let sha = git(&dir, &["rev-parse", "HEAD"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        let ctl = Ctl {
+            path: PathBuf::from("/usr/bin/git"),
+            gitconfig: dir.join("no-gitconfig"),
+        };
+        let run_dir = dir.join(".agent-flow/runs/r");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let (out, undo) =
+            fast_forward_reversible(ctl.clone(), dir.clone(), Some(&run_dir), "r", &base, &sha);
+        assert_eq!(out, Outcome::FastForwarded);
+        assert!(!dir.join("del.txt").exists());
+
+        // User recreates `del.txt` as an ignored file after FF deleted the tracked file (`#83` B2).
+        std::fs::write(dir.join("del.txt"), "user-ignored-bytes\n").unwrap();
+        let err = undo.unwrap().rollback("r").unwrap_err();
+        assert!(
+            err.contains("conflicts") || err.contains("ignored"),
+            "{err}"
+        );
+        assert_eq!(git(&dir, &["rev-parse", "main"]), sha);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("del.txt")).unwrap(),
+            "user-ignored-bytes\n"
+        );
+        assert!(has_pending_in_run_dir(&run_dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_does_not_revert_external_ff_matching_pre_cas_marker() {
+        let (dir, ctl, base, sha) = repo("ext-ff");
+        let common = dir.join(".git");
+        let run_dir = common.join("agent-flow/runs/r");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        // Simulate crash right after writing marker (pre-CAS): ref is still at `base`, no tx in reflog.
+        pending_io::write_atomic(
+            &run_dir,
+            &pending_io::PendingLeaderFf {
+                schema: 1,
+                branch: "refs/heads/main".to_owned(),
+                base: base.clone(),
+                sha: sha.clone(),
+                tx: Some("pre-cas-tx-id".to_owned()),
+                must_rollback: false,
+            },
+        )
+        .unwrap();
+        // External user fast-forwards `main` to `sha`.
+        git(&dir, &["merge", "--ff-only", "int-r"]);
+        assert_eq!(git(&dir, &["rev-parse", "main"]), sha);
+
+        // `now == sha` in forward path must NOT treat external FF as ours.
+        let (out, undo) =
+            fast_forward_reversible(ctl.clone(), dir.clone(), Some(&run_dir), "r", &base, &sha);
+        assert_eq!(out, Outcome::Skipped(LeaderFfSkipReason::LeaderMoved));
+        assert!(undo.is_none());
+
+        // Rollback recovery must detect ExternalFastForward and NEVER revert user's `main`!
+        let outcome = rollback_checked(
+            &ctl,
+            &dir,
+            "r",
+            "refs/heads/main",
+            &base,
+            &sha,
+            Some("pre-cas-tx-id"),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(outcome, RollbackOutcome::ExternalFastForward);
+        assert_eq!(git(&dir, &["rev-parse", "main"]), sha);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("added.txt")).unwrap(),
+            "x\n"
+        );
+        // Full reconcile clears stale pre-CAS marker so aborted run converges cleanly.
+        reconcile_pending_with_ctl(&common, "r", false, None, Some((&ctl, &dir))).unwrap();
+        assert!(!has_pending_in_run_dir(&run_dir).unwrap());
+        assert_eq!(git(&dir, &["rev-parse", "main"]), sha);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_marker_quarantined_and_tight_headroom_preserves_marker() {
+        let (dir, ctl, base, sha) = repo("quarantine-headroom");
+        let common = dir.join(".git");
+        let run_dir = common.join("agent-flow/runs/r");
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        // 1. Corrupt JSON marker is quarantined on reconcile and clears convergence blocker (`#85` M4).
+        std::fs::write(run_dir.join(pending_io::PENDING_FILE), "{not valid json\n").unwrap();
+        reconcile_pending_for_run(&common, "r", false).unwrap();
+        assert!(!has_pending_in_run_dir(&run_dir).unwrap());
+        let quarantined: Vec<_> = std::fs::read_dir(&run_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("leader_ff.pending.corrupt-"))
+            .collect();
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+
+        // 2. Pre-CAS crash + unrelated user edits on `base` preserves user edits and clears (`#85` m4).
+        std::fs::write(dir.join("a.txt"), "user-edit-on-base\n").unwrap();
+        pending_io::write_atomic(
+            &run_dir,
+            &pending_io::PendingLeaderFf {
+                schema: 1,
+                branch: "refs/heads/main".to_owned(),
+                base: base.clone(),
+                sha: sha.clone(),
+                tx: Some("never-executed-tx".to_owned()),
+                must_rollback: false,
+            },
+        )
+        .unwrap();
+        reconcile_pending_with_ctl(&common, "r", false, None, Some((&ctl, &dir))).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "user-edit-on-base\n"
+        );
+        assert!(!has_pending_in_run_dir(&run_dir).unwrap());
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+
+        // 3. Tight deadline (<2s headroom) refuses mutating rollback & keeps marker without leaving index.lock (`#85` B1).
+        let (out, undo) =
+            fast_forward_reversible(ctl.clone(), dir.clone(), Some(&run_dir), "r", &base, &sha);
+        assert_eq!(out, Outcome::FastForwarded);
+        drop(undo);
+        let tight = Instant::now() + Duration::from_millis(50);
+        let err = reconcile_pending_with_ctl(&common, "r", false, Some(tight), Some((&ctl, &dir)))
+            .unwrap_err();
+        assert!(
+            err.contains("headroom") || err.contains("deadline"),
+            "{err}"
+        );
+        assert!(has_pending_in_run_dir(&run_dir).unwrap());
+        assert!(!dir.join(".git/index.lock").exists());
+        assert_eq!(git(&dir, &["rev-parse", "main"]), sha);
+        // With adequate budget, rollback succeeds cleanly.
+        reconcile_pending_with_ctl(&common, "r", false, None, Some((&ctl, &dir))).unwrap();
+        assert_eq!(git(&dir, &["rev-parse", "main"]), base);
+        assert!(!has_pending_in_run_dir(&run_dir).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -375,18 +375,38 @@ mod imp {
         }
     }
 
-    pub fn try_lock_deadline_from(raw: Option<&str>, default: u64) -> Result<u64, String> {
+    pub fn try_lock_deadline_pair_from(
+        raw: Option<&str>,
+        default: u64,
+    ) -> Result<(u64, u64), String> {
         let Some(text) = raw.filter(|v| !v.is_empty()) else {
-            return Ok(default);
+            return Ok((default, default));
         };
-        let parsed = text
-            .trim()
-            .parse::<u64>()
-            .map_err(|e| format!("invalid AF_TEST_LOCK_DEADLINE_S={text:?}: {e}"))?;
-        if parsed == 0 {
-            return Err("invalid AF_TEST_LOCK_DEADLINE_S: must be >= 1".to_owned());
+        let parts: Vec<&str> = text.trim().split(',').collect();
+        let parse_pos = |s: &str| -> Result<u64, String> {
+            let v = s
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("invalid AF_TEST_LOCK_DEADLINE_S={text:?}: {e}"))?;
+            if v == 0 {
+                return Err("invalid AF_TEST_LOCK_DEADLINE_S: must be >= 1".to_owned());
+            }
+            Ok(v.min(default))
+        };
+        match parts.as_slice() {
+            [only] => {
+                let v = parse_pos(only)?;
+                Ok((v, v))
+            }
+            [wait_s, owner_s] => Ok((parse_pos(wait_s)?, parse_pos(owner_s)?)),
+            _ => Err(format!(
+                "invalid AF_TEST_LOCK_DEADLINE_S={text:?}: expected <secs> or <wait_s>,<owner_ttl_s>"
+            )),
         }
-        Ok(parsed.min(default))
+    }
+
+    pub fn try_lock_deadline_from(raw: Option<&str>, default: u64) -> Result<u64, String> {
+        Ok(try_lock_deadline_pair_from(raw, default)?.0)
     }
 
     pub fn lock_deadline_secs(default: u64) -> u64 {
@@ -399,6 +419,23 @@ mod imp {
         };
         match try_lock_deadline_from(raw.as_deref(), default) {
             Ok(v) => v,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    pub fn owner_ttl_secs(default: u64) -> u64 {
+        let raw = match env_utf8("AF_TEST_LOCK_DEADLINE_S") {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
+            }
+        };
+        match try_lock_deadline_pair_from(raw.as_deref(), default) {
+            Ok((_, owner)) => owner,
             Err(e) => {
                 eprintln!("af: {e}");
                 std::process::exit(1);
@@ -481,6 +518,11 @@ mod imp {
     }
 
     #[inline]
+    pub fn owner_ttl_secs(default: u64) -> u64 {
+        default
+    }
+
+    #[inline]
     pub fn lock_deadline(default: Duration) -> Duration {
         default
     }
@@ -555,6 +597,12 @@ pub fn uuidv7() -> io::Result<String> {
 #[allow(dead_code)]
 pub fn lock_deadline_secs(default: u64) -> u64 {
     imp::lock_deadline_secs(default)
+}
+
+/// Shortens 60s `.owner` stale TTL via `AF_TEST_LOCK_DEADLINE_S` (`<s_secs>` or `<wait>,<ttl>`) under `test-seams`.
+#[allow(dead_code)]
+pub fn owner_ttl_secs(default: u64) -> u64 {
+    imp::owner_ttl_secs(default)
 }
 
 /// Shortens a `Duration` lock deadline via `AF_TEST_LOCK_DEADLINE_S` under `test-seams`.
@@ -667,6 +715,12 @@ mod tests {
         assert_eq!(imp::try_lock_deadline_from(Some("120"), 60), Ok(60));
         assert!(imp::try_lock_deadline_from(Some("0"), 60).is_err());
         assert!(imp::try_lock_deadline_from(Some("abc"), 60).is_err());
+        assert_eq!(
+            imp::try_lock_deadline_pair_from(Some("2,10"), 60),
+            Ok((2, 10))
+        );
+        assert!(imp::try_lock_deadline_pair_from(Some("2,0"), 60).is_err());
+        assert!(imp::try_lock_deadline_pair_from(Some("2,3,4"), 60).is_err());
 
         let dir = std::env::temp_dir().join(format!("af-seams-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

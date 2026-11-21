@@ -814,18 +814,25 @@ pub fn close_until(
         }
         Ok(())
     };
+    let action = if should_remove && closed.is_ok() {
+        "start_journal_closed"
+    } else {
+        "start_journal_kept"
+    };
     let mut body = json!({
         "run": run,
-        "action": "start_journal_closed",
+        "action": action,
         "committed": done.committed,
         "undone": done.undone,
         "left": done.left,
         "damaged": damaged,
         "appended": [],
     });
-    if !should_remove {
+    if !should_remove && timed_out {
         body["error"] =
             json!("the journal was kept on disk because cleanup did not finish within budget");
+    } else if !should_remove {
+        body["error"] = json!("the journal was kept on disk because rollback left work incomplete");
     } else if let Err(e) = closed {
         body["error"] = json!(format!("the journal could not be removed: {e}"));
     }
@@ -1001,7 +1008,16 @@ mod tests {
             path(&common, run).is_file(),
             "journal MUST stay on disk on expired deadline: {body}"
         );
+        assert_eq!(
+            body["action"].as_str(),
+            Some("start_journal_kept"),
+            "{body}"
+        );
         assert!(!body["left"].as_array().unwrap().is_empty(), "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("within budget"),
+            "{body}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

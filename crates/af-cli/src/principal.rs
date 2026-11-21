@@ -58,6 +58,15 @@ pub enum ScopeClass {
     Error,
 }
 
+/// Verified owning scope identity of the calling process (`#83` B4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallerScope {
+    Outside,
+    Run(String),
+    Start(String),
+    UnownedOrError,
+}
+
 fn set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
@@ -78,25 +87,34 @@ fn session_host() -> Option<af_host::Host> {
 ///    targeting a run pinned to root B (or clearing `AGENT_FLOW_STATE_ROOT`)
 ///    cannot escape in-scope classification (CONTRACTS.md §5.3(1)).
 pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
+    inspect_scope(common, run).0
+}
+
+/// Return both scope class and verified owning run/start identity from kernel cgroups (`#83` B4).
+pub fn caller_scope(common: Option<&Path>, run: Option<&str>) -> CallerScope {
+    inspect_scope(common, run).1
+}
+
+fn inspect_scope(common: Option<&Path>, run: Option<&str>) -> (ScopeClass, CallerScope) {
     // Always verify `/proc/self/cgroup` is readable on Linux so 0 opened roots
     // cannot mask a kernel/procfs read failure (#129 M9). Never cache across calls
     // because K4/K7 migrate processes into `control-*`/`start-*` scopes mid-process (#130 #4).
     #[cfg(target_os = "linux")]
     if std::fs::read_to_string("/proc/self/cgroup").is_err() {
-        return ScopeClass::Error;
+        return (ScopeClass::Error, CallerScope::UnownedOrError);
     }
 
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut saw_error = false;
     let mut check_root =
-        |root: af_sandbox::cgroup::Root, saw_err: &mut bool| -> Option<ScopeClass> {
+        |root: af_sandbox::cgroup::Root, saw_err: &mut bool| -> Option<(ScopeClass, CallerScope)> {
             if !seen_paths.insert(root.path().to_path_buf()) {
                 return None;
             }
             match af_sandbox::cgroup::self_scope_rel(&root) {
                 Ok(Some(rel)) => {
-                    let cls = classify_relative_cgroup(&rel);
-                    (!matches!(cls, ScopeClass::Outside)).then_some(cls)
+                    let inspected = classify_relative_cgroup_with_owner(&rel);
+                    (!matches!(inspected.0, ScopeClass::Outside)).then_some(inspected)
                 }
                 Ok(None) => None,
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
@@ -114,8 +132,8 @@ pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
         let run_dir = common.join("agent-flow").join("runs").join(run);
         match af_sandbox::cgroup::Root::from_run(&run_dir) {
             Ok(Some(r)) => {
-                if let Some(cls) = check_root(r, &mut saw_error) {
-                    return cls;
+                if let Some(res) = check_root(r, &mut saw_error) {
+                    return res;
                 }
             }
             Ok(None) => {}
@@ -133,8 +151,8 @@ pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
     if let Ok(state) = af_install::state_root::state_root(&env) {
         match af_sandbox::cgroup::Root::from_template(&state) {
             Ok(Some(r)) => {
-                if let Some(cls) = check_root(r, &mut saw_error) {
-                    return cls;
+                if let Some(res) = check_root(r, &mut saw_error) {
+                    return res;
                 }
             }
             Ok(None) => {}
@@ -164,45 +182,58 @@ pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
                     continue;
                 }
                 if let Ok(Some(r)) = af_sandbox::cgroup::Root::from_run(&entry.path())
-                    && let Some(cls) = check_root(r, &mut saw_error)
+                    && let Some(res) = check_root(r, &mut saw_error)
                 {
-                    return cls;
+                    return res;
                 }
             }
         }
     }
 
     if saw_error {
-        ScopeClass::Error
+        (ScopeClass::Error, CallerScope::UnownedOrError)
     } else {
-        ScopeClass::Outside
+        (ScopeClass::Outside, CallerScope::Outside)
     }
 }
 
-fn classify_relative_cgroup(rel: &str) -> ScopeClass {
+fn classify_relative_cgroup_with_owner(rel: &str) -> (ScopeClass, CallerScope) {
     let trimmed = rel.trim_start_matches('/');
     let mut parts = trimmed.split('/');
     let Some(first) = parts.next() else {
-        return ScopeClass::Outside;
+        return (ScopeClass::Outside, CallerScope::Outside);
     };
-    if first.starts_with("run-") {
-        if let Some(leaf) = parts.next() {
-            if leaf.starts_with("worker-") || leaf.starts_with("task-") {
-                return ScopeClass::WorkerLeaf;
+    if let Some(caller_run) = first.strip_prefix("run-") {
+        let cls = match parts.next() {
+            Some(leaf) if leaf.starts_with("worker-") || leaf.starts_with("task-") => {
+                ScopeClass::WorkerLeaf
             }
-            if !leaf.is_empty() {
-                return ScopeClass::ControlOrTaskLeaf;
-            }
-        }
-        return ScopeClass::ControlOrTaskLeaf;
+            _ => ScopeClass::ControlOrTaskLeaf,
+        };
+        let owner = if caller_run.is_empty() {
+            CallerScope::UnownedOrError
+        } else {
+            CallerScope::Run(caller_run.to_owned())
+        };
+        return (cls, owner);
     }
     if first.starts_with("role-") {
-        return ScopeClass::RoleScope;
+        return (ScopeClass::RoleScope, CallerScope::UnownedOrError);
     }
-    if first.starts_with("start-") {
-        return ScopeClass::StartScope;
+    if let Some(start_id) = first.strip_prefix("start-") {
+        let owner = if start_id.is_empty() {
+            CallerScope::UnownedOrError
+        } else {
+            CallerScope::Start(start_id.to_owned())
+        };
+        return (ScopeClass::StartScope, owner);
     }
-    ScopeClass::Outside
+    (ScopeClass::Outside, CallerScope::Outside)
+}
+
+#[cfg(test)]
+fn classify_relative_cgroup(rel: &str) -> ScopeClass {
+    classify_relative_cgroup_with_owner(rel).0
 }
 
 /// Whether the calling process is inside ANY af scope (`run-*/...`, `role-*`,
@@ -341,6 +372,22 @@ mod tests {
         );
         assert_eq!(classify_relative_cgroup("other"), ScopeClass::Outside);
         assert_eq!(classify_relative_cgroup(""), ScopeClass::Outside);
+        assert_eq!(
+            classify_relative_cgroup_with_owner("run-abc/worker-1").1,
+            CallerScope::Run("abc".to_owned())
+        );
+        assert_eq!(
+            classify_relative_cgroup_with_owner("start-req1").1,
+            CallerScope::Start("req1".to_owned())
+        );
+        assert_eq!(
+            classify_relative_cgroup_with_owner("role-pm-1").1,
+            CallerScope::UnownedOrError
+        );
+        assert_eq!(
+            classify_relative_cgroup_with_owner("run-").1,
+            CallerScope::UnownedOrError
+        );
     }
 
     #[test]

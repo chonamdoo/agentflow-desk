@@ -666,25 +666,33 @@ impl FlockSigGuard {
     fn acquire() -> Option<Self> {
         let min = libc::SIGRTMIN();
         let max = libc::SIGRTMAX();
-        let candidate = if min > 0 && min + 4 <= max {
-            min + 4
-        } else {
-            libc::SIGURG
-        };
+        let mut candidates = [0; 3];
+        let mut n_cand = 0usize;
+        if min > 0 && min + 4 <= max {
+            candidates[n_cand] = min + 4;
+            n_cand += 1;
+        }
+        if min > 0 && min + 5 <= max {
+            candidates[n_cand] = min + 5;
+            n_cand += 1;
+        }
+        candidates[n_cand] = libc::SIGURG;
+        n_cand += 1;
+
+        let our_handler = on_flock_intr as extern "C" fn(libc::c_int) as libc::sighandler_t;
         let mut guard = FLOCK_SIG_STATE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_mut() {
             Some(state) if state.active > 0 => {
-                // Ensure no external handler overwrite leaves SA_RESTART enabled while active.
-                // SAFETY: `state.sig` is installed with our async-signal-safe no-op handler.
+                // Verify our handler is still active; never overwrite an external handler (#83 m2).
+                // SAFETY: querying current sigaction with `ptr::null()` has no side effects.
                 unsafe {
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction =
-                        on_flock_intr as extern "C" fn(libc::c_int) as libc::sighandler_t;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    action.sa_flags = 0;
-                    if libc::sigaction(state.sig, &action, std::ptr::null_mut()) != 0 {
+                    let mut cur: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(state.sig, std::ptr::null(), &mut cur) != 0
+                        || cur.sa_sigaction != our_handler
+                        || (cur.sa_flags & libc::SA_RESTART) != 0
+                    {
                         return None;
                     }
                 }
@@ -692,26 +700,38 @@ impl FlockSigGuard {
                 Some(Self { sig: state.sig })
             }
             _ => {
-                // SAFETY: Empty mask, async-signal-safe no-op handler, and zero `sa_flags`
-                // (explicitly no `SA_RESTART`) so a blocking `flock(LOCK_EX)` returns `EINTR`;
-                // previous disposition is saved in `prev` and restored on last Drop.
-                unsafe {
-                    let mut prev: libc::sigaction = std::mem::zeroed();
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction =
-                        on_flock_intr as extern "C" fn(libc::c_int) as libc::sighandler_t;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    action.sa_flags = 0;
-                    if libc::sigaction(candidate, &action, &mut prev) != 0 {
-                        return None;
+                // Only claim a signal currently using `SIG_DFL` so non-default handlers are never
+                // clobbered (#83 m2). Save `prev` and restore on last Drop.
+                for &cand in &candidates[..n_cand] {
+                    unsafe {
+                        let mut cur: libc::sigaction = std::mem::zeroed();
+                        if libc::sigaction(cand, std::ptr::null(), &mut cur) != 0 {
+                            continue;
+                        }
+                        if cur.sa_sigaction != libc::SIG_DFL {
+                            continue;
+                        }
+                        let mut prev: libc::sigaction = std::mem::zeroed();
+                        let mut action: libc::sigaction = std::mem::zeroed();
+                        action.sa_sigaction = our_handler;
+                        libc::sigemptyset(&mut action.sa_mask);
+                        action.sa_flags = 0;
+                        if libc::sigaction(cand, &action, &mut prev) != 0 {
+                            continue;
+                        }
+                        if prev.sa_sigaction != libc::SIG_DFL {
+                            let _ = libc::sigaction(cand, &prev, std::ptr::null_mut());
+                            continue;
+                        }
+                        *guard = Some(FlockSigState {
+                            active: 1,
+                            sig: cand,
+                            prev,
+                        });
+                        return Some(Self { sig: cand });
                     }
-                    *guard = Some(FlockSigState {
-                        active: 1,
-                        sig: candidate,
-                        prev,
-                    });
-                    Some(Self { sig: candidate })
                 }
+                None
             }
         }
     }
@@ -745,15 +765,17 @@ struct SigMaskGuard {
 
 #[cfg(target_os = "linux")]
 impl SigMaskGuard {
-    fn unblock(sig: libc::c_int) -> Self {
-        // SAFETY: Stack-allocated `sigset_t`; restores `prev` in `Drop`.
+    fn unblock(sig: libc::c_int) -> Option<Self> {
+        // SAFETY: Stack-allocated `sigset_t`; restores `prev` in `Drop` when unblock succeeds.
         unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
             let mut prev: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut set);
             libc::sigaddset(&mut set, sig);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, &mut prev);
-            Self { prev }
+            if libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, &mut prev) != 0 {
+                return None;
+            }
+            Some(Self { prev })
         }
     }
 }
@@ -787,10 +809,11 @@ pub fn flock_exclusive_slice(file: &std::fs::File, slice: std::time::Duration) -
     }
     let deadline = std::time::Instant::now() + slice;
     #[cfg(target_os = "linux")]
-    if let Some(sig_guard) = FlockSigGuard::acquire() {
+    if let Some(sig_guard) = FlockSigGuard::acquire()
+        && let Some(mask_guard) = SigMaskGuard::unblock(sig_guard.sig)
+    {
         use std::os::fd::AsRawFd;
         let sig = sig_guard.sig;
-        let mask_guard = SigMaskGuard::unblock(sig);
         // SAFETY: `pthread_self()` handle stays valid until the watchdog thread is joined below.
         let tid = unsafe { libc::pthread_self() as usize };
         let state = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -3354,5 +3377,49 @@ mod tests {
         quiet.drain(7);
         assert_eq!(quiet.kept, b"short");
         assert!(!quiet.truncated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn flock_exclusive_slice_restores_signal_disposition_on_concurrent_contend() {
+        let dir = std::env::temp_dir().join(format!("af-flock-sig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let threads: Vec<_> = (0..3)
+            .map(|_| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    let f = std::fs::File::open(&p).unwrap();
+                    assert!(
+                        !flock_exclusive_slice(&f, std::time::Duration::from_millis(60)).unwrap()
+                    );
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let min = libc::SIGRTMIN();
+        let cand = if min > 0 && min + 4 <= libc::SIGRTMAX() {
+            min + 4
+        } else {
+            libc::SIGURG
+        };
+        unsafe {
+            let mut cur: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(cand, std::ptr::null(), &mut cur), 0);
+            assert_eq!(cur.sa_sigaction, libc::SIG_DFL);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

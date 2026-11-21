@@ -463,6 +463,7 @@ struct Writer<'a> {
     run: String,
     records: Vec<Record>,
     appended: Vec<u64>,
+    post_rename_pending: bool,
 }
 
 impl crate::interp::Ledger for Writer<'_> {
@@ -555,11 +556,17 @@ impl crate::interp::Ledger for Writer<'_> {
     }
 
     fn run_done_committed(&mut self) -> bool {
-        self.reload().is_ok()
-            && self
+        if self.post_rename_pending {
+            return true;
+        }
+        match self.reload() {
+            Ok(()) => self
                 .records
                 .iter()
-                .any(|r| matches!(r.payload, Payload::RunDone(_)))
+                .any(|r| matches!(r.payload, Payload::RunDone(_))),
+            // Fail closed on reload error so an already-published `run.done` can NEVER cause rollback (`#85` M1).
+            Err(_) => true,
+        }
     }
 }
 
@@ -594,10 +601,12 @@ impl Writer<'_> {
             ));
         }
         self.records = read.ledger.records;
+        self.post_rename_pending = false;
         Ok(())
     }
 
     fn push(&mut self, mut record: Map<String, Value>) -> Result<u64, (String, u8)> {
+        let is_done = record.get("type").and_then(Value::as_str) == Some("run.done");
         record.insert("run".into(), json!(self.run));
         let tail = self
             .records
@@ -611,7 +620,12 @@ impl Writer<'_> {
         ) {
             Ok(seq) => {
                 self.appended.push(seq);
-                self.reload()?;
+                if let Err(e) = self.reload() {
+                    if is_done {
+                        self.post_rename_pending = true;
+                    }
+                    return Err(e);
+                }
                 Ok(seq)
             }
             Err(AppendError::AbortedIntent) => {
@@ -639,6 +653,9 @@ impl Writer<'_> {
                 }
             }
             Err(AppendError::DurabilityPending(e)) => {
+                if is_done {
+                    self.post_rename_pending = true;
+                }
                 Err((format!("cannot sync ledger directory after append: {e}"), 1))
             }
         }
@@ -1525,6 +1542,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         run: run.clone(),
         records: Vec::new(),
         appended: Vec::new(),
+        post_rename_pending: false,
     };
     // CONTRACTS.md §6.5: if abort.intent is present under run.lock, never proceed.
     // Out-of-scope callers resolve scope strictly under lock and promote; in-scope refuse directly.
@@ -3537,6 +3555,13 @@ fn abort_replaced(
     if let crate::scope::RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
         let _ = sc.remove();
     }
+    // If prior intent publish left `intent_durability`, attempt dir fsync before archiving (`#83` M1).
+    if pending.iter().any(|p| p == "intent_durability")
+        && !crate::seams::disabled("intent_fsync")
+        && dir.fsync_dir().is_ok()
+    {
+        pending.retain(|p| p != "intent_durability");
+    }
     // Capture pinned `state_root` strictly BEFORE moving `path` into `archive/replaced/` (#152 M4).
     let pinned_state = crate::scope::read_pinned_state_root_strict(&w.common, run);
     let archive = w.common.join("agent-flow").join("archive").join("replaced");
@@ -3605,6 +3630,29 @@ fn abort_replaced(
     }
     if action == "replaced_archived" {
         body["archive"] = json!(target.to_string_lossy());
+        if let Ok(afd) = rustix::fs::open(
+            &archive,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) && rustix::fs::fsync(&afd).is_err()
+            && !pending.iter().any(|p| p == "stale_files")
+        {
+            pending.push("stale_files".to_owned());
+        }
+    }
+    if !pending.is_empty() {
+        let vals: Vec<Value> = pending.into_iter().map(Value::String).collect();
+        return accepted_pending_outcome(
+            &w.common,
+            run,
+            Some(action),
+            Some(&[]),
+            Some(released),
+            vals,
+            budget_dl,
+        );
     }
     Ok((line(&body), 0))
 }
@@ -3748,6 +3796,15 @@ pub fn abort_cmd_with_opts(
     cause: Option<&str>,
     deadline: Option<std::time::Instant>,
 ) -> Outcome {
+    abort_cmd_with_opts_with_owner(sel, cause, deadline, false)
+}
+
+pub(crate) fn abort_cmd_with_opts_with_owner(
+    sel: &Select,
+    cause: Option<&str>,
+    deadline: Option<std::time::Instant>,
+    allow_owned_start: bool,
+) -> Outcome {
     // Step 0 (CONTRACTS.md §6.4): ignore SIGPIPE & SIGHUP and establish single absolute
     // budget deadline BEFORE any run lookup, journal, or cleanup side effect (`#51` B2).
     af_sandbox::ignore_sigpipe_and_sighup();
@@ -3789,10 +3846,33 @@ pub fn abort_cmd_with_opts(
         _ => af_core::record::AbortCause::User,
     };
 
-    // CONTRACTS.md §3.5, §4.3, §5.3: check `is_in_scope` BEFORE any host recovery action
-    // (`abort_path_replaced`, `close_start_journal`, `claim::release`) so in-scope abort
-    // executes ONLY Step 2 (publishes `abort.intent`) and exits `4`.
-    if principal::is_in_scope(Some(&w.common), Some(&run)) {
+    // CONTRACTS.md §3.5, §4.3, §5.3, INV-8: check caller owning run via kernel cgroups BEFORE
+    // any host recovery or `abort.intent` publish (`#83` B4). Cross-run, role, unowned, or
+    // unresolvable scopes MUST refuse with exit 2 and ZERO writes.
+    let in_scope_owned = match principal::caller_scope(Some(&w.common), Some(&run)) {
+        principal::CallerScope::Outside => false,
+        principal::CallerScope::Run(caller_run) => {
+            if caller_run != run {
+                return Err((
+                    format!(
+                        "conflict_state: caller runs inside run {caller_run} scope and does not own run {run} — nothing was written"
+                    ),
+                    2,
+                ));
+            }
+            true
+        }
+        principal::CallerScope::Start(_) if allow_owned_start => true,
+        principal::CallerScope::Start(_) | principal::CallerScope::UnownedOrError => {
+            return Err((
+                format!(
+                    "conflict_state: caller scope does not own run {run} — nothing was written"
+                ),
+                2,
+            ));
+        }
+    };
+    if in_scope_owned {
         match RunDir::open(&w.common, &run) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -3876,7 +3956,18 @@ pub fn abort_cmd_with_opts(
         // run still writing finishes first; if it committed, the run is
         // aborted below like any other.
         if let Some(body) = close_start_journal(&w, &run, budget_dl)? {
-            return Ok((line(&body), 0));
+            if body["action"].as_str() == Some("start_journal_closed") {
+                return Ok((line(&body), 0));
+            }
+            return accepted_pending_outcome(
+                &w.common,
+                &run,
+                body["action"].as_str(),
+                Some(&[]),
+                None,
+                vec![json!("start_journal")],
+                budget_dl,
+            );
         }
     }
     let dir = match RunDir::open(&w.common, &run) {
@@ -4344,13 +4435,17 @@ pub fn abort_cmd_with_opts(
                     );
                 }
                 Err(AppendError::DurabilityPending(e)) => {
-                    drop(lock);
-                    return step5_fail_or_reconcile(
-                        &mut pending,
-                        "ledger_unreadable",
-                        format!("cannot sync ledger directory after run.aborted: {e}"),
-                        1,
-                    );
+                    if dir.confirm_durable(&lock).is_ok() {
+                        "recorded"
+                    } else {
+                        drop(lock);
+                        return step5_fail_or_reconcile(
+                            &mut pending,
+                            "stale_files",
+                            format!("cannot sync ledger directory after run.aborted: {e}"),
+                            1,
+                        );
+                    }
                 }
             }
         }
@@ -4416,6 +4511,7 @@ pub fn abort_cmd_with_opts(
         let mut dummy = json!({});
         finish_unreadable_run_cleanup(Some(&w.common), &run, &mut dummy, &reviewers);
         if !reviewers.unconfirmed.is_empty() {
+            budget_orphans_ok = false;
             pending.push("verify_dir".to_owned());
         }
     }
@@ -4713,6 +4809,7 @@ fn abort_unreadable_ledger(
         false
     };
     drop(lock);
+    let mut reviewers_ok = true;
     let mut body =
         json!({"run": run, "action": action, "appended": [], "claim_released": released});
     if empty_confirmed {
@@ -4722,6 +4819,7 @@ fn abort_unreadable_ledger(
                     crate::review::end_reviewers_by_id_until(Some(&w.common), run, budget_dl);
                 finish_unreadable_run_cleanup(Some(&w.common), run, &mut body, &reviewers);
                 if !reviewers.unconfirmed.is_empty() {
+                    reviewers_ok = false;
                     pending.push("verify_dir".to_owned());
                 }
             }
@@ -4743,7 +4841,7 @@ fn abort_unreadable_ledger(
         scope_lookup,
         &[],
         budget_dl,
-        empty_confirmed,
+        empty_confirmed && reviewers_ok,
         empty_confirmed,
         pending.is_empty(),
         true,
@@ -4902,5 +5000,98 @@ mod tests {
         );
         assert_eq!(driven.edges, 2);
         assert_eq!(driven.render, Some(json!({"old": true})));
+    }
+
+    #[test]
+    fn writer_done_durability_pending_and_reload_failure_keep_leader_ff_pending_then_recover() {
+        use super::*;
+        use crate::interp::Ledger;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("af-writer-dp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000077";
+        let run_dir = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let genesis_map = rec(
+            "run.created",
+            json!({
+                "kit_version": "v",
+                "render_format": "r",
+                "pricing_digest": "p",
+                "prompt_protocol_digest": "q",
+                "providers": [],
+                "host_compat": {"host": "generic", "registered": false, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "aaaa",
+                "cost": {"coverage": "controller_spawned_only"},
+            }),
+            None,
+            None,
+        );
+        let mut g_with_run = genesis_map;
+        g_with_run.insert("run".into(), json!(run));
+        let line = af_core::ledger::seal_genesis(run, g_with_run).unwrap();
+        std::fs::write(run_dir.join("ledger.jsonl"), &line).unwrap();
+        std::fs::write(
+            run_dir.join("leader_ff.pending"),
+            b"{\"schema\":1,\"branch\":\"refs/heads/main\",\"base\":\"aaaa\",\"sha\":\"bbbb\"}\n",
+        )
+        .unwrap();
+
+        let dir = RunDir::open(&root, run).unwrap();
+        let mut wr = Writer {
+            dir: &dir,
+            lock: None,
+            commit_gate: None,
+            run: run.to_owned(),
+            records: Vec::new(),
+            appended: Vec::new(),
+            post_rename_pending: false,
+        };
+        wr.lock = Some(dir.lock().unwrap());
+        wr.reload().unwrap();
+
+        // Inject dir fsync failure AFTER renameat on `run.done` AND chmod ledger 0000 so `reload()` also fails.
+        RunDir::inject_next_replace_dir_sync_failure();
+        let done_rec = rec("run.done", json!({"sha": "bbbb"}), None, None);
+        let push_err = wr.push(done_rec).unwrap_err();
+        assert!(
+            push_err.0.contains("cannot sync ledger directory"),
+            "{push_err:?}"
+        );
+        assert!(wr.post_rename_pending);
+        std::fs::set_permissions(
+            run_dir.join("ledger.jsonl"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        // Both post_rename_pending AND fail-closed reload error MUST report `run.done` committed -> NO rollback!
+        assert!(wr.run_done_committed());
+        wr.post_rename_pending = false;
+        assert!(wr.run_done_committed());
+        assert!(crate::leader_ff::has_pending_in_run_dir(&run_dir).unwrap());
+        wr.release();
+
+        // Next acquisition restores permissions, sees `run.done` in ledger, fsyncs dir and clears `leader_ff.pending`.
+        std::fs::set_permissions(
+            run_dir.join("ledger.jsonl"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let lock2 = dir.lock().unwrap();
+        dir.confirm_durable(&lock2).unwrap();
+        let read2 = read_records(&dir).unwrap();
+        let has_done2 = read2
+            .ledger
+            .records
+            .iter()
+            .any(|r| matches!(r.payload, Payload::RunDone(_)));
+        assert!(has_done2);
+        crate::leader_ff::reconcile_pending_for_run(&root, run, has_done2).unwrap();
+        assert!(!crate::leader_ff::has_pending_in_run_dir(&run_dir).unwrap());
+        drop(lock2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

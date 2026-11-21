@@ -63,6 +63,9 @@ def test_default_build_ignores_new_seams(tmp_path: Path):
         'p = run_dir / "ledger.jsonl"\np.chmod(0o600)\n',
         'p = run_dir / "ledger.jsonl"\nos.makedirs(p)\n',
         'p = run_dir / "ledger.jsonl"\nwith open(file=p, mode="w") as f:\n    f.write("x")\n',
+        'p = run_dir / "leader_ff.pending"\np.write_text("{}")\n',
+        'p = run_dir / "ledger.jsonl"\nwith io.open(p, "w") as f:\n    f.write("x")\n',
+        'p = run_dir / "ledger.jsonl"\nos.truncate(p, 0)\n',
     ):
         bad_ok, _ = harness.check_p6_source(snippet, "synthetic_p6_test.py")
         assert not bad_ok, f"P6 AST checker must fail on forbidden write snippet: {snippet!r}"

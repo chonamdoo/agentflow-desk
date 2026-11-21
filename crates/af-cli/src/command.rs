@@ -556,6 +556,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
                     run: run.clone(),
                     records: Vec::new(),
                     appended: Vec::new(),
+                    post_rename_pending: false,
                 };
                 let collected = writer.reload().and_then(|()| {
                     let ws = runsel::integration_ws(&writer.records);

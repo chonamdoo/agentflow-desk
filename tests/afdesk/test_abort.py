@@ -2211,8 +2211,9 @@ def test_lock_deadline_on_continue(tmp_path: Path) -> None:
         hit = harness.wait_fault(cont_log, "continue.locked", timeout=10.0)
         _wait_stopped(hit.pid)
 
-        # Subcase 1 (`lock_evidence` ENABLED, `#70` M4, `#71` #1): at wait == TTL (2s), waiter MUST
-        # return exit 3 (`busy`) without evicting the paused holder (`M0.md` L355)!
+        # Subcase 1 (`lock_evidence` ENABLED, `#70` M4, `#85` M3): decouple waiter deadline (`2s`)
+        # from `.owner` TTL (`10s`) via `AF_TEST_LOCK_DEADLINE_S=2,10` so setup lag cannot trigger
+        # spurious §6.5(c) eviction at the wait == 2s boundary (`M0.md` L355).
         t0 = time.monotonic()
         ans = harness.run_af_env(
             ["decision", "answer", "d1", "--worktree", f"int-{run_id}", "--text", "yes"],
@@ -2220,61 +2221,55 @@ def test_lock_deadline_on_continue(tmp_path: Path) -> None:
             binary=af_bin,
             home=ctx.home,
             state_root=ctx.state_root,
-            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_LOCK_DEADLINE_S": "2"}),
+            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_LOCK_DEADLINE_S": "2,10"}),
             timeout=10.0,
         )
         elapsed = time.monotonic() - t0
         assert ans.returncode == 3, f"rc={ans.returncode} out={ans.stdout} err={ans.stderr}"
         assert 1.8 <= elapsed <= 4.0, f"lock deadline elapsed={elapsed:.2f}s not in [1.8, 4.0]"
-        assert _pid_alive(hit.pid), "holder MUST NOT be evicted at wait == TTL boundary"
+        assert _pid_alive(hit.pid), "holder MUST NOT be evicted while .owner TTL > wait"
 
-        # Subcase 2 (`lock_evidence` ENABLED): two sequential fresh holders (< 2s each) keep the
-        # lock busy across the 2s waiter deadline -> exits 3 WITHOUT evicting either fresh holder!
+        # Subcase 2 (`lock_evidence` ENABLED, `#83` M6): TWO genuine `af` holders with fresh `.owner`
+        # sidecars and explicit `/proc/locks` handoff barrier proving non-eviction across fresh takeover.
         _kill_proc(cont_proc)
         cont_proc = None
         lock_path = _run_dir(ctx.common, run_id) / "ledger.lock"
-        h1_ready = tmp_path / "h1.ready"
-        h1_done = tmp_path / "h1.done"
-        h2_done = tmp_path / "h2.done"
-        h2_ready = tmp_path / "h2.ready"
-        h2_release = tmp_path / "h2.release"
-        h1 = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "import fcntl, os, pathlib, time; "
-                    f"fd = os.open({str(lock_path)!r}, os.O_RDONLY); "
-                    "fcntl.flock(fd, fcntl.LOCK_EX); "
-                    f"pathlib.Path({str(h1_ready)!r}).write_text('1'); "
-                    "time.sleep(1.2); "
-                    "fcntl.flock(fd, fcntl.LOCK_UN); "
-                    "os.close(fd); "
-                    f"pathlib.Path({str(h1_done)!r}).write_text('released'); "
-                    "time.sleep(3.0)"
-                ),
-            ]
+        owner_path = _run_dir(ctx.common, run_id) / "ledger.lock.owner"
+        h1_log = tmp_path / "h1.fault.log"
+        h2_log = tmp_path / "h2.fault.log"
+        h1 = harness.popen_af_env(
+            ["continue", "--run", run_id],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    "AF_TEST_FAULT": "continue.locked:hang",
+                    "AF_TEST_FAULT_LOG": str(h1_log),
+                }
+            ),
         )
         h2 = None
+        ans2 = None
         try:
-            harness.wait_until(lambda: (h1_ready.is_file(), "wait h1 lock"), timeout_s=5.0)
-            # Start h2 BEFORE waiter so h2 sits first in kernel flock FIFO queue right behind h1,
-            # guaranteeing h2 inherits the flock when h1 releases at 1.2s (not waiter ans2!).
-            h2 = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-c",
-                    (
-                        "import fcntl, os, pathlib, time\n"
-                        f"fd = os.open({str(lock_path)!r}, os.O_RDONLY)\n"
-                        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
-                        f"pathlib.Path({str(h2_ready)!r}).write_text('1')\n"
-                        "deadline = time.monotonic() + 5.0\n"
-                        f"while not pathlib.Path({str(h2_release)!r}).exists() and time.monotonic() < deadline:\n"
-                        "    time.sleep(0.05)\n"
-                        f"pathlib.Path({str(h2_done)!r}).write_text('1')\n"
-                    ),
-                ]
+            h1_hit = harness.wait_fault(h1_log, "continue.locked", timeout=10.0)
+            _wait_stopped(h1_hit.pid)
+            assert json.loads(owner_path.read_text(encoding="utf-8"))["pid"] == h1_hit.pid
+
+            # Start h2 BEFORE waiter so h2 sits first in kernel flock FIFO queue behind h1.
+            h2 = harness.popen_af_env(
+                ["continue", "--run", run_id],
+                cwd=ctx.path,
+                binary=af_bin,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                env=_merged_test_env(
+                    {
+                        "AF_TEST_FAULT": "continue.locked:hang",
+                        "AF_TEST_FAULT_LOG": str(h2_log),
+                    }
+                ),
             )
             l_st = os.stat(lock_path)
             harness.wait_until(
@@ -2288,9 +2283,10 @@ def test_lock_deadline_on_continue(tmp_path: Path) -> None:
                 timeout_s=5.0,
                 interval_s=0.02,
             )
+
             t1 = time.monotonic()
             waiter_env = harness._build_env(
-                _merged_test_env({**HUMAN_ENV, "AF_TEST_LOCK_DEADLINE_S": "2"}),
+                _merged_test_env({**HUMAN_ENV, "AF_TEST_LOCK_DEADLINE_S": "3,2"}),
                 state_root=ctx.state_root,
                 home=ctx.home,
             )
@@ -2302,15 +2298,42 @@ def test_lock_deadline_on_continue(tmp_path: Path) -> None:
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            harness.wait_until(lambda: (h2_ready.is_file(), "wait h2 inherit flock from h1"), timeout_s=5.0, interval_s=0.02)
-            assert _pid_alive(h1.pid) and h1.poll() is None, "h1 must survive fresh lock hold without eviction"
+            # Explicit barrier: wait until waiter `ans2` enters kernel flock queue, wait ~1.0s against h1
+            # (within h1's 2s owner TTL), pause ans2 briefly across the exact h1->h2 handoff so h2 wins
+            # flock reliably and writes fresh `.owner`, then resume ans2 through the full 3s deadline (> h1's 2s TTL).
+            harness.wait_until(
+                lambda: (
+                    any(
+                        f":{l_st.st_ino} " in ln and "->" in ln and f" {ans2.pid} " in ln
+                        for ln in Path("/proc/locks").read_text(encoding="utf-8").splitlines()
+                    ),
+                    "wait waiter ans2 queued on flock before h1 handoff",
+                ),
+                timeout_s=5.0,
+                interval_s=0.02,
+            )
+            time.sleep(1.0)
+            assert _pid_alive(h1.pid) and h1.poll() is None, "h1 must survive fresh hold before handoff"
+            ans2_st = _proc_start_time(ans2.pid)
+            _safe_kill_pid(ans2.pid, ans2_st, signal.SIGSTOP)
+            _wait_stopped(ans2.pid)
+            _safe_kill_pid(h1_hit.pid, _proc_start_time(h1_hit.pid), signal.SIGCONT)
+            h1.wait(timeout=10.0)
+            assert h1.returncode >= 0, f"h1 must exit cleanly without SIGKILL eviction: rc={h1.returncode}"
+
+            h2_hit = harness.wait_fault(h2_log, "continue.locked", timeout=10.0)
+            _wait_stopped(h2_hit.pid)
+            assert json.loads(owner_path.read_text(encoding="utf-8"))["pid"] == h2_hit.pid
+            _safe_kill_pid(ans2.pid, ans2_st, signal.SIGCONT)
+
             o2, e2 = ans2.communicate(timeout=10.0)
             el2 = time.monotonic() - t1
             assert ans2.returncode == 3, f"rc={ans2.returncode} o={o2} e={e2}"
-            assert 1.8 <= el2 <= 4.0, f"subcase2 elapsed={el2:.2f}s"
-            assert _pid_alive(h2.pid) and h2.poll() is None, "fresh replacement h2 MUST survive unkilled"
-            h2_release.write_text("go", encoding="utf-8")
+            assert 2.8 <= el2 <= 5.0, f"subcase2 elapsed={el2:.2f}s"
+            assert _pid_alive(h2.pid) and h2.poll() is None, "fresh af holder h2 MUST survive unkilled"
         finally:
+            if ans2 is not None and ans2.poll() is None:
+                _kill_proc(ans2)
             _kill_proc(h1)
             _kill_proc(h2)
     finally:
@@ -3192,3 +3215,205 @@ def test_budget_priority_and_done_durability_retry(tmp_path: Path) -> None:
     finally:
         _teardown_run(ctx_c, run_c, binary=af_bin)
         harness.cleanup_scope_root(sroot_c)
+
+
+# ---------------------------------------------------------------------------
+# 25. test_in_scope_cross_run_abort_refused (`#83` B4)
+# ---------------------------------------------------------------------------
+def test_in_scope_cross_run_abort_refused(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, run_a, _ = _setup_scoped_run(tmp_path, binary=af_bin, subdir="cross_run_abort")
+    run_a_id = run_a.run_id
+    assert run_a_id and run_a.ws_path
+    run_b = harness.start_run(ctx, binary=af_bin)
+    run_b_id = run_b.run_id
+    assert run_b_id and run_a_id != run_b_id
+    try:
+        run_b_dir = _run_dir(ctx.common, run_b_id)
+        b_ledger = run_b_dir / "ledger.jsonl"
+        b_bytes_before = b_ledger.read_bytes()
+        b_intent = run_b_dir / "abort.intent"
+        assert not b_intent.exists()
+
+        # Worker inside run_a's kernel cgroup running from leader checkout attempts `af abort --run run_b`:
+        # MUST fail closed with exit 2 and ZERO writes to run_b's ledger or abort.intent.
+        cross = harness.run_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_a_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--status-file",
+                str(tmp_path / "cross.status"),
+                "--",
+                str(af_bin),
+                "abort",
+                "--run",
+                run_b_id,
+            ],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(),
+            timeout=20.0,
+        )
+        assert cross.returncode == 2, f"expected rc=2 cross-run abort refusal, got {cross.returncode}: {cross.stdout}{cross.stderr}"
+        assert "does not own run" in cross.stdout + cross.stderr, cross.stdout + cross.stderr
+        assert b_ledger.read_bytes() == b_bytes_before, "target run_b ledger must be untouched"
+        assert not b_intent.exists(), "target run_b abort.intent must NOT be created"
+
+        # Same-run in-scope `af abort --run run_a` from run_a's own worker cgroup succeeds with exit 4.
+        own = harness.run_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_a_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--status-file",
+                str(tmp_path / "own.status"),
+                "--",
+                str(af_bin),
+                "abort",
+                "--run",
+                run_a_id,
+            ],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(),
+            timeout=20.0,
+        )
+        assert own.returncode == 4, own.stdout + own.stderr
+        assert (_run_dir(ctx.common, run_a_id) / "abort.intent").is_file()
+    finally:
+        _teardown_run(ctx, run_a_id, binary=af_bin)
+        _teardown_run(ctx, run_b_id, binary=af_bin)
+        harness.cleanup_scope_root(sroot)
+
+
+# ---------------------------------------------------------------------------
+# 26. test_leader_ff_tight_budget_preserves_pending_without_git_lock (`#85` B1)
+# ---------------------------------------------------------------------------
+def test_leader_ff_tight_budget_preserves_pending_without_git_lock(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, st, env = _setup_scoped_run(
+        tmp_path,
+        binary=af_bin,
+        subdir="lff_tight_budget",
+        extra_files={".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  leader_ff: on_done\n"},
+        with_reviewers=True,
+    )
+    run_id = st.run_id
+    assert run_id and st.ws_path
+    sup = None
+    ab = None
+    try:
+        base_sha = harness.run_git(ctx.path, "rev-parse", "HEAD").stdout.strip()
+        _drive_up_to_handoff_committed(ctx, run_id, st.ws_path, af_bin, env)
+        dlog = tmp_path / "tight_lff.fault.log"
+        dstatus = tmp_path / "tight_lff.status"
+        sup = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--status-file",
+                str(dstatus),
+                "--",
+                str(af_bin),
+                "continue",
+                "--run",
+                run_id,
+            ],
+            cwd=st.ws_path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    **env,
+                    "AF_TEST_FAULT": "append.checked:hang",
+                    "AF_TEST_FAULT_LOG": str(dlog),
+                    "AF_TEST_DISABLE": "guard,timer,sup_watch",
+                }
+            ),
+        )
+        count = 0
+        while True:
+            count += 1
+            hits = _wait_fault_count(dlog, "append.checked", count, timeout=20.0)
+            wd_pid = hits[-1].pid
+            _wait_stopped(wd_pid)
+            recs_now = harness.ledger_records(ctx.common, run_id)
+            if (
+                any(r["type"] == "edge.taken" and r["payload"].get("to_path") == "done" for r in recs_now)
+                and (_run_dir(ctx.common, run_id) / "leader_ff.pending").is_file()
+            ):
+                break
+            _safe_kill_pid(wd_pid, _proc_start_time(wd_pid), signal.SIGCONT)
+
+        ab_log = tmp_path / "ab_tight.fault.log"
+        ab = harness.popen_af_env(
+            ["abort", "--run", run_id, "--budget", "3"],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    "AF_TEST_FAULT": "abort.intent_written:hang",
+                    "AF_TEST_FAULT_LOG": str(ab_log),
+                    "AF_TEST_DISABLE": "guard,timer",
+                }
+            ),
+        )
+        ab_hit = harness.wait_fault(ab_log, "abort.intent_written", timeout=10.0)
+        _wait_stopped(ab_hit.pid)
+        # Consume ~1.6s of the 3s budget so remaining budget at Step 5 rollback (<2s headroom)
+        # refuses mutating git commands instead of spawning and SIGKILLing git mid-index.lock!
+        head_pre = harness.run_git(ctx.path, "rev-parse", "HEAD").stdout.strip()
+        time.sleep(1.6)
+        _safe_kill_pid(ab_hit.pid, _proc_start_time(ab_hit.pid), signal.SIGCONT)
+        out, err = ab.communicate(timeout=15.0)
+        head_post = harness.run_git(ctx.path, "rev-parse", "HEAD").stdout.strip()
+        assert ab.returncode == 4, f"expected rc=4, got {ab.returncode}: base={base_sha} pre={head_pre} post={head_post} pending_exists={(_run_dir(ctx.common, run_id) / 'leader_ff.pending').exists()} out={out} err={err}"
+        body = json.loads(out.splitlines()[-1])
+        assert "promote" in body.get("pending", []), body
+        assert (_run_dir(ctx.common, run_id) / "leader_ff.pending").is_file()
+        assert not (ctx.path / ".git" / "index.lock").exists(), "leader index.lock MUST NOT be stranded"
+        ref_locks = [x for x in (ctx.path / ".git" / "refs" / "heads").rglob("*.lock")]
+        assert not ref_locks, f"ref locks stranded: {ref_locks}"
+
+        sup.wait(timeout=10.0)
+        rec_ok = harness.run_af_env(
+            ["reconcile", "--run", run_id],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(),
+            timeout=25.0,
+        )
+        assert rec_ok.returncode == 0, rec_ok.stdout + rec_ok.stderr
+        assert harness.run_git(ctx.path, "rev-parse", "HEAD").stdout.strip() == base_sha
+        assert not (_run_dir(ctx.common, run_id) / "leader_ff.pending").exists()
+    finally:
+        _kill_proc(ab)
+        _kill_proc(sup)
+        _teardown_run(ctx, run_id, binary=af_bin)
+        harness.cleanup_scope_root(sroot)

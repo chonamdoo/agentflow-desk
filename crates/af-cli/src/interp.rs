@@ -2010,8 +2010,8 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 // terminal record (a record after `run.done` would un-end it).
                 // CONTRACTS.md §2.3 / M0 I10 / INV-3: hold `commit.gate` and verify no
                 // `abort.intent` BEFORE leader Git fast-forward and across `run.done` commit.
-                // If `run.done` commit fails after fast-forward moved the leader ref, roll back
-                // the leader ref BEFORE releasing `commit.gate` (#129 B1).
+                // If `run.done` commit fails after fast-forward moved the leader ref, release
+                // `commit.gate` first and then roll back under `run.lock` (unless `run_done_committed()`).
                 l.check_done_intent_gate()?;
                 let (ff, undo) = crate::leader_ff::attempt_reversible(l.records(), root, run, &sha);
                 let gate_clear = match l.begin_done_commit_gate() {
@@ -2046,25 +2046,44 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     Ok(())
                 })();
                 l.end_done_commit_gate();
-                if done_res.is_err() {
-                    // If `run.done` already landed via `renameat` before dir-fsync failed
-                    // (`AppendError::DurabilityPending`), NEVER roll back `leader_ff` (#69 B1, #70 B2);
-                    // keep `leader_ff.pending` so recovery syncs dir and clears it cleanly.
-                    if !l.run_done_committed()
-                        && let Some(u) = undo
-                    {
+                settle_done_commit(l, root, ff, done_res, || {
+                    if let Some(u) = undo {
                         let _ = u.rollback(run);
                     }
-                } else {
-                    let _ = crate::leader_ff::clear_pending_in_run_dir(root);
-                }
-                done_res?;
+                })?;
                 break;
             }
             Effect::None => break,
         }
     }
     Ok(out)
+}
+
+fn settle_done_commit<F>(
+    l: &mut impl Ledger,
+    root: &Path,
+    ff: crate::leader_ff::Outcome,
+    done_res: Result<(), Fail>,
+    rollback: F,
+) -> Result<(), Fail>
+where
+    F: FnOnce(),
+{
+    if done_res.is_err() {
+        // If `run.done` already landed via `renameat` before dir-fsync failed
+        // (`AppendError::DurabilityPending`) or reload failed, NEVER roll back `leader_ff`
+        // (#69 B1, #70 B2, #83 B1, #85 M1); keep `leader_ff.pending` so recovery
+        // syncs dir and clears it cleanly.
+        if !l.run_done_committed() {
+            rollback();
+        }
+    } else if !matches!(
+        ff,
+        crate::leader_ff::Outcome::Skipped(af_core::record::LeaderFfSkipReason::LeaderDirty)
+    ) {
+        let _ = crate::leader_ff::clear_pending_in_run_dir(root);
+    }
+    done_res
 }
 
 #[cfg(test)]
@@ -2115,5 +2134,58 @@ mod member_tests {
             worse(BundleState::Same, BundleState::Unreadable),
             BundleState::Unreadable
         );
+    }
+
+    #[test]
+    fn settle_done_commit_never_rolls_back_or_clears_pending_when_run_done_committed() {
+        struct MockLedger {
+            committed: bool,
+        }
+        impl Ledger for MockLedger {
+            fn records(&self) -> &[Record] {
+                &[]
+            }
+            fn push(&mut self, _record: Map<String, Value>) -> Result<u64, Fail> {
+                Err(("sync fail".to_owned(), 1))
+            }
+            fn write(&self, _subdir: &str, _name: &str, _bytes: &[u8]) -> Result<(), Fail> {
+                Ok(())
+            }
+            fn run_done_committed(&mut self) -> bool {
+                self.committed
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("af-interp-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pending = dir.join("leader_ff.pending");
+        std::fs::write(&pending, b"{}\n").unwrap();
+
+        // 1. Committed (e.g. DurabilityPending or reload error): must NOT roll back and must KEEP pending.
+        let mut ledger_ok = MockLedger { committed: true };
+        let rolled_back = std::cell::Cell::new(false);
+        let res = settle_done_commit(
+            &mut ledger_ok,
+            &dir,
+            crate::leader_ff::Outcome::FastForwarded,
+            Err(("cannot sync ledger directory after append".to_owned(), 1)),
+            || rolled_back.set(true),
+        );
+        assert!(res.is_err());
+        assert!(!rolled_back.get());
+        assert!(pending.is_file());
+
+        // 2. Not committed (pre-rename error): MUST invoke rollback.
+        let mut ledger_no = MockLedger { committed: false };
+        let rolled_back2 = std::cell::Cell::new(false);
+        let _ = settle_done_commit(
+            &mut ledger_no,
+            &dir,
+            crate::leader_ff::Outcome::FastForwarded,
+            Err(("pre-rename error".to_owned(), 1)),
+            || rolled_back2.set(true),
+        );
+        assert!(rolled_back2.get());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

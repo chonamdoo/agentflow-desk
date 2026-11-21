@@ -995,6 +995,34 @@ fn kill_lock_holder(
     invalid_guard_run_dir: Option<&Path>,
     deadline: Instant,
 ) -> Result<bool, LockError> {
+    kill_lock_holder_with_policy(
+        lock_file,
+        owner_ref,
+        expected_holder,
+        require_owner_match,
+        min_owner_age_ns,
+        require_stopped,
+        frozen_lock_path,
+        invalid_guard_run_dir,
+        false,
+        deadline,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn kill_lock_holder_with_policy(
+    lock_file: &File,
+    owner_ref: Option<OwnerRef<'_>>,
+    expected_holder: Option<HolderEvidence>,
+    require_owner_match: bool,
+    min_owner_age_ns: Option<u64>,
+    require_stopped: bool,
+    frozen_lock_path: Option<&Path>,
+    invalid_guard_run_dir: Option<&Path>,
+    preserve_live_abort: bool,
+    deadline: Instant,
+) -> Result<bool, LockError> {
     if crate::seams::disabled("lock_evidence") {
         return Ok(false);
     }
@@ -1054,6 +1082,9 @@ fn kill_lock_holder(
         if require_stopped && !pid_is_stopped(pid_raw) {
             return Ok(false);
         }
+        if preserve_live_abort && is_live_abort_holder(pid_raw, live_start_time, owner.as_ref()) {
+            return Ok(false);
+        }
         if let Some(lp) = frozen_lock_path
             && !pid_in_frozen_scope(pid_raw, lp)
         {
@@ -1111,18 +1142,23 @@ fn kill_lock_holder(
         }
         let recheck_pid = flock_holder_pid(major, minor, ino);
         let recheck_st = af_sandbox::supervise::start_time_of(pid_raw);
-        let recheck_since = owner_ref.and_then(|r| {
-            let o = r.read();
-            verified_owner_since_ns(o.as_ref(), pid_raw, recheck_st)
-        });
+        let recheck_owner = owner_ref.and_then(|r| r.read());
+        let recheck_since = verified_owner_since_ns(recheck_owner.as_ref(), pid_raw, recheck_st);
         let changed = recheck_pid != Some(pid_raw)
             || (live_start_time.is_some() && recheck_st != live_start_time)
             || step4_owner_changed(expected_since_ns, recheck_since);
         if changed {
-            if expected_holder.is_some() || recheck_pid.is_none() {
+            if expected_holder.is_some()
+                || recheck_pid.is_none()
+                || (expected_since_ns.is_some() && recheck_since.is_none())
+            {
                 return Ok(false);
             }
             continue;
+        }
+        if preserve_live_abort && is_live_abort_holder(pid_raw, recheck_st, recheck_owner.as_ref())
+        {
+            return Ok(false);
         }
         if let Some(lp) = frozen_lock_path
             && !pid_in_frozen_scope(pid_raw, lp)
@@ -1140,6 +1176,15 @@ fn kill_lock_holder(
             if !still_invalid {
                 return Ok(false);
             }
+        }
+        if preserve_live_abort
+            && is_live_abort_holder(
+                pid_raw,
+                af_sandbox::supervise::start_time_of(pid_raw),
+                owner_ref.and_then(|r| r.read()).as_ref(),
+            )
+        {
+            return Ok(false);
         }
         if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
             return Ok(false);
@@ -1174,7 +1219,7 @@ fn kill_lock_holder(
 
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
-fn kill_lock_holder(
+fn kill_lock_holder_with_policy(
     _lock_file: &File,
     _owner_ref: Option<OwnerRef<'_>>,
     _expected_holder: Option<HolderEvidence>,
@@ -1183,9 +1228,37 @@ fn kill_lock_holder(
     _require_stopped: bool,
     _frozen_lock_path: Option<&Path>,
     _invalid_guard_run_dir: Option<&Path>,
+    _preserve_live_abort: bool,
     _deadline: Instant,
 ) -> Result<bool, LockError> {
     Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn kill_lock_holder(
+    lock_file: &File,
+    owner_ref: Option<OwnerRef<'_>>,
+    expected_holder: Option<HolderEvidence>,
+    require_owner_match: bool,
+    min_owner_age_ns: Option<u64>,
+    require_stopped: bool,
+    frozen_lock_path: Option<&Path>,
+    invalid_guard_run_dir: Option<&Path>,
+    deadline: Instant,
+) -> Result<bool, LockError> {
+    kill_lock_holder_with_policy(
+        lock_file,
+        owner_ref,
+        expected_holder,
+        require_owner_match,
+        min_owner_age_ns,
+        require_stopped,
+        frozen_lock_path,
+        invalid_guard_run_dir,
+        false,
+        deadline,
+    )
 }
 
 /// True if `pid` is currently inside the pinned `run-<run>` scope for `lock_path`'s run
@@ -1235,6 +1308,50 @@ pub(crate) fn current_holder_evidence_in(
 /// Kill the current verified FLOCK holder of `lock_file` per CONTRACTS.md §6.5(a)(b)
 /// (`fstat` -> `/proc/locks` -> `pidfd_open` -> re-check `/proc/locks` -> `SIGKILL` + 2s wait),
 /// optionally pinned to `expected_holder`.
+#[cfg(target_os = "linux")]
+fn proc_cmdline_is_abort(pid: u32, expected_start_time: Option<u64>) -> bool {
+    let Some(st_before) = expected_start_time.or_else(|| af_sandbox::supervise::start_time_of(pid))
+    else {
+        return false;
+    };
+    if st_before == 0 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let mut args = bytes.split(|&b| b == 0);
+    let Some(arg0) = args.next() else {
+        return false;
+    };
+    let is_abort = !arg0.is_empty() && args.next() == Some(b"abort");
+    if !is_abort {
+        return false;
+    }
+    af_sandbox::supervise::start_time_of(pid) == Some(st_before)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_cmdline_is_abort(_pid: u32, _expected_start_time: Option<u64>) -> bool {
+    false
+}
+
+/// True when `pid` is a non-stopped `af abort` holder (checked via `.owner` OR `/proc/<pid>/cmdline`
+/// so concurrent `abort` cannot be evicted during its pre-`.owner` window, `#83` M2, `#85` m6).
+pub(crate) fn is_live_abort_holder(
+    pid: u32,
+    start_time: Option<u64>,
+    owner: Option<&LockOwner>,
+) -> bool {
+    if pid_is_stopped(pid) {
+        return false;
+    }
+    let owner_matches = owner.is_some_and(|o| {
+        o.pid == pid && o.verb == "abort" && o.start_time > 0 && start_time == Some(o.start_time)
+    });
+    owner_matches || proc_cmdline_is_abort(pid, start_time)
+}
+
 pub(crate) fn kill_lock_holder_on_file_checked_in(
     lock_file: &File,
     dir_fd: Option<&OwnedFd>,
@@ -1242,8 +1359,43 @@ pub(crate) fn kill_lock_holder_on_file_checked_in(
     expected_holder: Option<HolderEvidence>,
     deadline: Instant,
 ) -> io::Result<bool> {
+    kill_lock_holder_on_file_inner(
+        lock_file,
+        dir_fd,
+        owner_name,
+        expected_holder,
+        false,
+        deadline,
+    )
+}
+
+pub(crate) fn kill_commit_gate_holder_checked_in(
+    lock_file: &File,
+    dir_fd: Option<&OwnedFd>,
+    owner_name: Option<&str>,
+    expected_holder: Option<HolderEvidence>,
+    deadline: Instant,
+) -> io::Result<bool> {
+    kill_lock_holder_on_file_inner(
+        lock_file,
+        dir_fd,
+        owner_name,
+        expected_holder,
+        true,
+        deadline,
+    )
+}
+
+fn kill_lock_holder_on_file_inner(
+    lock_file: &File,
+    dir_fd: Option<&OwnedFd>,
+    owner_name: Option<&str>,
+    expected_holder: Option<HolderEvidence>,
+    preserve_live_abort: bool,
+    deadline: Instant,
+) -> io::Result<bool> {
     let owner_ref = dir_fd.zip(owner_name).map(|(d, n)| OwnerRef::DirFd(d, n));
-    match kill_lock_holder(
+    match kill_lock_holder_with_policy(
         lock_file,
         owner_ref,
         expected_holder,
@@ -1252,6 +1404,7 @@ pub(crate) fn kill_lock_holder_on_file_checked_in(
         false,
         None,
         None,
+        preserve_live_abort,
         deadline,
     ) {
         Ok(v) => Ok(v),
@@ -1263,13 +1416,13 @@ pub(crate) fn kill_lock_holder_on_file_checked_in(
 /// Read `<lock>.owner` stale TTL (60s in production, scaled by `AF_TEST_LOCK_DEADLINE_S` in test builds).
 fn owner_stale_ttl_ns() -> u64 {
     #[cfg(feature = "test-seams")]
-    if let Ok(s) = std::env::var("AF_TEST_LOCK_DEADLINE_S")
-        && let Ok(secs) = s.trim().parse::<u64>()
-        && secs > 0
     {
-        return secs.saturating_mul(1_000_000_000);
+        crate::seams::owner_ttl_secs(60).saturating_mul(1_000_000_000)
     }
-    60_000_000_000
+    #[cfg(not(feature = "test-seams"))]
+    {
+        60_000_000_000
+    }
 }
 
 /// Kill a FLOCK holder ONLY when permitted by CONTRACTS.md §6.5(d) (holder is inside a frozen
@@ -2947,7 +3100,10 @@ pub fn lock_file_flock_holders_checked(file: &File) -> io::Result<Vec<u32>> {
 /// Non-Linux fallback for [`lock_file_flock_holders_checked`].
 #[cfg(not(target_os = "linux"))]
 pub fn lock_file_flock_holders_checked(_file: &File) -> io::Result<Vec<u32>> {
-    Ok(Vec::new())
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "FLOCK holder inspection requires Linux /proc/locks",
+    ))
 }
 
 #[cfg(target_os = "linux")]
