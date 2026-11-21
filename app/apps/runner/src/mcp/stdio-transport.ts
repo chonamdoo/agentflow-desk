@@ -1,5 +1,6 @@
 /// <reference path="../types/cross-spawn.d.ts" />
 import type { ChildProcess, spawn as nodeSpawn } from "node:child_process";
+import { logSpawn } from "@codeden/providers";
 import { ReadBuffer, serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
@@ -19,6 +20,7 @@ export interface McpStdioParams {
   cwd: string;
   onStderr: (chunk: string) => void;
   spawn?: SpawnServer;
+  sessionId?: string;
 }
 
 /**
@@ -60,6 +62,7 @@ export class McpStdioTransport implements Transport {
       });
       child.once("spawn", () => {
         this.pid = child.pid ?? null;
+        logSpawn(child.pid, this.params.command, this.params.sessionId);
         resolve();
       });
       child.once("close", () => {

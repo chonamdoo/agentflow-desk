@@ -7,7 +7,7 @@ import type {
   RunnerEvent,
   RunnerStream,
 } from "@codeden/contracts";
-import { defaultShell } from "@codeden/providers";
+import { defaultShell, logSpawn } from "@codeden/providers";
 import type * as NodePty from "node-pty";
 import { CommandError } from "../errors";
 import { cwdMissing } from "../git/exec";
@@ -82,6 +82,8 @@ export interface TerminalHostOptions {
   stream: (stream: RunnerStream) => void;
   maxLines?: number;
   maxChars?: number;
+  isAfWorktree?: (cwd: string) => boolean;
+  isAfSession?: (sessionId: string) => boolean;
 }
 
 /**
@@ -109,13 +111,21 @@ export class TerminalHost {
       throw new CommandError("pty_exists", `Terminal ${cmd.ptyId} already exists`);
     }
     if (!existsSync(cmd.cwd)) throw cwdMissing(cmd.cwd);
-    const pty = ptyModule.spawn(cmd.shell ?? defaultShell(), cmd.args ?? [], {
+    if (
+      this.opts.isAfWorktree?.(cmd.cwd) ||
+      (cmd.sessionId && this.opts.isAfSession?.(cmd.sessionId))
+    ) {
+      throw new CommandError("af_worktree_forbidden", "Cannot open terminal inside af worktree");
+    }
+    const shellExe = cmd.shell ?? defaultShell();
+    const pty = ptyModule.spawn(shellExe, cmd.args ?? [], {
       name: "xterm-256color",
       cols: cmd.cols,
       rows: cmd.rows,
       cwd: cmd.cwd,
       env: childEnv({ TERM: "xterm-256color", COLORTERM: "truecolor", ...cmd.env }),
     });
+    logSpawn(pty.pid, shellExe, cmd.sessionId);
     const term: Terminal = {
       pty,
       cwd: resolve(cmd.cwd),

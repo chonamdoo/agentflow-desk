@@ -1,4 +1,5 @@
 import {
+  type AfScope,
   agentEventToNewEvent,
   type Item,
   type ItemOf,
@@ -59,6 +60,8 @@ export interface PendingStart {
  * whether their latest turn carries the user's request (`LoopGuard`).
  */
 export type StoredStartMeta = SessionStartMeta & {
+  afScope?: AfScope | null;
+  af_run?: string | null;
   pending?: PendingStart | null;
   prFeedback?: Record<string, { rounds: number; keys: string[] }>;
   /**
@@ -134,10 +137,15 @@ export class SessionRepo {
 
   /** Insert a new session (and its start metadata) in one transaction. */
   create(session: Session, startMeta: StoredStartMeta): void {
+    const fullMeta: StoredStartMeta = {
+      ...startMeta,
+      ...(session.afScope ? { afScope: session.afScope } : {}),
+      ...(session.af_run ? { af_run: session.af_run } : {}),
+    };
     this.store.append(
       [{ type: "session.created", sessionId: session.id, payload: { session } }],
       (tx) => {
-        tx.update(sessions).set({ startMeta }).where(eq(sessions.id, session.id)).run();
+        tx.update(sessions).set({ startMeta: fullMeta }).where(eq(sessions.id, session.id)).run();
       },
     );
   }

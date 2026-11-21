@@ -763,6 +763,7 @@ export class SessionService {
     this.assertReadOnlySupported(req.role, provider, autonomy);
     // Either value is refused where plan mode doesn't exist, as for PATCH.
     if (req.planMode !== undefined) this.assertPlanModeSupported(req.role, provider);
+    const afRun = req.af_run ?? req.afScope?.run;
     return {
       id: randomUUID(),
       projectId: req.projectId,
@@ -798,6 +799,8 @@ export class SessionService {
       createdAt: now,
       updatedAt: now,
       endedAt: null,
+      ...(afRun ? { af_run: afRun } : {}),
+      ...(req.afScope ? { afScope: req.afScope } : {}),
     };
   }
 

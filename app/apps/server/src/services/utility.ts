@@ -88,7 +88,13 @@ export function plainSpeech(text: string): string {
 export interface OneShotPort {
   oneShot(
     providerId: string,
-    req: { prompt: string; system?: string; model?: string; timeoutMs?: number },
+    req: {
+      prompt: string;
+      system?: string;
+      model?: string;
+      timeoutMs?: number;
+      sessionId?: string;
+    },
   ): Promise<string>;
   /** Providers that can run one-shots, in preference order. */
   available(): string[];
@@ -156,6 +162,7 @@ export class ProviderUtilityService implements UtilityService {
   }
 
   async sessionTitle(ctx: TurnContext): Promise<string | null> {
+    if (isAfSession(ctx.session)) return null;
     if (!this.deps.settings().utilityModel.jobs.sessionTitles) return null;
     const source = ctx.firstMessage ?? ctx.finalMessage;
     if (!source) return null;
@@ -163,6 +170,7 @@ export class ProviderUtilityService implements UtilityService {
       "session title",
       "Write a title of 3 to 6 words for a coding session that starts with the request below. Reply with the title only: no quotes, no trailing punctuation.",
       `Request:\n${clip(source, 4_000)}`,
+      { sessionId: ctx.session.id },
     );
     const title = out
       ?.split("\n")[0]
@@ -172,12 +180,14 @@ export class ProviderUtilityService implements UtilityService {
   }
 
   async suggestFollowups(ctx: TurnContext): Promise<FollowupSuggestion[] | null> {
+    if (isAfSession(ctx.session)) return null;
     if (!this.deps.settings().utilityModel.jobs.followups || !ctx.finalMessage) return null;
     const files = ctx.changedFiles?.length ? `\nFiles changed: ${ctx.changedFiles.join(", ")}` : "";
     const out = await this.run(
       "follow-ups",
       "You suggest what a developer might ask a coding agent next. Reply with 2 to 4 short prompts, one per line, written as the developer would type them. No numbering, no quotes, nothing else.",
       `The agent's final message:\n${clip(ctx.finalMessage, 6_000)}${files}`,
+      { sessionId: ctx.session.id },
     );
     const lines = (out ?? "")
       .split("\n")
@@ -225,7 +235,7 @@ export class ProviderUtilityService implements UtilityService {
     job: string,
     system: string,
     prompt: string,
-    opts: { timeoutMs?: number } = {},
+    opts: { timeoutMs?: number; sessionId?: string } = {},
   ): Promise<string | null> {
     const { utilityModel } = this.deps.settings();
     const available = this.deps.oneShot.available();
@@ -251,6 +261,7 @@ export class ProviderUtilityService implements UtilityService {
           system,
           model,
           timeoutMs: opts.timeoutMs ?? TIMEOUT_MS,
+          ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
         });
         if (text.trim()) return text.trim();
         this.warn(`utility: ${job} on ${providerId} returned nothing`);
@@ -262,6 +273,10 @@ export class ProviderUtilityService implements UtilityService {
     }
     return null;
   }
+}
+
+function isAfSession(session: Session): boolean {
+  return Boolean(session.af_run || session.afScope);
 }
 
 function clip(text: string, max: number): string {

@@ -165,6 +165,17 @@ function onTurnEnded(
     setStatus(d, sessionId, event.reason === "runner_restart" ? "interrupted" : "idle", ts);
   } else {
     const current = d.getSession(sessionId)?.session;
+    if (current && (current.af_run || current.afScope)) {
+      const code = event.type === "turn.failed" ? event.error?.code : undefined;
+      if (code === "scope_refused" || code === "provider_exited") {
+        updateSession(d, sessionId, ts, (s) =>
+          TERMINAL.has(s.status) ? s : { ...s, status: "stopped", endedAt: s.endedAt ?? ts },
+        );
+      } else {
+        setStatus(d, sessionId, "idle", ts);
+      }
+      return;
+    }
     // A failed compaction leaves the conversation as it was: the session stays idle with the
     // turn's error, and nothing continues or retries it (compacting again is up to the user).
     if (turn?.kind === "compact" || (current && awaitsRetryDecision(current, event.error))) {

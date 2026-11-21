@@ -1,4 +1,5 @@
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
+import { logSpawn } from "@codeden/providers";
 import { isInside } from "../util/paths";
 import { childEnv } from "./env";
 import {
@@ -24,6 +25,7 @@ export interface RunShellOptions {
   timeoutMs?: number;
   onOutput?: (chunk: string) => void;
   label?: string;
+  sessionId?: string;
   /** Kill the process tree when this aborts; the result says `cancelled`. */
   signal?: AbortSignal;
   /**
@@ -74,7 +76,7 @@ export class ProcessSupervisor {
   spawn(
     command: string,
     args: string[],
-    opts: SpawnOptions & { cwd: string; label?: string },
+    opts: SpawnOptions & { cwd: string; label?: string; sessionId?: string },
   ): ChildProcess {
     const child = spawn(command, args, {
       ...opts,
@@ -83,6 +85,7 @@ export class ProcessSupervisor {
     });
     const pid = child.pid;
     if (pid !== undefined) {
+      logSpawn(pid, command, opts.sessionId);
       this.tracked.set(pid, { pid, label: opts.label ?? command, cwd: opts.cwd });
       child.once("exit", () => this.tracked.delete(pid));
     }
@@ -106,6 +109,7 @@ export class ProcessSupervisor {
         env: { ...childEnv(), ...opts.env },
         stdio: ["ignore", "pipe", "pipe"],
         label: opts.label ?? command,
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
       });
       let timedOut = false;
       let cancelled = false;

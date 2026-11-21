@@ -172,9 +172,16 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   });
   const supervisor = new ProcessSupervisor();
   const host = new SessionHost(registry, emit, { log });
-  const terminals = new TerminalHost({ supervisor, emit, stream });
+  const terminals = new TerminalHost({
+    supervisor,
+    emit,
+    stream,
+    isAfWorktree: (cwd) => host.isAfWorktree(cwd),
+    isAfSession: (id) => host.isAfSession(id),
+  });
   // Chromium launches lazily on the first `browser.*` command (§12.2).
-  const browserManager = opts.browser ?? new BrowserManager({ stream, log });
+  const browserManager =
+    opts.browser ?? new BrowserManager({ stream, log, isAfSession: (id) => host.isAfSession(id) });
   const browser = createBrowserCommandHandlers({ manager: browserManager });
   const files = new WorkspaceFsHost(opts.home);
   const finish = () => void close().then(() => opts.onShutdown?.());

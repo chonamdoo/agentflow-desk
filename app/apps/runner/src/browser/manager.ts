@@ -25,6 +25,7 @@ export interface BrowserManagerOptions extends LaunchOptions {
   /** Default timeout for navigation and agent actions. Default 30s. */
   timeoutMs?: number;
   evaluate?: Partial<EvaluateGuard>;
+  isAfSession?: (sessionId: string) => boolean;
   /** Replace the launcher (tests). */
   launch?: (opts: LaunchOptions) => Promise<LaunchedBrowser>;
   /** Replace the relay connection (tests). */
@@ -70,10 +71,11 @@ export class BrowserManager {
   }
 
   /** Launch the browser if it is not running yet. */
-  async ensureBrowser(): Promise<LaunchedBrowser> {
+  async ensureBrowser(sessionId?: string): Promise<LaunchedBrowser> {
     if (this.shuttingDown) throw new CommandError("unavailable", "The browser is shutting down");
     if (this.launched?.browser.isConnected()) return this.launched;
-    this.launching ??= (this.opts.launch ?? launchChromium)(this.opts)
+    const launchOpts = sessionId ? { ...this.opts, sessionId } : this.opts;
+    this.launching ??= (this.opts.launch ?? launchChromium)(launchOpts)
       .then((launched) => {
         this.launched = launched;
         launched.browser.on("disconnected", () => this.onDisconnected(launched));
@@ -193,6 +195,9 @@ export class BrowserManager {
     sessionId: string,
     relay?: BrowserRelayEndpoint,
   ): Promise<BrowserSession> {
+    if (this.opts.isAfSession?.(sessionId)) {
+      throw new CommandError("unsupported", "Browser is disabled for af sessions");
+    }
     const existing = this.sessions.get(sessionId);
     if (existing && !existing.isClosed) return existing;
     let pending = this.opening.get(sessionId);
@@ -206,7 +211,7 @@ export class BrowserManager {
   }
 
   private async openRunner(sessionId: string): Promise<BrowserSession> {
-    const { browser } = await this.ensureBrowser();
+    const { browser } = await this.ensureBrowser(sessionId);
     // A reopened browser comes back at the size the panel last gave it.
     const viewport =
       this.lastViewport.get(sessionId) ?? fitViewport(this.opts.viewport ?? DEFAULT_VIEWPORT);

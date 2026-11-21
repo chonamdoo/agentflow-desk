@@ -219,6 +219,16 @@ export const INVALID_COPY_SUFFIX = ".invalid-";
  */
 export const CODEDEN_MCP_CONFIG_DIR = "runner/mcp";
 
+export const AfScope = z.object({
+  run: z.string(),
+  task: z.string().optional(),
+  role: z.enum(["worker", "planner", "reviewer"]).optional(),
+  attempt: z.number().int().nonnegative(),
+  statusFile: z.string(),
+  afPath: z.string().optional(),
+});
+export type AfScope = z.infer<typeof AfScope>;
+
 /** Options for `ProviderAdapter.openSession`. */
 export const SessionOptions = z.object({
   /** CodeDen session id. */
@@ -276,6 +286,7 @@ export const SessionOptions = z.object({
    * deleting, and anything else in the home still ask at every level (§11.2).
    */
   artifactsDir: z.string().min(1).optional(),
+  afScope: AfScope.optional(),
 });
 export type SessionOptions = z.infer<typeof SessionOptions>;
 export type SessionOptionsInit = z.input<typeof SessionOptions>;

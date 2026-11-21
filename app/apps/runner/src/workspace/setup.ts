@@ -50,6 +50,7 @@ export async function runSetup(opts: RunSetupOptions): Promise<SetupStep[]> {
       cwd: opts.cwd,
       timeoutMs: opts.timeoutMs,
       label: `setup: ${command}`,
+      sessionId,
       onOutput: (chunk) => {
         tail = (tail + chunk).slice(-SETUP_TAIL_LIMIT);
         if (truncated) return;

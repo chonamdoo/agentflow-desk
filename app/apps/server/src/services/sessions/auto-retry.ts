@@ -50,6 +50,7 @@ export function planRetry(
   rootTurns: readonly TurnRecord[],
   opts: PlanOptions,
 ): RetryDecision {
+  if (session.af_run || session.afScope) return { action: "none" };
   const turn = rootTurns[0];
   if (!turn?.error || turn.status !== "failed" || session.status !== "idle") {
     return { action: "none" };
@@ -191,7 +192,7 @@ export class AutoRetry {
 
   private decide(sessionId: string): RetryDecision {
     const session = this.deps.repo.find(sessionId)?.session;
-    if (!session?.rootThreadId) return { action: "none" };
+    if (!session?.rootThreadId || session.af_run || session.afScope) return { action: "none" };
     const rootTurns = this.deps.db
       .select()
       .from(turns)
