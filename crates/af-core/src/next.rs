@@ -837,29 +837,29 @@ impl State {
         fuel: u64,
     ) -> Next {
         let synthetic;
-        let edge = if node.kind == Kind::Done && key == "stale" {
-            // The kind-fixed way back from done (v2.10.14): to the latest
-            // run-scope verify, counted in the round of its `fail` rework —
-            // for a `done(report)`, to the latest findings, which judges the
-            // new HEAD again (proposal figure-out-graph §3.3).
-            let back = match node.disposition() {
-                graph::Disposition::Pr => Kind::Verify,
-                graph::Disposition::Report => Kind::Findings,
+        let edge = if (node.kind == Kind::Done || node.kind == Kind::Review) && key == "stale" {
+            let to = if node.disposition() == graph::Disposition::Report {
+                self.invocations
+                    .iter()
+                    .rev()
+                    .find(|i| exp.node(&i.path).is_some_and(|n| n.kind == Kind::Findings))
+                    .map(|i| i.path.clone())
+            } else if node.kind == Kind::Review {
+                exp.fresh_reentry_node_for(&node.name)
+            } else {
+                exp.fresh_reentry_node()
             };
-            let Some(to) = self
-                .invocations
-                .iter()
-                .rev()
-                .find(|i| exp.node(&i.path).is_some_and(|n| n.kind == back))
-                .map(|i| i.path.clone())
-            else {
+            let Some(to) = to else {
                 return Next::just(Decision::Blocked(Blocked::BundleInvalid));
             };
-            let collector = exp
-                .edges
-                .iter()
-                .find(|e| e.from == to && e.class == Class::Rework)
-                .and_then(|e| e.collector.clone());
+            let collector = if node.kind == Kind::Review {
+                None
+            } else {
+                exp.edges
+                    .iter()
+                    .find(|e| e.from == to && e.class == Class::Rework)
+                    .and_then(|e| e.collector.clone())
+            };
             synthetic = graph::ExpandedEdge {
                 from: node.name.clone(),
                 key: key.to_owned(),
@@ -882,8 +882,9 @@ impl State {
             }));
         }
         let mut round = None;
-        if edge.class == Class::Rework {
-            let collector = edge.collector.clone().unwrap_or_default();
+        if edge.class == Class::Rework
+            && let Some(collector) = &edge.collector
+        {
             let taken = self
                 .records
                 .iter()
@@ -896,7 +897,7 @@ impl State {
                 })
                 .count() as u64;
             let max = exp
-                .node(&collector)
+                .node(collector)
                 .and_then(|c| c.rounds_max.as_ref())
                 .and_then(|r| r.resolve(&policy.limits))
                 .unwrap_or(0);
@@ -906,7 +907,7 @@ impl State {
                     Kind::SpecCheck => Blocked::PlanRevsExhausted,
                     // A red integrated tree past the round cap (`verify_run.fail
                     // → plan`, proposal orchestrate-mode §3·§5): no round left.
-                    Kind::Verify if exp.node(&collector).is_some_and(|c| c.kind == Kind::Plan) => {
+                    Kind::Verify if exp.node(collector).is_some_and(|c| c.kind == Kind::Plan) => {
                         Blocked::PlanRevsExhausted
                     }
                     _ => Blocked::ReworkCap,
@@ -1964,10 +1965,79 @@ impl State {
         }
     }
 
+    fn has_fresh_test_first(&self, sha: &str) -> bool {
+        self.records
+            .iter()
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::EvidenceTestFirst(e) => Some(
+                    e.green.sha == sha
+                        && (e.kind == crate::record::TestFirstKind::Repair || e.red.is_some()),
+                ),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    fn has_fresh_contract(&self, sha: &str) -> bool {
+        self.records
+            .iter()
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::EvidenceContract(e) => Some(e.broken.is_empty() && e.head.sha == sha),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    fn has_fresh_verify(&self, policy: &Policy, sha: &str) -> bool {
+        let Some(st) = self.verify_state(policy, 0) else {
+            return false;
+        };
+        st.sha == sha
+            && st.unsettled.is_empty()
+            && !st.keys.contains("fail")
+            && !st.keys.contains("error")
+            && st.blocked.is_none()
+    }
+
+    fn fresh_evidence_ok(&self, policy: &Policy, exp: &Expanded, sha: &str) -> bool {
+        for node in exp.fresh_nodes() {
+            let ok = match node.kind {
+                Kind::TestFirst => self.has_fresh_test_first(sha),
+                Kind::Contract => self.has_fresh_contract(sha),
+                Kind::Verify => self.has_fresh_verify(policy, sha),
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
     fn review_step(&self, policy: &Policy, inv: &Invocation, node: &graph::Node) -> Step {
-        let Some((_, sha)) = self.latest_tree() else {
+        let Some((tree_seq, sha)) = self.latest_tree() else {
             return Step::Need(Decision::Review, Effect::None);
         };
+        if let Some(exp) = self.graph() {
+            let pre_verify_stale = exp
+                .fresh_nodes_for(&node.name)
+                .iter()
+                .any(|n| match n.kind {
+                    Kind::TestFirst => !self.has_fresh_test_first(&sha),
+                    Kind::Contract => !self.has_fresh_contract(&sha),
+                    _ => false,
+                });
+            if pre_verify_stale {
+                return Step::Emit {
+                    key: "stale",
+                    facts: vec![tree_seq],
+                    adopted: Vec::new(),
+                    spec_checked: None,
+                };
+            }
+        }
         // A review judges only a verified `(sha, tree_hash)` (v2.10.14): the
         // receipts since the verify invocation that led here, or written for
         // a later commit while the review ran.
@@ -2104,17 +2174,13 @@ impl State {
     /// approvals at that sha, integrity, a clean tree, current spec/plan
     /// revs and no pending spec delta.
     fn done_step(&self, policy: &Policy, inv: &Invocation) -> Step {
-        // A new clean commit recorded after done was entered re-enters the
-        // run-scope verify (`stale`, a kind rule like the done premise):
-        // `done_unmet` is re-evaluated, never a dead end (§6·INV-9, v2.10.14
-        // PR #25 review).
+        let tree_key = |r: &Record| match &r.payload {
+            Payload::EvidenceTree(t) => Some((t.sha.clone(), t.tree_hash.clone())),
+            _ => None,
+        };
         if let Some((tree_seq, _)) = self.latest_tree()
             && tree_seq > inv.entered
         {
-            let tree_key = |r: &Record| match &r.payload {
-                Payload::EvidenceTree(t) => Some((t.sha.clone(), t.tree_hash.clone())),
-                _ => None,
-            };
             let at_entry = self
                 .records
                 .iter()
@@ -2131,12 +2197,22 @@ impl State {
                 };
             }
         }
-        let mut missing: Vec<String> = Vec::new();
         let Some((tree_seq, sha)) = self.latest_tree() else {
             return Step::Block(Blocked::DoneUnmet {
                 missing: vec!["tree".to_owned()],
             });
         };
+        if let Some(exp) = self.graph()
+            && !self.fresh_evidence_ok(policy, &exp, &sha)
+        {
+            return Step::Emit {
+                key: "stale",
+                facts: vec![tree_seq],
+                adopted: Vec::new(),
+                spec_checked: None,
+            };
+        }
+        let mut missing: Vec<String> = Vec::new();
         let mut adopted = vec![(tree_seq, sha.clone())];
         if let Some(st) = self.verify_state(policy, 0) {
             for id in &st.unsettled {
@@ -5376,3 +5452,6 @@ mod parallel_tests {
 
 #[cfg(test)]
 mod revision_interleavings;
+
+#[cfg(test)]
+mod fresh_reentry;
