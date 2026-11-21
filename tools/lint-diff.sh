@@ -2,6 +2,9 @@
 set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+py_bin=${PYTHON:-$(command -v python3 || true)}
+[ -n "$py_bin" ] || { echo "error: python3 not found" >&2; exit 2; }
+
 repo="."
 mode=""
 diff_range=""
@@ -41,18 +44,18 @@ done
 
 if [ -z "$mode" ]; then
     mode="diff"
-    diff_range="origin/main..HEAD"
+    diff_range="origin/main...HEAD"
 fi
 
 rc=0
 if [ "$mode" = "staged" ]; then
-    python3 "$script_dir/lint-no-comments.py" --repo "$repo" --staged || rc=1
-    python3 "$script_dir/lint-rust-invariants.py" --repo "$repo" --staged || rc=1
-    python3 "$script_dir/lint-python-guards.py" --repo "$repo" --staged || rc=1
+    "$py_bin" "$script_dir/lint-no-comments.py" --repo "$repo" --staged || rc=1
+    "$py_bin" "$script_dir/lint-rust-invariants.py" --repo "$repo" --staged || rc=1
+    "$py_bin" "$script_dir/lint-python-guards.py" --repo "$repo" --staged || rc=1
 else
-    python3 "$script_dir/lint-no-comments.py" --repo "$repo" --diff "$diff_range" || rc=1
-    python3 "$script_dir/lint-rust-invariants.py" --repo "$repo" --diff "$diff_range" || rc=1
-    python3 "$script_dir/lint-python-guards.py" --repo "$repo" --diff "$diff_range" || rc=1
+    "$py_bin" "$script_dir/lint-no-comments.py" --repo "$repo" --diff "$diff_range" || rc=1
+    "$py_bin" "$script_dir/lint-rust-invariants.py" --repo "$repo" --diff "$diff_range" || rc=1
+    "$py_bin" "$script_dir/lint-python-guards.py" --repo "$repo" --diff "$diff_range" || rc=1
 fi
 
 exit "$rc"

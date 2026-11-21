@@ -8,7 +8,16 @@ import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
-from lint_diff_lib import build_cli_parser, collect_targets, resolve_mode
+from lint_diff_lib import (
+    NOQA_VALID_RE,
+    TYPE_IGNORE_VALID_RE,
+    Violation,
+    build_cli_parser,
+    collect_targets,
+    is_ident_char,
+    report_violations,
+    resolve_mode,
+)
 from lint_rust_lex import scan_rust_source
 
 EXT_BY_LANG = {
@@ -41,17 +50,23 @@ SPEC_RE = re.compile(
     re.IGNORECASE,
 )
 FORMATTER_RE = re.compile(r"^(?:fmt:\s*(?:off|on|skip)|prettier-ignore|rustfmt::skip)\b")
-NOQA_REASON_RE = re.compile(
-    r"^noqa:\s*[A-Z]{1,4}\d+(?:\s*,\s*[A-Z]{1,4}\d+)*\s+(?:\u2014|--|-|:)\s+\S"
+BIOME_IGNORE_VALID_RE = re.compile(r"^biome-ignore\s+([^\s:]+):\s+\S")
+BIOME_BANNED_RULES = (
+    "correctness/",
+    "lint/correctness/",
+    "security/",
+    "lint/security/",
+    "suspicious/noExplicitAny",
+    "lint/suspicious/noExplicitAny",
+    "suspicious/noEmptyBlockStatements",
+    "lint/suspicious/noEmptyBlockStatements",
+    "nursery/noFloatingPromises",
+    "lint/nursery/noFloatingPromises",
 )
-TYPE_IGNORE_REASON_RE = re.compile(
-    r"^type:\s*ignore\[[A-Za-z0-9_,-]+\]\s+(?:\u2014|--|-|:)\s+\S"
-)
-BIOME_IGNORE_RE = re.compile(r"^biome-ignore(?:-all)?\s+\S+:\s+\S")
 
 CODE_DECL_RE = re.compile(
     r"^(?:"
-    r"let\s+(?:mut\s+)?[A-Za-z_(\[]\S*(?:\s*:\s*[^=]+)?\s*=|"
+    r"(?:let\s+(?:mut\s+)?|const\s+|var\s+)[A-Za-z_(\[{][A-Za-z0-9_,\s:(){}\[\]]*\s*=\s*\S|"
     r"let\s+mut\s+[A-Za-z_]\w*|"
     r"fn\s+[A-Za-z_]\w*\s*[<(]|"
     r"async\s+fn\s+[A-Za-z_]\w*\s*[<(]|"
@@ -61,18 +76,28 @@ CODE_DECL_RE = re.compile(
     r"class\s+[A-Za-z_]\w*\s*[:(]|"
     r"struct\s+[A-Za-z_]\w*\s*[{<(;]|"
     r"enum\s+[A-Za-z_]\w*\s*[{<]|"
-    r"impl(?:\s*<[^>]*>)?\s+[A-Za-z_]\w*"
+    r"impl(?:\s*<[^>]*>)?\s+[A-Za-z_][\w:<>,\s]*(?:\s+for\s+[A-Za-z_][\w:<>,\s]*)?\s*\{"
     r")"
 )
 CODE_CTRL_RE = re.compile(
-    r"^(?:if|elif|else\s+if|while|for|match|switch)\b.*(?:\{\s*$|:\s*$|\)\s*\{)"
+    r"^(?:"
+    r"(?:if|elif|else\s+if|while|for|switch)\s*(?:\([^)]+\)|[^\n]*(?:==|!=|<=|>=|&&|\|\||\bin\b|\bis\b))\s*(?:\{\s*$|:\s*$)|"
+    r"match\s+[A-Za-z_(&*][\w.:()*&]*\s*\{\s*$"
+    r")"
 )
 CODE_IMPORT_RE = re.compile(
     r"^(?:use\s+[A-Za-z_][\w:]*::|from\s+[A-Za-z_.]+\s+import\s+[A-Za-z_*]|import\s+\{)"
 )
-CODE_ASSERT_RE = re.compile(r"^assert(?:_eq|_ne|_matches)?[!(\s]")
+CODE_ASSERT_RE = re.compile(
+    r"^assert(?:_eq|_ne|_matches)?(?:!\s*\(|.*\b(?:in|is|and|or|not)\b|.*(?:==|!=|<=|>=|<|>|,))"
+)
 CODE_STMT_RE = re.compile(
-    r"^(?:return\s+.*[;)\]}]$|[A-Za-z_][\w.:<>]*\([^)]*\)\s*;$|[A-Za-z_][\w.]*\s*=\s*[^=].*;$)"
+    r"^(?:"
+    r"return\s+.*[;)\]}]$|"
+    r"[A-Za-z_][\w.:<>]*\([^)\n]*\)\s*;$|"
+    r"[A-Za-z_][\w.]*\s*=\s*(?:[^=].*;|\d+|['\"\[{]|True\b|False\b|None\b|null\b|undefined\b|[A-Za-z_][\w.]*\([^)\n]*\)\s*$)|"
+    r"[a-z_]\w*(?:\.[A-Za-z_]\w*|::[A-Za-z_]\w*)+\([^)\n]*\)\s*$"
+    r")"
 )
 JSX_CODE_RE = re.compile(r"^\{/\*\s*<[A-Za-z/>]")
 
@@ -98,8 +123,11 @@ REGEX_PREV_KEYWORDS = {
     "void",
     "new",
 }
-PUB_ITEM_RE = re.compile(r"^pub(?:\s*\([^)]*\))?\b")
-PUB_SCOPE_RE = re.compile(r"^pub(?:\s*\([^)]*\))?\s+(?:enum|trait)\b")
+PUB_ITEM_RE = re.compile(r"^pub(?!\s*\()\b")
+PUB_ENUM_SCOPE_RE = re.compile(r"^pub\s+enum\b")
+PUB_TRAIT_SCOPE_RE = re.compile(r"^pub\s+(?:unsafe\s+)?trait\b")
+TRAIT_IMPL_SCOPE_RE = re.compile(r"^impl(?:\s*<[^>]*>)?\s+.*\bfor\b")
+HEREDOC_OP_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
 
 
 @dataclass(frozen=True)
@@ -113,14 +141,7 @@ class CommentEntry:
     is_safety: bool = False
     in_doc_fence: bool = False
     is_jsx_code: bool = False
-
-
-@dataclass(frozen=True)
-class Violation:
-    rule: str
-    path: str
-    line: int
-    message: str
+    in_leading_header: bool = False
 
 
 def _strip_comment_text(raw: str) -> str:
@@ -141,51 +162,72 @@ def _strip_comment_text(raw: str) -> str:
     return s.strip()
 
 
-def _extract_python_comments(content: str) -> list[CommentEntry]:
+def _extract_python_comments(content: str) -> tuple[list[CommentEntry], list[tuple[int, str]]]:
     entries: list[CommentEntry] = []
+    errors: list[tuple[int, str]] = []
+    seen_code = False
     try:
         tokens = tokenize.generate_tokens(io.StringIO(content).readline)
         for tok in tokens:
             if tok.type == tokenize.COMMENT:
                 raw = tok.string
-                entries.append(CommentEntry(line=tok.start[0], raw=raw, text=_strip_comment_text(raw)))
-    except tokenize.TokenError:
-        pass
-    return entries
+                entries.append(
+                    CommentEntry(
+                        line=tok.start[0],
+                        raw=raw,
+                        text=_strip_comment_text(raw),
+                        in_leading_header=not seen_code,
+                    )
+                )
+            elif tok.type not in {
+                tokenize.NL,
+                tokenize.NEWLINE,
+                tokenize.ENCODING,
+                tokenize.ENDMARKER,
+            }:
+                seen_code = True
+    except (tokenize.TokenError, IndentationError) as err:
+        err_line = 1
+        if isinstance(err, tokenize.TokenError) and len(err.args) >= 2 and isinstance(err.args[1], tuple):
+            err_line = err.args[1][0]
+        elif isinstance(err, IndentationError) and err.lineno:
+            err_line = err.lineno
+        errors.append((err_line, f"Python lexing error: {err}"))
+    return entries, errors
 
 
-def _is_ident_char(ch: str) -> bool:
-    return ch.isalnum() or ch == "_"
-
-
-def _rust_line_depths(code_lines: list[str]) -> tuple[list[int], list[bool]]:
-    depths: list[int] = []
+def _rust_implicit_pub_lines(code_lines: list[str]) -> list[bool]:
     implicit_pub_at_line: list[bool] = []
     depth = 0
-    pub_scope_depths: set[int] = set()
+    scope_stack: list[tuple[int, str]] = []
     pending_stmt = ""
 
     for line in code_lines:
         stripped = line.strip()
-        in_pub_scope = depth in pub_scope_depths
-        depths.append(depth)
+        in_pub_scope = bool(scope_stack) and (
+            (scope_stack[-1][1] in {"trait_or_impl", "enum"} and depth == scope_stack[-1][0])
+            or (scope_stack[-1][1] == "enum" and depth == scope_stack[-1][0] + 1)
+        )
         implicit_pub_at_line.append(in_pub_scope)
         if stripped and not stripped.startswith("#"):
             pending_stmt = f"{pending_stmt} {stripped}".strip()
         for ch in line:
             if ch == "{":
                 depth += 1
-                if PUB_SCOPE_RE.match(pending_stmt):
-                    pub_scope_depths.add(depth)
+                if PUB_ENUM_SCOPE_RE.match(pending_stmt):
+                    scope_stack.append((depth, "enum"))
+                elif PUB_TRAIT_SCOPE_RE.match(pending_stmt) or TRAIT_IMPL_SCOPE_RE.match(pending_stmt):
+                    scope_stack.append((depth, "trait_or_impl"))
                 pending_stmt = ""
             elif ch == "}":
-                pub_scope_depths.discard(depth)
+                if scope_stack and scope_stack[-1][0] == depth:
+                    scope_stack.pop()
                 depth = max(0, depth - 1)
                 pending_stmt = ""
             elif ch == ";":
                 pending_stmt = ""
 
-    return depths, implicit_pub_at_line
+    return implicit_pub_at_line
 
 
 def _skip_rust_attributes(code_lines: list[str], idx: int) -> tuple[int, bool]:
@@ -234,13 +276,9 @@ def _has_rust_pub_attachment(
     if target_idx >= n:
         return False
     target_line = code_lines[target_idx].strip()
-    if has_macro_export:
+    if has_macro_export or PUB_ITEM_RE.match(target_line):
         return True
-    if PUB_ITEM_RE.match(target_line):
-        return True
-    if implicit_pub_at_line[target_idx] and not target_line.startswith("}"):
-        return True
-    return False
+    return implicit_pub_at_line[target_idx] and not target_line.startswith("}")
 
 
 def _has_rust_unsafe_adjacent(
@@ -275,20 +313,20 @@ def _extract_rust_comments(content: str) -> list[CommentEntry]:
     lexed = scan_rust_source(content)
     raw_comments = lexed.comments
     code_lines = lexed.code_lines
-    _, implicit_pub_at_line = _rust_line_depths(code_lines)
-    comment_by_line: dict[int, tuple[str, bool, bool]] = {
-        c.line: (c.raw, c.is_doc, c.is_inner) for c in raw_comments
-    }
+    implicit_pub_at_line = _rust_implicit_pub_lines(code_lines)
+    comment_by_line = {c.line: (c.raw, c.is_doc, c.is_inner) for c in raw_comments}
+    first_code_line = next(
+        (idx + 1 for idx, ln in enumerate(code_lines) if ln.strip()),
+        len(code_lines) + 1,
+    )
 
     pub_cache: dict[int, bool] = {}
     safety_lines: set[int] = set()
     fence_lines: set[int] = set()
 
     ordered_lines = sorted(comment_by_line)
-    idx = 0
-    while idx < len(ordered_lines):
-        ln = ordered_lines[idx]
-        raw, is_doc, is_inner = comment_by_line[ln]
+    for idx, ln in enumerate(ordered_lines):
+        raw, is_doc, _ = comment_by_line[ln]
         text = _strip_comment_text(raw)
         if not is_doc and text.upper().startswith("SAFETY:"):
             block_lines = [ln]
@@ -301,7 +339,6 @@ def _extract_rust_comments(content: str) -> list[CommentEntry]:
                 j += 1
             if _has_rust_unsafe_adjacent(code_lines, comment_by_line, ln):
                 safety_lines.update(block_lines)
-        idx += 1
 
     in_fence = False
     prev_doc_ln = -2
@@ -312,8 +349,7 @@ def _extract_rust_comments(content: str) -> list[CommentEntry]:
             continue
         if ln != prev_doc_ln + 1:
             in_fence = False
-        text = _strip_comment_text(raw)
-        if text.startswith("```"):
+        if _strip_comment_text(raw).startswith("```"):
             in_fence = not in_fence
             fence_lines.add(ln)
         elif in_fence:
@@ -339,6 +375,7 @@ def _extract_rust_comments(content: str) -> list[CommentEntry]:
                 is_pub_doc=is_pub or c.is_inner,
                 is_safety=c.line in safety_lines,
                 in_doc_fence=c.line in fence_lines,
+                in_leading_header=c.line < first_code_line,
             )
         )
     return entries
@@ -351,15 +388,106 @@ def _prev_ts_token_allows_regex(content: str, pos: int) -> bool:
     if j < 0:
         return True
     ch = content[j]
-    if ch in "=([,{!:?;|&~^+-*%<>":
+    if ch in "=([,{!:?;|&~^+-*%":
         return True
-    if _is_ident_char(ch):
+    if is_ident_char(ch):
         k = j
-        while k >= 0 and _is_ident_char(content[k]):
+        while k >= 0 and is_ident_char(content[k]):
             k -= 1
-        word = content[k + 1 : j + 1]
-        return word in REGEX_PREV_KEYWORDS
+        return content[k + 1 : j + 1] in REGEX_PREV_KEYWORDS
     return False
+
+
+def _scan_ts_quoted(content: str, i: int, line: int) -> tuple[int, int]:
+    n = len(content)
+    q = content[i]
+    j = i + 1
+    escaped = False
+    while j < n:
+        c = content[j]
+        if c == "\n":
+            line += 1
+            if not escaped:
+                return j + 1, line
+            escaped = False
+        elif escaped:
+            escaped = False
+        elif c == "\\":
+            escaped = True
+        elif c == q:
+            return j + 1, line
+        j += 1
+    return j, line
+
+
+def _scan_ts_regex(content: str, i: int) -> int:
+    n = len(content)
+    j = i + 1
+    escaped = False
+    in_class = False
+    while j < n and content[j] != "\n":
+        c = content[j]
+        if escaped:
+            escaped = False
+        elif c == "\\":
+            escaped = True
+        elif c == "[" and not in_class:
+            in_class = True
+        elif c == "]" and in_class:
+            in_class = False
+        elif c == "/" and not in_class:
+            return j + 1
+        j += 1
+    return j
+
+
+def _scan_ts_block_comment(
+    content: str,
+    i: int,
+    line: int,
+    seen_code: bool,
+) -> tuple[int, int, list[CommentEntry]]:
+    n = len(content)
+    is_jsx = i > 0 and content[:i].rstrip(" \t").endswith("{")
+    end = content.find("*/", i + 2)
+    end = n if end == -1 else end + 2
+    raw_block = content[i:end]
+    if is_jsx and end < n and content[end:].lstrip(" \t").startswith("}"):
+        close_brace = content.find("}", end) + 1
+        raw_block = "{" + content[i:close_brace]
+        end = close_brace
+    is_jsx_code = is_jsx and bool(JSX_CODE_RE.match(raw_block.strip()))
+    out = [
+        CommentEntry(
+            line=line + offset,
+            raw=part,
+            text=_strip_comment_text(part),
+            is_jsx_code=is_jsx_code,
+            in_leading_header=not seen_code,
+        )
+        for offset, part in enumerate(raw_block.splitlines())
+    ]
+    return end, line + raw_block.count("\n"), out
+
+
+def _step_ts_template(
+    content: str,
+    i: int,
+    line: int,
+    template_expr_depths: list[int],
+) -> tuple[int, int, bool]:
+    ch = content[i]
+    if ch == "\n":
+        return i + 1, line + 1, True
+    if ch == "\\":
+        extra_nl = 1 if (i + 1 < len(content) and content[i + 1] == "\n") else 0
+        return i + 2, line + extra_nl, True
+    if content.startswith("${", i):
+        template_expr_depths.append(1)
+        return i + 2, line, False
+    if ch == "`":
+        return i + 1, line, False
+    return i + 1, line, True
 
 
 def _extract_ts_comments(content: str) -> list[CommentEntry]:
@@ -369,127 +497,64 @@ def _extract_ts_comments(content: str) -> list[CommentEntry]:
     line = 1
     template_expr_depths: list[int] = []
     in_template = False
+    seen_code = False
 
     while i < n:
-        ch = content[i]
         if in_template:
-            if ch == "\n":
-                line += 1
-                i += 1
-            elif ch == "\\":
-                if i + 1 < n and content[i + 1] == "\n":
-                    line += 1
-                i += 2
-            elif content.startswith("${", i):
-                template_expr_depths.append(1)
-                in_template = False
-                i += 2
-            elif ch == "`":
-                in_template = False
-                i += 1
-            else:
-                i += 1
+            i, line, in_template = _step_ts_template(content, i, line, template_expr_depths)
             continue
 
+        ch = content[i]
         if ch == "\n":
             line += 1
             i += 1
             continue
-
-        if ch in ("'", '"'):
-            q = ch
-            j = i + 1
-            escaped = False
-            while j < n:
-                c = content[j]
-                if c == "\n":
-                    line += 1
-                    if not escaped:
-                        j += 1
-                        break
-                    escaped = False
-                elif escaped:
-                    escaped = False
-                elif c == "\\":
-                    escaped = True
-                elif c == q:
-                    j += 1
-                    break
-                j += 1
-            i = j
+        if ch.isspace():
+            i += 1
             continue
-
+        if ch in ("'", '"'):
+            seen_code = True
+            i, line = _scan_ts_quoted(content, i, line)
+            continue
         if ch == "`":
+            seen_code = True
             in_template = True
             i += 1
             continue
-
-        if template_expr_depths:
+        if template_expr_depths and ch in ("{", "}"):
             if ch == "{":
                 template_expr_depths[-1] += 1
-                i += 1
-                continue
-            if ch == "}":
+            else:
                 template_expr_depths[-1] -= 1
                 if template_expr_depths[-1] == 0:
                     template_expr_depths.pop()
                     in_template = True
-                i += 1
-                continue
-
+            i += 1
+            continue
         if content.startswith("//", i):
             end = content.find("\n", i)
-            if end == -1:
-                end = n
+            end = n if end == -1 else end
             raw = content[i:end]
-            entries.append(CommentEntry(line=line, raw=raw, text=_strip_comment_text(raw)))
-            i = end
-            continue
-
-        if content.startswith("/*", i):
-            is_jsx = i > 0 and content[:i].rstrip(" \t").endswith("{")
-            end = content.find("*/", i + 2)
-            end = n if end == -1 else end + 2
-            raw_block = content[i:end]
-            if is_jsx and end < n and content[end:].lstrip(" \t").startswith("}"):
-                close_brace = content.find("}", end) + 1
-                raw_block = "{" + content[i:close_brace]
-                end = close_brace
-            is_jsx_code = is_jsx and bool(JSX_CODE_RE.match(raw_block.strip()))
-            for offset, part in enumerate(raw_block.splitlines()):
-                entries.append(
-                    CommentEntry(
-                        line=line + offset,
-                        raw=part,
-                        text=_strip_comment_text(part),
-                        is_jsx_code=is_jsx_code,
-                    )
+            entries.append(
+                CommentEntry(
+                    line=line,
+                    raw=raw,
+                    text=_strip_comment_text(raw),
+                    in_leading_header=not seen_code,
                 )
-            line += raw_block.count("\n")
+            )
             i = end
             continue
-
-        if ch == "/" and _prev_ts_token_allows_regex(content, i):
-            j = i + 1
-            escaped = False
-            in_class = False
-            while j < n and content[j] != "\n":
-                c = content[j]
-                if escaped:
-                    escaped = False
-                elif c == "\\":
-                    escaped = True
-                elif c == "[" and not in_class:
-                    in_class = True
-                elif c == "]" and in_class:
-                    in_class = False
-                elif c == "/" and not in_class:
-                    j += 1
-                    break
-                j += 1
-            i = j
+        if content.startswith("/*", i):
+            end, line, block_entries = _scan_ts_block_comment(content, i, line, seen_code)
+            entries.extend(block_entries)
+            i = end
             continue
-
+        if ch == "/" and _prev_ts_token_allows_regex(content, i):
+            seen_code = True
+            i = _scan_ts_regex(content, i)
+            continue
+        seen_code = True
         i += 1
 
     return entries
@@ -497,102 +562,141 @@ def _extract_ts_comments(content: str) -> list[CommentEntry]:
 
 def _extract_sh_comments(content: str) -> list[CommentEntry]:
     entries: list[CommentEntry] = []
-    n = len(content)
-    i = 0
-    line = 1
+    lines = content.splitlines(keepends=True)
     in_single = False
     in_double = False
-    escaped = False
+    heredoc_queue: list[tuple[str, bool]] = []
+    seen_code = False
 
-    while i < n:
-        ch = content[i]
-        if ch == "\n":
-            line += 1
-            escaped = False
-            i += 1
+    for line_no, raw_line in enumerate(lines, start=1):
+        line_text = raw_line.rstrip("\r\n")
+        if heredoc_queue:
+            delim, strip_tabs = heredoc_queue[0]
+            candidate = line_text.lstrip("\t") if strip_tabs else line_text
+            if candidate == delim:
+                heredoc_queue.pop(0)
             continue
-        if in_single:
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
+
+        n = len(line_text)
+        i = 0
+        escaped = False
+        comment_idx: int | None = None
+        while i < n:
+            ch = line_text[i]
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+                i += 1
+                continue
             if escaped:
                 escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\":
-            escaped = True
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            i += 1
-            continue
-        if ch == "#":
-            prev = content[i - 1] if i > 0 else "\n"
-            if i == 0 or prev.isspace() or prev in ";|&()":
-                end = content.find("\n", i)
-                if end == -1:
-                    end = n
-                raw = content[i:end]
-                entries.append(CommentEntry(line=line, raw=raw, text=_strip_comment_text(raw)))
-                i = end
+                i += 1
                 continue
-        i += 1
+            if ch == "\\":
+                escaped = True
+                i += 1
+                continue
+            if ch == "'":
+                seen_code = True
+                in_single = True
+                i += 1
+                continue
+            if ch == '"':
+                seen_code = True
+                in_double = True
+                i += 1
+                continue
+            if ch == "#":
+                prev = line_text[i - 1] if i > 0 else "\n"
+                if i == 0 or prev.isspace() or prev in ";|&()":
+                    raw = line_text[i:]
+                    comment_idx = i
+                    entries.append(
+                        CommentEntry(
+                            line=line_no,
+                            raw=raw,
+                            text=_strip_comment_text(raw),
+                            in_leading_header=not seen_code,
+                        )
+                    )
+                    break
+            if not ch.isspace():
+                seen_code = True
+            i += 1
+
+        code_segment = line_text if comment_idx is None else line_text[:comment_idx]
+        for hm in HEREDOC_OP_RE.finditer(code_segment):
+            delim = hm.group(2) or hm.group(3) or hm.group(4)
+            if delim:
+                heredoc_queue.append((delim, hm.group(1) == "-"))
 
     return entries
 
 
-def extract_comments(path: str, content: str) -> list[CommentEntry]:
+def extract_comments(path: str, content: str) -> tuple[list[CommentEntry], list[tuple[int, str]]]:
     ext = Path(path).suffix
     if ext == ".py":
         return _extract_python_comments(content)
     if ext == ".rs":
-        return _extract_rust_comments(content)
+        return _extract_rust_comments(content), []
     if ext in TS_LIKE_EXTS:
-        return _extract_ts_comments(content)
+        return _extract_ts_comments(content), []
     if ext == ".sh":
-        return _extract_sh_comments(content)
-    return []
+        return _extract_sh_comments(content), []
+    return [], []
+
+
+def _is_valid_biome_ignore(text: str) -> bool:
+    m = BIOME_IGNORE_VALID_RE.match(text)
+    if not m:
+        return False
+    rule = m.group(1)
+    return not any(rule.startswith(prefix) for prefix in BIOME_BANNED_RULES)
 
 
 def _is_exempt_general(entry: CommentEntry) -> bool:
     if entry.line == 1 and entry.raw.startswith("#!"):
         return True
-    if entry.line <= 8 and LICENSE_RE.search(entry.text):
+    if entry.in_leading_header and entry.line <= 15 and LICENSE_RE.search(entry.text):
         return True
     if entry.is_safety:
         return True
     if FORMATTER_RE.match(entry.text):
         return True
-    if NOQA_REASON_RE.match(entry.text):
+    if NOQA_VALID_RE.match(entry.text):
         return True
-    if TYPE_IGNORE_REASON_RE.match(entry.text):
+    if TYPE_IGNORE_VALID_RE.match(entry.text):
         return True
-    if BIOME_IGNORE_RE.match(entry.text):
+    if _is_valid_biome_ignore(entry.text):
         return True
     if SPEC_RE.match(entry.text):
         return True
     return False
 
 
+def _is_banned_biome_suppression(text: str) -> bool:
+    if text.startswith("biome-ignore-all"):
+        return True
+    return text.startswith("biome-ignore") and not _is_valid_biome_ignore(text)
+
+
 def check_file(path: str, content: str, added_lines: set[int] | None) -> list[Violation]:
-    violations: list[Violation] = []
+    content = content.replace("\r\n", "\n")
+    entries, lex_errors = extract_comments(path, content)
+    violations: list[Violation] = [
+        Violation(rule="NC-SYNTAX", path=path, line=ln, message=msg) for ln, msg in lex_errors
+    ]
     ext = Path(path).suffix
-    for entry in extract_comments(path, content):
+    for entry in entries:
         if added_lines is not None and entry.line not in added_lines:
             continue
         if _is_exempt_general(entry):
@@ -611,6 +715,17 @@ def check_file(path: str, content: str, added_lines: set[int] | None) -> list[Vi
             continue
 
         if not text:
+            continue
+
+        if _is_banned_biome_suppression(text):
+            violations.append(
+                Violation(
+                    rule="NC-5",
+                    path=path,
+                    line=entry.line,
+                    message="banned safety/correctness or unreasoned biome-ignore suppression (ADR-0001 Exception 3)",
+                )
+            )
             continue
 
         if not (entry.is_pub_doc and MD_TABLE_SEP_RE.match(text)):
@@ -699,12 +814,7 @@ def main(argv: list[str]) -> int:
     for target in targets:
         violations.extend(check_file(target.path, target.content, target.added_lines))
 
-    for v in violations:
-        print(f"{v.path}:{v.line}: [{v.rule}] {v.message}", file=sys.stderr)
-    if violations:
-        print(f"lint-no-comments: {len(violations)} violation(s)", file=sys.stderr)
-        return 1
-    return 0
+    return report_violations("lint-no-comments", violations)
 
 
 if __name__ == "__main__":

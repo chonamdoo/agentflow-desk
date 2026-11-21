@@ -3,10 +3,30 @@ from __future__ import annotations
 import argparse
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+NOQA_DIRECTIVE_RE = re.compile(r"^noqa\b", re.IGNORECASE)
+NOQA_VALID_RE = re.compile(
+    r"^noqa:\s*[A-Z]{1,6}\d+(?:\s*,\s*[A-Z]{1,6}\d+)*\s+(?:\u2014|--|-|:)\s+\S"
+)
+TYPE_IGNORE_DIRECTIVE_RE = re.compile(r"^type:\s*ignore\b", re.IGNORECASE)
+TYPE_IGNORE_VALID_RE = re.compile(
+    r"^type:\s*ignore\[[A-Za-z0-9_,-]+(?:\s*,\s*[A-Za-z0-9_,-]+)*\]\s+(?:\u2014|--|-|:)\s+\S"
+)
+PRAGMA_DIRECTIVE_RE = re.compile(r"^pragma:\s*no\s+cover\b", re.IGNORECASE)
+PRAGMA_VALID_RE = re.compile(r"^pragma:\s*no\s+cover\s+(?:\u2014|--|-|:)\s+\S")
+
+
+@dataclass(frozen=True)
+class Violation:
+    rule: str
+    path: str
+    line: int
+    message: str
 
 
 @dataclass(frozen=True)
@@ -16,13 +36,26 @@ class LintTarget:
     added_lines: set[int] | None
 
 
+def is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def report_violations(tool_name: str, violations: list[Violation]) -> int:
+    for v in violations:
+        print(f"{v.path}:{v.line}: [{v.rule}] {v.message}", file=sys.stderr)
+    if violations:
+        print(f"{tool_name}: {len(violations)} violation(s)", file=sys.stderr)
+        return 1
+    return 0
+
+
 def parse_diff_head(diff_spec: str) -> str | None:
     if "..." in diff_spec:
         _, _, head = diff_spec.partition("...")
         return head or "HEAD"
     if ".." in diff_spec:
         _, _, head = diff_spec.partition("..")
-        return head or None
+        return head or "HEAD"
     return None
 
 
@@ -46,7 +79,7 @@ def read_git_blobs(repo: Path, specs: list[tuple[str, str]]) -> dict[str, str]:
     raw = _run_git(repo, ["cat-file", "--batch"], input_bytes=query)
     out: dict[str, str] = {}
     pos = 0
-    for path, _ in specs:
+    for path, rev in specs:
         nl = raw.find(b"\n", pos)
         if nl == -1:
             raise RuntimeError(f"unexpected git cat-file output for {path}")
@@ -54,7 +87,7 @@ def read_git_blobs(repo: Path, specs: list[tuple[str, str]]) -> dict[str, str]:
         pos = nl + 1
         parts = header.split()
         if len(parts) >= 2 and parts[1] == "missing":
-            continue
+            raise RuntimeError(f"missing git blob for {rev}:{path}")
         if len(parts) < 3 or parts[1] != "blob":
             raise RuntimeError(f"unexpected git object header for {path}: {header}")
         size = int(parts[2])
@@ -64,29 +97,80 @@ def read_git_blobs(repo: Path, specs: list[tuple[str, str]]) -> dict[str, str]:
     return out
 
 
+def _unquote_git_path(raw: str) -> str:
+    raw = raw.rstrip("\t")
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        buf = bytearray()
+        i = 1
+        end = len(raw) - 1
+        escapes = {"n": 10, "r": 13, "t": 9, "\\": 92, '"': 34, "a": 7, "b": 8, "f": 12, "v": 11}
+        while i < end:
+            if raw[i] == "\\" and i + 1 < end:
+                nxt = raw[i + 1]
+                if nxt in escapes:
+                    buf.append(escapes[nxt])
+                    i += 2
+                    continue
+                if i + 3 < end and all(c in "01234567" for c in raw[i + 1 : i + 4]):
+                    buf.append(int(raw[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+            buf.extend(raw[i].encode("utf-8"))
+            i += 1
+        raw = buf.decode("utf-8", errors="replace")
+    if raw.startswith("b/"):
+        return raw[2:]
+    return raw
+
+
 def _parse_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
     added: dict[str, set[int]] = {}
     current_path: str | None = None
+    in_header = True
+    remaining_hunk_lines = 0
+
     for line in diff_text.splitlines():
-        if line.startswith("+++ "):
-            target = line[4:]
-            if target == "/dev/null":
-                current_path = None
-            elif target.startswith("b/"):
-                current_path = target[2:]
-            else:
-                current_path = target
-            if current_path is not None:
-                added.setdefault(current_path, set())
+        if remaining_hunk_lines > 0:
+            if line.startswith("\\"):
+                continue
+            if line.startswith(("+", "-", " ")):
+                remaining_hunk_lines -= 1
+                continue
+            remaining_hunk_lines = 0
+            in_header = True
+
+        if line.startswith("diff --git "):
+            in_header = True
+            current_path = None
             continue
-        if current_path is None:
+
+        if in_header:
+            if line.startswith("+++ "):
+                target = line[4:]
+                if target.rstrip("\t") == "/dev/null":
+                    current_path = None
+                else:
+                    current_path = _unquote_git_path(target)
+                    added.setdefault(current_path, set())
+                continue
+            match = HUNK_RE.match(line)
+            if match and current_path is not None:
+                start = int(match.group(1))
+                count = int(match.group(2)) if match.group(2) is not None else 1
+                if count > 0:
+                    added[current_path].update(range(start, start + count))
+                remaining_hunk_lines = count
+                in_header = False
             continue
+
         match = HUNK_RE.match(line)
-        if match:
+        if match and current_path is not None:
             start = int(match.group(1))
             count = int(match.group(2)) if match.group(2) is not None else 1
             if count > 0:
                 added[current_path].update(range(start, start + count))
+            remaining_hunk_lines = count
+
     return added
 
 
@@ -129,7 +213,16 @@ def collect_targets(
             )
         return targets
 
-    diff_args = ["diff", "--no-color", "--unified=0", "--diff-filter=AMCR"]
+    diff_args = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--unified=0",
+        "--diff-filter=AMCR",
+    ]
     if mode == "staged":
         diff_args.append("--cached")
         blob_rev: str | None = ""
@@ -163,7 +256,7 @@ def collect_subdir_python_files(
 ) -> dict[str, str]:
     if mode == "staged":
         raw = _run_git(repo, ["ls-files", "--cached", "--", subdir]).decode("utf-8", errors="replace")
-        paths = [p for p in raw.splitlines() if p.endswith(".py")]
+        paths = [_unquote_git_path(p) for p in raw.splitlines() if p.endswith(".py")]
         return read_git_blobs(repo, [(p, "") for p in sorted(paths)])
     if mode == "diff" and diff_spec is not None:
         head_rev = parse_diff_head(diff_spec)
@@ -171,7 +264,7 @@ def collect_subdir_python_files(
             raw = _run_git(repo, ["ls-tree", "-r", "--name-only", head_rev, "--", subdir]).decode(
                 "utf-8", errors="replace"
             )
-            paths = [p for p in raw.splitlines() if p.endswith(".py")]
+            paths = [_unquote_git_path(p) for p in raw.splitlines() if p.endswith(".py")]
             return read_git_blobs(repo, [(p, head_rev) for p in sorted(paths)])
     root = repo / subdir
     if not root.is_dir():

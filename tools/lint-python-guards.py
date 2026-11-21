@@ -6,14 +6,21 @@ import io
 import re
 import sys
 import tokenize
-from dataclasses import dataclass
 from pathlib import Path
 
 from lint_diff_lib import (
+    NOQA_DIRECTIVE_RE,
+    NOQA_VALID_RE,
+    PRAGMA_DIRECTIVE_RE,
+    PRAGMA_VALID_RE,
+    TYPE_IGNORE_DIRECTIVE_RE,
+    TYPE_IGNORE_VALID_RE,
     LintTarget,
+    Violation,
     build_cli_parser,
     collect_subdir_python_files,
     collect_targets,
+    report_violations,
     resolve_mode,
 )
 
@@ -31,11 +38,7 @@ P6_FORBIDDEN_TOKENS = (
     ".agent-flow/runs",
     "agent-flow/runs",
     "agent-flow/control.jsonl",
-    ".agent-flow/control.jsonl",
-    ".agent-flow/bindings",
-    ".agent-flow/claims",
-    ".agent-flow/scopes",
-    ".agent-flow/ledger.jsonl",
+    ".agent-flow",
     ".owner",
     "claims",
     "scopes",
@@ -53,6 +56,10 @@ P6_FORBIDDEN_TOKENS = (
     "verify-",
     "control-",
     "start-",
+)
+
+SAFE_AGENT_FLOW_RE = re.compile(
+    r"(?:^|/)\.agent-flow-scratch(?:/|$)|(?:^|/)\.agent-flow/(?:profiles|bin|skills|spec\.md)(?:/|$)"
 )
 
 P6_WRITE_METHODS = frozenset(
@@ -99,33 +106,31 @@ P6_OS_WRITE_FUNCS = frozenset(
         "chown",
     }
 )
+P6_CLI_MUTATE_CMDS = frozenset(
+    {"rm", "mv", "cp", "touch", "chmod", "truncate", "ln", "mkdir", "rmdir", "tee"}
+)
 P6_OS_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"})
 
+HARMLESS_DEVNULL_RE = re.compile(r"\b\d*>\s*/dev/null\b")
 SHELL_MUTATE_RE = re.compile(
     r"(?:>>?|\b(?:rm|mv|cp|touch|chmod|ln|mkdir|rmdir|truncate|tee)\b)"
 )
 PY_WRITE_SNIPPET_RE = re.compile(
     r"\b(?:open|os\.open|write_text|write_bytes|unlink|rmdir|mkdir|rename|replace|rmtree)\b"
 )
-
-NOQA_DIRECTIVE_RE = re.compile(r"^#\s*noqa\b", re.IGNORECASE)
-NOQA_VALID_RE = re.compile(
-    r"^#\s*noqa:\s*[A-Z]{1,4}\d+(?:\s*,\s*[A-Z]{1,4}\d+)*\s+(?:\u2014|--|-|:)\s+\S"
+SUBPROCESS_CALLS = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+TRY_STAR_TYPE = getattr(ast, "TryStar", ())
+COMPOUND_STMT_TYPES = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    ast.Match,
+    *((TRY_STAR_TYPE,) if TRY_STAR_TYPE else ()),
 )
-TYPE_IGNORE_DIRECTIVE_RE = re.compile(r"^#\s*type:\s*ignore\b", re.IGNORECASE)
-TYPE_IGNORE_VALID_RE = re.compile(
-    r"^#\s*type:\s*ignore\[[A-Za-z0-9_,-]+\]\s+(?:\u2014|--|-|:)\s+\S"
-)
-PRAGMA_DIRECTIVE_RE = re.compile(r"^#\s*pragma:\s*no\s+cover\b", re.IGNORECASE)
-PRAGMA_VALID_RE = re.compile(r"^#\s*pragma:\s*no\s+cover\s+(?:\u2014|--|-|:)\s+\S")
-
-
-@dataclass(frozen=True)
-class Violation:
-    rule: str
-    path: str
-    line: int
-    message: str
 
 
 def _is_afdesk_path(path: str) -> bool:
@@ -143,18 +148,31 @@ def _node_overlaps(node: ast.AST, added_lines: set[int] | None) -> bool:
 
 def _check_py_guard_1(path: str, tree: ast.AST, added_lines: set[int] | None) -> list[Violation]:
     effective_added = None if _is_afdesk_path(path) else added_lines
-    imported_pytest_skip: set[str] = set()
-    imported_unittest_skip: set[str] = set()
+    pytest_aliases = {"pytest"}
+    unittest_aliases = {"unittest"}
+    imported_skip_fns: set[str] = set()
+    imported_skip_attrs: set[str] = set()
+
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            if node.module == "pytest":
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pytest":
+                    pytest_aliases.add(alias.asname or "pytest")
+                elif alias.name == "unittest":
+                    unittest_aliases.add(alias.asname or "unittest")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module in {"pytest", "_pytest.outcomes"}:
                 for alias in node.names:
-                    if alias.name in {"skip", "xfail", "importorskip"}:
-                        imported_pytest_skip.add(alias.asname or alias.name)
+                    if alias.name in {"skip", "xfail", "importorskip", "Failed"}:
+                        imported_skip_fns.add(alias.asname or alias.name)
             elif node.module == "unittest":
                 for alias in node.names:
-                    if alias.name in {"skip", "skipIf", "skipUnless"}:
-                        imported_unittest_skip.add(alias.asname or alias.name)
+                    if alias.name in {"skip", "skipIf", "skipUnless", "expectedFailure", "SkipTest"}:
+                        imported_skip_fns.add(alias.asname or alias.name)
+            elif node.module == "pytest.mark":
+                for alias in node.names:
+                    if alias.name in {"skip", "skipif", "xfail"}:
+                        imported_skip_attrs.add(alias.asname or alias.name)
 
     violations: list[Violation] = []
     seen: set[tuple[int, str]] = set()
@@ -170,26 +188,39 @@ def _check_py_guard_1(path: str, tree: ast.AST, added_lines: set[int] | None) ->
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
+            base = node.value
             if node.attr in {"skip", "skipif", "xfail"}:
-                base = node.value
                 if (isinstance(base, ast.Attribute) and base.attr == "mark") or (
                     isinstance(base, ast.Name) and base.id == "mark"
                 ):
                     add_violation(node, f"pytest.mark.{node.attr} is forbidden")
-            elif isinstance(node.value, ast.Name) and node.value.id == "unittest" and node.attr.startswith("skip"):
+            elif isinstance(base, ast.Name) and base.id in unittest_aliases and (
+                node.attr.startswith("skip") or node.attr in {"expectedFailure", "SkipTest"}
+            ):
                 add_violation(node, f"unittest.{node.attr} is forbidden")
+            elif (
+                isinstance(base, ast.Attribute)
+                and isinstance(base.value, ast.Name)
+                and base.value.id in pytest_aliases
+                and base.attr == "skip"
+                and node.attr == "Exception"
+            ):
+                add_violation(node, "pytest.skip.Exception is forbidden")
         elif isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
-                if fn.value.id == "pytest" and fn.attr in {"skip", "xfail", "importorskip"}:
+                if fn.value.id in pytest_aliases and fn.attr in {"skip", "xfail", "importorskip"}:
                     add_violation(node, f"pytest.{fn.attr}() is forbidden")
-                elif fn.value.id == "unittest" and fn.attr.startswith("skip"):
+                elif fn.value.id in unittest_aliases and (
+                    fn.attr.startswith("skip") or fn.attr in {"expectedFailure", "SkipTest"}
+                ):
                     add_violation(node, f"unittest.{fn.attr}() is forbidden")
             elif isinstance(fn, ast.Attribute) and fn.attr == "skipTest":
                 add_violation(node, "skipTest() is forbidden")
-            elif isinstance(fn, ast.Name):
-                if fn.id in imported_pytest_skip or fn.id in imported_unittest_skip:
-                    add_violation(node, f"{fn.id}() skip/xfail helper is forbidden")
+            elif isinstance(fn, ast.Name) and fn.id in imported_skip_fns:
+                add_violation(node, f"{fn.id}() skip/xfail helper is forbidden")
+        elif isinstance(node, ast.Name) and node.id in imported_skip_attrs:
+            add_violation(node, f"{node.id} mark is forbidden")
 
     return violations
 
@@ -198,12 +229,10 @@ def _literal_join_text(node: ast.AST) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.JoinedStr):
-        parts: list[str] = []
-        for val in node.values:
-            if isinstance(val, ast.Constant) and isinstance(val.value, str):
-                parts.append(val.value)
-            else:
-                parts.append("{_}")
+        parts = [
+            val.value if (isinstance(val, ast.Constant) and isinstance(val.value, str)) else "{_}"
+            for val in node.values
+        ]
         return "".join(parts)
     if isinstance(node, ast.BinOp):
         left = _literal_join_text(node.left)
@@ -232,8 +261,9 @@ def _literal_join_text(node: ast.AST) -> str | None:
 
 
 def _match_forbidden_token(text: str) -> str | None:
+    cleaned = SAFE_AGENT_FLOW_RE.sub("", text)
     for tok in P6_FORBIDDEN_TOKENS:
-        if tok in text:
+        if tok in cleaned:
             return tok
     if text == "active":
         return "active"
@@ -243,14 +273,17 @@ def _match_forbidden_token(text: str) -> str | None:
 def _expr_contains_forbidden(node: ast.AST, tainted: set[str]) -> str | None:
     joined = _literal_join_text(node)
     if joined is not None:
-        hit = _match_forbidden_token(joined)
-        if hit is not None:
-            return hit
-
+        return _match_forbidden_token(joined)
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return _match_forbidden_token(node.value)
     if isinstance(node, ast.Name):
         return node.id if node.id in tainted else None
+    if isinstance(node, ast.Attribute):
+        return _expr_contains_forbidden(node.value, tainted)
+    if isinstance(node, ast.Subscript):
+        return _expr_contains_forbidden(node.value, tainted) or _expr_contains_forbidden(
+            node.slice, tainted
+        )
     if isinstance(node, ast.JoinedStr):
         for val in node.values:
             hit = _expr_contains_forbidden(val, tainted)
@@ -324,21 +357,20 @@ def _extract_inline_source(node: ast.AST, tainted: set[str]) -> tuple[str | None
     return None, False
 
 
-def _is_python_argv_head(node: ast.AST) -> bool:
+def _has_shell_mutation(text: str) -> bool:
+    stripped = HARMLESS_DEVNULL_RE.sub("", text)
+    return bool(SHELL_MUTATE_RE.search(stripped))
+
+
+def _argv_cmd_name(node: ast.AST) -> str | None:
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-        return node.value.id == "sys" and node.attr == "executable"
+        if node.value.id == "sys" and node.attr == "executable":
+            return "python"
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        base = Path(node.value).name
-        return base.startswith("python")
+        return Path(node.value).name
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "str":
-        return bool(node.args) and _is_python_argv_head(node.args[0])
-    return False
-
-
-def _is_shell_argv_head(node: ast.AST) -> bool:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return Path(node.value).name in {"sh", "bash", "dash", "zsh"}
-    return False
+        return _argv_cmd_name(node.args[0]) if node.args else None
+    return None
 
 
 def _check_inline_subprocess_node(
@@ -348,20 +380,55 @@ def _check_inline_subprocess_node(
     line_offset: int,
 ) -> list[Violation]:
     elts = seq.elts
-    if len(elts) < 3:
+    if len(elts) < 2:
         return []
     violations: list[Violation] = []
-    for idx in range(len(elts) - 1):
+    cmd_idx = 1 if (_argv_cmd_name(elts[0]) == "env" and len(elts) >= 3) else 0
+    cmd_name = _argv_cmd_name(elts[cmd_idx])
+
+    if cmd_name in P6_CLI_MUTATE_CMDS:
+        for arg in elts[cmd_idx + 1 :]:
+            hit = _expr_contains_forbidden(arg, tainted)
+            if hit:
+                ln = line_offset + getattr(arg, "lineno", getattr(seq, "lineno", 1))
+                violations.append(
+                    Violation(
+                        rule="PY-GUARD-2",
+                        path=path,
+                        line=ln,
+                        message=f"P6 CLI {cmd_name} on {hit!r}",
+                    )
+                )
+        return violations
+
+    is_python = bool(cmd_name and cmd_name.startswith("python"))
+    is_shell = cmd_name in {"sh", "bash", "dash", "zsh"}
+    if not (is_python or is_shell):
+        return []
+
+    for idx in range(cmd_idx + 1, len(elts) - 1):
         flag = elts[idx]
-        if not (isinstance(flag, ast.Constant) and flag.value == "-c"):
+        if not (
+            isinstance(flag, ast.Constant)
+            and isinstance(flag.value, str)
+            and flag.value.startswith("-")
+            and "c" in flag.value
+        ):
             continue
         code_node = elts[idx + 1]
         snippet, expr_tainted = _extract_inline_source(code_node, tainted)
         if snippet is None:
             continue
+        extra_taint_hits = [
+            hit for a in elts[idx + 2 :] if (hit := _expr_contains_forbidden(a, tainted)) is not None
+        ]
         lineno = line_offset + getattr(code_node, "lineno", getattr(seq, "lineno", 1))
-        if _is_python_argv_head(elts[0]):
-            init_tainted = {"_p6_expr"} if expr_tainted else set()
+        if is_python:
+            init_tainted = set()
+            if expr_tainted:
+                init_tainted.add("_p6_expr")
+            if extra_taint_hits:
+                init_tainted.update({"sys", "argv"})
             try:
                 violations.extend(
                     _check_p6_ast(
@@ -373,7 +440,7 @@ def _check_inline_subprocess_node(
                 )
             except SyntaxError:
                 tok = _match_forbidden_token(snippet)
-                if (tok or expr_tainted) and PY_WRITE_SNIPPET_RE.search(snippet):
+                if (tok or expr_tainted or extra_taint_hits) and PY_WRITE_SNIPPET_RE.search(snippet):
                     violations.append(
                         Violation(
                             rule="PY-GUARD-2",
@@ -382,15 +449,16 @@ def _check_inline_subprocess_node(
                             message=f"P6 inline python -c write on {tok or 'tainted expr'!r}",
                         )
                     )
-        elif _is_shell_argv_head(elts[0]):
+        elif is_shell:
             tok = _match_forbidden_token(snippet)
-            if (tok or expr_tainted) and SHELL_MUTATE_RE.search(snippet):
+            if (tok or expr_tainted or extra_taint_hits) and _has_shell_mutation(snippet):
+                label = tok or (extra_taint_hits[0] if extra_taint_hits else "tainted expr")
                 violations.append(
                     Violation(
                         rule="PY-GUARD-2",
                         path=path,
                         line=lineno,
-                        message=f"P6 inline shell -c mutation on {tok or 'tainted expr'!r}",
+                        message=f"P6 inline shell -c mutation on {label!r}",
                     )
                 )
     return violations
@@ -475,13 +543,13 @@ def _check_open_call_p6(
                 if hit:
                     return [Violation(rule="PY-GUARD-2", path=path, line=ln, message=f"P6 os.open(write) on {hit!r}")]
             return []
-        if mod == "io":
+        if mod in {"io", "builtins", "Path"}:
             path_arg = _call_arg(call, 0, "file")
             mode_arg = _call_arg(call, 1, "mode")
             if path_arg is not None and _is_write_mode_expr(mode_arg, write_modes):
                 hit = _expr_contains_forbidden(path_arg, tainted)
                 if hit:
-                    return [Violation(rule="PY-GUARD-2", path=path, line=ln, message=f"P6 io.open(write) on {hit!r}")]
+                    return [Violation(rule="PY-GUARD-2", path=path, line=ln, message=f"P6 {mod}.open(write) on {hit!r}")]
             return []
     if isinstance(call.func, ast.Name):
         path_arg = _call_arg(call, 0, "file")
@@ -500,6 +568,43 @@ def _check_open_call_p6(
     return []
 
 
+def _is_non_path_literal(node: ast.AST) -> bool:
+    return isinstance(node, (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Dict, ast.Set))
+
+
+def _check_shell_call_p6(call: ast.Call, path: str, ln: int, tainted: set[str]) -> list[Violation]:
+    is_os_system = (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "os"
+        and call.func.attr == "system"
+    )
+    is_subprocess_shell = (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "subprocess"
+        and call.func.attr in SUBPROCESS_CALLS
+        and any(
+            k.arg == "shell" and isinstance(k.value, ast.Constant) and k.value.value is True
+            for k in call.keywords
+        )
+    )
+    if not (is_os_system or is_subprocess_shell):
+        return []
+    cmd_arg = _call_arg(call, 0, "args")
+    if cmd_arg is None:
+        return []
+    snippet, expr_tainted = _extract_inline_source(cmd_arg, tainted)
+    hit = _expr_contains_forbidden(cmd_arg, tainted)
+    if snippet is not None:
+        if (hit or expr_tainted) and _has_shell_mutation(snippet):
+            return [Violation(rule="PY-GUARD-2", path=path, line=ln, message=f"P6 shell command on {hit or 'tainted expr'!r}")]
+        return []
+    if hit:
+        return [Violation(rule="PY-GUARD-2", path=path, line=ln, message=f"P6 shell command on {hit!r}")]
+    return []
+
+
 def _check_p6_call(
     call: ast.Call,
     path: str,
@@ -509,15 +614,20 @@ def _check_p6_call(
     write_modes: set[str],
 ) -> list[Violation]:
     ln = line_offset + call.lineno
+    shell_hits = _check_shell_call_p6(call, path, ln, tainted)
+    if shell_hits:
+        return shell_hits
     if isinstance(call.func, ast.Attribute):
         method = call.func.attr
-        if method in P6_OS_WRITE_FUNCS or method in P6_WRITE_METHODS:
+        is_os_or_shutil = isinstance(call.func.value, ast.Name) and call.func.value.id in {"os", "shutil"}
+        if is_os_or_shutil and method in P6_OS_WRITE_FUNCS:
+            return _check_call_args_p6(call, f"{call.func.value.id}.{method}()", path, ln, tainted)
+        if method in P6_WRITE_METHODS and not _is_non_path_literal(call.func.value):
             out: list[Violation] = []
-            if method in P6_WRITE_METHODS:
-                hit = _expr_contains_forbidden(call.func.value, tainted)
-                if hit:
-                    out.append(Violation(rule="PY-GUARD-2", path=path, line=ln, message=f"P6 direct .{method}() on {hit!r}"))
-            if method not in {"write_text", "write_bytes", "touch"}:
+            hit = _expr_contains_forbidden(call.func.value, tainted)
+            if hit:
+                out.append(Violation(rule="PY-GUARD-2", path=path, line=ln, message=f"P6 direct .{method}() on {hit!r}"))
+            if method in {"rename", "replace", "symlink_to", "hardlink_to"} and len(call.args) <= 1:
                 out.extend(_check_call_args_p6(call, f".{method}()", path, ln, tainted))
             return out
         if method == "open":
@@ -529,6 +639,59 @@ def _check_p6_call(
         if fname in P6_OS_WRITE_FUNCS:
             return _check_call_args_p6(call, f"{fname}()", path, ln, tainted)
     return []
+
+
+def _iter_expr_nodes(root: ast.AST) -> list[ast.AST]:
+    out: list[ast.AST] = []
+    stack = list(ast.iter_child_nodes(root))
+    while stack:
+        node = stack.pop(0)
+        if isinstance(node, ast.stmt):
+            continue
+        out.append(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return out
+
+
+def _scan_stmt_exprs(
+    stmt: ast.stmt,
+    path: str,
+    line_offset: int,
+    tainted: set[str],
+    write_flags: set[str],
+    write_modes: set[str],
+) -> list[Violation]:
+    roots: list[ast.AST] = []
+    if isinstance(stmt, ast.If):
+        roots = [stmt.test]
+    elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+        roots = [stmt.iter, stmt.target]
+    elif isinstance(stmt, ast.While):
+        roots = [stmt.test]
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        roots = [item.context_expr for item in stmt.items]
+    elif isinstance(stmt, ast.Try) or (TRY_STAR_TYPE and isinstance(stmt, TRY_STAR_TYPE)):
+        roots = [h.type for h in stmt.handlers if h.type is not None]
+    elif isinstance(stmt, ast.Match):
+        roots = [stmt.subject, *(c.guard for c in stmt.cases if c.guard is not None)]
+    else:
+        roots = [stmt]
+
+    nodes: list[ast.AST] = []
+    for r in roots:
+        if isinstance(r, ast.stmt):
+            nodes.extend(_iter_expr_nodes(r))
+        else:
+            nodes.append(r)
+            nodes.extend(_iter_expr_nodes(r))
+
+    out: list[Violation] = []
+    for sub in nodes:
+        if isinstance(sub, (ast.List, ast.Tuple)):
+            out.extend(_check_inline_subprocess_node(sub, path, tainted, line_offset))
+        elif isinstance(sub, ast.Call):
+            out.extend(_check_p6_call(sub, path, line_offset, tainted, write_flags, write_modes))
+    return out
 
 
 def _check_p6_ast(
@@ -547,28 +710,26 @@ def _check_p6_ast(
         write_flags: set[str],
         write_modes: set[str],
     ) -> None:
-        local_tainted = set(tainted)
-        local_flags = set(write_flags)
-        local_modes = set(write_modes)
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                walk_block(stmt.body, local_tainted, local_flags, local_modes)
+                walk_block(stmt.body, set(tainted), set(write_flags), set(write_modes))
                 continue
-            _update_taint_for_stmt(stmt, local_tainted, local_flags, local_modes)
-            for sub in ast.walk(stmt):
-                if isinstance(sub, (ast.List, ast.Tuple)):
-                    violations.extend(_check_inline_subprocess_node(sub, path, local_tainted, line_offset))
-                elif isinstance(sub, ast.Call):
-                    violations.extend(
-                        _check_p6_call(sub, path, line_offset, local_tainted, local_flags, local_modes)
-                    )
-            for child_attr in ("body", "orelse", "finalbody"):
-                child_body = getattr(stmt, child_attr, None)
-                if isinstance(child_body, list):
-                    walk_block(child_body, local_tainted, local_flags, local_modes)
-            if isinstance(stmt, ast.Try):
-                for handler in stmt.handlers:
-                    walk_block(handler.body, local_tainted, local_flags, local_modes)
+            violations.extend(_scan_stmt_exprs(stmt, path, line_offset, tainted, write_flags, write_modes))
+            _update_taint_for_stmt(stmt, tainted, write_flags, write_modes)
+            if isinstance(stmt, COMPOUND_STMT_TYPES):
+                if isinstance(stmt, ast.Match):
+                    for case in stmt.cases:
+                        walk_block(case.body, tainted, write_flags, write_modes)
+                    continue
+                for child_attr in ("body", "orelse"):
+                    child_body = getattr(stmt, child_attr, None)
+                    if isinstance(child_body, list):
+                        walk_block(child_body, tainted, write_flags, write_modes)
+                if isinstance(stmt, ast.Try) or (TRY_STAR_TYPE and isinstance(stmt, TRY_STAR_TYPE)):
+                    for handler in stmt.handlers:
+                        walk_block(handler.body, tainted, write_flags, write_modes)
+                    if stmt.finalbody:
+                        walk_block(stmt.finalbody, tainted, write_flags, write_modes)
 
     walk_block(tree.body, set(initial_tainted or ()), set(), set())
     seen_violations: set[tuple[str, str, int, str]] = set()
@@ -595,6 +756,11 @@ def _is_silent_body(body: list[ast.stmt]) -> bool:
     for stmt in body:
         if isinstance(stmt, ast.Pass):
             continue
+        if isinstance(stmt, ast.Return):
+            if stmt.value is None or (
+                isinstance(stmt.value, ast.Constant) and stmt.value.value is None
+            ):
+                continue
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
             if stmt.value.value is Ellipsis or isinstance(stmt.value.value, str):
                 continue
@@ -630,7 +796,7 @@ def _check_py_guard_3(
                     rule="PY-GUARD-3",
                     path=path,
                     line=node.lineno,
-                    message="silent `except Exception: pass` is forbidden",
+                    message="silent `except Exception` swallowing is forbidden",
                 )
             )
 
@@ -642,8 +808,8 @@ def _check_py_guard_3(
             ln = tok.start[0]
             if added_lines is not None and ln not in added_lines:
                 continue
-            comment = tok.string.strip()
-            if NOQA_DIRECTIVE_RE.match(comment) and not NOQA_VALID_RE.match(comment):
+            body = tok.string.lstrip("#").strip()
+            if NOQA_DIRECTIVE_RE.match(body) and not NOQA_VALID_RE.match(body):
                 violations.append(
                     Violation(
                         rule="PY-GUARD-3",
@@ -652,7 +818,7 @@ def _check_py_guard_3(
                         message="`# noqa` requires rule code and explicit reason (`# noqa: <CODE> — <reason>`)",
                     )
                 )
-            elif TYPE_IGNORE_DIRECTIVE_RE.match(comment) and not TYPE_IGNORE_VALID_RE.match(comment):
+            elif TYPE_IGNORE_DIRECTIVE_RE.match(body) and not TYPE_IGNORE_VALID_RE.match(body):
                 violations.append(
                     Violation(
                         rule="PY-GUARD-3",
@@ -661,7 +827,7 @@ def _check_py_guard_3(
                         message="`# type: ignore` requires `[code]` and explicit reason",
                     )
                 )
-            elif PRAGMA_DIRECTIVE_RE.match(comment) and not PRAGMA_VALID_RE.match(comment):
+            elif PRAGMA_DIRECTIVE_RE.match(body) and not PRAGMA_VALID_RE.match(body):
                 violations.append(
                     Violation(
                         rule="PY-GUARD-3",
@@ -670,13 +836,20 @@ def _check_py_guard_3(
                         message="`# pragma: no cover` requires explicit reason",
                     )
                 )
-    except tokenize.TokenError:
-        pass
+    except (tokenize.TokenError, IndentationError) as err:
+        violations.append(
+            Violation(
+                rule="PY-GUARD-SYNTAX",
+                path=path,
+                line=1,
+                message=f"Python lexing error: {err}",
+            )
+        )
 
     return violations
 
 
-def check_target(target: LintTarget, *, force_p6: bool) -> list[Violation]:
+def check_target(target: LintTarget, *, check_p6: bool) -> list[Violation]:
     try:
         tree = ast.parse(target.content, filename=target.path)
     except SyntaxError as err:
@@ -691,8 +864,12 @@ def check_target(target: LintTarget, *, force_p6: bool) -> list[Violation]:
 
     violations: list[Violation] = []
     violations.extend(_check_py_guard_1(target.path, tree, target.added_lines))
-    if force_p6 or _is_afdesk_path(target.path):
-        violations.extend(_check_p6_ast(target.content, target.path))
+    if check_p6:
+        p6_all = _check_p6_ast(target.content, target.path)
+        if target.added_lines is None:
+            violations.extend(p6_all)
+        else:
+            violations.extend(v for v in p6_all if v.line in target.added_lines)
     violations.extend(_check_py_guard_3(target.path, target.content, tree, target.added_lines))
     return violations
 
@@ -719,16 +896,12 @@ def main(argv: list[str]) -> int:
             target_by_path[rel] = LintTarget(path=rel, content=content, added_lines=set())
 
     violations: list[Violation] = []
-    force_p6 = mode == "files"
     for path in sorted(target_by_path):
-        violations.extend(check_target(target_by_path[path], force_p6=force_p6))
+        target = target_by_path[path]
+        check_p6 = mode == "files" or (_is_afdesk_path(path) and bool(target.added_lines))
+        violations.extend(check_target(target, check_p6=check_p6))
 
-    for v in violations:
-        print(f"{v.path}:{v.line}: [{v.rule}] {v.message}", file=sys.stderr)
-    if violations:
-        print(f"lint-python-guards: {len(violations)} violation(s)", file=sys.stderr)
-        return 1
-    return 0
+    return report_violations("lint-python-guards", violations)
 
 
 if __name__ == "__main__":

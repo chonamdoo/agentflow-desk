@@ -50,14 +50,28 @@ af_x64() { echo "$root/target/$linux_x64/release/af"; }
 
 job_lint_static() (
     command -v python3 > /dev/null 2>&1 || skip "python3 not installed"
-    command -v uv > /dev/null 2>&1 || skip "uv not installed"
-    set -e
     base=${LINT_BASE:-origin/main}
+    diff_ran=0
+    diff_missing=""
     if git -C "$root" rev-parse --verify "$base" > /dev/null 2>&1; then
-        sh "$root/tools/lint-diff.sh" --repo "$root" "${base}..HEAD"
+        mb=$(git -C "$root" merge-base "$base" HEAD 2> /dev/null) || {
+            echo "error: failed to compute merge-base between $base and HEAD" >&2
+            exit 1
+        }
+        sh "$root/tools/lint-diff.sh" --repo "$root" "${mb}..HEAD" || exit 1
+        diff_ran=1
+    else
+        diff_missing="base ref $base not found"
+    fi
+    if ! command -v uv > /dev/null 2>&1; then
+        if [ "$diff_ran" -eq 1 ]; then
+            partial "uv not installed"
+        fi
+        skip "${diff_missing:-uv not installed}"
     fi
     uv run --project "$root/tests" --locked pytest -q -p no:cacheprovider \
-        --basetemp "$work/pytest-lint" "$root/tests/test_lint_gates.py"
+        --basetemp "$work/pytest-lint" "$root/tests/test_lint_gates.py" || exit 1
+    [ -z "$diff_missing" ] || partial "$diff_missing"
 )
 
 job_rust() (

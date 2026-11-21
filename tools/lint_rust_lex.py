@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from lint_diff_lib import is_ident_char
+
 
 @dataclass(frozen=True)
 class RustComment:
@@ -24,13 +26,9 @@ class RustLexResult:
     strings: list[RustStringLit]
 
 
-def _is_ident_char(ch: str) -> bool:
-    return ch.isalnum() or ch == "_"
-
-
 def _try_rust_raw_string(s: str, i: int) -> tuple[int, str] | None:
     n = len(s)
-    if i > 0 and _is_ident_char(s[i - 1]):
+    if i > 0 and is_ident_char(s[i - 1]):
         return None
     j = i
     if s[j] in ("b", "c") and j + 1 < n and s[j + 1] == "r":
@@ -58,8 +56,13 @@ def _try_rust_char_literal(s: str, i: int) -> int | None:
         return None
     if s[i + 1] == "\\":
         j = i + 2
+        escaped = True
         while j < n and s[j] != "\n":
-            if s[j] == "'":
+            if escaped:
+                escaped = False
+            elif s[j] == "\\":
+                escaped = True
+            elif s[j] == "'":
                 return j + 1
             j += 1
         return None
@@ -68,7 +71,72 @@ def _try_rust_char_literal(s: str, i: int) -> int | None:
     return None
 
 
+def _scan_rust_quoted(content: str, i: int, line: int, code_chars: list[str]) -> tuple[int, int, str]:
+    n = len(content)
+    ch = content[i]
+    j = i + 2 if ch in ("b", "c") else i + 1
+    body_start = j
+    escaped = False
+    while j < n:
+        c = content[j]
+        if c == "\n":
+            code_chars[j] = "\n"
+            line += 1
+        if escaped:
+            escaped = False
+        elif c == "\\":
+            escaped = True
+        elif c == '"':
+            return j + 1, line, content[body_start:j]
+        j += 1
+    return j, line, content[body_start:j]
+
+
+def _scan_rust_block_comment(
+    content: str,
+    i: int,
+    line: int,
+    code_chars: list[str],
+    comments: list[RustComment],
+) -> tuple[int, int]:
+    n = len(content)
+    is_inner = content.startswith("/*!", i)
+    is_outer = (
+        content.startswith("/**", i)
+        and not content.startswith("/**/", i)
+        and not content.startswith("/***", i)
+    )
+    depth = 1
+    j = i + 2
+    start_line = line
+    while j < n and depth > 0:
+        if content[j] == "\n":
+            code_chars[j] = "\n"
+            line += 1
+            j += 1
+        elif content.startswith("/*", j):
+            depth += 1
+            j += 2
+        elif content.startswith("*/", j):
+            depth -= 1
+            j += 2
+        else:
+            j += 1
+    block = content[i:j]
+    for offset, part in enumerate(block.splitlines()):
+        comments.append(
+            RustComment(
+                line=start_line + offset,
+                raw=part,
+                is_doc=is_outer or is_inner,
+                is_inner=is_inner,
+            )
+        )
+    return j, line
+
+
 def scan_rust_source(content: str) -> RustLexResult:
+    content = content.replace("\r\n", "\n")
     comments: list[RustComment] = []
     strings: list[RustStringLit] = []
     code_chars = [" "] * len(content)
@@ -97,26 +165,8 @@ def scan_rust_source(content: str) -> RustLexResult:
 
         if (ch in ("b", "c") and i + 1 < n and content[i + 1] == '"') or ch == '"':
             start_line = line
-            j = i + 2 if ch in ("b", "c") else i + 1
-            body_start = j
-            escaped = False
-            while j < n:
-                c = content[j]
-                if c == "\n":
-                    code_chars[j] = "\n"
-                    line += 1
-                if escaped:
-                    escaped = False
-                elif c == "\\":
-                    escaped = True
-                elif c == '"':
-                    strings.append(RustStringLit(line=start_line, text=content[body_start:j]))
-                    j += 1
-                    break
-                j += 1
-            else:
-                strings.append(RustStringLit(line=start_line, text=content[body_start:j]))
-            i = j
+            i, line, body = _scan_rust_quoted(content, i, line, code_chars)
+            strings.append(RustStringLit(line=start_line, text=body))
             continue
 
         if ch == "b" and i + 1 < n and content[i + 1] == "'":
@@ -145,39 +195,7 @@ def scan_rust_source(content: str) -> RustLexResult:
             continue
 
         if content.startswith("/*", i):
-            is_inner = content.startswith("/*!", i)
-            is_outer = (
-                content.startswith("/**", i)
-                and not content.startswith("/**/", i)
-                and not content.startswith("/***", i)
-            )
-            depth = 1
-            j = i + 2
-            start_line = line
-            while j < n and depth > 0:
-                if content[j] == "\n":
-                    code_chars[j] = "\n"
-                    line += 1
-                    j += 1
-                elif content.startswith("/*", j):
-                    depth += 1
-                    j += 2
-                elif content.startswith("*/", j):
-                    depth -= 1
-                    j += 2
-                else:
-                    j += 1
-            block = content[i:j]
-            for offset, part in enumerate(block.splitlines()):
-                comments.append(
-                    RustComment(
-                        line=start_line + offset,
-                        raw=part,
-                        is_doc=is_outer or is_inner,
-                        is_inner=is_inner,
-                    )
-                )
-            i = j
+            i, line = _scan_rust_block_comment(content, i, line, code_chars, comments)
             continue
 
         code_chars[i] = ch
