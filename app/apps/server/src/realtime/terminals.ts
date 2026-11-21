@@ -9,12 +9,14 @@ import {
   type TerminalServerMessage,
 } from "@codeden/contracts";
 import type { WSContext, WSEvents } from "hono/ws";
+import type { AfLegacyRouteGuard } from "../af/legacy-guard";
 import { errorMessage } from "../services/errors";
 import { type RunnerDeps, type RunnerPort, runnerForSession } from "../services/runner-port";
 
 export interface TerminalBridgeDeps extends RunnerDeps {
   /** Working directory for a new terminal: the session's worktree, else the CodeDen home. */
   cwdFor: (sessionId: string | undefined) => string;
+  legacyGuard?: AfLegacyRouteGuard;
   log?: (message: string) => void;
 }
 
@@ -97,6 +99,8 @@ export class TerminalBridge {
         }
         return;
       }
+      const cwd = this.deps.cwdFor(query.sessionId);
+      this.deps.legacyGuard?.assertTerminalOpenAllowed(cwd);
       const ptyId = `pty-${randomUUID()}`;
       const runner = this.runnerFor(query.sessionId);
       this.runners.set(ptyId, runner);
@@ -104,7 +108,7 @@ export class TerminalBridge {
       const opened = await runner.request({
         name: "pty.open",
         ptyId,
-        cwd: this.deps.cwdFor(query.sessionId),
+        cwd,
         cols: query.cols,
         rows: query.rows,
         ...(query.sessionId ? { sessionId: query.sessionId } : {}),

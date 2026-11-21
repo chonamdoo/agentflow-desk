@@ -561,6 +561,7 @@ export const DismissInboxResponse = z.object({
   dismissed: z.int().nonnegative(),
   ids: z.array(Id).default([]),
   kept: z.int().nonnegative().default(0),
+  skippedAfIds: z.array(Id).optional(),
 });
 export type DismissInboxResponse = z.infer<typeof DismissInboxResponse>;
 
@@ -576,6 +577,7 @@ export type RestoreInboxRequest = z.infer<typeof RestoreInboxRequest>;
 export const RestoreInboxResponse = z.object({
   restored: z.int().nonnegative(),
   ids: z.array(Id),
+  skippedAfIds: z.array(Id).optional(),
 });
 export type RestoreInboxResponse = z.infer<typeof RestoreInboxResponse>;
 
