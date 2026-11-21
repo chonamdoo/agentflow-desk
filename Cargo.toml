@@ -10,7 +10,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-repository = "https://github.com/chonamdoo/agentFlow"
+repository = "https://github.com/chonamdoo/agentflow-core"
 
 [workspace.dependencies]
 af-boundary = { path = "crates/af-boundary" }
