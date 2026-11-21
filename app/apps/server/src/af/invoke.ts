@@ -244,7 +244,7 @@ function resolveStateRootFromLoginShell(
     let stderr = "";
     let settled = false;
     let exited = false;
-    let deadlineHit = false;
+    let groupKillScheduled = false;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     let exitGraceTimer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -261,6 +261,7 @@ function resolveStateRootFromLoginShell(
     };
 
     const scheduleGroupKill = (pid: number | undefined) => {
+      groupKillScheduled = true;
       stopProcessGroup(pid, "SIGTERM");
       if (!killTimer) {
         killTimer = setTimeout(() => {
@@ -317,7 +318,6 @@ function resolveStateRootFromLoginShell(
     }
 
     deadlineTimer = setTimeout(() => {
-      deadlineHit = true;
       scheduleGroupKill(child.pid);
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -344,12 +344,12 @@ function resolveStateRootFromLoginShell(
 
     child.on("exit", () => {
       exited = true;
-      if (!deadlineHit) clearKillTimer();
+      if (!groupKillScheduled) clearKillTimer();
     });
 
     child.on("close", (code) => {
       exited = true;
-      if (!deadlineHit) clearKillTimer();
+      if (!groupKillScheduled) clearKillTimer();
       const value = parseMarkedStateRoot(stdout, mark);
       if (value) {
         finishOk(value, child);
@@ -458,9 +458,16 @@ function spawnAfProcess(
 
     const armNormalDrain = () => {
       if (drainCode === undefined || settled || timedOut || aborted) return;
-      if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
       const code = drainCode;
       const remaining = CLOSE_DRAIN_MAX_MS - (Date.now() - drainStartedAt);
+      if (remaining <= 0) {
+        if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+        finish(code);
+        return;
+      }
+      if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
       closeFallbackTimer = setTimeout(
         () => {
           if (settled) return;
@@ -468,7 +475,7 @@ function spawnAfProcess(
           child?.stderr?.destroy();
           finish(code);
         },
-        Math.max(0, Math.min(CLOSE_DRAIN_NORMAL_MS, remaining)),
+        Math.min(CLOSE_DRAIN_NORMAL_MS, remaining),
       );
       closeFallbackTimer.unref?.();
     };

@@ -299,13 +299,13 @@ function collectTrackedBindings(stripped) {
 
   const taintedVars = new Set();
   const taintAssignRe =
-    /(?<![.\w$])([A-Za-z_$][\w$]*)\s*(?::[^=;]{1,80})?=(?![=>])[^;]{0,400}?(?:\b(?:resolveLockedAfPath|readLockedAfPath)\s*\(|\.af\.path\b)/g;
+    /(?<![.\w$])([A-Za-z_$][\w$]*)\s*(?::[^=;{}]{1,80})?=(?![=>])(?:[^;={}]|\{[^{};=]*\}){0,400}?(?:\b(?:resolveLockedAfPath|readLockedAfPath)\s*\(|\.af\.path\b)/g;
   for (const match of stripped.matchAll(taintAssignRe)) {
     if (match[1]) taintedVars.add(match[1]);
   }
 
   const taintDestructureRe =
-    /\b(?:const|let|var)\s*\{\s*af\s*:\s*\{\s*path\s*(?::\s*([A-Za-z_$][\w$]*))?\s*[,}][^;]{0,200}?\}\s*=/g;
+    /\b(?:const|let|var)\s*\{[^;]*?\baf\s*:\s*\{[^;]*?\bpath\s*(?::\s*([A-Za-z_$][\w$]*))?[^;]*?\}[^;]*?\}\s*=/g;
   for (const match of stripped.matchAll(taintDestructureRe)) {
     taintedVars.add(match[1] ?? "path");
   }

@@ -1698,12 +1698,18 @@ sleep 30
         'import { spawn } from "node:child_process";',
         "declare function readToolsLock(stateRoot: string): {",
         "  providers: { claude: { path: string } };",
+        "  af: { path: string };",
         "};",
         "declare const stateRoot: string;",
         "const lock = readToolsLock(stateRoot);",
         'const lockFileName = "tools.lock.json";',
         'spawn(lock.providers.claude.path, ["--version"]);',
         'spawn("cat", [lockFileName]);',
+        'function runProvider(cwd = "/tmp", s: string, claudeBin: string) {',
+        "  const info = readToolsLock(s).af.path;",
+        '  if (!info) throw new Error("no af");',
+        '  spawn(claudeBin, ["--version"], { cwd });',
+        "}",
       ].join("\n"),
       "utf8",
     );
@@ -1711,6 +1717,28 @@ sleep 30
     expect(clean.status).toBe(0);
 
     const bad: Record<string, string> = {
+      "arrow-fn.ts": [
+        'import { spawn } from "node:child_process";',
+        "declare function resolveLockedAfPath(s: string): string;",
+        "const run = (s: string) => {",
+        "  const exe = resolveLockedAfPath(s);",
+        '  spawn(exe, ["abort"]);',
+        "};",
+      ].join("\n"),
+      "comma-decl.ts": [
+        'import { spawn } from "node:child_process";',
+        "declare function resolveLockedAfPath(s: string): string;",
+        "declare const s: string;",
+        "let a = 1, exe = resolveLockedAfPath(s);",
+        'spawn(exe, ["abort"]);',
+      ].join("\n"),
+      "reordered-destructure.ts": [
+        'import { spawn } from "node:child_process";',
+        "declare function readToolsLock(s: string): { af: { sha256: string; path: string }; providers: unknown };",
+        "declare const s: string;",
+        "const { providers, af: { sha256, path: bin } } = readToolsLock(s);",
+        'spawn(bin, ["abort"]);',
+      ].join("\n"),
       "multiline.ts": [
         'import { spawn } from "node:child_process";',
         "declare function resolveLockedAfPath(s: string): string;",
