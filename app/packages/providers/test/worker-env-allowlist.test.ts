@@ -104,12 +104,20 @@ describe("worker env allowlist", () => {
         AGENT_FLOW_SECRET_KEY: "bad",
         AF_API_TOKEN: "bad",
         XDG_SESSION_TOKEN: "bad",
+        AF_HUMAN_SURFACE: "1",
+        AF_HOST_SESSION: "1",
+        AF_TEST_DISABLE: "guard",
+        AF_CGROUP_ROOT: "/sys/fs/cgroup",
+        AGENT_FLOW_STATE_ROOT: "/tmp/af-state",
+        AF_RUN: "r1",
         AGENT_FLOW_CARD_ID: "ok",
       },
     );
     expect(out).toEqual({
       PATH: "/usr/bin",
       HOME: "/home/u",
+      AGENT_FLOW_STATE_ROOT: "/tmp/af-state",
+      AF_RUN: "r1",
       AGENT_FLOW_CARD_ID: "ok",
     });
   });

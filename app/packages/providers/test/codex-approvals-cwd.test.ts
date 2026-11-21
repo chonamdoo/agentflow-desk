@@ -266,4 +266,53 @@ describe("Codex approval classifier p.cwd propagation and escape guard (#589)", 
     const loopCmd = await runApproval(cmdReq("cat local.txt", loopA), "full", root);
     expect(loopCmd.asked).toBe(true);
   });
+
+  it("resolves symlinks before collapsing .. segments in /wt/x/..", async () => {
+    const base = tempDir("codex-cwd-dotdot-");
+    const root = join(base, "wt");
+    const outsideLogs = join(base, "outside", "logs");
+    const codedenLogs = join(base, "codeden-home", "logs");
+    const codedenHome = join(base, "codeden-home");
+    mkdirSync(root, { recursive: true });
+    mkdirSync(outsideLogs, { recursive: true });
+    mkdirSync(codedenLogs, { recursive: true });
+    writeFileSync(join(codedenHome, "install.token"), "tok");
+    symlinkSync(outsideLogs, join(root, "x"));
+    symlinkSync(codedenLogs, join(root, "h"));
+
+    const cmdEsc = await runApproval(
+      cmdReq("cat local.txt", `${join(root, "x")}/..`),
+      "full",
+      root,
+      codedenHome,
+    );
+    expect(cmdEsc.asked).toBe(true);
+
+    const permEsc = await runApproval(permReq(`${join(root, "x")}/..`, ["local.ts"]), "full", root);
+    expect(permEsc.asked).toBe(true);
+
+    const cmdCred = await runApproval(
+      cmdReq("cat install.token", `${join(root, "h")}/..`),
+      "full",
+      root,
+      codedenHome,
+    );
+    expect(cmdCred.asked).toBe(true);
+  });
+
+  it("resolves relative dangling symlink targets against realpath of parent directory in 2-symlink chains", async () => {
+    const base = tempDir("codex-cwd-chain-");
+    const root = join(base, "nest", "wt");
+    const deep = join(root, "p", "q");
+    mkdirSync(deep, { recursive: true });
+    symlinkSync(root, join(deep, "x"));
+    symlinkSync("../../outside/future", join(root, "d"));
+
+    const targetCwd = join(deep, "x", "d");
+    const cmdEsc = await runApproval(cmdReq("cat local.txt", targetCwd), "full", root);
+    expect(cmdEsc.asked).toBe(true);
+
+    const permEsc = await runApproval(permReq(targetCwd, ["file.txt"]), "full", root);
+    expect(permEsc.asked).toBe(true);
+  });
 });

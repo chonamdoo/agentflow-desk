@@ -1,5 +1,12 @@
 const CODEDEN_VAR = /^CODEDEN_/i;
-const BLOCKED_EXACT = new Set(["ELECTRON_RUN_AS_NODE", "DBUS_SESSION_BUS_ADDRESS"]);
+const AF_BLOCKED_PREFIX = /^AF_TEST_/i;
+const BLOCKED_EXACT = new Set([
+  "ELECTRON_RUN_AS_NODE",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "AF_HUMAN_SURFACE",
+  "AF_HOST_SESSION",
+  "AF_CGROUP_ROOT",
+]);
 const SECRET_SUFFIX = /_(?:KEY|SECRET|TOKEN|PASSWORD|PASS|CREDENTIAL|CREDENTIALS|AUTH)$/i;
 const ALLOWED_EXACT = new Set([
   "PATH",
@@ -70,18 +77,23 @@ const ALLOWED_EXACT = new Set([
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_VERTEX",
   "CLAUDE_CODE_USE_FOUNDRY",
+  "AGENT_FLOW_STATE_ROOT",
+  "AF_RUN",
+  "AF_RUN_ID",
+  "AF_SCOPE_LEAF",
+  "AF_CARD_ID",
 ]);
-const ALLOWED_PREFIXES = [
-  /^LC_[A-Z0-9_]+$/i,
-  /^XDG_[A-Z0-9_]+$/i,
-  /^AGENT_FLOW_[A-Z0-9_]+$/i,
-  /^AF_[A-Z0-9_]+$/i,
-];
+const ALLOWED_PREFIXES = [/^LC_[A-Z0-9_]+$/i, /^XDG_[A-Z0-9_]+$/i, /^AGENT_FLOW_[A-Z0-9_]+$/i];
 const TEST_HARNESS_PREFIX = /^FAKE_(?:CODEX|OPENCODE|ACP|GEMINI|NPM)_[A-Z0-9_]+$/i;
 
 export function isAllowedAgentEnvKey(key: string): boolean {
   const upper = key.toUpperCase();
-  if (CODEDEN_VAR.test(key) || BLOCKED_EXACT.has(upper) || SECRET_SUFFIX.test(key)) {
+  if (
+    CODEDEN_VAR.test(key) ||
+    AF_BLOCKED_PREFIX.test(key) ||
+    BLOCKED_EXACT.has(upper) ||
+    SECRET_SUFFIX.test(key)
+  ) {
     return false;
   }
   if (ALLOWED_EXACT.has(upper)) return true;

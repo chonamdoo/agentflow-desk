@@ -199,6 +199,11 @@ describe("C14 security hardening", () => {
     expect(desktop.snapshot()).toMatchObject({
       enabled: false,
       mode: "off",
+      state: "idle",
+      target: null,
+      latest: null,
+      checkedAt: null,
+      progress: null,
       canRestart: false,
       canRollback: false,
     });

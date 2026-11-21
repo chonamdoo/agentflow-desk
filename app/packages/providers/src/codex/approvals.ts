@@ -33,40 +33,65 @@ function withRisk(item: ApprovalItem, risk: RiskAssessment): ApprovalItem {
 
 const MAX_SYMLINK_HOPS = 40;
 
+function splitSegments(raw: string, win: boolean): string[] {
+  return raw.split(win ? /[/\\]+/ : /\/+/).filter(Boolean);
+}
+
+function realRootPath(root: string): string {
+  try {
+    return realpathSync(root);
+  } catch {
+    return root;
+  }
+}
+
 function resolveRealPath(target: string, ctx: RiskContext): string | undefined {
   const p = pathApi(ctx);
-  let cur = p.resolve(target);
-  if (isWin(ctx) && process.platform !== "win32") return cur;
-  let tail: string[] = [];
+  const win = isWin(ctx);
+  if (win && process.platform !== "win32") return p.resolve(target);
+  const parsed = p.parse(target);
+  if (!parsed.root) return undefined;
+  let cur = realRootPath(parsed.root);
+  const queue = splitSegments(target.slice(parsed.root.length), win);
   let hops = 0;
-  for (;;) {
-    try {
-      const real = realpathSync(cur);
-      return tail.length > 0 ? p.join(real, ...tail.reverse()) : real;
-    } catch (error) {
-      if ((error as { code?: string }).code === "ELOOP") return undefined;
-      try {
-        const stat = lstatSync(cur);
-        if (stat.isSymbolicLink()) {
-          if (++hops > MAX_SYMLINK_HOPS) return undefined;
-          const linkTarget = readlinkSync(cur);
-          const resolved = p.isAbsolute(linkTarget)
-            ? p.resolve(linkTarget)
-            : p.resolve(p.dirname(cur), linkTarget);
-          cur = tail.length > 0 ? p.join(resolved, ...tail.reverse()) : resolved;
-          tail = [];
-          continue;
-        }
-        return undefined;
-      } catch (statError) {
-        if ((statError as { code?: string }).code === "ELOOP") return undefined;
-      }
+  while (queue.length > 0) {
+    const seg = queue.shift() as string;
+    if (seg === ".") continue;
+    if (seg === "..") {
       const parent = p.dirname(cur);
-      if (parent === cur) return tail.length > 0 ? p.join(cur, ...tail.reverse()) : cur;
-      tail.push(p.basename(cur));
-      cur = parent;
+      cur = parent || cur;
+      continue;
+    }
+    const cand = p.join(cur, seg);
+    try {
+      const stat = lstatSync(cand);
+      if (stat.isSymbolicLink()) {
+        if (++hops > MAX_SYMLINK_HOPS) return undefined;
+        const linkTarget = readlinkSync(cand);
+        let parentReal: string;
+        try {
+          parentReal = realpathSync(p.dirname(cand));
+        } catch {
+          return undefined;
+        }
+        if (p.isAbsolute(linkTarget)) {
+          const linkParsed = p.parse(linkTarget);
+          cur = realRootPath(linkParsed.root);
+          queue.unshift(...splitSegments(linkTarget.slice(linkParsed.root.length), win));
+        } else {
+          cur = parentReal;
+          queue.unshift(...splitSegments(linkTarget, win));
+        }
+        continue;
+      }
+      cur = cand;
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+      cur = cand;
     }
   }
+  return cur;
 }
 
 function classifyRequestCwd(
@@ -87,10 +112,10 @@ function classifyRequestCwd(
       },
     };
   }
-  const lexical = p.resolve(trimmed);
   const realRoot = resolveRealPath(risk.cwd, risk);
-  const realCwd = resolveRealPath(lexical, risk);
-  if (!realRoot || !realCwd) {
+  const realCwd = resolveRealPath(trimmed, risk);
+  const realCodedenHome = risk.codedenHome ? resolveRealPath(risk.codedenHome, risk) : undefined;
+  if (!realRoot || !realCwd || (risk.codedenHome && !realCodedenHome)) {
     return {
       ctx: risk,
       rejection: {
@@ -101,11 +126,8 @@ function classifyRequestCwd(
       },
     };
   }
-  const realCodedenHome = risk.codedenHome
-    ? (resolveRealPath(risk.codedenHome, risk) ?? risk.codedenHome)
-    : undefined;
   const access =
-    codedenAccess(lexical, risk) ??
+    codedenAccess(trimmed, risk) ??
     codedenAccess(realCwd, { ...risk, cwd: realRoot, codedenHome: realCodedenHome });
   if (access) {
     return {
