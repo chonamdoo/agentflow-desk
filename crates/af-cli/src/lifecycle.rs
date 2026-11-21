@@ -4074,11 +4074,10 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
             let mut all_pending: Vec<Value> = pending_list.iter().map(|s| json!(s)).collect();
             all_pending.extend(rec_pending);
             if final_desired == "aborted" {
-                crate::reconcile::cleanup_converged_abort_actors_if_ready(
+                crate::reconcile::cleanup_converged_abort_actors_for_abort(
                     &w.common,
                     &run,
                     budget_dl,
-                    true,
                     &mut all_pending,
                 );
             }
@@ -4567,11 +4566,10 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
 
     let mut all_pending: Vec<Value> = pending.iter().map(|s| json!(s)).collect();
     all_pending.extend(pending_structured);
-    crate::reconcile::cleanup_converged_abort_actors_if_ready(
+    crate::reconcile::cleanup_converged_abort_actors_for_abort(
         &w.common,
         &run,
         budget_dl,
-        true,
         &mut all_pending,
     );
     if !all_pending.is_empty() {
@@ -4885,11 +4883,10 @@ fn abort_unreadable_ledger(
     }
     let mut all_pending: Vec<Value> = pending.iter().map(|s| json!(s)).collect();
     all_pending.extend(pending_structured);
-    crate::reconcile::cleanup_converged_abort_actors_if_ready(
+    crate::reconcile::cleanup_converged_abort_actors_for_abort(
         &w.common,
         run,
         budget_dl,
-        true,
         &mut all_pending,
     );
     if !all_pending.is_empty() {
