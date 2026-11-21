@@ -1289,10 +1289,17 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     expect(isPureSlashCommand("$skill")).toBe(false);
     expect(isPureSlashCommand("/")).toBe(false);
     expect(isPureSlashCommand("/tmp")).toBe(false);
+    expect(isPureSlashCommand("/private")).toBe(false);
+    expect(isPureSlashCommand("/Volumes")).toBe(false);
+    expect(isPureSlashCommand("/Library")).toBe(false);
+    expect(isPureSlashCommand("/root")).toBe(false);
     expect(isPureSlashCommand("/Users")).toBe(false);
     expect(isPureSlashCommand("/etc check this")).toBe(false);
     expect(isPureSlashCommand("/compact\nfoo")).toBe(false);
+    expect(isPureSlashCommand("/compact\rfoo")).toBe(false);
+    expect(isPureSlashCommand("/compact\r\nfoo")).toBe(false);
     expect(isPureSlashCommand("/compact\n")).toBe(true);
+    expect(isPureSlashCommand("/compact\r\n")).toBe(true);
 
     const dir = createTempDir();
     const repoDir = join(dir, "repo");
@@ -1337,6 +1344,18 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     expect(steerSpy).not.toHaveBeenCalled();
     expect(srv.services.queue.list("slash-af").map((m) => m.input.text)).toEqual(["/compact"]);
 
+    const msgSteerAfSlash = await api(srv, "POST", "/sessions/slash-af/messages", {
+      input: { text: "/context", attachments: [] },
+      whenBusy: "steer",
+    });
+    expect(msgSteerAfSlash.status).toBe(200);
+    expect(msgSteerAfSlash.body).toEqual({ status: "queued" });
+    expect(steerSpy).not.toHaveBeenCalled();
+    expect(srv.services.queue.list("slash-af").map((m) => m.input.text)).toEqual([
+      "/compact",
+      "/context",
+    ]);
+
     const queuedSlashId = srv.services.queue.list("slash-af")[0]?.id ?? "";
     const sendNowSlash = await api(
       srv,
@@ -1345,7 +1364,10 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     );
     expect(sendNowSlash.status).toBe(409);
     expect(steerSpy).not.toHaveBeenCalled();
-    expect(srv.services.queue.list("slash-af").map((m) => m.input.text)).toEqual(["/compact"]);
+    expect(srv.services.queue.list("slash-af").map((m) => m.input.text)).toEqual([
+      "/compact",
+      "/context",
+    ]);
 
     const msgSteerSlash = await api(srv, "POST", "/sessions/slash-non-af/messages", {
       input: { text: "/context", attachments: [] },
@@ -1976,7 +1998,7 @@ describe("M1 C7 legacy CodeDen route guards", () => {
 
     const srv = await startTestServer(dir, guard);
     for (const [id, status] of [
-      ["svc-af-paused", "running"],
+      ["svc-af-paused", "idle"],
       ["svc-af-live", "running"],
       ["svc-non-af", "running"],
     ] as const) {

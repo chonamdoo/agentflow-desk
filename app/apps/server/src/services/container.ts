@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
-import type { AfLegacyRouteGuard } from "../af/legacy-guard";
+import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
 import {
   type AfdeskFlagOverrides,
   type AfdeskFlags,
@@ -300,7 +300,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     utility,
     sandboxes,
     projectChecks: redetector,
-    legacyGuard: opts.afLegacyGuard,
+    legacyGuard: opts.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD,
   });
   const checksLoop = new ChecksLoop({
     db: opts.db,
@@ -423,7 +423,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     stopSession: (id) => (sessions as SessionService).stop(id),
     sandboxes,
     inbox,
-    legacyGuard: opts.afLegacyGuard,
+    legacyGuard: opts.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD,
     ...opts.worktreeCleanup,
     log: opts.log,
   });

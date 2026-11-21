@@ -65,11 +65,15 @@ const FILESYSTEM_ROOT_SEGMENTS = new Set([
   "opt",
   "bin",
   "dev",
+  "private",
+  "Volumes",
+  "Library",
+  "root",
 ]);
 
 export function isPureSlashCommand(text: string): boolean {
   const trimmed = text.trim();
-  if (!trimmed.startsWith("/") || trimmed.includes("\n")) return false;
+  if (!trimmed.startsWith("/") || /[\r\n]/.test(trimmed)) return false;
   const spaceIdx = trimmed.search(/\s/);
   const token = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
   const name = token.slice(1);
