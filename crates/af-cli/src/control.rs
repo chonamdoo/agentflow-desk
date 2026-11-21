@@ -3334,6 +3334,10 @@ pub(crate) struct RunGuardPidMeta {
     pub(crate) since_boottime_ns: u64,
     #[serde(default)]
     pub(crate) boot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) spawner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) spawner_start_time: Option<u64>,
 }
 
 /// True if a valid run-level recovery guard currently holds `<run_dir>/guard.lock`

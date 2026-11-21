@@ -2638,6 +2638,14 @@ def test_guard_reconciles_when_spawner_stopped_at_intent_written(tmp_path: Path)
     finally:
         _kill_proc(ab_proc)
         _kill_proc(wproc)
+        gpid_file = ctx.common / "agent-flow" / "runs" / started.run_id / "guard.pid"
+        if gpid_file.is_file():
+            try:
+                gmeta = json.loads(gpid_file.read_text(encoding="utf-8"))
+                if isinstance(gmeta.get("pid"), int) and isinstance(gmeta.get("start_time"), int):
+                    _safe_kill_pid(int(gmeta["pid"]), int(gmeta["start_time"]), signal.SIGKILL)
+            except Exception:
+                pass
         _stop_timer_unit(started.run_id)
         harness.cleanup_scope_root(sroot)
 
@@ -2718,11 +2726,20 @@ def test_reconcile_converges_when_live_guard_holds_lock(tmp_path: Path) -> None:
         body = json.loads(rec.stdout)
         assert body["converged"] is True, body
         assert body["pending"] == [], body
+        assert not list((ctx.common / "agent-flow" / "runs" / started.run_id).glob("*.owner"))
 
         _wait_p1_to_p3(seam_bin, ctx, sroot, started.run_id, Path(started.ws_path), [wpid], timeout_s=15.0)
         wproc.wait(timeout=10)
     finally:
         _kill_proc(ab_proc)
         _kill_proc(wproc)
+        gpid_file = ctx.common / "agent-flow" / "runs" / started.run_id / "guard.pid"
+        if gpid_file.is_file():
+            try:
+                gmeta = json.loads(gpid_file.read_text(encoding="utf-8"))
+                if isinstance(gmeta.get("pid"), int) and isinstance(gmeta.get("start_time"), int):
+                    _safe_kill_pid(int(gmeta["pid"]), int(gmeta["start_time"]), signal.SIGKILL)
+            except Exception:
+                pass
         _stop_timer_unit(started.run_id)
         harness.cleanup_scope_root(sroot)

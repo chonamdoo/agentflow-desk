@@ -1880,6 +1880,7 @@ pub(crate) fn cleanup_converged_abort_actors_if_ready(
     common: &Path,
     run: &str,
     dl: Instant,
+    caller_is_spawner: bool,
     all_pending: &mut Vec<Value>,
 ) {
     let non_guard_pending = all_pending
@@ -1889,7 +1890,9 @@ pub(crate) fn cleanup_converged_abort_actors_if_ready(
         return;
     }
     all_pending.clear();
-    for (what, why) in cleanup_recovery_actors_on_converged_abort(common, run, dl) {
+    for (what, why) in
+        cleanup_recovery_actors_on_converged_abort_with_spawner(common, run, dl, caller_is_spawner)
+    {
         all_pending.push(json!({"what": what, "why": why}));
     }
 }
@@ -2011,15 +2014,71 @@ pub fn ensure_run_guard(
 /// Bounded by `dl` (`#51` B2, M1). Returns any cleanup items (`"timer"`, `"guard"`)
 /// that remain active/unconfirmed so `af abort` exits `4` with accurate
 /// `pending`/`recovery` instead of silently hiding leftover actors.
+fn spawner_actively_running(meta: &RunGuardPidMeta) -> bool {
+    let Some(spid) = meta
+        .spawner_pid
+        .filter(|&p| p > 0 && p != std::process::id())
+    else {
+        return false;
+    };
+    if crate::control::pid_is_stopped(spid) {
+        return false;
+    }
+    match meta.spawner_start_time.filter(|&st| st > 0) {
+        Some(st) => af_sandbox::still_running(spid, st),
+        None => false,
+    }
+}
+
+#[allow(dead_code)]
 pub fn cleanup_recovery_actors_on_converged_abort(
     common: &Path,
     run: &str,
     dl: Instant,
 ) -> Vec<(&'static str, String)> {
+    cleanup_recovery_actors_on_converged_abort_with_spawner(common, run, dl, true)
+}
+
+pub(crate) fn cleanup_recovery_actors_on_converged_abort_with_spawner(
+    common: &Path,
+    run: &str,
+    dl: Instant,
+    caller_is_spawner: bool,
+) -> Vec<(&'static str, String)> {
     let mut left = Vec::new();
     let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
         return left;
     };
+
+    // CONTRACTS.md §6.6: third-party callers MUST NOT SIGKILL a valid guard or disarm `timer.unit`
+    // while the guard's spawning `af abort` process is still actively running (not dead or stopped).
+    if !caller_is_spawner {
+        let mut active_spawner_guard = false;
+        if let Ok(bytes) = read_regular_in_dirfd(&dir_fd, "guard.pid", 4096)
+            && let Ok(meta) = serde_json::from_slice::<RunGuardPidMeta>(&bytes)
+            && meta.start_time > 0
+            && !meta.boot_id.is_empty()
+            && meta.boot_id == current_boot_id()
+            && af_sandbox::still_running(meta.pid, meta.start_time)
+            && spawner_actively_running(&meta)
+        {
+            active_spawner_guard = true;
+        } else if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_err()
+            && let Ok(lock_file) = open_existing_run_guard_lock_in_dirfd(&dir_fd)
+            && lock_file.try_lock().is_err()
+        {
+            // Starting guard holds `guard.lock` before writing `guard.pid` — do not strip its timer.
+            active_spawner_guard = true;
+        }
+        if active_spawner_guard {
+            if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+                left.push(("timer", "timer_stop_pending".to_owned()));
+            }
+            left.push(("guard", "guard_cleanup_pending".to_owned()));
+            return left;
+        }
+    }
+
     if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         let timer_dl = dl.min(Instant::now() + Duration::from_millis(500));
         if Instant::now() < timer_dl
@@ -2041,6 +2100,8 @@ pub fn cleanup_recovery_actors_on_converged_abort(
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut guard_killed = false;
     if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         let guard_dl = dl.min(Instant::now() + Duration::from_millis(600));
         if Instant::now() < guard_dl {
@@ -2078,7 +2139,10 @@ pub fn cleanup_recovery_actors_on_converged_abort(
                             rustix::event::PollFlags::IN,
                         )];
                         match rustix::event::poll(&mut fds, Some(&ts)) {
-                            Ok(n) if n > 0 => break,
+                            Ok(n) if n > 0 => {
+                                guard_killed = true;
+                                break;
+                            }
                             Ok(_) => {}
                             Err(rustix::io::Errno::INTR) => continue,
                             Err(_) => break,
@@ -2098,6 +2162,24 @@ pub fn cleanup_recovery_actors_on_converged_abort(
         }
         if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
             left.push(("guard", "guard_cleanup_pending".to_owned()));
+        } else if guard_killed {
+            // A killed guard may have held `run.lock` / `ledger.lock` mid-pass and left a dead
+            // `*.owner` sidecar behind; immediately sweep dead-owner files now that it has exited.
+            let rem = dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200));
+            let mut stale_done = Vec::new();
+            if let Err(e) = cleanup_stale_files_in_run_dir_inner(
+                common,
+                run,
+                rem,
+                false,
+                false,
+                &mut stale_done,
+            ) && !(e == "timer_stop_pending" && left.iter().any(|(w, _)| *w == "timer"))
+            {
+                left.push(("stale_files", e));
+            }
         }
     }
     left
@@ -2134,6 +2216,8 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
         start_time: my_start,
         since_boottime_ns: boottime_ns(),
         boot_id: current_boot_id(),
+        spawner_pid: spawner.map(|(pid, _)| pid),
+        spawner_start_time: spawner.and_then(|(_, st)| (st > 0).then_some(st)),
     };
     if let Ok(mut bytes) = serde_json::to_vec(&meta) {
         bytes.push(b'\n');
@@ -2200,7 +2284,10 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
                     let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
                 }
             }
-            if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_err() {
+            if matches!(
+                statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW),
+                Err(rustix::io::Errno::NOENT)
+            ) {
                 let _ = bump_rearm_counter_until(
                     &w.common,
                     run,
@@ -2684,6 +2771,54 @@ pub(crate) fn reconcile_one_run(
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) -> &'static str {
+    reconcile_one_run_with_actor_cleanup(
+        leader,
+        common,
+        rid,
+        end_workers,
+        dl,
+        from_guard,
+        !from_guard,
+        done_out,
+        pending_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_one_run_no_actor_cleanup(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    end_workers: bool,
+    dl: Instant,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) -> &'static str {
+    reconcile_one_run_with_actor_cleanup(
+        leader,
+        common,
+        rid,
+        end_workers,
+        dl,
+        false,
+        false,
+        done_out,
+        pending_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_one_run_with_actor_cleanup(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    end_workers: bool,
+    dl: Instant,
+    from_guard: bool,
+    cleanup_actors: bool,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) -> &'static str {
     let run_dir = common.join("agent-flow").join("runs").join(rid);
 
     // Step 1: initial unlocked observation of ledger + abort.intent + aborted.json.
@@ -2832,8 +2967,8 @@ pub(crate) fn reconcile_one_run(
             push_pending_item(pending_out, "receipt", format!("{e}"));
         }
         run_step8_stale_with_guard(common, rid, dl, true, from_guard, done_out, pending_out);
-        if !from_guard {
-            cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
+        if cleanup_actors && !from_guard {
+            cleanup_converged_abort_actors_if_ready(common, rid, dl, false, pending_out);
         }
         if pending_out.is_empty() {
             let _ = fs::remove_dir(&run_dir);
@@ -2841,7 +2976,7 @@ pub(crate) fn reconcile_one_run(
         return "aborted";
     }
 
-    match initial_desired {
+    let final_desired = match initial_desired {
         "aborted" => {
             reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
             "aborted"
@@ -2889,7 +3024,16 @@ pub(crate) fn reconcile_one_run(
             }
             "unknown"
         }
+    };
+    if cleanup_actors
+        && !from_guard
+        && (final_desired == "aborted"
+            || (final_desired == "done"
+                && pending_out.iter().any(is_guard_lock_held_stale_pending)))
+    {
+        cleanup_converged_abort_actors_if_ready(common, rid, dl, false, pending_out);
     }
+    final_desired
 }
 
 /// Snapshot leaf names whose owners appear dead before lock acquisition (for `relock_recheck`).
@@ -3546,9 +3690,6 @@ fn reconcile_aborted(
         done_out,
         pending_out,
     );
-    if !from_guard {
-        cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
-    }
 }
 
 /// Step 5 start-journal rollback under `worktree-create.lock` (#184 M12):
@@ -3929,10 +4070,6 @@ fn reconcile_done(
         done_out,
         pending_out,
     );
-    if !from_guard && force_all {
-        cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
-    }
-
     "done"
 }
 
@@ -5130,5 +5267,106 @@ mod k5_reconcile_unit_tests {
             ),
             Some("guard.promoting:hang,guard.started:kill".to_owned())
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn third_party_cleanup_preserves_active_spawner_guard_and_sweeps_owner_after_kill() {
+        let td =
+            std::env::temp_dir().join(format!("af-k5-spawner-protect-test-{}", std::process::id()));
+        let run = "0192f3a4-5b6c-7001-8000-000000000086";
+        let run_dir = td.join("agent-flow").join("runs").join(run);
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let mut spawner_child = std::process::Command::new("/bin/sleep")
+            .arg("20")
+            .spawn()
+            .unwrap();
+        let spid = spawner_child.id();
+        let sstart = af_sandbox::supervise::start_time_of(spid).unwrap();
+
+        let lock_path = run_dir.join("guard.lock");
+        let mut guard_child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import fcntl, sys, time\nf = open(sys.argv[1], 'a+')\nfcntl.flock(f.fileno(), fcntl.LOCK_EX)\ntime.sleep(20)\n",
+            )
+            .arg(&lock_path)
+            .spawn()
+            .unwrap();
+        let gpid = guard_child.id();
+        let gstart = af_sandbox::supervise::start_time_of(gpid).unwrap();
+
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            let probe = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            if probe.try_lock().is_err() {
+                break;
+            }
+            drop(probe);
+            assert!(
+                Instant::now() < wait_dl,
+                "guard child failed to acquire guard.lock"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let meta = RunGuardPidMeta {
+            pid: gpid,
+            start_time: gstart,
+            since_boottime_ns: boottime_ns(),
+            boot_id: current_boot_id(),
+            spawner_pid: Some(spid),
+            spawner_start_time: Some(sstart),
+        };
+        fs::write(
+            run_dir.join("guard.pid"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("timer.unit"),
+            format!("afdesk-reconcile-{run}\n"),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("ledger.lock.owner"),
+            format!("{{\"pid\":{gpid},\"start_time\":{gstart}}}\n"),
+        )
+        .unwrap();
+
+        let dl = Instant::now() + Duration::from_secs(3);
+        let left = cleanup_recovery_actors_on_converged_abort_with_spawner(&td, run, dl, false);
+        assert!(left.iter().any(|(w, _)| *w == "guard"), "left={left:?}");
+        assert!(run_dir.join("guard.pid").exists());
+        assert!(run_dir.join("timer.unit").exists());
+        assert!(af_sandbox::still_running(gpid, gstart));
+
+        let _ = spawner_child.kill();
+        let _ = spawner_child.wait();
+        let _ = fs::remove_file(run_dir.join("timer.unit"));
+        let mut pending = vec![json!({"what": "stale_files", "why": "guard_lock_held"})];
+        cleanup_converged_abort_actors_if_ready(
+            &td,
+            run,
+            Instant::now() + Duration::from_secs(3),
+            false,
+            &mut pending,
+        );
+        let _ = guard_child.wait();
+        assert!(pending.is_empty(), "pending={pending:?}");
+        assert!(!run_dir.join("guard.pid").exists());
+        assert!(
+            !run_dir.join("ledger.lock.owner").exists(),
+            "stale *.owner from killed guard must be swept immediately"
+        );
+        let _ = fs::remove_dir_all(&td);
     }
 }

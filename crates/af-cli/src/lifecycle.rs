@@ -4062,13 +4062,12 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         if std::time::Instant::now() < budget_dl {
             let mut rec_done = Vec::new();
             let mut rec_pending = Vec::new();
-            let final_desired = crate::reconcile::reconcile_one_run(
+            let final_desired = crate::reconcile::reconcile_one_run_no_actor_cleanup(
                 &w.leader,
                 &w.common,
                 &run,
                 false,
                 budget_dl,
-                false,
                 &mut rec_done,
                 &mut rec_pending,
             );
@@ -4079,6 +4078,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
                     &w.common,
                     &run,
                     budget_dl,
+                    true,
                     &mut all_pending,
                 );
             }
@@ -4571,6 +4571,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         &w.common,
         &run,
         budget_dl,
+        true,
         &mut all_pending,
     );
     if !all_pending.is_empty() {
@@ -4888,6 +4889,7 @@ fn abort_unreadable_ledger(
         &w.common,
         run,
         budget_dl,
+        true,
         &mut all_pending,
     );
     if !all_pending.is_empty() {
