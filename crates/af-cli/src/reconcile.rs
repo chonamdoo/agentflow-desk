@@ -1950,7 +1950,7 @@ pub fn ensure_run_guard(
     if seams::disabled("guard") {
         return false;
     }
-    if principal::is_in_scope(Some(common), Some(run)) {
+    if !seams::disabled("inleaf_no_sweep") && principal::is_in_scope(Some(common), Some(run)) {
         return false;
     }
     if Instant::now() >= deadline {
@@ -2242,7 +2242,9 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
     let _ig = GuardInterruptCleanup;
 
     let w = lifecycle::here()?;
-    if caller_is_in_scope_fail_closed(&w.common, Some(run)).is_err() {
+    if !seams::disabled("inleaf_no_sweep")
+        && caller_is_in_scope_fail_closed(&w.common, Some(run)).is_err()
+    {
         return Ok((line(&json!({"guard": "in_scope_exit"})), 0));
     }
     let Ok(dir_fd) = open_run_dirfd_nofollow(&w.common, run) else {

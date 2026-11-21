@@ -1218,11 +1218,11 @@ pub fn confirm_frozen_for_abort(
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => return Ok(true),
         RunScopeLookup::Error(_) => return Ok(false),
     };
-    if sc.freeze_nowait().is_err() {
-        return Ok(false);
-    }
     if seams::disabled("frozen_wait") {
         return Ok(true);
+    }
+    if sc.freeze_nowait().is_err() {
+        return Ok(false);
     }
     // Share caller's overall budget between initial wait (~60%) and retry kill + re-wait (~40%)
     // so retry kill ALWAYS gets a turn inside `deadline` (#129 M4, #120 #5).
