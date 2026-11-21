@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isTable } from "drizzle-orm";
 import { getTableConfig, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { describe, expect, it } from "vitest";
 import { openDatabase } from "../src/db/client";
@@ -247,8 +248,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isDrizzleSqliteTable(value: unknown): value is Parameters<typeof getTableConfig>[0] {
-  if (!isRecord(value)) return false;
-  return Symbol.for("drizzle:IsDrizzleTable") in value || "getSQL" in value;
+  return isTable(value);
 }
 
 async function discoverDrizzleSchemaTables(dbDir: string): Promise<DiscoveredTable[]> {
@@ -270,14 +270,12 @@ async function discoverDrizzleSchemaTables(dbDir: string): Promise<DiscoveredTab
       if (!isDrizzleSqliteTable(exportedValue)) continue;
       if (seenTables.has(exportedValue)) continue;
       seenTables.add(exportedValue);
-      try {
-        const cfg = getTableConfig(exportedValue);
-        tables.push({
-          source: `src/db/${file}`,
-          table: cfg.name,
-          columns: cfg.columns.map((col) => col.name),
-        });
-      } catch {}
+      const cfg = getTableConfig(exportedValue);
+      tables.push({
+        source: `src/db/${file}`,
+        table: cfg.name,
+        columns: cfg.columns.map((col) => col.name),
+      });
     }
   }
   return tables;
@@ -293,7 +291,8 @@ function scanRawTsSchemaFiles(dbDir: string): DiscoveredTable[] {
   const colRegex = /([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^,\n]+?\(\s*["']([^"']+)["']/g;
 
   for (const file of tsFiles) {
-    const content = readFileSync(join(dbDir, file), "utf8");
+    const rawContent = readFileSync(join(dbDir, file), "utf8");
+    const content = rawContent.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\r\n]*/g, "");
     for (const match of content.matchAll(tableCallRegex)) {
       const tableName = match[1];
       const startIdx = match.index;

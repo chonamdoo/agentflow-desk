@@ -1,4 +1,14 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -469,21 +479,77 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
     rebuiltFromMismatch.close();
   });
 
-  it("rebuilds automatically when open projection.db is overwritten or mid-page corrupted at runtime", async () => {
+  it("rebuilds automatically when header is wiped or mid-page bytes beyond page 0 are corrupted with header intact", async () => {
     const home = makeTempHome();
     const dbPath = projectionDbPath(home);
     const db = new ProjectionDb(dbPath);
-    const snap1 = makeBoardSnapshot({ cardState: "WORKING" });
-    db.applySnapshot(snap1);
-    expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("WORKING");
+    const largeSnapshot = makeBoardSnapshot({ cardState: "WORKING" });
+    const alphaBoard = largeSnapshot.projects[0]?.board;
+    if (alphaBoard) {
+      for (let i = 10; i < 90; i += 1) {
+        alphaBoard.runs.push({
+          run: `01950000-0000-7000-8000-${String(i).padStart(12, "0")}`,
+          desired: "live",
+          intent_pending: false,
+          origin: `card:bulk-${i}`,
+          request_id: null,
+          attempt: { task: "t1", n: 1 },
+          waiting_on: "none",
+          scope: { frozen: false, leaves: [] },
+          cleanup: { pending: [], recovery: [] },
+          lock: { held: false },
+          card_state: "WORKING",
+          worktree: `/tmp/repos/alpha/.wt/int-bulk-${i}-${"x".repeat(200)}`,
+        });
+      }
+    }
+    db.applySnapshot(largeSnapshot);
+    db.close();
+
+    const fileSize = statSync(dbPath).size;
+    expect(fileSize).toBeGreaterThan(8192);
+
+    const fd = openSync(dbPath, "r+");
+    try {
+      const corruptChunk = Buffer.alloc(4096, 0xff);
+      writeSync(fd, corruptChunk, 0, corruptChunk.length, 4096);
+    } finally {
+      closeSync(fd);
+    }
+
+    const headerCheck = readFileSync(dbPath).subarray(0, 16).toString("utf8");
+    expect(headerCheck).toBe("SQLite format 3\0");
+
+    const reopenedAfterMidPageCorrupt = new ProjectionDb(dbPath);
+    expect(reopenedAfterMidPageCorrupt.getStats().rebuiltOnOpen).toBe(true);
+    expect(reopenedAfterMidPageCorrupt.getStats().rebuildCount).toBe(1);
+
+    const snapAfter = makeBoardSnapshot({ cardState: "READY_TO_MERGE", desired: "done" });
+    reopenedAfterMidPageCorrupt.applySnapshot(snapAfter);
+    expect(reopenedAfterMidPageCorrupt.getCard("proj-alpha", "card:c-1")?.card_state).toBe(
+      "READY_TO_MERGE",
+    );
+    expect(reopenedAfterMidPageCorrupt.getBoardMeta("proj-alpha")?.scope?.grade).toBe("A");
 
     writeFileSync(dbPath, "RUNTIME_CORRUPTION_HEADER_WIPED");
+    reopenedAfterMidPageCorrupt.applySnapshot(snapAfter);
+    expect(reopenedAfterMidPageCorrupt.getStats().rebuildCount).toBe(2);
+    expect(reopenedAfterMidPageCorrupt.getCard("proj-alpha", "card:c-1")?.card_state).toBe(
+      "READY_TO_MERGE",
+    );
+    reopenedAfterMidPageCorrupt.close();
 
-    const snap2 = makeBoardSnapshot({ cardState: "READY_TO_MERGE", desired: "done" });
-    db.applySnapshot(snap2);
-    expect(db.getStats().rebuildCount).toBe(1);
-    expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("READY_TO_MERGE");
-    db.close();
+    const dbRuntimeCorrupt = new ProjectionDb(dbPath);
+    dbRuntimeCorrupt.applySnapshot(snapAfter);
+    const interferingProcess = new DatabaseSync(dbPath);
+    interferingProcess.exec("DROP TABLE runs;");
+    interferingProcess.close();
+
+    expect(readFileSync(dbPath).subarray(0, 16).toString("utf8")).toBe("SQLite format 3\0");
+    dbRuntimeCorrupt.applySnapshot(snapAfter);
+    expect(dbRuntimeCorrupt.getStats().rebuildCount).toBe(1);
+    expect(dbRuntimeCorrupt.getCard("proj-alpha", "card:c-1")?.card_state).toBe("READY_TO_MERGE");
+    dbRuntimeCorrupt.close();
   });
 
   it("periodic reconcile runs every 10s and converges stranded aborting run within 30s (X28 desktop column, fake invoker; real AF_SEAM_BIN awaits K12->C9)", async () => {
@@ -895,6 +961,358 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
     resolveWatch({ code: 0, stdout: "", stderr: "", timedOut: false });
     await flushMicrotasks();
     expect(watchCallCount).toBe(1);
+    db.close();
+  });
+
+  it("consecutive fast 0-line watch exit 1 backs off without cpu spin and raises INBOX alert (#565)", async () => {
+    vi.useFakeTimers();
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+
+    const invoke = async (call: ProjectorCall): Promise<ProjectorResult> => {
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify(makeBoardSnapshot()),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+
+    const watchNotices: WatchErrorNotice[] = [];
+    const watches: ControlledWatchStream[] = [];
+    let failFastExitOne = true;
+
+    const watchSpawner = (call: ProjectorCall): WatchProcess => {
+      const factory = createControlledWatchFactory();
+      const proc = factory.watchSpawner(call);
+      const stream = factory.watches[0];
+      if (stream) {
+        watches.push(stream);
+        if (failFastExitOne) {
+          queueMicrotask(() => {
+            stream.exit(1, { stderr: "ledger unreadable" });
+          });
+        }
+      }
+      return proc;
+    };
+
+    const projector = new Projector({
+      db,
+      invoke,
+      watch: watchSpawner,
+      cwd: home,
+      onWatchError: (notice) => watchNotices.push(notice),
+    });
+
+    await projector.start();
+    await flushMicrotasks();
+    expect(watches).toHaveLength(1);
+    expect(projector.getWatchState().status).toBe("backoff");
+    expect(projector.getWatchState().exitOneRestarts).toBe(0);
+    expect(watchNotices).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushMicrotasks();
+    expect(watches).toHaveLength(2);
+    expect(watchNotices).toHaveLength(1);
+    expect(watchNotices[0]?.code).toBe(1);
+    expect(projector.getWatchState().inboxAlert).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flushMicrotasks();
+    expect(watches.length - 1).toBe(1);
+
+    failFastExitOne = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    expect(watches).toHaveLength(3);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    watches[2]?.exit(1);
+    await flushMicrotasks();
+
+    expect(watches).toHaveLength(4);
+    expect(projector.getWatchState().exitOneRestarts).toBe(1);
+    expect(projector.getWatchState().consecutiveErrors).toBe(0);
+    expect(projector.getWatchState().inboxAlert).toBe(false);
+
+    projector.stop();
+    db.close();
+  });
+
+  it("lifecycleEpoch prevents duplicate watch loops, leaked timers, and stale writes across stop()->start() races", async () => {
+    vi.useFakeTimers();
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+
+    const { watches, watchSpawner } = createControlledWatchFactory();
+    const watchErrors: WatchErrorNotice[] = [];
+    const boardResolvers: Array<(res: ProjectorResult) => void> = [];
+    const watchSignals: AbortSignal[] = [];
+    let boardCalls = 0;
+
+    const invoke = (call: ProjectorCall): Promise<ProjectorResult> => {
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        boardCalls += 1;
+        return new Promise<ProjectorResult>((resolve) => {
+          boardResolvers.push(resolve);
+        });
+      }
+      if (call.argv[0] === "status" && call.argv.includes("--watch")) {
+        if (call.signal) watchSignals.push(call.signal);
+        return new Promise<ProjectorResult>(() => {});
+      }
+      return Promise.resolve({ code: 0, stdout: "{}", stderr: "", timedOut: false });
+    };
+
+    const projector = new Projector({
+      db,
+      invoke,
+      watch: watchSpawner,
+      cwd: home,
+      onWatchError: (notice) => watchErrors.push(notice),
+    });
+
+    const firstStart = projector.start();
+    expect(boardCalls).toBe(1);
+    projector.stop();
+
+    const secondStart = projector.start();
+    expect(boardCalls).toBe(2);
+
+    boardResolvers[0]?.({
+      code: 0,
+      stdout: JSON.stringify(makeBoardSnapshot({ cardState: "CANCELLED", desired: "aborted" })),
+      stderr: "",
+      timedOut: false,
+    });
+    await firstStart;
+    await flushMicrotasks();
+
+    expect(watches).toHaveLength(0);
+    expect(db.getCard("proj-alpha", "card:c-1")).toBeNull();
+
+    boardResolvers[1]?.({
+      code: 0,
+      stdout: JSON.stringify(makeBoardSnapshot({ cardState: "WORKING", desired: "live" })),
+      stderr: "",
+      timedOut: false,
+    });
+    await secondStart;
+    await flushMicrotasks();
+
+    expect(watches).toHaveLength(1);
+    expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("WORKING");
+
+    const watchResolvers: Array<(res: ProjectorResult) => void> = [];
+    const delayedExitSpawner = (call: ProjectorCall): WatchProcess => {
+      const factory = createControlledWatchFactory();
+      const stream = factory.watchSpawner(call);
+      return {
+        result: new Promise<ProjectorResult>((resolve) => {
+          watchResolvers.push(resolve);
+        }),
+        stop: stream.stop,
+      };
+    };
+
+    const projector2 = new Projector({
+      db,
+      invoke: (call) => {
+        if (call.argv[0] === "status" && call.argv.includes("--board")) {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify(makeBoardSnapshot()),
+            stderr: "",
+            timedOut: false,
+          });
+        }
+        return invoke(call);
+      },
+      watch: delayedExitSpawner,
+      cwd: home,
+      onWatchError: (notice) => watchErrors.push(notice),
+    });
+
+    await projector2.start();
+    projector2.stop();
+    await projector2.start();
+    watchResolvers[0]?.({ code: 0, stdout: "", stderr: "", timedOut: false });
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+
+    expect(watchErrors).toHaveLength(0);
+    expect(projector2.getStats().watchStartCount).toBe(2);
+
+    projector.stop();
+    projector2.stop();
+
+    const signalProjector = new Projector({ db, invoke, cwd: home });
+    const sigStart = signalProjector.start();
+    boardResolvers[2]?.({
+      code: 0,
+      stdout: JSON.stringify(makeBoardSnapshot()),
+      stderr: "",
+      timedOut: false,
+    });
+    await sigStart;
+    expect(watchSignals).toHaveLength(1);
+    expect(watchSignals[0]?.aborted).toBe(false);
+    signalProjector.stop();
+    expect(watchSignals[0]?.aborted).toBe(true);
+
+    db.close();
+  });
+
+  it("guards unhandled rejections when watch spawner or user callbacks throw and deduplicates watch error edges", async () => {
+    vi.useFakeTimers();
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+
+    const reportedErrors: unknown[] = [];
+    const watchNotices: WatchErrorNotice[] = [];
+    let attempt = 0;
+
+    const invoke = async (call: ProjectorCall): Promise<ProjectorResult> => {
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify(makeBoardSnapshot()),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      if (call.argv[0] === "reconcile") {
+        return { code: 3, stdout: "", stderr: "busy", timedOut: false };
+      }
+      return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+
+    const watchSpawner = (call: ProjectorCall): WatchProcess => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error("sync watch spawn failure");
+      }
+      const factory = createControlledWatchFactory();
+      const proc = factory.watchSpawner(call);
+      const stream = factory.watches[0];
+      if (stream && attempt <= 3) {
+        queueMicrotask(() => {
+          stream.exit(2, { stderr: "persistent error" });
+        });
+      }
+      return proc;
+    };
+
+    const projector = new Projector({
+      db,
+      invoke,
+      watch: watchSpawner,
+      cwd: home,
+      onError: (err) => {
+        reportedErrors.push(err);
+        throw new Error("user onError threw");
+      },
+      onWatchError: (notice) => {
+        watchNotices.push(notice);
+        throw new Error("user onWatchError threw");
+      },
+    });
+
+    await projector.start();
+    await flushMicrotasks();
+    expect(projector.getWatchState().consecutiveErrors).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushMicrotasks();
+    expect(projector.getWatchState().consecutiveErrors).toBe(2);
+    expect(watchNotices).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(4_000);
+    await flushMicrotasks();
+    expect(projector.getWatchState().consecutiveErrors).toBe(3);
+    expect(watchNotices).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(4_000);
+    await flushMicrotasks();
+    expect(reportedErrors).toHaveLength(1);
+
+    projector.stop();
+    db.close();
+  });
+
+  it("applySnapshot isolates invalid project rows without blocking valid projects, pruning, or meta", () => {
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+
+    const initial = makeBoardSnapshot({ cardState: "WORKING", includeSecondProject: true });
+    db.applySnapshot(initial);
+    expect(db.getProjects().map((p) => p.id)).toEqual(["proj-alpha", "proj-beta"]);
+
+    const partialBadSnapshot = {
+      schema: "af-board/1" as const,
+      state_root: "/tmp/updated-state",
+      global: { hold: null, roles: [] },
+      projects: [
+        {
+          id: "proj-alpha",
+          path: "/tmp/repos/alpha",
+          kit: null,
+          board: {
+            schema: "af-board/1",
+            runs: [
+              {
+                run: "",
+                desired: "live" as const,
+                intent_pending: false,
+                origin: "card:c-1",
+                request_id: null,
+                attempt: null,
+                waiting_on: "none",
+                scope: { frozen: false, leaves: [] },
+                cleanup: { pending: [], recovery: [] },
+                lock: { held: false },
+                card_state: "WORKING",
+              },
+            ],
+            cards: [],
+          },
+        },
+        {
+          id: "proj-gamma",
+          path: "/tmp/repos/gamma",
+          kit: null,
+          board: {
+            schema: "af-board/1",
+            runs: [],
+            cards: [
+              {
+                key: "card:g-1",
+                origin: "card:g-1",
+                title: "Gamma task",
+                provider: "claude",
+                host: "host-local",
+                request_id: "44444444-4444-4444-8444-444444444444",
+                run: null,
+                card_state: "QUEUED",
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    expect(() => db.applySnapshot(partialBadSnapshot)).toThrow(/proj-alpha/);
+    expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("WORKING");
+    expect(db.getCard("proj-gamma", "card:g-1")?.card_state).toBe("QUEUED");
+    expect(db.getProjects().map((p) => p.id)).toEqual(["proj-alpha", "proj-gamma"]);
+    expect(db.getMeta("state_root")).toBe("/tmp/updated-state");
     db.close();
   });
 });

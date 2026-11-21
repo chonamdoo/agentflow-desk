@@ -8,6 +8,7 @@ export interface ProjectorCall {
   timeoutMs?: number;
   human?: boolean;
   onLine?: (line: string) => void;
+  signal?: AbortSignal;
 }
 
 export interface ProjectorResult {
@@ -100,6 +101,7 @@ export class Projector {
 
   private started = false;
   private stopped = false;
+  private lifecycleEpoch = 0;
   private startPromise: Promise<void> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
@@ -151,23 +153,29 @@ export class Projector {
     if (this.started && !this.stopped) {
       return Promise.resolve();
     }
+    this.lifecycleEpoch += 1;
+    const epoch = this.lifecycleEpoch;
     this.started = true;
     this.stopped = false;
+    this.watchStatus = "idle";
+    this.consecutiveErrors = 0;
+    this.inboxAlert = false;
+    this.lastError = null;
 
     const startup = (async () => {
-      await this.refresh();
-      if (this.stopped) return;
+      await this.refresh(epoch);
+      if (this.stopped || this.lifecycleEpoch !== epoch) return;
 
-      void this.runWatchLoop();
+      void this.runWatchLoopSafely(epoch);
 
       this.pollTimer = setInterval(() => {
-        if (this.stopped) return;
-        void this.refresh();
+        if (this.stopped || this.lifecycleEpoch !== epoch) return;
+        void this.refresh(epoch);
       }, this.pollIntervalMs);
 
       this.reconcileTimer = setInterval(() => {
-        if (this.stopped) return;
-        void this.reconcile();
+        if (this.stopped || this.lifecycleEpoch !== epoch) return;
+        void this.reconcile(epoch);
       }, this.reconcileIntervalMs);
     })();
     this.startPromise = startup;
@@ -175,11 +183,14 @@ export class Projector {
   }
 
   stop(): void {
+    this.lifecycleEpoch += 1;
     this.stopped = true;
     this.started = false;
     this.startPromise = null;
     this.watchStatus = "stopped";
     this.pendingRefresh = false;
+    this.inFlightRefresh = null;
+    this.inFlightReconcile = null;
 
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
@@ -214,8 +225,9 @@ export class Projector {
     }
   }
 
-  refresh(): Promise<void> {
-    if (this.stopped) {
+  refresh(expectedEpoch?: number): Promise<void> {
+    const epoch = expectedEpoch ?? this.lifecycleEpoch;
+    if (this.stopped || this.lifecycleEpoch !== epoch) {
       return Promise.resolve();
     }
     if (this.inFlightRefresh !== null) {
@@ -225,8 +237,10 @@ export class Projector {
       });
     }
 
-    const run = this.executeRefreshLoop().finally(() => {
-      this.inFlightRefresh = null;
+    const run = this.executeRefreshLoop(epoch).finally(() => {
+      if (this.inFlightRefresh === run) {
+        this.inFlightRefresh = null;
+      }
       const waiters = this.nextRefreshWaiters.splice(0);
       for (const resolve of waiters) {
         resolve();
@@ -236,16 +250,19 @@ export class Projector {
     return run;
   }
 
-  reconcile(): Promise<void> {
-    if (this.stopped) {
+  reconcile(expectedEpoch?: number): Promise<void> {
+    const epoch = expectedEpoch ?? this.lifecycleEpoch;
+    if (this.stopped || this.lifecycleEpoch !== epoch) {
       return Promise.resolve();
     }
     if (this.inFlightReconcile !== null) {
       return this.inFlightReconcile;
     }
 
-    const run = this.executeReconcile().finally(() => {
-      this.inFlightReconcile = null;
+    const run = this.executeReconcile(epoch).finally(() => {
+      if (this.inFlightReconcile === run) {
+        this.inFlightReconcile = null;
+      }
     });
     this.inFlightReconcile = run;
     return run;
@@ -275,25 +292,57 @@ export class Projector {
     };
   }
 
-  private async executeRefreshLoop(): Promise<void> {
-    while (!this.stopped) {
+  private safeReportError(err: unknown): void {
+    try {
+      this.onError?.(err);
+    } catch {
+      return;
+    }
+  }
+
+  private safeNotifySnapshot(snapshot: AfBoardAllSnapshot): void {
+    try {
+      this.onSnapshot?.(snapshot);
+    } catch (err) {
+      this.safeReportError(err);
+    }
+  }
+
+  private safeNotifyWatchError(notice: WatchErrorNotice): void {
+    try {
+      this.onWatchError?.(notice);
+    } catch (err) {
+      this.safeReportError(err);
+    }
+  }
+
+  private safeNotifyWatchRecovered(): void {
+    try {
+      this.onWatchRecovered?.();
+    } catch (err) {
+      this.safeReportError(err);
+    }
+  }
+
+  private async executeRefreshLoop(epoch: number): Promise<void> {
+    while (!this.stopped && this.lifecycleEpoch === epoch) {
       this.pendingRefresh = false;
       const waitersForThisPass = this.nextRefreshWaiters.splice(0);
       try {
-        await this.executeSingleBoardRefresh();
+        await this.executeSingleBoardRefresh(epoch);
       } finally {
         for (const resolve of waitersForThisPass) {
           resolve();
         }
       }
-      if (!this.pendingRefresh || this.stopped) {
+      if (!this.pendingRefresh || this.stopped || this.lifecycleEpoch !== epoch) {
         break;
       }
     }
   }
 
-  private async executeSingleBoardRefresh(): Promise<void> {
-    if (this.stopped) return;
+  private async executeSingleBoardRefresh(epoch: number): Promise<void> {
+    if (this.stopped || this.lifecycleEpoch !== epoch) return;
     this.refreshCount += 1;
     try {
       const result = await this.invoke({
@@ -302,9 +351,9 @@ export class Projector {
         kind: "read",
         human: false,
       });
-      if (this.stopped) return;
+      if (this.stopped || this.lifecycleEpoch !== epoch) return;
       if (result.timedOut || result.code !== 0) {
-        this.onError?.(
+        this.safeReportError(
           new Error(
             `af status --all --board failed (code=${result.code}, timedOut=${result.timedOut}): ${result.stderr}`,
           ),
@@ -312,19 +361,19 @@ export class Projector {
         return;
       }
       const snapshot = parseBoardSnapshot(result.stdout);
-      if (this.stopped) return;
+      if (this.stopped || this.lifecycleEpoch !== epoch) return;
       this.db.applySnapshot(snapshot);
       this.lastRefreshAt = Date.now();
-      this.onSnapshot?.(snapshot);
+      this.safeNotifySnapshot(snapshot);
     } catch (err) {
-      if (!this.stopped) {
-        this.onError?.(err);
+      if (!this.stopped && this.lifecycleEpoch === epoch) {
+        this.safeReportError(err);
       }
     }
   }
 
-  private async executeReconcile(): Promise<void> {
-    if (this.stopped) return;
+  private async executeReconcile(epoch: number): Promise<void> {
+    if (this.stopped || this.lifecycleEpoch !== epoch) return;
     this.reconcileCount += 1;
     try {
       const result = await this.invoke({
@@ -333,18 +382,18 @@ export class Projector {
         kind: "write",
         human: false,
       });
-      if (this.stopped) return;
+      if (this.stopped || this.lifecycleEpoch !== epoch) return;
       this.lastReconcileAt = Date.now();
-      if (result.timedOut || (result.code !== 0 && result.code !== 4)) {
-        this.onError?.(
+      if (result.timedOut || (result.code !== 0 && result.code !== 4 && result.code !== 3)) {
+        this.safeReportError(
           new Error(
             `af reconcile --all failed (code=${result.code}, timedOut=${result.timedOut}): ${result.stderr}`,
           ),
         );
       }
     } catch (err) {
-      if (!this.stopped) {
-        this.onError?.(err);
+      if (!this.stopped && this.lifecycleEpoch === epoch) {
+        this.safeReportError(err);
       }
     }
   }
@@ -353,9 +402,11 @@ export class Projector {
     if (this.watchSpawner) {
       return this.watchSpawner(call);
     }
+    const controller = new AbortController();
     let stoppedLocally = false;
     const wrappedCall: ProjectorCall = {
       ...call,
+      signal: controller.signal,
       onLine: (line) => {
         if (!stoppedLocally) {
           call.onLine?.(line);
@@ -367,57 +418,83 @@ export class Projector {
       result,
       stop: () => {
         stoppedLocally = true;
+        controller.abort();
       },
     };
   }
 
-  private resetWatchHealth(): void {
+  private resetWatchHealth(epoch: number): void {
+    if (this.stopped || this.lifecycleEpoch !== epoch) return;
     const wasAlerting = this.inboxAlert;
     this.consecutiveErrors = 0;
     this.inboxAlert = false;
     this.lastError = null;
-    if (!this.stopped) {
-      this.watchStatus = "watching";
-    }
+    this.watchStatus = "watching";
     if (wasAlerting) {
-      this.onWatchRecovered?.();
+      this.safeNotifyWatchRecovered();
     }
   }
 
-  private async runWatchLoop(): Promise<void> {
-    while (!this.stopped) {
+  private async runWatchLoopSafely(epoch: number): Promise<void> {
+    try {
+      await this.runWatchLoop(epoch);
+    } catch (err) {
+      if (this.healthyTimer !== null) {
+        clearTimeout(this.healthyTimer);
+        this.healthyTimer = null;
+      }
+      if (!this.stopped && this.lifecycleEpoch === epoch) {
+        this.safeReportError(err);
+      }
+    }
+  }
+
+  private async runWatchLoop(epoch: number): Promise<void> {
+    while (!this.stopped && this.lifecycleEpoch === epoch) {
       this.watchStartCount += 1;
       this.watchStatus = "watching";
+      const watchStartedAt = Date.now();
+      let linesReceived = 0;
 
       if (this.healthyTimer !== null) {
         clearTimeout(this.healthyTimer);
       }
       this.healthyTimer = setTimeout(() => {
         this.healthyTimer = null;
-        if (!this.stopped && this.consecutiveErrors > 0) {
-          this.resetWatchHealth();
+        if (
+          !this.stopped &&
+          this.lifecycleEpoch === epoch &&
+          (this.consecutiveErrors > 0 || this.inboxAlert)
+        ) {
+          this.resetWatchHealth(epoch);
         }
       }, this.watchHealthyAfterMs);
 
-      const processHandle = this.startWatchProcess({
-        argv: ["status", "--all", "--watch", "--events"],
-        cwd: this.cwd,
-        kind: "read",
-        timeoutMs: this.watchTimeoutMs,
-        human: false,
-        onLine: (line) => {
-          if (this.stopped || line.trim().length === 0) return;
-          if (this.consecutiveErrors > 0 || this.inboxAlert) {
-            this.resetWatchHealth();
-          }
-          void this.refresh();
-        },
-      });
-      this.activeWatch = processHandle;
-
+      let processHandle: WatchProcess | null = null;
       let exitResult: ProjectorResult | null = null;
       let thrownError: unknown = null;
+
       try {
+        processHandle = this.startWatchProcess({
+          argv: ["status", "--all", "--watch", "--events"],
+          cwd: this.cwd,
+          kind: "read",
+          timeoutMs: this.watchTimeoutMs,
+          human: false,
+          onLine: (line) => {
+            if (this.stopped || this.lifecycleEpoch !== epoch || line.trim().length === 0) return;
+            linesReceived += 1;
+            if (this.consecutiveErrors > 0 || this.inboxAlert) {
+              this.resetWatchHealth(epoch);
+            }
+            void this.refresh(epoch);
+          },
+        });
+        if (this.stopped || this.lifecycleEpoch !== epoch) {
+          processHandle.stop();
+          break;
+        }
+        this.activeWatch = processHandle;
         exitResult = await processHandle.result;
       } catch (err) {
         thrownError = err;
@@ -426,22 +503,25 @@ export class Projector {
           clearTimeout(this.healthyTimer);
           this.healthyTimer = null;
         }
-        if (this.activeWatch === processHandle) {
+        if (processHandle !== null && this.activeWatch === processHandle) {
           this.activeWatch = null;
         }
       }
 
-      if (this.stopped) break;
+      if (this.stopped || this.lifecycleEpoch !== epoch) break;
 
-      if (
+      const elapsedMs = Date.now() - watchStartedAt;
+      const isQualifiedExitOne =
         thrownError === null &&
         exitResult !== null &&
         exitResult.code === 1 &&
-        !exitResult.timedOut
-      ) {
+        !exitResult.timedOut &&
+        (linesReceived >= 1 || elapsedMs >= this.watchHealthyAfterMs);
+
+      if (isQualifiedExitOne) {
         this.exitOneRestarts += 1;
-        this.resetWatchHealth();
-        void this.refresh();
+        this.resetWatchHealth(epoch);
+        void this.refresh(epoch);
         continue;
       }
 
@@ -464,19 +544,19 @@ export class Projector {
       };
       this.lastError = notice;
 
-      if (this.consecutiveErrors >= 2) {
+      if (this.consecutiveErrors >= 2 && !this.inboxAlert) {
         this.inboxAlert = true;
-        this.onWatchError?.(notice);
+        this.safeNotifyWatchError(notice);
       }
 
       const exponent = Math.min(this.consecutiveErrors - 1, 10);
       const delayMs = Math.min(this.watchBackoffBaseMs * 2 ** exponent, this.watchBackoffMaxMs);
-      await this.sleepWithCancel(delayMs);
+      await this.sleepWithCancel(delayMs, epoch);
     }
   }
 
-  private sleepWithCancel(delayMs: number): Promise<void> {
-    if (this.stopped) return Promise.resolve();
+  private sleepWithCancel(delayMs: number, epoch: number): Promise<void> {
+    if (this.stopped || this.lifecycleEpoch !== epoch) return Promise.resolve();
     return new Promise<void>((resolve) => {
       let settled = false;
       const finish = () => {

@@ -217,34 +217,34 @@ const SCHEMA_STATEMENTS = [
   "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
 ] as const;
 
-const EXPECTED_TABLES: Record<string, ReadonlyArray<{ name: string; pk: number }>> = {
+const EXPECTED_TABLES: Record<string, ReadonlyArray<{ name: string; type: string; pk: number }>> = {
   projects: [
-    { name: "id", pk: 1 },
-    { name: "path", pk: 0 },
-    { name: "kit_json", pk: 0 },
+    { name: "id", type: "TEXT", pk: 1 },
+    { name: "path", type: "TEXT", pk: 0 },
+    { name: "kit_json", type: "TEXT", pk: 0 },
   ],
   runs: [
-    { name: "project", pk: 1 },
-    { name: "run", pk: 2 },
-    { name: "origin", pk: 0 },
-    { name: "card_state", pk: 0 },
-    { name: "desired", pk: 0 },
-    { name: "row_json", pk: 0 },
+    { name: "project", type: "TEXT", pk: 1 },
+    { name: "run", type: "TEXT", pk: 2 },
+    { name: "origin", type: "TEXT", pk: 0 },
+    { name: "card_state", type: "TEXT", pk: 0 },
+    { name: "desired", type: "TEXT", pk: 0 },
+    { name: "row_json", type: "TEXT", pk: 0 },
   ],
   cards: [
-    { name: "project", pk: 1 },
-    { name: "key", pk: 2 },
-    { name: "origin", pk: 0 },
-    { name: "title", pk: 0 },
-    { name: "provider", pk: 0 },
-    { name: "host", pk: 0 },
-    { name: "request_id", pk: 0 },
-    { name: "run", pk: 0 },
-    { name: "card_state", pk: 0 },
+    { name: "project", type: "TEXT", pk: 1 },
+    { name: "key", type: "TEXT", pk: 2 },
+    { name: "origin", type: "TEXT", pk: 0 },
+    { name: "title", type: "TEXT", pk: 0 },
+    { name: "provider", type: "TEXT", pk: 0 },
+    { name: "host", type: "TEXT", pk: 0 },
+    { name: "request_id", type: "TEXT", pk: 0 },
+    { name: "run", type: "TEXT", pk: 0 },
+    { name: "card_state", type: "TEXT", pk: 0 },
   ],
   meta: [
-    { name: "k", pk: 1 },
-    { name: "v", pk: 0 },
+    { name: "k", type: "TEXT", pk: 1 },
+    { name: "v", type: "TEXT", pk: 0 },
   ],
 };
 
@@ -256,6 +256,10 @@ export function projectionDbPath(home: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === "string";
 }
 
 function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntry {
@@ -274,8 +278,38 @@ function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntr
   if (!Array.isArray(entry.board.runs)) {
     throw new Error(`Invalid snapshot board.runs for ${entry.id}`);
   }
+  for (let j = 0; j < entry.board.runs.length; j += 1) {
+    const runItem = entry.board.runs[j];
+    if (
+      !isRecord(runItem) ||
+      typeof runItem.run !== "string" ||
+      runItem.run.length === 0 ||
+      typeof runItem.desired !== "string" ||
+      typeof runItem.card_state !== "string" ||
+      !isNullableString(runItem.origin)
+    ) {
+      throw new Error(`Invalid snapshot run row at index ${j} for ${entry.id}`);
+    }
+  }
   if (!Array.isArray(entry.board.cards)) {
     throw new Error(`Invalid snapshot board.cards for ${entry.id}`);
+  }
+  for (let j = 0; j < entry.board.cards.length; j += 1) {
+    const cardItem = entry.board.cards[j];
+    if (
+      !isRecord(cardItem) ||
+      typeof cardItem.key !== "string" ||
+      cardItem.key.length === 0 ||
+      typeof cardItem.card_state !== "string" ||
+      !isNullableString(cardItem.origin) ||
+      !isNullableString(cardItem.title) ||
+      !isNullableString(cardItem.provider) ||
+      !isNullableString(cardItem.host) ||
+      !isNullableString(cardItem.request_id) ||
+      !isNullableString(cardItem.run)
+    ) {
+      throw new Error(`Invalid snapshot card row at index ${j} for ${entry.id}`);
+    }
   }
   return entry as unknown as AfBoardProjectEntry;
 }
@@ -297,13 +331,17 @@ export function parseBoardSnapshot(raw: string): AfBoardAllSnapshot {
   return parsed as unknown as AfBoardAllSnapshot;
 }
 
+function isEnoentError(err: unknown): boolean {
+  return isRecord(err) && err.code === "ENOENT";
+}
+
 function isCorruptionOrSchemaError(err: unknown): boolean {
   if (!isRecord(err)) return false;
   const code = typeof err.code === "string" ? err.code : "";
   const errstr = typeof err.errstr === "string" ? err.errstr : "";
   const message = typeof err.message === "string" ? err.message : "";
   const combined = `${code} ${errstr} ${message}`;
-  return /SQLITE_CORRUPT|SQLITE_NOTADB|SQLITE_CANTOPEN|SQLITE_IOERR|malformed|not a database|corrupt|no such table|no such column|disk I\/O error/i.test(
+  return /SQLITE_CORRUPT|SQLITE_NOTADB|malformed|not a database|corrupt|no such table|no such column/i.test(
     combined,
   );
 }
@@ -349,6 +387,7 @@ function hasValidSchema(client: DatabaseSync): boolean {
     if (!expectedCols) return false;
     const actualCols = client.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{
       name: string;
+      type: string;
       pk: number;
     }>;
     if (actualCols.length !== expectedCols.length) return false;
@@ -356,7 +395,11 @@ function hasValidSchema(client: DatabaseSync): boolean {
       const actual = actualCols[i];
       const expected = expectedCols[i];
       if (!actual || !expected) return false;
-      if (actual.name !== expected.name || actual.pk !== expected.pk) {
+      if (
+        actual.name !== expected.name ||
+        actual.type.toUpperCase() !== expected.type ||
+        actual.pk !== expected.pk
+      ) {
         return false;
       }
     }
@@ -434,18 +477,33 @@ export class ProjectionDb {
     ) {
       throw new Error("Invalid af-board/1 snapshot");
     }
+
+    const activeIds = new Set<string>();
+    const projectErrors: string[] = [];
+
     for (let i = 0; i < snapshot.projects.length; i += 1) {
-      validateProjectEntry(snapshot.projects[i], i);
+      const rawEntry: unknown = snapshot.projects[i];
+      const entryId =
+        isRecord(rawEntry) && typeof rawEntry.id === "string" && rawEntry.id.length > 0
+          ? rawEntry.id
+          : null;
+      if (entryId !== null) {
+        activeIds.add(entryId);
+      }
+      try {
+        const validEntry = validateProjectEntry(rawEntry, i);
+        this.withRecovery(() => {
+          runInTransaction(this.client, () => {
+            this.writeProjectInActiveTxn(validEntry);
+          });
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        projectErrors.push(`${entryId ?? `index:${i}`}: ${detail}`);
+      }
     }
 
     this.withRecovery(() => {
-      for (const entry of snapshot.projects) {
-        runInTransaction(this.client, () => {
-          this.writeProjectInActiveTxn(entry);
-        });
-      }
-
-      const activeIds = new Set(snapshot.projects.map((p) => p.id));
       runInTransaction(this.client, () => {
         const existingProjects = this.client.prepare("SELECT id FROM projects").all() as Array<{
           id: string;
@@ -466,52 +524,18 @@ export class ProjectionDb {
         upsertMeta.run("self_json", JSON.stringify(snapshot.self ?? null));
       });
     });
+
+    if (projectErrors.length > 0) {
+      throw new Error(`Invalid snapshot project entries: ${projectErrors.join("; ")}`);
+    }
   }
 
   getProjects(): ProjectionProjectRecord[] {
-    return this.withRecovery(() => {
-      const rows = this.client
-        .prepare("SELECT id, path, kit_json FROM projects ORDER BY id ASC")
-        .all() as Array<{ id: string; path: string; kit_json: string | null }>;
-      return rows.map((row) => ({
-        id: row.id,
-        path: row.path,
-        kit: row.kit_json ? (JSON.parse(row.kit_json) as AfBoardKit | null) : null,
-      }));
-    });
+    return this.withRecovery(() => this.readProjects(this.client));
   }
 
   getRuns(projectId?: string): ProjectionRunRecord[] {
-    return this.withRecovery(() => {
-      const rows = (
-        projectId !== undefined
-          ? this.client
-              .prepare(
-                "SELECT project, run, origin, card_state, desired, row_json FROM runs WHERE project = ? ORDER BY project ASC, run ASC",
-              )
-              .all(projectId)
-          : this.client
-              .prepare(
-                "SELECT project, run, origin, card_state, desired, row_json FROM runs ORDER BY project ASC, run ASC",
-              )
-              .all()
-      ) as Array<{
-        project: string;
-        run: string;
-        origin: string | null;
-        card_state: string;
-        desired: string;
-        row_json: string;
-      }>;
-      return rows.map((row) => ({
-        project: row.project,
-        run: row.run,
-        origin: row.origin,
-        card_state: row.card_state,
-        desired: row.desired,
-        row: JSON.parse(row.row_json) as AfBoardRunRow,
-      }));
-    });
+    return this.withRecovery(() => this.readRuns(this.client, projectId));
   }
 
   getRun(projectId: string, runId: string): ProjectionRunRecord | null {
@@ -543,20 +567,7 @@ export class ProjectionDb {
   }
 
   getCards(projectId?: string): ProjectionCardRecord[] {
-    return this.withRecovery(() => {
-      const rows = (projectId !== undefined
-        ? this.client
-            .prepare(
-              "SELECT project, key, origin, title, provider, host, request_id, run, card_state FROM cards WHERE project = ? ORDER BY project ASC, key ASC",
-            )
-            .all(projectId)
-        : this.client
-            .prepare(
-              "SELECT project, key, origin, title, provider, host, request_id, run, card_state FROM cards ORDER BY project ASC, key ASC",
-            )
-            .all()) as unknown as ProjectionCardRecord[];
-      return rows;
-    });
+    return this.withRecovery(() => this.readCards(this.client, projectId));
   }
 
   getCard(projectId: string, key: string): ProjectionCardRecord | null {
@@ -580,25 +591,44 @@ export class ProjectionDb {
   }
 
   getBoardMeta(projectId: string): ProjectionProjectBoardMeta | null {
-    const raw = this.getMeta(`project_board:${projectId}`);
-    if (!raw) return null;
-    return JSON.parse(raw) as ProjectionProjectBoardMeta;
+    return this.withRecovery(() => {
+      const row = this.client
+        .prepare("SELECT v FROM meta WHERE k = ?")
+        .get(`project_board:${projectId}`) as { v: string } | undefined;
+      if (!row) return null;
+      return JSON.parse(row.v) as ProjectionProjectBoardMeta;
+    });
   }
 
   dumpSnapshot(): ProjectionSnapshotDump {
     return this.withRecovery(() => {
-      const projects = this.getProjects();
-      const runs = this.getRuns();
-      const cards = this.getCards();
-      const metaRows = this.client.prepare("SELECT k, v FROM meta ORDER BY k ASC").all() as Array<{
-        k: string;
-        v: string;
-      }>;
-      const meta: Record<string, string> = {};
-      for (const row of metaRows) {
-        meta[row.k] = row.v;
+      this.client.exec("BEGIN;");
+      try {
+        const projects = this.readProjects(this.client);
+        const runs = this.readRuns(this.client);
+        const cards = this.readCards(this.client);
+        const metaRows = this.client
+          .prepare("SELECT k, v FROM meta ORDER BY k ASC")
+          .all() as Array<{
+          k: string;
+          v: string;
+        }>;
+        const meta: Record<string, string> = {};
+        for (const row of metaRows) {
+          meta[row.k] = row.v;
+        }
+        this.client.exec("COMMIT;");
+        return { projects, runs, cards, meta };
+      } catch (err) {
+        try {
+          if (this.client.isOpen) {
+            this.client.exec("ROLLBACK;");
+          }
+        } catch {
+          throw err;
+        }
+        throw err;
       }
-      return { projects, runs, cards, meta };
     });
   }
 
@@ -607,6 +637,62 @@ export class ProjectionDb {
     if (this.client?.isOpen) {
       this.client.close();
     }
+  }
+
+  private readProjects(client: DatabaseSync): ProjectionProjectRecord[] {
+    const rows = client
+      .prepare("SELECT id, path, kit_json FROM projects ORDER BY id ASC")
+      .all() as Array<{ id: string; path: string; kit_json: string | null }>;
+    return rows.map((row) => ({
+      id: row.id,
+      path: row.path,
+      kit: row.kit_json ? (JSON.parse(row.kit_json) as AfBoardKit | null) : null,
+    }));
+  }
+
+  private readRuns(client: DatabaseSync, projectId?: string): ProjectionRunRecord[] {
+    const rows = (
+      projectId !== undefined
+        ? client
+            .prepare(
+              "SELECT project, run, origin, card_state, desired, row_json FROM runs WHERE project = ? ORDER BY project ASC, run ASC",
+            )
+            .all(projectId)
+        : client
+            .prepare(
+              "SELECT project, run, origin, card_state, desired, row_json FROM runs ORDER BY project ASC, run ASC",
+            )
+            .all()
+    ) as Array<{
+      project: string;
+      run: string;
+      origin: string | null;
+      card_state: string;
+      desired: string;
+      row_json: string;
+    }>;
+    return rows.map((row) => ({
+      project: row.project,
+      run: row.run,
+      origin: row.origin,
+      card_state: row.card_state,
+      desired: row.desired,
+      row: JSON.parse(row.row_json) as AfBoardRunRow,
+    }));
+  }
+
+  private readCards(client: DatabaseSync, projectId?: string): ProjectionCardRecord[] {
+    return (projectId !== undefined
+      ? client
+          .prepare(
+            "SELECT project, key, origin, title, provider, host, request_id, run, card_state FROM cards WHERE project = ? ORDER BY project ASC, key ASC",
+          )
+          .all(projectId)
+      : client
+          .prepare(
+            "SELECT project, key, origin, title, provider, host, request_id, run, card_state FROM cards ORDER BY project ASC, key ASC",
+          )
+          .all()) as unknown as ProjectionCardRecord[];
   }
 
   private writeProjectInActiveTxn(entry: AfBoardProjectEntry): void {
@@ -684,9 +770,12 @@ export class ProjectionDb {
       }
       this.client = candidate;
       this.openedIno = statSync(this.dbPath).ino;
-    } catch {
+    } catch (err) {
       if (candidate?.isOpen) {
         candidate.close();
+      }
+      if (!isCorruptionOrSchemaError(err) && !isEnoentError(err)) {
+        throw err;
       }
       this.rebuildFresh();
       this.rebuiltOnOpen = true;
@@ -716,10 +805,15 @@ export class ProjectionDb {
 
   private isDiskTampered(): boolean {
     if (this.dbPath === ":memory:") return false;
-    if (!existsSync(this.dbPath)) return true;
-    const stats = statSync(this.dbPath);
-    if (stats.ino !== this.openedIno) return true;
-    return !hasValidSqliteHeader(this.dbPath);
+    try {
+      if (!existsSync(this.dbPath)) return true;
+      const stats = statSync(this.dbPath);
+      if (stats.ino !== this.openedIno) return true;
+      return !hasValidSqliteHeader(this.dbPath);
+    } catch (err) {
+      if (isEnoentError(err)) return true;
+      throw err;
+    }
   }
 
   private withRecovery<T>(operation: () => T): T {
