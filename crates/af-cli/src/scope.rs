@@ -1554,7 +1554,7 @@ pub fn remove_run_caches_only(
         }
     };
     for sr in state_roots {
-        if let Err(e) = remove_dir_tree_nofollow(&sr, &["cache"], run) {
+        if let Err(e) = remove_under_sr_fd(&sr, None, run) {
             first_err.get_or_insert(e);
         }
     }
@@ -1567,11 +1567,7 @@ pub fn remove_run_caches_only(
 /// Dirfd-only removal of `<state_root>/verify/<repo_id>/<run>` and `<state_root>/cache/<run>`
 /// starting from a SINGLE pinned `sr_fd` (zero path reopen of `sr`, `O_NOFOLLOW` on every child
 /// segment; allows symlinked state root per #185 m4 while blocking symlink traversal inside it, #184 B2).
-fn remove_verify_and_cache_under_sr_fd(
-    sr: &Path,
-    repo_ids: &[String],
-    run: &str,
-) -> io::Result<()> {
+fn remove_under_sr_fd(sr: &Path, repo_ids: Option<&[String]>, run: &str) -> io::Result<()> {
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let sr_fd = match open(
         sr,
@@ -1584,72 +1580,77 @@ fn remove_verify_and_cache_under_sr_fd(
     };
     let mut first_err: Option<io::Error> = None;
 
-    match openat(&sr_fd, "verify", dir_flags, Mode::empty()) {
-        Ok(verify_fd) => {
-            let targets: Vec<String> = if !repo_ids.is_empty() {
-                repo_ids.to_vec()
-            } else {
-                let mut names = Vec::new();
-                match Dir::read_from(&verify_fd) {
-                    Ok(mut d) => {
-                        for entry in d.by_ref() {
-                            match entry {
-                                Ok(e) => match e.file_name().to_str() {
-                                    Ok(name) => {
-                                        if name == "." || name == ".." || name.contains('/') {
-                                            continue;
+    if let Some(repo_ids) = repo_ids {
+        match openat(&sr_fd, "verify", dir_flags, Mode::empty()) {
+            Ok(verify_fd) => {
+                let targets: Vec<String> = if !repo_ids.is_empty() {
+                    repo_ids.to_vec()
+                } else {
+                    let mut names = Vec::new();
+                    match Dir::read_from(&verify_fd) {
+                        Ok(mut d) => {
+                            for entry in d.by_ref() {
+                                match entry {
+                                    Ok(e) => match e.file_name().to_str() {
+                                        Ok(name) => {
+                                            if name == "." || name == ".." || name.contains('/') {
+                                                continue;
+                                            }
+                                            names.push(name.to_owned());
                                         }
-                                        names.push(name.to_owned());
+                                        Err(_) => {
+                                            first_err.get_or_insert_with(|| {
+                                                io::Error::new(
+                                                    io::ErrorKind::InvalidData,
+                                                    "non-utf8 entry in verify dir",
+                                                )
+                                            });
+                                        }
+                                    },
+                                    Err(e) => {
+                                        first_err.get_or_insert_with(|| e.into());
                                     }
-                                    Err(_) => {
-                                        first_err.get_or_insert_with(|| {
-                                            io::Error::new(
-                                                io::ErrorKind::InvalidData,
-                                                "non-utf8 entry in verify dir",
-                                            )
-                                        });
-                                    }
-                                },
-                                Err(e) => {
-                                    first_err.get_or_insert_with(|| e.into());
                                 }
                             }
                         }
-                    }
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| e.into());
-                    }
-                }
-                names
-            };
-            for repo_id in targets {
-                if repo_id.is_empty() || repo_id == "." || repo_id == ".." || repo_id.contains('/')
-                {
-                    continue;
-                }
-                match openat(&verify_fd, repo_id.as_str(), dir_flags, Mode::empty()) {
-                    Ok(repo_fd) => {
-                        if let Err(e) = remove_dir_tree_from_fd(&repo_fd, run) {
-                            first_err.get_or_insert(e);
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| e.into());
                         }
                     }
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-                        first_err.get_or_insert_with(|| {
-                            io::Error::other(format!(
-                                "refusing to traverse replaced verify repo dir {repo_id}"
-                            ))
-                        });
+                    names
+                };
+                for repo_id in targets {
+                    if repo_id.is_empty()
+                        || repo_id == "."
+                        || repo_id == ".."
+                        || repo_id.contains('/')
+                    {
+                        continue;
                     }
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| e.into());
+                    match openat(&verify_fd, repo_id.as_str(), dir_flags, Mode::empty()) {
+                        Ok(repo_fd) => {
+                            if let Err(e) = remove_dir_tree_from_fd(&repo_fd, run) {
+                                first_err.get_or_insert(e);
+                            }
+                        }
+                        Err(rustix::io::Errno::NOENT) => {}
+                        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                            first_err.get_or_insert_with(|| {
+                                io::Error::other(format!(
+                                    "refusing to traverse replaced verify repo dir {repo_id}"
+                                ))
+                            });
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| e.into());
+                        }
                     }
                 }
             }
-        }
-        Err(rustix::io::Errno::NOENT) => {}
-        Err(e) => {
-            first_err.get_or_insert_with(|| e.into());
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => {
+                first_err.get_or_insert_with(|| e.into());
+            }
         }
     }
 
@@ -1706,20 +1707,16 @@ pub fn remove_run_verify_and_caches(
     if !repo_ids.is_empty() && !repo_ids.iter().any(|x| x == "unknown") {
         repo_ids.push("unknown".to_owned());
     }
-    if let Some(sr) = pinned_state_root {
-        if let Err(e) = remove_verify_and_cache_under_sr_fd(sr, &repo_ids, run) {
-            first_err.get_or_insert(e);
-        }
-    } else {
-        match af_install::state_root::state_root(&af_install::state_root::Env::from_process()) {
-            Ok(sr) => {
-                if let Err(e) = remove_verify_and_cache_under_sr_fd(&sr, &repo_ids, run) {
+    match resolved_state_roots(pinned_state_root) {
+        Ok(roots) => {
+            for sr in roots {
+                if let Err(e) = remove_under_sr_fd(&sr, Some(&repo_ids), run) {
                     first_err.get_or_insert(e);
                 }
             }
-            Err(e) => {
-                first_err.get_or_insert_with(|| io::Error::other(format!("state_root: {e}")));
-            }
+        }
+        Err(e) => {
+            first_err.get_or_insert(e);
         }
     }
     if let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run) {
@@ -5362,13 +5359,23 @@ mod k4_post_r3_tests {
             )
             .unwrap();
             holder.lock().unwrap();
-            let Err(err) =
-                dir.lock_timeout_with_stale_or_frozen_ignoring_interrupt(Duration::from_millis(60))
-            else {
-                panic!("expected busy lock error while holder holds flock");
-            };
-            let mapped = map_run_lock_err(run, err);
-            assert_eq!(mapped.1, 3);
+            #[cfg(feature = "test-seams")]
+            {
+                let Err((_, code)) = lock_run_bounded_ignoring_interrupt(&dir, run) else {
+                    panic!("expected busy exit 3 while holder holds flock");
+                };
+                assert_eq!(code, 3);
+            }
+            #[cfg(not(feature = "test-seams"))]
+            {
+                let Err(err) = dir.lock_timeout_with_stale_or_frozen_ignoring_interrupt(
+                    Duration::from_millis(60),
+                ) else {
+                    panic!("expected busy lock error while holder holds flock");
+                };
+                let mapped = map_run_lock_err(run, err);
+                assert_eq!(mapped.1, 3);
+            }
             println!("PARITY_R2_INT_LOCK_OK");
             return;
         }
@@ -5384,6 +5391,7 @@ mod k4_post_r3_tests {
                 "--test-threads=1",
             ])
             .env("AF_PARITY_R2_INT_LOCK_DIR", &tmp)
+            .env("AF_TEST_LOCK_DEADLINE_S", "1")
             .output()
             .unwrap();
         let _ = fs::remove_dir_all(&tmp);
