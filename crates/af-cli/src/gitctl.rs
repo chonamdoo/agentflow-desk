@@ -51,6 +51,14 @@ impl Drop for DeadlineGuard {
     }
 }
 
+pub fn deadline_expired() -> bool {
+    CALL_DEADLINE.with(|c| c.get().is_some_and(|d| Instant::now() >= d))
+}
+
+pub fn deadline_remaining() -> Option<Duration> {
+    CALL_DEADLINE.with(|c| c.get().map(|d| d.saturating_duration_since(Instant::now())))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Observe,
@@ -130,6 +138,16 @@ impl Ctl {
         self.run_with(dir, mode, args, &[])
     }
 
+    /// Run git in `dir` with raw `OsStr` arguments (preserves non-UTF-8 path bytes).
+    pub fn run_os(
+        &self,
+        dir: &Path,
+        mode: Mode,
+        args: &[&std::ffi::OsStr],
+    ) -> Result<(i32, Vec<u8>, Vec<u8>), Failure> {
+        self.run_with_os(dir, mode, args, &[])
+    }
+
     /// [`Ctl::run`] with extra environment (the verify checkout's private
     /// `GIT_INDEX_FILE`, design §7.1 v2.10.13).
     pub fn run_with(
@@ -137,6 +155,18 @@ impl Ctl {
         dir: &Path,
         mode: Mode,
         args: &[&str],
+        extra: &[(&str, &Path)],
+    ) -> Result<(i32, Vec<u8>, Vec<u8>), Failure> {
+        let os_args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+        self.run_with_os(dir, mode, &os_args, extra)
+    }
+
+    /// [`Ctl::run_os`] with extra environment.
+    pub fn run_with_os(
+        &self,
+        dir: &Path,
+        mode: Mode,
+        args: &[&std::ffi::OsStr],
         extra: &[(&str, &Path)],
     ) -> Result<(i32, Vec<u8>, Vec<u8>), Failure> {
         let mut command = Command::new(&self.path);
@@ -168,7 +198,17 @@ impl Ctl {
         if let Some(home) = std::env::var_os("HOME") {
             command.env("HOME", home);
         }
-        let what = args.first().copied().unwrap_or("");
+        let what = args
+            .first()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        if let Some(d) = CALL_DEADLINE.with(Cell::get)
+            && Instant::now() >= d
+        {
+            return Err(Failure {
+                detail: format!("git {what}: deadline exceeded"),
+            });
+        }
         let mut child = af_sandbox::spawn_with_pdeathsig(&mut command).map_err(|e| Failure {
             detail: format!("git {what}: cannot run {}: {e}", self.path.display()),
         })?;
@@ -187,9 +227,12 @@ impl Ctl {
             let _ = err_tx.send(buf);
         });
         let start = Instant::now();
-        let call_deadline = match CALL_DEADLINE.with(Cell::get) {
-            Some(d) => (start + TIMEOUT).min(d),
-            None => start + TIMEOUT,
+        // `CALL_DEADLINE` governs pre-spawn admission (`:176-182`) and `Mode::Observe` wait bounds;
+        // once a `Mode::Mutate` command spawns, keep the full `TIMEOUT` so git is never SIGKILLed
+        // mid-`index.lock` / ref `.lock` (`#85` B1).
+        let call_deadline = match (mode, CALL_DEADLINE.with(Cell::get)) {
+            (Mode::Observe, Some(d)) => (start + TIMEOUT).min(d),
+            (Mode::Mutate, _) | (Mode::Observe, None) => start + TIMEOUT,
         };
         let status = loop {
             match child.try_wait() {

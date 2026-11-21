@@ -343,6 +343,18 @@ impl Journal {
     /// Undo what the journal names (newest first). The caller holds the
     /// run's lock (and, for `Abort`, the creation lock).
     pub fn undo(&self, ctl: &Ctl, leader: &Path, common: &Path, mode: Mode) -> Undone {
+        self.undo_with_deadline(ctl, leader, common, mode, None)
+    }
+
+    pub(crate) fn undo_with_deadline(
+        &self,
+        ctl: &Ctl,
+        leader: &Path,
+        common: &Path,
+        mode: Mode,
+        deadline: Option<std::time::Instant>,
+    ) -> Undone {
+        let _gd = deadline.map(crate::gitctl::DeadlineGuard::enter);
         let mut report = Undone::default();
         let ws = Path::new(&self.ws);
         let runs = common.join("agent-flow").join("runs").join(&self.run);
@@ -428,6 +440,17 @@ impl Journal {
         let remove_cmd = format!("`git worktree remove --force {}`", ws.display());
         let mut keep_branch = false;
         if self.worktree_added {
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                report
+                    .left
+                    .push(format!("{}: budget deadline exceeded — kept", ws.display()));
+                if self.branch_created {
+                    report
+                        .left
+                        .push(format!("{}: budget deadline exceeded — kept", self.branch));
+                }
+                return report;
+            }
             let entry = common.join("worktrees").join(&self.ws_name);
             match af_boundary::repo::registration(common, ws) {
                 Some(reg) if reg.entry != self.ws_name => {
@@ -532,6 +555,12 @@ impl Journal {
             }
         }
         if self.branch_created && !keep_branch {
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                report
+                    .left
+                    .push(format!("{}: budget deadline exceeded — kept", self.branch));
+                return report;
+            }
             match ctl.commit_of(leader, &self.branch) {
                 Ok(Some(oid)) if oid == self.base => {
                     match ctl.mutate(leader, &["update-ref", "-d", &self.branch, &self.base]) {
@@ -730,7 +759,14 @@ pub fn interrupted(leader: &Path, common: &Path) -> Value {
 /// journal is replaced by the names the run id derives (central ws
 /// `int-<run>`, branch `refs/heads/int-<run>` at the base its reflog was
 /// created at).
-pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Result<Value, String> {
+/// Close a pre-genesis start journal bounded by `deadline`, mapping lock timeout to exit `3` (`busy`).
+pub fn close_until(
+    ctl: &Ctl,
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    deadline: std::time::Instant,
+) -> Result<Value, (String, u8)> {
     let found = list(leader, common).into_iter().find(|(r, _)| r == run);
     let (journal, damaged) = match found {
         Some((_, Found::Valid(j))) => (Some(*j), None),
@@ -740,26 +776,64 @@ pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Result<Value
     // The run's lock (§6 3차 리뷰): a run directory without a ledger is
     // removed only under it.
     let run_lock = match crate::store::RunDir::open(common, run) {
-        Ok(dir) => Some(dir.lock().map_err(|e| format!("run lock: {e}"))?),
+        Ok(dir) => {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err((format!("busy: timed out waiting for run {run} lock"), 3));
+            }
+            let max_wait = rem.min(crate::seams::lock_deadline(std::time::Duration::from_secs(
+                60,
+            )));
+            Some(
+                dir.lock_timeout_with_stale_or_frozen(max_wait)
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::TimedOut {
+                            (format!("busy: {e}"), 3)
+                        } else {
+                            (format!("run lock: {e}"), 1)
+                        }
+                    })?,
+            )
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("cannot open run {run}: {e}")),
+        Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
     };
-    let done = match &journal {
-        Some(j) => j.undo(ctl, leader, common, Mode::Abort),
+    let mut done = match &journal {
+        Some(j) => j.undo_with_deadline(ctl, leader, common, Mode::Abort, Some(deadline)),
         None => Undone::default(),
     };
     drop(run_lock);
-    let closed = remove(common, run);
+    let timed_out = std::time::Instant::now() >= deadline && !done.committed;
+    let should_remove = done.committed || (done.left.is_empty() && !timed_out);
+    let closed = if should_remove {
+        remove(common, run)
+    } else {
+        if timed_out && done.left.is_empty() {
+            done.left
+                .push("budget deadline exceeded before journal removal".to_owned());
+        }
+        Ok(())
+    };
+    let action = if should_remove && closed.is_ok() {
+        "start_journal_closed"
+    } else {
+        "start_journal_kept"
+    };
     let mut body = json!({
         "run": run,
-        "action": "start_journal_closed",
+        "action": action,
         "committed": done.committed,
         "undone": done.undone,
         "left": done.left,
         "damaged": damaged,
         "appended": [],
     });
-    if let Err(e) = closed {
+    if !should_remove && timed_out {
+        body["error"] =
+            json!("the journal was kept on disk because cleanup did not finish within budget");
+    } else if !should_remove {
+        body["error"] = json!("the journal was kept on disk because rollback left work incomplete");
+    } else if let Err(e) = closed {
         body["error"] = json!(format!("the journal could not be removed: {e}"));
     }
     Ok(body)
@@ -898,4 +972,52 @@ pub fn exists(common: &Path, run: &str) -> bool {
 /// the run lock): nothing is undone.
 pub fn close_committed(common: &Path, run: &str) -> io::Result<()> {
     remove(common, run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_until_preserves_journal_when_budget_deadline_expired() {
+        let root = std::env::temp_dir().join(format!("af-journal-dl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let leader = root.join("leader");
+        let common = root.join("common");
+        fs::create_dir_all(&leader).unwrap();
+        fs::create_dir_all(dir(&common)).unwrap();
+        let run = "0192f3a4-5b6c-7000-8000-000000000006";
+        let j = Journal {
+            run: run.to_owned(),
+            branch: format!("refs/heads/int-{run}"),
+            branch_created: true,
+            base: "deadbeef".repeat(5),
+            ws: root.join("ws").display().to_string(),
+            ws_name: format!("int-{run}"),
+            worktree_added: true,
+            ..Journal::default()
+        };
+        fs::write(path(&common, run), serde_json::to_vec(&j).unwrap()).unwrap();
+        let ctl = Ctl {
+            path: PathBuf::from("/usr/bin/git"),
+            gitconfig: root.join("none"),
+        };
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let body = close_until(&ctl, &leader, &common, run, expired).unwrap();
+        assert!(
+            path(&common, run).is_file(),
+            "journal MUST stay on disk on expired deadline: {body}"
+        );
+        assert_eq!(
+            body["action"].as_str(),
+            Some("start_journal_kept"),
+            "{body}"
+        );
+        assert!(!body["left"].as_array().unwrap().is_empty(), "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("within budget"),
+            "{body}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

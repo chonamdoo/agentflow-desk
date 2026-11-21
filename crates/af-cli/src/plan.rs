@@ -821,7 +821,7 @@ pub fn run(opts: &PlanOpts) -> Outcome {
     lifecycle::refuse_foreign(&w, &views, &run)?;
     let bytes = read_input(&opts.file)?;
     let dir: RunDir = lifecycle::open_run(&w.common, &run)?;
-    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&dir, &run)?;
     crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock)?;
     let read = lifecycle::read_records(&dir)?;
     if read.error.is_some() {
@@ -945,7 +945,7 @@ pub fn run(opts: &PlanOpts) -> Outcome {
                 "the ledger changed under the run lock; nothing appended".to_owned(),
                 1,
             )),
-            Err(AppendError::Io(e)) => {
+            Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
                 if e.kind() == std::io::ErrorKind::TimedOut {
                     Err((format!("busy: {e}"), 3))
                 } else {

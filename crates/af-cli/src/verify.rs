@@ -415,23 +415,24 @@ pub(crate) fn task(
     sha: &str,
     stacks: &[String],
 ) -> Result<Ran, Fail> {
-    use std::os::unix::fs::OpenOptionsExt;
     let path = cx
         .common
         .join("agent-flow")
         .join("runs")
         .join(cx.run)
         .join("task-verify.lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
-        .open(&path)
-        .map_err(|e| (format!("task verify lock: {e}"), 1))?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-        .map_err(|e| (format!("task verify lock: {e}"), 1))?;
+    let lock_dl =
+        std::time::Instant::now() + crate::seams::lock_deadline(std::time::Duration::from_secs(60));
+    let file = crate::control::TimedLock::acquire_until(
+        &path,
+        "verify-task",
+        lock_dl,
+        crate::control::HolderKillPolicy::AfterOwnerAge,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => (format!("busy: {m}"), 3),
+        crate::control::LockError::Io(ioe) => (format!("task verify lock: {ioe}"), 1),
+    })?;
     if let Ok(mut g) = TASK_ENVELOPE.lock() {
         *g = Some((task.to_owned(), attempt));
     }
@@ -533,7 +534,7 @@ fn append_held_inner(
                     1,
                 ));
             }
-            Err(AppendError::Io(e)) => {
+            Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
                 if e.kind() == std::io::ErrorKind::TimedOut {
                     return Err((format!("busy: {e}"), 3));
                 }

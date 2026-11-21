@@ -237,7 +237,7 @@ def test_start_idempotent_concurrent(tmp_path: Path):
     spec = _spec_file(tmp_path)
     fault_log = tmp_path / "fault.log"
 
-    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home):
+    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home, repo=repo):
         p1 = harness.popen_af_env(
             [
                 "start",
@@ -881,7 +881,7 @@ def test_tombstoned_request_journal_swept(tmp_path: Path):
     repo = harness.new_repo(tmp_path / "repo", binary=seam_af, state_root=state, home=home)
     spec = _spec_file(tmp_path)
 
-    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home):
+    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home, repo=repo):
         req = _req_id()
         fault_log = tmp_path / "fault.log"
         p = harness.popen_af_env(
@@ -1085,7 +1085,7 @@ def test_starter_does_not_self_rollback_on_tombstone(tmp_path: Path):
     repo = harness.new_repo(tmp_path / "repo", binary=seam_af, state_root=state, home=home)
     spec = _spec_file(tmp_path)
 
-    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home):
+    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home, repo=repo):
         req = _req_id()
         fault_log = tmp_path / "fault.log"
         p = harness.popen_af_env(
@@ -1447,7 +1447,7 @@ exit 0
     r2 = "0196f3a0-1111-7222-8333-444444444442"
     assert r1[:35] == r2[:35] and r1 != r2
 
-    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home) as scope_root:
+    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home, repo=repo) as scope_root:
         flog1 = tmp_path / "r1.fault.log"
         flog2 = tmp_path / "r2.fault.log"
         p1 = harness.popen_af_env(

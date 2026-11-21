@@ -18,6 +18,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, fsync, mkdirat, openat, renameat, unlinkat};
 use serde_json::{Map, Value as J, json};
@@ -352,6 +353,27 @@ pub fn append(
 /// Append several entries in one CAS (one previewed change, e.g.
 /// `af stack confirm` replacing the staged set): all or nothing. Returns
 /// their `seq`s; an empty `entries` writes nothing and returns none.
+const DEFAULT_STAGING_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn flock_bounded(lock: &OwnedFd, label: &str, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match flock(lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{label} held past {}s", timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 pub fn append_all(
     common: &Path,
     kind: Kind,
@@ -359,17 +381,54 @@ pub fn append_all(
     expected: &str,
     current_digest: impl FnOnce(&Staging) -> R<String>,
 ) -> Result<Vec<u64>, AppendError> {
-    let dir = open_dir(common)?;
-    let lock = openat(
-        &dir,
-        kind.lock_name().as_str(),
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )?;
-    flock(&lock, FlockOperation::LockExclusive)?;
+    append_all_timeout(
+        common,
+        kind,
+        entries,
+        expected,
+        current_digest,
+        DEFAULT_STAGING_LOCK_TIMEOUT,
+    )
+}
+
+/// Path to the staging lock file `<common>/agent-flow/<kind>-staging.lock`.
+pub fn lock_path(common: &Path, kind: Kind) -> PathBuf {
+    common.join("agent-flow").join(kind.lock_name())
+}
+
+fn append_all_inner(
+    common: &Path,
+    pinned_dir: Option<&OwnedFd>,
+    kind: Kind,
+    entries: Vec<Map<String, J>>,
+    expected: &str,
+    current_digest: impl FnOnce(&Staging) -> R<String>,
+    take_lock_timeout: Option<Duration>,
+) -> Result<Vec<u64>, AppendError> {
+    let owned_dir;
+    let dir: &OwnedFd = match pinned_dir {
+        Some(d) => d,
+        None => {
+            owned_dir = open_dir(common)?;
+            &owned_dir
+        }
+    };
+    let lock = match take_lock_timeout {
+        Some(timeout) => {
+            let lock = openat(
+                dir,
+                kind.lock_name().as_str(),
+                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?;
+            flock_bounded(&lock, &kind.lock_name(), timeout)?;
+            Some(lock)
+        }
+        None => None,
+    };
     let label = path(common, kind).display().to_string();
     let file_name = kind.file_name();
-    let staging = match read_regular(&dir, &file_name, &label).map_err(AppendError::Invalid)? {
+    let staging = match read_regular(dir, &file_name, &label).map_err(AppendError::Invalid)? {
         Some(bytes) => parse(kind, &bytes, &label).map_err(AppendError::Invalid)?,
         None => Staging::default(),
     };
@@ -393,9 +452,60 @@ pub fn append_all(
     let mut bytes = af_core::ledger::canonical(&doc);
     bytes.push(b'\n');
     parse(kind, &bytes, &label).map_err(AppendError::Invalid)?;
-    write_at(&dir, &file_name, &bytes)?;
+    write_at(dir, &file_name, &bytes)?;
     drop(lock);
     Ok(seqs)
+}
+
+pub fn append_all_timeout(
+    common: &Path,
+    kind: Kind,
+    entries: Vec<Map<String, J>>,
+    expected: &str,
+    current_digest: impl FnOnce(&Staging) -> R<String>,
+    timeout: Duration,
+) -> Result<Vec<u64>, AppendError> {
+    append_all_inner(
+        common,
+        None,
+        kind,
+        entries,
+        expected,
+        current_digest,
+        Some(timeout),
+    )
+}
+
+/// Append when the caller already holds `<kind>-staging.lock` (e.g. via `TimedLock` + `.owner`),
+/// operating strictly inside `dir` (the exact directory fd where the lock was acquired).
+pub fn append_all_prelocked_in(
+    dir: &OwnedFd,
+    common: &Path,
+    kind: Kind,
+    entries: Vec<Map<String, J>>,
+    expected: &str,
+    current_digest: impl FnOnce(&Staging) -> R<String>,
+) -> Result<Vec<u64>, AppendError> {
+    append_all_inner(
+        common,
+        Some(dir),
+        kind,
+        entries,
+        expected,
+        current_digest,
+        None,
+    )
+}
+
+/// Append when the caller already holds `<kind>-staging.lock` (e.g. via `TimedLock` + `.owner`).
+pub fn append_all_prelocked(
+    common: &Path,
+    kind: Kind,
+    entries: Vec<Map<String, J>>,
+    expected: &str,
+    current_digest: impl FnOnce(&Staging) -> R<String>,
+) -> Result<Vec<u64>, AppendError> {
+    append_all_inner(common, None, kind, entries, expected, current_digest, None)
 }
 
 /// The staging lock of `kind`, held by a caller that publishes the staging
@@ -405,7 +515,7 @@ pub fn append_all(
 /// the new declaration digest — its CAS refuses or previews again).
 pub struct Locked {
     dir: OwnedFd,
-    _lock: OwnedFd,
+    _lock: Option<OwnedFd>,
     kind: Kind,
     label: String,
 }
@@ -423,8 +533,35 @@ impl Locked {
     }
 }
 
-/// Take the staging lock of `kind` (the runtime root is created when absent).
+/// Open `Locked` view using a duplicate of the caller's locked directory fd (`#69` M7).
+pub fn lock_prelocked_in(dir_fd: &OwnedFd, common: &Path, kind: Kind) -> io::Result<Locked> {
+    let dir = rustix::io::dup(dir_fd)?;
+    Ok(Locked {
+        dir,
+        _lock: None,
+        kind,
+        label: path(common, kind).display().to_string(),
+    })
+}
+
+/// Open `Locked` view when `<kind>-staging.lock` is already held by the caller.
+pub fn lock_prelocked(common: &Path, kind: Kind) -> io::Result<Locked> {
+    let dir = open_dir(common)?;
+    Ok(Locked {
+        dir,
+        _lock: None,
+        kind,
+        label: path(common, kind).display().to_string(),
+    })
+}
+
+/// Take the staging lock of `kind` with default 60s bound.
 pub fn lock(common: &Path, kind: Kind) -> io::Result<Locked> {
+    lock_timeout(common, kind, DEFAULT_STAGING_LOCK_TIMEOUT)
+}
+
+/// Take the staging lock of `kind` bounded by `timeout` (CONTRACTS.md §6.5).
+pub fn lock_timeout(common: &Path, kind: Kind, timeout: Duration) -> io::Result<Locked> {
     let dir = open_dir(common)?;
     let lock = openat(
         &dir,
@@ -432,10 +569,10 @@ pub fn lock(common: &Path, kind: Kind) -> io::Result<Locked> {
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )?;
-    flock(&lock, FlockOperation::LockExclusive)?;
+    flock_bounded(&lock, &kind.lock_name(), timeout)?;
     Ok(Locked {
         dir,
-        _lock: lock,
+        _lock: Some(lock),
         kind,
         label: path(common, kind).display().to_string(),
     })

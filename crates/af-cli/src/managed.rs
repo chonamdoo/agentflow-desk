@@ -482,7 +482,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         ));
     }
     let ns = namespace()?;
-    let lock = cx.dir.lock().map_err(io_fail)?;
+    let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)?;
     let records = cx.read()?;
     let fan = parallel(&records);
@@ -861,7 +861,12 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
             output_limit: 1024 * 1024,
         },
         &mut |id| {
-            let lock = cx.dir.lock().map_err(|e| io::Error::other(e.to_string()))?;
+            let lock = cx
+                .dir
+                .lock_timeout_with_stale_or_frozen(crate::seams::lock_deadline(
+                    Duration::from_secs(60),
+                ))
+                .map_err(|e| io::Error::new(e.kind(), format!("busy: run {} lock: {e}", cx.run)))?;
             let records = cx.read().map_err(|e| io::Error::other(e.0))?;
             check_current(&records, &task, &a).map_err(|e| io::Error::other(e.0))?;
             let me = std::process::id();
@@ -915,7 +920,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     supervise::interrupt_handlers(false);
     drop(journal);
     let outcome = outcome.map_err(|_| unknown())?;
-    let lock = cx.dir.lock().map_err(io_fail)?;
+    let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     let records = cx.read()?;
     if runsel::ended(&records) {
         return Err(unknown());
@@ -1008,7 +1013,7 @@ fn invalid_output(
 }
 
 fn collect(cx: &Context) -> Outcome {
-    let lock = cx.dir.lock().map_err(io_fail)?;
+    let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     let records = cx.read()?;
     let (task, a) = allocated(&records).ok_or_else(unknown)?;
     if applied(&records) {
@@ -1563,7 +1568,7 @@ fn namespace_changed() -> Fail {
 /// `task.published` — a candidate, not completion. Nothing is applied to the
 /// integration workspace here: the controller integrates after the join.
 fn collect_branch(cx: &Context, task: &str) -> Outcome {
-    let lock = cx.dir.lock().map_err(io_fail)?;
+    let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     let records = cx.read()?;
     let n = records
         .iter()
@@ -2532,7 +2537,7 @@ fn cancel_branches(
             .dir
             .lock_timeout(d.saturating_duration_since(std::time::Instant::now()))
             .map_err(io_fail)?,
-        None => cx.dir.lock().map_err(io_fail)?,
+        None => crate::scope::lock_run_bounded(&cx.dir, &cx.run)?,
     };
     let records = cx.read()?;
     if runsel::ended(&records) {
@@ -2590,7 +2595,7 @@ fn cancel_with_deadline(
             .dir
             .lock_timeout(d.saturating_duration_since(std::time::Instant::now()))
             .map_err(io_fail)?,
-        None => cx.dir.lock().map_err(io_fail)?,
+        None => crate::scope::lock_run_bounded(&cx.dir, &cx.run)?,
     };
     let records = cx.read()?;
     let (task, a) = allocated(&records).ok_or_else(unknown)?;
@@ -2623,7 +2628,7 @@ fn cancel_with_deadline(
 /// Uses a non-blocking read + bounded lock (never blocks indefinitely on `dir.lock()`)
 /// and ALWAYS signals the managed supervisor(s) even when `abort.intent` has already
 /// been published by `af abort` (never aborted early by `AppendError::AbortedIntent`).
-pub(crate) fn abort_stop(run: &str) {
+pub(crate) fn abort_stop_until(run: &str, deadline: std::time::Instant) {
     let Ok(cx) = Context::open(run) else {
         return;
     };
@@ -2636,6 +2641,9 @@ pub(crate) fn abort_stop(run: &str) {
         return;
     }
     let has_intent = cx.dir.has_checked("abort.intent").unwrap_or(true);
+    let lock_wait = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(Duration::from_secs(5));
     if parallel(&records) {
         let mut targets: Vec<(String, ManagedAllocated)> = Vec::new();
         for r in &records {
@@ -2651,7 +2659,10 @@ pub(crate) fn abort_stop(run: &str) {
         if targets.is_empty() {
             return;
         }
-        if !has_intent && let Ok(lock) = cx.dir.lock_timeout(Duration::from_secs(5)) {
+        if !has_intent
+            && !lock_wait.is_zero()
+            && let Ok(lock) = cx.dir.lock_timeout(lock_wait)
+        {
             for (task, a) in &targets {
                 if !cancelled(&records, task, a.attempt) {
                     let _ = cx.append(
@@ -2679,7 +2690,8 @@ pub(crate) fn abort_stop(run: &str) {
     }
     if !has_intent
         && !cancelled(&records, task, a.attempt)
-        && let Ok(lock) = cx.dir.lock_timeout(Duration::from_secs(5))
+        && !lock_wait.is_zero()
+        && let Ok(lock) = cx.dir.lock_timeout(lock_wait)
     {
         let _ = cx.append(
             &lock,
@@ -2691,12 +2703,6 @@ pub(crate) fn abort_stop(run: &str) {
         let _ = cx.dir.confirm_durable(&lock);
     }
     let _ = signal_supervisor(&records, a);
-}
-
-pub(crate) fn abort_stop_until(run: &str, deadline: std::time::Instant) {
-    if let Ok(cx) = Context::open(run) {
-        let _ = cancel_with_deadline(&cx, None, Some(deadline));
-    }
 }
 
 pub(crate) fn has_collectible(records: &[Record]) -> bool {

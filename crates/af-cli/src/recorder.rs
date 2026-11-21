@@ -456,7 +456,7 @@ fn append(
             "the ledger changed under the run lock; nothing appended".to_owned(),
             1,
         )),
-        Err(AppendError::Io(e)) => {
+        Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
             if e.kind() == std::io::ErrorKind::TimedOut {
                 Err((format!("busy: {e}"), 3))
             } else {
@@ -509,7 +509,7 @@ fn latest_rev(run: &str, records: &[Record], rev: u64) -> Result<Vec<SpecItem>, 
 
 fn confirm(worktree: &str, rev: u64, delta: &str) -> Outcome {
     let f = frame(worktree, None, false)?;
-    let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&f.dir, &f.run)?;
     let (records, principal) = locked_records(&f, &lock, false)?;
     refuse_on_drift(&f.run, &records)?;
     let latest = latest_rev(&f.run, &records, rev)?;
@@ -568,7 +568,7 @@ fn confirm(worktree: &str, rev: u64, delta: &str) -> Outcome {
 
 fn approve(spec_id: &str, worktree: &str, rev: u64) -> Outcome {
     let f = frame(worktree, None, false)?;
-    let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&f.dir, &f.run)?;
     let (records, principal) = locked_records(&f, &lock, false)?;
     refuse_on_drift(&f.run, &records)?;
     let items = latest_rev(&f.run, &records, rev)?;
@@ -627,7 +627,7 @@ fn policy_override(key: &str, value: &str, worktree: &str, run: Option<&str>) ->
         )));
     };
     let f = frame(worktree, run, true)?;
-    let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&f.dir, &f.run)?;
     let (records, principal) = locked_records(&f, &lock, false)?;
     // Only the envelope the run pinned at `start` (§6·§16): never the
     // current `team.yaml`, which the leader may change mid-run.
@@ -681,7 +681,7 @@ fn policy_override(key: &str, value: &str, worktree: &str, run: Option<&str>) ->
 /// as `approval.user_decision`; a later answer to the same id replaces it.
 fn answer(id: &str, worktree: &str, option: Option<u64>, text: Option<&str>) -> Outcome {
     let f = frame(worktree, None, false)?;
-    let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&f.dir, &f.run)?;
     let (records, principal) = locked_records(&f, &lock, true)?;
     refuse_on_drift(&f.run, &records)?;
     let Some((opened_seq, opened)) = af_core::decisions::opened(&records)

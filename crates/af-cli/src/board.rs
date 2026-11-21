@@ -331,23 +331,6 @@ fn run_verify_dir_or_cache_exists(common: &Path, run_id: &str, state_root: Optio
     scope::has_residual_verify_or_cache(common, run_id, state_root)
 }
 
-fn run_cache_only_exists(common: &Path, run_id: &str, state_root: Option<&Path>) -> bool {
-    if fs::symlink_metadata(common.join("agent-flow").join("cache").join(run_id)).is_ok() {
-        return true;
-    }
-    let fallback_sr = if state_root.is_none() {
-        af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok()
-    } else {
-        None
-    };
-    if let Some(sr) = state_root.or(fallback_sr.as_deref())
-        && fs::symlink_metadata(sr.join("cache").join(run_id)).is_ok()
-    {
-        return true;
-    }
-    false
-}
-
 fn run_orphaned_dead_receipts_exist(
     common: &Path,
     run_id: &str,
@@ -446,6 +429,11 @@ fn run_has_stale_files(run_dir: &Path, timer_cap: Duration) -> bool {
             return true;
         }
         if name == "timer.unit" && !control::timer_unit_is_active_bounded(run_dir, timer_cap) {
+            return true;
+        }
+        if crate::reconcile::is_dead_leader_ff_tmp(&name)
+            || crate::reconcile::is_dead_owner_tmp(&name)
+        {
             return true;
         }
         if let Some(lock_name) = name.strip_suffix(".owner") {
@@ -679,12 +667,7 @@ fn run_cleanup_ro(
             if !matches!(crate::journal::exists_checked(common, run_id), Ok(false)) {
                 pending.push("start_journal".to_owned());
             }
-            let check_verify = if scope_view.unscoped && records.is_none() {
-                run_cache_only_exists(common, run_id, scope_view.state_root.as_deref())
-            } else {
-                run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref())
-            };
-            if check_verify {
+            if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref()) {
                 pending.push("verify_dir".to_owned());
             }
             if run_receipts_exist(common, run_id) {
@@ -692,6 +675,9 @@ fn run_cleanup_ro(
             }
             if run_index_lock_exists(common, records) {
                 pending.push("index_lock".to_owned());
+            }
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
+                pending.push("promote".to_owned());
             }
             if run_has_stale_files(run_dir, timer_cap) {
                 pending.push("stale_files".to_owned());
@@ -729,7 +715,9 @@ fn run_cleanup_ro(
             } else if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves) {
                 pending.push("receipt".to_owned());
             }
-            if run_has_stale_files(run_dir, timer_cap) {
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false))
+                || run_has_stale_files(run_dir, timer_cap)
+            {
                 pending.push("stale_files".to_owned());
             }
         }
@@ -749,6 +737,12 @@ fn run_cleanup_ro(
             }
             if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok() {
                 pending.push("verify_dir".to_owned());
+            }
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
+                pending.push("promote".to_owned());
+            }
+            if run_has_stale_files(run_dir, timer_cap) {
+                pending.push("stale_files".to_owned());
             }
         }
         _ => {

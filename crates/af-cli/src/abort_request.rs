@@ -108,17 +108,68 @@ pub fn run_with_deadline(
         return Err(("invalid_args: --request or --origin required".to_owned(), 2));
     };
 
+    let start_scope_matches = |sid: &str| -> bool {
+        let canonical = req.request_id.to_ascii_lowercase();
+        let sid_low = sid.to_ascii_lowercase();
+        if sid_low == canonical {
+            return true;
+        }
+        crate::control::use_legacy_start_scope_prefix()
+            && canonical.chars().take(12).collect::<String>() == sid_low
+    };
+    let caller = principal::caller_scope(Some(&common), Some(&req.run));
+    let owned_start = match &caller {
+        principal::CallerScope::Outside => false,
+        principal::CallerScope::Run(c) => {
+            if c != &req.run {
+                drop(ctl_lock);
+                return Err((
+                    format!(
+                        "conflict_state: caller runs inside run {c} scope and does not own request {} (run {}) — nothing was written",
+                        req.request_id, req.run
+                    ),
+                    2,
+                ));
+            }
+            false
+        }
+        principal::CallerScope::Start(sid) => {
+            if !start_scope_matches(sid) {
+                drop(ctl_lock);
+                return Err((
+                    format!(
+                        "conflict_state: caller start scope {sid} does not own request {} (run {}) — nothing was written",
+                        req.request_id, req.run
+                    ),
+                    2,
+                ));
+            }
+            true
+        }
+        principal::CallerScope::UnownedOrError => {
+            drop(ctl_lock);
+            return Err((
+                format!(
+                    "conflict_state: caller scope cannot prove ownership of request {} (run {}) — nothing was written",
+                    req.request_id, req.run
+                ),
+                2,
+            ));
+        }
+    };
+
     // If genesis already exists for this request's run, drop control.lock and delegate to run abort
     // forwarding `--cause` and exact `budget_deadline` (no sub-second truncation, #113 #8, #114 #6).
     if ledger_exists(&common, &req.run) {
         drop(ctl_lock);
-        return crate::lifecycle::abort_cmd_with_opts(
+        return crate::lifecycle::abort_cmd_with_opts_with_owner(
             &Select {
                 run: Some(req.run),
                 worktree: None,
             },
             opts.cause.as_deref(),
             Some(budget_deadline),
+            owned_start,
         );
     }
 
@@ -141,7 +192,7 @@ pub fn run_with_deadline(
     // Write tombstone (`start.cancelled`) if not already tombstoned; on retry, STILL fsync
     // control.jsonl and its parent directory so prior fsync failure is repaired (#83 #6).
     if ctl_state.cancellation(&req.request_id).is_none() {
-        let p = principal::derive();
+        let p = principal::derive_scoped(Some(&common), Some(&req.run));
         let cause = opts.cause.as_deref().unwrap_or("user");
         control::append_under_lock(
             &common,

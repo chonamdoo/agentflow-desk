@@ -658,14 +658,12 @@ def default_cgroup_parent() -> Path:
 
 
 def cleanup_scope_root(root: Path) -> None:
-    """Best-effort removal of empty test cgroup directories created by scope_root()."""
-    if not root.exists():
-        return
-    for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
-        try:
-            os.rmdir(dirpath)
-        except OSError:
-            pass
+    """Remove the empty test-only cgroup root created by scope_root().
+    Ignores FileNotFoundError only; raises on non-empty/other OSError (P6 teardown verification)."""
+    try:
+        root.rmdir()
+    except FileNotFoundError:
+        pass
 
 
 def scope_root(
@@ -695,6 +693,47 @@ def scope_root(
     return root
 
 
+def cleanup_repo_scopes(
+    repo: RepoContext,
+    *,
+    binary: Path | str | None = None,
+    state_root: Path | str | None = None,
+    home: Path | str | None = None,
+) -> None:
+    """Clean up remaining run/start child cgroups in `repo` via `af` commands (P6 pure)."""
+    sr = state_root or repo.state_root
+    hm = home or repo.home
+    bin_path = binary or repo.binary
+    st = run_af_env(
+        ["status", "--board"],
+        cwd=repo.path,
+        binary=bin_path,
+        state_root=sr,
+        home=hm,
+        timeout=30.0,
+    )
+    if st.returncode == 0 and st.stdout.strip():
+        doc = json.loads(st.stdout.splitlines()[-1])
+        for row in doc.get("runs", []):
+            if row.get("desired") == "live":
+                run_af_env(
+                    ["abort", "--run", row["run"]],
+                    cwd=repo.path,
+                    binary=bin_path,
+                    state_root=sr,
+                    home=hm,
+                    timeout=30.0,
+                )
+    run_af_env(
+        ["reconcile", "--end-workers"],
+        cwd=repo.path,
+        binary=bin_path,
+        state_root=sr,
+        home=hm,
+        timeout=30.0,
+    )
+
+
 @contextlib.contextmanager
 def scope_root_ctx(
     parent: Path | str | None = None,
@@ -703,11 +742,14 @@ def scope_root_ctx(
     state_root: Path | str | None = None,
     home: Path | str | None = None,
     env: Mapping[str, str | os.PathLike[str] | None] | None = None,
+    repo: RepoContext | None = None,
 ) -> Iterator[Path]:
     root = scope_root(parent, binary=binary, state_root=state_root, home=home, env=env)
     try:
         yield root
     finally:
+        if repo is not None:
+            cleanup_repo_scopes(repo, binary=binary, state_root=state_root, home=home)
         cleanup_scope_root(root)
 
 
@@ -1070,6 +1112,7 @@ _P6_FORBIDDEN_TOKENS = (
     "control.jsonl",
     "abort.intent",
     "aborted.json",
+    "leader_ff.pending",
     "commit.gate",
     "scope.json",
     "guard.pid",
@@ -1081,13 +1124,18 @@ _P6_FORBIDDEN_TOKENS = (
     "cgroup.freeze",
     "cgroup.events",
     "cgroup.subtree_control",
+    "run-",
+    "worker-",
+    "verify-",
+    "control-",
+    "start-",
 )
 
 _P6_WRITE_METHODS = frozenset(
-    {"write_text", "write_bytes", "unlink", "rename", "replace", "symlink_to", "hardlink_to", "touch"}
+    {"write_text", "write_bytes", "unlink", "rmdir", "mkdir", "chmod", "lchmod", "rename", "replace", "symlink_to", "hardlink_to", "touch"}
 )
 _P6_OS_WRITE_FUNCS = frozenset(
-    {"unlink", "remove", "rename", "replace", "link", "symlink", "rmtree", "copy", "copy2", "copyfile", "move"}
+    {"unlink", "remove", "rmdir", "removedirs", "mkdir", "makedirs", "chmod", "lchmod", "rename", "replace", "link", "symlink", "rmtree", "copy", "copy2", "copyfile", "copytree", "move", "truncate", "utime", "mkfifo", "mknod", "renames", "chown"}
 )
 _P6_OS_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"})
 
@@ -1232,14 +1280,17 @@ def check_p6_source(source: str, label: str) -> tuple[bool, str]:
                             hit = _expr_contains_forbidden(sub.func.value, local_tainted)
                             if hit:
                                 return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() on {hit!r}"
-                        for arg in sub.args:
-                            hit = _expr_contains_forbidden(arg, local_tainted)
-                            if hit:
-                                return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() arg on {hit!r}"
-                        for kw in sub.keywords:
-                            hit = _expr_contains_forbidden(kw.value, local_tainted)
-                            if hit:
-                                return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() kw on {hit!r}"
+                        # Skip string/bytes payload arg for Path.write_text/write_bytes (path is receiver).
+                        check_args = method not in {"write_text", "write_bytes", "touch"}
+                        if check_args:
+                            for arg in sub.args:
+                                hit = _expr_contains_forbidden(arg, local_tainted)
+                                if hit:
+                                    return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() arg on {hit!r}"
+                            for kw in sub.keywords:
+                                hit = _expr_contains_forbidden(kw.value, local_tainted)
+                                if hit:
+                                    return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() kw on {hit!r}"
                     elif method == "open":
                         if isinstance(sub.func.value, ast.Name) and sub.func.value.id == "os":
                             flags_arg = (
@@ -1256,6 +1307,13 @@ def check_p6_source(source: str, label: str) -> tuple[bool, str]:
                                 hit = _expr_contains_forbidden(path_arg, local_tainted)
                                 if hit:
                                     return False, f"P6 AST violation in {label}:{sub.lineno}: os.open(write) on {hit!r}"
+                        elif isinstance(sub.func.value, ast.Name) and sub.func.value.id == "io":
+                            path_arg = sub.args[0] if sub.args else next((k.value for k in sub.keywords if k.arg == "file"), None)
+                            mode_arg = sub.args[1] if len(sub.args) >= 2 else next((k.value for k in sub.keywords if k.arg == "mode"), None)
+                            if path_arg is not None and _is_write_mode_expr(mode_arg, local_modes):
+                                hit = _expr_contains_forbidden(path_arg, local_tainted)
+                                if hit:
+                                    return False, f"P6 AST violation in {label}:{sub.lineno}: io.open(write) on {hit!r}"
                         else:
                             mode_arg = sub.args[0] if sub.args else next((k.value for k in sub.keywords if k.arg == "mode"), None)
                             if _is_write_mode_expr(mode_arg, local_modes):
@@ -1264,10 +1322,11 @@ def check_p6_source(source: str, label: str) -> tuple[bool, str]:
                                     return False, f"P6 AST violation in {label}:{sub.lineno}: .open(write) on {hit!r}"
                 elif isinstance(sub.func, ast.Name):
                     fname = sub.func.id
-                    if fname == "open" and sub.args:
+                    if fname == "open":
+                        path_arg = sub.args[0] if sub.args else next((k.value for k in sub.keywords if k.arg == "file"), None)
                         mode_arg = sub.args[1] if len(sub.args) >= 2 else next((k.value for k in sub.keywords if k.arg == "mode"), None)
-                        if _is_write_mode_expr(mode_arg, local_modes):
-                            hit = _expr_contains_forbidden(sub.args[0], local_tainted)
+                        if path_arg is not None and _is_write_mode_expr(mode_arg, local_modes):
+                            hit = _expr_contains_forbidden(path_arg, local_tainted)
                             if hit:
                                 return False, f"P6 AST violation in {label}:{sub.lineno}: open(write) on {hit!r}"
                     elif fname in _P6_OS_WRITE_FUNCS:

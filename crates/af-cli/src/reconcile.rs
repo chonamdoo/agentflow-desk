@@ -952,6 +952,183 @@ fn acquire_rearm_lock_in_dirfd(dir_fd: &OwnedFd, deadline: Instant) -> Result<Fi
     }
 }
 
+pub(crate) fn is_dead_owner_tmp(name: &str) -> bool {
+    let Some((_, rest)) = name
+        .starts_with('.')
+        .then(|| name.split_once(".owner.tmp-"))
+        .flatten()
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('-').collect();
+    match parts.as_slice() {
+        [pid_s, start_s, _n] => {
+            if let (Ok(pid), Ok(st)) = (pid_s.parse::<u32>(), start_s.parse::<u64>()) {
+                if st > 0 {
+                    !af_sandbox::still_running(pid, st)
+                } else {
+                    !pid_exists_fallback(pid)
+                }
+            } else {
+                false
+            }
+        }
+        [pid_s, _n] => pid_s
+            .parse::<u32>()
+            .is_ok_and(|pid| !pid_exists_fallback(pid)),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_dead_leader_ff_tmp(name: &str) -> bool {
+    let Some(mid) = name
+        .strip_prefix(".leader_ff.pending.")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = mid.split('.').collect();
+    match parts.as_slice() {
+        [pid_s, start_s, _seq] => {
+            if let (Ok(pid), Ok(st)) = (pid_s.parse::<u32>(), start_s.parse::<u64>()) {
+                if st > 0 {
+                    !af_sandbox::still_running(pid, st)
+                } else {
+                    !pid_exists_fallback(pid)
+                }
+            } else {
+                false
+            }
+        }
+        [pid_s] => pid_s
+            .parse::<u32>()
+            .is_ok_and(|pid| !pid_exists_fallback(pid)),
+        _ => false,
+    }
+}
+
+fn cleanup_owner_files_in_dirfd(
+    dir_fd: &OwnedFd,
+    names: &[String],
+    first_err: &mut Option<String>,
+) -> bool {
+    let mut removed_any = false;
+    for name in names {
+        if is_dead_owner_tmp(name) {
+            match unlinkat(dir_fd, name.as_str(), AtFlags::empty()) {
+                Ok(()) => removed_any = true,
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
+                }
+            }
+            continue;
+        }
+        if let Some(lock_name) = name.strip_suffix(".owner") {
+            let st_owner_before = match statat(dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("stat {name}: {e}"));
+                    continue;
+                }
+            };
+            if !FileType::from_raw_mode(st_owner_before.st_mode).is_file() {
+                continue;
+            }
+            let bytes = match read_regular_in_dirfd(dir_fd, name, 8192) {
+                Ok(b) => b,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("read {name}: {e}"));
+                    continue;
+                }
+            };
+            let owner_pid = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("pid").and_then(Value::as_u64))
+                .and_then(|p| u32::try_from(p).ok());
+
+            let confirmed_stale = match openat(
+                dir_fd,
+                lock_name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(lfd) => {
+                    let lfile = File::from(lfd);
+                    match lock_file_flock_holders_checked(&lfile) {
+                        Ok(holders) => match owner_pid {
+                            Some(pid) => !holders.contains(&pid),
+                            None => holders.is_empty(),
+                        },
+                        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                            serde_json::from_slice::<crate::control::LockOwner>(&bytes).is_ok_and(
+                                |o| {
+                                    let boot = current_boot_id();
+                                    (!boot.is_empty() && !o.boot_id.is_empty() && o.boot_id != boot)
+                                        || (o.start_time > 0
+                                            && !af_sandbox::still_running(o.pid, o.start_time))
+                                },
+                            )
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| format!("proc_locks:{name}:{e}"));
+                            false
+                        }
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => true,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("open {lock_name}: {e}"));
+                    false
+                }
+            };
+
+            if confirmed_stale
+                && let Ok(st_after) = statat(dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                && st_after.st_dev == st_owner_before.st_dev
+                && st_after.st_ino == st_owner_before.st_ino
+            {
+                match unlinkat(dir_fd, name.as_str(), AtFlags::empty()) {
+                    Ok(()) => removed_any = true,
+                    Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => {
+                        first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    removed_any
+}
+
+fn sweep_common_agent_flow_stale_owners(common: &Path) {
+    let dir_path = common.join("agent-flow");
+    let Ok(dir_fd) = rustix::fs::open(
+        &dir_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let Ok(mut dir) = Dir::read_from(&dir_fd) else {
+        return;
+    };
+    let mut names = Vec::new();
+    for entry in dir.by_ref().flatten() {
+        if let Ok(n) = entry.file_name().to_str()
+            && (n.ends_with(".owner") || n.contains(".owner.tmp-"))
+        {
+            names.push(n.to_owned());
+        }
+    }
+    drop(dir);
+    if !names.is_empty() {
+        let mut _err = None;
+        let _ = cleanup_owner_files_in_dirfd(&dir_fd, &names, &mut _err);
+    }
+}
+
 pub fn cleanup_stale_files_in_run_dir(
     common: &Path,
     rid: &str,
@@ -987,7 +1164,7 @@ pub fn cleanup_stale_files_in_run_dir(
     }
     drop(dir);
 
-    let mut removed_any = false;
+    let mut removed_any = cleanup_owner_files_in_dirfd(&dir_fd, &names, &mut first_err);
     for name in names {
         if name.starts_with("abort.intent.") && name.ends_with(".tmp") {
             if intent_tmp_owner_dead(&name) {
@@ -1001,67 +1178,12 @@ pub fn cleanup_stale_files_in_run_dir(
             }
             continue;
         }
-        if let Some(lock_name) = name.strip_suffix(".owner") {
-            let st_owner_before = match statat(&dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(st) => st,
-                Err(rustix::io::Errno::NOENT) => continue,
+        if is_dead_leader_ff_tmp(&name) {
+            match unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
+                Ok(()) => removed_any = true,
+                Err(rustix::io::Errno::NOENT) => {}
                 Err(e) => {
-                    first_err.get_or_insert_with(|| format!("stat {name}: {e}"));
-                    continue;
-                }
-            };
-            if !FileType::from_raw_mode(st_owner_before.st_mode).is_file() {
-                continue;
-            }
-            let bytes = match read_regular_in_dirfd(&dir_fd, &name, 8192) {
-                Ok(b) => b,
-                Err(e) => {
-                    first_err.get_or_insert_with(|| format!("read {name}: {e}"));
-                    continue;
-                }
-            };
-            let owner_pid = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|v| v.get("pid").and_then(Value::as_u64))
-                .and_then(|p| u32::try_from(p).ok());
-
-            let confirmed_stale = match openat(
-                &dir_fd,
-                lock_name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(lfd) => {
-                    let lfile = File::from(lfd);
-                    match lock_file_flock_holders_checked(&lfile) {
-                        Ok(holders) => match owner_pid {
-                            Some(pid) => !holders.contains(&pid),
-                            None => holders.is_empty(),
-                        },
-                        Err(e) => {
-                            first_err.get_or_insert_with(|| format!("proc_locks:{name}:{e}"));
-                            false
-                        }
-                    }
-                }
-                Err(rustix::io::Errno::NOENT) => true,
-                Err(e) => {
-                    first_err.get_or_insert_with(|| format!("open {lock_name}: {e}"));
-                    false
-                }
-            };
-
-            if confirmed_stale
-                && let Ok(st_after) = statat(&dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                && st_after.st_dev == st_owner_before.st_dev
-                && st_after.st_ino == st_owner_before.st_ino
-            {
-                match unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
-                    Ok(()) => removed_any = true,
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
-                    }
+                    first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
                 }
             }
             continue;
@@ -1773,59 +1895,100 @@ pub fn ensure_run_guard(
 /// - Verifies `guard.pid` matches the live FLOCK holder of `guard.lock` via `pidfd` before
 ///   terminating it cleanly, then acquires `guard.lock` `try_lock()` BEFORE unlinking `guard.pid`
 ///   (and NEVER unlinks `guard.lock` inode, #184 B7).
-pub fn cleanup_recovery_actors_on_converged_abort(common: &Path, run: &str) {
+///
+/// Bounded by `dl` (`#51` B2, M1). Returns any cleanup items (`"timer"`, `"guard"`)
+/// that remain active/unconfirmed so `af abort` exits `4` with accurate
+/// `pending`/`recovery` instead of silently hiding leftover actors.
+pub fn cleanup_recovery_actors_on_converged_abort(
+    common: &Path,
+    run: &str,
+    dl: Instant,
+) -> Vec<(&'static str, String)> {
+    let mut left = Vec::new();
     let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
-        return;
+        return left;
     };
-    let timer_dl = Instant::now() + Duration::from_millis(500);
-    if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_ok()
-        && let Ok(_rearm_lock) = acquire_rearm_lock_in_dirfd(&dir_fd, timer_dl)
-    {
-        let rem = timer_dl.saturating_duration_since(Instant::now());
-        if stop_os_timer_in_dirfd(&dir_fd, run, rem)
-            && timer_unit_state_bounded_in_dirfd(
-                &dir_fd,
-                Some(run),
-                timer_dl.saturating_duration_since(Instant::now()),
-            ) == TimerUnitState::Inactive
+    if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+        let timer_dl = dl.min(Instant::now() + Duration::from_millis(500));
+        if Instant::now() < timer_dl
+            && let Ok(_rearm_lock) = acquire_rearm_lock_in_dirfd(&dir_fd, timer_dl)
         {
-            let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
+            let rem = timer_dl.saturating_duration_since(Instant::now());
+            if stop_os_timer_in_dirfd(&dir_fd, run, rem)
+                && timer_unit_state_bounded_in_dirfd(
+                    &dir_fd,
+                    Some(run),
+                    timer_dl.saturating_duration_since(Instant::now()),
+                ) == TimerUnitState::Inactive
+            {
+                let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
+            }
+        }
+        if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            left.push(("timer", "timer_stop_pending".to_owned()));
         }
     }
 
-    if let Ok(bytes) = read_regular_in_dirfd(&dir_fd, "guard.pid", 4096)
-        && let Ok(meta) = serde_json::from_slice::<RunGuardPidMeta>(&bytes)
-        && meta.start_time > 0
-        && !meta.boot_id.is_empty()
-        && meta.boot_id == current_boot_id()
-        && af_sandbox::still_running(meta.pid, meta.start_time)
-    {
-        #[cfg(target_os = "linux")]
-        if let Ok(lock_file) = open_existing_run_guard_lock_in_dirfd(&dir_fd)
-            && lock_file_flock_holders_checked(&lock_file)
-                .is_ok_and(|holders| holders.contains(&meta.pid))
-            && let Some(pid) = rustix::process::Pid::from_raw(meta.pid as i32)
-            && let Ok(pidfd) =
-                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
-            && lock_file_flock_holders_checked(&lock_file)
-                .is_ok_and(|holders| holders.contains(&meta.pid))
-            && af_sandbox::supervise::start_time_of(meta.pid) == Some(meta.start_time)
-        {
-            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
-            let wait_dl = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < wait_dl && af_sandbox::still_running(meta.pid, meta.start_time) {
-                std::thread::sleep(Duration::from_millis(15));
+    if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+        let guard_dl = dl.min(Instant::now() + Duration::from_millis(600));
+        if Instant::now() < guard_dl {
+            if let Ok(bytes) = read_regular_in_dirfd(&dir_fd, "guard.pid", 4096)
+                && let Ok(meta) = serde_json::from_slice::<RunGuardPidMeta>(&bytes)
+                && meta.start_time > 0
+                && !meta.boot_id.is_empty()
+                && meta.boot_id == current_boot_id()
+                && af_sandbox::still_running(meta.pid, meta.start_time)
+            {
+                #[cfg(target_os = "linux")]
+                if let Ok(lock_file) = open_existing_run_guard_lock_in_dirfd(&dir_fd)
+                    && lock_file_flock_holders_checked(&lock_file)
+                        .is_ok_and(|holders| holders.contains(&meta.pid))
+                    && let Some(pid) = rustix::process::Pid::from_raw(meta.pid as i32)
+                    && let Ok(pidfd) =
+                        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+                    && lock_file_flock_holders_checked(&lock_file)
+                        .is_ok_and(|holders| holders.contains(&meta.pid))
+                    && af_sandbox::supervise::start_time_of(meta.pid) == Some(meta.start_time)
+                {
+                    let _ =
+                        rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
+                    let wait_dl = guard_dl.min(Instant::now() + Duration::from_millis(500));
+                    while Instant::now() < wait_dl {
+                        let slice = wait_dl
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(25));
+                        let ts = rustix::event::Timespec {
+                            tv_sec: i64::try_from(slice.as_secs()).unwrap_or(0),
+                            tv_nsec: i64::from(slice.subsec_nanos()),
+                        };
+                        let mut fds = [rustix::event::PollFd::new(
+                            &pidfd,
+                            rustix::event::PollFlags::IN,
+                        )];
+                        match rustix::event::poll(&mut fds, Some(&ts)) {
+                            Ok(n) if n > 0 => break,
+                            Ok(_) => {}
+                            Err(rustix::io::Errno::INTR) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
             }
-            if lock_file.try_lock().is_ok() {
-                let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+            if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok()
+                && let Ok(lock_file) = open_existing_run_guard_lock_in_dirfd(&dir_fd)
+            {
+                let lock_dl = guard_dl.min(Instant::now() + Duration::from_millis(100));
+                let slice = lock_dl.saturating_duration_since(Instant::now());
+                if af_sandbox::flock_exclusive_slice(&lock_file, slice).unwrap_or(false) {
+                    let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+                }
             }
         }
-    } else if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok()
-        && let Ok(lock_file) = open_existing_run_guard_lock_in_dirfd(&dir_fd)
-        && lock_file.try_lock().is_ok()
-    {
-        let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+        if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            left.push(("guard", "guard_cleanup_pending".to_owned()));
+        }
     }
+    left
 }
 
 fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
@@ -2048,9 +2211,12 @@ pub(crate) fn sweep_repo_until_with_request(
         .checked_sub(handover_reserve)
         .unwrap_or(sweep_deadline);
 
-    // 1. Tombstoned requests (leave time for request guard handover inside work_deadline).
+    // 1. Tombstoned requests & common agent-flow stale lock owners.
     let req_deadline = work_deadline.min(Instant::now() + total_rem / 2);
     sweep_tombstoned_requests_until(leader, common, req_deadline, exclude_request);
+    if Instant::now() < work_deadline {
+        sweep_common_agent_flow_stale_owners(common);
+    }
 
     if Instant::now() >= sweep_deadline {
         return;
@@ -2633,17 +2799,10 @@ fn run_step8_stale(
     }
 }
 
-/// CONTRACTS.md §6.2 `aborted` reconciliation (steps 0–8).
-fn reconcile_aborted(
-    leader: &Path,
-    common: &Path,
-    rid: &str,
-    dl: Instant,
-    from_guard: bool,
-    done_out: &mut Vec<String>,
-    pending_out: &mut Vec<Value>,
-) {
-    // Step 0: if `abort.intent` exists, fsync run_dir (durability, #184 M12).
+fn verify_abort_intent_durability(common: &Path, rid: &str, pending_out: &mut Vec<Value>) {
+    if seams::disabled("intent_fsync") {
+        return;
+    }
     match open_run_dirfd_nofollow(common, rid) {
         Ok(dir_fd) => match statat(&dir_fd, "abort.intent", AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => {
@@ -2660,6 +2819,135 @@ fn reconcile_aborted(
             push_pending_item(pending_out, "intent_durability", format!("open_dir:{e}"));
         }
     }
+}
+
+/// CONTRACTS.md §6.2 steps 3–8 shared by `reconcile_aborted` and `af abort` (`#51` M1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_aborted_post_lock(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    scope_lookup: &RunScopeLookup,
+    ledger_records: &[Record],
+    dl: Instant,
+    can_run_steps_3_to_7: bool,
+    empty_ok: bool,
+    allow_stop_timer: bool,
+    run_step8: bool,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
+    if can_run_steps_3_to_7 {
+        let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
+        if had_verify {
+            if Instant::now() >= dl {
+                push_pending_item(pending_out, "verify_dir", "budget_expired");
+            } else {
+                let verify_res = scope::remove_run_verify_and_caches(
+                    common,
+                    rid,
+                    pinned_sr.as_deref(),
+                    ledger_records,
+                );
+                if let Err(e) = verify_res {
+                    push_pending_item(pending_out, "verify_dir", format!("{e}"));
+                } else {
+                    push_done_once(done_out, "verify_dir");
+                }
+            }
+        }
+
+        let had_receipts = run_has_any_receipts(common, rid);
+        if had_receipts {
+            if Instant::now() >= dl {
+                push_pending_item(pending_out, "receipt", "budget_expired");
+            } else if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
+                push_pending_item(pending_out, "receipt", format!("{e}"));
+            } else {
+                push_done_once(done_out, "receipt");
+            }
+        }
+
+        // Step 5: start journal rollback under `worktree-create.lock` (keep open if git missing or `left > 0`, #184 M12).
+        if matches!(journal::exists_checked(common, rid), Ok(true) | Err(_)) {
+            if Instant::now() >= dl {
+                push_pending_item(pending_out, "start_journal", "budget_expired");
+            } else {
+                reconcile_start_journal(leader, common, rid, dl, done_out, pending_out);
+            }
+        }
+
+        // Step 6: 3-condition `index.lock` cleanup.
+        let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
+        if Instant::now() >= dl {
+            if let Some((_, wt_path, _, _)) = runsel::integration_ws(ledger_records)
+                && let Ok(Some((wt_dirfd, _))) = open_registered_worktree_dirfd(common, &wt_path)
+                && !matches!(
+                    statat(&wt_dirfd, "index.lock", AtFlags::SYMLINK_NOFOLLOW),
+                    Err(rustix::io::Errno::NOENT)
+                )
+            {
+                push_pending_item(pending_out, "index_lock", "budget_expired");
+            }
+        } else {
+            let _ = cleanup_index_lock_3cond(
+                common,
+                rid,
+                ledger_records,
+                grade_a_empty,
+                done_out,
+                pending_out,
+            );
+            if let Err((msg, _)) = seams::fault("reconcile.residue") {
+                push_pending_item(pending_out, "index_lock", msg);
+                return;
+            }
+        }
+
+        // Step 7: rmdir empty leaves & run scope.
+        if let RunScopeLookup::Active { scope: sc, .. } = scope_lookup {
+            if Instant::now() >= dl {
+                push_pending_item(pending_out, "rmdir", "budget_expired");
+            } else {
+                match sc.remove() {
+                    Ok(true) => {
+                        push_done_once(done_out, "rmdir");
+                        if let Err((msg, _)) = seams::fault("reconcile.rmdir") {
+                            push_pending_item(pending_out, "rmdir", msg);
+                            return;
+                        }
+                    }
+                    Ok(false) => {
+                        push_pending_item(pending_out, "rmdir", "scope_not_empty");
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "rmdir", format!("{e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    if run_step8 {
+        let stop_timer =
+            allow_stop_timer && pending_out.is_empty() && can_run_steps_3_to_7 && empty_ok;
+        run_step8_stale(common, rid, dl, stop_timer, done_out, pending_out);
+    }
+}
+
+/// CONTRACTS.md §6.2 `aborted` reconciliation (steps 0–8).
+fn reconcile_aborted(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    from_guard: bool,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    // Step 0: if `abort.intent` exists, fsync run_dir (durability, #184 M12).
+    verify_abort_intent_durability(common, rid, pending_out);
 
     // Step 1: lockless `cgroup.kill` & wait `populated 0` (skipped when `pre_record_kill` disabled).
     let mut prelock_scope_empty = true;
@@ -2737,7 +3025,6 @@ fn reconcile_aborted(
 
     // Under `run.lock`: authoritative scope lookup & ledger/intent inspection.
     let scope_lookup = scope::lookup_run_scope(common, rid);
-    let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
 
     let has_intent_locked = match dir.has_checked("abort.intent") {
         Ok(b) => b,
@@ -2770,95 +3057,89 @@ fn reconcile_aborted(
     let mut intent_still_pending = false;
     let mut ledger_records: Vec<Record> = Vec::new();
 
-    match dir.ledger_not_regular() {
-        Ok(Some(unreadable_kind)) => {
-            if has_aborted_marker_locked {
-                promoted_or_ended = true;
-            } else if has_intent_locked {
-                let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
-                match scope::confirm_frozen_for_abort(&scope_lookup, common, rid, freeze_dl) {
-                    Ok(true) => {
-                        let ts = crate::now_rfc3339();
-                        let marker = json!({
-                            "run": rid,
-                            "ts": ts,
-                            "last_valid_hash": Value::Null,
-                            "valid_records": 0,
-                            "kind": "corrupt",
-                            "corrupt": true,
-                            "archive": Value::Null,
-                            "sealed": Value::Null,
-                            "unreadable": unreadable_kind,
-                        });
-                        if let Err(e) =
-                            dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
-                        {
-                            push_pending_item(pending_out, "promote", format!("aborted_json:{e}"));
-                            intent_still_pending = true;
-                        } else {
-                            promoted_or_ended = true;
-                            push_done_once(done_out, "promote");
-                            let _ = seams::fault("reconcile.promoted");
-                        }
-                    }
-                    Ok(false) => {
-                        push_pending_item(pending_out, "promote", "freeze_timeout");
-                        intent_still_pending = true;
-                    }
-                    Err((msg, _)) => {
-                        push_pending_item(pending_out, "promote", msg);
-                        intent_still_pending = true;
-                    }
-                }
-            } else {
-                push_pending_item(
-                    pending_out,
-                    "ledger_unreadable",
-                    format!("non_regular:{unreadable_kind}"),
-                );
+    if has_aborted_marker_locked {
+        if let Err(why) =
+            crate::leader_ff::reconcile_pending_for_run_until(common, rid, false, Some(dl))
+        {
+            push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
+        }
+        promoted_or_ended = true;
+        if let Ok(None) = dir.ledger_not_regular()
+            && let Ok(bytes) = dir.read_ledger()
+        {
+            let read = af_core::read(&bytes, rid);
+            if read.error.is_none() {
+                ledger_records = read.ledger.records;
             }
         }
-        Ok(None) => match dir.read_ledger() {
-            Ok(bytes) => {
-                if has_aborted_marker_locked {
-                    promoted_or_ended = true;
-                    let read = af_core::read(&bytes, rid);
-                    if read.error.is_none() {
-                        ledger_records = read.ledger.records;
-                    }
-                } else if bytes.is_empty() {
-                    if has_intent_locked {
-                        let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
-                        match scope::confirm_frozen_for_abort(&scope_lookup, common, rid, freeze_dl)
-                        {
-                            Ok(true) => {
-                                let read = af_core::read(&bytes, rid);
-                                if let Err(e) = lifecycle::seal_and_write_corrupt_aborted_marker(
-                                    common, rid, &dir, &lock, &bytes, &read,
-                                ) {
-                                    push_pending_item(pending_out, "promote", e);
-                                    intent_still_pending = true;
-                                } else {
-                                    promoted_or_ended = true;
-                                    push_done_once(done_out, "promote");
-                                    let _ = seams::fault("reconcile.promoted");
-                                }
-                            }
-                            Ok(false) => {
-                                push_pending_item(pending_out, "promote", "freeze_timeout");
+    } else {
+        match dir.ledger_not_regular() {
+            Ok(Some(unreadable_kind)) => {
+                if let Err(why) =
+                    crate::leader_ff::reconcile_pending_for_run_until(common, rid, false, Some(dl))
+                {
+                    push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
+                }
+                if has_intent_locked {
+                    let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
+                    match scope::confirm_frozen_for_abort(&scope_lookup, common, rid, freeze_dl) {
+                        Ok(true) => {
+                            let ts = crate::now_rfc3339();
+                            let marker = json!({
+                                "run": rid,
+                                "ts": ts,
+                                "last_valid_hash": Value::Null,
+                                "valid_records": 0,
+                                "kind": "corrupt",
+                                "corrupt": true,
+                                "archive": Value::Null,
+                                "sealed": Value::Null,
+                                "unreadable": unreadable_kind,
+                            });
+                            if let Err(e) =
+                                dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
+                            {
+                                push_pending_item(
+                                    pending_out,
+                                    "promote",
+                                    format!("aborted_json:{e}"),
+                                );
                                 intent_still_pending = true;
-                            }
-                            Err((msg, _)) => {
-                                push_pending_item(pending_out, "promote", msg);
-                                intent_still_pending = true;
+                            } else {
+                                promoted_or_ended = true;
+                                push_done_once(done_out, "promote");
+                                let _ = seams::fault("reconcile.promoted");
                             }
                         }
-                    } else {
-                        push_pending_item(pending_out, "ledger_unreadable", "empty_ledger");
+                        Ok(false) => {
+                            push_pending_item(pending_out, "promote", "freeze_timeout");
+                            intent_still_pending = true;
+                        }
+                        Err((msg, _)) => {
+                            push_pending_item(pending_out, "promote", msg);
+                            intent_still_pending = true;
+                        }
                     }
                 } else {
-                    let read = af_core::read(&bytes, rid);
-                    if read.error.is_some() {
+                    push_pending_item(
+                        pending_out,
+                        "ledger_unreadable",
+                        format!("non_regular:{unreadable_kind}"),
+                    );
+                }
+            }
+            Ok(None) => match dir.read_ledger() {
+                Ok(bytes) => {
+                    if bytes.is_empty() || af_core::read(&bytes, rid).error.is_some() {
+                        let read = af_core::read(&bytes, rid);
+                        if let Err(why) = crate::leader_ff::reconcile_pending_for_run_until(
+                            common,
+                            rid,
+                            false,
+                            Some(dl),
+                        ) {
+                            push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
+                        }
                         if has_intent_locked {
                             let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
                             match scope::confirm_frozen_for_abort(
@@ -2889,9 +3170,15 @@ fn reconcile_aborted(
                                 }
                             }
                         } else {
-                            push_pending_item(pending_out, "ledger_unreadable", "corrupt_ledger");
+                            let kind = if bytes.is_empty() {
+                                "empty_ledger"
+                            } else {
+                                "corrupt_ledger"
+                            };
+                            push_pending_item(pending_out, "ledger_unreadable", kind);
                         }
                     } else {
+                        let read = af_core::read(&bytes, rid);
                         let already_aborted = read
                             .ledger
                             .records
@@ -2904,6 +3191,18 @@ fn reconcile_aborted(
                             .any(|r| matches!(r.payload, Payload::RunDone(_)));
                         ledger_records = read.ledger.records.clone();
                         if already_aborted {
+                            if let Err(why) = crate::leader_ff::reconcile_pending_for_run_until(
+                                common,
+                                rid,
+                                false,
+                                Some(dl),
+                            ) {
+                                push_pending_item(
+                                    pending_out,
+                                    "promote",
+                                    format!("leader_ff:{why}"),
+                                );
+                            }
                             promoted_or_ended = true;
                         } else if already_done {
                             drop(lock);
@@ -2931,9 +3230,7 @@ fn reconcile_aborted(
                             let p =
                                 principal::of_run_scoped(Some(common), Some(rid), &ledger_records);
                             let freeze_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
-                            // Route promotion through canonical `scope::promote_intent_locked`
-                            // (preserves `kit/kit.json` `afdesk/1` compat + exact `abort.intent` cause, #185 M2, #184 B8)!
-                            match scope::promote_intent_locked(
+                            match scope::promote_intent_locked_outcome(
                                 &dir,
                                 rid,
                                 &lock,
@@ -2942,7 +3239,7 @@ fn reconcile_aborted(
                                 &scope_lookup,
                                 freeze_dl,
                             ) {
-                                Ok(true) => {
+                                Ok(scope::PromoteIntentOutcome::Promoted) => {
                                     promoted_or_ended = true;
                                     push_done_once(done_out, "promote");
                                     if let Err((msg, _)) = seams::fault("reconcile.promoted") {
@@ -2951,7 +3248,20 @@ fn reconcile_aborted(
                                         return;
                                     }
                                 }
-                                Ok(false) => {
+                                Ok(scope::PromoteIntentOutcome::PromotedPendingFf(why)) => {
+                                    promoted_or_ended = true;
+                                    push_pending_item(
+                                        pending_out,
+                                        "promote",
+                                        format!("leader_ff:{why}"),
+                                    );
+                                    if let Err((msg, _)) = seams::fault("reconcile.promoted") {
+                                        drop(lock);
+                                        push_pending_item(pending_out, "promote", msg);
+                                        return;
+                                    }
+                                }
+                                Ok(scope::PromoteIntentOutcome::FreezeTimeout) => {
                                     push_pending_item(pending_out, "promote", "freeze_timeout");
                                     intent_still_pending = true;
                                 }
@@ -2965,15 +3275,15 @@ fn reconcile_aborted(
                         }
                     }
                 }
-            }
+                Err(e) => {
+                    push_pending_item(pending_out, "ledger_unreadable", format!("io:{e}"));
+                    intent_still_pending = has_intent_locked;
+                }
+            },
             Err(e) => {
-                push_pending_item(pending_out, "ledger_unreadable", format!("io:{e}"));
+                push_pending_item(pending_out, "ledger_unreadable", format!("stat:{e}"));
                 intent_still_pending = has_intent_locked;
             }
-        },
-        Err(e) => {
-            push_pending_item(pending_out, "ledger_unreadable", format!("stat:{e}"));
-            intent_still_pending = has_intent_locked;
         }
     }
 
@@ -3009,21 +3319,40 @@ fn reconcile_aborted(
     }
 
     let mut budget_orphans_ok = true;
-    if promoted_or_ended
-        && empty_ok
-        && !ledger_records.is_empty()
-        && let Err(e) = crate::review::end_budget_orphans(
-            &dir,
-            common,
-            &lock,
-            &ledger_records,
-            rid,
-            "abort",
-            empty_ok,
-        )
-    {
-        budget_orphans_ok = false;
-        push_pending_item(pending_out, "verify_dir", e.0);
+    if promoted_or_ended && empty_ok {
+        if !ledger_records.is_empty() {
+            if let Err(e) = crate::review::end_budget_orphans_until(
+                &dir,
+                common,
+                &lock,
+                &ledger_records,
+                rid,
+                "abort",
+                empty_ok,
+                Some(dl),
+            ) {
+                budget_orphans_ok = false;
+                push_pending_item(pending_out, "verify_dir", e.0);
+            }
+        } else if matches!(scope_lookup, RunScopeLookup::Unscoped) {
+            let reviewers = crate::review::end_reviewers_by_id_until(Some(common), rid, dl);
+            if !reviewers.unconfirmed.is_empty() {
+                budget_orphans_ok = false;
+                push_pending_item(
+                    pending_out,
+                    "verify_dir",
+                    format!(
+                        "unconfirmed_reviewers:{}",
+                        reviewers
+                            .unconfirmed
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                );
+            }
+        }
     }
 
     drop(lock);
@@ -3032,71 +3361,21 @@ fn reconcile_aborted(
     let managed_dl = dl.min(Instant::now() + Duration::from_secs(2));
     crate::managed::abort_stop_until(rid, managed_dl);
 
-    // Steps 3–7 run STRICTLY ONLY AFTER Step 2(b) confirmed empty under lock AND promotion succeeded!
-    if promoted_or_ended && empty_ok && budget_orphans_ok && !intent_still_pending {
-        // Step 3: verify dirs, run caches, and scope receipts.
-        let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
-        let verify_res = if matches!(scope_lookup, RunScopeLookup::Unscoped)
-            && ledger_records.is_empty()
-        {
-            scope::remove_run_caches_only(common, rid, pinned_sr.as_deref())
-        } else {
-            scope::remove_run_verify_and_caches(common, rid, pinned_sr.as_deref(), &ledger_records)
-        };
-        if let Err(e) = verify_res {
-            push_pending_item(pending_out, "verify_dir", format!("{e}"));
-        } else if had_verify {
-            push_done_once(done_out, "verify_dir");
-        }
-
-        let had_receipts = run_has_any_receipts(common, rid);
-        if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
-            push_pending_item(pending_out, "receipt", format!("{e}"));
-        } else if had_receipts {
-            push_done_once(done_out, "receipt");
-        }
-
-        // Step 5: start journal rollback under `worktree-create.lock` (keep open if git missing or `left > 0`, #184 M12).
-        reconcile_start_journal(leader, common, rid, dl, done_out, pending_out);
-
-        // Step 6: 3-condition `index.lock` cleanup.
-        let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
-        let _ = cleanup_index_lock_3cond(
-            common,
-            rid,
-            &ledger_records,
-            grade_a_empty,
-            done_out,
-            pending_out,
-        );
-        if let Err((msg, _)) = seams::fault("reconcile.residue") {
-            push_pending_item(pending_out, "index_lock", msg);
-            return;
-        }
-
-        // Step 7: rmdir empty leaves & run scope.
-        if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
-            match sc.remove() {
-                Ok(true) => {
-                    push_done_once(done_out, "rmdir");
-                    if let Err((msg, _)) = seams::fault("reconcile.rmdir") {
-                        push_pending_item(pending_out, "rmdir", msg);
-                        return;
-                    }
-                }
-                Ok(false) => {
-                    push_pending_item(pending_out, "rmdir", "scope_not_empty");
-                }
-                Err(e) => {
-                    push_pending_item(pending_out, "rmdir", format!("{e}"));
-                }
-            }
-        }
-    }
-
-    // Step 8: stale sidecar cleanup (stops timer ONLY when fully converged!).
-    let stop_timer = pending_out.is_empty() && promoted_or_ended && empty_ok;
-    run_step8_stale(common, rid, dl, stop_timer, done_out, pending_out);
+    let steps_3_to_7 = promoted_or_ended && empty_ok && budget_orphans_ok && !intent_still_pending;
+    finish_aborted_post_lock(
+        leader,
+        common,
+        rid,
+        &scope_lookup,
+        &ledger_records,
+        dl,
+        steps_3_to_7,
+        empty_ok,
+        true,
+        true,
+        done_out,
+        pending_out,
+    );
 }
 
 /// Step 5 start-journal rollback under `worktree-create.lock` (#184 M12):
@@ -3267,6 +3546,13 @@ fn reconcile_done(
             return "live";
         }
         records = read.ledger.records;
+    }
+    if let Err(why) = crate::leader_ff::reconcile_pending_for_run_until(common, rid, true, Some(dl))
+    {
+        push_pending_item(pending_out, "stale_files", format!("leader_ff:{why}"));
+    }
+    if has_intent {
+        verify_abort_intent_durability(common, rid, pending_out);
     }
 
     let mut has_end_workers_intent = match dir.has_checked("end_workers.intent") {
@@ -3646,6 +3932,13 @@ fn reconcile_live(
                         return "unknown";
                     }
                 }
+                if let Err(why) =
+                    crate::leader_ff::reconcile_pending_for_run_until(common, rid, false, Some(dl))
+                {
+                    drop(lock);
+                    push_pending_item(pending_out, "promote", why);
+                    return "live";
+                }
                 records = read.ledger.records;
             }
             Err(e) => {
@@ -3669,7 +3962,7 @@ fn reconcile_live(
                     let gate_wait = dl
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_secs(1));
-                    let gate = match dir.lock_commit_gate(gate_wait) {
+                    let gate = match dir.lock_commit_gate_with_budget(gate_wait, Some(dl)) {
                         Ok(g) => g,
                         Err(e) => {
                             push_pending_item(pending_out, "thaw", format!("commit_gate:{e}"));

@@ -895,7 +895,46 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
         let now = start::declarations_at(&leader, &common)?;
         Ok(declaration_digest(&now, &locked.entries))
     };
-    match staging::append_all(&h.common, Kind::Skills, ops, &expected, current) {
+    let timeout = crate::seams::lock_deadline(std::time::Duration::from_secs(60));
+    let stag_timed = crate::control::TimedLock::acquire_until(
+        &staging::lock_path(&h.common, Kind::Skills),
+        "skill-staging",
+        std::time::Instant::now() + timeout,
+        crate::control::HolderKillPolicy::AfterOwnerAge,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => (
+            format!(
+                "busy: {}: {m}",
+                staging::path(&h.common, Kind::Skills).display()
+            ),
+            3,
+        ),
+        crate::control::LockError::Io(ioe) => (
+            format!(
+                "{}: {ioe}",
+                staging::path(&h.common, Kind::Skills).display()
+            ),
+            1,
+        ),
+    })?;
+    stag_timed.verify_lock_inode().map_err(|ioe| {
+        (
+            format!(
+                "{}: {ioe}",
+                staging::path(&h.common, Kind::Skills).display()
+            ),
+            1,
+        )
+    })?;
+    match staging::append_all_prelocked_in(
+        stag_timed.dir_fd(),
+        &h.common,
+        Kind::Skills,
+        ops,
+        &expected,
+        current,
+    ) {
         Ok(seqs) => {
             out["staged"] = json!(seqs);
             Ok((line(&out), 0))
@@ -910,6 +949,13 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
             Ok((line(&out), 2))
         }
         Err(AppendError::Invalid(e)) => Err((e.to_string(), 2)),
+        Err(AppendError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => Err((
+            format!(
+                "busy: {}: {e}",
+                staging::path(&h.common, Kind::Skills).display()
+            ),
+            3,
+        )),
         Err(AppendError::Io(e)) => Err((
             format!("{}: {e}", staging::path(&h.common, Kind::Skills).display()),
             1,

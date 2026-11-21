@@ -107,7 +107,7 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         "cases_lost": cases_lost,
         "broken": codes,
     });
-    let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(cx.dir, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
     // Still this invocation's turn (another call may have recorded it).
     if af_core::next::contract_job(&records)

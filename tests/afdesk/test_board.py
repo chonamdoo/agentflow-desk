@@ -368,7 +368,7 @@ def test_card_state_table(tmp_path: Path):
     repo = _new_done_capable_repo(tmp_path / "repo", binary=seam_af, state_root=state, home=home)
     spec = _spec_file(tmp_path)
 
-    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home):
+    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home, repo=repo):
         # 1. IDLE (started live run with no active worker leaf).
         r1 = harness.start_run(
             repo,
@@ -646,7 +646,7 @@ def test_ready_only_after_done(tmp_path: Path):
     repo = _new_done_capable_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
     spec = _spec_file(tmp_path)
 
-    with harness.scope_root_ctx(binary=af, state_root=state, home=home):
+    with harness.scope_root_ctx(binary=af, state_root=state, home=home, repo=repo):
         run = harness.start_run(
             repo,
             profile="fixture",
@@ -888,7 +888,7 @@ def test_tools_resolve_and_work_default(tmp_path: Path):
     repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
     spec = _spec_file(tmp_path)
 
-    with harness.scope_root_ctx(binary=af, state_root=state, home=home):
+    with harness.scope_root_ctx(binary=af, state_root=state, home=home, repo=repo):
         run = harness.start_run(
             repo,
             request_id=_req_id(),
@@ -1385,11 +1385,14 @@ def _test_requests_in_board_body(tmp_path: Path, seam_af: Path, state: Path, hom
     finally:
         _cleanup_proc(pc)
 
-    b2 = _board(repo, binary=seam_af, state_root=state, home=home)
-    c_row = next(r for r in b2["requests"] if r["request_id"] == req_c)
-    assert c_row["state"] == "cancelled"
-    assert "start_journal" in c_row["cleanup"]["pending"], c_row
-    assert "start_scope" in c_row["cleanup"]["pending"], c_row
+    try:
+        b2 = _board(repo, binary=seam_af, state_root=state, home=home)
+        c_row = next(r for r in b2["requests"] if r["request_id"] == req_c)
+        assert c_row["state"] == "cancelled"
+        assert "start_journal" in c_row["cleanup"]["pending"], c_row
+        assert "start_scope" in c_row["cleanup"]["pending"], c_row
+    finally:
+        harness.cleanup_repo_scopes(repo, binary=seam_af, state_root=state, home=home)
 
 
 # ---------------------------------------------------------------------------
