@@ -91,8 +91,7 @@ fn write_project_json(common: &Path, id: &str, state_root: &Path) -> io::Result<
 fn remove_project_json(common: &Path) -> io::Result<()> {
     let dir_fd = open_dir_fd(&common.join("agent-flow"), false)?;
     match unlinkat(&dir_fd, PROJECT_JSON, AtFlags::empty()) {
-        Ok(()) => fsync(&dir_fd).map_err(io::Error::from),
-        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Ok(()) | Err(rustix::io::Errno::NOENT) => fsync(&dir_fd).map_err(io::Error::from),
         Err(e) => Err(e.into()),
     }
 }
@@ -126,6 +125,12 @@ fn open_dir_fd(dir: &Path, create: bool) -> io::Result<OwnedFd> {
         Mode::empty(),
     )
     .map_err(io::Error::from)
+}
+
+fn sync_global_directory(state_root: &Path) -> Result<(), (String, u8)> {
+    open_dir_fd(state_root, false)
+        .and_then(|fd| fsync(fd).map_err(io::Error::from))
+        .map_err(|e| (format!("sync global control ledger directory: {e}"), 1))
 }
 
 fn write_atomic(dir_fd: &OwnedFd, filename: &str, bytes: &[u8]) -> io::Result<()> {
@@ -364,7 +369,10 @@ fn validate_global_control_bytes(bytes: Vec<u8>) -> Result<GlobalLedgerValidatio
                         1,
                     )
                 })?;
-                if payload.get("auto").is_some_and(|auto| !auto.is_boolean()) {
+                if payload
+                    .get("auto")
+                    .is_some_and(|auto| auto.as_bool() != Some(true))
+                {
                     return Err((
                         format!("global control ledger line {lineno}: {rec_type} invalid auto"),
                         1,
@@ -550,8 +558,8 @@ fn repo_leader(common: &Path) -> Result<PathBuf, (String, u8)> {
     })
 }
 
-fn registry_payload(id: &str, path: &Path) -> Value {
-    json!({"id": id, "path": path.display().to_string(), "by": "human"})
+fn registry_payload(id: &str, path: &Path, by: &str) -> Value {
+    json!({"id": id, "path": path.display().to_string(), "by": by})
 }
 
 pub(crate) fn kit_summary(common: &Path, leader: &Path, machine_digest: Option<&str>) -> Value {
@@ -571,15 +579,20 @@ pub(crate) fn kit_summary(common: &Path, leader: &Path, machine_digest: Option<&
         Installed::Missing => missing("kit is not installed"),
         Installed::Damaged(error) => missing(&error),
         Installed::Present(record) => {
-            let binary_digest = record.str_at("binary", "sha256");
-            json!({
+            let verified = af_install::verified_kit_binary(&layout, &record);
+            let binary_digest = record.binary_sha256();
+            let mut kit = json!({
                 "version": record.version(),
                 "digest": binary_digest,
                 "capabilities": record.capabilities(),
                 "differs_from_machine": machine_digest
-                    .zip(binary_digest)
-                    .map(|(machine, installed)| machine != installed),
-            })
+                    .filter(|_| verified.is_ok())
+                    .map(|machine| machine != binary_digest),
+            });
+            if let Err(error) = verified {
+                kit["error"] = json!(error);
+            }
+            kit
         }
     }
 }
@@ -630,34 +643,35 @@ pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
         Some(project) if !rebind => return Err(project_moved(project)),
         Some(_) => true,
     };
-    if added {
-        append_global_record(&sr, "project.added", registry_payload(&id, &leader))?;
-        crate::seams::fault("project.added")?;
-    }
-    write_project_json(&common, &id, &sr).map_err(|e| (format!("write project.json: {e}"), 1))?;
-    if let Some((pin, previous)) = previous_pin.zip(previous)
-        && let Err(error) = append_global_record(
+    if let Some((pin, previous)) = previous_pin.zip(previous) {
+        append_global_record(
             &pin.state_root,
             "project.removed",
-            registry_payload(&previous.id, &previous.path),
-        )
-    {
-        write_project_json(&common, &pin.id, &pin.state_root)
-            .map_err(|e| (format!("{}; restore project.json: {e}", error.0), error.1))?;
-        return Err(error);
+            registry_payload(&previous.id, &previous.path, "human"),
+        )?;
+        crate::seams::fault("project.rebind.removed")?;
     }
+    if added {
+        append_global_record(
+            &sr,
+            "project.added",
+            registry_payload(&id, &leader, "human"),
+        )?;
+        crate::seams::fault("project.added")?;
+    }
+    for root in &roots {
+        sync_global_directory(root)?;
+    }
+    write_project_json(&common, &id, &sr).map_err(|e| (format!("write project.json: {e}"), 1))?;
     drop(_global_locks);
     drop(_repo_lock);
 
-    let machine = control::self_info_json();
-    let mut kit = kit_summary(
-        &common,
-        &leader,
-        machine["sha256"].as_str().filter(|s| !s.is_empty()),
-    );
-    let ready = kit["capabilities"]
-        .as_array()
-        .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("afdesk/2")));
+    let machine_digest = crate::tools::machine_digest(&sr);
+    let mut kit = kit_summary(&common, &leader, machine_digest.as_deref());
+    let ready = kit["error"].is_null()
+        && kit["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("afdesk/2")));
     kit["action"] = json!(if ready { "current" } else { "blocked" });
     let resp = json!({
         "project": {
@@ -681,9 +695,20 @@ fn moved_pin(pin: &ProjectJson, leader: &Path) -> (String, u8) {
     )
 }
 
-pub fn auto_register(common: &Path) -> Result<bool, (String, u8)> {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StartRegistration {
+    #[default]
+    Unpinned,
+    Pinned,
+    Registered,
+}
+
+pub(crate) fn auto_register(
+    common: &Path,
+    principal: crate::principal::Principal,
+) -> Result<StartRegistration, (String, u8)> {
     if crate::seams::disabled("auto_register") {
-        return Ok(false);
+        return Ok(StartRegistration::Unpinned);
     }
     let env = af_install::state_root::Env::from_process();
     let sr =
@@ -702,7 +727,7 @@ pub fn auto_register(common: &Path) -> Result<bool, (String, u8)> {
         && !same_state_root(&pin.state_root, &sr)
     {
         if crate::seams::disabled("state_root_pin") {
-            return Ok(false);
+            return Ok(StartRegistration::Unpinned);
         }
         return Err(state_root_mismatch(&pin.state_root, &sr));
     }
@@ -711,7 +736,11 @@ pub fn auto_register(common: &Path) -> Result<bool, (String, u8)> {
         eprintln!(
             "af: warning: cannot record project registration in global control ledger: {msg}"
         );
-        Ok(existing_pin.is_some())
+        Ok(if existing_pin.is_some() {
+            StartRegistration::Pinned
+        } else {
+            StartRegistration::Unpinned
+        })
     };
     let _global_lock = match acquire_global_lock(&sr) {
         Ok(lock) => lock,
@@ -726,7 +755,7 @@ pub fn auto_register(common: &Path) -> Result<bool, (String, u8)> {
             return Err(project_moved(project));
         }
     } else {
-        let mut payload = registry_payload(&id, &leader);
+        let mut payload = registry_payload(&id, &leader, principal.kind());
         payload["auto"] = json!(true);
         if let Err(error) = append_global_record(&sr, "project.added", payload) {
             return global_warning(error);
@@ -734,25 +763,34 @@ pub fn auto_register(common: &Path) -> Result<bool, (String, u8)> {
         crate::seams::fault("project.added")?;
     }
     if existing_pin.is_none() {
+        if let Err(error) = sync_global_directory(&sr) {
+            return global_warning(error);
+        }
         write_project_json(common, &id, &sr)
             .map_err(|e| (format!("write project.json: {e}"), 1))?;
     }
-    Ok(true)
+    Ok(StartRegistration::Registered)
 }
 
-pub fn verify_start_registration(common: &Path, confirmed: bool) -> Result<(), (String, u8)> {
+pub(crate) fn verify_start_registration(
+    common: &Path,
+    registration: StartRegistration,
+) -> Result<(), (String, u8)> {
     if crate::seams::disabled("state_root_pin") {
         return Ok(());
     }
+    let removed = || {
+        (
+            "project_registration_changed: project was removed during start — retry `af start`"
+                .to_owned(),
+            3,
+        )
+    };
     let Some(pin) = read_project_json(common)? else {
-        return if confirmed {
-            Err((
-                "project_registration_changed: project was removed during start — retry `af start`"
-                    .to_owned(),
-                3,
-            ))
-        } else {
+        return if registration == StartRegistration::Unpinned {
             Ok(())
+        } else {
+            Err(removed())
         };
     };
     if project_id(common).map_err(|e| (format!("project id: {e}"), 1))? != pin.id {
@@ -763,6 +801,11 @@ pub fn verify_start_registration(common: &Path, confirmed: bool) -> Result<(), (
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     if !same_state_root(&pin.state_root, &sr) {
         return Err(state_root_mismatch(&pin.state_root, &sr));
+    }
+    if registration == StartRegistration::Registered
+        && active_projects(&sr).is_ok_and(|projects| !projects.contains_key(&pin.id))
+    {
+        return Err(removed());
     }
     Ok(())
 }
@@ -810,7 +853,6 @@ pub fn project_remove(target: &str) -> Outcome {
     let env = af_install::state_root::Env::from_process();
     let sr =
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
-    let projects = active_projects(&sr)?;
     let target_canon = fs::canonicalize(target).ok();
     let not_found = || {
         (
@@ -818,28 +860,49 @@ pub fn project_remove(target: &str) -> Outcome {
             2,
         )
     };
-    let observed = projects
+    let matches_target = |p: &RegisteredProject| {
+        p.id == target
+            || p.path == Path::new(target)
+            || target_canon.as_ref().is_some_and(|path| {
+                fs::canonicalize(&p.path)
+                    .as_ref()
+                    .is_ok_and(|registered| registered == path)
+            })
+    };
+    let ledger = read_global_control_validated(&sr)?.ok_or_else(not_found)?;
+    let observed = ledger
+        .projects
         .values()
-        .find(|p| {
-            p.id == target
-                || p.path == Path::new(target)
-                || target_canon.as_ref().is_some_and(|path| {
-                    fs::canonicalize(&p.path)
-                        .as_ref()
-                        .is_ok_and(|registered| registered == path)
-                })
+        .find(|p| matches_target(p))
+        .or_else(|| {
+            ledger
+                .changes
+                .iter()
+                .rev()
+                .find(|change| change.event == "project.removed" && matches_target(&change.project))
+                .map(|change| &change.project)
         })
         .ok_or_else(not_found)?;
     let common = observed.common_dir()?;
     let _repo_lock = acquire_repo_lock(&common, "project-remove")?;
     let _global_lock = acquire_global_lock(&sr)?;
-    let projects = active_projects(&sr)?;
-    let proj = projects.get(&observed.id).ok_or_else(not_found)?;
+    let ledger = read_global_control_validated(&sr)?.ok_or_else(not_found)?;
+    let active = ledger.projects.get(&observed.id);
+    let proj = active
+        .or_else(|| {
+            ledger
+                .changes
+                .iter()
+                .rev()
+                .find(|change| change.project.id == observed.id)
+                .filter(|change| change.event == "project.removed")
+                .map(|change| &change.project)
+        })
+        .ok_or_else(not_found)?;
     if proj.path != observed.path {
         return Err(project_moved(proj));
     }
-    let pin = read_project_json(&common)?
-        .filter(|pin| pin.id == proj.id && same_state_root(&pin.state_root, &sr));
+    let pin = read_project_json(&common)?;
     if check_repo_busy(&common)? {
         return Err((
             format!(
@@ -850,19 +913,20 @@ pub fn project_remove(target: &str) -> Outcome {
         ));
     }
 
-    if pin.is_some() {
-        remove_project_json(&common).map_err(|e| (format!("remove project.json: {e}"), 1))?;
+    if active.is_some() {
+        append_global_record(
+            &sr,
+            "project.removed",
+            registry_payload(&proj.id, &proj.path, "human"),
+        )?;
+        crate::seams::fault("project.removed")?;
     }
-    if let Err(error) = append_global_record(
-        &sr,
-        "project.removed",
-        registry_payload(&proj.id, &proj.path),
-    ) {
-        if let Some(pin) = pin {
-            write_project_json(&common, &pin.id, &pin.state_root)
-                .map_err(|e| (format!("{}; restore project.json: {e}", error.0), error.1))?;
-        }
-        return Err(error);
+    if pin
+        .as_ref()
+        .is_none_or(|pin| pin.id == proj.id && same_state_root(&pin.state_root, &sr))
+    {
+        sync_global_directory(&sr)?;
+        remove_project_json(&common).map_err(|e| (format!("remove project.json: {e}"), 1))?;
     }
 
     let resp = json!({
@@ -881,13 +945,12 @@ pub fn project_list() -> Outcome {
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = active_projects(&sr)?;
 
-    let machine = control::self_info_json();
-    let machine_digest = machine["sha256"].as_str().filter(|s| !s.is_empty());
+    let machine_digest = crate::tools::machine_digest(&sr);
     let mut items = Vec::new();
     for p in projects.values() {
         let kit = match p.registered_common(&sr) {
             Ok(Some(common)) => match repo_leader(&common) {
-                Ok(leader) => kit_summary(&common, &leader, machine_digest),
+                Ok(leader) => kit_summary(&common, &leader, machine_digest.as_deref()),
                 Err((error, _)) => json!({"error": error}),
             },
             Ok(None) => continue,
@@ -947,27 +1010,32 @@ fn repo_leader_at(path: &Path) -> Result<PathBuf, (String, u8)> {
 }
 
 pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
+    if target.is_empty() {
         return Err(("missing or empty project target".to_string(), 2));
     }
-    let p = Path::new(trimmed);
+    let p = Path::new(target);
+    let cwd = std::env::current_dir().map_err(|e| (format!("current dir: {e}"), 2))?;
     let abs_p = if p.is_absolute() {
         p.to_path_buf()
     } else {
-        std::env::current_dir()
-            .map_err(|e| (format!("current dir: {e}"), 2))?
-            .join(p)
+        cwd.join(p)
     };
     let path_exists = abs_p.exists();
-    if path_exists && !valid_project_id(trimmed) {
+    if path_exists && !valid_project_id(target) {
         return repo_leader_at(&abs_p);
+    }
+    if valid_project_id(target)
+        && let Ok(common) = common_at(&cwd)
+        && project_id(&common).is_ok_and(|id| id == target)
+        && read_project_json(&common)?.is_some_and(|pin| pin.id == target)
+    {
+        return repo_leader(&common);
     }
     let env = af_install::state_root::Env::from_process();
     let (root, projects) = match af_install::state_root::state_root(&env)
         .map_err(|e| {
             (
-                format!("cannot resolve state root to find project {trimmed}: {e}"),
+                format!("cannot resolve state root to find project {target}: {e}"),
                 2,
             )
         })
@@ -979,14 +1047,14 @@ pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
     };
     let not_found = || {
         (
-            format!("project_not_found: no registered project matching {trimmed:?}"),
+            format!("project_not_found: no registered project matching {target:?}"),
             2,
         )
     };
     let resolve = |proj: &RegisteredProject| {
         repo_leader(&proj.registered_common(&root)?.ok_or_else(not_found)?)
     };
-    if let Some(proj) = projects.get(trimmed) {
+    if let Some(proj) = projects.get(target) {
         return resolve(proj);
     }
     if path_exists {
@@ -994,13 +1062,13 @@ pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
     }
     let matches: Vec<&RegisteredProject> = projects
         .values()
-        .filter(|proj| proj.path == p || proj.path == abs_p || proj.id.starts_with(trimmed))
+        .filter(|proj| proj.path == p || proj.path == abs_p || proj.id.starts_with(target))
         .collect();
     if matches.len() == 1 {
         return resolve(matches[0]);
     } else if matches.len() > 1 {
         return Err((
-            format!("project_ambiguous: {trimmed:?} matches multiple projects"),
+            format!("project_ambiguous: {target:?} matches multiple projects"),
             2,
         ));
     }
@@ -1010,6 +1078,76 @@ pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_directory_damage_reaches_remove_and_doctor() {
+        let root = std::env::temp_dir().join(format!("af-registry-runs-{}", std::process::id()));
+        let common = root.join(".git");
+        let runtime = common.join("agent-flow");
+        fs::create_dir_all(&runtime).unwrap();
+        assert!(!check_repo_busy(&common).unwrap());
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let runs = runtime.join("runs");
+        for target in [&empty, &root.join("missing")] {
+            std::os::unix::fs::symlink(target, &runs).unwrap();
+            assert!(check_repo_busy(&common).unwrap_err().0.contains("runs"));
+            let pending = crate::board::pending_run_cleanups_ro(&root, &common);
+            assert_eq!(pending[0]["pending"], json!(["runs_dir"]));
+            fs::remove_file(&runs).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn kit_digest_comparison_requires_a_verified_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("af-registry-kit-{}", std::process::id()));
+        let common = root.join(".git");
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let binary = layout.binary();
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        let bytes = b"installed kit fixture";
+        let digest = af_core::ledger::sha256_hex(bytes);
+        let record = json!({
+            "schema": af_install::kitjson::SCHEMA,
+            "generation": 1,
+            "kit": {"version": "test", "target": "test", "artifact_digest": digest, "capabilities": ["afdesk/2"]},
+            "root": {"leader": root, "common_dir": common},
+            "binary": {"path": binary, "sha256": digest},
+            "hooks": {},
+            "managed_hooks": {},
+            "host_registrations": {},
+        });
+        fs::write(layout.kit_json(), record.to_string()).unwrap();
+        let summary = || kit_summary(&common, &root, Some(&digest));
+        assert!(summary()["differs_from_machine"].is_null());
+        assert!(summary()["error"].is_string());
+        fs::write(&binary, bytes).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            summary()["error"]
+                .as_str()
+                .unwrap()
+                .contains("not executable")
+        );
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(summary()["differs_from_machine"], false);
+        assert_eq!(
+            kit_summary(&common, &root, Some(&"0".repeat(64)))["differs_from_machine"],
+            true,
+        );
+        fs::write(&binary, b"modified kit fixture").unwrap();
+        assert!(
+            summary()["error"]
+                .as_str()
+                .unwrap()
+                .contains("recorded digest")
+        );
+        assert!(summary()["differs_from_machine"].is_null());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn seal_record(mut record: Value) -> Value {
         let hash = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&record));
@@ -1063,7 +1201,11 @@ mod tests {
                 registry_bytes(ts.clone(), id, "relative", json!(true)),
                 "invalid absolute path",
             ),
-            (registry_bytes(ts, id, path, json!("true")), "invalid auto"),
+            (
+                registry_bytes(ts.clone(), id, path, json!("true")),
+                "invalid auto",
+            ),
+            (registry_bytes(ts, id, path, json!(false)), "invalid auto"),
         ] {
             let (message, code) = validate_global_control_bytes(bytes)
                 .err()

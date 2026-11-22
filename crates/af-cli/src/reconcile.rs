@@ -4805,7 +4805,14 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
         let env = af_install::state_root::Env::from_process();
         let sr = af_install::state_root::state_root(&env)
             .map_err(|e| (format!("state root: {e}"), 78))?;
-        let projects = crate::registry::active_projects(&sr)?;
+        let projects = match crate::registry::active_projects(&sr) {
+            Ok(projects) => projects,
+            Err((error, _)) if current.is_some() => {
+                all_pending.push(json!({"pending": ["global_control_ledger"], "error": error}));
+                Default::default()
+            }
+            Err(error) => return Err(error),
+        };
         let mut seen = BTreeSet::new();
 
         for proj in projects.values() {

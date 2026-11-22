@@ -201,10 +201,17 @@ def test_project_rebind_retries_after_add_record(tmp_path: Path):
 
     added = af_at(s1, ["project", "add"])
     assert added.returncode == 0, added.stderr
-    original = (s1 / "control.jsonl").read_bytes()
+    interrupted = af_at(s2, ["project", "add", "--rebind"], {"AF_TEST_FAULT": "project.rebind.removed:kill"})
+    assert interrupted.returncode == -signal.SIGKILL, interrupted.stdout + interrupted.stderr
+    assert _read_project_json(repo.common)["state_root"] == str(s1.resolve())
+    removed_bytes = (s1 / "control.jsonl").read_bytes()
+    removed_record = json.loads(removed_bytes.splitlines()[-1])
+    assert removed_record["type"] == "project.removed" and removed_record["payload"]["id"] == project_id
+    assert not (s2 / "control.jsonl").exists()
+
     interrupted = af_at(s2, ["project", "add", "--rebind"], {"AF_TEST_FAULT": "project.added:fail"})
     assert interrupted.returncode == 1, interrupted.stdout + interrupted.stderr
-    assert (s1 / "control.jsonl").read_bytes() == original
+    assert (s1 / "control.jsonl").read_bytes() == removed_bytes
     assert _read_project_json(repo.common)["state_root"] == str(s1.resolve())
     added_record = json.loads((s2 / "control.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert added_record["type"] == "project.added" and added_record["payload"]["id"] == project_id
@@ -215,8 +222,7 @@ def test_project_rebind_retries_after_add_record(tmp_path: Path):
     retried = af_at(s2, ["project", "add", "--rebind"])
     assert retried.returncode == 0, retried.stdout + retried.stderr
     assert _read_project_json(repo.common)["state_root"] == str(s2.resolve())
-    removed_record = json.loads((s1 / "control.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-    assert removed_record["type"] == "project.removed" and removed_record["payload"]["id"] == project_id
+    assert (s1 / "control.jsonl").read_bytes() == removed_bytes
     added_records = [json.loads(line) for line in (s2 / "control.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r for r in added_records if r["type"] == "project.added"] == [added_record]
 
@@ -224,6 +230,12 @@ def test_project_rebind_retries_after_add_record(tmp_path: Path):
     repo.path.rename(moved)
     refused = harness.run_af_env(["project", "add"], cwd=moved, state_root=s2, home=home, binary=af)
     assert refused.returncode == 2 and "project_moved" in refused.stderr, refused.stderr
+    interrupted = harness.run_af_env(
+        ["project", "add", "--rebind"], cwd=moved, state_root=s2, home=home, binary=af,
+        env={"AF_TEST_FAULT": "project.rebind.removed:kill"},
+    )
+    assert interrupted.returncode == -signal.SIGKILL, interrupted.stdout + interrupted.stderr
+    assert _read_project_json(moved / ".git")["id"] == project_id
     rebound = harness.run_af_env(["project", "add", "--rebind"], cwd=moved, state_root=s2, home=home, binary=af)
     assert rebound.returncode == 0, rebound.stderr
     new_id = _repo_id(moved / ".git")
@@ -232,6 +244,62 @@ def test_project_rebind_retries_after_add_record(tmp_path: Path):
     listing = harness.run_af_env(["project", "list"], cwd=home, state_root=s2, home=home, binary=af)
     assert listing.returncode == 0, listing.stderr
     assert [project["id"] for project in json.loads(listing.stdout)["projects"]] == [new_id]
+
+
+def test_project_remove_retries_after_removal_record(tmp_path: Path):
+    af = harness.seam_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home, install=False)
+    project_id = _repo_id(repo.common)
+    added = harness.run_af_env(["project", "add"], cwd=repo.path, state_root=state, home=home, binary=af)
+    assert added.returncode == 0, added.stderr
+
+    interrupted = harness.run_af_env(
+        ["project", "remove", project_id], cwd=home, state_root=state, home=home, binary=af,
+        env={"AF_TEST_FAULT": "project.removed:kill"},
+    )
+    assert interrupted.returncode == -signal.SIGKILL, interrupted.stdout + interrupted.stderr
+    ledger = state / "control.jsonl"
+    removed_bytes = ledger.read_bytes()
+    removed = json.loads(removed_bytes.splitlines()[-1])
+    assert removed["type"] == "project.removed" and removed["payload"]["id"] == project_id
+    assert _read_project_json(repo.common)["id"] == project_id
+    listed = harness.run_af_env(["project", "list"], cwd=home, state_root=state, home=home, binary=af)
+    assert listed.returncode == 0 and json.loads(listed.stdout)["projects"] == [], listed.stderr
+
+    retried = harness.run_af_env(
+        ["project", "remove", str(repo.path)], cwd=home, state_root=state, home=home, binary=af,
+    )
+    assert retried.returncode == 0, retried.stdout + retried.stderr
+    assert not (repo.common / "agent-flow" / "project.json").exists()
+    assert ledger.read_bytes() == removed_bytes
+
+
+def test_remove_checks_busy_after_interrupted_rebind(tmp_path: Path):
+    af = harness.seam_af_bin()
+    s1, s2 = tmp_path / "state1", tmp_path / "state2"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=s1, home=home)
+    run = harness.start_run(repo, env=_with_outer_disable())
+    assert run.run_id is not None
+    project_id = _repo_id(repo.common)
+    interrupted = harness.run_af_env(
+        ["project", "add", "--rebind"], cwd=repo.path, state_root=s2, home=home, binary=af,
+        env={"AF_TEST_FAULT": "project.rebind.removed:kill"},
+    )
+    assert interrupted.returncode == -signal.SIGKILL, interrupted.stdout + interrupted.stderr
+
+    removed = harness.run_af_env(
+        ["project", "remove", project_id], cwd=home, state_root=s1, home=home, binary=af,
+    )
+    assert removed.returncode == 2, removed.stdout + removed.stderr
+    assert "project_busy" in removed.stderr
+    assert _read_project_json(repo.common)["state_root"] == str(s1.resolve())
+    aborted = harness.run_af_env(
+        ["abort", "--run", run.run_id], cwd=repo.path, state_root=s1, home=home, binary=af,
+    )
+    assert aborted.returncode == 0, aborted.stdout + aborted.stderr
 
 
 def test_auto_register_on_first_start(tmp_path: Path):
@@ -243,7 +311,11 @@ def test_auto_register_on_first_start(tmp_path: Path):
     id1 = _repo_id(repo1.common)
     assert not (repo1.common / "agent-flow" / "project.json").exists()
 
-    harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home, env=_with_outer_disable())
+    run1 = harness.start_run(
+        repo1, composition="core-stage1", binary=af, state_root=state, home=home,
+        extra_args=("--no-approval",), env=_with_outer_disable({"AF_HUMAN_SURFACE": None}),
+    )
+    assert run1.run_id is not None
     assert (repo1.common / "agent-flow" / "project.json").exists()
     pj1 = _read_project_json(repo1.common)
     assert pj1["id"] == id1
@@ -253,10 +325,18 @@ def test_auto_register_on_first_start(tmp_path: Path):
     global_lines = [json.loads(line) for line in global_ctl.read_text(encoding="utf-8").splitlines() if line.strip()]
     added_record = next(r for r in global_lines if r.get("type") == "project.added" and r.get("payload", {}).get("id") == id1)
     assert added_record["payload"].get("auto") is True
+    assert added_record["payload"]["by"] == "ci"
 
     board1 = harness.run_af_env(["status", "--all", "--board"], cwd=home, state_root=state, home=home, binary=af)
     assert board1.returncode == 0, board1.stderr
-    assert any(p["id"] == id1 for p in json.loads(board1.stdout)["projects"])
+    registered = next(p for p in json.loads(board1.stdout)["projects"] if p["id"] == id1)
+    single = harness.run_af_env(["status", "--board"], cwd=repo1.path, state_root=state, home=home, binary=af)
+    assert single.returncode == 0, single.stderr
+    for board in (registered["board"], json.loads(single.stdout)):
+        card, = board["cards"]
+        assert card["key"] == f"run:{run1.run_id}"
+        assert card["origin"] is None and card["run"] == run1.run_id
+        assert card["card_state"] == board["runs"][0]["card_state"]
 
     list1 = harness.run_af_env(["project", "list"], cwd=home, state_root=state, home=home, binary=af)
     assert list1.returncode == 0
@@ -518,6 +598,35 @@ def test_reconcile_project_selection_and_current_unregistered_repo(tmp_path: Pat
     assert ended(repo1, run1_again) and ended(repo3, run3)
 
 
+def test_project_selectors_and_uninstall_respect_state_root_pin(tmp_path: Path):
+    af = harness.seam_af_bin()
+    s1, s2 = tmp_path / "state1", tmp_path / "state2"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / " repo ", binary=af, state_root=s1, home=home, install=False)
+    added = harness.run_af_env(["project", "add"], cwd=repo.path, state_root=s1, home=home, binary=af)
+    assert added.returncode == 0, added.stderr
+    project_id = _repo_id(repo.common)
+
+    for selector in (" repo ", str(repo.path), project_id):
+        cwd = repo.path if selector == project_id else tmp_path
+        reconciled = harness.run_af_env(
+            ["--project", selector, "reconcile", "--all"], cwd=cwd, state_root=s2, home=home, binary=af,
+        )
+        assert reconciled.returncode == 0, reconciled.stdout + reconciled.stderr
+
+    for args, cwd in (
+        (["uninstall"], repo.path),
+        (["uninstall", "--root", str(repo.path), "--purge-state", "--apply"], home),
+        (["--project", " repo ", "uninstall", "--purge-state", "--apply"], tmp_path),
+        (["--project", project_id, "uninstall", "--purge-state", "--apply"], repo.path),
+    ):
+        result = harness.run_af_env(args, cwd=cwd, state_root=s2, home=home, binary=af)
+        assert result.returncode == 78, result.stdout + result.stderr
+        assert "state_root_mismatch" in result.stderr
+        assert str(s1.resolve()) in result.stderr and str(s2.resolve()) in result.stderr
+    assert not (s2 / "archive").exists()
+
+
 def test_state_root_pin(tmp_path: Path):
     af = harness.seam_af_bin()
     s1 = tmp_path / "state1"
@@ -610,7 +719,7 @@ def test_state_root_pin(tmp_path: Path):
             assert all(not harness.p1a_members_dead([pid])[0] for pid in pids)
 
             res_abort_s2 = harness.run_af_env(
-                ["abort", "--request", req_pin],
+                ["--project", _repo_id(repo.common), "abort", "--request", req_pin],
                 cwd=repo.path,
                 state_root=s2,
                 home=home,
@@ -813,11 +922,25 @@ def test_watch_all_emits_for_each_repo(tmp_path: Path):
 
         repo3 = harness.new_repo(tmp_path / "repo3", binary=af, state_root=state, home=home)
         id3 = _repo_id(repo3.common)
+        interrupted = harness.run_af_env(
+            ["project", "add"], cwd=repo3.path, state_root=state, home=home, binary=harness.seam_af_bin(),
+            env={"AF_TEST_FAULT": "project.added:fail"},
+        )
+        assert interrupted.returncode == 1, interrupted.stdout + interrupted.stderr
+        assert not (repo3.common / "agent-flow" / "project.json").exists()
+        marker = harness.new_repo(tmp_path / "marker", binary=af, state_root=state, home=home, install=False)
+        marker_id = _repo_id(marker.common)
+        marker_added = harness.run_af_env(["project", "add"], cwd=marker.path, state_root=state, home=home, binary=af)
+        assert marker_added.returncode == 0, marker_added.stderr
+        read_until(lambda: any(e["project"] == marker_id and e.get("event") == "project.added" for e in events))
+        assert any(e["project"] == marker_id and e.get("event") == "project.added" for e in events), events
+        assert all(e["project"] != id3 for e in events), events
         added = harness.run_af_env(["project", "add"], cwd=repo3.path, state_root=state, home=home, binary=af)
         assert added.returncode == 0, added.stderr
+        assert json.loads(added.stdout)["added"] is False
         run3 = harness.start_run(repo3, composition="core-stage1", binary=af, state_root=state, home=home)
         read_until(lambda: saw_run(id3, run3.run_id))
-        assert any(e["project"] == id3 and e.get("event") == "project.added" for e in events), events
+        assert next(e for e in events if e["project"] == id3)["event"] == "project.added", events
         assert saw_run(id3, run3.run_id), f"missing project {id3} run in watch events: {events}"
     finally:
         proc.terminate()

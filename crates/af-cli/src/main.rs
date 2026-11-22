@@ -797,9 +797,13 @@ fn uninstall(args: &[String]) -> Outcome {
     };
     let cwd = cwd()?;
     let env = af_install::state_root::Env::from_process();
-    let outcome = un::uninstall(&opts, &cwd, &env, |common, run| {
-        RunDir::open(common, run)?.lock_timeout(std::time::Duration::from_secs(10))
-    });
+    let outcome = un::uninstall(
+        &opts,
+        &cwd,
+        &env,
+        |common| registry::check_state_root_pin(common, "uninstall", args).map(|_| ()),
+        |common, run| RunDir::open(common, run)?.lock_timeout(std::time::Duration::from_secs(10)),
+    );
     let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
     if outcome.code == 0 {
         Ok((outcome.stdout, 0))
@@ -1143,7 +1147,7 @@ fn main() -> ExitCode {
         } else {
             continue;
         };
-        if target.trim().is_empty() {
+        if target.is_empty() {
             return write_all("", "af: empty argument for --project\n", 2);
         }
         project_target = Some(target);

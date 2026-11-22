@@ -997,8 +997,7 @@ pub fn doctor_all() -> Outcome {
     let (sr, source) = af_install::state_root::state_root_and_source(&env)
         .map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = crate::registry::active_projects(&sr)?;
-    let machine = crate::control::self_info_json();
-    let machine_digest = machine["sha256"].as_str().filter(|s| !s.is_empty());
+    let machine_digest = crate::tools::machine_digest(&sr);
 
     let mut projects_json = Vec::new();
     for proj in projects.values() {
@@ -1029,7 +1028,7 @@ pub fn doctor_all() -> Outcome {
                 } else {
                     (None, false)
                 };
-                let kit = crate::registry::kit_summary(&common, &leader, machine_digest);
+                let kit = crate::registry::kit_summary(&common, &leader, machine_digest.as_deref());
                 (p_entries, pin_info.0, pin_info.1, kit)
             }
             Ok(None) => continue,

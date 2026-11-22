@@ -54,6 +54,8 @@ pub const FAULT_POINTS: &[&str] = &[
     "start.at_capacity",
     "reconcile.emptied",
     "project.added",
+    "project.rebind.removed",
+    "project.removed",
 ];
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).

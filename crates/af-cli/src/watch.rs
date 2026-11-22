@@ -38,6 +38,26 @@ pub struct WatchOpts {
 
 type Fail = (String, u8);
 
+struct WatchedTail {
+    record_count: usize,
+    hash: String,
+    size: usize,
+}
+
+impl WatchedTail {
+    fn check_extension(&self, records: &[Record], size: usize) -> Result<(), String> {
+        if records.len() < self.record_count || size < self.size {
+            return Err("ledger was truncated".to_owned());
+        }
+        if records[self.record_count - 1].hash != self.hash
+            || (records.len() == self.record_count && size != self.size)
+        {
+            return Err("previous ledger prefix changed".to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// The projection line of `records` (`seq`·`hash` = the ledger tail).
 pub fn projection(run: &str, records: &[Record]) -> Value {
     let decision = af_core::decide_read(&af_core::Read {
@@ -197,9 +217,17 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
         }
         Ok(())
     };
-    let mut seen_records = BTreeMap::new();
-    let mut global_seq =
-        crate::registry::read_global_control_validated(&sr)?.map_or(0, |ledger| ledger.last_seq);
+    let mut seen_records: BTreeMap<_, WatchedTail> = BTreeMap::new();
+    let mut awaiting_pin = BTreeMap::new();
+    let initial = crate::registry::read_global_control_validated(&sr)?;
+    let mut global_seq = initial.as_ref().map_or(0, |ledger| ledger.last_seq);
+    if let Some(ledger) = initial {
+        for (id, project) in ledger.projects {
+            if project.registered_common(&sr)?.is_none() {
+                awaiting_pin.insert(id, project.path);
+            }
+        }
+    }
 
     loop {
         let ledger = crate::registry::read_global_control_validated(&sr)?;
@@ -215,11 +243,16 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
                 .iter()
                 .filter(|change| change.seq > global_seq)
             {
-                emit_counted(&json!({
-                    "project": change.project.id,
-                    "event": change.event,
-                    "path": change.project.path,
-                }))?;
+                if change.event == "project.added" {
+                    awaiting_pin.insert(change.project.id.clone(), change.project.path.clone());
+                } else {
+                    awaiting_pin.remove(&change.project.id);
+                    emit_counted(&json!({
+                        "project": change.project.id,
+                        "event": change.event,
+                        "path": change.project.path,
+                    }))?;
+                }
             }
             global_seq = ledger.last_seq;
 
@@ -227,6 +260,13 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
                 let Some(common) = project.registered_common(&sr)? else {
                     continue;
                 };
+                if let Some(path) = awaiting_pin.remove(&project_id) {
+                    emit_counted(&json!({
+                        "project": project_id,
+                        "event": "project.added",
+                        "path": path,
+                    }))?;
+                }
                 let run_ids = runsel::directory_ids(&common)
                     .map_err(|e| (format!("status --watch project {project_id}: {e}"), 2))?;
                 for run_id in run_ids {
@@ -259,10 +299,28 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
                         }
                         return Err(damaged(format!("ledger does not read ({error:?})")));
                     }
-                    let last_seq = seen_records.get(&key).copied().unwrap_or(opts.after_seq);
                     let records = read.ledger.records;
-                    let tail_seq = records.last().map_or(0, |record| record.seq);
-                    if tail_seq <= last_seq {
+                    let previous = seen_records.get(&key);
+                    if let Some(previous) = previous {
+                        previous
+                            .check_extension(&records, bytes.len())
+                            .map_err(damaged)?;
+                    }
+                    let Some(tail) = records.last() else {
+                        return Err(damaged("ledger is empty".to_owned()));
+                    };
+                    let last_seq = previous.map_or(opts.after_seq, |previous| {
+                        opts.after_seq.max(records[previous.record_count - 1].seq)
+                    });
+                    seen_records.insert(
+                        key,
+                        WatchedTail {
+                            record_count: records.len(),
+                            hash: tail.hash.clone(),
+                            size: bytes.len(),
+                        },
+                    );
+                    if tail.seq <= last_seq {
                         continue;
                     }
                     if opts.events {
@@ -275,7 +333,6 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
                             }
                         }
                     }
-                    seen_records.insert(key, tail_seq);
                 }
             }
         }
@@ -294,6 +351,42 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_valid_shorter_run_ledger_is_still_a_truncation() {
+        let bytes = include_bytes!(
+            "../../../tests/fixtures/harness/known_gap_supervisor_crash.ledger.jsonl"
+        );
+        let run = "01a1dcbe-1912-7b48-862d-19996bdc1a78";
+        let read = af_core::read(bytes, run);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        let records = read.ledger.records;
+        let tail = WatchedTail {
+            record_count: records.len(),
+            hash: records.last().unwrap().hash.clone(),
+            size: bytes.len(),
+        };
+        assert!(tail.check_extension(&records, bytes.len()).is_ok());
+        let size = bytes[..bytes.len() - 1]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .unwrap()
+            + 1;
+        let shortened = af_core::read(&bytes[..size], run);
+        assert!(shortened.error.is_none(), "{:?}", shortened.error);
+        assert_eq!(
+            tail.check_extension(&shortened.ledger.records, size)
+                .unwrap_err(),
+            "ledger was truncated"
+        );
+
+        let mut rewritten = records;
+        rewritten.last_mut().unwrap().hash = af_core::ledger::GENESIS.to_owned();
+        assert_eq!(
+            tail.check_extension(&rewritten, bytes.len()).unwrap_err(),
+            "previous ledger prefix changed"
+        );
+    }
 
     #[test]
     fn watch_options_parse_only_with_watch_and_inside_their_bounds() {

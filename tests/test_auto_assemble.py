@@ -207,6 +207,30 @@ def test_the_spec_exemption_is_one_lexical_path_and_nothing_else(af_bin: Path, t
     _no_residue(rp, before)
 
 
+def test_committed_c0_spec_uses_lexical_path_in_step_zero_and_plan(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    _agent_writes_spec(rp)
+    sh.commit_all(rp, "the confirmed spec")
+    assert not (rp.leader / "x").exists()
+    result = sh.af(rp, "start", "--flow", "bugfix@1", "--reason", REASON, "--spec", "./x/../" + SPEC_PATH)
+    assert result.returncode == 0, result.stdout + result.stderr
+    baselined = sh.one(rp, sh.report(result)["run"], "spec.baselined")
+    assert [item["spec_id"] for item in baselined["items"]] == ["S1", "S2"], baselined
+    assert "leader_dirty_exempt" not in baselined
+
+
+def test_step_zero_rejects_a_symlink_at_the_fixed_c0_path(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path, files={**PY, "docs/real.md": sh.SPEC})
+    spec = rp.leader / SPEC_PATH
+    spec.parent.mkdir(exist_ok=True)
+    spec.symlink_to("../docs/real.md")
+    before = sh.residue(rp)
+    result = sh.af(rp, "start", "--flow", "bugfix@1", "--reason", REASON, "--spec", SPEC_PATH)
+    _refusal(result, "spec_invalid")
+    _no_residue(rp, before)
+    _assert_unregistered(rp)
+
+
 def test_flow_is_checked_like_a_route_file(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 제안 auto-assemble §3(`--flow`는 `--composition` + 메모리 route와 같은 경로): `--flow`는 `--composition`·`--route`와
     함께 쓸 수 없고(rc 2 사용법 오류), `--reason` 없이도 쓸 수 없고 그 반대도 같다(잔류 0). `reason`이 512 B를 넘으면 `route_invalid`,

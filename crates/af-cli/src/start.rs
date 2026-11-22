@@ -550,7 +550,7 @@ struct Ctx {
     record: KitRecord,
     ctl: Ctl,
     principal: Principal,
-    registration_confirmed: bool,
+    registration: crate::registry::StartRegistration,
 }
 
 fn context(opts: &Options) -> R<Ctx> {
@@ -623,7 +623,7 @@ fn context(opts: &Options) -> R<Ctx> {
         record,
         ctl,
         principal,
-        registration_confirmed: false,
+        registration: crate::registry::StartRegistration::default(),
     })
 }
 
@@ -3756,12 +3756,7 @@ fn plan(
             // path was never resolved a second time).
             let (path, bytes) = match exempt_spec.take() {
                 Some(bytes) => (ctx.leader.join(C0_SPEC), bytes),
-                None => {
-                    let path = ctx.cwd.join(path);
-                    let bytes = fs::read(&path)
-                        .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-                    (path, bytes)
-                }
+                None => read_step0_spec(&ctx.leader, &ctx.cwd, path, opts.allow_dirty)?,
             };
             let text = String::from_utf8(bytes.clone())
                 .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
@@ -4771,7 +4766,7 @@ fn registration_refusal((message, rc): (String, u8)) -> Refusal {
 }
 
 fn verify_registration(ctx: &Ctx) -> R<()> {
-    crate::registry::verify_start_registration(&ctx.common, ctx.registration_confirmed)
+    crate::registry::verify_start_registration(&ctx.common, ctx.registration)
         .map_err(registration_refusal)
 }
 
@@ -4788,15 +4783,17 @@ fn read_step0_spec(
     spec_arg: &str,
     allow_dirty: bool,
 ) -> R<(PathBuf, Vec<u8>)> {
-    if !allow_dirty
-        && is_lexical_c0_spec(leader, cwd, spec_arg)
-        && let Ok(bytes) = read_nofollow_limited(leader, C0_SPEC, None)
-    {
-        return Ok((leader.join(C0_SPEC), bytes));
-    }
-    let path = cwd.join(spec_arg);
-    let bytes =
-        fs::read(&path).map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+    let (path, bytes) = if !allow_dirty && is_lexical_c0_spec(leader, cwd, spec_arg) {
+        (
+            leader.join(C0_SPEC),
+            read_nofollow_limited(leader, C0_SPEC, None),
+        )
+    } else {
+        let path = cwd.join(spec_arg);
+        let bytes = fs::read(&path);
+        (path, bytes)
+    };
+    let bytes = bytes.map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
     Ok((path, bytes))
 }
 
@@ -5679,8 +5676,8 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 message: format!("scope check failed: {e}"),
                 extra: Map::new(),
             })?;
-        ctx.registration_confirmed =
-            crate::registry::auto_register(&ctx.common).map_err(registration_refusal)?;
+        ctx.registration = crate::registry::auto_register(&ctx.common, ctx.principal)
+            .map_err(registration_refusal)?;
         // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
         crate::reconcile::sweep_repo_until_with_request(
             &ctx.leader,

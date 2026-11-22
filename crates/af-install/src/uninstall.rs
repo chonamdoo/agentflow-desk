@@ -461,19 +461,31 @@ pub fn uninstall<G>(
     opts: &Options,
     cwd: &Path,
     env: &state_root::Env,
+    check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
     lock: impl Fn(&Path, &str) -> io::Result<G>,
 ) -> Outcome {
     let mut out = Outcome::default();
     let home = state_root::home(env);
-    let (leader, common) = match target::resolve(opts.root.as_deref(), cwd, home.as_deref().ok()) {
-        Ok(target::Target::Leader { leader, common }) => (leader, common),
-        Ok(target::Target::Linked { leader, .. }) => {
+    let target = match target::resolve(opts.root.as_deref(), cwd, home.as_deref().ok()) {
+        Ok(target) => target,
+        Err(e) => return out.refuse(e),
+    };
+    let common = match &target {
+        target::Target::Leader { common, .. } | target::Target::Linked { common, .. } => common,
+    };
+    if let Err((message, code)) = check_state_root(common) {
+        out.stderr = format!("af: {message}\n");
+        out.code = code;
+        return out;
+    }
+    let (leader, common) = match target {
+        target::Target::Leader { leader, common } => (leader, common),
+        target::Target::Linked { leader, .. } => {
             return out.refuse(format!(
                 "uninstall from the leader checkout: {} — nothing was written",
                 leader.display()
             ));
         }
-        Err(e) => return out.refuse(e),
     };
     let layout = Layout::new(&leader, &common);
     if std::fs::symlink_metadata(layout.agent_flow()).is_ok_and(|m| !m.is_dir()) {
@@ -1524,7 +1536,7 @@ mod tests {
             apply: purge,
         };
         let _serial = serial();
-        uninstall(&opts, leader, &env(leader), |_, _| Ok(()))
+        uninstall(&opts, leader, &env(leader), |_| Ok(()), |_, _| Ok(()))
     }
 
     /// A sealed ledger ending in `run.aborted` (`ws` recorded when given).

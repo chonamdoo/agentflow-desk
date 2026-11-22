@@ -721,7 +721,7 @@ fn run_cleanup_ro(
                 pending.push("stale_files".to_owned());
             }
         }
-        "live" => {
+        "live" | "held" => {
             // CONTRACTS.md §6.1 `live`: thaw unrecorded freeze; flag dead-owner leaves and leftover
             // dead-aux verify/receipt residue (#167 M5, #189 #8, #9).
             if scope_view.frozen {
@@ -927,7 +927,8 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         opts.select.run.clone()
     };
 
-    let body = build_board_for_repo(&common, &leader, selected_run, None)?;
+    let self_info = control::self_info_json();
+    let body = build_board_for_repo(&common, &leader, selected_run, &self_info)?;
     Ok((crate::line(&body), 0))
 }
 
@@ -937,7 +938,6 @@ pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = crate::registry::active_projects(&sr)?;
     let self_info = control::self_info_json();
-    let machine_digest = self_info["sha256"].as_str().filter(|s| !s.is_empty());
 
     let mut projects_json = Vec::new();
     for proj in projects.values() {
@@ -945,7 +945,7 @@ pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
             Ok(Some(common)) => {
                 let leader =
                     af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
-                match build_board_for_repo(&common, &leader, None, machine_digest) {
+                match build_board_for_repo(&common, &leader, None, &self_info) {
                     Ok(inner_board) => {
                         projects_json.push(json!({
                             "id": proj.id,
@@ -991,7 +991,7 @@ pub fn build_board_for_repo(
     common: &std::path::Path,
     leader: &std::path::Path,
     selected_run: Option<String>,
-    machine_digest: Option<&str>,
+    self_info: &Value,
 ) -> Result<Value, (String, u8)> {
     let ctl_state = match control::read(common) {
         Ok(s) => s.unwrap_or_default(),
@@ -1014,6 +1014,7 @@ pub fn build_board_for_repo(
     // never drops or misclassifies sibling runs.
     let mut runs_json = Vec::new();
     let mut run_card_states: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut standalone_cards = Vec::new();
 
     for run_id in &all_run_ids {
         let Some(run_dir) = run_dir_is_real_dir(common, run_id) else {
@@ -1072,6 +1073,19 @@ pub fn build_board_for_repo(
             has_active_leaf_members: scope_view.has_members,
         });
         run_card_states.insert(run_id.clone(), state);
+
+        if analysis.has_genesis && analysis.origin.is_none() {
+            standalone_cards.push(json!({
+                "key": format!("run:{run_id}"),
+                "origin": null,
+                "title": req_meta.map(|req| &req.title),
+                "provider": req_meta.map(|req| &req.provider),
+                "request_id": analysis.request_id,
+                "run": run_id,
+                "card_state": state,
+                "host": null,
+            }));
+        }
 
         if selected_run.as_deref().is_none_or(|t| t == run_id) {
             let leaves_json: Vec<Value> = scope_view
@@ -1188,10 +1202,12 @@ pub fn build_board_for_repo(
             }),
         );
     }
-    let cards: Vec<Value> = cards_by_origin.into_values().collect();
+    let cards: Vec<Value> = cards_by_origin
+        .into_values()
+        .chain(standalone_cards)
+        .collect();
     let prs = build_prs_view(&ctl_state);
     let scope_top = template_scope_ro();
-    let self_info = control::self_info_json();
     let hold_val = ctl_state.hold.map(
         |hold| json!({"gen": hold.generation, "mode": hold.mode, "scope": "repo", "drained": true}),
     );
@@ -1214,12 +1230,8 @@ pub fn build_board_for_repo(
         "registered": is_registered,
         "state_root": remembered_sr,
     });
-    let locked_machine_digest = crate::tools::machine_digest(Path::new(&remembered_sr));
-    let kit = crate::registry::kit_summary(
-        common,
-        leader,
-        machine_digest.or(locked_machine_digest.as_deref()),
-    );
+    let machine_digest = crate::tools::machine_digest(Path::new(&remembered_sr));
+    let kit = crate::registry::kit_summary(common, leader, machine_digest.as_deref());
 
     let body = json!({
         "schema": BOARD_SCHEMA,
@@ -1241,6 +1253,34 @@ pub fn build_board_for_repo(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_runs_keep_reporting_verify_cleanup() {
+        let leader = std::env::temp_dir().join(format!("af-board-held-{}", std::process::id()));
+        let common = leader.join(".git");
+        let run = "01a1dcbe-1912-7b48-862d-19996bdc1a78";
+        let dir = common.join("agent-flow").join("runs").join(run);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("verify.cleanup.pending"), []).unwrap();
+        let mut analysis = analyze_run_records(&dir, true, Some(&[]), None, None);
+        analysis.desired = "held";
+        let scope = inspect_run_scope_ro(&common, &dir, run);
+        let (pending, _) = run_cleanup_ro(
+            &leader,
+            &common,
+            run,
+            &analysis,
+            &scope,
+            None,
+            false,
+            Duration::from_millis(1),
+        );
+        assert!(
+            pending.iter().any(|item| item == "verify_dir"),
+            "{pending:?}"
+        );
+        fs::remove_dir_all(leader).unwrap();
+    }
 
     fn base_live() -> CardStateInput {
         CardStateInput {

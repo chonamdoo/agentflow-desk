@@ -118,6 +118,8 @@ pub fn is_uuidv7(id: &str) -> bool {
 }
 
 pub(crate) fn directory_ids(common: &Path) -> io::Result<Vec<String>> {
+    use rustix::fs::{Dir, Mode, OFlags, open, openat};
+
     let runtime = common.join("agent-flow");
     if let Some(replaced) = af_install::active::replaced_runtime(&runtime) {
         return Err(io::Error::other(format!(
@@ -129,17 +131,22 @@ pub(crate) fn directory_ids(common: &Path) -> io::Result<Vec<String>> {
     let read_error = |err: io::Error| {
         io::Error::new(err.kind(), format!("cannot read {}: {err}", runs.display()))
     };
-    let entries = match std::fs::read_dir(&runs) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(read_error(e)),
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = match open(&runtime, flags, Mode::empty())
+        .and_then(|runtime| openat(&runtime, "runs", flags, Mode::empty()))
+    {
+        Ok(dir) => dir,
+        Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(read_error(e.into())),
     };
+    let entries = Dir::read_from(&dir).map_err(|e| read_error(e.into()))?;
     let mut ids = Vec::new();
     for entry in entries {
-        if let Ok(name) = entry.map_err(read_error)?.file_name().into_string()
-            && is_uuidv7(&name)
+        let entry = entry.map_err(|e| read_error(e.into()))?;
+        if let Ok(name) = entry.file_name().to_str()
+            && is_uuidv7(name)
         {
-            ids.push(name);
+            ids.push(name.to_owned());
         }
     }
     ids.sort_unstable();
