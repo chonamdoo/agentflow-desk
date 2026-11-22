@@ -30,7 +30,7 @@ import type { RunnerCore } from "./commands";
 import { connectionHandlers, type ServerConnection } from "./connection";
 import { DeltaBatcher, type DeltaBatcherOptions } from "./delta-batcher";
 import { Journal } from "./journal";
-import { assertSingleInstance, readLock, removeOwnLock } from "./lock";
+import { assertSingleInstance, readLock, releaseLockClaim, removeOwnLock } from "./lock";
 import { LinkMcpUpstream } from "./mcp/link-upstream";
 import { HttpMcpUpstream, handleMcpRequest, type McpUpstream } from "./mcp/proxy";
 import { ProcessSupervisor } from "./process/supervisor";
@@ -140,274 +140,293 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     s.once("error", reject);
   });
   const port = (server.address() as AddressInfo).port;
+  let token: string | undefined;
 
-  const stateFile = join(dir, "state.json");
-  let runnerId: string;
   try {
-    const raw = JSON.parse(readFileSync(stateFile, "utf8")) as { runnerId?: string };
-    runnerId = typeof raw.runnerId === "string" ? raw.runnerId : randomUUID();
-  } catch {
-    runnerId = randomUUID();
-  }
+    const stateFile = join(dir, "state.json");
+    let runnerId: string;
+    try {
+      const raw = JSON.parse(readFileSync(stateFile, "utf8")) as { runnerId?: string };
+      runnerId = typeof raw.runnerId === "string" ? raw.runnerId : randomUUID();
+    } catch {
+      runnerId = randomUUID();
+    }
 
-  let superseded = false;
-  const token = randomBytes(32).toString("hex");
-  const startedAt = new Date().toISOString();
-  const lock: RunnerLock = {
-    pid: process.pid,
-    port,
-    token,
-    version,
-    protocolVersion: RUNNER_PROTOCOL_VERSION,
-    runnerId,
-    startedAt,
-    providers: opts.adapters?.map((a) => a.id) ?? [],
-  };
-  const tmp = `${lockFile}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmp, lockFile);
-
-  const journal = new Journal(dir, {
-    runnerId,
-    persistMs: opts.journalPersistMs,
-    isLockHeld: () => {
-      if (superseded) return false;
-      const current = readLock(lockFile);
-      return Boolean(current && current.token === token && current.pid === process.pid);
-    },
-  });
-  // Claude Code support is installed on demand into `<home>/deps` in the published package.
-  configureClaudeSdk({
-    depsDir: join(opts.home, "deps"),
-    onProgress: (line) => log(`claude sdk: ${line}`),
-  });
-  const registry = new ProviderRegistry(opts.adapters ?? []);
-  if (opts.enableFakeProvider && !registry.get("fake"))
-    registry.register(new FakeProvider({ delayMs: 15 }));
-  if (opts.openCodeExecutable && !registry.get("opencode")) {
-    const executable = openCodeCommand(opts.openCodeExecutable);
-    if (executable) registry.register(new OpenCodeAdapter({ executable }));
-    else log(`opencode: ${opts.openCodeExecutable} not found; looking for it on PATH`);
-  }
-  if (opts.builtinProviders) {
-    for (const adapter of builtinProviders())
-      if (!registry.get(adapter.id)) registry.register(adapter);
-  }
-  opts.replayFixtures?.forEach((file, i) => {
-    registry.register(
-      new ReplayProvider(loadFixture(file), { id: i === 0 ? "replay" : `replay-${i}` }),
-    );
-  });
-
-  const updatedProviders = registry.list().map((a) => a.id);
-  if (updatedProviders.length > lock.providers.length) {
-    lock.providers = updatedProviders;
+    let superseded = false;
+    token = randomBytes(32).toString("hex");
+    const startedAt = new Date().toISOString();
+    const lock: RunnerLock = {
+      pid: process.pid,
+      port,
+      token,
+      version,
+      protocolVersion: RUNNER_PROTOCOL_VERSION,
+      runnerId,
+      startedAt,
+      providers: opts.adapters?.map((a) => a.id) ?? [],
+    };
+    const tmp = `${lockFile}.${process.pid}.tmp`;
     writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, lockFile);
-  }
+    releaseLockClaim(lockFile);
 
-  const connections = new Set<ServerConnection>();
-  let attached: ServerConnection | undefined;
-  let draining = false;
-  let drainExit: Promise<void> | undefined;
-  let closing: Promise<void> | undefined;
-  let mcpUpstream: McpUpstream | undefined = opts.mcpUpstreamUrl
-    ? new HttpMcpUpstream(opts.mcpUpstreamUrl)
-    : undefined;
-  // MCP over the server connection, for a runner that can't reach the server's loopback (§11).
-  const mcpLink = new LinkMcpUpstream({ channel: () => attached });
-
-  let stopped = false;
-  const journalEvent = (event: RunnerEvent) => {
-    if (stopped || superseded) return; // late callbacks after close (killed processes)
-    try {
-      const msg = journal.append(event);
-      attached?.deliver(msg);
-    } catch {}
-  };
-  // Every durable event goes through the batcher: streamed deltas wait briefly to be merged,
-  // and any other event journals the batches it follows first, so order is kept.
-  const deltas = new DeltaBatcher(journalEvent, opts.deltaBatching);
-  const emit = (event: RunnerEvent) => {
-    if (!stopped) deltas.push(event);
-  };
-  const stream = (data: RunnerStream) => {
-    attached?.deliver({ type: "stream", ts: new Date().toISOString(), stream: data });
-  };
-  // Model lists change after the handshake (discovery, sessions): keep the server current.
-  const stopProviderUpdates = registry.onChange(() => {
-    if (!stopped) attached?.deliver({ type: "providers", providers: registry.info() });
-  });
-  const supervisor = new ProcessSupervisor();
-  const host = new SessionHost(registry, emit, { log });
-  const terminals = new TerminalHost({
-    supervisor,
-    emit,
-    stream,
-    isAfWorktree: (cwd) => host.isAfWorktree(cwd),
-    isAfSession: (id) => host.isAfSession(id),
-  });
-  // Chromium launches lazily on the first `browser.*` command (§12.2).
-  const browserManager =
-    opts.browser ?? new BrowserManager({ stream, log, isAfSession: (id) => host.isAfSession(id) });
-  const browser = createBrowserCommandHandlers({ manager: browserManager });
-  const files = new WorkspaceFsHost(opts.home);
-  const finish = () => void close().then(() => opts.onShutdown?.());
-
-  const core: RunnerCore = {
-    home: opts.home,
-    backend: opts.backend ?? "local",
-    version,
-    journal,
-    host,
-    terminals,
-    supervisor,
-    registry,
-    browser,
-    files,
-    checks: new CheckRunner(supervisor),
-    startedAt,
-    emit,
-    log,
-    isDraining: () => draining,
-    drain: ({ reason, timeoutMs, exitWhenDrained }) => {
-      if (!draining) {
-        draining = true;
-        log(`draining: ${reason}`);
-        emit({ kind: "runner.draining", reason });
-      }
-      if (exitWhenDrained && !drainExit) {
-        drainExit = host.drain(timeoutMs ?? DEFAULT_DRAIN_TIMEOUT).then(finish);
-      }
-    },
-    configureMcp: ({ url, link }) => {
-      mcpUpstream = link ? mcpLink : url ? new HttpMcpUpstream(url) : undefined;
-      return mcpUpstream ? `http://127.0.0.1:${port}/mcp` : null;
-    },
-    mcpResponse: (from, frame) => mcpLink.receive(from, frame),
-    shutdown: () => {
-      setTimeout(finish, 50);
-    },
-  };
-
-  app = new Hono();
-  app.use("*", async (c, next) => {
-    if (!LOOPBACK.test(c.req.header("host") ?? "")) return c.text("Forbidden host", 403);
-    // Only the server and agents' MCP clients call the runner; a browser page never may.
-    if (c.req.header("origin") !== undefined) return c.text("Forbidden origin", 403);
-    return next();
-  });
-  // Agents authenticate with their session-scoped token, validated by the server.
-  app.all("/mcp", (c) => handleMcpRequest(c.req.raw, mcpUpstream));
-  app.use("*", async (c, next) => {
-    const auth = c.req.header("authorization") ?? "";
-    const given = Buffer.from(auth.replace(/^Bearer\s+/i, ""));
-    const expected = Buffer.from(token);
-    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
-      return c.text("Unauthorized", 401);
+    const journal = new Journal(dir, {
+      runnerId,
+      persistMs: opts.journalPersistMs,
+      isLockHeld: () => {
+        if (superseded) return false;
+        const current = readLock(lockFile);
+        return Boolean(current && current.token === token && current.pid === process.pid);
+      },
+    });
+    // Claude Code support is installed on demand into `<home>/deps` in the published package.
+    configureClaudeSdk({
+      depsDir: join(opts.home, "deps"),
+      onProgress: (line) => log(`claude sdk: ${line}`),
+    });
+    const registry = new ProviderRegistry(opts.adapters ?? []);
+    if (opts.enableFakeProvider && !registry.get("fake"))
+      registry.register(new FakeProvider({ delayMs: 15 }));
+    if (opts.openCodeExecutable && !registry.get("opencode")) {
+      const executable = openCodeCommand(opts.openCodeExecutable);
+      if (executable) registry.register(new OpenCodeAdapter({ executable }));
+      else log(`opencode: ${opts.openCodeExecutable} not found; looking for it on PATH`);
     }
-    return next();
-  });
-  app.get("/health", (c) => c.json({ ok: true, version, runnerId: journal.runnerId }));
-  app.get(
-    "/runner",
-    upgradeWebSocket(() =>
-      connectionHandlers(
-        core,
-        (conn) => connections.add(conn),
-        (conn) => {
-          connections.delete(conn);
-          if (attached === conn) attached = undefined;
-          // Agents' MCP requests that went out on it get no answer now: fail them.
-          mcpLink.closed(conn);
-        },
-        (conn) => {
-          // A newer server connection replaces the previous one.
-          if (attached && attached !== conn) attached.close("replaced by a new connection");
-          attached = conn;
-          log("server attached");
-          // The runner outlives app restarts, and a model release changes a provider's list
-          // without any local change: a (re)starting app gets a fresh list unless it is recent.
-          void registry.refreshModels(undefined, { maxAgeMs: MODEL_LIST_MAX_AGE_MS });
-        },
-      ),
-    ),
-  );
+    if (opts.builtinProviders) {
+      for (const adapter of builtinProviders())
+        if (!registry.get(adapter.id)) registry.register(adapter);
+    }
+    opts.replayFixtures?.forEach((file, i) => {
+      registry.register(
+        new ReplayProvider(loadFixture(file), { id: i === 0 ? "replay" : `replay-${i}` }),
+      );
+    });
 
-  log(`runner ${journal.runnerId} listening on 127.0.0.1:${port}`);
-  // Ask providers for their models now, so pickers are right before the first session.
-  // Spawns provider CLIs, so it runs in the background; it never throws.
-  void registry.refreshModels();
-  // Finish deleting worktrees a previous run moved to the trash; it never throws.
-  void emptyTrash(opts.home, { log });
+    const updatedProviders = registry.list().map((a) => a.id);
+    if (updatedProviders.length > lock.providers.length && !superseded) {
+      const current = readLock(lockFile);
+      if (current && current.token === token && current.pid === process.pid) {
+        lock.providers = updatedProviders;
+        writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
+        renameSync(tmp, lockFile);
+      }
+    }
 
-  const removeLock = () => removeOwnLock(lockFile, token);
-  process.once("exit", removeLock);
-  const lockWatch = setInterval(() => {
-    const current = readLock(lockFile);
-    if (!current || current.token === token || closing) return;
-    log(`runner pid ${current.pid} took over this home; shutting down`);
-    superseded = true;
-    journal.disable();
-    for (const conn of connections) conn.close("superseded", 4001);
-    stopped = true;
-    finish();
-  }, opts.lockCheckMs ?? LOCK_CHECK_MS);
-  lockWatch.unref();
+    const connections = new Set<ServerConnection>();
+    let attached: ServerConnection | undefined;
+    let draining = false;
+    let drainExit: Promise<void> | undefined;
+    let closing: Promise<void> | undefined;
+    let mcpUpstream: McpUpstream | undefined = opts.mcpUpstreamUrl
+      ? new HttpMcpUpstream(opts.mcpUpstreamUrl)
+      : undefined;
+    // MCP over the server connection, for a runner that can't reach the server's loopback (§11).
+    const mcpLink = new LinkMcpUpstream({ channel: () => attached });
 
-  async function close(): Promise<void> {
-    closing ??= (async () => {
-      // Stop advertising first so a new server spawns a fresh runner instead of reconnecting.
-      clearInterval(lockWatch);
-      stopProviderUpdates();
-      const graceful = (async () => {
-        files.closeAll();
-        await Promise.allSettled([
-          host.closeAll(),
-          terminals.closeAll(),
-          browserManager.shutdown().catch((error: unknown) => log(`browser: ${String(error)}`)),
-        ]);
-      })();
-      const graceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS;
-      let timer: NodeJS.Timeout | undefined;
-      const late = await Promise.race([
-        graceful.then(
-          () => false,
-          (error: unknown) => {
-            log(`closing sessions: ${String(error)}`);
-            return false;
+    let stopped = false;
+    const journalEvent = (event: RunnerEvent) => {
+      if (stopped || superseded) return; // late callbacks after close (killed processes)
+      try {
+        const msg = journal.append(event);
+        attached?.deliver(msg);
+      } catch (error) {
+        if (superseded || stopped) return;
+        throw error;
+      }
+    };
+    // Every durable event goes through the batcher: streamed deltas wait briefly to be merged,
+    // and any other event journals the batches it follows first, so order is kept.
+    const deltas = new DeltaBatcher(journalEvent, opts.deltaBatching);
+    const emit = (event: RunnerEvent) => {
+      if (!stopped) deltas.push(event);
+    };
+    const stream = (data: RunnerStream) => {
+      attached?.deliver({ type: "stream", ts: new Date().toISOString(), stream: data });
+    };
+    // Model lists change after the handshake (discovery, sessions): keep the server current.
+    const stopProviderUpdates = registry.onChange(() => {
+      if (!stopped) attached?.deliver({ type: "providers", providers: registry.info() });
+    });
+    const supervisor = new ProcessSupervisor();
+    const host = new SessionHost(registry, emit, { log });
+    const terminals = new TerminalHost({
+      supervisor,
+      emit,
+      stream,
+      isAfWorktree: (cwd) => host.isAfWorktree(cwd),
+      isAfSession: (id) => host.isAfSession(id),
+    });
+    // Chromium launches lazily on the first `browser.*` command (§12.2).
+    const browserManager =
+      opts.browser ??
+      new BrowserManager({ stream, log, isAfSession: (id) => host.isAfSession(id) });
+    const browser = createBrowserCommandHandlers({ manager: browserManager });
+    const files = new WorkspaceFsHost(opts.home);
+    const finish = () => void close().then(() => opts.onShutdown?.());
+
+    const core: RunnerCore = {
+      home: opts.home,
+      backend: opts.backend ?? "local",
+      version,
+      journal,
+      host,
+      terminals,
+      supervisor,
+      registry,
+      browser,
+      files,
+      checks: new CheckRunner(supervisor),
+      startedAt,
+      emit,
+      log,
+      isDraining: () => draining,
+      drain: ({ reason, timeoutMs, exitWhenDrained }) => {
+        if (!draining) {
+          draining = true;
+          log(`draining: ${reason}`);
+          emit({ kind: "runner.draining", reason });
+        }
+        if (exitWhenDrained && !drainExit) {
+          drainExit = host.drain(timeoutMs ?? DEFAULT_DRAIN_TIMEOUT).then(finish);
+        }
+      },
+      configureMcp: ({ url, link }) => {
+        mcpUpstream = link ? mcpLink : url ? new HttpMcpUpstream(url) : undefined;
+        return mcpUpstream ? `http://127.0.0.1:${port}/mcp` : null;
+      },
+      mcpResponse: (from, frame) => mcpLink.receive(from, frame),
+      shutdown: () => {
+        setTimeout(finish, 50);
+      },
+    };
+
+    app = new Hono();
+    app.use("*", async (c, next) => {
+      if (!LOOPBACK.test(c.req.header("host") ?? "")) return c.text("Forbidden host", 403);
+      // Only the server and agents' MCP clients call the runner; a browser page never may.
+      if (c.req.header("origin") !== undefined) return c.text("Forbidden origin", 403);
+      return next();
+    });
+    // Agents authenticate with their session-scoped token, validated by the server.
+    app.all("/mcp", (c) => handleMcpRequest(c.req.raw, mcpUpstream));
+    app.use("*", async (c, next) => {
+      const auth = c.req.header("authorization") ?? "";
+      const given = Buffer.from(auth.replace(/^Bearer\s+/i, ""));
+      const expected = Buffer.from(token ?? "");
+      if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+        return c.text("Unauthorized", 401);
+      }
+      return next();
+    });
+    app.get("/health", (c) => c.json({ ok: true, version, runnerId: journal.runnerId }));
+    app.get(
+      "/runner",
+      upgradeWebSocket(() =>
+        connectionHandlers(
+          core,
+          (conn) => connections.add(conn),
+          (conn) => {
+            connections.delete(conn);
+            if (attached === conn) attached = undefined;
+            // Agents' MCP requests that went out on it get no answer now: fail them.
+            mcpLink.closed(conn);
+          },
+          (conn) => {
+            // A newer server connection replaces the previous one.
+            if (attached && attached !== conn) attached.close("replaced by a new connection");
+            attached = conn;
+            log("server attached");
+            // The runner outlives app restarts, and a model release changes a provider's list
+            // without any local change: a (re)starting app gets a fresh list unless it is recent.
+            void registry.refreshModels(undefined, { maxAgeMs: MODEL_LIST_MAX_AGE_MS });
           },
         ),
-        new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(true), graceMs);
-        }),
-      ]);
-      clearTimeout(timer);
-      if (late) {
-        log(`sessions did not close within ${graceMs} ms; ending their processes`);
-        files.closeAll();
-      }
-      await supervisor.killAll(opts.sweepDescendants ?? false);
-      for (const conn of connections) conn.close("runner stopping");
-      wss.close();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        if ("closeAllConnections" in server) server.closeAllConnections();
-      });
-      deltas.flush();
-      stopped = true;
-      try {
-        if (!superseded) journal.close();
-        else journal.disable();
-      } catch (error) {
-        log(`journal: ${String(error)}`);
-      }
-      if (!superseded) removeLock();
-      process.off("exit", removeLock);
-      log("runner stopped");
-    })();
-    return closing;
-  }
+      ),
+    );
 
-  return { port, token, lockFile, mcpUrl: `http://127.0.0.1:${port}/mcp`, close, journal };
+    log(`runner ${journal.runnerId} listening on 127.0.0.1:${port}`);
+    // Ask providers for their models now, so pickers are right before the first session.
+    // Spawns provider CLIs, so it runs in the background; it never throws.
+    void registry.refreshModels();
+    // Finish deleting worktrees a previous run moved to the trash; it never throws.
+    void emptyTrash(opts.home, { log });
+
+    const removeLock = () => removeOwnLock(lockFile, token);
+    process.once("exit", removeLock);
+    const lockWatch = setInterval(() => {
+      const current = readLock(lockFile);
+      if (!current || current.token === token || closing) return;
+      log(`runner pid ${current.pid} took over this home; shutting down`);
+      superseded = true;
+      journal.disable();
+      for (const conn of connections) conn.close("superseded", 4001);
+      stopped = true;
+      finish();
+    }, opts.lockCheckMs ?? LOCK_CHECK_MS);
+    lockWatch.unref();
+
+    async function close(): Promise<void> {
+      closing ??= (async () => {
+        // Stop advertising first so a new server spawns a fresh runner instead of reconnecting.
+        clearInterval(lockWatch);
+        stopProviderUpdates();
+        const graceful = (async () => {
+          files.closeAll();
+          await Promise.allSettled([
+            host.closeAll(),
+            terminals.closeAll(),
+            browserManager.shutdown().catch((error: unknown) => log(`browser: ${String(error)}`)),
+          ]);
+        })();
+        const graceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS;
+        let timer: NodeJS.Timeout | undefined;
+        const late = await Promise.race([
+          graceful.then(
+            () => false,
+            (error: unknown) => {
+              log(`closing sessions: ${String(error)}`);
+              return false;
+            },
+          ),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(true), graceMs);
+          }),
+        ]);
+        clearTimeout(timer);
+        if (late) {
+          log(`sessions did not close within ${graceMs} ms; ending their processes`);
+          files.closeAll();
+        }
+        await supervisor.killAll(opts.sweepDescendants ?? false);
+        for (const conn of connections) conn.close("runner stopping");
+        wss.close();
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          if ("closeAllConnections" in server) server.closeAllConnections();
+        });
+        deltas.flush();
+        stopped = true;
+        try {
+          if (!superseded) journal.close();
+          else journal.disable();
+        } catch (error) {
+          log(`journal: ${String(error)}`);
+        }
+        if (!superseded) removeLock();
+        process.off("exit", removeLock);
+        log("runner stopped");
+      })();
+      return closing;
+    }
+
+    return { port, token, lockFile, mcpUrl: `http://127.0.0.1:${port}/mcp`, close, journal };
+  } catch (error) {
+    releaseLockClaim(lockFile);
+    removeOwnLock(lockFile, token);
+    wss.close();
+    server.close();
+    if ("closeAllConnections" in server)
+      (server as { closeAllConnections?: () => void }).closeAllConnections?.();
+    throw error;
+  }
 }

@@ -386,7 +386,7 @@
   - `#592`는 `apps/desktop/src/main/server-process.ts`에서 `macLoginPath()`를 실행하여 로그인 셸(`$SHELL -i -l -c "command printf '\0%s\0' \"$PATH\""`)의 `PATH`를 추출한 후 자식 서버 프로세스 fork 옵션의 `env.PATH`로 주입한다.
 - **AgentFlow Desk 격리 및 불변식 준수**:
   - `process.env.PATH`를 프로세스 내에서 직접 변조하지 않고 오직 자식 프로세스 `fork` 옵션의 `env`에만 주입한다 (`expect(process.env.PATH).toBe(systemPath)` 불변식 검증).
-  - `af` 카드 워커의 실행 `PATH`는 `E-6` 규약에 따라 `<state_root>/tools.lock.json`에 핀된 `path_env`를 엄격히 사용하므로 본 상속은 데스크톱 서버 기동 보조에 국한된다. `apps/desktop/test/server-process.test.ts` 통과 (초기 5개 테스트 + 신규 PATH/취소 회귀 테스트 포함 12개 테스트 전수 통과).
+  - `af` 카드 워커의 실행 `PATH`는 `E-6` 규약에 따라 run의 `scope.json`에 핀된 `path_env`(`CONTRACTS.md §7 L429`)를 엄격히 사용하므로 본 상속은 데스크톱 서버 기동 보조에 국한된다. `apps/desktop/test/server-process.test.ts` 통과 (초기 5개 테스트 + 신규 PATH/취소 회귀 테스트 포함 12개 테스트 전수 통과).
 
 ---
 
@@ -408,7 +408,7 @@
   - 무응답 시 `setUnresponsive(true)`를 호출하여 `status.lastError`에 `"Runner is unresponsive to heartbeat"` 표기 및 `onStatus` 콜백으로 러너 상태 툴팁에 에러 상태 즉시 노출.
   - pong 재수신 시 자동으로 `setUnresponsive(false)` 복구.
   - 리소스 누수 방지: 모든 interval/timeout 타이머에 `.unref?.()` 호출, `stop()`, `onClosed()`, `connect()` 실패, `reject` 처리 시 `stopHeartbeat()`로 모든 타이머 즉시 해제.
-  - `apps/server/test/runner-heartbeat.test.ts` 전수 통과 (4 passed in 1.53s).
+  - `apps/server/test/runner-heartbeat.test.ts` 전수 통과 (5 passed in 1.53s).
 - **M4/M5 후속 점검 체크리스트**:
   - [ ] `apps/runner/src/connection.ts` 및 `journal.ts`에서 이벤트 루프 지연(event-loop lag), 저널 append/replay 시간 및 대기 큐 바이트 계측 추가 검토.
   - [ ] 대용량 스트림 델타 배치 및 deep-link 응답 상한선 적용 검토.

@@ -100,8 +100,22 @@ export async function killTree(
     if (![pid, ...descendants].some(isAlive)) return;
     await new Promise((r) => setTimeout(r, 50));
   }
-  if (verify && !(await verify())) return;
-  signalPosix(pid, descendants, "SIGKILL");
+  const stillAliveDescendants = descendants.filter(isAlive);
+  const rootAlive = isAlive(pid);
+  if (!rootAlive && stillAliveDescendants.length === 0) return;
+  if (rootAlive) {
+    if (verify && !(await verify())) return;
+    signalPosix(pid, descendants, "SIGKILL");
+  } else if (stillAliveDescendants.length > 0) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+    for (const child of stillAliveDescendants) {
+      try {
+        process.kill(child, "SIGKILL");
+      } catch {}
+    }
+  }
 }
 
 /**

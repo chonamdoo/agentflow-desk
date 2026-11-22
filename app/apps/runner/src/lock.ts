@@ -1,4 +1,4 @@
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { RunnerLock } from "@codeden/contracts";
 import type { ProcessRow } from "./process/inside";
 import { processTable } from "./process/table";
@@ -129,11 +129,15 @@ function passesHome(row: ProcessRow, home: string): boolean {
   if (row.argv && row.argv.length > 0) {
     const tokens = row.argv;
     if (!isRunnerCommand(tokens, row.exe)) return false;
+    let lastHome: string | undefined;
     for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i];
       if (!t) continue;
       if (t === "--home") {
-        if (tokens[i + 1] === home) return true;
+        if (i + 1 < tokens.length) {
+          lastHome = tokens[i + 1];
+          i++;
+        }
       } else if (t.startsWith("--home=")) {
         let val = t.slice("--home=".length);
         if (
@@ -142,41 +146,108 @@ function passesHome(row: ProcessRow, home: string): boolean {
         ) {
           val = val.slice(1, -1);
         }
-        if (val === home) return true;
+        lastHome = val;
       }
     }
-    return false;
+    return lastHome === home;
   }
 
   const line = row.commandLine ?? "";
-  const matchExe = /^\s*([^\s]+)/.exec(line);
-  if (!matchExe) return false;
-  const tok0 = matchExe[1] ?? "";
+  const homeRegex = /(?:^|\s)--home(?:=|\s+)/g;
+  let lastMatch: RegExpExecArray | null = null;
+  let m = homeRegex.exec(line);
+  while (m !== null) {
+    lastMatch = m;
+    m = homeRegex.exec(line);
+  }
+  if (!lastMatch) return false;
+
+  const homeStart = lastMatch.index + lastMatch[0].length;
+  const afterHome = line.slice(homeStart).trim();
+  let extractedHome = "";
+  if (afterHome.startsWith('"') || afterHome.startsWith("'")) {
+    const quote = afterHome[0] ?? "";
+    const closeIdx = quote ? afterHome.indexOf(quote, 1) : -1;
+    if (closeIdx === -1) return false;
+    extractedHome = afterHome.slice(1, closeIdx);
+  } else {
+    const nextFlagMatch = /\s+-[a-zA-Z0-9_-]/.exec(afterHome);
+    if (nextFlagMatch) {
+      extractedHome = afterHome.slice(0, nextFlagMatch.index).trim();
+    } else {
+      extractedHome = afterHome.trim();
+    }
+  }
+  if (extractedHome !== home) return false;
+
+  const prefix = line.slice(0, lastMatch.index).trim();
+  let exePart = "";
+  let restPart = "";
+  if (prefix.startsWith('"') || prefix.startsWith("'")) {
+    const q = prefix[0] ?? "";
+    const endQ = q ? prefix.indexOf(q, 1) : -1;
+    if (endQ !== -1) {
+      exePart = prefix.slice(1, endQ);
+      restPart = prefix.slice(endQ + 1).trim();
+    }
+  }
+  if (!exePart) {
+    const selfExe = process.execPath;
+    if (prefix.startsWith(`${selfExe} `) || prefix === selfExe) {
+      exePart = selfExe;
+      restPart = prefix.slice(selfExe.length).trim();
+    } else {
+      const appMatch =
+        /^(\S.*?\.app\/Contents\/(?:MacOS|Frameworks\/[^/]+\.app\/Contents\/MacOS)\/[^\s]+(?:\s+[^\s]+)*?)(?=\s+(?:runner\b|[^\s]*runner\.[cm]?[jt]s|-[^\s]+|\/[^\s]+))/i.exec(
+          prefix,
+        );
+      if (appMatch?.[1]) {
+        exePart = appMatch[1];
+        restPart = prefix.slice(exePart.length).trim();
+      } else {
+        const firstSpace = prefix.search(/\s/);
+        if (firstSpace !== -1) {
+          exePart = prefix.slice(0, firstSpace);
+          restPart = prefix.slice(firstSpace + 1).trim();
+        } else {
+          exePart = prefix;
+          restPart = "";
+        }
+      }
+    }
+  }
+
   const base0 =
-    (row.exe ? row.exe.split(/[\\/]/).pop() : tok0.split(/[\\/]/).pop())?.toLowerCase() ?? "";
+    (row.exe ? row.exe.split(/[\\/]/).pop() : exePart.split(/[\\/]/).pop())?.toLowerCase() ?? "";
   const isDirect =
     base0 === "codeden-runner" ||
     base0 === "codeden-runner.exe" ||
     base0 === "runner" ||
     base0 === "runner.exe";
-  const selfExe = process.execPath.split(/[\\/]/).pop()?.toLowerCase();
+  const isCodedenOrDesk =
+    base0 === "codeden" ||
+    base0 === "codeden.exe" ||
+    base0 === "agentflow" ||
+    base0 === "agentflow.exe" ||
+    base0 === "agentflow desk" ||
+    base0.includes("codeden") ||
+    base0.includes("agentflow");
   const isSubcommand =
-    (base0 === "codeden" || base0 === "codeden.exe") && /^\s*[^\s]+\s+runner\b/.test(line);
+    isCodedenOrDesk &&
+    (/(?:^|\s)runner(?:\s|$)/.test(restPart) || /(?:^|\s)runner(?:\s|$)/.test(prefix));
+  const selfExeName = process.execPath.split(/[\\/]/).pop()?.toLowerCase();
   const isRuntime =
     isDirect ||
     isSubcommand ||
     RUNTIME_EXES.has(base0) ||
-    (selfExe && base0 === selfExe) ||
+    (selfExeName && base0 === selfExeName) ||
     base0.startsWith("codeden helper") ||
-    base0 === "codeden";
+    base0.startsWith("agentflow helper") ||
+    isCodedenOrDesk;
   if (!isRuntime) return false;
 
-  const homeMatch = /(?:^|\s)--home(?:=|\s+)/.exec(line);
-  if (!homeMatch) return false;
-  const homeStart = homeMatch.index + homeMatch[0].length;
-
   if (!isDirect && !isSubcommand) {
-    let scriptPart = line.slice(matchExe[0].length, homeMatch.index).trim();
+    let scriptPart = restPart;
     for (const flag of ["-r", "--require", "--import", "--loader"]) {
       const flagIdx = scriptPart.indexOf(flag);
       if (flagIdx !== -1) {
@@ -200,21 +271,7 @@ function passesHome(row: ProcessRow, home: string): boolean {
     if (!isRunnerScript(cleanScript)) return false;
   }
 
-  let after = line.slice(homeStart);
-  let quote = "";
-  if (after.startsWith('"') || after.startsWith("'")) {
-    quote = after[0] ?? "";
-    after = after.slice(1);
-  }
-  if (!after.startsWith(home)) return false;
-  const trailing = after.slice(home.length);
-  if (quote) {
-    if (!trailing.startsWith(quote)) return false;
-    const charAfter = trailing.slice(quote.length, quote.length + 1);
-    return charAfter === "" || charAfter === " ";
-  }
-  const charAfter = trailing.slice(0, 1);
-  return charAfter === "" || charAfter === " ";
+  return true;
 }
 
 export function isLockOwner(row: ProcessRow | undefined, lock: RunnerLock, home: string): boolean {
@@ -229,6 +286,23 @@ export function isLockOwner(row: ProcessRow | undefined, lock: RunnerLock, home:
   return row.startedAt <= written + START_SLACK_MS && passesHome(row, home);
 }
 
+function claimLockFile(lockFile: string): string {
+  return `${lockFile}.claim`;
+}
+
+export function releaseLockClaim(lockFile: string): void {
+  const claim = claimLockFile(lockFile);
+  try {
+    const raw = readFileSync(claim, "utf8");
+    const parsed = JSON.parse(raw) as { pid?: number };
+    if (parsed.pid === process.pid) {
+      rmSync(claim, { force: true });
+    }
+  } catch {
+    rmSync(claim, { force: true });
+  }
+}
+
 /** Throw when another live runner owns this home; claim the lock for this process. */
 export async function assertSingleInstance(
   lockFile: string,
@@ -236,9 +310,43 @@ export async function assertSingleInstance(
   log: (message: string) => void = () => {},
 ): Promise<void> {
   if (activeLocks.has(lockFile)) throw new Error("Another runner is already running for this home");
+
+  const claim = claimLockFile(lockFile);
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    try {
+      writeFileSync(claim, JSON.stringify({ pid: process.pid, time: Date.now() }), {
+        flag: "wx",
+        mode: 0o600,
+      });
+      break;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        try {
+          const raw = JSON.parse(readFileSync(claim, "utf8")) as { pid?: number; time?: number };
+          if (raw.pid && !isAlive(raw.pid)) {
+            rmSync(claim, { force: true });
+            continue;
+          }
+          if (raw.time && Date.now() - raw.time > 10_000) {
+            rmSync(claim, { force: true });
+            continue;
+          }
+        } catch {
+          rmSync(claim, { force: true });
+          continue;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      } else {
+        throw err;
+      }
+    }
+  }
+
   const lock = readLock(lockFile);
   if (lock && lock.pid !== process.pid && isAlive(lock.pid)) {
     if (await probeRunner(lock, 10_000)) {
+      releaseLockClaim(lockFile);
       throw new Error(`Another runner (pid ${lock.pid}) is already running for this home`);
     }
     const rows = await processTable().catch(() => [] as ProcessRow[]);
@@ -246,20 +354,29 @@ export async function assertSingleInstance(
     if (isLockOwner(targetRow, lock, home)) {
       const verifyIdentity = async (): Promise<boolean> => {
         if (!isAlive(lock.pid)) return false;
-        const currentLock = readLock(lockFile);
+        const currentLock1 = readLock(lockFile);
         if (
-          !currentLock ||
-          currentLock.pid !== lock.pid ||
-          currentLock.startedAt !== lock.startedAt ||
-          currentLock.token !== lock.token
+          !currentLock1 ||
+          currentLock1.pid !== lock.pid ||
+          currentLock1.startedAt !== lock.startedAt ||
+          currentLock1.token !== lock.token
         ) {
           return false;
         }
         if (targetRow && targetRow.startedAt !== null) {
           const currentStart = await getProcessStartTime(lock.pid);
-          if (currentStart === null || Math.abs(currentStart - targetRow.startedAt) > 1000) {
+          if (currentStart === null || currentStart !== targetRow.startedAt) {
             return false;
           }
+        }
+        const currentLock2 = readLock(lockFile);
+        if (
+          !currentLock2 ||
+          currentLock2.pid !== lock.pid ||
+          currentLock2.startedAt !== lock.startedAt ||
+          currentLock2.token !== lock.token
+        ) {
+          return false;
         }
         return true;
       };
@@ -269,6 +386,7 @@ export async function assertSingleInstance(
         await killTree(lock.pid, 5_000, verifyIdentity);
         const exited = await waitForExit(lock.pid, 5_000);
         if (!exited) {
+          releaseLockClaim(lockFile);
           throw new Error(
             `Failed to stop previous runner (pid ${lock.pid}); refusing to start duplicate runner`,
           );
@@ -301,6 +419,7 @@ export async function assertSingleInstance(
 /** Remove the lock file if it still belongs to this process. */
 export function removeOwnLock(lockFile: string, token?: string): void {
   activeLocks.delete(lockFile);
+  releaseLockClaim(lockFile);
   const current = readLock(lockFile);
   if (current?.pid === process.pid && (!token || current.token === token)) {
     rmSync(lockFile, { force: true });

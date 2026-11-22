@@ -105,15 +105,20 @@ export class Journal {
       this.disable();
       throw new Error("Journal is disabled or lock lost");
     }
-    this.state.lastSeq += 1;
+    const nextSeq = this.state.lastSeq + 1;
     const msg: RunnerEventMessage = {
       type: "event",
-      seq: this.state.lastSeq,
+      seq: nextSeq,
       ts: new Date().toISOString(),
       event,
     };
     const line = `${JSON.stringify(msg)}\n`;
     appendFileSync(this.file, line);
+    if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
+      this.disable();
+      throw new Error("Journal is disabled or lock lost");
+    }
+    this.state.lastSeq = nextSeq;
     const bytes = Buffer.byteLength(line);
     this.entries.push({ msg, bytes });
     this.fileBytes += bytes;
@@ -166,6 +171,10 @@ export class Journal {
 
   isPersistScheduled(): boolean {
     return this.persistTimer !== undefined;
+  }
+
+  isDisabled(): boolean {
+    return this.disabled;
   }
 
   private advanceHead(ackedSeq: number): void {

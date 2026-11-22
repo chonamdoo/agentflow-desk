@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { RUNNER_PROTOCOL_VERSION, type RunnerLock, type SessionOptions } from "@codeden/contracts";
@@ -300,6 +300,74 @@ describe("isLockOwner (#588)", () => {
         "/home/me/.codeden",
       ),
     ).toBe(true);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: null,
+          argv: ["node", "runner.js", "--home", "/first", "--home", "/second"],
+        }),
+        lock,
+        "/second",
+      ),
+    ).toBe(true);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: null,
+          argv: ["node", "runner.js", "--home", "/first", "--home", "/second"],
+        }),
+        lock,
+        "/first",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({ commandLine: "node runner.js --home /first --home /second" }),
+        lock,
+        "/second",
+      ),
+    ).toBe(true);
+    expect(
+      isLockOwner(
+        row({ commandLine: "node runner.js --home /first --home /second" }),
+        lock,
+        "/first",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({ commandLine: "node runner.js --home /path/to/my long project/sub --fake" }),
+        lock,
+        "/path/to/my long project/sub",
+      ),
+    ).toBe(true);
+    expect(
+      isLockOwner(
+        row({ commandLine: "node runner.js --home /path/to/my long project/sub --fake" }),
+        lock,
+        "/path/to/my",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({
+          commandLine:
+            "/Applications/AgentFlow Desk.app/Contents/MacOS/AgentFlow Desk runner --home /var/my home",
+        }),
+        lock,
+        "/var/my home",
+      ),
+    ).toBe(true);
+    expect(
+      isLockOwner(
+        row({
+          commandLine:
+            "/Applications/AgentFlow Desk.app/Contents/MacOS/AgentFlow Desk runner.js --home /var/my home",
+        }),
+        lock,
+        "/var/my home",
+      ),
+    ).toBe(true);
     expect(isLockOwner(row({ commandLine: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ startedAt: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ pid: 43 }), lock, "/home/me/.codeden")).toBe(false);
@@ -340,7 +408,7 @@ describe("a runner replaced by another (#588)", () => {
       home,
       enableFakeProvider: true,
       journalPersistMs: 30,
-      lockCheckMs: 250,
+      lockCheckMs: 2_000,
       onShutdown: () => {
         shutdown = true;
       },
@@ -374,11 +442,14 @@ describe("a runner replaced by another (#588)", () => {
     writeFileSync(stateFile, state);
     writeFileSync(runner.lockFile, JSON.stringify(takeover));
 
-    await new Promise((r) => setTimeout(r, 60));
+    await waitUntil(() => runner?.journal?.isPersistScheduled() === false, 500);
+    expect(runner?.journal?.isDisabled()).toBe(true);
+    expect(existsSync(`${stateFile}.tmp`)).toBe(false);
     expect(readFileSync(stateFile, "utf8")).toBe(state);
+    expect(server.closeCode).toBeUndefined();
 
-    await waitUntil(() => shutdown, 2_000);
-    await waitUntil(() => server.closeCode !== undefined, 2_000);
+    await waitUntil(() => shutdown, 3_000);
+    await waitUntil(() => server.closeCode !== undefined, 3_000);
     expect(server.closeCode).toBe(4001);
     expect(server.closeReason).toBe("superseded");
     expect(readFileSync(stateFile, "utf8")).toBe(state);
