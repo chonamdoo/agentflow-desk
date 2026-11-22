@@ -114,7 +114,7 @@ def test_project_add_list_remove(tmp_path: Path):
 
 
 def test_project_remove_refuses_busy(tmp_path: Path):
-    af = harness.default_af_bin()
+    af = harness.seam_af_bin()
     state = tmp_path / "state"
     home = tmp_path / "home"
     repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
