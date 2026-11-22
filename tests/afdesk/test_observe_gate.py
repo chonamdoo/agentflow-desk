@@ -589,8 +589,8 @@ def test_observe_gate_killed_by_cancel(tmp_path: Path):
         )
         assert board_res.returncode == 0, board_res.stdout + board_res.stderr
         board = json.loads(board_res.stdout)
-        run_card = next(c for c in board["cards"] if c["run"] == started.run_id)
-        assert run_card["card_state"] in ("ABORTING", "ABORTED", "CANCELLED")
+        run_row = next(r for r in board["runs"] if r["run"] == started.run_id)
+        assert run_row["card_state"] in ("ABORTING", "ABORTED", "CANCELLED")
 
 
 def test_decl_check_warns_on_observe_required(tmp_path: Path):
