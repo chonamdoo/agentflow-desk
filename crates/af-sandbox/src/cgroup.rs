@@ -2228,6 +2228,44 @@ mod linux {
         Some((run.to_owned(), second.to_owned()))
     }
 
+    pub fn cgroup2_mount_point() -> io::Result<PathBuf> {
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        let mounts = parse_mountinfo(&mountinfo);
+        mounts
+            .into_iter()
+            .find(|m| m.mount_root == "/")
+            .map(|m| m.mount_point)
+            .or_else(|| {
+                let p = PathBuf::from("/sys/fs/cgroup");
+                if p.is_dir() { Some(p) } else { None }
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cgroup v2 mount not found"))
+    }
+
+    pub fn current_process_cgroup_path() -> io::Result<PathBuf> {
+        let cg = fs::read_to_string("/proc/self/cgroup")?;
+        let rel = parse_self_cgroup_v2(&cg)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cgroup v2 entry"))?;
+        let mount = cgroup2_mount_point()?;
+        Ok(mount.join(rel.trim_start_matches('/')))
+    }
+
+    pub fn is_under_systemd_user_manager() -> bool {
+        let Ok(cg) = fs::read_to_string("/proc/self/cgroup") else {
+            return false;
+        };
+        let Some(rel) = parse_self_cgroup_v2(&cg) else {
+            return false;
+        };
+        rel.contains("user@")
+    }
+
+    pub fn pid_cgroup_rel(pid: u32) -> io::Result<String> {
+        let text = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        parse_self_cgroup_v2(&text)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cgroup v2 entry"))
+    }
+
     /// Return the relative path under `root` (`run-.../...`, `role-.../...`,
     /// `start-...`) if the calling process's `/proc/self/cgroup` is inside
     /// `root`, resolving `root` via its opened fd (`/proc/self/fd` + `mnt_id`).
@@ -2770,6 +2808,22 @@ mod stub {
         ))
     }
 
+    pub fn cgroup2_mount_point() -> io::Result<PathBuf> {
+        unsupported()
+    }
+
+    pub fn current_process_cgroup_path() -> io::Result<PathBuf> {
+        unsupported()
+    }
+
+    pub fn is_under_systemd_user_manager() -> bool {
+        false
+    }
+
+    pub fn pid_cgroup_rel(_pid: u32) -> io::Result<String> {
+        unsupported()
+    }
+
     pub fn join_self_hint(_root: &Root) -> Option<String> {
         None
     }
@@ -2978,10 +3032,16 @@ mod stub {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Leaf, Root, Scope, join_self_hint, pid_in_frozen_scope, self_leaf, self_scope_rel,
+    Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path,
+    is_under_systemd_user_manager, join_self_hint, pid_cgroup_rel, pid_in_frozen_scope, self_leaf,
+    self_scope_rel,
 };
 #[cfg(not(target_os = "linux"))]
-pub use stub::{Leaf, Root, Scope, join_self_hint, pid_in_frozen_scope, self_leaf, self_scope_rel};
+pub use stub::{
+    Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path,
+    is_under_systemd_user_manager, join_self_hint, pid_cgroup_rel, pid_in_frozen_scope, self_leaf,
+    self_scope_rel,
+};
 
 #[cfg(test)]
 mod common_tests {

@@ -92,8 +92,12 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ScopeCommand {
-    Init { root: Option<PathBuf> },
+    Init {
+        root: Option<PathBuf>,
+        delegate: bool,
+    },
     Exec(ScopeExecOpts),
+    Keeper,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,12 +127,14 @@ pub fn parse(args: &[&str]) -> Option<ScopeCommand> {
     match args {
         ["init", rest @ ..] => parse_init(rest),
         ["exec", rest @ ..] => parse_exec(rest).map(ScopeCommand::Exec),
+        ["keeper"] => Some(ScopeCommand::Keeper),
         _ => None,
     }
 }
 
 fn parse_init(rest: &[&str]) -> Option<ScopeCommand> {
     let mut root = None;
+    let mut delegate = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
@@ -140,10 +146,17 @@ fn parse_init(rest: &[&str]) -> Option<ScopeCommand> {
                 root = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--delegate" => {
+                if delegate {
+                    return None;
+                }
+                delegate = true;
+                i += 1;
+            }
             _ => return None,
         }
     }
-    Some(ScopeCommand::Init { root })
+    Some(ScopeCommand::Init { root, delegate })
 }
 
 fn parse_exec(rest: &[&str]) -> Option<ScopeExecOpts> {
@@ -275,8 +288,9 @@ pub fn parse_work(args: &[&str]) -> Option<WorkOpts> {
 
 pub fn run(command: &ScopeCommand) -> Outcome {
     match command {
-        ScopeCommand::Init { root } => run_init(root.as_deref()),
+        ScopeCommand::Init { root, delegate } => run_init(root.as_deref(), *delegate),
         ScopeCommand::Exec(opts) => run_exec(opts),
+        ScopeCommand::Keeper => run_keeper(),
     }
 }
 
@@ -1915,20 +1929,257 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
 
 // --- `af scope init` -----------------------------------------------------------------------
 
-fn run_init(root_arg: Option<&Path>) -> Outcome {
+fn run_init(root_arg: Option<&Path>, delegate: bool) -> Outcome {
     let env = af_install::state_root::Env::from_process();
     let state = af_install::state_root::state_root(&env)
         .map_err(|e| (format!("scope init: cannot resolve state root: {e}"), 1))?;
-    run_init_with(
-        principal::classify_scope_for_init(),
-        &state,
-        root_arg,
-        |st, r| {
-            let root = Root::init_checked(st, r)?;
-            let hint = join_self_hint(&root);
-            Ok((root.path().to_path_buf(), root.grade().to_owned(), hint))
-        },
-    )
+    if delegate {
+        run_init_delegate(&state)
+    } else {
+        run_init_with(
+            principal::classify_scope_for_init(),
+            &state,
+            root_arg,
+            |st, r| {
+                let root = Root::init_checked(st, r)?;
+                let hint = join_self_hint(&root);
+                Ok((root.path().to_path_buf(), root.grade().to_owned(), hint))
+            },
+        )
+    }
+}
+
+fn run_init_delegate(state: &Path) -> Outcome {
+    let _ = state;
+    let (cls, detail) = principal::classify_scope_for_init();
+    match cls {
+        principal::ScopeClass::Outside => {}
+        principal::ScopeClass::Error => {
+            let suffix = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+            return Err((
+                format!("scope init: cannot verify execution scope classification{suffix}"),
+                1,
+            ));
+        }
+        _ => {
+            return Err((
+                "scope init: cannot run `af scope init` from inside an execution scope".to_owned(),
+                2,
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .ok_or_else(|| {
+                (
+                    "scope init --delegate: cannot resolve user config directory".to_owned(),
+                    1,
+                )
+            })?;
+        let unit_dir = config_home.join("systemd").join("user");
+        fs::create_dir_all(&unit_dir).map_err(|e| {
+            (
+                format!("scope init --delegate: cannot create systemd user directory: {e}"),
+                1,
+            )
+        })?;
+        let unit_path = unit_dir.join("afdesk-root.service");
+
+        let default_template = "[Unit]\nDescription=AgentFlow Desk Root Delegate Service\n\n[Service]\nType=simple\nDelegate=yes\nRestart=always\nExecStart=<af> scope keeper\n\n[Install]\nWantedBy=default.target\n";
+        let raw_template = match af_install::ASSETS.get_file("systemd/afdesk-root.service") {
+            Some(f) => f.contents_utf8().unwrap_or(default_template),
+            None => default_template,
+        };
+        let current_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "af".to_owned());
+        let content = raw_template
+            .replace("<af>", &current_exe)
+            .replace("ExecStart=af ", &format!("ExecStart={current_exe} "));
+        fs::write(&unit_path, content.as_bytes()).map_err(|e| {
+            (
+                format!(
+                    "scope init --delegate: cannot write {}: {e}",
+                    unit_path.display()
+                ),
+                1,
+            )
+        })?;
+
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+
+        let status = Command::new("systemctl")
+            .args(["--user", "enable", "--now", "afdesk-root.service"])
+            .status()
+            .map_err(|e| {
+                (
+                    format!("scope init --delegate: systemctl execution failed: {e}"),
+                    1,
+                )
+            })?;
+        if !status.success() {
+            return Err((
+                "scope init --delegate: systemctl --user enable --now afdesk-root.service failed"
+                    .to_owned(),
+                1,
+            ));
+        }
+
+        let mut cg_rel = String::new();
+        for _ in 0..60 {
+            if let Ok(out) = Command::new("systemctl")
+                .args([
+                    "--user",
+                    "show",
+                    "afdesk-root.service",
+                    "-p",
+                    "ControlGroup",
+                    "--value",
+                ])
+                .output()
+            {
+                let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !val.is_empty() && val != "/" {
+                    cg_rel = val;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if cg_rel.is_empty() {
+            if let Ok(out) = Command::new("systemctl")
+                .args([
+                    "--user",
+                    "show",
+                    "afdesk-root.service",
+                    "-p",
+                    "MainPID",
+                    "--value",
+                ])
+                .output()
+            {
+                let pid_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if let Ok(pid) = pid_str.parse::<u32>()
+                    && pid > 0
+                {
+                    if let Ok(cg) = af_sandbox::cgroup::pid_cgroup_rel(pid) {
+                        cg_rel = cg;
+                    }
+                }
+            }
+        }
+        if cg_rel.is_empty() {
+            return Err((
+                "scope init --delegate: cannot determine service cgroup".to_owned(),
+                1,
+            ));
+        }
+
+        let mount = af_sandbox::cgroup::cgroup2_mount_point()
+            .map_err(|e| (format!("scope init --delegate: {e}"), 78))?;
+        let service_cgroup = mount.join(cg_rel.trim_start_matches('/'));
+        let target_root = if seams::disabled("fixed_root") {
+            mount.join(format!("afdesk-unfixed-{}", std::process::id()))
+        } else {
+            service_cgroup.join("afdesk")
+        };
+
+        let root = Root::init_checked(state, Some(&target_root)).map_err(|e| match e {
+            InitError::NoScope(m) => (m, 78),
+            InitError::Io(err) => (format!("scope init --delegate: {err}"), 1),
+        })?;
+        let body = json!({
+            "schema": SCOPE_SCHEMA,
+            "root": root.path(),
+            "grade": root.grade(),
+        });
+        Ok((line(&body), 0))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err((
+            "scope init --delegate: systemd is only supported on Linux".to_owned(),
+            78,
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_keeper() -> Outcome {
+    let service_cg = af_sandbox::cgroup::current_process_cgroup_path()
+        .map_err(|e| (format!("scope keeper: cannot determine cgroup: {e}"), 1))?;
+    if !service_cg.is_dir() {
+        return Err((
+            format!(
+                "scope keeper: service cgroup does not exist: {}",
+                service_cg.display()
+            ),
+            1,
+        ));
+    }
+    let keeper_cg = service_cg.join("keeper");
+    fs::create_dir_all(&keeper_cg).map_err(|e| {
+        (
+            format!("scope keeper: failed to create keeper cgroup: {e}"),
+            1,
+        )
+    })?;
+    fs::write(keeper_cg.join("cgroup.procs"), b"0\n").map_err(|e| {
+        (
+            format!("scope keeper: failed to join keeper cgroup: {e}"),
+            1,
+        )
+    })?;
+
+    if let Ok(controllers) = fs::read_to_string(service_cg.join("cgroup.controllers")) {
+        let mut enable = String::new();
+        for c in controllers.split_whitespace() {
+            enable.push('+');
+            enable.push_str(c);
+            enable.push(' ');
+        }
+        let trimmed = enable.trim_end();
+        if !trimmed.is_empty() {
+            let _ = fs::write(
+                service_cg.join("cgroup.subtree_control"),
+                trimmed.as_bytes(),
+            );
+        }
+    }
+
+    let afdesk_dir = service_cg.join("afdesk");
+    let _ = fs::create_dir_all(&afdesk_dir);
+    if let Ok(controllers) = fs::read_to_string(afdesk_dir.join("cgroup.controllers")) {
+        let mut enable = String::new();
+        for c in controllers.split_whitespace() {
+            enable.push('+');
+            enable.push_str(c);
+            enable.push(' ');
+        }
+        let trimmed = enable.trim_end();
+        if !trimmed.is_empty() {
+            let _ = fs::write(
+                afdesk_dir.join("cgroup.subtree_control"),
+                trimmed.as_bytes(),
+            );
+        }
+    }
+
+    loop {
+        std::thread::sleep(Duration::from_secs(86400));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_keeper() -> Outcome {
+    Err(("scope keeper: only supported on Linux".to_owned(), 1))
 }
 
 fn run_init_with(
@@ -2061,7 +2312,63 @@ fn map_lock_err(status: Option<&StatusTarget>, run: &str, err: io::Error) -> (St
     }
 }
 
+fn needs_systemd_reexec() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if seams::disabled("reexec") {
+            return false;
+        }
+        if std::env::var_os("AF_SCOPE_REEXEC").is_some() {
+            return false;
+        }
+        if rustix::process::getuid().as_raw() == 0 {
+            return false;
+        }
+        if af_sandbox::cgroup::is_under_systemd_user_manager() {
+            return false;
+        }
+        Command::new("systemd-run")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn maybe_reexec_via_systemd() -> Result<(), (String, u8)> {
+    if !needs_systemd_reexec() {
+        return Ok(());
+    }
+    seams::log_fault_point("reexec");
+    #[cfg(target_os = "linux")]
+    {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                return Err((
+                    format!("systemd-run re-exec: cannot resolve current exe: {e}"),
+                    1,
+                ));
+            }
+        };
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(["--user", "--scope", "--quiet", "--collect", "--"]);
+        cmd.arg(&exe);
+        cmd.args(std::env::args_os().skip(1));
+        cmd.env("AF_SCOPE_REEXEC", "1");
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        return Err((format!("systemd-run re-exec failed: {err}"), 1));
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(())
+}
+
 fn run_exec(opts: &ScopeExecOpts) -> Outcome {
+    maybe_reexec_via_systemd()?;
     let expected_ppid = current_ppid();
     let repo = locate_repo()?;
 
@@ -2137,6 +2444,7 @@ fn run_exec(opts: &ScopeExecOpts) -> Outcome {
 }
 
 pub fn run_work(opts: &WorkOpts) -> Outcome {
+    maybe_reexec_via_systemd()?;
     let expected_ppid = current_ppid();
     let repo = locate_repo()?;
 
@@ -3082,7 +3390,23 @@ fn build_worker_command(
 
     cmd.env("AF_RUN", run);
     cmd.env("AF_SCOPE_LEAF", leaf_name);
-    cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    if !seams::disabled("worker_env") {
+        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        let runtime_dir = std::env::temp_dir().join(format!("af-worker-runtime-{run}-{leaf_name}"));
+        if runtime_dir.is_dir() {
+            let _ = fs::remove_dir_all(&runtime_dir);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            let _ = builder.create(&runtime_dir);
+        }
+        #[cfg(not(unix))]
+        let _ = fs::create_dir_all(&runtime_dir);
+        cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+    }
 
     // Non-test-seams builds strip all `AF_TEST_*` variables (CONTRACTS.md §5.4).
     #[cfg(not(feature = "test-seams"))]
@@ -4947,17 +5271,33 @@ mod tests {
 
     #[test]
     fn parse_scope_init_variants() {
-        assert_eq!(parse(&["init"]), Some(ScopeCommand::Init { root: None }));
+        assert_eq!(
+            parse(&["init"]),
+            Some(ScopeCommand::Init {
+                root: None,
+                delegate: false
+            })
+        );
+        assert_eq!(
+            parse(&["init", "--delegate"]),
+            Some(ScopeCommand::Init {
+                root: None,
+                delegate: true
+            })
+        );
+        assert_eq!(parse(&["keeper"]), Some(ScopeCommand::Keeper));
         assert_eq!(
             parse(&["init", "--root", "/sys/fs/cgroup/afdesk"]),
             Some(ScopeCommand::Init {
-                root: Some(PathBuf::from("/sys/fs/cgroup/afdesk"))
+                root: Some(PathBuf::from("/sys/fs/cgroup/afdesk")),
+                delegate: false
             })
         );
         assert_eq!(
             parse(&["init", "--root", "relative/path"]),
             Some(ScopeCommand::Init {
-                root: Some(PathBuf::from("relative/path"))
+                root: Some(PathBuf::from("relative/path")),
+                delegate: false
             })
         );
         for bad in [
