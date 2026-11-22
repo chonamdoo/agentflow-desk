@@ -272,7 +272,12 @@ fn parse_github_repo_slug(url: &str) -> Option<String> {
     let mut parts = clean.split('/');
     let owner = parts.next()?;
     let repo = parts.next()?;
-    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+    let valid_segment = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if parts.next().is_some() || !valid_segment(owner) || !valid_segment(repo) {
         return None;
     }
     Some(format!("{owner}/{repo}"))
@@ -284,7 +289,21 @@ fn looks_like_remote_url(url: &str) -> bool {
         || t.starts_with("https://")
         || t.starts_with("ssh://")
         || t.starts_with("git@")
+        || t.contains("://")
         || t.contains("github.com")
+}
+
+fn is_local_git_repo(git_bin: &Path, leader: &Path, target: &std::ffi::OsStr) -> bool {
+    let mut check = Command::new(git_bin);
+    check
+        .args(["ls-remote", "--quiet", "--"])
+        .arg(target)
+        .arg("HEAD")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .current_dir(leader);
+    run_cmd_bounded(check, Duration::from_secs(10)).is_ok_and(|out| out.success())
 }
 
 /// Resolve the single push target slug for `origin`. Rejects ambiguous multiple push URLs
@@ -298,12 +317,15 @@ pub(crate) fn resolve_origin_push_slug(
         .current_dir(leader);
     let out = run_cmd_bounded(cmd, Duration::from_secs(10))
         .map_err(|e| (format!("publish: cannot inspect origin push URL: {e}"), 1))?;
+    if out.timed_out {
+        return Err((
+            "publish: timed out inspecting origin push URL".to_owned(),
+            1,
+        ));
+    }
     if !out.success() {
         return Err((
-            format!(
-                "publish: origin remote is not configured: {}",
-                sanitize_stderr(&out.stderr)
-            ),
+            "publish: origin remote is not configured or cannot be inspected".to_owned(),
             1,
         ));
     }
@@ -330,12 +352,7 @@ pub(crate) fn resolve_origin_push_slug(
     } else if let Some(slug) = parse_github_repo_slug(first) {
         Ok(Some(slug))
     } else if first.starts_with("file://") {
-        let mut check = Command::new(git_bin);
-        check
-            .args(["ls-remote", "--quiet", "--", first, "HEAD"])
-            .env("GIT_ALLOW_PROTOCOL", "file")
-            .current_dir(leader);
-        if run_cmd_bounded(check, Duration::from_secs(10)).is_ok_and(|out| out.success()) {
+        if is_local_git_repo(git_bin, leader, std::ffi::OsStr::new(first)) {
             Ok(None)
         } else {
             Err((
@@ -348,13 +365,16 @@ pub(crate) fn resolve_origin_push_slug(
             "publish: cannot parse GitHub owner/repo from origin push URL".to_owned(),
             1,
         ))
-    } else if leader.join(first).is_dir() {
-        Ok(None)
     } else {
-        Err((
-            "publish: origin push path is not an existing directory".to_owned(),
-            1,
-        ))
+        let local_path = leader.join(first);
+        if local_path.is_dir() && is_local_git_repo(git_bin, leader, local_path.as_os_str()) {
+            Ok(None)
+        } else {
+            Err((
+                "publish: origin push path is not a local Git repository".to_owned(),
+                1,
+            ))
+        }
     }
 }
 
@@ -406,16 +426,80 @@ fn parse_pr_number_strict(url: &str) -> Option<u64> {
     (num > 0).then_some(num)
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(input: &[u8]) -> Option<Vec<u8>> {
+    if !input.contains(&b'%') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(input.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%'
+            && let Some(hi) = input.get(i + 1).copied().and_then(hex_nibble)
+            && let Some(lo) = input.get(i + 2).copied().and_then(hex_nibble)
+        {
+            out.push((hi << 4) | lo);
+            changed = true;
+            i += 3;
+            continue;
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+fn percent_decode_layers(input: &[u8]) -> Vec<Vec<u8>> {
+    let mut layers = Vec::new();
+    let mut current = input;
+    for _ in 0..4 {
+        let Some(next) = percent_decode_once(current) else {
+            break;
+        };
+        layers.push(next);
+        let Some(last) = layers.last() else {
+            break;
+        };
+        current = last.as_slice();
+    }
+    layers
+}
+
+fn has_url_userinfo(text: &str) -> bool {
+    text.split("://").skip(1).any(|tail| {
+        tail.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"'))
+            .next()
+            .is_some_and(|authority| {
+                authority.contains('@')
+                    || percent_decode_layers(authority.as_bytes())
+                        .iter()
+                        .any(|decoded| decoded.contains(&b'@'))
+            })
+    })
+}
+
+fn contains_sensitive_stderr(text: &str) -> bool {
+    has_url_userinfo(text) || af_core::secret::secret_shaped(text).is_some()
+}
+
 /// Sanitize command stderr for error messages: check secret patterns on the FULL
 /// stderr BEFORE truncating so secrets beyond byte 240 cannot leak or bypass redaction (#157 m2).
 pub(crate) fn sanitize_stderr(raw: &[u8]) -> String {
     let full = String::from_utf8_lossy(raw);
-    let has_url_userinfo = full.split("://").skip(1).any(|tail| {
-        tail.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
-            .next()
-            .is_some_and(|authority| authority.contains('@'))
-    });
-    if has_url_userinfo || af_core::secret::secret_shaped(&full).is_some() {
+    let has_sensitive = contains_sensitive_stderr(&full)
+        || percent_decode_layers(raw)
+            .iter()
+            .any(|decoded| contains_sensitive_stderr(&String::from_utf8_lossy(decoded)));
+    if has_sensitive {
         return "<redacted>".to_owned();
     }
     let collapsed = full.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -819,5 +903,56 @@ mod tests {
             );
             assert_eq!(sanitize_stderr(stderr.as_bytes()), "<redacted>");
         }
+    }
+
+    #[test]
+    fn sanitize_stderr_redacts_percent_encoded_tokens_and_userinfo() {
+        for sample in [
+            "fatal: failed to access 'https://user%3Asecret_tok%40github.com/example/repo.git'",
+            "fatal: failed to access 'https://user%3Asecret%2Fpart%40github.com/example/repo.git'",
+            "fatal: failed to access 'https://token%40github.com/example/repo.git'",
+            "fatal: invalid remote 'https%3A%2F%2Fuser%3Asecret_tok%40github.com%2Fexample%2Frepo.git'",
+            "fatal: failed to access 'https://github.com/example/repo.git?access%5Ftoken=secret_val'",
+            "fatal: failed to access 'https://github.com/example/repo.git?token%3Dsecret_val'",
+            "fatal: failed to access 'https://github.com/example/repo.git?x=1%26api%5Fkey%3Dsecret_val'",
+            "fatal: failed to access 'https://github.com/example/repo.git?access%255Ftoken=secret_val'",
+            "ghp%5F1234567890abcdefghijklmnopqrstuvwxyz1234",
+        ] {
+            assert_eq!(sanitize_stderr(sample.as_bytes()), "<redacted>", "{sample}");
+        }
+        let benign = "fatal: repository 'file://localhost/tmp/%62are.git' not found";
+        assert_ne!(sanitize_stderr(benign.as_bytes()), "<redacted>");
+    }
+
+    #[test]
+    fn resolve_origin_push_slug_never_leaks_git_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "af-pub-origin-leak-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_git = dir.join("git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\necho \"fatal: invalid origin 'https://user%3Asecret_tok%40github.com/example/repo?access%5Ftoken=secret_val'\" >&2\nexit 128\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (why, code) = resolve_origin_push_slug(&fake_git, &dir).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(why.contains("origin"), "{why}");
+        assert!(!why.contains("secret_tok"), "{why}");
+        assert!(!why.contains("secret_val"), "{why}");
+        assert!(!why.contains("access%5Ftoken"), "{why}");
+        assert!(!why.contains("github.com"), "{why}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

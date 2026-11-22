@@ -36,18 +36,6 @@ def _board(repo, run_id: str, af: Path, state: Path, home: Path) -> dict:
     return json.loads(res.stdout)
 
 
-def _pr_merge_records(repo, run_id: str, af: Path, state: Path, home: Path) -> list[dict]:
-    replay = harness.run_af_env(
-        ["replay", "--run", run_id, "--control"],
-        cwd=repo.path,
-        binary=af,
-        state_root=state,
-        home=home,
-    )
-    assert replay.returncode == 0, replay.stdout + replay.stderr
-    return json.loads(replay.stdout)["control"]["pr_merged"]
-
-
 def _assert_pr_state(
     repo,
     run_id: str,
@@ -57,7 +45,6 @@ def _assert_pr_state(
     home: Path,
     *,
     merged: bool,
-    observed: bool = False,
 ) -> dict:
     board = _board(repo, run_id, af, state, home)
     assert board["prs"] == [
@@ -71,10 +58,6 @@ def _assert_pr_state(
     ]
     expected_card_state = "MERGED" if merged else "PR_OPEN"
     assert board["runs"][0]["card_state"] == expected_card_state
-    records = _pr_merge_records(repo, run_id, af, state, home)
-    assert len(records) == int(merged)
-    if merged:
-        assert records[0] == {"run": run_id, "sha": done_sha, "observed": observed}
     return board
 
 
@@ -397,7 +380,6 @@ def test_merge_requires_recorded_pr(tmp_path: Path):
     board = _board(repo, run.run_id, af, state, home)
     assert board["prs"] == []
     assert board["runs"][0]["card_state"] == "READY_TO_MERGE"
-    assert _pr_merge_records(repo, run.run_id, af, state, home) == []
 
 
 def test_merge_requires_expected_sha(tmp_path: Path):
@@ -510,7 +492,7 @@ def test_parallel_active_merge_sends_one_request(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    "broken_origin", ["missing", "multi_push", "duplicate_push", "missing_path", "invalid_url"]
+    "broken_origin", ["missing", "multi_push", "duplicate_push", "missing_path", "empty_dir", "invalid_url"]
 )
 def test_merge_fails_fast_on_invalid_origin(tmp_path: Path, broken_origin: str):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
@@ -527,15 +509,21 @@ def test_merge_fails_fast_on_invalid_origin(tmp_path: Path, broken_origin: str):
             git = harness.run_git(repo.path, *cmd)
             assert git.returncode == 0, git.stdout + git.stderr
     else:
+        if broken_origin == "empty_dir":
+            empty_dir = tmp_path / "empty-origin"
+            empty_dir.mkdir()
+            bad_origin = str(empty_dir)
+        elif broken_origin == "missing_path":
+            bad_origin = str(tmp_path / "missing.git")
+        else:
+            bad_origin = "https://gitlab.example.com/org/repo.git"
         git = harness.run_git(
             repo.path,
             "remote",
             "set-url",
             "--push",
             "origin",
-            str(tmp_path / "missing.git")
-            if broken_origin == "missing_path"
-            else "https://gitlab.example.com/org/repo.git",
+            bad_origin,
         )
         assert git.returncode == 0, git.stdout + git.stderr
 
@@ -667,7 +655,7 @@ def test_merge_timeout_returns_exit_4_and_recovers_via_observed(
         "observed": True,
     }
     assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call()]
-    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True, observed=True)
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
 
 
 @pytest.mark.parametrize("mode", ["fail", "mismatch", "not_merged", "invalid", "timeout"])
@@ -721,7 +709,7 @@ def test_merge_records_only_after_confirmed(tmp_path: Path, mode: str):
         "observed": True,
     }
     assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call(), _view_call()]
-    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True, observed=True)
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
 
 
 def test_observed_records_only_matching_sha(tmp_path: Path):
@@ -783,7 +771,7 @@ def test_observed_records_only_matching_sha(tmp_path: Path):
         "observed": True,
     }
     assert _read_pr(pr)["calls"] == [_view_call()] * 3
-    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True, observed=True)
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
 
 
 def test_card_state_merged(tmp_path: Path):

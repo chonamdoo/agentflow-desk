@@ -355,47 +355,59 @@ fn merge_and_confirm_pr(
     }
 }
 
-fn merge_refusal_code(raw: &[u8]) -> Option<&'static str> {
-    let stderr = String::from_utf8_lossy(raw).to_ascii_lowercase();
-    let stderr = stderr.trim();
-    let graphql = stderr
-        .lines()
-        .last()?
-        .strip_prefix("graphql: ")
-        .map(|msg| msg.strip_suffix(" (mergepullrequest)").unwrap_or(msg));
-    if stderr == "head commit does not match"
-        || matches!(
-            graphql,
-            Some(
-                "head branch was modified. review and try the merge again."
-                    | "head sha was modified. review and try the merge again."
-            )
-        )
-    {
-        return Some("sha_mismatch");
+fn has_ascii_word(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices(needle).any(|(start, _)| {
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end = start + needle.len();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        before_ok && after_ok
+    })
+}
+
+fn is_uncertain_merge_error(exit_code: Option<i32>, raw: &[u8]) -> bool {
+    if matches!(exit_code, Some(2 | 4)) {
+        return false;
     }
-    let first_line = stderr.lines().next()?;
-    let unmergeable = first_line
-        .split_once("pull request ")
-        .is_some_and(|(prefix, msg)| {
-            matches!(prefix.trim(), "" | "x" | "✗" | "×") && msg.contains(" is not mergeable: ")
-        })
-        || matches!(
-            graphql,
-            Some("pull request is not mergeable" | "pull request is still a draft")
-        );
-    let permission_denied = graphql.is_some_and(|msg| {
-        matches!(
-            msg,
-            "resource not accessible by integration"
-                | "resource not accessible by personal access token"
-        )
-    }) || matches!(
-        stderr,
-        "you are not authorized to merge this pull request"
-            | "you do not have permission to merge this pull request"
-    );
-    (unmergeable || permission_denied).then_some("conflict_state")
+    let lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    const UNCERTAIN_INDICATORS: &[&str] = &[
+        "unexpected eof",
+        "timed out",
+        "i/o timeout",
+        "client.timeout",
+        "gateway timeout",
+        "request timeout",
+        "dial timeout",
+        "tls handshake timeout",
+        "deadline exceeded",
+        "connection reset",
+        "connection aborted",
+        "connection closed",
+        "connection refused",
+        "broken pipe",
+        "network is unreachable",
+        "host is unreachable",
+        "no such host",
+        "temporary failure in name resolution",
+        "error connecting to",
+        "tls handshake",
+        "dial tcp",
+        "read tcp",
+        "write tcp",
+        "context canceled",
+        "internal server error",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "bad gateway",
+        "service unavailable",
+    ];
+    UNCERTAIN_INDICATORS.iter().any(|pat| trimmed.contains(pat)) || has_ascii_word(trimmed, "eof")
 }
 
 fn request_pr_merge_with_timeout(
@@ -430,12 +442,15 @@ fn request_pr_merge_with_timeout(
         Ok(out) if out.success() => Ok(MergeRequest::Merged),
         Ok(out) => {
             let detail = sanitize_stderr(&out.stderr);
-            if let Some(code) = merge_refusal_code(&out.stderr) {
-                Err((format!("{code}: merge: gh pr merge rejected: {detail}"), 2))
-            } else {
+            if is_uncertain_merge_error(out.exit_code, &out.stderr) {
                 Ok(MergeRequest::Uncertain(format!(
-                    "merge: gh pr merge ended with an ambiguous error; remote merge status is uncertain: {detail}"
+                    "merge: gh pr merge ended with an ambiguous transport error; remote merge status is uncertain: {detail}"
                 )))
+            } else {
+                Err((
+                    format!("sha_mismatch: merge: gh pr merge rejected: {detail}"),
+                    2,
+                ))
             }
         }
     }
@@ -822,6 +837,12 @@ mod tests {
                 "echo 'Post https://api.github.com/graphql: unexpected EOF' >&2; exit 1",
                 "unexpected EOF",
             ),
+            (
+                "echo 'Post https://api.github.com/graphql: read tcp 10.0.0.1:443: connection reset by peer' >&2; exit 1",
+                "connection reset by peer",
+            ),
+            ("echo 'HTTP 502: Bad Gateway' >&2; exit 1", "HTTP 502"),
+            ("exit 1", "ambiguous transport error"),
             ("sleep 2 & exit 0", "pipe"),
         ] {
             let mut gh = Command::new("sh");
@@ -844,30 +865,64 @@ mod tests {
     #[test]
     fn request_pr_merge_distinguishes_clear_refusal_reasons() {
         let dir = temp_test_dir("af-merge-refusal");
-        for (stderr, reason) in [
+        for (exit_code, stderr) in [
+            (1, "head commit does not match"),
             (
+                1,
                 "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)",
-                "sha_mismatch:",
             ),
             (
+                1,
                 "Warning: merge queue enabled\nGraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)",
-                "sha_mismatch:",
             ),
             (
+                1,
                 "GraphQL: Head sha was modified. Review and try the merge again. (mergePullRequest)",
-                "sha_mismatch:",
             ),
             (
+                1,
                 "X Pull request example/repo#42 is not mergeable: the base branch policy prohibits the merge.",
-                "conflict_state:",
             ),
             (
+                1,
+                "GraphQL: Pull Request is not mergeable (mergePullRequest)",
+            ),
+            (
+                1,
+                "GraphQL: Pull request is still a draft (mergePullRequest)",
+            ),
+            (
+                1,
                 "GraphQL: Resource not accessible by integration (mergePullRequest)",
-                "conflict_state:",
+            ),
+            (1, "You are not authorized to merge this pull request"),
+            (
+                4,
+                "To get started with GitHub CLI, please run:  gh auth login",
+            ),
+            (4, ""),
+            (
+                1,
+                "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+            ),
+            (1, "unknown flag: --match-head-commit"),
+            (
+                1,
+                "GraphQL: Could not resolve to a PullRequest with the number of 42.",
+            ),
+            (
+                1,
+                "GraphQL: Required status check \"timeout-test\" is expected. (mergePullRequest)",
             ),
         ] {
             let mut gh = Command::new("sh");
-            gh.args(["-c", "printf '%s\n' \"$1\" >&2; exit 1", "gh", stderr]);
+            gh.args([
+                "-c",
+                "if [ -n \"$1\" ]; then printf '%s\n' \"$1\" >&2; fi; exit \"$2\"",
+                "gh",
+                stderr,
+                &exit_code.to_string(),
+            ]);
             let (why, code) = request_pr_merge_with_timeout(
                 gh,
                 &dir,
@@ -876,8 +931,8 @@ mod tests {
                 Duration::from_secs(5),
             )
             .unwrap_err();
-            assert_eq!(code, 2);
-            assert!(why.starts_with(reason), "{why}");
+            assert_eq!(code, 2, "{stderr} -> {why}");
+            assert!(why.starts_with("sha_mismatch:"), "{stderr} -> {why}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1096,28 +1151,264 @@ mod tests {
         assert_eq!(code_path, 1);
         assert!(why_path.contains("origin"), "{why_path}");
         std::fs::create_dir_all(&local_bare).unwrap();
-        validate_origin_remote(&leader, &common).unwrap();
+        let (why_empty_dir, code_empty_dir) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_empty_dir, 1);
+        assert!(why_empty_dir.contains("origin"), "{why_empty_dir}");
+        assert!(why_empty_dir.contains("Git repository"), "{why_empty_dir}");
+
+        let empty_subdir = leader.join("empty-subdir");
+        std::fs::create_dir_all(&empty_subdir).unwrap();
+        git(&["remote", "set-url", "origin", "empty-subdir"]);
+        let (why_subdir, code_subdir) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_subdir, 1);
+        assert!(why_subdir.contains("Git repository"), "{why_subdir}");
+
+        let empty_file_url = format!("file://{}", local_bare.display());
+        git(&["remote", "set-url", "origin", &empty_file_url]);
+        let (why_empty_file, code_empty_file) =
+            validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_empty_file, 1);
+        assert!(
+            why_empty_file.contains("Git repository"),
+            "{why_empty_file}"
+        );
+
         git(&["init", "--bare", "-q", local_bare.to_str().unwrap()]);
+        git(&["remote", "set-url", "origin", local_bare.to_str().unwrap()]);
+        validate_origin_remote(&leader, &common).unwrap();
         let local_url = format!("file://localhost{}/%62are.git", dir.display());
         git(&["remote", "set-url", "origin", &local_url]);
         validate_origin_remote(&leader, &common).unwrap();
 
-        for scheme in ["http", "https"] {
-            git(&[
-                "remote",
-                "set-url",
-                "origin",
-                &format!("{scheme}://user:secret_tok@github.com/example/repo.git"),
-            ]);
+        for (raw_url, leaked) in [
+            (
+                "http://user:secret_tok@github.com/example/repo.git",
+                "secret_tok",
+            ),
+            (
+                "https://user:secret_tok@github.com/example/repo.git",
+                "secret_tok",
+            ),
+            (
+                "https://user%3Asecret_tok%40github.com/example/repo.git",
+                "secret_tok",
+            ),
+            (
+                "https://github.com/example/repo.git?access%5Ftoken=secret_val",
+                "secret_val",
+            ),
+        ] {
+            git(&["remote", "set-url", "origin", raw_url]);
             let (why_secret, code_secret) = validate_origin_remote(&leader, &common).unwrap_err();
             assert_eq!(code_secret, 1);
             assert!(
                 why_secret.contains("cannot parse GitHub owner/repo"),
                 "{why_secret}"
             );
-            assert!(!why_secret.contains("secret_tok"));
+            assert!(!why_secret.contains(leaked), "{why_secret}");
+            assert!(!why_secret.contains("access%5Ftoken"), "{why_secret}");
         }
 
+        let git_config_path = common.join("config");
+        let existing_cfg = std::fs::read_to_string(&git_config_path).unwrap();
+        std::fs::write(
+            &git_config_path,
+            format!(
+                "{existing_cfg}\n[remote \"origin\"]\n\turl = \"https://github.com/example/repo?access%5Ftoken=secret_val\n"
+            ),
+        )
+        .unwrap();
+        let (why_cfg, code_cfg) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_cfg, 1);
+        assert!(why_cfg.contains("origin"), "{why_cfg}");
+        assert!(!why_cfg.contains("secret_val"), "{why_cfg}");
+        assert!(!why_cfg.contains("access%5Ftoken"), "{why_cfg}");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seed_pr_opened(common: &Path, run_id: &str, sha: &str) -> PrOpened {
+        let lock = lock_control(common).unwrap();
+        let pr = PrOpened {
+            run: run_id.to_owned(),
+            sha: sha.to_owned(),
+            url: format!("https://github.com/example/repo/pull/{}", run_id.len()),
+            number: 42,
+        };
+        control::append_under_lock(
+            common,
+            &lock,
+            "pr.opened",
+            json!({
+                "run": pr.run,
+                "sha": pr.sha,
+                "url": pr.url,
+                "number": pr.number,
+            }),
+        )
+        .unwrap();
+        pr
+    }
+
+    fn pr_merged_records_for_run(common: &Path, run_id: &str) -> Vec<PrMerged> {
+        control::read(common)
+            .unwrap()
+            .unwrap_or_default()
+            .records
+            .into_iter()
+            .filter_map(|rec| match rec.payload {
+                control::ControlPayload::PrMerged(m) if m.run == run_id => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn record_pr_merged_writes_exactly_one_record_and_prevents_duplicates() {
+        let common = temp_test_dir("af-merge-record-single");
+        let pr1 = seed_pr_opened(&common, ID, SHA);
+        assert!(pr_merged_records_for_run(&common, ID).is_empty());
+
+        let active_opts = MergeOpts {
+            run: ID.to_owned(),
+            expect: Some(SHA.to_owned()),
+            observed: false,
+        };
+        let (out1, code1) = record_pr_merged(&common, &active_opts, &pr1, SHA).unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out1).unwrap(),
+            json!({"run": ID, "sha": SHA, "observed": false})
+        );
+        assert_eq!(
+            pr_merged_records_for_run(&common, ID),
+            vec![PrMerged {
+                run: ID.to_owned(),
+                sha: SHA.to_owned(),
+                observed: false,
+            }]
+        );
+
+        let before = control::read(&common).unwrap().unwrap();
+        let obs_opts = MergeOpts {
+            run: ID.to_owned(),
+            expect: None,
+            observed: true,
+        };
+        for dup_opts in [&obs_opts, &active_opts] {
+            let (out_dup, code_dup) = record_pr_merged(&common, dup_opts, &pr1, SHA).unwrap();
+            assert_eq!(code_dup, 0);
+            assert_eq!(
+                serde_json::from_str::<Value>(&out_dup).unwrap(),
+                json!({"run": ID, "sha": SHA, "observed": false, "already_merged": true})
+            );
+        }
+        let after = control::read(&common).unwrap().unwrap();
+        assert_eq!(after.records.len(), before.records.len());
+        assert_eq!(after.raw_bytes.len(), before.raw_bytes.len());
+        assert_eq!(pr_merged_records_for_run(&common, ID).len(), 1);
+
+        let (why_mismatch, code_mismatch) = record_pr_merged(
+            &common,
+            &obs_opts,
+            &pr1,
+            "0000000000000000000000000000000000000000",
+        )
+        .unwrap_err();
+        assert_eq!(code_mismatch, 2);
+        assert!(why_mismatch.starts_with("sha_mismatch:"), "{why_mismatch}");
+        assert_eq!(pr_merged_records_for_run(&common, ID).len(), 1);
+
+        let id2 = "0192f3a4-5b6c-7000-8000-000000000002";
+        let pr2 = seed_pr_opened(&common, id2, SHA);
+        let obs2_opts = MergeOpts {
+            run: id2.to_owned(),
+            expect: None,
+            observed: true,
+        };
+        let active2_opts = MergeOpts {
+            run: id2.to_owned(),
+            expect: Some(SHA.to_owned()),
+            observed: false,
+        };
+        let (out2, code2) = record_pr_merged(&common, &obs2_opts, &pr2, SHA).unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out2).unwrap(),
+            json!({"run": id2, "sha": SHA, "observed": true})
+        );
+        for dup2_opts in [&active2_opts, &obs2_opts] {
+            let (out2_dup, code2_dup) = record_pr_merged(&common, dup2_opts, &pr2, SHA).unwrap();
+            assert_eq!(code2_dup, 0);
+            assert_eq!(
+                serde_json::from_str::<Value>(&out2_dup).unwrap(),
+                json!({"run": id2, "sha": SHA, "observed": true, "already_merged": true})
+            );
+        }
+        assert_eq!(
+            pr_merged_records_for_run(&common, id2),
+            vec![PrMerged {
+                run: id2.to_owned(),
+                sha: SHA.to_owned(),
+                observed: true,
+            }]
+        );
+        assert_eq!(pr_merged_records_for_run(&common, ID).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&common);
+    }
+
+    #[test]
+    fn record_pr_merged_concurrent_callers_append_only_one_record() {
+        use std::sync::{Arc, Barrier};
+
+        let common = Arc::new(temp_test_dir("af-merge-record-concurrent"));
+        let pr = seed_pr_opened(&common, ID, SHA);
+        let barrier = Arc::new(Barrier::new(2));
+
+        let c1 = Arc::clone(&common);
+        let b1 = Arc::clone(&barrier);
+        let p1 = pr.clone();
+        let t1 = std::thread::spawn(move || {
+            let opts = MergeOpts {
+                run: ID.to_owned(),
+                expect: Some(SHA.to_owned()),
+                observed: false,
+            };
+            b1.wait();
+            record_pr_merged(&c1, &opts, &p1, SHA).unwrap()
+        });
+
+        let c2 = Arc::clone(&common);
+        let b2 = Arc::clone(&barrier);
+        let p2 = pr.clone();
+        let t2 = std::thread::spawn(move || {
+            let opts = MergeOpts {
+                run: ID.to_owned(),
+                expect: None,
+                observed: true,
+            };
+            b2.wait();
+            record_pr_merged(&c2, &opts, &p2, SHA).unwrap()
+        });
+
+        let (out1, code1) = t1.join().unwrap();
+        let (out2, code2) = t2.join().unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(code2, 0);
+        let v1: Value = serde_json::from_str(&out1).unwrap();
+        let v2: Value = serde_json::from_str(&out2).unwrap();
+        let already_count = [v1.get("already_merged"), v2.get("already_merged")]
+            .into_iter()
+            .filter(|val| val == &Some(&json!(true)))
+            .count();
+        assert_eq!(already_count, 1, "{v1} / {v2}");
+
+        let recs = pr_merged_records_for_run(&common, ID);
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].run, ID);
+        assert_eq!(recs[0].sha, SHA);
+
+        let _ = std::fs::remove_dir_all(&*common);
     }
 }
