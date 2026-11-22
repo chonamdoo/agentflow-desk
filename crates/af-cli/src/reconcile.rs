@@ -1203,13 +1203,10 @@ fn cleanup_stale_files_in_run_dir_inner(
             continue;
         }
         if name == "pause.request" {
-            if !seams::disabled("req_owner_check") {
-                if let Ok(Some(preq)) = scope::read_pause_request(common, rid) {
-                    if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id) {
-                        if let Ok(()) = scope::remove_pause_request(common, rid) {
-                            removed_any = true;
-                        }
-                    }
+            match scope::remove_stale_pause_request(common, rid, Instant::now() + timer_cap) {
+                Ok(removed) => removed_any |= removed,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("remove {name}: {e}"));
                 }
             }
             continue;
@@ -2955,16 +2952,10 @@ fn reconcile_one_run_with_actor_cleanup(
                         "done"
                     } else if has_intent {
                         "aborted"
+                    } else if scope::ledger_is_paused(&initial_records) {
+                        "paused"
                     } else {
-                        let mut is_paused = false;
-                        for r in &initial_records {
-                            if matches!(r.payload, Payload::RunPaused(_)) {
-                                is_paused = true;
-                            } else if matches!(r.payload, Payload::RunResumed(_)) {
-                                is_paused = false;
-                            }
-                        }
-                        if is_paused { "paused" } else { "live" }
+                        "live"
                     }
                 }
             }
@@ -2992,15 +2983,8 @@ fn reconcile_one_run_with_actor_cleanup(
         }
     };
 
-    if !seams::disabled("req_owner_check") {
-        if let Ok(Some(preq)) = scope::read_pause_request(common, rid) {
-            let cur_boot = scope::current_boot_id();
-            if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id)
-                || preq.boot_id != cur_boot
-            {
-                let _ = scope::remove_pause_request_if_matching(common, rid, &preq);
-            }
-        }
+    if let Err(e) = scope::remove_stale_pause_request(common, rid, dl) {
+        push_pending_item(pending_out, "pause.request", e.to_string());
     }
 
     // Snapshot initial leaf deadness BEFORE acquiring lock (used for `relock_recheck` on live/done).
@@ -3353,6 +3337,32 @@ fn finish_aborted_post_lock_with_guard(
     }
 }
 
+fn read_paused_records(dir: &RunDir, rid: &str, pending: &mut Vec<Value>) -> Option<Vec<Record>> {
+    if seams::disabled("relock_recheck") {
+        return Some(Vec::new());
+    }
+    let bytes = match dir.read_ledger_quiet() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            push_pending_item(pending, "ledger_unreadable", format!("io:{e}"));
+            return None;
+        }
+    };
+    let read = af_core::read(&bytes, rid);
+    match scope::desired_state_checked(dir, &read) {
+        Ok(scope::DesiredState::Paused) => return Some(read.ledger.records),
+        Ok(scope::DesiredState::Aborted) => {
+            push_pending_item(pending, "promote", "desired_changed_to_aborted");
+        }
+        Ok(scope::DesiredState::Unknown) => {
+            push_pending_item(pending, "ledger_unreadable", "corrupt_under_lock");
+        }
+        Ok(_) => push_pending_item(pending, "thaw", "desired_changed_from_paused"),
+        Err(e) => push_pending_item(pending, "ledger_unreadable", format!("desired_state:{e}")),
+    }
+    None
+}
+
 pub(crate) fn reconcile_paused(
     leader: &Path,
     common: &Path,
@@ -3387,33 +3397,9 @@ pub(crate) fn reconcile_paused(
         }
     };
 
-    let mut records = Vec::new();
-    if !seams::disabled("relock_recheck") {
-        let bytes = dir.read_ledger_quiet().unwrap_or_default();
-        let read = af_core::read(&bytes, rid);
-        if read.error.is_some() {
-            drop(lock);
-            push_pending_item(pending_out, "ledger_unreadable", "corrupt_under_lock");
-            return;
-        }
-        let desired = scope::desired_state_checked(&dir, &read);
-        if !matches!(desired, Ok(scope::DesiredState::Paused)) {
-            drop(lock);
-            return;
-        }
-        records = read.ledger.records;
-    }
-
-    if !seams::disabled("req_owner_check") {
-        if let Ok(Some(preq)) = scope::read_pause_request(common, rid) {
-            let cur_boot = scope::current_boot_id();
-            if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id)
-                || preq.boot_id != cur_boot
-            {
-                let _ = scope::remove_pause_request_if_matching(common, rid, &preq);
-            }
-        }
-    }
+    let Some(records) = read_paused_records(&dir, rid, pending_out) else {
+        return;
+    };
 
     let scope_lookup = scope::lookup_run_scope(common, rid);
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
@@ -3443,8 +3429,8 @@ pub(crate) fn reconcile_paused(
         }
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => true,
         RunScopeLookup::Error(e) => {
-            push_pending_item(pending_out, "scope_lookup", format!("{e}"));
-            false
+            push_pending_item(pending_out, "scope_lookup", e);
+            return;
         }
     };
 
@@ -3454,8 +3440,8 @@ pub(crate) fn reconcile_paused(
         {
             push_pending_item(pending_out, "verify_dir", format!("{e}"));
         }
+        let _ = cleanup_index_lock_3cond(common, rid, &records, scope_empty, done_out, pending_out);
     }
-    let _ = cleanup_index_lock_3cond(common, rid, &records, scope_empty, done_out, pending_out);
 
     drop(lock);
 
@@ -3479,19 +3465,8 @@ pub(crate) fn reconcile_paused(
         }
     };
 
-    if !seams::disabled("relock_recheck") {
-        let bytes = dir.read_ledger_quiet().unwrap_or_default();
-        let read = af_core::read(&bytes, rid);
-        if read.error.is_some() {
-            drop(lock2);
-            push_pending_item(pending_out, "ledger_unreadable", "corrupt_under_lock");
-            return;
-        }
-        let desired = scope::desired_state_checked(&dir, &read);
-        if !matches!(desired, Ok(scope::DesiredState::Paused)) {
-            drop(lock2);
-            return;
-        }
+    if read_paused_records(&dir, rid, pending_out).is_none() {
+        return;
     }
 
     let gate_wait = dl
@@ -3510,6 +3485,15 @@ pub(crate) fn reconcile_paused(
             return;
         }
     };
+
+    if let Err(e) = gate.verify_inode() {
+        push_pending_item(
+            pending_out,
+            "commit_gate",
+            format!("commit_gate_verify:{e}"),
+        );
+        return;
+    }
 
     let aborted_now = match dir.has_checked("aborted.json") {
         Ok(v) => v,
@@ -3558,50 +3542,67 @@ pub(crate) fn reconcile_paused(
         return;
     }
 
-    if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
-        if !seams::disabled("recheck_empty") && !matches!(sc.populated(), Ok(false)) {
-            push_pending_item(pending_out, "rmdir", "scope_not_empty");
-            drop(gate);
-            drop(lock2);
-            return;
-        }
-        let mut leaves_clean = true;
-        match sc.leaves() {
-            Ok(leaves) => {
-                for leaf in leaves {
-                    match leaf.remove() {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            leaves_clean = false;
-                            push_pending_item(pending_out, "leaf", "leaf_busy_or_populated");
-                        }
-                        Err(e) => {
-                            leaves_clean = false;
-                            push_pending_item(pending_out, "leaf", format!("{e}"));
-                        }
+    let scope_lookup = scope::lookup_run_scope(common, rid);
+    match &scope_lookup {
+        RunScopeLookup::Active { scope: sc, .. } => {
+            if !seams::disabled("recheck_empty") {
+                match sc.populated() {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        push_pending_item(pending_out, "rmdir", "scope_not_empty");
+                        return;
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "rmdir", format!("populated_read:{e}"));
+                        return;
                     }
                 }
             }
-            Err(e) => {
-                leaves_clean = false;
-                push_pending_item(pending_out, "leaf", format!("{e}"));
+            let mut leaves_clean = true;
+            match sc.leaves() {
+                Ok(leaves) => {
+                    for leaf in leaves {
+                        match leaf.remove() {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                leaves_clean = false;
+                                push_pending_item(pending_out, "leaf", "leaf_busy_or_populated");
+                            }
+                            Err(e) => {
+                                leaves_clean = false;
+                                push_pending_item(pending_out, "leaf", format!("{e}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    leaves_clean = false;
+                    push_pending_item(pending_out, "leaf", format!("{e}"));
+                }
+            }
+            if leaves_clean {
+                if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
+                    push_pending_item(pending_out, "receipts", format!("{e}"));
+                }
+            }
+            match sc.thaw() {
+                Ok(()) => push_done_once(done_out, "thaw"),
+                Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
             }
         }
-        if leaves_clean {
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {
             if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
                 push_pending_item(pending_out, "receipts", format!("{e}"));
             }
         }
-        match sc.thaw() {
-            Ok(()) => push_done_once(done_out, "thaw"),
-            Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
-        }
-    } else if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
-        push_pending_item(pending_out, "receipts", format!("{e}"));
+        RunScopeLookup::Error(e) => push_pending_item(pending_out, "scope_lookup", e),
     }
 
     drop(gate);
     drop(lock2);
+    if let Err(e) = scope::remove_stale_pause_request(common, rid, dl) {
+        push_pending_item(pending_out, "pause.request", e.to_string());
+    }
 }
 
 /// CONTRACTS.md §6.2 `aborted` reconciliation (steps 0–8).
@@ -3692,17 +3693,6 @@ fn reconcile_aborted(
     };
 
     // Under `run.lock`: authoritative scope lookup & ledger/intent inspection.
-    if !seams::disabled("req_owner_check") {
-        if let Ok(Some(preq)) = scope::read_pause_request(common, rid) {
-            let cur_boot = scope::current_boot_id();
-            if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id)
-                || preq.boot_id != cur_boot
-            {
-                let _ = scope::remove_pause_request_if_matching(common, rid, &preq);
-            }
-        }
-    }
-
     let scope_lookup = scope::lookup_run_scope(common, rid);
 
     let has_intent_locked = match dir.has_checked("abort.intent") {
@@ -4268,17 +4258,6 @@ fn reconcile_done(
     }
     let force_all = end_workers || has_intent || has_end_workers_intent;
 
-    if !seams::disabled("req_owner_check") {
-        if let Ok(Some(preq)) = scope::read_pause_request(common, rid) {
-            let cur_boot = scope::current_boot_id();
-            if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id)
-                || preq.boot_id != cur_boot
-            {
-                let _ = scope::remove_pause_request_if_matching(common, rid, &preq);
-            }
-        }
-    }
-
     let scope_lookup = scope::lookup_run_scope(common, rid);
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
 
@@ -4608,15 +4587,7 @@ fn reconcile_live(
                     push_pending_item(pending_out, "thaw", "desired_changed_to_done");
                     return "done";
                 }
-                let mut is_paused = false;
-                for r in &read.ledger.records {
-                    if matches!(r.payload, Payload::RunPaused(_)) {
-                        is_paused = true;
-                    } else if matches!(r.payload, Payload::RunResumed(_)) {
-                        is_paused = false;
-                    }
-                }
-                if is_paused {
+                if scope::ledger_is_paused(&read.ledger.records) {
                     drop(lock);
                     if Instant::now() < dl {
                         reconcile_paused(
@@ -4679,22 +4650,14 @@ fn reconcile_live(
         }
     }
 
-    if !seams::disabled("req_owner_check") {
-        if let Ok(Some(preq)) = scope::read_pause_request(common, rid) {
-            let cur_boot = scope::current_boot_id();
-            if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id)
-                || preq.boot_id != cur_boot
-            {
-                let _ = scope::remove_pause_request_if_matching(common, rid, &preq);
-            }
-        }
-    }
-
     let scope_lookup = scope::lookup_run_scope(common, rid);
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
 
     match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
+            if let Err(e) = sc.populated() {
+                push_pending_item(pending_out, "rmdir", format!("populated_read:{e}"));
+            }
             // (a) Thaw unrecorded freeze — serialized against `commit.gate` (#189 B1) so
             // `publish_abort_intent` cannot race between our intent check and `thaw()`;
             // fails closed on stat errors (NEVER `.unwrap_or(true)`!).
@@ -4830,6 +4793,13 @@ fn reconcile_live(
                             }
                         };
                         if !should_kill {
+                            if let Err(e) = leaf.populated() {
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    format!("populated_read:{e}"),
+                                );
+                            }
                             active_leaf_names.push(lname);
                             continue;
                         }

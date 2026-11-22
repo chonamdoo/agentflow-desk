@@ -94,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run", default=None)
     parser.add_argument("--af-bin", default=None)
     parser.add_argument("--check-req-exists", default=None)
+    parser.add_argument("--call-ready-file", type=Path)
     args = parser.parse_args(argv)
 
     start_mono = time.monotonic()
@@ -153,6 +154,11 @@ def main(argv: list[str] | None = None) -> int:
         call_env = dict(os.environ)
         if args.run and "AF_RUN" not in call_env:
             call_env["AF_RUN"] = args.run
+        if args.call_ready_file:
+            harness.wait_until(
+                lambda: (args.call_ready_file.is_file(), "waiting for call readiness"),
+                timeout_s=15.0,
+            )
         for cmd in args.call:
             res = subprocess.run(
                 cmd,

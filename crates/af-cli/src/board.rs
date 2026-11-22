@@ -295,7 +295,14 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
         }
     };
     view.scope_exists = true;
-    view.frozen = sc.frozen().unwrap_or(false);
+    match sc.frozen() {
+        Ok(frozen) => view.frozen = frozen,
+        Err(_) => view.scope_error = true,
+    }
+    match sc.populated() {
+        Ok(populated) => view.has_members = populated,
+        Err(_) => view.scope_error = true,
+    }
     let mut leaves = match sc.leaves() {
         Ok(l) => l,
         Err(_) => {
@@ -306,8 +313,20 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
     leaves.sort_by(|a, b| a.name().cmp(b.name()));
     for leaf in leaves {
         let name = leaf.name().to_owned();
-        let members = leaf.members().unwrap_or_default().len();
-        let populated = members > 0 || leaf.populated().unwrap_or(false);
+        let members = match leaf.members() {
+            Ok(members) => members.len(),
+            Err(_) => {
+                view.scope_error = true;
+                0
+            }
+        };
+        let populated = match leaf.populated() {
+            Ok(populated) => members > 0 || populated,
+            Err(_) => {
+                view.scope_error = true;
+                members > 0
+            }
+        };
         if populated {
             view.has_members = true;
         }
@@ -320,9 +339,6 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
             supervisor_alive,
             owner_alive,
         });
-    }
-    if !view.has_members && sc.populated().unwrap_or(false) {
-        view.has_members = true;
     }
     view
 }
@@ -559,22 +575,8 @@ fn analyze_run_records(
         "done"
     } else if has_intent {
         "aborted"
-    } else if let Some(recs) = records {
-        let mut paused = false;
-        for r in recs {
-            if matches!(r.payload, Payload::RunPaused(_)) {
-                paused = true;
-            } else if matches!(r.payload, Payload::RunResumed(_)) {
-                paused = false;
-            }
-        }
-        if paused {
-            "paused"
-        } else if ledger_unreadable {
-            "unknown"
-        } else {
-            "live"
-        }
+    } else if records.is_some_and(scope::ledger_is_paused) {
+        "paused"
     } else if ledger_unreadable {
         "unknown"
     } else {
@@ -671,6 +673,11 @@ fn run_cleanup_ro(
     if scope_view.scope_error {
         pending.push("rmdir".to_owned());
     }
+    if matches!(analysis.desired, "live" | "paused")
+        && !matches!(scope::stale_pause_request(common, run_id), Ok(None))
+    {
+        pending.push("pause.request".to_owned());
+    }
     match analysis.desired {
         "aborted" => {
             if analysis.intent_pending {
@@ -730,14 +737,6 @@ fn run_cleanup_ro(
             }
             if run_index_lock_exists(common, records) {
                 pending.push("index_lock".to_owned());
-            }
-            if let Ok(Some(preq)) = scope::read_pause_request(common, run_id) {
-                let cur_boot = scope::current_boot_id();
-                if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id)
-                    || preq.boot_id != cur_boot
-                {
-                    pending.push("pause.request".to_owned());
-                }
             }
         }
         "done" => {

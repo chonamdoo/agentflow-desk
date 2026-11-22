@@ -23,7 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_core::ledger::Record;
-use af_core::record::AbortCause;
+use af_core::record::{AbortCause, Payload};
 use af_sandbox::cgroup::{
     GRADE_A, InitError, Leaf, Root, SCOPE_SCHEMA, Scope, ScopeJson, join_self_hint, read_scope_json,
 };
@@ -33,7 +33,7 @@ use af_sandbox::supervise::{
 };
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, fstat, fsync, linkat, mkdirat, open, openat, renameat,
-    unlinkat,
+    statat, unlinkat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -885,24 +885,6 @@ pub fn receipt_supervisor_alive(receipt: &LeafReceipt) -> bool {
     receipt_supervisor_state(receipt, true)
 }
 
-pub fn supervisor_process_alive(sup: &ProcessStamp, boot_id: &str) -> bool {
-    let dummy = LeafReceipt {
-        schema: RECEIPT_SCHEMA,
-        state: String::new(),
-        run: String::new(),
-        leaf: String::new(),
-        role: String::new(),
-        task: String::new(),
-        attempt: 0,
-        supervisor: *sup,
-        boot_id: boot_id.to_owned(),
-        created: 0,
-        child: None,
-        argv0: None,
-    };
-    receipt_supervisor_alive(&dummy)
-}
-
 /// Whether ANY verified active (non-stopped, non-zombie) supervisor receipt currently exists for `run`
 /// (CONTRACTS.md §6.6: stopped supervisors do NOT count as active recovery).
 pub fn has_live_supervisor(common: &Path, run: &str) -> bool {
@@ -1004,24 +986,78 @@ pub fn desired_state_checked(
     if read.error.is_some() {
         return Ok(DesiredState::Unknown);
     }
-    let mut paused = false;
-    for r in &read.ledger.records {
-        if r.kind == "run.paused" {
-            paused = true;
-        } else if r.kind == "run.resumed" {
-            paused = false;
-        }
-    }
-    if paused {
+    if ledger_is_paused(&read.ledger.records) {
         return Ok(DesiredState::Paused);
     }
     Ok(DesiredState::Live)
 }
 
-pub fn read_pause_request_fd(
-    run_fd: &OwnedFd,
-    expected_run: Option<&str>,
-) -> io::Result<Option<PauseRequest>> {
+pub fn ledger_is_paused(records: &[Record]) -> bool {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record.payload {
+            Payload::RunPaused(_) => Some(true),
+            Payload::RunResumed(_) => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+pub struct ObservedPauseRequest {
+    pub request: PauseRequest,
+    file: File,
+}
+
+impl ObservedPauseRequest {
+    pub fn matches(&self, other: &Self) -> io::Result<bool> {
+        if self.request != other.request {
+            return Ok(false);
+        }
+        let observed = fstat(&self.file)?;
+        let current = fstat(&other.file)?;
+        Ok(observed.st_dev == current.st_dev && observed.st_ino == current.st_ino)
+    }
+}
+
+const PAUSE_REQUEST_LOCK_WAIT: Duration = Duration::from_millis(100);
+
+fn lock_pause_request(run_fd: &OwnedFd, deadline: Instant) -> io::Result<File> {
+    let deadline = deadline.min(Instant::now() + PAUSE_REQUEST_LOCK_WAIT);
+    let fd = openat(
+        run_fd,
+        "pause.request.lock",
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let locked = fstat(&fd)?;
+    if !FileType::from_raw_mode(locked.st_mode).is_file() {
+        return Err(io::Error::other("pause.request.lock is not a regular file"));
+    }
+    let file = File::from(fd);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pause.request.lock is held; try again",
+            ));
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+    }
+    let current = statat(run_fd, "pause.request.lock", AtFlags::SYMLINK_NOFOLLOW)?;
+    if locked.st_dev != current.st_dev || locked.st_ino != current.st_ino {
+        return Err(io::Error::other("pause.request.lock was replaced"));
+    }
+    Ok(file)
+}
+
+fn read_pause_request_fd(run_fd: &OwnedFd, run: &str) -> io::Result<Option<ObservedPauseRequest>> {
     let fd = match openat(
         run_fd,
         "pause.request",
@@ -1029,45 +1065,77 @@ pub fn read_pause_request_fd(
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io::Error::from(e)),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
-    let st = fstat(&fd).map_err(io::Error::from)?;
+    let st = fstat(&fd)?;
     if !FileType::from_raw_mode(st.st_mode).is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "pause.request is not a regular file",
         ));
     }
-    let file = File::from(fd);
+    let mut file = File::from(fd);
     let mut bytes = Vec::new();
-    file.take(MAX_SMALL_FILE_BYTES).read_to_end(&mut bytes)?;
-    let req: PauseRequest = serde_json::from_slice(&bytes).map_err(|e| {
+    (&mut file)
+        .take(MAX_SMALL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SMALL_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pause.request is too large",
+        ));
+    }
+    let request: PauseRequest = serde_json::from_slice(&bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid pause.request: {e}"),
         )
     })?;
-    if req.schema != 1 {
+    if request.schema != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "pause.request schema mismatch",
         ));
     }
-    if let Some(exp) = expected_run {
-        if !exp.is_empty() && req.run != exp {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "pause.request run mismatch",
-            ));
-        }
+    if request.run != run {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pause.request run mismatch",
+        ));
     }
-    Ok(Some(req))
+    Ok(Some(ObservedPauseRequest { request, file }))
 }
 
-pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<PauseRequest>> {
+pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<ObservedPauseRequest>> {
     let run_fd = open_run_dirfd(common, run)?;
-    read_pause_request_fd(&run_fd, Some(run))
+    read_pause_request_fd(&run_fd, run)
+}
+
+pub fn stale_pause_request(common: &Path, run: &str) -> io::Result<Option<ObservedPauseRequest>> {
+    let Some(observed) = read_pause_request(common, run)? else {
+        return Ok(None);
+    };
+    let request = &observed.request;
+    if valid_leaf_name(&request.leaf)
+        && let Some(receipt) = read_receipt_checked(common, run, &request.leaf)?
+        && receipt.supervisor == request.supervisor
+        && receipt.boot_id == request.boot_id
+        && receipt_supervisor_alive(&receipt)
+    {
+        return Ok(None);
+    }
+    Ok(Some(observed))
+}
+
+pub fn remove_stale_pause_request(common: &Path, run: &str, deadline: Instant) -> io::Result<bool> {
+    if seams::disabled("req_owner_check") {
+        return Ok(false);
+    }
+    match stale_pause_request(common, run)? {
+        Some(observed) => remove_pause_request_if_matching(common, run, &observed, deadline),
+        None => Ok(false),
+    }
 }
 
 pub fn publish_pause_request(
@@ -1078,135 +1146,88 @@ pub fn publish_pause_request(
     boot_id: &str,
 ) -> io::Result<()> {
     let run_fd = open_run_dirfd(common, run)?;
-    if let Ok(Some(existing)) = read_pause_request(common, run) {
-        if existing.leaf == leaf && existing.supervisor == supervisor && existing.boot_id == boot_id
-        {
-            return Ok(());
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "pause.request already exists for another owner",
-            ));
-        }
-    }
-    let req = PauseRequest {
+    let _lock = lock_pause_request(&run_fd, Instant::now() + PAUSE_REQUEST_LOCK_WAIT)?;
+    let request = PauseRequest {
         schema: 1,
         run: run.to_owned(),
         leaf: leaf.to_owned(),
         supervisor,
         boot_id: boot_id.to_owned(),
     };
-    let mut bytes = serde_json::to_vec(&req).map_err(io::Error::other)?;
+    if let Some(existing) = read_pause_request_fd(&run_fd, run)? {
+        if existing.request == request {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "pause.request already exists for another owner",
+        ));
+    }
+    let mut bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
     bytes.push(b'\n');
     let tmp_name = format!(
         "pause.request.tmp.{}.{}",
         std::process::id(),
         next_tmp_seq()
     );
-    let tmp_fd = match openat(
+    let tmp_fd = openat(
         &run_fd,
         &tmp_name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o644),
-    ) {
-        Ok(fd) => fd,
-        Err(e) => return Err(io::Error::from(e)),
-    };
-    let write_res = (|| -> io::Result<()> {
-        let mut f = File::from(tmp_fd);
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+        Mode::from_raw_mode(0o644),
+    )?;
+    let publish = (|| -> io::Result<()> {
+        let mut file = File::from(tmp_fd);
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        linkat(
+            &run_fd,
+            &tmp_name,
+            &run_fd,
+            "pause.request",
+            AtFlags::empty(),
+        )?;
         Ok(())
     })();
-    if let Err(e) = write_res {
-        let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
-        return Err(e);
-    }
-    match linkat(
-        &run_fd,
-        &tmp_name,
-        &run_fd,
-        "pause.request",
-        AtFlags::empty(),
-    ) {
-        Ok(()) => {
-            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
-            fsync(&run_fd).map_err(io::Error::from)?;
-            Ok(())
-        }
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::AlreadyExists => {
-            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
-            match read_pause_request(common, run) {
-                Ok(Some(existing))
-                    if existing.leaf == leaf
-                        && existing.supervisor == supervisor
-                        && existing.boot_id == boot_id =>
-                {
-                    Ok(())
-                }
-                Ok(Some(_)) => Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "pause.request belongs to another owner",
-                )),
-                _ => Err(io::Error::from(e)),
-            }
-        }
-        Err(e) => {
-            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
-            Err(io::Error::from(e))
-        }
-    }
+    let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+    publish?;
+    fsync(&run_fd)?;
+    Ok(())
 }
 
 pub fn remove_pause_request_if_matching(
     common: &Path,
     run: &str,
-    expected: &PauseRequest,
+    expected: &ObservedPauseRequest,
+    deadline: Instant,
 ) -> io::Result<bool> {
     let run_fd = open_run_dirfd(common, run)?;
-    let fd = match openat(
-        &run_fd,
-        "pause.request",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(io::Error::from(e)),
-    };
-    let st = fstat(&fd).map_err(io::Error::from)?;
-    if !FileType::from_raw_mode(st.st_mode).is_file() {
-        return Ok(false);
-    }
-    let file = File::from(fd);
-    let mut bytes = Vec::new();
-    file.take(MAX_SMALL_FILE_BYTES).read_to_end(&mut bytes)?;
-    let Ok(actual) = serde_json::from_slice::<PauseRequest>(&bytes) else {
+    let _lock = lock_pause_request(&run_fd, deadline)?;
+    let Some(actual) = read_pause_request_fd(&run_fd, run)? else {
         return Ok(false);
     };
-    if actual != *expected {
+    if !expected.matches(&actual)? {
         return Ok(false);
     }
-    match unlinkat(&run_fd, "pause.request", AtFlags::empty()) {
+    unlink_pause_request(&run_fd)
+}
+
+fn unlink_pause_request(run_fd: &OwnedFd) -> io::Result<bool> {
+    match unlinkat(run_fd, "pause.request", AtFlags::empty()) {
         Ok(()) => {
-            fsync(&run_fd).map_err(io::Error::from)?;
+            fsync(run_fd)?;
             Ok(true)
         }
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(io::Error::from(e)),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
-pub fn remove_pause_request(common: &Path, run: &str) -> io::Result<()> {
+pub fn remove_pause_request(common: &Path, run: &str, deadline: Instant) -> io::Result<()> {
     let run_fd = open_run_dirfd(common, run)?;
-    match unlinkat(&run_fd, "pause.request", AtFlags::empty()) {
-        Ok(()) => {
-            fsync(&run_fd).map_err(io::Error::from)?;
-            Ok(())
-        }
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io::Error::from(e)),
-    }
+    let _lock = lock_pause_request(&run_fd, deadline)?;
+    unlink_pause_request(&run_fd)?;
+    Ok(())
 }
 
 pub fn find_inleaf_worker_identity(common: &Path, run: &str) -> io::Result<(String, LeafReceipt)> {
@@ -2942,19 +2963,16 @@ fn execute_gated(
                     if let Ok(Some(preq)) = read_pause_request(&common_c, &run_c) {
                         let cur_boot = current_boot_id();
                         let owner_match = seams::disabled("req_owner_check")
-                            || (preq.supervisor == sup_stamp
-                                && preq.leaf == leaf_name_c
-                                && preq.boot_id == cur_boot);
+                            || (preq.request.supervisor == sup_stamp
+                                && preq.request.leaf == leaf_name_c
+                                && preq.request.boot_id == cur_boot);
                         if owner_match {
-                            let live = watch_dir
-                                .as_ref()
-                                .map(|d| {
-                                    let b = d.read_ledger_quiet().unwrap_or_default();
-                                    let rd = af_core::read(&b, &run_c);
-                                    matches!(desired_state_checked(d, &rd), Ok(DesiredState::Live))
-                                })
-                                .unwrap_or(false);
-                            if live {
+                            let desired = watch_dir.as_ref().and_then(|dir| {
+                                let bytes = dir.read_ledger_quiet().ok()?;
+                                let read = af_core::read(&bytes, &run_c);
+                                desired_state_checked(dir, &read).ok()
+                            });
+                            if desired == Some(DesiredState::Live) {
                                 drop(stopped);
                                 let _ = crate::lifecycle::perform_pause_procedure(
                                     &leader_c,
@@ -2968,8 +2986,20 @@ fn execute_gated(
                                 if *stopped {
                                     break;
                                 }
-                            } else {
-                                let _ = remove_pause_request_if_matching(&common_c, &run_c, &preq);
+                            } else if matches!(
+                                desired,
+                                Some(
+                                    DesiredState::Paused
+                                        | DesiredState::Done
+                                        | DesiredState::Aborted
+                                )
+                            ) {
+                                let _ = remove_pause_request_if_matching(
+                                    &common_c,
+                                    &run_c,
+                                    &preq,
+                                    Instant::now() + PAUSE_REQUEST_LOCK_WAIT,
+                                );
                             }
                         }
                     }
@@ -5156,6 +5186,39 @@ mod tests {
     use super::*;
 
     const SAMPLE_RUN: &str = "0194b8c0-1234-7000-8000-000000000001";
+
+    #[test]
+    fn pause_request_lock_serializes_publish_and_checked_delete() {
+        let tmp = std::env::temp_dir().join(format!(
+            "af-pause-request-{}-{}",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        fs::create_dir_all(tmp.join("agent-flow").join("runs").join(SAMPLE_RUN)).unwrap();
+        let owner = ProcessStamp {
+            pid: 123,
+            start_time: 456,
+        };
+        let publish = || publish_pause_request(&tmp, SAMPLE_RUN, "worker-1", owner, "boot");
+        let remove = |request: &ObservedPauseRequest| {
+            remove_pause_request_if_matching(&tmp, SAMPLE_RUN, request, Instant::now())
+        };
+
+        publish().unwrap();
+        let old = read_pause_request(&tmp, SAMPLE_RUN).unwrap().unwrap();
+        let run_fd = open_run_dirfd(&tmp, SAMPLE_RUN).unwrap();
+        let held = lock_pause_request(&run_fd, Instant::now()).unwrap();
+        assert_eq!(remove(&old).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(publish().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(held);
+
+        assert!(remove(&old).unwrap());
+        publish().unwrap();
+        assert!(!remove(&old).unwrap());
+        let new = read_pause_request(&tmp, SAMPLE_RUN).unwrap().unwrap();
+        assert!(remove(&new).unwrap());
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn parse_scope_init_variants() {
