@@ -460,10 +460,14 @@ fn spec_dirty_exemption(
     let ([only], Some(spec), 1, false) = (paths, spec, raw_entries, non_utf8) else {
         return false;
     };
+    only == C0_SPEC && is_lexical_c0_spec(leader, cwd, spec)
+}
+
+fn is_lexical_c0_spec(leader: &Path, cwd: &Path, spec: &str) -> bool {
     let (Some(full), Some(leader)) = (lexical(&cwd.join(spec)), lexical(leader)) else {
         return false;
     };
-    only == C0_SPEC && full.strip_prefix(&leader).ok() == Some(Path::new(C0_SPEC))
+    full.strip_prefix(&leader).ok() == Some(Path::new(C0_SPEC))
 }
 
 /// The bytes of `<leader>/<rel>`, opened once: the leader directory with
@@ -472,6 +476,10 @@ fn spec_dirty_exemption(
 /// No path is resolved twice, so a swap of a component for a symlink after
 /// the snapshot cannot send the read elsewhere.
 fn read_nofollow(leader: &Path, rel: &str, max: u64) -> std::io::Result<Vec<u8>> {
+    read_nofollow_limited(leader, rel, Some(max))
+}
+
+fn read_nofollow_limited(leader: &Path, rel: &str, max: Option<u64>) -> std::io::Result<Vec<u8>> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
     let io = std::io::Error::from;
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -494,13 +502,20 @@ fn read_nofollow(leader: &Path, rel: &str, max: u64) -> std::io::Result<Vec<u8>>
     if !FileType::from_raw_mode(stat.st_mode).is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    if u64::try_from(stat.st_size).is_ok_and(|size| size > max) {
+    if let Some(limit) = max
+        && u64::try_from(stat.st_size).is_ok_and(|size| size > limit)
+    {
         return Err(std::io::Error::other("larger than the exempt spec limit"));
     }
     let mut bytes = Vec::new();
-    fs::File::from(fd).take(max + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(std::io::Error::other("larger than the exempt spec limit"));
+    let mut file = fs::File::from(fd);
+    if let Some(limit) = max {
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(std::io::Error::other("larger than the exempt spec limit"));
+        }
+    } else {
+        file.read_to_end(&mut bytes)?;
     }
     Ok(bytes)
 }
@@ -4767,11 +4782,27 @@ fn check_hold(ctl: &crate::control::ControlState) -> R<()> {
     Ok(())
 }
 
+fn read_step0_spec(
+    leader: &Path,
+    cwd: &Path,
+    spec_arg: &str,
+    allow_dirty: bool,
+) -> R<(PathBuf, Vec<u8>)> {
+    if !allow_dirty
+        && is_lexical_c0_spec(leader, cwd, spec_arg)
+        && let Ok(bytes) = read_nofollow_limited(leader, C0_SPEC, None)
+    {
+        return Ok((leader.join(C0_SPEC), bytes));
+    }
+    let path = cwd.join(spec_arg);
+    let bytes =
+        fs::read(&path).map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+    Ok((path, bytes))
+}
+
 fn validate_spec_text(opts: &Options, ctx: &Ctx) -> R<()> {
     if let Some(spec_arg) = &opts.spec {
-        let path = ctx.cwd.join(spec_arg);
-        let bytes = fs::read(&path)
-            .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+        let (path, bytes) = read_step0_spec(&ctx.leader, &ctx.cwd, spec_arg, opts.allow_dirty)?;
         let text = String::from_utf8(bytes)
             .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
         let doc = parse_spec_doc(&text)
@@ -6468,6 +6499,83 @@ mod tests {
         assert_eq!(
             read_exempt_spec(&leader, Some(&format!("??:{sha}"))),
             Err("unreadable")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step0_spec_reads_lexical_c0_path_without_following_symlinks() {
+        let root = scratch("spec-step0");
+        let leader_dir = root.join("leader");
+        fs::create_dir_all(leader_dir.join(".agent-flow")).unwrap();
+        fs::create_dir_all(leader_dir.join("docs")).unwrap();
+        let leader_spec = b"- S1: leader spec (verify: manual)\n";
+        let real_spec = b"- S2: real spec (verify: manual)\n";
+        fs::write(leader_dir.join(C0_SPEC), leader_spec).unwrap();
+        fs::write(leader_dir.join("docs/real.md"), real_spec).unwrap();
+        std::os::unix::fs::symlink("docs/real.md", leader_dir.join("spec-alias.md")).unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(elsewhere.join(".agent-flow")).unwrap();
+        fs::create_dir_all(elsewhere.join("sub")).unwrap();
+        fs::write(
+            elsewhere.join(".agent-flow/spec.md"),
+            b"- S9: other spec (verify: manual)\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("sub"), leader_dir.join(".agent-flow/x"))
+            .unwrap();
+        let leader = canonical(&leader_dir);
+
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", false).unwrap(),
+            (leader.join(C0_SPEC), leader_spec.to_vec())
+        );
+        let abs = leader.join(C0_SPEC).to_string_lossy().into_owned();
+        assert_eq!(
+            read_step0_spec(&leader, &leader, &abs, false).unwrap().1,
+            leader_spec
+        );
+        assert_eq!(
+            read_step0_spec(&leader, &leader, ".agent-flow/x/../spec.md", false)
+                .unwrap()
+                .1,
+            leader_spec
+        );
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", true)
+                .unwrap_err()
+                .code,
+            "spec_invalid"
+        );
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "./x/../docs/real.md", false)
+                .unwrap_err()
+                .code,
+            "spec_invalid"
+        );
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "spec-alias.md", false)
+                .unwrap()
+                .1,
+            real_spec
+        );
+
+        let oversize = vec![b'z'; SPEC_EXEMPT_MAX as usize + 64];
+        fs::write(leader.join(C0_SPEC), &oversize).unwrap();
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", false)
+                .unwrap()
+                .1
+                .len(),
+            oversize.len()
+        );
+
+        fs::remove_file(leader.join(C0_SPEC)).unwrap();
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", false)
+                .unwrap_err()
+                .code,
+            "spec_invalid"
         );
         let _ = fs::remove_dir_all(&root);
     }
