@@ -97,8 +97,12 @@ def _restore_delegate_service():
             _assert_ok(_systemctl("daemon-reload"))
             if active == "active":
                 _assert_ok(_systemctl("start", UNIT))
+            elif _unit_state()[1] == "failed":
+                _assert_ok(_systemctl("reset-failed", UNIT))
             if stopped is not None:
-                _assert_ok(stopped)
+                assert stopped.returncode == 0 or (
+                    stopped.returncode == 5 and "not loaded" in stopped.stderr.lower()
+                ), f"rc={stopped.returncode}: {stopped.stdout}{stopped.stderr}"
             assert _unit_state() == (enabled, active)
 
 
@@ -270,7 +274,7 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, *, disable: bool):
         "import json, os, pathlib, subprocess\n"
         f"config = json.loads(subprocess.check_output({init!r}, text=True))\n"
         f"board = json.loads(subprocess.check_output({[str(af_bin), 'status', '--board']!r}, text=True))\n"
-        f"started = json.loads(subprocess.check_output({start!r}, text=True).splitlines()[-1])\n"
+        f"started = [json.loads(line) for line in subprocess.check_output({start!r}, text=True).splitlines() if line.strip().startswith('{{')][-1]\n"
         "run = started['run']\n"
         "data = dict(pid=os.getpid(), group=pathlib.Path('/proc/self/cgroup').read_text(), root=config['root'], board=board, started=started)\n"
         f"pathlib.Path({str(report)!r}).write_text(json.dumps(data))\n"
@@ -424,16 +428,23 @@ def test_worker_cannot_reach_user_manager_by_env(tmp_path: Path):
         "if empty: (runtime / 'worker-marker').touch()\n"
         f"ctl = subprocess.run({['systemctl', '--user', 'status', UNIT]!r}, capture_output=True)\n"
         "unit = 'afdesk-env-probe-' + uuid.uuid4().hex\n"
-        "launch = subprocess.run(['systemd-run', '--user', '--wait', '--collect', '--unit', unit, 'true'], capture_output=True)\n"
+        "launch = subprocess.run(['systemd-run', '--user', '--collect', '--unit', unit, 'true'], capture_output=True)\n"
         "print(json.dumps(dict(path=str(runtime), empty=empty, dbus='DBUS_SESSION_BUS_ADDRESS' in os.environ, ctl=ctl.returncode, launch=launch.returncode)))\n"
     )
     runtime_dirs = set()
     for disabled in [False, False, True]:
-        attempt_env = {**env, "AF_TEST_DISABLE": "worker_env"} if disabled else env
+        if disabled:
+            attempt_env = {**env, "AF_TEST_DISABLE": "worker_env"}
+        else:
+            attempt_env = {
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/afdesk-probe-bus",
+                **env,
+            }
         result, _unit = _run_login(_scope_exec(seam_bin, run.run_id, sys.executable, "-c", probe), attempt_env, repo.path)
         observed = json.loads(_assert_ok(result).stdout.splitlines()[-1])
         if disabled:
             assert observed["ctl"] == observed["launch"] == 0, observed
+            assert not observed["empty"] and observed["path"] == env["XDG_RUNTIME_DIR"], observed
         else:
             assert observed["ctl"] != 0 and observed["launch"] != 0, observed
             assert observed["empty"] and not observed["dbus"], observed

@@ -758,6 +758,7 @@ def test_disable_21_pin_verb_guard_apply_human_only(tmp_path: Path):
                 run_id=run.run_id,
                 af_bin=cell.seam_bin,
                 mode="done",
+                env=cell.delegate_env,
                 state_root=cell.state_root,
                 home=cell.home,
             )

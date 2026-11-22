@@ -1987,13 +1987,21 @@ fn systemd_user_config_dir() -> Option<PathBuf> {
         })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn systemd_exec_path(path: &Path) -> String {
     use std::fmt::Write as _;
     use std::os::unix::ffi::OsStrExt;
 
-    let mut quoted = String::from("\"");
-    for &byte in path.as_os_str().as_bytes() {
+    let bytes = path.as_os_str().as_bytes();
+    let needs_exec_wrapper = bytes
+        .iter()
+        .any(|&byte| matches!(byte, b'"' | b'\'' | b'\\') || byte < b' ' || byte == 0x7f);
+    let mut quoted = if needs_exec_wrapper {
+        String::from("/bin/sh -c 'exec \"$@\"' sh \"")
+    } else {
+        String::from("\"")
+    };
+    for &byte in bytes {
         match byte {
             b'%' => quoted.push_str("%%"),
             b'"' => quoted.push_str("\\\""),
@@ -5479,6 +5487,26 @@ mod tests {
         ] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn systemd_exec_path_escapes_and_wraps_special_executable_names() {
+        assert_eq!(
+            systemd_exec_path(Path::new("/usr/local/bin/af")),
+            "\"/usr/local/bin/af\""
+        );
+        assert_eq!(
+            systemd_exec_path(Path::new("/tmp/af path %i ${HOME}")),
+            "\"/tmp/af path %%i ${HOME}\""
+        );
+        assert_eq!(
+            systemd_exec_path(Path::new("/tmp/af path %i \"quoted\" ${HOME}")),
+            "/bin/sh -c 'exec \"$@\"' sh \"/tmp/af path %%i \\\"quoted\\\" ${HOME}\""
+        );
+        assert_eq!(
+            systemd_exec_path(Path::new("/tmp/af's\\bin")),
+            "/bin/sh -c 'exec \"$@\"' sh \"/tmp/af's\\\\bin\""
+        );
     }
 
     #[test]

@@ -485,6 +485,7 @@ def test_x47_inscope_pin_verbs_and_apply_guard(tmp_path: Path):
                 run_id=run.run_id,
                 af_bin=cell.seam_bin,
                 mode="done",
+                env=cell.delegate_env,
                 state_root=cell.state_root,
                 home=cell.home,
             )
