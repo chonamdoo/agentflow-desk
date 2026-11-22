@@ -274,6 +274,7 @@ fn parse_github_repo_slug(url: &str) -> Option<String> {
     let repo = parts.next()?;
     let valid_segment = |s: &str| {
         !s.is_empty()
+            && !matches!(s, "." | "..")
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
@@ -294,16 +295,36 @@ fn looks_like_remote_url(url: &str) -> bool {
 }
 
 fn is_local_git_repo(git_bin: &Path, leader: &Path, target: &std::ffi::OsStr) -> bool {
-    let mut check = Command::new(git_bin);
-    check
-        .args(["ls-remote", "--quiet", "--"])
-        .arg(target)
-        .arg("HEAD")
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .current_dir(leader);
-    run_cmd_bounded(check, Duration::from_secs(10)).is_ok_and(|out| out.success())
+    let mut dot_git = target.to_os_string();
+    dot_git.push("/.git");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    [dot_git.as_os_str(), target].into_iter().any(|git_dir| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let mut check = Command::new(git_bin);
+        check
+            .args([
+                "--git-dir=/dev/null",
+                "ls-remote",
+                "--quiet",
+                "--upload-pack=git-upload-pack --strict",
+                "--",
+            ])
+            .arg(git_dir)
+            .arg("HEAD")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .current_dir(leader);
+        run_cmd_bounded(check, remaining).is_ok_and(|out| out.success())
+    })
 }
 
 /// Resolve the single push target slug for `origin`. Rejects ambiguous multiple push URLs
@@ -351,8 +372,13 @@ pub(crate) fn resolve_origin_push_slug(
         Err(("publish: origin remote has no push URL".to_owned(), 1))
     } else if let Some(slug) = parse_github_repo_slug(first) {
         Ok(Some(slug))
-    } else if first.starts_with("file://") {
-        if is_local_git_repo(git_bin, leader, std::ffi::OsStr::new(first)) {
+    } else if let Some(file_url) = first.strip_prefix("file://") {
+        let has_path = file_url.contains('/')
+            || file_url
+                .as_bytes()
+                .windows(3)
+                .any(|escape| escape.eq_ignore_ascii_case(b"%2f"));
+        if has_path && is_local_git_repo(git_bin, leader, std::ffi::OsStr::new(first)) {
             Ok(None)
         } else {
             Err((
@@ -435,11 +461,12 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_once(input: &[u8]) -> Option<Vec<u8>> {
+fn percent_decode_once(input: &[u8], escaped: &[bool]) -> Option<(Vec<u8>, Vec<bool>)> {
     if !input.contains(&b'%') {
         return None;
     }
     let mut out = Vec::with_capacity(input.len());
+    let mut out_escaped = Vec::with_capacity(input.len());
     let mut changed = false;
     let mut i = 0;
     while i < input.len() {
@@ -448,60 +475,74 @@ fn percent_decode_once(input: &[u8]) -> Option<Vec<u8>> {
             && let Some(lo) = input.get(i + 2).copied().and_then(hex_nibble)
         {
             out.push((hi << 4) | lo);
+            out_escaped.push(true);
             changed = true;
             i += 3;
             continue;
         }
         out.push(input[i]);
+        out_escaped.push(escaped[i]);
         i += 1;
     }
-    changed.then_some(out)
+    changed.then_some((out, out_escaped))
 }
 
-fn percent_decode_layers(input: &[u8]) -> Vec<Vec<u8>> {
-    let mut layers = Vec::new();
-    let mut current = input;
-    for _ in 0..4 {
-        let Some(next) = percent_decode_once(current) else {
-            break;
-        };
-        layers.push(next);
-        let Some(last) = layers.last() else {
-            break;
-        };
-        current = last.as_slice();
+fn has_url_userinfo(input: &[u8], escaped: &[bool]) -> bool {
+    let mut in_authority = false;
+    let mut has_colon = false;
+    let mut i = 0;
+    while let Some(&byte) = input.get(i) {
+        match byte {
+            b':' if input.get(i + 1..i + 3) == Some(b"//") => {
+                in_authority = true;
+                i += 3;
+                continue;
+            }
+            b':' => has_colon = true,
+            b'@' if in_authority || has_colon => return true,
+            b if !escaped[i]
+                && (b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'\'' | b'"')) =>
+            {
+                in_authority = false;
+                has_colon = false;
+            }
+            _ => {}
+        }
+        i += 1;
     }
-    layers
+    false
 }
 
-fn has_url_userinfo(text: &str) -> bool {
-    text.split("://").skip(1).any(|tail| {
-        tail.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"'))
-            .next()
-            .is_some_and(|authority| {
-                authority.contains('@')
-                    || percent_decode_layers(authority.as_bytes())
-                        .iter()
-                        .any(|decoded| decoded.contains(&b'@'))
-            })
-    })
-}
-
-fn contains_sensitive_stderr(text: &str) -> bool {
-    has_url_userinfo(text) || af_core::secret::secret_shaped(text).is_some()
+fn contains_sensitive_stderr(raw: &[u8]) -> bool {
+    const MAX_DECODE_PASSES: usize = 16;
+    let mut input = std::borrow::Cow::Borrowed(raw);
+    let mut escaped = vec![false; raw.len()];
+    let mut passes_left = MAX_DECODE_PASSES;
+    loop {
+        if has_url_userinfo(&input, &escaped)
+            || af_core::secret::secret_shaped(&String::from_utf8_lossy(&input)).is_some()
+        {
+            return true;
+        }
+        let Some((decoded, decoded_escaped)) = percent_decode_once(&input, &escaped) else {
+            return false;
+        };
+        if passes_left == 0 {
+            return true;
+        }
+        passes_left -= 1;
+        input = std::borrow::Cow::Owned(decoded);
+        escaped = decoded_escaped;
+    }
 }
 
 /// Sanitize command stderr for error messages: check secret patterns on the FULL
 /// stderr BEFORE truncating so secrets beyond byte 240 cannot leak or bypass redaction (#157 m2).
 pub(crate) fn sanitize_stderr(raw: &[u8]) -> String {
-    let full = String::from_utf8_lossy(raw);
-    let has_sensitive = contains_sensitive_stderr(&full)
-        || percent_decode_layers(raw)
-            .iter()
-            .any(|decoded| contains_sensitive_stderr(&String::from_utf8_lossy(decoded)));
-    if has_sensitive {
+    if contains_sensitive_stderr(raw) {
         return "<redacted>".to_owned();
     }
+    let full = String::from_utf8_lossy(raw);
     let collapsed = full.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut s = String::new();
     for ch in collapsed.chars().take(240) {
@@ -886,6 +927,10 @@ mod tests {
             Some("org/repo".to_owned())
         );
         assert_eq!(parse_github_repo_slug("/tmp/bare/origin.git"), None);
+        for path in ["./repo.git", "../repo.git", "org/.", "org/..", "org/...git"] {
+            let url = format!("https://github.com/{path}");
+            assert_eq!(parse_github_repo_slug(&url), None, "{url}");
+        }
     }
 
     #[test]
@@ -912,6 +957,11 @@ mod tests {
             "fatal: failed to access 'https://user%3Asecret%2Fpart%40github.com/example/repo.git'",
             "fatal: failed to access 'https://token%40github.com/example/repo.git'",
             "fatal: invalid remote 'https%3A%2F%2Fuser%3Asecret_tok%40github.com%2Fexample%2Frepo.git'",
+            "https%3A%2F%2Fuser%3Apass%2Fword%40example.com",
+            "https%253A%252F%252Fuser%3Apass%2Fword%2540example.com",
+            "https%253A%2F%252Ftoken%2Fpart%2540example.com",
+            "user:pass@localhost",
+            "user%3Apass%2Fword%2540example.com",
             "fatal: failed to access 'https://github.com/example/repo.git?access%5Ftoken=secret_val'",
             "fatal: failed to access 'https://github.com/example/repo.git?token%3Dsecret_val'",
             "fatal: failed to access 'https://github.com/example/repo.git?x=1%26api%5Fkey%3Dsecret_val'",
@@ -922,6 +972,23 @@ mod tests {
         }
         let benign = "fatal: repository 'file://localhost/tmp/%62are.git' not found";
         assert_ne!(sanitize_stderr(benign.as_bytes()), "<redacted>");
+        assert_ne!(
+            sanitize_stderr(b"https://example.com/path/user@example.com"),
+            "<redacted>"
+        );
+        for depth in [5, 16, 17] {
+            let escape = |tail| format!("%{}{tail}", "25".repeat(depth - 1));
+            let sample = format!(
+                "https{}{}{}user{}pass{}word{}example.com",
+                escape("3A"),
+                escape("2F"),
+                escape("2F"),
+                escape("3A"),
+                escape("2F"),
+                escape("40"),
+            );
+            assert_eq!(sanitize_stderr(sample.as_bytes()), "<redacted>", "{depth}");
+        }
     }
 
     #[test]

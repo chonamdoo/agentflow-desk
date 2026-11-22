@@ -289,6 +289,8 @@ if args[:2] == ["pr", "merge"]:
         os.kill(os.getpid(), signal.SIGKILL)
     if mode == "eof":
         sys.exit("Post https://api.github.com/graphql: unexpected EOF")
+    if mode == "invalid_json":
+        sys.exit("invalid character '<' looking for beginning of value")
     if mode == "slow":
         path.with_suffix(".sent").touch()
         while not path.with_suffix(".release").exists():
@@ -601,9 +603,15 @@ def test_merge_refuses_sha_not_done(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    ("mode", "message"), [("timeout", "timed out"), ("signal", "signal"), ("eof", "unexpected EOF")]
+    ("mode", "message"),
+    [
+        ("timeout", "timed out"),
+        ("signal", "signal"),
+        ("eof", "unexpected EOF"),
+        ("invalid_json", "invalid character"),
+    ],
 )
-def test_merge_timeout_returns_exit_4_and_recovers_via_observed(
+def test_uncertain_merge_returns_exit_4_and_recovers_via_observed(
     tmp_path: Path, mode: str, message: str
 ):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)

@@ -355,59 +355,103 @@ fn merge_and_confirm_pr(
     }
 }
 
-fn has_ascii_word(text: &str, needle: &str) -> bool {
-    let bytes = text.as_bytes();
-    text.match_indices(needle).any(|(start, _)| {
-        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-        let end = start + needle.len();
-        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        before_ok && after_ok
-    })
+fn named_pr_diagnostic(reason: &str) -> &str {
+    if let Some((reference, message)) = reason.split_once(' ')
+        && let Some((_, number)) = reference.rsplit_once('#')
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return message;
+    }
+    reason
 }
 
-fn is_uncertain_merge_error(exit_code: Option<i32>, raw: &[u8]) -> bool {
-    if matches!(exit_code, Some(2 | 4)) {
+fn is_definite_merge_refusal(raw: &[u8]) -> bool {
+    let stderr = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    let Some(line) = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("warning:") && !line.starts_with("! "))
+    else {
         return false;
+    };
+    let diagnostic = ["graphql: ", "message: ", "error: ", "x ", "✗ ", "× "]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        .unwrap_or(line);
+    if let Some(status) = diagnostic
+        .strip_prefix("http ")
+        .or_else(|| diagnostic.strip_prefix("non-200 ok status code: "))
+    {
+        return matches!(status.split([' ', ':']).next(), Some("401" | "403" | "404"));
     }
-    let lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
-    let trimmed = lower.trim();
-    if trimmed.is_empty() {
+    if let Some(reason) = diagnostic.strip_prefix("pull request ") {
+        let reason = named_pr_diagnostic(reason);
+        if [
+            "is not mergeable",
+            "cannot be merged",
+            "is still a draft",
+            "is a draft",
+            "is not approved",
+            "is closed",
+            "was not found",
+            "not found",
+        ]
+        .iter()
+        .any(|prefix| reason.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    if let Some((count, review)) = diagnostic
+        .strip_prefix("at least ")
+        .and_then(|requirement| requirement.split_once(" approving review"))
+        && count.parse::<u32>().is_ok()
+        && (review.starts_with(" is required") || review.starts_with("s are required"))
+    {
         return true;
     }
-    const UNCERTAIN_INDICATORS: &[&str] = &[
-        "unexpected eof",
-        "timed out",
-        "i/o timeout",
-        "client.timeout",
-        "gateway timeout",
-        "request timeout",
-        "dial timeout",
-        "tls handshake timeout",
-        "deadline exceeded",
-        "connection reset",
-        "connection aborted",
-        "connection closed",
-        "connection refused",
-        "broken pipe",
-        "network is unreachable",
-        "host is unreachable",
-        "no such host",
-        "temporary failure in name resolution",
-        "error connecting to",
-        "tls handshake",
-        "dial tcp",
-        "read tcp",
-        "write tcp",
-        "context canceled",
-        "internal server error",
-        "http 500",
-        "http 502",
-        "http 503",
-        "http 504",
-        "bad gateway",
-        "service unavailable",
-    ];
-    UNCERTAIN_INDICATORS.iter().any(|pat| trimmed.contains(pat)) || has_ascii_word(trimmed, "eof")
+    matches!(
+        diagnostic.trim_end_matches('.'),
+        "forbidden" | "unauthenticated"
+    ) || [
+        "head commit does not match",
+        "head sha does not match",
+        "head sha mismatch",
+        "head oid does not match",
+        "head sha was modified",
+        "head branch was modified",
+        "base branch was modified",
+        "merge conflict",
+        "the merge commit cannot be cleanly created",
+        "the base branch policy prohibits the merge",
+        "the head branch is not up to date with the base branch",
+        "base branch is protected",
+        "head branch is protected",
+        "protected branch update failed",
+        "branch protection rules",
+        "repository rule violations found",
+        "merge commits are not allowed on this repository",
+        "auto merge is not allowed for this repository",
+        "required status check ",
+        "required status checks ",
+        "required reviews ",
+        "resource not accessible by integration",
+        "resource not accessible by personal access token",
+        "you are not authorized to merge this pull request",
+        "you do not have permission to merge",
+        "requires authentication",
+        "authentication required",
+        "bad credentials",
+        "to get started with github cli, please run:",
+        "you are not logged into any github hosts",
+        "could not resolve to a pullrequest with the number of ",
+        "could not find pull request ",
+        "no pull requests found",
+        "unknown flag:",
+    ]
+    .iter()
+    .any(|prefix| diagnostic.starts_with(prefix))
 }
 
 fn request_pr_merge_with_timeout(
@@ -442,15 +486,15 @@ fn request_pr_merge_with_timeout(
         Ok(out) if out.success() => Ok(MergeRequest::Merged),
         Ok(out) => {
             let detail = sanitize_stderr(&out.stderr);
-            if is_uncertain_merge_error(out.exit_code, &out.stderr) {
-                Ok(MergeRequest::Uncertain(format!(
-                    "merge: gh pr merge ended with an ambiguous transport error; remote merge status is uncertain: {detail}"
-                )))
-            } else {
+            if is_definite_merge_refusal(&out.stderr) {
                 Err((
                     format!("sha_mismatch: merge: gh pr merge rejected: {detail}"),
                     2,
                 ))
+            } else {
+                Ok(MergeRequest::Uncertain(format!(
+                    "merge: gh pr merge ended with an ambiguous transport error; remote merge status is uncertain: {detail}"
+                )))
             }
         }
     }
@@ -842,7 +886,22 @@ mod tests {
                 "connection reset by peer",
             ),
             ("echo 'HTTP 502: Bad Gateway' >&2; exit 1", "HTTP 502"),
+            (
+                "printf '%s\\n' 'HTTP 503: Service Unavailable' 'Forbidden' >&2; exit 1",
+                "HTTP 503",
+            ),
+            (
+                "echo \"invalid character '<' looking for beginning of value\" >&2; exit 1",
+                "invalid character",
+            ),
+            ("echo 'unexpected end of JSON input' >&2; exit 2", "JSON"),
+            (
+                "echo 'json: cannot unmarshal object' >&2; exit 1",
+                "unmarshal",
+            ),
+            ("echo 'EOF' >&2; exit 1", "EOF"),
             ("exit 1", "ambiguous transport error"),
+            ("exit 4", "ambiguous transport error"),
             ("sleep 2 & exit 0", "pipe"),
         ] {
             let mut gh = Command::new("sh");
@@ -900,7 +959,6 @@ mod tests {
                 4,
                 "To get started with GitHub CLI, please run:  gh auth login",
             ),
-            (4, ""),
             (
                 1,
                 "You are not logged into any GitHub hosts. To log in, run: gh auth login",
@@ -913,6 +971,30 @@ mod tests {
             (
                 1,
                 "GraphQL: Required status check \"timeout-test\" is expected. (mergePullRequest)",
+            ),
+            (
+                1,
+                "GraphQL: Required status check \"service unavailable\" is expected. (mergePullRequest)",
+            ),
+            (
+                1,
+                "! The merge strategy for main is set by the merge queue\nGraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)",
+            ),
+            (
+                1,
+                "GraphQL: Merge commits are not allowed on this repository. (mergePullRequest)",
+            ),
+            (
+                1,
+                "GraphQL: Repository rule violations found\nRequired status check \"service unavailable\" is expected.",
+            ),
+            (1, "Required status check \"HTTP 503\" is expected."),
+            (1, "HTTP 403: Forbidden (https://api.github.com/graphql)"),
+            (1, "GraphQL: Merge conflict (mergePullRequest)"),
+            (1, "GraphQL: At least 1 approving review is required."),
+            (
+                1,
+                "could not resolve to a PullRequest with the number of 42",
             ),
         ] {
             let mut gh = Command::new("sh");
@@ -1178,6 +1260,41 @@ mod tests {
         validate_origin_remote(&leader, &common).unwrap();
         let local_url = format!("file://localhost{}/%62are.git", dir.display());
         git(&["remote", "set-url", "origin", &local_url]);
+        validate_origin_remote(&leader, &common).unwrap();
+        let encoded_path = format!("{}/%62are.git", dir.display()).replace('/', "%2F");
+        let encoded_path_url = format!("file://localhost{encoded_path}");
+        git(&["remote", "set-url", "origin", &encoded_path_url]);
+        validate_origin_remote(&leader, &common).unwrap();
+
+        let docs = leader.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let rewrite_to_bare = format!("url.{}.insteadOf", local_bare.display());
+        git(&["config", &rewrite_to_bare, docs.to_str().unwrap()]);
+        git(&["remote", "set-url", "origin", "docs"]);
+        let (why_rewrite, code_rewrite) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_rewrite, 1);
+        assert!(why_rewrite.contains("Git repository"), "{why_rewrite}");
+
+        git(&["config", "--unset", &rewrite_to_bare]);
+        git(&["init", "--bare", "-q", "docs.git"]);
+        let (why_sibling, code_sibling) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_sibling, 1);
+        assert!(why_sibling.contains("Git repository"), "{why_sibling}");
+        let docs_file_url = format!("file://localhost{}/%64ocs", leader.display());
+        git(&["remote", "set-url", "origin", &docs_file_url]);
+        let (why_file_sibling, code_file_sibling) =
+            validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_file_sibling, 1);
+        assert!(
+            why_file_sibling.contains("Git repository"),
+            "{why_file_sibling}"
+        );
+
+        let rewrite_to_empty = format!("url.{}.insteadOf", empty_subdir.display());
+        git(&["config", &rewrite_to_empty, docs.to_str().unwrap()]);
+        git(&["init", "-q", docs.to_str().unwrap()]);
+        validate_origin_remote(&leader, &common).unwrap();
+        git(&["remote", "set-url", "origin", "docs"]);
         validate_origin_remote(&leader, &common).unwrap();
 
         for (raw_url, leaked) in [
