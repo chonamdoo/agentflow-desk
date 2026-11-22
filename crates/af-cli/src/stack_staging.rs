@@ -458,7 +458,10 @@ fn gates(profile: &Value) -> Value {
     let all = profile["gates"].as_array().cloned().unwrap_or_default();
     let required = all
         .iter()
-        .filter(|g| g["required"].as_bool().unwrap_or(true))
+        .filter(|g| {
+            g.get("mode").and_then(Value::as_str) != Some("observe")
+                && g["required"].as_bool().unwrap_or(true)
+        })
         .count();
     json!({"required": required, "optional": all.len() - required})
 }

@@ -48,7 +48,7 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
     let at = |s: &str| sha.as_deref() == Some(s);
 
     let mut verify: BTreeMap<String, Value> = BTreeMap::new();
-    let mut observed: Vec<Value> = Vec::new();
+    let mut observed_by_stack: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut review: BTreeMap<String, Value> = BTreeMap::new();
     let mut integrity = Value::Null;
     let mut tree_hash = tree.and_then(|t| t.tree_hash.clone());
@@ -62,23 +62,26 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
                     json!({"stack": stack, "result": name(&v.result), "flaky": v.flaky,
                            "receipt": v.receipt.as_ref().map(|x| json!({"sha256": x.sha256, "bytes": x.bytes}))}),
                 );
-                if let Some(d) = dir {
-                    if let Ok(Some(bytes)) = d.read_in("verify", &format!("{}.json", r.seq)) {
-                        if let Ok(receipt) = serde_json::from_slice::<Value>(&bytes) {
-                            if let Some(gates) = receipt.get("gates").and_then(Value::as_array) {
-                                for g in gates {
-                                    if g.get("mode").and_then(Value::as_str) == Some("observe") {
-                                        observed.push(json!({
-                                            "gate": g.get("id").and_then(Value::as_str).unwrap_or(""),
-                                            "outcome": g.get("outcome").and_then(Value::as_str).unwrap_or(""),
-                                            "flaky": g.get("flaky").cloned().unwrap_or(Value::Null),
-                                        }));
-                                    }
-                                }
-                            }
+                let mut stack_observed = Vec::new();
+                if let (Some(d), Some(pin)) = (dir, v.receipt.as_ref())
+                    && let Ok(Some(bytes)) = d.read_in("verify", &format!("{}.json", r.seq))
+                    && bytes.len() as u64 == pin.bytes
+                    && af_core::ledger::sha256_hex(&bytes) == pin.sha256
+                    && let Ok(receipt) = serde_json::from_slice::<Value>(&bytes)
+                    && let Some(gates) = receipt.get("gates").and_then(Value::as_array)
+                {
+                    for g in gates {
+                        if g.get("mode").and_then(Value::as_str) == Some("observe") {
+                            stack_observed.push(json!({
+                                "gate": g.get("id").and_then(Value::as_str).unwrap_or(""),
+                                "mode": "observe",
+                                "outcome": g.get("outcome").and_then(Value::as_str).unwrap_or(""),
+                                "flaky": g.get("flaky").cloned().unwrap_or(Value::Null),
+                            }));
                         }
                     }
                 }
+                observed_by_stack.insert(stack, stack_observed);
             }
             Payload::EvidenceReview(v) if at(&v.sha) => {
                 review.insert(
@@ -160,7 +163,7 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
         "base_oid": tree.map(|t| t.diff.base_oid.clone()),
         "changed_paths": changed,
         "verify": verify.into_values().collect::<Vec<_>>(),
-        "observed": observed,
+        "observed": observed_by_stack.into_values().flatten().collect::<Vec<_>>(),
         "review": review.into_values().collect::<Vec<_>>(),
         "spec": spec,
         "integrity": integrity,
@@ -169,4 +172,135 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
         "cost": {"calls": calls.len(), "usd": usd, "unobserved": unobserved},
         "claims": handoff,
     }}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_record(seq: u64, payload: Payload) -> Record {
+        let kind = match &payload {
+            Payload::RunDone(_) => "run.done",
+            Payload::EvidenceVerify(_) => "evidence.verify",
+            _ => "other",
+        }
+        .to_owned();
+        Record {
+            seq,
+            ts: "2026-11-22T00:00:00Z".to_owned(),
+            kind,
+            task: None,
+            attempt: None,
+            actor: serde_json::from_value(json!({"kind": "controller"})).unwrap(),
+            payload,
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn observed_summary_includes_mode_verifies_pin_and_dedups_by_stack() {
+        let base = std::env::temp_dir().join(format!("af-summary-obs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let common = base.join(".git");
+        std::fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let run = "0192f3a4-5b6c-7000-8000-000000000010";
+        let dir = RunDir::create(&common, run).unwrap();
+        let lock = dir.lock_timeout(std::time::Duration::from_secs(1)).unwrap();
+        let sha = "a".repeat(40);
+
+        let r1 = serde_json::to_vec(&json!({
+            "gates": [
+                {"id": "old-obs", "mode": "observe", "outcome": "fail", "flaky": null}
+            ]
+        }))
+        .unwrap();
+        let r2 = serde_json::to_vec(&json!({
+            "gates": [
+                {"id": "unit", "mode": "enforce", "outcome": "green", "flaky": false},
+                {"id": "e2e", "mode": "observe", "outcome": "fail", "flaky": null}
+            ]
+        }))
+        .unwrap();
+        let r3 = serde_json::to_vec(&json!({
+            "gates": [
+                {"id": "tampered", "mode": "observe", "outcome": "green", "flaky": null}
+            ]
+        }))
+        .unwrap();
+        dir.write_in(&lock, "verify", "2.json", &r1).unwrap();
+        dir.write_in(&lock, "verify", "3.json", &r2).unwrap();
+        dir.write_in(&lock, "verify", "4.json", &r3).unwrap();
+        drop(lock);
+
+        let records = vec![
+            test_record(
+                2,
+                Payload::EvidenceVerify(af_core::record::EvidenceVerify {
+                    sha: sha.clone(),
+                    tree_hash: "b".repeat(40),
+                    result: VerifyResult::Fail,
+                    reason: None,
+                    stack_id: Some("web".to_owned()),
+                    flaky: false,
+                    rerun_seq: None,
+                    receipt: Some(af_core::record::ReceiptRef {
+                        sha256: af_core::ledger::sha256_hex(&r1),
+                        bytes: r1.len() as u64,
+                    }),
+                }),
+            ),
+            test_record(
+                3,
+                Payload::EvidenceVerify(af_core::record::EvidenceVerify {
+                    sha: sha.clone(),
+                    tree_hash: "b".repeat(40),
+                    result: VerifyResult::Green,
+                    reason: None,
+                    stack_id: Some("web".to_owned()),
+                    flaky: false,
+                    rerun_seq: None,
+                    receipt: Some(af_core::record::ReceiptRef {
+                        sha256: af_core::ledger::sha256_hex(&r2),
+                        bytes: r2.len() as u64,
+                    }),
+                }),
+            ),
+            test_record(
+                4,
+                Payload::EvidenceVerify(af_core::record::EvidenceVerify {
+                    sha: sha.clone(),
+                    tree_hash: "b".repeat(40),
+                    result: VerifyResult::Green,
+                    reason: None,
+                    stack_id: Some("api".to_owned()),
+                    flaky: false,
+                    rerun_seq: None,
+                    receipt: Some(af_core::record::ReceiptRef {
+                        sha256: "0".repeat(64),
+                        bytes: r3.len() as u64,
+                    }),
+                }),
+            ),
+            test_record(
+                5,
+                Payload::RunDone(af_core::record::RunDone {
+                    sha: sha.clone(),
+                    disposition: None,
+                }),
+            ),
+        ];
+
+        let summary = card_with_dir(run, &records, Some(&dir)).unwrap();
+        let observed = summary["summary"]["observed"].as_array().unwrap();
+        assert_eq!(
+            observed,
+            &vec![json!({
+                "gate": "e2e",
+                "mode": "observe",
+                "outcome": "fail",
+                "flaky": null,
+            })]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -71,6 +71,122 @@ fn refused(e: DeclError) -> (String, u8) {
     (e.to_string(), 2)
 }
 
+fn installed_kit_record() -> Option<af_install::kitjson::KitRecord> {
+    if let Some(af_install::kitjson::Installed::Present(record)) = af_install::self_installation() {
+        return Some(record);
+    }
+    let dir = std::env::current_dir().ok()?;
+    let common = af_git::common_dir(&dir).ok()?;
+    let leader = af_install::target::leader_of(&common)?;
+    match af_install::kitjson::read(&af_install::kitjson::Layout::new(&leader, &common)) {
+        af_install::kitjson::Installed::Present(record) => Some(record),
+        _ => None,
+    }
+}
+
+pub(crate) fn require_afdesk4_for_record(
+    record: &af_install::kitjson::KitRecord,
+) -> Result<(), (String, u8)> {
+    if !crate::seams::disabled("relay_capability") && !record.has_capability("afdesk/4") {
+        return Err((
+            format!(
+                "kit_too_old: profile uses gate `mode` which requires kit capability \"afdesk/4\" (installed: {:?}) — run `af install` to upgrade",
+                record.capabilities()
+            ),
+            78,
+        ));
+    }
+    Ok(())
+}
+
+fn require_afdesk4_if_mode(value: &J) -> Result<(), (String, u8)> {
+    if crate::seams::disabled("relay_capability") || !af_decl::profile::uses_gate_mode(value) {
+        return Ok(());
+    }
+    if let Some(record) = installed_kit_record() {
+        require_afdesk4_for_record(&record)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn file_uses_gate_mode(kind: &str, path: &Path) -> bool {
+    let Ok(Some(source)) = read_optional(path) else {
+        return false;
+    };
+    let mut cx = Cx::new();
+    let src = cx.add(source.label);
+    let Ok(node) = yaml::load(&source.bytes, path.to_str().unwrap_or(""), src) else {
+        return false;
+    };
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let pid = profile::id_from_file_name(file_name);
+    let validated = match kind {
+        "profile" => profile::validate(&cx, &node, Some(pid)),
+        "profile-local" => profile::validate_override(&cx, &node, pid),
+        _ => return false,
+    };
+    validated.is_ok_and(|value| profile::uses_gate_mode(&value))
+}
+
+pub(crate) fn profile_arg_uses_gate_mode(cwd: &Path, id: &str, stack: Option<&str>) -> bool {
+    let Ok(root) = checkout_root(cwd) else {
+        return false;
+    };
+    resolve_profile(&root, id, stack)
+        .is_ok_and(|resolved| profile::uses_gate_mode(&resolved.profile))
+}
+
+pub(crate) fn start_uses_gate_mode(cwd: &Path, profile_id: Option<&str>) -> bool {
+    let Ok(root) = checkout_root(cwd) else {
+        return false;
+    };
+    if let Some(id) = profile_id {
+        return resolve_profile(&root, id, None)
+            .is_ok_and(|resolved| profile::uses_gate_mode(&resolved.profile));
+    }
+    let dir = root.join(".agent-flow");
+    let mut cx = Cx::new();
+    let load = |cx: &mut Cx, path: PathBuf| -> Result<Option<yaml::Node>, DeclError> {
+        let Some(source) = read_optional(&path)? else {
+            return Ok(None);
+        };
+        let src = cx.add(source.label.clone());
+        yaml::load(&source.bytes, &source.label, src).map(Some)
+    };
+    let team_res = load(&mut cx, dir.join("team.yaml"))
+        .ok()
+        .flatten()
+        .and_then(|n| team::validate(&cx, &n).ok());
+    let local_res = load(&mut cx, dir.join("stacks.local.yaml"))
+        .ok()
+        .flatten()
+        .and_then(|n| stacks::local(&cx, &n).ok());
+    if let Some(t) = &team_res
+        && let Some(pid) = t.json.get("profile").and_then(J::as_str)
+        && resolve_profile(&root, pid, None)
+            .is_ok_and(|resolved| profile::uses_gate_mode(&resolved.profile))
+    {
+        return true;
+    }
+    let declared = team_res.as_ref().and_then(|t| t.stacks.clone());
+    let allow: Vec<String> = team_res
+        .as_ref()
+        .map(|t| t.envelope.allow_override.clone())
+        .unwrap_or_default();
+    let effective = match (&declared, &local_res) {
+        (Some(base), Some(l)) if allow.iter().any(|a| a == "local") => {
+            stacks::merge(&cx, base, l).unwrap_or_else(|_| base.clone())
+        }
+        (Some(base), _) => base.clone(),
+        (None, Some(l)) => stacks::merge(&cx, &[], l).unwrap_or_default(),
+        (None, None) => Vec::new(),
+    };
+    effective.iter().any(|s| {
+        resolve_profile(&root, &s.profile, Some(&s.id))
+            .is_ok_and(|resolved| profile::uses_gate_mode(&resolved.profile))
+    })
+}
+
 fn line(value: &J) -> String {
     let mut text = serde_json::to_string(value).expect("output serialises");
     text.push('\n');
@@ -176,6 +292,9 @@ fn check(kind: &str, path: &str) -> Outcome {
             }
         }
     };
+    if matches!(kind, "profile" | "profile-local") {
+        require_afdesk4_if_mode(&value)?;
+    }
     if matches!(kind, "skills-staging" | "stacks-staging") {
         out["value"] = json!({"schema": 1, "entries": value});
     } else {
@@ -286,6 +405,7 @@ pub(crate) fn resolve_copy(id: &str, copy: &J) -> Result<Resolved, DeclError> {
 fn profile_view(id: &str, stack: Option<&str>) -> Outcome {
     let root = checkout_root(&cwd()?)?;
     let r = resolve_profile(&root, id, stack).map_err(refused)?;
+    require_afdesk4_if_mode(&r.profile)?;
     let out = json!({
         "id": r.id,
         "source": r.source,
@@ -381,8 +501,10 @@ fn stacks_view() -> Outcome {
     };
     // One resolution per stack: what was checked is what is reported.
     let mut resolved = Vec::new();
+    let mut uses_mode = false;
     stacks::check_set(&cx, &final_stacks, &mut |s| {
         let r = lookup(&cx, &root, s)?;
+        uses_mode |= profile::uses_gate_mode(&r.profile);
         let mut entry = s.to_json();
         entry["digest"] = J::from(r.digest);
         entry["local_override_digest"] = json!(r.local_override_digest);
@@ -390,6 +512,12 @@ fn stacks_view() -> Outcome {
         Ok(())
     })
     .map_err(refused)?;
+    if uses_mode
+        && !crate::seams::disabled("relay_capability")
+        && let Some(record) = installed_kit_record()
+    {
+        require_afdesk4_for_record(&record)?;
+    }
     let digest = stacks::declaration_digest(
         declared.as_deref().map(|d| (d, allow.as_slice())),
         local.as_ref(),
@@ -412,5 +540,26 @@ pub fn run(command: &DeclCommand) -> Outcome {
         DeclCommand::Check { kind, path } => check(kind, path),
         DeclCommand::Profile { id, stack } => profile_view(id, stack.as_deref()),
         DeclCommand::Stacks => stacks_view(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_afdesk4_rejects_kit_without_capability() {
+        let value: serde_json::Map<String, J> =
+            serde_json::from_value(json!({"kit": {"capabilities": ["afdesk/1"]}})).unwrap();
+        let old_record = af_install::kitjson::KitRecord { value };
+        let err = require_afdesk4_for_record(&old_record).unwrap_err();
+        assert_eq!(err.1, 78);
+        assert!(err.0.contains("kit_too_old"));
+
+        let new_value: serde_json::Map<String, J> =
+            serde_json::from_value(json!({"kit": {"capabilities": ["afdesk/1", "afdesk/4"]}}))
+                .unwrap();
+        let new_record = af_install::kitjson::KitRecord { value: new_value };
+        assert!(require_afdesk4_for_record(&new_record).is_ok());
     }
 }

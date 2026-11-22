@@ -318,5 +318,21 @@ mod tests {
             .0,
             Fail
         );
+        assert_eq!(
+            aggregate_with_mode(&[
+                (true, Error, GateMode::Observe),
+                (false, Fail, GateMode::Enforce),
+            ])
+            .0,
+            Green
+        );
+        assert_eq!(
+            aggregate_with_mode(&[
+                (true, Green, GateMode::Observe),
+                (false, Error, GateMode::Enforce),
+            ])
+            .0,
+            Error
+        );
     }
 }

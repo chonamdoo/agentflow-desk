@@ -604,7 +604,9 @@ fn failing_cases(seq: Seq, v: &EvidenceVerify, inputs: &Inputs<'_>) -> (String, 
     };
     let mut ids: Vec<String> = Vec::new();
     for gate in receipt["gates"].as_array().into_iter().flatten() {
-        if gate["required"] != serde_json::Value::Bool(true) {
+        if gate["required"] != serde_json::Value::Bool(true)
+            || gate["mode"].as_str() == Some("observe")
+        {
             continue;
         }
         for case in gate["cases"].as_array().into_iter().flatten() {

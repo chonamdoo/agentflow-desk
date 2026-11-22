@@ -1672,7 +1672,10 @@ fn required_gates(profile: &Value) -> usize {
         .as_array()
         .map(|g| {
             g.iter()
-                .filter(|gate| gate["required"].as_bool().unwrap_or(true))
+                .filter(|gate| {
+                    gate.get("mode").and_then(Value::as_str) != Some("observe")
+                        && gate["required"].as_bool().unwrap_or(true)
+                })
                 .count()
         })
         .unwrap_or(0)
@@ -3593,6 +3596,22 @@ fn plan(
         r
     })?;
     let first = pinned.first().ok_or_else(no_stacks)?;
+    if !crate::seams::disabled("relay_capability") && !ctx.record.has_capability("afdesk/4") {
+        for p in &pinned {
+            if af_decl::profile::uses_gate_mode(&p.resolved.profile) {
+                return Err(Refusal {
+                    rc: 78,
+                    code: "kit_too_old",
+                    message: format!(
+                        "kit_too_old: profile {} uses gate `mode` which requires kit capability \"afdesk/4\" (installed: {:?}) — run `af install` to upgrade",
+                        p.stack.profile,
+                        ctx.record.capabilities()
+                    ),
+                    extra: Map::new(),
+                });
+            }
+        }
+    }
 
     // Base and target (#159; #208 on reuse).
     let profile = &first.resolved.profile;
@@ -3658,7 +3677,10 @@ fn plan(
             .map(|gates| {
                 gates
                     .iter()
-                    .filter(|g| g["required"].as_bool().unwrap_or(true))
+                    .filter(|g| {
+                        g.get("mode").and_then(Value::as_str) != Some("observe")
+                            && g["required"].as_bool().unwrap_or(true)
+                    })
                     .filter(|g| {
                         let argv: Vec<String> = g["command"]
                             .as_array()
@@ -6361,5 +6383,23 @@ mod tests {
         assert!(matches_glob("*.properties", "local.properties"));
         assert!(!matches_glob("*.properties", "local.cfg"));
         assert!(matches_glob("a?c", "abc"));
+    }
+
+    #[test]
+    fn observe_gates_do_not_count_as_required_gates() {
+        let obs_only = json!({
+            "gates": [
+                {"id": "e2e", "command": ["playwright"], "required": true, "mode": "observe"},
+                {"id": "opt", "command": ["pytest"], "required": false}
+            ]
+        });
+        assert_eq!(required_gates(&obs_only), 0);
+        let mixed = json!({
+            "gates": [
+                {"id": "unit", "command": ["pytest"], "required": true},
+                {"id": "e2e", "command": ["playwright"], "required": true, "mode": "observe"}
+            ]
+        });
+        assert_eq!(required_gates(&mixed), 1);
     }
 }

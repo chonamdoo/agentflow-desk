@@ -40,19 +40,19 @@ pub const GATE_KEYS: &[&str] = &[
 pub const GATE_MODES: &[&str] = &["enforce", "observe"];
 pub const DEFAULT_GATE_MODE: &str = "enforce";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GateMode {
-    Enforce,
-    Observe,
-}
-
-impl GateMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            GateMode::Enforce => "enforce",
-            GateMode::Observe => "observe",
-        }
+pub fn uses_gate_mode(profile: &J) -> bool {
+    let has_mode = |gates: Option<&J>| {
+        gates
+            .and_then(J::as_array)
+            .is_some_and(|list| list.iter().any(|g| g.get("mode").is_some()))
+    };
+    if has_mode(profile.get("gates")) {
+        return true;
     }
+    profile
+        .get("gate_variants")
+        .and_then(J::as_array)
+        .is_some_and(|variants| variants.iter().any(|v| has_mode(v.get("gates"))))
 }
 
 /// `gates[].network` values (§9 G-P8); omitted = `none`.
@@ -247,10 +247,11 @@ fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
         Some(n) => boolean(cx, n, &o.at("required"))?,
         None => true,
     };
-    let mode = match o.get("mode") {
-        Some(n) => one_of(cx, n, &o.at("mode"), GATE_MODES)?,
-        None => DEFAULT_GATE_MODE,
+    let mode_val = match o.get("mode") {
+        Some(n) => Some(one_of(cx, n, &o.at("mode"), GATE_MODES)?),
+        None => None,
     };
+    let mode = mode_val.unwrap_or(DEFAULT_GATE_MODE);
     if mode == "observe" && required_specified {
         cx.warn(format!(
             "gate '{id}' has mode: observe but required is also set (required is ignored in observe mode)"
@@ -294,12 +295,14 @@ fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
             J::from(positive(cx, n, &o.at("timeout_s"))?),
         );
     }
+    if let Some(m) = mode_val {
+        out.insert("mode".into(), J::from(m));
+    }
     out.insert("id".into(), J::from(id));
     out.insert("command".into(), J::from(command));
     out.insert("required".into(), J::from(required));
     out.insert("phase".into(), J::from(phase));
     out.insert("execution".into(), J::from(execution));
-    out.insert("mode".into(), J::from(mode));
     Ok((id.to_owned(), J::Object(out)))
 }
 
@@ -944,8 +947,9 @@ mod tests {
         assert_eq!(
             v["gates"][0],
             serde_json::json!({"id": "t", "command": ["pytest"], "required": true,
-                               "phase": "pre-commit", "execution": "local", "mode": "enforce"})
+                               "phase": "pre-commit", "execution": "local"})
         );
+        assert!(!uses_gate_mode(&v));
     }
 
     #[test]
@@ -956,8 +960,66 @@ mod tests {
         let node = yaml::load(text.as_bytes(), "p.yaml", src).unwrap();
         let v = validate(&cx, &node, Some("p")).unwrap();
         assert_eq!(v["gates"][0]["mode"], "observe");
+        assert!(uses_gate_mode(&v));
         assert_eq!(cx.warnings().len(), 1);
         assert!(cx.warnings()[0].contains("has mode: observe but required is also set"));
+
+        let mut cx_plain = Cx::new();
+        let src_plain = cx_plain.add("p.yaml");
+        let text_plain = "id: p\ngates:\n  - {id: t, command: [pytest], mode: observe}\n";
+        let node_plain = yaml::load(text_plain.as_bytes(), "p.yaml", src_plain).unwrap();
+        let v_plain = validate(&cx_plain, &node_plain, Some("p")).unwrap();
+        assert_eq!(v_plain["gates"][0]["mode"], "observe");
+        assert!(cx_plain.warnings().is_empty());
+
+        let mut cx_enf = Cx::new();
+        let src_enf = cx_enf.add("p.yaml");
+        let text_enf = "id: p\ngates:\n  - {id: t, command: [pytest], mode: enforce}\n";
+        let node_enf = yaml::load(text_enf.as_bytes(), "p.yaml", src_enf).unwrap();
+        let v_enf = validate(&cx_enf, &node_enf, Some("p")).unwrap();
+        assert_eq!(v_enf["gates"][0]["mode"], "enforce");
+        assert!(uses_gate_mode(&v_enf));
+        assert!(cx_enf.warnings().is_empty());
+
+        assert!(check("id: p\ngates:\n  - {id: t, command: [pytest], mode: warn}\n").is_err());
+        assert!(check("id: p\ngates:\n  - {id: t, command: [pytest], timeout: 2}\n").is_err());
+    }
+
+    #[test]
+    fn omitting_mode_preserves_legacy_local_override_digest() {
+        let src = |label: &str, text: &str| Source {
+            label: label.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let resolved = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\ngates:\n  - {id: t, command: [pytest]}\n",
+            )),
+            Some(src(
+                "p.local.yaml",
+                "gates:\n  - {id: t, command: [pytest, -q]}\n",
+            )),
+            None,
+        )
+        .unwrap();
+        let legacy_json = serde_json::json!({
+            "id": "p",
+            "gates": [{
+                "id": "t",
+                "command": ["pytest", "-q"],
+                "required": true,
+                "phase": "pre-commit",
+                "execution": "local",
+            }],
+        });
+        assert!(!uses_gate_mode(&resolved.profile));
+        assert_eq!(
+            resolved.local_override_digest,
+            Some(canonical_digest(&legacy_json))
+        );
     }
 
     #[test]
