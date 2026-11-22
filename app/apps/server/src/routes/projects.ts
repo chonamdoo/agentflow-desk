@@ -36,6 +36,7 @@ export function mergeProjectsWithAf(
     typeof projectionDbInput === "function" ? projectionDbInput() : projectionDbInput;
   if (!projectionDb) return storedProjects;
   const afProjects = projectionDb.getProjects();
+  if (afProjects.length === 0) return storedProjects;
   const storedByPath = new Map<string, Project>();
   const storedById = new Map<string, Project>();
   for (const p of storedProjects) {
@@ -44,14 +45,12 @@ export function mergeProjectsWithAf(
   }
 
   const merged: Project[] = [];
-  const consumedStoredIds = new Set<string>();
   const now = new Date().toISOString();
 
   for (const afProj of afProjects) {
     const canonAfPath = canonicalPath(afProj.path);
     const existing = storedByPath.get(canonAfPath) ?? storedById.get(afProj.id);
     if (existing) {
-      consumedStoredIds.add(existing.id);
       merged.push({
         ...existing,
         id: afProj.id,
@@ -142,8 +141,14 @@ export function projectRoutes(
       ),
     )
     .get("/:id/sessions/archived", queryOf(ArchivedSessionsQuery), (c) => {
-      const project = s.projects.get(c.req.param("id"));
-      return c.json(archivedSessionsPage(s.db, project.id, c.req.valid("query")));
+      const paramId = c.req.param("id");
+      const project = s.projects.get(paramId);
+      const canonPath = canonicalPath(project.path);
+      const sqliteProj = s.projects
+        .list({ includeArchived: true })
+        .find((p) => p.id === paramId || canonicalPath(p.path) === canonPath);
+      const queryId = sqliteProj?.id ?? project.id;
+      return c.json(archivedSessionsPage(s.db, queryId, c.req.valid("query")));
     })
     .get("/:id/files", (c) =>
       c.json<SessionFileList>(

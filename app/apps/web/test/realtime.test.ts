@@ -209,49 +209,6 @@ describe("realtime runner status", () => {
     await expect.poll(() => Boolean(resolveSnapshot)).toBe(true);
 
     const nextSeq = snapshot.seq + 1;
-    push({
-      type: "events",
-      events: [
-        {
-          seq: nextSeq,
-          sessionId: null,
-          ts: new Date().toISOString(),
-          type: "session.created",
-          payload: {
-            session: {
-              ...(snapshot.sessions[0] ?? {
-                id: "sess-p-race",
-                projectId: snapshot.projects[0]?.id ?? "p-1",
-                role: "agent" as const,
-                parentSessionId: null,
-                title: "Race Session",
-                provider: "codex",
-                model: "gpt-6.1-sol",
-                effort: "high" as const,
-                autonomy: "autonomous" as const,
-                status: "running" as const,
-                cwd: "/repo",
-                worktreePath: null,
-                branch: null,
-                baseBranch: null,
-                issue: null,
-                pr: null,
-                resumeToken: null,
-                runnerId: null,
-                automationRunId: null,
-                rootThreadId: null,
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              }),
-              id: "sess-p-race",
-            },
-          },
-        },
-      ],
-    });
-
-    await expect.poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq).toBe(nextSeq);
-
     const firstProj = snapshot.projects[0];
     if (!firstProj) throw new Error("Missing first project in snapshot");
     const newProj: Project = {
@@ -259,37 +216,55 @@ describe("realtime runner status", () => {
       id: "p-new-added",
       name: "Added Project",
     };
-    const newInbox = [
-      {
-        id: "inbox-1",
-        title: "Test Inbox",
-        body: "Test Body",
-        type: "review" as const,
-        projectId: "p-new-added",
-        status: "open" as const,
-        createdAt: new Date().toISOString(),
-      },
-    ];
+    push({
+      type: "events",
+      events: [
+        {
+          seq: nextSeq,
+          sessionId: null,
+          ts: new Date().toISOString(),
+          type: "project.created",
+          payload: { project: newProj },
+        },
+      ],
+    });
+
+    await expect.poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq).toBe(nextSeq);
+    expect(
+      queryClient.getQueryData<Snapshot>(snapshotKey)?.projects.some((p) => p.id === "p-new-added"),
+    ).toBe(true);
 
     resolveSnapshot?.({
       ...snapshot,
       seq: snapshot.seq,
-      projects: [...snapshot.projects, newProj],
-      inbox: newInbox as never,
+      projects: snapshot.projects,
+      af: {
+        projects: [
+          {
+            id: "p-af-late",
+            path: "/tmp/late",
+            kit: null,
+            cards: [],
+            runs: [],
+          },
+        ],
+        cards: [],
+        runs: [],
+        state_root_warning: null,
+      },
     });
 
     await expect
       .poll(() =>
         queryClient
           .getQueryData<Snapshot>(snapshotKey)
-          ?.projects.some((p) => p.id === "p-new-added"),
+          ?.af?.projects.some((p) => p.id === "p-af-late"),
       )
       .toBe(true);
 
     const cached = queryClient.getQueryData<Snapshot>(snapshotKey);
     expect(cached?.seq).toBe(nextSeq);
-    expect(cached?.inbox).toEqual(newInbox);
-    expect(cached?.sessions.some((s) => s.id === "sess-p-race")).toBe(true);
+    expect(cached?.projects.some((p) => p.id === "p-new-added")).toBe(true);
   });
 
   it("accepts lower seq on server_restarted resync reason", async () => {

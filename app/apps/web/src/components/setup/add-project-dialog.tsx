@@ -61,7 +61,11 @@ export function ProjectSourcePicker({
             };
             if (!afProjId) afProjId = parsed.project?.id;
             if (!action) action = parsed.kit?.action;
-          } catch {}
+          } catch {
+            throw new Error("Failed to parse project information from agentflow output");
+          }
+        } else if (!afProjId) {
+          throw new Error("Agentflow did not return valid project JSON");
         }
         if (action === "blocked") {
           throw new Error("Kit upgrade is blocked: unresolved runs exist");
@@ -81,19 +85,12 @@ export function ProjectSourcePicker({
           }
         }
         const norm = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
-        let project: Project | undefined = createdRes?.project;
+        let project: Project | undefined;
         const deadline = Date.now() + 5000;
         while (Date.now() < deadline) {
-          const snap = await queryClient.fetchQuery({
-            queryKey: snapshotKey,
-            queryFn: () => client.getSnapshot(),
-            staleTime: 0,
-          });
+          const snap = await client.getSnapshot();
           const found = snap.projects.find(
-            (p) =>
-              (afProjId && p.id === afProjId) ||
-              (createdRes && p.id === createdRes.project.id) ||
-              norm(p.path) === norm(input.source.path),
+            (p) => (afProjId && p.id === afProjId) || norm(p.path) === norm(input.source.path),
           );
           if (found) {
             project = found;
@@ -121,19 +118,27 @@ export function ProjectSourcePicker({
         stderr?: string;
         timedOut?: boolean;
         kit?: { action?: string };
+        project?: { id?: string; path?: string };
       };
       if (afRes.timedOut || (typeof afRes.code === "number" && afRes.code !== 0)) {
         throw new Error(afRes.stderr || `af project-add failed with code ${afRes.code}`);
       }
       const stdoutTrimmed = (afRes?.stdout || "").trim();
       let action = afRes?.kit?.action;
+      let afProjId = afRes?.project?.id;
       if (stdoutTrimmed.startsWith("{")) {
         try {
           const parsed = JSON.parse(stdoutTrimmed) as {
+            project?: { id?: string; path?: string };
             kit?: { action?: string };
           };
+          if (!afProjId) afProjId = parsed.project?.id;
           if (!action) action = parsed.kit?.action;
-        } catch {}
+        } catch {
+          throw new Error("Failed to parse project information from agentflow output");
+        }
+      } else if (!afProjId) {
+        throw new Error("Agentflow did not return valid project JSON");
       }
       if (action === "blocked") {
         throw new Error("Kit upgrade is blocked: unresolved runs exist");
@@ -141,7 +146,11 @@ export function ProjectSourcePicker({
       if (action) {
         toast.info(`Kit: ${action}`);
       }
-      return { ...created, afMode: false };
+      const project: Project = {
+        ...created.project,
+        id: afProjId || created.project.id,
+      };
+      return { project, detected: created.detected, afMode: true };
     },
     onSuccess: async ({ project, detected, afMode }) => {
       if (!afMode) {

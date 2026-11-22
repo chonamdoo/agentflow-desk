@@ -145,7 +145,26 @@ fi
 if [ "$cmd" = "project" ] && [ "$1" = "add" ]; then
   proj_path="$2"
   [ -z "$proj_path" ] && proj_path="/repo"
-  printf '{"ok":true,"project":{"id":"proj-c13","path":"%s"},"kit":{"action":"current","version":"0.2.0"}}\\n' "$proj_path"
+  node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const stateRoot = process.env.AGENT_FLOW_STATE_ROOT || process.argv[1];
+    const pPath = process.argv[2];
+    const boardFile = path.join(stateRoot, "board.json");
+    let board = { schema: "af-board/1", host: "e2e-host-id", projects: [], cards: [], runs: [] };
+    if (fs.existsSync(boardFile)) {
+      try { board = JSON.parse(fs.readFileSync(boardFile, "utf-8")); } catch {}
+    }
+    if (!board.projects) board.projects = [];
+    const existing = board.projects.find((p) => p.path === pPath);
+    const projId = existing ? existing.id : (pPath === "/repo" ? "proj-c13" : "proj-" + path.basename(pPath));
+    if (!existing) {
+      board.projects.push({ id: projId, path: pPath });
+    }
+    fs.writeFileSync(boardFile, JSON.stringify(board));
+    fs.appendFileSync(path.join(stateRoot, "events.log"), JSON.stringify({ event: "board", path: pPath }) + "\n");
+    console.log(JSON.stringify({ ok: true, project: { id: projId, path: pPath }, kit: { action: "current", version: "0.2.0" } }));
+  ' "\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}" "$proj_path"
   exit 0
 fi
 

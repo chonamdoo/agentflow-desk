@@ -601,6 +601,10 @@ export class ProjectionDb {
         upsertMeta.run("state_root", snapshot.state_root ?? "");
         upsertMeta.run("global_json", JSON.stringify(snapshot.global ?? null));
         upsertMeta.run("self_json", JSON.stringify(snapshot.self ?? null));
+        const snapshotOrder = snapshot.projects
+          .map((p) => (isRecord(p) && typeof p.id === "string" ? p.id : null))
+          .filter((id): id is string => Boolean(id));
+        upsertMeta.run("project_order_json", JSON.stringify(snapshotOrder));
       });
       return { committedEntries: attemptCommitted, writeErrors: attemptErrors };
     });
@@ -725,9 +729,21 @@ export class ProjectionDb {
   }
 
   private readProjects(client: DatabaseSync): ProjectionProjectRecord[] {
+    const orderRaw = client.prepare("SELECT v FROM meta WHERE k = 'project_order_json'").get() as
+      | { v: string }
+      | undefined;
+    const order = orderRaw?.v ? (JSON.parse(orderRaw.v) as string[]) : null;
     const rows = client
-      .prepare("SELECT id, path, kit_json FROM projects ORDER BY id ASC")
+      .prepare("SELECT id, path, kit_json FROM projects ORDER BY rowid ASC")
       .all() as Array<{ id: string; path: string; kit_json: string | null }>;
+    if (order && order.length > 0) {
+      const orderMap = new Map(order.map((id, index) => [id, index]));
+      rows.sort((a, b) => {
+        const ai = orderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+        const bi = orderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+        return ai - bi;
+      });
+    }
     return rows.map((row) => ({
       id: row.id,
       path: row.path,

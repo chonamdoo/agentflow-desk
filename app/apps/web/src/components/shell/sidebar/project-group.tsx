@@ -80,6 +80,10 @@ export function ProjectGroup({
   const agents = sortSessions(sessions.filter((s) => s.role === "agent" && !s.archivedAt));
   // Counted by the server: the snapshot carries only the recently archived sessions.
   const archived = useSnapshotData((s) => s.archivedSessionCounts[project.id] ?? 0, 0);
+  const afKit = useSnapshotData(
+    (s) => s.af?.projects?.find((p) => p.id === project.id)?.kit ?? null,
+    null,
+  );
   const visible = showAll ? agents : agents.slice(0, LIMIT);
   const attention = agents.some((s) => s.status === "waiting");
   const running = agents.filter((s) => statusTone[s.status] === "running").length;
@@ -124,6 +128,19 @@ export function ProjectGroup({
             />
             <ProjectTile project={project} />
             <span className="truncate font-medium">{project.name}</span>
+            {afKit && (
+              <span className="flex items-center gap-1 text-3xs font-mono text-muted-foreground">
+                <span data-testid="sidebar-af-kit-version">v{afKit.version}</span>
+                {afKit.differs_from_machine && (
+                  <span
+                    data-testid="sidebar-af-kit-differs"
+                    className="rounded bg-amber-500/15 px-1 py-0.2 text-3xs font-medium text-amber-500"
+                  >
+                    기계와 다름
+                  </span>
+                )}
+              </span>
+            )}
             {!open && (attention || running > 0) && (
               <span className="ml-auto flex items-center gap-1 pr-1">
                 {attention && <span className="size-1.5 rounded-full bg-status-waiting" />}

@@ -229,7 +229,7 @@ export function createLiveAfLegacyGuard(
     return s.af_run ?? s.afScope?.run ?? null;
   };
 
-  const runStatus = (runId: string, session?: Session): AfRunStatus | null => {
+  const runStatus = (runId: string, _session?: Session): AfRunStatus | null => {
     for (const proj of projectionDb.getProjects()) {
       const run = projectionDb.getRun(proj.id, runId);
       if (run) {
@@ -249,11 +249,7 @@ export function createLiveAfLegacyGuard(
               l.supervisor_alive === true,
           ),
         );
-        const hasLiveWorker =
-          hasLiveWorkerLeaf ||
-          (run.card_state !== "IDLE" &&
-            session !== undefined &&
-            (session.status === "running" || session.status === "waiting"));
+        const hasLiveWorker = hasLiveWorkerLeaf;
         return {
           run: run.run,
           projectId: run.project,
@@ -313,7 +309,7 @@ export function createLiveAfLegacyGuard(
       human: true,
     });
     if (res.timedOut) throw new Error(`af abort timed out for run ${runId}`);
-    if (res.code !== 0) {
+    if (res.code !== 0 && res.code !== 4) {
       throw new Error(`af abort failed with code ${res.code}: ${res.stderr || res.stdout}`);
     }
   };
@@ -327,7 +323,7 @@ export function createLiveAfLegacyGuard(
       human: true,
     });
     if (res.timedOut) throw new Error(`af reconcile --end-workers timed out for run ${runId}`);
-    if (res.code !== 0) {
+    if (res.code !== 0 && res.code !== 4) {
       throw new Error(
         `af reconcile --end-workers failed with code ${res.code}: ${res.stderr || res.stdout}`,
       );

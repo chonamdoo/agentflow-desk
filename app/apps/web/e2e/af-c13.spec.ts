@@ -93,7 +93,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 host: "host-1",
                 request_id: null,
                 run: null,
-                card_state: "QUEUED",
+                card_state: "IDLE",
               },
               {
                 key: "run:orphan-term",
@@ -133,6 +133,14 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     });
 
     await openPage(page, "/projects/proj-c13");
+
+    const sidebarKit = page.getByTestId("sidebar-af-kit-version");
+    await expect(sidebarKit).toBeVisible();
+    await expect(sidebarKit).toHaveText("v0.1.0");
+
+    const sidebarDiffers = page.getByTestId("sidebar-af-kit-differs");
+    await expect(sidebarDiffers).toBeVisible();
+    await expect(sidebarDiffers).toHaveText("기계와 다름");
 
     const kitVersion = page.getByTestId("af-kit-version");
     await expect(kitVersion).toBeVisible();
@@ -182,7 +190,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const flowCard = page.getByTestId("af-card-card-flow");
     await expect(flowCard).toBeVisible();
-    await expect(flowCard.getByTestId("af-card-state")).toHaveText("QUEUED");
+    await expect(flowCard.getByTestId("af-card-state")).toHaveText("IDLE");
 
     const startBtn = flowCard.getByTestId("af-action-start");
     await expect(startBtn).toBeVisible();

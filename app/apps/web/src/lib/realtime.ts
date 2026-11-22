@@ -88,33 +88,43 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   const doFetch = async (restarted?: boolean): Promise<Snapshot> => {
     const snap = await client.getSnapshot();
-    const current = queryClient.getQueryData<Snapshot>(snapshotKey);
     let resolved = snap;
-    if (!restarted && current && current.seq > snap.seq) {
-      resolved = {
-        ...current,
-        af: snap.af,
-        projects: snap.projects,
-        inbox: snap.inbox,
-      };
-    }
-    queryClient.setQueryData(snapshotKey, resolved);
+    queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
+      if (!restarted && current && current.seq > snap.seq) {
+        resolved = {
+          ...current,
+          af: snap.af,
+        };
+        return resolved;
+      }
+      resolved = snap;
+      return snap;
+    });
     return resolved;
   };
 
   const load = async (restarted?: boolean): Promise<Snapshot> => {
     if (inFlight) {
-      queued = true;
-      return inFlight;
+      if (!restarted) {
+        queued = true;
+        return inFlight;
+      }
+      try {
+        await inFlight;
+      } catch {}
+      if (stopped) return client.getSnapshot();
     }
-    inFlight = doFetch(restarted).finally(() => {
-      inFlight = null;
+    const currentPromise = doFetch(restarted).finally(() => {
+      if (inFlight === currentPromise) {
+        inFlight = null;
+      }
       if (queued && !stopped) {
         queued = false;
-        void load().catch(() => {});
+        void load().catch(() => conn().setSocket("closed"));
       }
     });
-    return inFlight;
+    inFlight = currentPromise;
+    return currentPromise;
   };
 
   const connect = (fromSeq: number) => {
@@ -149,7 +159,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
                 connect(effectiveSeq);
               }
             })
-            .catch(() => {});
+            .catch(() => conn().setSocket("closed"));
           break;
         default:
           break;

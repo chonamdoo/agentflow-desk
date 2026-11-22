@@ -32,7 +32,7 @@ import {
 } from "../af/legacy-guard";
 import { projects } from "../db/schema";
 import type { AppServices } from "../services/container";
-import { badRequest, conflict, notFound } from "../services/errors";
+import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
 import { slugify } from "../services/projects/project-service";
 import { clientItemRecord } from "../services/sessions/client-items";
 import { exportSessionTranscript } from "../services/sessions/transcript-export";
@@ -87,13 +87,20 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
       .post("/", jsonBody(StartSessionRequest), async (c) => {
         const req = c.req.valid("json");
         let projectPath: string | null = null;
+        let projectToMaterialize: Project | null = null;
         if (req.projectId) {
-          try {
-            projectPath = s.projects.get(req.projectId).path;
-          } catch {
-            projectPath = null;
-          }
           const pdb = typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb;
+          const afProj = pdb ? pdb.getProjects().find((p) => p.id === req.projectId) : undefined;
+          if (afProj) {
+            projectPath = afProj.path;
+          } else {
+            try {
+              projectPath = s.projects.get(req.projectId).path;
+            } catch (err) {
+              if (!(err instanceof ServiceError && err.status === 404)) throw err;
+              projectPath = null;
+            }
+          }
           if (pdb) {
             const row = s.db.select().from(projects).where(eq(projects.id, req.projectId)).get();
             if (!row) {
@@ -106,56 +113,44 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
                 : null;
               if (existingRowByPath) {
                 req.projectId = existingRowByPath.id;
-              } else {
-                const afProj = pdb
-                  .getProjects()
-                  .find(
-                    (p) =>
-                      p.id === req.projectId ||
-                      (targetPath && canonicalPath(p.path) === canonicalPath(targetPath)),
-                  );
-                if (afProj) {
-                  const name = basename(afProj.path) || afProj.id;
-                  const now = new Date().toISOString();
-                  const existingSlugs = new Set(
-                    s.db
-                      .select({ slug: projects.slug })
-                      .from(projects)
-                      .all()
-                      .map((r) => r.slug),
-                  );
-                  let slug = slugify(name);
-                  if (existingSlugs.has(slug)) {
-                    for (let n = 2; ; n++) {
-                      const candidate = `${slug.slice(0, 36)}-${n}`;
-                      if (!existingSlugs.has(candidate)) {
-                        slug = candidate;
-                        break;
-                      }
+              } else if (afProj) {
+                const name = basename(afProj.path) || afProj.id;
+                const now = new Date().toISOString();
+                const existingSlugs = new Set(
+                  s.db
+                    .select({ slug: projects.slug })
+                    .from(projects)
+                    .all()
+                    .map((r) => r.slug),
+                );
+                let slug = slugify(name);
+                if (existingSlugs.has(slug)) {
+                  for (let n = 2; ; n++) {
+                    const candidate = `${slug.slice(0, 36)}-${n}`;
+                    if (!existingSlugs.has(candidate)) {
+                      slug = candidate;
+                      break;
                     }
                   }
-                  const p = Project.parse({
-                    kind: "local",
-                    id: afProj.id,
-                    name,
-                    slug,
-                    path: afProj.path,
-                    isGitRepo: true,
-                    defaultBranch: "main",
-                    defaultProvider: null,
-                    defaultModel: null,
-                    defaultEffort: null,
-                    autonomy: null,
-                    timezone: null,
-                    archivedAt: null,
-                    createdAt: now,
-                    updatedAt: now,
-                  });
-                  s.store.append([
-                    { type: "project.created", sessionId: null, payload: { project: p } },
-                  ]);
-                  req.projectId = afProj.id;
                 }
+                projectToMaterialize = Project.parse({
+                  kind: "local",
+                  id: afProj.id,
+                  name,
+                  slug,
+                  path: afProj.path,
+                  isGitRepo: true,
+                  defaultBranch: "main",
+                  defaultProvider: null,
+                  defaultModel: null,
+                  defaultEffort: null,
+                  autonomy: null,
+                  timezone: null,
+                  archivedAt: null,
+                  createdAt: now,
+                  updatedAt: now,
+                });
+                req.projectId = afProj.id;
               }
             }
           }
@@ -164,6 +159,15 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         if (req.conflict?.resolution === "join") {
           const joinTarget = s.sessionRepo.find(req.conflict.sessionId)?.session;
           if (joinTarget) afGuard.assertAfSessionLive(joinTarget, "messages");
+        }
+        if (projectToMaterialize) {
+          s.store.append([
+            {
+              type: "project.created",
+              sessionId: null,
+              payload: { project: projectToMaterialize },
+            },
+          ]);
         }
         const result = await s.sessions.start(req);
         if (result.status !== "conflict") {

@@ -73,15 +73,41 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
   const next: Snapshot = { ...snap, seq: env.seq };
   switch (env.type) {
     case "project.created":
-    case "project.updated":
-      next.projects = upsertProject(snap.projects, env.payload.project);
+    case "project.updated": {
+      const isAfMode = Boolean(snap.af?.projects && snap.af.projects.length > 0);
+      if (isAfMode) {
+        const matchingAf = snap.af?.projects?.find(
+          (p) => p.id === env.payload.project.id || p.path === env.payload.project.path,
+        );
+        if (matchingAf) {
+          const idx = snap.projects.findIndex(
+            (p) => p.id === matchingAf.id || p.path === matchingAf.path,
+          );
+          if (idx !== -1) {
+            const copy = [...snap.projects];
+            copy[idx] = {
+              ...env.payload.project,
+              id: matchingAf.id,
+              path: matchingAf.path,
+            };
+            next.projects = copy;
+          }
+        }
+      } else {
+        next.projects = upsertProject(snap.projects, env.payload.project);
+      }
       break;
+    }
     case "project.archived":
       next.projects = snap.projects.filter((p) => p.id !== env.payload.projectId);
       break;
-    case "projects.reordered":
-      next.projects = withOrder(snap.projects, env.payload.projectIds);
+    case "projects.reordered": {
+      const isAfMode = Boolean(snap.af?.projects && snap.af.projects.length > 0);
+      if (!isAfMode) {
+        next.projects = withOrder(snap.projects, env.payload.projectIds);
+      }
       break;
+    }
     case "session.created":
     case "session.updated": {
       const applied = applySession(snap, env.payload.session, env.type === "session.created");

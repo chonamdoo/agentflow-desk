@@ -488,7 +488,7 @@ describe("server af assembly and integration", () => {
       const controlStatus = guard.runStatus("run-control-only");
       expect(controlStatus?.hasLiveWorker).toBe(false);
 
-      const controlPidStatus = guard.runStatus("run-control-pid");
+      const controlPidStatus = guard.runStatus("run-control-pid", { status: "running" } as never);
       expect(controlPidStatus?.hasLiveWorker).toBe(false);
 
       const workerStatus = guard.runStatus("run-with-worker");

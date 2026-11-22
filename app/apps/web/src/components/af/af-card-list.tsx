@@ -95,9 +95,11 @@ export function AfCardList({
   ) => {
     setBusyAction(actionKey);
     try {
-      await client.afOp(op, body);
-      await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      if (successMsg) {
+      const res = (await client.afOp(op, body)) as { code?: number };
+      await queryClient.refetchQueries({ queryKey: snapshotKey });
+      if (res?.code === 4) {
+        toast.info("취소가 접수되었습니다 (정리 대기 중)");
+      } else if (successMsg) {
         toast.success(successMsg);
       }
     } catch (err) {
@@ -332,20 +334,18 @@ export function AfCardList({
             </div>
 
             <div className="mt-3 flex flex-wrap items-center gap-1.5 pt-2 border-t border-border/40">
-              {!card.run &&
-                (card.card_state === "IDLE" ||
-                  (card.card_state === "QUEUED" && !card.request_id)) && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={Boolean(busyAction)}
-                    data-testid="af-action-start"
-                    onClick={() => openStartDialog(card)}
-                  >
-                    <Play className="mr-1 size-3" />
-                    시작
-                  </Button>
-                )}
+              {!card.run && card.card_state === "IDLE" && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={Boolean(busyAction)}
+                  data-testid="af-action-start"
+                  onClick={() => openStartDialog(card)}
+                >
+                  <Play className="mr-1 size-3" />
+                  시작
+                </Button>
+              )}
 
               {(card.card_state === "CANCELLED" || card.card_state === "MERGED") && (
                 <Button
@@ -457,20 +457,32 @@ export function AfCardList({
                 </Button>
               )}
 
-              {card.run && (
+              {(card.run || (card.cleanup?.pending && card.cleanup.pending.length > 0)) && (
                 <Button
                   size="sm"
                   variant="ghost"
                   disabled={Boolean(busyAction)}
                   data-testid="af-action-reconcile"
-                  onClick={() =>
-                    void executeAf(
-                      `reconcile-${card.run}`,
-                      "reconcile",
-                      { project: projectId, run: card.run },
-                      "정리 다시 하기를 요청했습니다.",
-                    )
-                  }
+                  onClick={() => {
+                    if (card.run) {
+                      void executeAf(
+                        `reconcile-${card.run}`,
+                        "reconcile",
+                        { project: projectId, run: card.run },
+                        "정리 다시 하기를 요청했습니다.",
+                      );
+                    } else {
+                      const cardId = card.origin?.startsWith("card:")
+                        ? card.origin.slice(5)
+                        : card.key;
+                      void executeAf(
+                        `abort-${card.key}`,
+                        "abort",
+                        { project: projectId, card: cardId },
+                        "정리 다시 하기를 요청했습니다.",
+                      );
+                    }
+                  }}
                 >
                   <RefreshCw className="mr-1 size-3" />
                   정리 다시 하기

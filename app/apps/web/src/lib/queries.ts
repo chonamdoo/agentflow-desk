@@ -17,16 +17,19 @@ export function useSnapshot() {
     queryKey: snapshotKey,
     queryFn: async () => {
       const snap = await client.getSnapshot();
-      const current = queryClient.getQueryData<Snapshot>(snapshotKey);
-      if (current && current.seq > snap.seq) {
-        return {
-          ...current,
-          af: snap.af,
-          projects: snap.projects,
-          inbox: snap.inbox,
-        };
-      }
-      return snap;
+      let resolved = snap;
+      queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
+        if (current && current.seq > snap.seq) {
+          resolved = {
+            ...current,
+            af: snap.af,
+          };
+          return resolved;
+        }
+        resolved = snap;
+        return snap;
+      });
+      return resolved;
     },
     staleTime: Infinity,
   });
@@ -147,7 +150,15 @@ export function useSession(sessionId: string | undefined): Session | undefined {
 }
 
 export function useProject(projectId: string | null | undefined): Project | undefined {
-  return useSnapshotData((s) => s.projects.find((x) => x.id === projectId), undefined);
+  return useSnapshotData(
+    (s) =>
+      s.projects.find((x) => x.id === projectId) ??
+      s.projects.find((x) => {
+        const afProj = s.af?.projects?.find((af) => af.id === projectId);
+        return Boolean(afProj && x.path === afProj.path);
+      }),
+    undefined,
+  );
 }
 
 const NO_CHECKS: ProjectCheck[] = [];

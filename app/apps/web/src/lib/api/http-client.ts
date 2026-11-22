@@ -276,7 +276,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       if (res?.timedOut) {
         throw new Error(`af ${op} timed out`);
       }
-      if (typeof res?.code === "number" && res.code !== 0) {
+      if (typeof res?.code === "number" && res.code !== 0 && res.code !== 4) {
         const detail = (res.stderr || res.stdout || "").trim();
         throw new Error(
           detail

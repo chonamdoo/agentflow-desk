@@ -254,44 +254,48 @@ export function createServices(opts: ServicesOptions): AppServices {
     get(target, prop, receiver) {
       if (prop === "get") {
         return (id: string) => {
+          const pdb =
+            typeof opts.projectionDb === "function" ? opts.projectionDb() : opts.projectionDb;
+          const afProj = pdb
+            ? pdb
+                .getProjects()
+                .find((p) => p.id === id || canonicalPath(p.path) === canonicalPath(id))
+            : undefined;
           try {
-            return target.get(id);
+            const project = target.get(id);
+            if (afProj) {
+              return { ...project, id: afProj.id, path: afProj.path };
+            }
+            return project;
           } catch (err) {
             if (!(err instanceof ServiceError && err.status === 404)) throw err;
-            const pdb =
-              typeof opts.projectionDb === "function" ? opts.projectionDb() : opts.projectionDb;
-            if (pdb) {
-              const afProj = pdb
-                .getProjects()
-                .find((p) => p.id === id || canonicalPath(p.path) === canonicalPath(id));
-              if (afProj) {
-                const canonAfPath = canonicalPath(afProj.path);
-                const existing = target
-                  .list({ includeArchived: true })
-                  .find((p) => canonicalPath(p.path) === canonAfPath);
-                if (existing) {
-                  return { ...existing, id: afProj.id, path: afProj.path };
-                }
-                const name = basename(afProj.path) || afProj.id;
-                const now = new Date().toISOString();
-                return Project.parse({
-                  kind: "local",
-                  id: afProj.id,
-                  name,
-                  slug: slugify(name),
-                  path: afProj.path,
-                  isGitRepo: true,
-                  defaultBranch: "main",
-                  defaultProvider: null,
-                  defaultModel: null,
-                  defaultEffort: null,
-                  autonomy: null,
-                  timezone: null,
-                  archivedAt: null,
-                  createdAt: now,
-                  updatedAt: now,
-                });
+            if (afProj) {
+              const canonAfPath = canonicalPath(afProj.path);
+              const existing = target
+                .list({ includeArchived: true })
+                .find((p) => canonicalPath(p.path) === canonAfPath);
+              if (existing) {
+                return { ...existing, id: afProj.id, path: afProj.path };
               }
+              const name = basename(afProj.path) || afProj.id;
+              const now = new Date().toISOString();
+              return Project.parse({
+                kind: "local",
+                id: afProj.id,
+                name,
+                slug: slugify(name),
+                path: afProj.path,
+                isGitRepo: true,
+                defaultBranch: "main",
+                defaultProvider: null,
+                defaultModel: null,
+                defaultEffort: null,
+                autonomy: null,
+                timezone: null,
+                archivedAt: null,
+                createdAt: now,
+                updatedAt: now,
+              });
             }
             throw err;
           }
