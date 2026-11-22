@@ -666,7 +666,7 @@ def test_stale_reconcile_after_resume(tmp_path: Path) -> None:
             ctx,
             run_id,
             binary=af_bin,
-            worker_args=["--ignore-term", "--report", str(report)],
+            worker_args=["--ignore-term", "--setsid-children", "1", "--report", str(report)],
             status_file=wstatus,
             extra_env={"AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"},
         )
@@ -802,7 +802,7 @@ def test_stale_thaw_after_second_pause(tmp_path: Path) -> None:
             ctx,
             run_id,
             binary=af_bin,
-            worker_args=["--ignore-term", "--report", str(report)],
+            worker_args=["--ignore-term", "--setsid-children", "1", "--report", str(report)],
             status_file=wstatus,
             extra_env={"AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"},
         )

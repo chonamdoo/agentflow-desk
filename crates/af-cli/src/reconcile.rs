@@ -3432,7 +3432,7 @@ pub(crate) fn reconcile_paused(
             };
             if let Ok(leaves) = sc.leaves() {
                 for leaf in leaves {
-                    let _ = leaf.kill(dl);
+                    let _ = scope::kill_leaf(&leaf, common, rid, dl);
                 }
             }
             let pop_zero = matches!(sc.populated(), Ok(false));
