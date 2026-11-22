@@ -694,7 +694,13 @@ def test_stale_pause_supervisor_preserves_replacement(tmp_path: Path) -> None:
             ctx,
             run_id,
             binary=af_bin,
-            worker_args=["--call", f"{af_bin} pause --run {run_id}", "--report", str(old_report)],
+            worker_args=[
+                "--ignore-term",
+                "--call",
+                f"{af_bin} pause --run {run_id}",
+                "--report",
+                str(old_report),
+            ],
             status_file=tmp_path / "old-worker.status",
             extra_env={
                 "AF_TEST_DISABLE": "guard,timer",
@@ -719,7 +725,7 @@ def test_stale_pause_supervisor_preserves_replacement(tmp_path: Path) -> None:
             ctx,
             run_id,
             binary=af_bin,
-            worker_args=["--report", str(new_report)],
+            worker_args=["--exit-after", "60", "--report", str(new_report)],
             status_file=tmp_path / "new-worker.status",
             extra_env={"AF_TEST_DISABLE": "gate_live_sup,sweep,sup_watch"},
         )
