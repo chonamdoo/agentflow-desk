@@ -2,11 +2,12 @@ import { dirname } from "node:path";
 import {
   CODEDEN_VERSION,
   RUNNER_PROTOCOL_VERSION,
+  RUNNER_SHUTDOWN_GRACE_MS,
   type RunnerLock,
   RunnerToServerMessage,
 } from "@codeden/contracts";
 import WebSocket from "ws";
-import { isCurrentLock, isLockOwner, readLock, removeLockGeneration } from "./lock";
+import { isCurrentLock, isLockOwner, probeRunner, readLock, removeLockGeneration } from "./lock";
 import type { ProcessRow } from "./process/inside";
 import { processTable } from "./process/table";
 import { isAlive, killTree, waitForExit } from "./process/tree";
@@ -62,13 +63,17 @@ export function requestShutdown(lock: RunnerLock, timeoutMs = 5_000): Promise<bo
  */
 export async function stopRunner(
   lockFile: string,
-  timeoutMs = 10_000,
+  timeoutMs = RUNNER_SHUTDOWN_GRACE_MS,
   home = dirname(dirname(lockFile)),
 ): Promise<number | undefined> {
   const lock = readLock(lockFile);
   if (!lock || !isAlive(lock.pid)) return undefined;
   if (!isCurrentLock(lockFile, lock)) return undefined;
-  if ((await requestShutdown(lock)) && (await waitForExit(lock.pid, timeoutMs))) return lock.pid;
+  if (
+    ((await requestShutdown(lock)) || (await probeRunner(lock)) === "shuttingDown") &&
+    (await waitForExit(lock.pid, timeoutMs))
+  )
+    return lock.pid;
   if (!isAlive(lock.pid) || !isCurrentLock(lockFile, lock)) return undefined;
   const rows = await processTable().catch(() => [] as ProcessRow[]);
   const target = rows.find((row) => row.pid === lock.pid);

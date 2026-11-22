@@ -6,6 +6,7 @@ import {
   RunnerCommand,
   RunnerCommandResults,
   RunnerLock,
+  RunnerShutdownHealth,
   RunnerToServerMessage,
   ServerToRunnerMessage,
 } from "../src";
@@ -396,5 +397,13 @@ describe("runner protocol", () => {
       startedAt: ts,
     });
     expect(RunnerLock.safeParse({ pid: 1, port: 0 }).success).toBe(false);
+  });
+
+  it("recognizes the authenticated shutdown health payload", () => {
+    expect(roundTrip(RunnerShutdownHealth, { ok: false, shuttingDown: true })).toEqual({
+      ok: false,
+      shuttingDown: true,
+    });
+    expect(RunnerShutdownHealth.safeParse({ ok: true }).success).toBe(false);
   });
 });

@@ -86,6 +86,7 @@ export const SessionSnapshot = z.object({
    * (load them with `before`). Always 0 for the whole session.
    */
   earlierTurns: z.int().nonnegative().default(0),
+  hasMoreTurns: z.boolean().optional(),
   focused: z
     .object({
       threads: z.array(Thread),

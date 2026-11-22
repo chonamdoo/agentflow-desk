@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentEventToNewEvent, type NewEvent, SessionSnapshot } from "@codeden/contracts";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type RunningServer, startServer } from "../src";
 import { sampleSessionEvent } from "./helpers";
 import { removeTree } from "./support/remove-tree";
@@ -176,6 +176,30 @@ describe("session snapshot by root turns", () => {
     expect(earlier.turns.map((t) => t.id)).toEqual(["u2", "u12"]);
     expect(first.turns.map((t) => t.id)).toEqual(["u9"]);
     expect([latest.earlierTurns, earlier.earlierTurns, first.earlierTurns]).toEqual([3, 1, 0]);
+    const ordered = [...first.turns, ...earlier.turns, ...latest.turns].map((t) => t.rowId);
+    expect(ordered).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("returns bounded earlier-page availability without counting the remaining range", async () => {
+    seedSession();
+    for (let n = 0; n < 6; n++) rootTurn(n);
+    const prepare = vi.spyOn(server.database.client, "prepare");
+    try {
+      const latest = parse((await snapshot("?turns=2&countEarlier=false")).body);
+      const middle = parse((await snapshot("?turns=2&countEarlier=false&before=u4")).body);
+      const earliest = parse((await snapshot("?turns=2&countEarlier=false&before=u2")).body);
+      expect([latest.hasMoreTurns, middle.hasMoreTurns, earliest.hasMoreTurns]).toEqual([
+        true,
+        true,
+        false,
+      ]);
+      expect([latest.earlierTurns, middle.earlierTurns, earliest.earlierTurns]).toEqual([0, 0, 0]);
+      expect(prepare.mock.calls.some(([sql]) => /count\(\*\).*from "turns"/i.test(sql))).toBe(
+        false,
+      );
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   it("returns the latest page and only the owning root turn for an older item", async () => {

@@ -106,6 +106,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getSessionSnapshot: (id, query = {}) => {
       const params = new URLSearchParams();
       if (query.turns !== undefined) params.set("turns", String(query.turns));
+      if (query.countEarlier === false) params.set("countEarlier", "false");
       if (query.before) params.set("before", query.before);
       if (query.item) params.set("item", query.item);
       const qs = params.size ? `?${params}` : "";

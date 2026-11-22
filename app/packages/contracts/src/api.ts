@@ -450,6 +450,7 @@ export const SessionSnapshotQuery = z
   .object({
     /** Only the latest this many turns of the root thread. */
     turns: z.coerce.number().int().min(1).max(500).optional(),
+    countEarlier: z.union([z.boolean(), z.stringbool()]).optional(),
     /** With `turns`: the page before this root turn (the turns that started before it). */
     before: Id.optional(),
     /**

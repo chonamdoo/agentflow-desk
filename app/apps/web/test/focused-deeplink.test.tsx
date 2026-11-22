@@ -9,15 +9,16 @@ import {
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InboxEntry } from "@/components/inbox/inbox-entry";
-import { ThreadView } from "@/components/thread/thread-view";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ChildThreadPanel } from "@/components/workbench/child-thread-panel";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { createAppRouter } from "@/router";
+import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
 
 beforeEach(() => {
   useTranscriptsStore.setState({ byId: {} });
+  useLayoutStore.setState({ childThread: null, rightOpen: false, rightSheetOpen: false });
   if (!Element.prototype.scrollTo) {
     Element.prototype.scrollTo = () => {};
   }
@@ -31,7 +32,7 @@ afterEach(() => {
 });
 
 describe("older item deep-links under live events", () => {
-  it("preserves focused ThreadView and ChildThreadPanel state when live updates target an older child item", async () => {
+  it("opens the focused child panel from the session route with only an item and keeps it through live updates", async () => {
     const base = createMockClient();
     const baseSnapshot = await base.getSnapshot();
     const baseSession = baseSnapshot.sessions[0];
@@ -39,6 +40,7 @@ describe("older item deep-links under live events", () => {
     const session = {
       ...baseSession,
       id: "s-deep",
+      role: "agent" as const,
       rootThreadId: "t-root",
     };
     const rootThread = {
@@ -69,27 +71,13 @@ describe("older item deep-links under live events", () => {
           sessionId: "s-deep",
           threadId: "t-root",
           status: "running",
-          startedAt: "2026-11-21T00:20:00.000Z",
+          startedAt: "2026-11-21T00:02:00.000Z",
+          rowId: 20,
           completedAt: null,
           error: null,
         },
       ],
-      items: [
-        {
-          sessionId: "s-deep",
-          threadId: "t-root",
-          turnId: "u20",
-          position: 40,
-          item: {
-            id: "msg-latest",
-            kind: "assistant_message",
-            status: "in_progress",
-            text: "Latest running reply",
-          },
-          createdAt: "2026-11-21T00:20:00.000Z",
-          updatedAt: "2026-11-21T00:20:00.000Z",
-        },
-      ],
+      items: [],
       earlierTurns: 19,
       focused: {
         threads: [rootThread, childThread],
@@ -100,6 +88,7 @@ describe("older item deep-links under live events", () => {
             threadId: "t-root",
             status: "completed",
             startedAt: "2026-11-21T00:02:00.000Z",
+            rowId: 2,
             completedAt: "2026-11-21T00:02:30.000Z",
             error: null,
           },
@@ -171,17 +160,9 @@ describe("older item deep-links under live events", () => {
       }),
     });
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const router = createRouter({
-      routeTree: createRootRoute({
-        component: () => (
-          <div>
-            <ThreadView sessionId="s-deep" focusItemId="c2-msg-2" />
-            <ChildThreadPanel sessionId="s-deep" threadId="c-old" focusItemId="c2-msg-2" />
-          </div>
-        ),
-      }),
-      history: createMemoryHistory({ initialEntries: ["/?item=c2-msg-2"] }),
-    });
+    const router = createAppRouter(
+      createMemoryHistory({ initialEntries: ["/sessions/s-deep?item=c2-msg-2"] }),
+    );
 
     render(
       <ClientProvider client={client}>
@@ -194,18 +175,22 @@ describe("older item deep-links under live events", () => {
     );
 
     await screen.findByText("Earlier turn");
-    expect(screen.getByText("First older child message")).toBeTruthy();
+    expect(await screen.findByText("First older child message")).toBeTruthy();
     expect(screen.getByText("Focused older child message")).toBeTruthy();
 
     await act(async () => {
+      const focused = focusedSnapshot.focused;
+      const parentItem = focused?.items[0];
+      if (!focused || !parentItem) throw new Error("missing focused turn fixture");
       for (const listener of watchListeners) {
         listener({
           type: "transcript",
           sessionId: "s-deep",
           seq: 11,
           threads: [childThread],
-          turns: [],
+          turns: focused.turns,
           items: [
+            parentItem,
             {
               sessionId: "s-deep",
               threadId: "c-old",
@@ -273,7 +258,7 @@ describe("older item deep-links under live events", () => {
     expect(screen.getByText("First older child message")).toBeTruthy();
   });
 
-  it("preserves plan context in an older INBOX plan-approval card during live updates", async () => {
+  it("preserves INBOX plan context when the unloaded plan turn shares the loaded turn's timestamp", async () => {
     const base = createMockClient();
     const baseSnapshot = await base.getSnapshot();
     const baseSession = baseSnapshot.sessions[0];
@@ -302,7 +287,8 @@ describe("older item deep-links under live events", () => {
           sessionId: "s-inbox-plan",
           threadId: "t-root",
           status: "running",
-          startedAt: "2026-11-21T00:20:00.000Z",
+          startedAt: "2026-11-21T00:02:00.000Z",
+          rowId: 20,
           completedAt: null,
           error: null,
         },
@@ -318,6 +304,7 @@ describe("older item deep-links under live events", () => {
             threadId: "t-root",
             status: "completed",
             startedAt: "2026-11-21T00:02:00.000Z",
+            rowId: 2,
             completedAt: "2026-11-21T00:02:30.000Z",
             error: null,
           },
@@ -416,7 +403,7 @@ describe("older item deep-links under live events", () => {
           sessionId: "s-inbox-plan",
           seq: 11,
           threads: [],
-          turns: [],
+          turns: snapshot.focused?.turns ?? [],
           items: [
             {
               sessionId: "s-inbox-plan",

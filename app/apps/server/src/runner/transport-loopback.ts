@@ -1,4 +1,5 @@
-import type { RunnerLock } from "@codeden/contracts";
+import { setTimeout as sleep } from "node:timers/promises";
+import { RUNNER_SHUTDOWN_GRACE_MS, type RunnerLock } from "@codeden/contracts";
 import WebSocket from "ws";
 import { type RunnerLaunchConfig, type RunnerStartTimeouts, startRunnerProcess } from "./launcher";
 import { probeRunnerLock, readLiveRunnerLock } from "./lock";
@@ -24,12 +25,27 @@ export interface FindRunnerOptions {
  * that answers `/health` with its token is used as is; otherwise a runner is started.
  */
 export async function findOrStartRunner(opts: FindRunnerOptions): Promise<RunnerLock> {
-  const existing = readLiveRunnerLock(opts.lockFile);
-  if (existing && (await probeRunnerLock(existing, undefined, opts.signal))) return existing;
-  opts.signal?.throwIfAborted();
-  if (existing) {
-    opts.log?.(`runner: pid ${existing.pid} does not answer; starting a new runner`);
+  let existing = readLiveRunnerLock(opts.lockFile);
+  while (existing) {
+    const health = await probeRunnerLock(existing, undefined, opts.signal);
+    opts.signal?.throwIfAborted();
+    if (health === "ready") return existing;
+    if (health === "unreachable") {
+      opts.log?.(`runner: pid ${existing.pid} does not answer; starting a new runner`);
+      break;
+    }
+    const deadline = Date.now() + RUNNER_SHUTDOWN_GRACE_MS;
+    const token = existing.token;
+    do {
+      await sleep(50, undefined, { signal: opts.signal });
+      existing = readLiveRunnerLock(opts.lockFile);
+    } while (existing?.token === token && Date.now() < deadline);
+    if (existing?.token === token) {
+      opts.log?.(`runner: pid ${existing.pid} did not finish shutting down in time`);
+      break;
+    }
   }
+  opts.signal?.throwIfAborted();
   if (!opts.launch) throw new Error("No live runner and launching is disabled");
   opts.log?.("runner: starting a new runner process");
   opts.onStarting();

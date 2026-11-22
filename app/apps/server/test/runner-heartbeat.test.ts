@@ -16,6 +16,7 @@ import { type WebSocket, WebSocketServer } from "ws";
 import { openDatabase } from "../src/db/client";
 import { EventStore } from "../src/events/store";
 import { RunnerClient } from "../src/runner/client";
+import { findOrStartRunner } from "../src/runner/transport-loopback";
 import { removeTree } from "./support/remove-tree";
 
 describe("RunnerClient heartbeat watchdog (#599)", () => {
@@ -114,8 +115,45 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       pongTimeoutMs: opts.pongTimeoutMs,
       onResponsivenessChange: opts.onResponsivenessChange,
     });
-    return { client, database };
+    return { client, database, lock, lockFile };
   }
+
+  it("waits for a shutting-down runner's lock to change before attaching to its replacement", async () => {
+    const { database, lock, lockFile } = setupClient({});
+    const next = { ...lock, token: "test-token-next-runner" };
+    const onStarting = vi.fn();
+    const fetchHealth = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_url, opts) =>
+        Response.json(
+          new Headers(opts?.headers).get("authorization") === `Bearer ${lock.token}`
+            ? { ok: false, shuttingDown: true }
+            : { ok: true },
+        ),
+      );
+    const abort = new AbortController();
+    const finding = findOrStartRunner({
+      home: dir,
+      lockFile,
+      launch: null,
+      onStarting,
+      onSlow: vi.fn(),
+      signal: abort.signal,
+    });
+    void finding.catch(() => undefined);
+    try {
+      await vi.waitUntil(() => fetchHealth.mock.calls.length > 0);
+      expect(onStarting).not.toHaveBeenCalled();
+      writeFileSync(lockFile, JSON.stringify(next));
+      await expect(finding).resolves.toEqual(next);
+      expect(onStarting).not.toHaveBeenCalled();
+    } finally {
+      abort.abort();
+      await finding.catch(() => undefined);
+      fetchHealth.mockRestore();
+      database.close();
+    }
+  });
 
   it("timely pongs keep runner responsive and healthy", async () => {
     const { client, database } = setupClient({ pingIntervalMs: 120, pongTimeoutMs: 300 });

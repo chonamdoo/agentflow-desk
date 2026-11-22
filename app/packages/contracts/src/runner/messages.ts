@@ -177,6 +177,13 @@ export const RunnerLock = z.object({
 });
 export type RunnerLock = z.infer<typeof RunnerLock>;
 
+export const RunnerShutdownHealth = z.object({
+  ok: z.literal(false),
+  shuttingDown: z.literal(true),
+});
+
+export const RUNNER_SHUTDOWN_GRACE_MS = 20_000;
+
 /** `<home>/server.json`: the running server, used by the CLI (`open`, `stop`). */
 export const ServerLock = z.object({
   pid: z.int().positive(),

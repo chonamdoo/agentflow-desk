@@ -118,7 +118,7 @@ export class ServerProcess {
       env: {
         ...process.env,
         ...(mergedPath ? { PATH: mergedPath } : {}),
-        ...(loginPath ? { CODEDEN_LOGIN_SHELL_APPLIED: "1" } : {}),
+        ...(platform === "darwin" ? { CODEDEN_LOGIN_SHELL_APPLIED: "1" } : {}),
         CODEDEN_DEPS_INSTALLER: "registry",
       },
       windowsHide: true,

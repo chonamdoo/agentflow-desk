@@ -310,11 +310,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         return mcpUpstream ? `http://127.0.0.1:${port}/mcp` : null;
       },
       mcpResponse: (from, frame) => mcpLink.receive(from, frame),
-      shutdown: () => {
-        shuttingDown = true;
-        draining = true;
-        setTimeout(finish, 50);
-      },
+      shutdown: () => finish(),
     };
 
     app = new Hono();
@@ -336,7 +332,9 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       return next();
     });
     app.get("/health", (c) => {
-      if (shuttingDown) return c.json({ ok: false, version, runnerId: journal.runnerId }, 503);
+      if (shuttingDown) {
+        return c.json({ ok: false, shuttingDown: true, version, runnerId: journal.runnerId });
+      }
       return c.json({ ok: true, version, runnerId: journal.runnerId });
     });
     app.use("/runner", async (c, next) => {
@@ -460,13 +458,6 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         await supervisor.killAll(opts.sweepDescendants ?? false);
         for (const conn of connections) conn.close("runner stopping");
         wss.close();
-        if (server) {
-          const runningServer = server;
-          await new Promise<void>((resolve) => {
-            runningServer.close(() => resolve());
-            if ("closeAllConnections" in runningServer) runningServer.closeAllConnections();
-          });
-        }
         try {
           deltas.flush();
           stopped = true;
@@ -479,6 +470,13 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         } finally {
           process.off("exit", removeLock);
           removeLock();
+          if (server) {
+            const runningServer = server;
+            await new Promise<void>((resolve) => {
+              runningServer.close(() => resolve());
+              if ("closeAllConnections" in runningServer) runningServer.closeAllConnections();
+            });
+          }
         }
         log("runner stopped");
       })();

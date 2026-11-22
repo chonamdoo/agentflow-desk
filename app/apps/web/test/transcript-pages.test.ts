@@ -4,7 +4,11 @@ import { latestTurns } from "@/components/factory-view/latest-turns";
 import { MockWorld } from "@/lib/api/mock/world";
 import { applyTranscriptMessage } from "@/lib/transcript/apply-transcript";
 import { mergeTranscripts } from "@/lib/transcript/merge";
-import { hasLoadedRootTurn, transcriptFromSnapshot } from "@/lib/transcript/reducer";
+import {
+  hasEarlierTurns,
+  hasLoadedRootTurn,
+  transcriptFromSnapshot,
+} from "@/lib/transcript/reducer";
 import { buildTimeline, latestFollowups } from "@/lib/transcript/timeline";
 import { useTranscriptsStore } from "@/stores/transcripts";
 
@@ -129,6 +133,41 @@ describe("transcripts store", () => {
     if (!t) throw new Error("s1 isn't loaded");
     return t;
   };
+
+  it("uses the insertion order for tied turns when merging bounded pages and live updates", () => {
+    const tied = (n: number) => ({ ...turn(n), startedAt: at(9), rowId: n + 1 });
+    const latest = {
+      ...page(10, 9, 9),
+      items: [],
+      turns: [tied(9)],
+      earlierTurns: 0,
+      hasMoreTurns: true,
+    };
+    const { load, applyTranscript } = useTranscriptsStore.getState();
+    load(latest);
+    applyTranscript({
+      type: "transcript",
+      sessionId: "s1",
+      seq: 11,
+      threads: [],
+      turns: [tied(8), tied(10)],
+      items: [...items(8), ...items(10)],
+    });
+    expect(rootTurns(loaded())).toEqual(["u9", "u10"]);
+    expect(hasLoadedRootTurn(loaded(), "in-8")).toBe(false);
+    expect(hasLoadedRootTurn(loaded(), "in-10")).toBe(true);
+    load({
+      ...page(11, 6, 8),
+      turns: [tied(6), tied(7), tied(8)],
+      earlierTurns: 0,
+      hasMoreTurns: true,
+    });
+    expect(rootTurns(loaded())).toEqual(["u6", "u7", "u8", "u9", "u10"]);
+    expect(hasEarlierTurns(loaded())).toBe(true);
+    load({ ...page(11, 0, 5), turns: [0, 1, 2, 3, 4, 5].map(tied), hasMoreTurns: false });
+    expect(rootTurns(loaded())).toEqual(Array.from({ length: 11 }, (_, n) => `u${n}`));
+    expect(hasEarlierTurns(loaded())).toBe(false);
+  });
 
   it("adds an earlier page to the loaded turns and ignores a page it already holds", () => {
     const { load } = useTranscriptsStore.getState();

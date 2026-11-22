@@ -15,7 +15,7 @@ import {
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
-import { RunnerLock } from "@codeden/contracts";
+import { RUNNER_SHUTDOWN_GRACE_MS, RunnerLock, RunnerShutdownHealth } from "@codeden/contracts";
 import type { ProcessRow } from "./process/inside";
 import { processTable } from "./process/table";
 import { getProcessStartTime, isAlive, killTree, waitForExit } from "./process/tree";
@@ -36,16 +36,18 @@ export function readLock(lockFile: string): RunnerLock | undefined {
  * Liveness check beyond "the pid exists": the runner answers `/health` with its token.
  * Guards against pid reuse after a crash left a stale lock file.
  */
-export async function probeRunner(lock: RunnerLock, timeoutMs = 3_000): Promise<boolean> {
-  if (!isAlive(lock.pid)) return false;
+export async function probeRunner(lock: RunnerLock, timeoutMs = 3_000) {
+  if (!isAlive(lock.pid)) return "unreachable";
   try {
     const res = await fetch(`http://127.0.0.1:${lock.port}/health`, {
       headers: { authorization: `Bearer ${lock.token}` },
       signal: AbortSignal.timeout(timeoutMs),
     });
-    return res.ok;
+    if (!res.ok) return "unreachable";
+    const body: unknown = await res.json().catch(() => null);
+    return RunnerShutdownHealth.safeParse(body).success ? "shuttingDown" : "ready";
   } catch {
-    return false;
+    return "unreachable";
   }
 }
 
@@ -460,6 +462,10 @@ class RunnerOwnership {
     });
   }
 
+  yieldClaim(): void {
+    this.guard.run(() => this.releaseWhileGuarded());
+  }
+
   withOwner(action: () => void): boolean {
     return this.guard.run(() => {
       if (!this.published || !sameGeneration(readIdentity(this.guard.lockFile), this.published))
@@ -506,13 +512,35 @@ export async function assertSingleInstance(
   activeLocks.add(guard.lockFile);
   const claim = new RunnerOwnership(guard);
   try {
-    const deadline = Date.now() + 5_000;
+    let deadline = Date.now() + 5_000;
     let selfStartedAt: number | null | undefined;
     let staleClaim: FileIdentity | undefined;
+    let waitedFor: string | undefined;
+    let lock: RunnerLock | undefined;
     for (;;) {
       const attempt = claim.tryAcquire(selfStartedAt, staleClaim);
       staleClaim = undefined;
-      if (attempt.acquired) break;
+      if (attempt.acquired) {
+        lock = readLock(lockFile);
+        if (!lock || lock.pid === process.pid || !isAlive(lock.pid)) break;
+        const health = await probeRunner(lock, 10_000);
+        if (health === "ready") {
+          throw new Error(`Another runner (pid ${lock.pid}) is already running for this home`);
+        }
+        if (health !== "shuttingDown" || waitedFor === lock.token) break;
+        claim.yieldClaim();
+        waitedFor = lock.token;
+        const shutdownDeadline = Date.now() + RUNNER_SHUTDOWN_GRACE_MS;
+        while (
+          Date.now() < shutdownDeadline &&
+          isCurrentLock(lockFile, lock) &&
+          isAlive(lock.pid)
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        deadline = Date.now() + 5_000;
+        continue;
+      }
       if (attempt.needsSelfStart) {
         selfStartedAt = await getProcessStartTime(process.pid);
         continue;
@@ -529,11 +557,7 @@ export async function assertSingleInstance(
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
-    const lock = readLock(lockFile);
     if (lock && lock.pid !== process.pid && isAlive(lock.pid)) {
-      if (await probeRunner(lock, 10_000)) {
-        throw new Error(`Another runner (pid ${lock.pid}) is already running for this home`);
-      }
       const rows = await processTable().catch(() => [] as ProcessRow[]);
       const target = rows.find((row) => row.pid === lock.pid);
       if (isAlive(lock.pid)) {

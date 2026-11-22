@@ -12,7 +12,11 @@ import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient } from "./api";
 import { sessionLoader } from "./session-batch";
-import { type TranscriptState, transcriptFromSnapshot } from "./transcript/reducer";
+import {
+  hasEarlierTurns,
+  type TranscriptState,
+  transcriptFromSnapshot,
+} from "./transcript/reducer";
 
 export const snapshotKey = ["snapshot"] as const;
 
@@ -174,7 +178,12 @@ function transcriptQuery(
 ) {
   return {
     queryKey: ["session", sessionId, turns, item ?? null],
-    queryFn: () => client.getSessionSnapshot(sessionId ?? "", { turns, ...(item ? { item } : {}) }),
+    queryFn: () =>
+      client.getSessionSnapshot(sessionId ?? "", {
+        turns,
+        countEarlier: false,
+        ...(item ? { item } : {}),
+      }),
     enabled: Boolean(sessionId),
     staleTime: Infinity,
   };
@@ -182,7 +191,12 @@ function transcriptQuery(
 
 function focusedPage(snapshot: SessionSnapshot | undefined): TranscriptState | undefined {
   if (!snapshot?.focused) return undefined;
-  return transcriptFromSnapshot({ ...snapshot, ...snapshot.focused, earlierTurns: 0 });
+  return transcriptFromSnapshot({
+    ...snapshot,
+    ...snapshot.focused,
+    earlierTurns: 0,
+    hasMoreTurns: false,
+  });
 }
 
 function touchesFocused(page: NonNullable<SessionSnapshot["focused"]>, msg: TranscriptMessage) {
@@ -267,6 +281,7 @@ export function useTranscript(
 export interface EarlierTurns {
   /** How many there are on the server (0 once the whole thread is loaded). */
   count: number;
+  hasMore: boolean;
   loading: boolean;
   /** Load the page before the earliest loaded turn into the session's transcript. */
   load: () => void;
@@ -276,14 +291,19 @@ export interface EarlierTurns {
 export function useEarlierTurns(sessionId: string): EarlierTurns {
   const client = useClient();
   const count = useTranscriptsStore((s) => s.byId[sessionId]?.earlierTurns ?? 0);
+  const hasMore = useTranscriptsStore((s) => {
+    const transcript = s.byId[sessionId];
+    return transcript ? hasEarlierTurns(transcript) : false;
+  });
   const page = useMutation({
     mutationFn: async () => {
       const t = useTranscriptsStore.getState().byId[sessionId];
       const before = t?.rootThreadId ? t.threads[t.rootThreadId]?.turnIds[0] : undefined;
-      if (!t || !before || t.earlierTurns === 0) return;
+      if (!t || !before || !hasEarlierTurns(t)) return;
       const snap = await client.getSessionSnapshot(sessionId, {
         turns: TRANSCRIPT_PAGE_TURNS,
         before,
+        countEarlier: false,
       });
       useTranscriptsStore.getState().load(snap);
     },
@@ -291,6 +311,7 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
   });
   return {
     count,
+    hasMore,
     loading: page.isPending,
     load: () => {
       if (!page.isPending) page.mutate();

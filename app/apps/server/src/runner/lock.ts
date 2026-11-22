@@ -1,4 +1,4 @@
-import { RunnerLock } from "@codeden/contracts";
+import { RunnerLock, RunnerShutdownHealth } from "@codeden/contracts";
 import { readJsonFile } from "../json-file";
 
 /** True when a process with this pid exists (EPERM still means it exists). */
@@ -27,15 +27,17 @@ export async function probeRunnerLock(
   timeoutMs = 3_000,
   /** Cancels the probe early (it then counts as not answering). */
   signal?: AbortSignal,
-): Promise<boolean> {
+) {
   const timeout = AbortSignal.timeout(timeoutMs);
   try {
     const res = await fetch(`http://127.0.0.1:${lock.port}/health`, {
       headers: { authorization: `Bearer ${lock.token}` },
       signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     });
-    return res.ok;
+    if (!res.ok) return "unreachable";
+    const body: unknown = await res.json().catch(() => null);
+    return RunnerShutdownHealth.safeParse(body).success ? "shuttingDown" : "ready";
   } catch {
-    return false;
+    return "unreachable";
   }
 }

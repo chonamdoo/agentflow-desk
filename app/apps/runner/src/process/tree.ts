@@ -88,6 +88,7 @@ function isGroupAlive(pgid: number): boolean {
 
 export interface PosixProcessEntry extends ProcessEntry {
   pgid?: number | null;
+  sessionId?: string | null;
 }
 
 export interface KillTreeOps {
@@ -122,7 +123,7 @@ const defaultKillTreeOps: KillTreeOps = {
 
 /**
  * Kill a process and everything it started.
- * - Windows: `taskkill /T /F /PID <pid>` (walks the parent-pid tree).
+ * - Windows: end the root, then end each verified descendant individually.
  * - POSIX: signal the process group (children are spawned as group leaders), then the pid.
  *   `SIGTERM` first; `SIGKILL` after `graceMs` if anything is still alive.
  */
@@ -145,7 +146,8 @@ export async function killTree(
     }
     ops.killProcess(pid);
     const endedAt = ops.now();
-    const afterRows = await ops.windowsTable().catch(() => beforeRows);
+    const afterRows = await ops.windowsTable().catch(() => null);
+    if (!afterRows) return;
     const beforeStarts = new Map(beforeRows.map((row) => [row.pid, row.startedAt]));
     const afterStarts = new Map(afterRows.map((row) => [row.pid, row.startedAt]));
     const afterRootAlive = ops.isAlive(pid);
@@ -165,7 +167,9 @@ export async function killTree(
     });
     const afterDescendants = treeIn(afterRows, pid, { checkStarts: true, root: life, slackMs: 0 });
     const targets = new Set<number>([
-      ...afterDescendants,
+      ...afterDescendants.filter(
+        (child) => !beforeStarts.has(child) || sameStart(child, beforeStarts, afterStarts),
+      ),
       ...beforeDescendants.filter((child) => sameStart(child, beforeStarts, afterStarts)),
     ]);
     targets.delete(pid);
@@ -179,7 +183,8 @@ export async function killTree(
   const starts = new Map(rows.map((row) => [row.pid, row.startedAt]));
   const rootRow = rows.find((row) => row.pid === pid);
   const rootStart = rootRow?.startedAt ?? null;
-  const rootIsGroupLeader = rootRow?.pgid === pid;
+  const rootIsGroupLeader = rootStart !== null && rootRow?.pgid === pid;
+  const rootSession = rootRow?.sessionId;
   const descendants = treeIn(rows, pid, { checkStarts: false });
   if (!ops.isAlive(pid) || (verify && !verify(true, rootStart))) return;
   for (const target of [...(rootIsGroupLeader ? [-pid] : []), pid, ...descendants]) {
@@ -210,20 +215,44 @@ export async function killTree(
       verifiedChildren.add(child);
     }
   }
-  const rootReused = currentRows.some((row) => row.pid === pid && row.startedAt !== rootStart);
-  if (rootIsGroupLeader && !rootReused) {
+  const currentRoot = currentRows.find((row) => row.pid === pid);
+  const originalGroupMembers = new Set(
+    rows
+      .filter(
+        (row) =>
+          row.pgid === pid &&
+          row.sessionId === rootSession &&
+          row.startedAt !== null &&
+          rootStart !== null &&
+          row.startedAt >= rootStart,
+      )
+      .map((row) => row.pid),
+  );
+  const currentGroup = currentRows.filter((row) => row.pgid === pid);
+  const sameGroup =
+    rootIsGroupLeader &&
+    (currentRoot
+      ? currentRoot.pgid === pid &&
+        currentRoot.startedAt === rootStart &&
+        currentRoot.sessionId === rootSession
+      : rootSession != null &&
+        currentGroup.every((row) => row.sessionId === rootSession) &&
+        currentGroup.some(
+          (row) => originalGroupMembers.has(row.pid) && sameStart(row.pid, starts, currentStarts),
+        ));
+  if (rootIsGroupLeader) {
     for (const row of currentRows) {
-      if (row.pgid !== pid || row.pid === pid) continue;
       if (
-        sameStart(row.pid, starts, currentStarts) ||
-        (rootStart !== null && row.startedAt !== null && row.startedAt >= rootStart)
+        row.pid !== pid &&
+        originalGroupMembers.has(row.pid) &&
+        sameStart(row.pid, starts, currentStarts)
       ) {
         verifiedChildren.add(row.pid);
       }
     }
   }
   const killTargets = [
-    ...(rootIsGroupLeader && !rootReused && (rootAlive || ops.isGroupAlive(pid)) ? [-pid] : []),
+    ...(sameGroup ? [-pid] : []),
     ...(rootAlive ? [pid] : []),
     ...verifiedChildren,
   ];
@@ -243,16 +272,18 @@ function sameStart(
 
 function parsePosixIdentities(output: string): PosixProcessEntry[] {
   return output.split(/\r?\n/).flatMap((line) => {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s*$/.exec(
-      line,
-    );
+    const match =
+      /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(?:(\S+)\s+)?(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s*$/.exec(
+        line,
+      );
     if (!match) return [];
-    const ms = Date.parse(match[4] ?? "");
+    const ms = Date.parse(match[5] ?? "");
     return [
       {
         pid: Number(match[1]),
         ppid: Number(match[2]),
         pgid: Number(match[3]),
+        sessionId: match[4] && !/^(?:0x)?0+$|^-$/i.test(match[4]) ? match[4] : null,
         startedAt: Number.isFinite(ms) ? ms : null,
       },
     ];
@@ -261,7 +292,9 @@ function parsePosixIdentities(output: string): PosixProcessEntry[] {
 
 function posixProcessIdentities(): Promise<PosixProcessEntry[]> {
   if (process.platform === "linux") return linuxProcessIdentities();
-  return exec("ps", ["-A", "-ww", "-o", "pid=,ppid=,pgid=,lstart="]).then(parsePosixIdentities);
+  return exec("ps", ["-A", "-ww", "-o", "pid=,ppid=,pgid=,sess=,lstart="]).then(
+    parsePosixIdentities,
+  );
 }
 
 /**

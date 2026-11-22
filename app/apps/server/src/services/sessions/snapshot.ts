@@ -1,8 +1,13 @@
 import type { SessionSnapshot, SessionSnapshotQuery, Thread } from "@codeden/contracts";
-import { and, asc, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNull, sql } from "drizzle-orm";
 import { rowToItemRecord, rowToSession, rowToThread, rowToTurn } from "../../db/rows";
 import { items, sessions, threads, turns } from "../../db/schema";
-import { turnsOldestFirst } from "../../db/turn-order";
+import {
+  transcriptTurnColumns,
+  turnRowId,
+  turnsNewestFirst,
+  turnsOldestFirst,
+} from "../../db/turn-order";
 import type { AppServices } from "../container";
 import { notFound } from "../errors";
 import { clientItemRecord } from "./client-items";
@@ -41,7 +46,7 @@ export function sessionSnapshot(
         .map(rowToThread),
       // Oldest first, so a thread's last turn is its latest one.
       turns: s.db
-        .select()
+        .select(transcriptTurnColumns)
         .from(turns)
         .where(eq(turns.sessionId, sessionId))
         .orderBy(...turnsOldestFirst)
@@ -76,10 +81,9 @@ export function sessionSnapshot(
     return { seq, session, threads: [], turns: [], items: [], earlierTurns: 0 };
   }
   const rootTurns = and(eq(turns.sessionId, sessionId), eq(turns.threadId, rootId));
-  const rowId = sql<number>`rowid`;
   const before = q.before
     ? s.db
-        .select({ startedAt: turns.startedAt, rowId })
+        .select({ startedAt: turns.startedAt, rowId: turnRowId })
         .from(turns)
         .where(and(rootTurns, eq(turns.id, q.before)))
         .get()
@@ -88,26 +92,30 @@ export function sessionSnapshot(
     throw notFound("No such turn in this session's thread", "turn_not_found");
   }
   const where = before
-    ? and(rootTurns, sql`(${turns.startedAt}, ${rowId}) < (${before.startedAt}, ${before.rowId})`)
+    ? and(
+        rootTurns,
+        sql`(${turns.startedAt}, ${turnRowId}) < (${before.startedAt}, ${before.rowId})`,
+      )
     : rootTurns;
   const fetched = s.db
-    .select()
+    .select(transcriptTurnColumns)
     .from(turns)
     .where(where)
-    .orderBy(desc(turns.startedAt), desc(rowId))
+    .orderBy(...turnsNewestFirst)
     .limit(q.turns + 1)
     .all();
   const hasMore = fetched.length > q.turns;
   const page = (hasMore ? fetched.slice(0, q.turns) : fetched).reverse();
-  const earlierTurns = hasMore
-    ? (s.db.select({ total: count() }).from(turns).where(where).get()?.total ?? 0) - page.length
-    : 0;
+  const earlierTurns =
+    hasMore && q.countEarlier !== false
+      ? (s.db.select({ total: count() }).from(turns).where(where).get()?.total ?? 0) - page.length
+      : 0;
   const live = readPage(s, sessionId, rootId, root, page);
   const focusedTurnId = q.item && rootTurnOf(s, sessionId, q.item, rootId);
   const focused =
     focusedTurnId && !page.some((turn) => turn.id === focusedTurnId)
       ? s.db
-          .select()
+          .select(transcriptTurnColumns)
           .from(turns)
           .where(and(rootTurns, eq(turns.id, focusedTurnId)))
           .get()
@@ -117,6 +125,7 @@ export function sessionSnapshot(
     session,
     ...live,
     earlierTurns,
+    ...(q.countEarlier === false ? { hasMoreTurns: hasMore } : {}),
     ...(focused ? { focused: readPage(s, sessionId, rootId, root, [focused]) } : {}),
   };
 }
@@ -129,7 +138,7 @@ function readPage(
   sessionId: string,
   rootId: string,
   root: typeof threads.$inferSelect | undefined,
-  page: (typeof turns.$inferSelect)[],
+  page: (typeof turns.$inferSelect & { rowId: number })[],
 ): Pick<SessionSnapshot, "threads" | "turns" | "items"> {
   const rootItems = inChunks(
     page.map((turn) => turn.id),
@@ -191,7 +200,7 @@ function readPage(
   const childIds = [...included].filter((id) => id !== rootId);
   const childTurns = inChunks(childIds, (chunk) =>
     s.db
-      .select()
+      .select(transcriptTurnColumns)
       .from(turns)
       .where(and(eq(turns.sessionId, sessionId), inArray(turns.threadId, chunk)))
       .orderBy(...turnsOldestFirst)

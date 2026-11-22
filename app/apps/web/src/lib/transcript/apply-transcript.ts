@@ -1,5 +1,5 @@
 import type { TranscriptMessage } from "@codeden/contracts";
-import { byStart, type ThreadState, type TranscriptState } from "./reducer";
+import { byStart, hasEarlierTurns, type ThreadState, type TranscriptState } from "./reducer";
 
 /**
  * Apply a `transcript` message from `watch_session`: the latest state of every thread, turn
@@ -20,8 +20,8 @@ export function applyTranscriptMessage(
   // A transcript holding only the latest turns ignores changes to root turns before them (a late
   // update to an old item): those arrive, current, with their page.
   const root = prev.rootThreadId ? prev.threads[prev.rootThreadId] : undefined;
-  const partial = prev.earlierTurns > 0 && root !== undefined;
-  const firstStart = root ? prev.turns[root.turnIds[0] ?? ""]?.startedAt : undefined;
+  const partial = hasEarlierTurns(prev) && root !== undefined;
+  const firstTurn = root ? prev.turns[root.turnIds[0] ?? ""] : undefined;
   const firstPosition = root ? prev.items[root.itemIds[0] ?? ""]?.position : undefined;
   const touched = new Set<string>();
   const thread = (id: string): ThreadState => {
@@ -58,14 +58,15 @@ export function applyTranscriptMessage(
       partial &&
       turn.threadId === root?.id &&
       !prev.turns[turn.id] &&
-      firstStart !== undefined &&
-      turn.startedAt < firstStart;
+      firstTurn !== undefined &&
+      byStart(turn, firstTurn) <= 0;
     if (unloaded) continue;
     state.turns[turn.id] = {
       id: turn.id,
       threadId: turn.threadId,
       status: turn.status,
       startedAt: turn.startedAt,
+      rowId: turn.rowId ?? prev.turns[turn.id]?.rowId,
       completedAt: turn.completedAt,
       error: turn.error,
       // Where the conversation can be forked through this turn ("Fork from here", §9).
@@ -131,8 +132,8 @@ export function applyTranscriptMessage(
                 (entry) => entry.item.kind === "subagent" && entry.item.childThreadId === t.id,
               )) ||
             (t.parentThreadId === root.id &&
-              firstStart !== undefined &&
-              t.createdAt >= firstStart));
+              firstTurn !== undefined &&
+              t.createdAt >= firstTurn.startedAt));
         if (!alreadyLoaded && !linksLoadedParent) continue;
         const copy = thread(t.id);
         copy.parentThreadId = t.parentThreadId;
@@ -150,6 +151,7 @@ export function applyTranscriptMessage(
         threadId: turn.threadId,
         status: turn.status,
         startedAt: turn.startedAt,
+        rowId: turn.rowId ?? prev.turns[turn.id]?.rowId,
         completedAt: turn.completedAt,
         error: turn.error,
         forkPoint: turn.forkPoint ?? null,

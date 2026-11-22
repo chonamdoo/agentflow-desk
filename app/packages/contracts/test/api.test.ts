@@ -431,6 +431,10 @@ describe("api schemas", () => {
   it("pages a session snapshot by root turns", () => {
     expect(roundTrip(SessionSnapshotQuery, {})).toEqual({});
     expect(SessionSnapshotQuery.parse({ turns: "20" })).toEqual({ turns: 20 });
+    expect(SessionSnapshotQuery.parse({ turns: "20", countEarlier: "false" })).toEqual({
+      turns: 20,
+      countEarlier: false,
+    });
     expect(roundTrip(SessionSnapshotQuery, { turns: 20, before: "u9" })).toEqual({
       turns: 20,
       before: "u9",
@@ -453,6 +457,7 @@ describe("api schemas", () => {
     // A server from before paging sent no count: it was always the whole session.
     expect(roundTrip(SessionSnapshot, snapshot).earlierTurns).toBe(0);
     expect(roundTrip(SessionSnapshot, { ...snapshot, earlierTurns: 12 }).earlierTurns).toBe(12);
+    expect(roundTrip(SessionSnapshot, { ...snapshot, hasMoreTurns: true }).hasMoreTurns).toBe(true);
     const focused = { threads: [], turns: [], items: [] };
     expect(roundTrip(SessionSnapshot, { ...snapshot, focused }).focused).toEqual(focused);
   });

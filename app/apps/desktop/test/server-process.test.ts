@@ -10,6 +10,19 @@ import { serverLog } from "../src/server/log";
 const STUCK = resolve(__dirname, "support/stuck-server.mjs");
 const dirs: string[] = [];
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat[stat.lastIndexOf(")") + 2] !== "Z";
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function stuckServer(
   log: string[],
   home = mkdtempSync(join(tmpdir(), "codeden-server-process-")),
@@ -49,8 +62,7 @@ describe("ServerProcess.start", () => {
     const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
     const server = stuckServer([], home, {
       platform: "darwin",
-      readLoginShellPath: async () =>
-        `${join(home, "nvm/bin")}:${join(home, "homebrew/bin")}:${systemPath}`,
+      readLoginShellPath: async () => `/mock/nvm/bin:/mock/homebrew/bin:${systemPath}`,
     });
     vi.stubEnv("SHELL", "/bin/zsh");
     vi.stubEnv("ZDOTDIR", home);
@@ -59,10 +71,7 @@ describe("ServerProcess.start", () => {
     try {
       await server.start();
       const path = readFileSync(join(home, "server-path"), "utf8");
-      expect(path.split(":").slice(0, 2)).toEqual([
-        join(home, "nvm/bin"),
-        join(home, "homebrew/bin"),
-      ]);
+      expect(path.split(":").slice(0, 2)).toEqual(["/mock/nvm/bin", "/mock/homebrew/bin"]);
       expect(process.env.PATH).toBe(systemPath);
     } finally {
       await server.stop({ stopRunner: false, timeoutMs: 100, graceMs: 100 });
@@ -96,7 +105,7 @@ describe("ServerProcess.start", () => {
     const systemPath = "/custom/launcher/bin:/usr/bin:/bin:/usr/sbin:/sbin";
     const server = stuckServer([], home, {
       platform: "darwin",
-      readLoginShellPath: async () => `${join(home, "homebrew/bin")}:/usr/bin:/bin:/usr/sbin:/sbin`,
+      readLoginShellPath: async () => "/mock/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
     });
     vi.stubEnv("SHELL", "/bin/zsh");
     vi.stubEnv("ZDOTDIR", home);
@@ -105,11 +114,25 @@ describe("ServerProcess.start", () => {
     try {
       await server.start();
       const path = readFileSync(join(home, "server-path"), "utf8");
-      expect(path.split(":").slice(0, 2)).toEqual([
-        "/custom/launcher/bin",
-        join(home, "homebrew/bin"),
-      ]);
+      expect(path.split(":").slice(0, 2)).toEqual(["/custom/launcher/bin", "/mock/homebrew/bin"]);
       expect(process.env.PATH).toBe(systemPath);
+    } finally {
+      await server.stop({ stopRunner: false, timeoutMs: 100, graceMs: 100 });
+    }
+  });
+
+  it("tells the forked server to keep its PATH when the macOS login shell returns no PATH", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-shell-path-unavailable-"));
+    const read = vi.fn(async () => null);
+    const server = stuckServer([], home, { platform: "darwin", readLoginShellPath: read });
+    const path = process.env.PATH;
+    vi.stubEnv("STUCK_SERVER_MODE", "record-path");
+    vi.stubEnv("CODEDEN_LOGIN_SHELL_APPLIED", undefined);
+    try {
+      await server.start();
+      expect(read).toHaveBeenCalledOnce();
+      expect(readFileSync(join(home, "server-path"), "utf8")).toBe(path);
+      expect(readFileSync(join(home, "server-shell-applied"), "utf8")).toBe("1");
     } finally {
       await server.stop({ stopRunner: false, timeoutMs: 100, graceMs: 100 });
     }
@@ -128,20 +151,17 @@ describe("ServerProcess.stop", () => {
     expect(log).toContain("server: did not exit in time; stopping it");
   });
 
-  it.skipIf(process.platform === "win32")(
-    "kills a server that also ignores SIGTERM, instead of waiting for it forever",
-    async () => {
-      process.env.STUCK_SERVER_MODE = "ignore-term";
-      const log: string[] = [];
-      const server = stuckServer(log);
-      await server.start();
-      const started = Date.now();
-      await server.stop({ stopRunner: false, timeoutMs: 200, graceMs: 300 });
-      expect(Date.now() - started).toBeLessThan(5_000);
-      expect(server.pid).toBeUndefined();
-      expect(log).toContain("server: still running; killing it");
-    },
-  );
+  it("kills a server that also ignores SIGTERM, instead of waiting for it forever", async () => {
+    process.env.STUCK_SERVER_MODE = "ignore-term";
+    const log: string[] = [];
+    const server = stuckServer(log);
+    await server.start();
+    const started = Date.now();
+    await server.stop({ stopRunner: false, timeoutMs: 200, graceMs: 300 });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(server.pid).toBeUndefined();
+    expect(log.includes("server: still running; killing it")).toBe(process.platform !== "win32");
+  });
 
   it("aborts cleanly when stop is called before start finishes", async () => {
     process.env.STUCK_SERVER_MODE = "delayed-ready";
@@ -179,69 +199,97 @@ describe("ServerProcess.stop", () => {
     expect(server.pid).toBeUndefined();
   });
 
-  it.skipIf(process.platform === "win32")(
-    "aborts macOS login-shell PATH discovery and kills the hanging shell immediately",
-    async () => {
-      const home = mkdtempSync(join(tmpdir(), "codeden-shell-discovery-abort-"));
-      dirs.push(home);
-      const pidFile = join(home, "shell-pids.txt");
-      const fakeShell = join(home, "hang-shell.sh");
+  it("aborts macOS login-shell PATH discovery and kills the hanging shell immediately", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-shell-discovery-abort-"));
+    const pidFile = join(home, "shell-pids.txt");
+    const fakeShell = join(home, "hang-shell.sh");
+    const probeStarted = Promise.withResolvers<void>();
+    const probeAborted = vi.fn();
+    if (process.platform !== "win32") {
       writeFileSync(
         fakeShell,
         `#!/bin/sh\nsleep 30 &\nbg=$!\nprintf "%s\\n%s\\n" "$$" "$bg" > "${pidFile}"\nwait\n`,
       );
       chmodSync(fakeShell, 0o755);
       vi.stubEnv("SHELL", fakeShell);
-      const server = stuckServer([], home, {
-        platform: "darwin",
-        readLoginShellPath: (opts) =>
-          readLoginShellPath({ timeoutMs: 30_000, signal: opts?.signal }),
-      });
-      const controller = new AbortController();
-      const started = Date.now();
-      const startPromise = server.start(controller.signal);
-      await vi.waitUntil(
-        () => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().split("\n").length === 2,
-        { timeout: 3_000, interval: 20 },
-      );
-      const pids = readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
+    }
+    const server = stuckServer([], home, {
+      platform: "darwin",
+      readLoginShellPath: ({ signal } = {}) => {
+        if (process.platform !== "win32") return readLoginShellPath({ timeoutMs: 30_000, signal });
+        return new Promise((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              probeAborted();
+              resolve(null);
+            },
+            { once: true },
+          );
+          probeStarted.resolve();
+        });
+      },
+    });
+    const controller = new AbortController();
+    const started = Date.now();
+    const startPromise = server.start(controller.signal);
+    try {
+      if (process.platform === "win32") {
+        await probeStarted.promise;
+      } else {
+        await vi.waitUntil(
+          () =>
+            existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().split("\n").length === 2,
+          { timeout: 3_000, interval: 20 },
+        );
+      }
       controller.abort();
       await expect(startPromise).rejects.toThrow("Server start cancelled");
       expect(Date.now() - started).toBeLessThan(3_000);
       expect(server.pid).toBeUndefined();
-      const isPidAlive = (pid: number) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      await vi.waitUntil(() => pids.every((pid) => !isPidAlive(pid)), {
+      if (process.platform === "win32") {
+        expect(probeAborted).toHaveBeenCalledOnce();
+      } else {
+        const pids = readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
+        await vi.waitUntil(() => pids.every((pid) => !isPidAlive(pid)), {
+          timeout: 3_000,
+          interval: 20,
+        });
+        expect(pids.every((pid) => !isPidAlive(pid))).toBe(true);
+      }
+    } finally {
+      controller.abort();
+      await startPromise.catch(() => undefined);
+    }
+  });
+
+  it("stops a child that installed its SIGTERM handler before reporting server readiness", async () => {
+    process.env.STUCK_SERVER_MODE = "delayed-ignore-term";
+    const home = mkdtempSync(join(tmpdir(), "codeden-server-sigkill-abort-"));
+    dirs.push(home);
+    const server = stuckServer([], home);
+    const controller = new AbortController();
+    const start = server.start(controller.signal);
+    void start.catch(() => undefined);
+    const stopOptions = { stopRunner: false, timeoutMs: 100, graceMs: 500 };
+    try {
+      await vi.waitUntil(() => existsSync(join(home, "server-listening")), {
         timeout: 3_000,
         interval: 20,
       });
-      expect(pids.every((pid) => !isPidAlive(pid))).toBe(true);
-    },
-  );
-
-  it.skipIf(process.platform === "win32")(
-    "waits for child termination before settling aborted start when SIGTERM is ignored",
-    async () => {
-      process.env.STUCK_SERVER_MODE = "delayed-ignore-term";
-      const home = mkdtempSync(join(tmpdir(), "codeden-server-sigkill-abort-"));
-      dirs.push(home);
-      const server = stuckServer([], home);
-      const controller = new AbortController();
-      const startPromise = server.start(controller.signal);
-      await vi.waitUntil(() => server.pid !== undefined, { timeout: 3_000, interval: 20 });
-      const childPid = server.pid ?? 0;
+      const childPid = server.pid;
+      if (!childPid) throw new Error("fixture did not start");
       controller.abort();
-      await expect(startPromise).rejects.toThrow("Server start cancelled");
+      const stopping = server.stop(stopOptions);
+      await expect(start).rejects.toThrow("Server start cancelled");
       expect(server.pid).toBeUndefined();
       expect(() => process.kill(childPid, 0)).toThrow();
-    },
-  );
+      expect(existsSync(join(home, "server-sigterm"))).toBe(process.platform !== "win32");
+      await stopping;
+    } finally {
+      await server.stop(stopOptions);
+    }
+  });
 
   it("aborts connect when signal is aborted before retry", async () => {
     const home = mkdtempSync(join(tmpdir(), "codeden-connect-abort-"));

@@ -1,6 +1,14 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { RUNNER_PROTOCOL_VERSION, type RunnerLock, type SessionOptions } from "@codeden/contracts";
@@ -634,6 +642,35 @@ describe("a runner replaced by another (#588)", () => {
 });
 
 describe("starting beside a runner that does not answer (#588)", () => {
+  it("yields the claim while the previous runner is shutting down and lets it release its lock", async () => {
+    const lockFile = join(home, "runner", "runner.json");
+    const old = lockOf({ pid: process.pid + 1 });
+    writeLockFile(old);
+    const alive = vi.spyOn(tree, "isAlive").mockImplementation(() => true);
+    const startTime = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(10_000);
+    const kill = vi.spyOn(tree, "killTree").mockResolvedValue();
+    const health = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json({ ok: false, shuttingDown: true }));
+    const starting = assertSingleInstance(lockFile, home);
+    void starting.catch(() => undefined);
+    try {
+      await waitUntil(() => health.mock.calls.length > 0 && !existsSync(`${lockFile}.claim`));
+      expect(readLock(lockFile)).toEqual(old);
+      expect(kill).not.toHaveBeenCalled();
+      unlinkSync(lockFile);
+      await starting;
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      if (existsSync(lockFile)) unlinkSync(lockFile);
+      (await starting.catch(() => undefined))?.release();
+      health.mockRestore();
+      kill.mockRestore();
+      startTime.mockRestore();
+      alive.mockRestore();
+    }
+  });
+
   it("stops the lock's runner when it is alive but silent", async () => {
     const hung = idleProcess(["--home", home]);
     const exited = new Promise((resolve) => hung.once("exit", resolve));
@@ -825,7 +862,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
 });
 
 describe("rejecting sessions and connections while runner closes", () => {
-  it("rejects /health, new WebSockets, and session creation immediately during close()", async () => {
+  it("reports shutdown health and immediately rejects new WebSockets and session creation during close()", async () => {
     const closeGate = Promise.withResolvers<void>();
     const opened = Promise.withResolvers<void>();
     class BlockingClose extends FakeProvider {
@@ -867,7 +904,8 @@ describe("rejecting sessions and connections while runner closes", () => {
     const health = await fetch(`http://127.0.0.1:${activeRunner.port}/health`, {
       headers: { authorization: `Bearer ${activeRunner.token}` },
     });
-    expect(health.status).toBe(503);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ ok: false, shuttingDown: true });
 
     await expect(
       new Promise<void>((resolve, reject) => {
@@ -958,42 +996,83 @@ describe("rejecting sessions and connections while runner closes", () => {
     await server.close();
   });
 
-  it("immediately rejects /health and session.start once runner.shutdown is accepted", async () => {
+  it("rejects in-flight and new session starts immediately when runner.shutdown is accepted", async () => {
     const shutdown = Promise.withResolvers<void>();
+    const enterOpen = Promise.withResolvers<void>();
+    const finishOpen = Promise.withResolvers<void>();
+    const enterClose = Promise.withResolvers<void>();
+    const finishClose = Promise.withResolvers<void>();
+    class SlowOpen extends FakeProvider {
+      override async openSession(opts: SessionOptions): Promise<ProviderSession> {
+        enterOpen.resolve();
+        await finishOpen.promise;
+        const session = await super.openSession(opts);
+        return Object.assign(session, {
+          close: async () => {
+            enterClose.resolve();
+            await finishClose.promise;
+          },
+        });
+      }
+    }
     runner = await startRunner({
       home,
-      enableFakeProvider: true,
+      adapters: [new SlowOpen()],
       onShutdown: () => shutdown.resolve(),
     });
     const activeRunner = runner;
     const server = await TestServer.attach(activeRunner);
-    await server.request({ name: "runner.shutdown" });
-
-    const health = await fetch(`http://127.0.0.1:${activeRunner.port}/health`, {
-      headers: { authorization: `Bearer ${activeRunner.token}` },
+    const options: SessionOptions = {
+      sessionId: "s-before-shutdown",
+      role: "agent",
+      cwd: home,
+      autonomy: "auto",
+      mcpServers: [],
+      additionalDirectories: [],
+      planMode: false,
+    };
+    const start = server.request({
+      name: "session.start",
+      sessionId: options.sessionId,
+      providerId: "fake",
+      options,
     });
-    expect(health.status).toBe(503);
-
-    await expect(
-      server.request({
-        name: "session.start",
-        sessionId: "s-after-shutdown",
-        providerId: "fake",
-        options: {
+    const result = start.then(
+      () => "ready",
+      (error: unknown) => error,
+    );
+    try {
+      await enterOpen.promise;
+      await server.request({ name: "runner.shutdown" });
+      finishOpen.resolve();
+      const opened = await Promise.race([enterClose.promise.then(() => "closing"), result]);
+      expect(opened).toBe("closing");
+      const health = await fetch(`http://127.0.0.1:${activeRunner.port}/health`, {
+        headers: { authorization: `Bearer ${activeRunner.token}` },
+      });
+      expect(health.status).toBe(200);
+      expect(await health.json()).toMatchObject({ ok: false, shuttingDown: true });
+      await expect(
+        server.request({
+          name: "session.start",
           sessionId: "s-after-shutdown",
-          role: "agent",
-          cwd: home,
-          autonomy: "auto",
-          mcpServers: [],
-          additionalDirectories: [],
-          planMode: false,
-        },
-      }),
-    ).rejects.toThrow(/draining/i);
-
-    await shutdown.promise;
-    runner = undefined;
-    await server.close();
+          providerId: "fake",
+          options: { ...options, sessionId: "s-after-shutdown" },
+        }),
+      ).rejects.toThrow(/draining/i);
+      finishClose.resolve();
+      await expect(result).resolves.toMatchObject({ code: "draining" });
+      await shutdown.promise;
+      expect(
+        server
+          .events()
+          .some(({ event }) => event.kind === "session.process" && event.state === "ready"),
+      ).toBe(false);
+    } finally {
+      finishOpen.resolve();
+      finishClose.resolve();
+      await server.close();
+    }
   });
 });
 

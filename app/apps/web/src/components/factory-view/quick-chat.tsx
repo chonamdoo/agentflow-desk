@@ -27,16 +27,19 @@ function PmThread({ session, projectId }: { session: Session; projectId: string 
   const hasItems = Boolean(
     latest && threadId && (latest.transcript.threads[threadId]?.itemIds.length ?? 0) > 0,
   );
+  const moreOnServer = transcript?.hasMoreTurns === true;
   return (
     <>
-      {latest && latest.hidden > 0 && (
+      {latest && (latest.hidden > 0 || moreOnServer) && (
         <Link
           to="/projects/$projectId/pm"
           params={{ projectId }}
           className="shrink-0 border-b border-border px-3 py-1.5 text-center text-3xs text-muted-foreground hover:text-foreground"
           data-testid="factory-view-chat-earlier"
         >
-          {latest.hidden} earlier {latest.hidden === 1 ? "turn" : "turns"} in the full chat
+          {moreOnServer
+            ? "Earlier turns in the full chat"
+            : `${latest.hidden} earlier ${latest.hidden === 1 ? "turn" : "turns"} in the full chat`}
         </Link>
       )}
       {hasItems && latest && threadId ? (

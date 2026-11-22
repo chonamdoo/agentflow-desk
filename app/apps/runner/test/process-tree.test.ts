@@ -167,9 +167,67 @@ describe("killTree on Windows", () => {
     );
     expect(killed).toEqual([100]);
   });
+
+  it("does not signal a reused child PID when the post-kill table cannot be read", async () => {
+    let childStart = 12_000;
+    const before = [row(100, 1, 10_000), row(300, 100, childStart)];
+    const alive = new Set([100, 300]);
+    const killed: number[] = [];
+    const ops = makeOps({ before, alive, killed });
+    let read = 0;
+    ops.windowsTable = async () => {
+      if (read++ === 0) return before;
+      expect(alive.has(100)).toBe(false);
+      childStart = 21_000;
+      throw new Error("process table unavailable");
+    };
+    await killTree(100, 0, undefined, { ops });
+    expect(childStart).toBe(21_000);
+    expect(alive.has(300)).toBe(true);
+    expect(killed).toEqual([100]);
+  });
 });
 
 describe("killTree on POSIX", () => {
+  it.each([
+    { survivorStartedAt: 12_000, escalated: [-100, 300] },
+    { survivorStartedAt: 16_000, escalated: [] },
+  ])(
+    "checks the original group membership when its leader has exited ($survivorStartedAt)",
+    async ({ survivorStartedAt, escalated }) => {
+      const signaled: Array<{ target: number; signal: NodeJS.Signals }> = [];
+      const root = { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 10_000 };
+      const child = { pid: 300, ppid: 100, pgid: 100, sessionId: "100", startedAt: 12_000 };
+      let now = 0;
+      const ops: KillTreeOps = {
+        platform: "linux",
+        isAlive: (pid) => pid !== 100 || now === 0,
+        isGroupAlive: () => true,
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+        },
+        windowsTable: async () => [],
+        posixTable: async () =>
+          now === 0
+            ? [root, child]
+            : [
+                { ...child, ppid: 1, startedAt: survivorStartedAt },
+                { ...child, pid: 400, ppid: 1, startedAt: 17_000 },
+              ],
+        killProcess: () => {},
+        signal: (target, signal) => signaled.push({ target, signal }),
+      };
+      await killTree(100, 50, undefined, { ops });
+      expect(
+        signaled.filter(({ signal }) => signal === "SIGTERM").map(({ target }) => target),
+      ).toEqual([-100, 100, 300]);
+      expect(
+        signaled.filter(({ signal }) => signal === "SIGKILL").map(({ target }) => target),
+      ).toEqual(escalated);
+    },
+  );
+
   it("does not signal -pid when the target is not a process group leader", async () => {
     const signaled: Array<{ target: number; signal: NodeJS.Signals }> = [];
     const alive = new Set([100, 300]);
