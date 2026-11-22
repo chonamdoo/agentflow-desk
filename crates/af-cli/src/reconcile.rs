@@ -6297,7 +6297,14 @@ mod k5_reconcile_unit_tests {
             "ts": "2026-01-01T00:00:01Z",
             "actor": {"kind": "human"},
             "type": "ws.allocated",
-            "payload": {"name": "int-test", "path": wt, "identity": "0:0"},
+            "payload": {
+                "ws": "int-test",
+                "kind": "integration",
+                "path": wt,
+                "branch": "int-test",
+                "base_oid": "0".repeat(40),
+                "identity": {"entry": "int-test", "dev": 0, "ino": 0},
+            },
         });
         let ws_rec =
             af_core::ledger::seal_next(&bytes, rid, ws_unsealed.as_object().unwrap().clone())
