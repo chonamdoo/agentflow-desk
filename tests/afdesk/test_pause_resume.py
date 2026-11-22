@@ -715,7 +715,7 @@ def test_stale_reconcile_after_resume(tmp_path: Path) -> None:
             env=_merged_test_env(
                 {
                     **HUMAN_ENV,
-                    "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch",
+                    "AF_TEST_DISABLE": "cgroup_kill,sweep,guard,timer,sup_watch",
                 }
             ),
             timeout=10.0,
