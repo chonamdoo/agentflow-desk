@@ -26,11 +26,13 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
   let autoPong = true;
   let activeSocket: WebSocket | undefined;
   const pingsReceived: string[] = [];
+  const pongsReceived: string[] = [];
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), "codeden-heartbeat-"));
     autoPong = true;
     pingsReceived.length = 0;
+    pongsReceived.length = 0;
     server = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
@@ -61,6 +63,8 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
             const pong: RunnerToServerMessage = { type: "pong", id: msg.id };
             ws.send(JSON.stringify(pong));
           }
+        } else if (msg.type === "pong") {
+          pongsReceived.push(msg.id);
         }
       });
     });
@@ -148,7 +152,12 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
 
       const stalePong: RunnerToServerMessage = { type: "pong", id: pingsReceived[0] ?? "" };
       activeSocket?.send(JSON.stringify(stalePong));
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      const syncPing: RunnerToServerMessage = { type: "ping", id: "sync-after-stale-pong" };
+      activeSocket?.send(JSON.stringify(syncPing));
+      await vi.waitUntil(() => pongsReceived.includes("sync-after-stale-pong"), {
+        timeout: 3_000,
+        interval: 10,
+      });
       expect(client.isUnresponsive()).toBe(true);
       expect(client.status.responsive).toBe(false);
       expect(changes).toEqual([true]);

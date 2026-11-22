@@ -46,6 +46,12 @@ vi.mock("node:fs", async (importOriginal) => {
         : 0;
   return {
     ...fs,
+    appendFileSync: ((file, data, options) => {
+      const written = size(data);
+      io.bytes += written;
+      io.appendSizes.push(written);
+      return fs.appendFileSync(file, data, options);
+    }) as typeof fs.appendFileSync,
     writeFileSync: ((file, data, options) => {
       io.bytes += size(data);
       return fs.writeFileSync(file, data, options);

@@ -162,6 +162,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     let superseded = false;
     let attached: ServerConnection | undefined;
     let stopped = false;
+    let shuttingDown = false;
     let closing: Promise<void> | undefined;
     const finish = (error?: Error) =>
       void close().then(
@@ -207,6 +208,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       if (superseded || stopped) return;
       const error = asError(failure);
       log(`journal: ${operation} failed, stopping runner for recovery: ${error.message}`);
+      shuttingDown = true;
+      draining = true;
       stopped = true;
       journal.disable();
       setImmediate(finish, error);
@@ -290,7 +293,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       startedAt,
       emit,
       log,
-      isDraining: () => draining,
+      isDraining: () => draining || shuttingDown,
+      isShuttingDown: () => shuttingDown,
       drain: ({ reason, timeoutMs, exitWhenDrained }) => {
         if (!draining) {
           draining = true;
@@ -307,6 +311,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       },
       mcpResponse: (from, frame) => mcpLink.receive(from, frame),
       shutdown: () => {
+        shuttingDown = true;
+        draining = true;
         setTimeout(finish, 50);
       },
     };
@@ -329,13 +335,26 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       }
       return next();
     });
-    app.get("/health", (c) => c.json({ ok: true, version, runnerId: journal.runnerId }));
+    app.get("/health", (c) => {
+      if (shuttingDown) return c.json({ ok: false, version, runnerId: journal.runnerId }, 503);
+      return c.json({ ok: true, version, runnerId: journal.runnerId });
+    });
+    app.use("/runner", async (c, next) => {
+      if (shuttingDown) return c.text("Runner is shutting down", 503);
+      return next();
+    });
     app.get(
       "/runner",
       upgradeWebSocket(() =>
         connectionHandlers(
           core,
-          (conn) => connections.add(conn),
+          (conn) => {
+            if (shuttingDown) {
+              conn.close(superseded ? "superseded" : "runner stopping", superseded ? 4001 : 1001);
+              return;
+            }
+            connections.add(conn);
+          },
           (conn) => {
             connections.delete(conn);
             if (attached === conn) attached = undefined;
@@ -343,6 +362,10 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
             mcpLink.closed(conn);
           },
           (conn) => {
+            if (shuttingDown) {
+              conn.close(superseded ? "superseded" : "runner stopping", superseded ? 4001 : 1001);
+              return;
+            }
             // A newer server connection replaces the previous one.
             if (attached && attached !== conn) attached.close("replaced by a new connection");
             attached = conn;
@@ -388,6 +411,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       const current = readLock(lockFile);
       if (!current || current.token === token || closing) return;
       log(`runner pid ${current.pid} took over this home; shutting down`);
+      shuttingDown = true;
+      draining = true;
       superseded = true;
       journal.disable();
       for (const conn of connections) conn.close("superseded", 4001);
@@ -397,6 +422,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     lockWatch.unref();
 
     async function close(): Promise<void> {
+      shuttingDown = true;
+      draining = true;
       closing ??= (async () => {
         // Stop advertising first so a new server spawns a fresh runner instead of reconnecting.
         clearInterval(lockWatch);

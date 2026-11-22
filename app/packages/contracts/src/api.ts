@@ -453,9 +453,10 @@ export const SessionSnapshotQuery = z
     /** With `turns`: the page before this root turn (the turns that started before it). */
     before: Id.optional(),
     /**
-     * With `turns`: reach back far enough to include the root turn that holds this item (in the
-     * root thread, or in a subagent thread under it), so a search hit or link opens at it. An
-     * item the session doesn't have is ignored.
+     * With `turns`: when this item's owning root turn (in the root thread, or in a subagent thread
+     * under it) is outside the returned page, include that turn separately in
+     * `SessionSnapshot.focused` so a search hit or link opens at it. An item already in the page
+     * or not in the session is ignored.
      */
     item: Id.optional(),
   })

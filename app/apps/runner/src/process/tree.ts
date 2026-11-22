@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { linuxProcessIdentities, parsePsTable } from "./table";
+import { linuxProcessIdentities } from "./table";
 
 const isWindows = process.platform === "win32";
 
@@ -86,6 +86,40 @@ function isGroupAlive(pgid: number): boolean {
   }
 }
 
+export interface PosixProcessEntry extends ProcessEntry {
+  pgid?: number | null;
+}
+
+export interface KillTreeOps {
+  platform: NodeJS.Platform;
+  isAlive: (pid: number) => boolean;
+  isGroupAlive: (pgid: number) => boolean;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+  windowsTable: () => Promise<ProcessEntry[]>;
+  posixTable: () => Promise<PosixProcessEntry[]>;
+  killProcess: (pid: number) => void;
+  signal: (target: number, signal: NodeJS.Signals) => void;
+}
+
+const defaultKillTreeOps: KillTreeOps = {
+  platform: process.platform,
+  isAlive,
+  isGroupAlive,
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  windowsTable: () => processRows(),
+  posixTable: () => posixProcessIdentities(),
+  killProcess,
+  signal: (target, sig) => {
+    try {
+      process.kill(target, sig);
+    } catch {
+      // gone, or not a group leader
+    }
+  },
+};
+
 /**
  * Kill a process and everything it started.
  * - Windows: `taskkill /T /F /PID <pid>` (walks the parent-pid tree).
@@ -96,34 +130,105 @@ export async function killTree(
   pid: number,
   graceMs = 2_000,
   verify?: (rootAlive: boolean, startedAt: number | null) => boolean,
+  opts?: { ops?: KillTreeOps },
 ): Promise<void> {
-  if (!isAlive(pid)) return;
-  if (isWindows) {
-    if (verify && !verify(isAlive(pid), await getProcessStartTime(pid))) return;
-    await exec("taskkill", ["/T", "/F", "/PID", String(pid)]).catch(() => undefined);
+  const ops = opts?.ops ?? defaultKillTreeOps;
+  if (!ops.isAlive(pid)) return;
+  if (ops.platform === "win32") {
+    const beforeRows = await ops.windowsTable().catch(() => [] as ProcessEntry[]);
+    const rootStart = beforeRows.find((row) => row.pid === pid)?.startedAt ?? null;
+    if (!ops.isAlive(pid)) return;
+    if (verify && !verify(true, rootStart)) return;
+    if (rootStart === null) {
+      ops.killProcess(pid);
+      return;
+    }
+    ops.killProcess(pid);
+    const endedAt = ops.now();
+    const afterRows = await ops.windowsTable().catch(() => beforeRows);
+    const beforeStarts = new Map(beforeRows.map((row) => [row.pid, row.startedAt]));
+    const afterStarts = new Map(afterRows.map((row) => [row.pid, row.startedAt]));
+    const afterRootAlive = ops.isAlive(pid);
+    if (verify && !verify(afterRootAlive, afterStarts.get(pid) ?? null)) return;
+    const reusedRoot = afterRows.find(
+      (row) => row.pid === pid && row.startedAt !== null && row.startedAt !== rootStart,
+    );
+    const until =
+      reusedRoot?.startedAt !== undefined && reusedRoot.startedAt !== null
+        ? Math.min(endedAt, reusedRoot.startedAt - 1)
+        : endedAt;
+    const life = { startedAt: rootStart, endedAt: until };
+    const beforeDescendants = treeIn(beforeRows, pid, {
+      checkStarts: true,
+      root: life,
+      slackMs: 0,
+    });
+    const afterDescendants = treeIn(afterRows, pid, { checkStarts: true, root: life, slackMs: 0 });
+    const targets = new Set<number>([
+      ...afterDescendants,
+      ...beforeDescendants.filter((child) => sameStart(child, beforeStarts, afterStarts)),
+    ]);
+    targets.delete(pid);
+    for (const child of targets) {
+      ops.killProcess(child);
+    }
     return;
   }
 
-  const rows = await posixProcessIdentities().catch(() => [] as ProcessEntry[]);
+  const rows = await ops.posixTable().catch(() => [] as PosixProcessEntry[]);
   const starts = new Map(rows.map((row) => [row.pid, row.startedAt]));
+  const rootRow = rows.find((row) => row.pid === pid);
+  const rootStart = rootRow?.startedAt ?? null;
+  const rootIsGroupLeader = rootRow?.pgid === pid;
   const descendants = treeIn(rows, pid, { checkStarts: false });
-  if (!isAlive(pid) || (verify && !verify(true, starts.get(pid) ?? null))) return;
-  signalPosix(pid, descendants, "SIGTERM");
-
-  const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline) {
-    if (![pid, ...descendants].some(isAlive) && !isGroupAlive(pid)) return;
-    await new Promise((r) => setTimeout(r, 50));
+  if (!ops.isAlive(pid) || (verify && !verify(true, rootStart))) return;
+  for (const target of [...(rootIsGroupLeader ? [-pid] : []), pid, ...descendants]) {
+    ops.signal(target, "SIGTERM");
   }
 
-  const currentRows = await posixProcessIdentities().catch(() => [] as ProcessEntry[]);
+  const deadline = ops.now() + graceMs;
+  while (ops.now() < deadline) {
+    if (
+      ![pid, ...descendants].some((p) => ops.isAlive(p)) &&
+      (!rootIsGroupLeader || !ops.isGroupAlive(pid))
+    ) {
+      return;
+    }
+    await ops.sleep(50);
+  }
+
+  const currentRows = await ops.posixTable().catch(() => [] as PosixProcessEntry[]);
   const currentStarts = new Map(currentRows.map((row) => [row.pid, row.startedAt]));
-  const rootAlive = isAlive(pid);
+  const rootAlive = ops.isAlive(pid);
   if (verify && !verify(rootAlive, currentStarts.get(pid) ?? null)) return;
   if (rootAlive && !sameStart(pid, starts, currentStarts)) return;
-  const children = descendants.filter((child) => sameStart(child, starts, currentStarts));
-  if (rootAlive || isGroupAlive(pid) || children.length > 0) {
-    signalPosix(pid, children, "SIGKILL", rootAlive);
+  const verifiedChildren = new Set<number>(
+    descendants.filter((child) => sameStart(child, starts, currentStarts)),
+  );
+  if (rootAlive) {
+    for (const child of treeIn(currentRows, pid, { checkStarts: false })) {
+      verifiedChildren.add(child);
+    }
+  }
+  const rootReused = currentRows.some((row) => row.pid === pid && row.startedAt !== rootStart);
+  if (rootIsGroupLeader && !rootReused) {
+    for (const row of currentRows) {
+      if (row.pgid !== pid || row.pid === pid) continue;
+      if (
+        sameStart(row.pid, starts, currentStarts) ||
+        (rootStart !== null && row.startedAt !== null && row.startedAt >= rootStart)
+      ) {
+        verifiedChildren.add(row.pid);
+      }
+    }
+  }
+  const killTargets = [
+    ...(rootIsGroupLeader && !rootReused && (rootAlive || ops.isGroupAlive(pid)) ? [-pid] : []),
+    ...(rootAlive ? [pid] : []),
+    ...verifiedChildren,
+  ];
+  for (const target of killTargets) {
+    ops.signal(target, "SIGKILL");
   }
 }
 
@@ -136,9 +241,27 @@ function sameStart(
   return start != null && start === after.get(pid);
 }
 
-function posixProcessIdentities(): Promise<ProcessEntry[]> {
+function parsePosixIdentities(output: string): PosixProcessEntry[] {
+  return output.split(/\r?\n/).flatMap((line) => {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s*$/.exec(
+      line,
+    );
+    if (!match) return [];
+    const ms = Date.parse(match[4] ?? "");
+    return [
+      {
+        pid: Number(match[1]),
+        ppid: Number(match[2]),
+        pgid: Number(match[3]),
+        startedAt: Number.isFinite(ms) ? ms : null,
+      },
+    ];
+  });
+}
+
+function posixProcessIdentities(): Promise<PosixProcessEntry[]> {
   if (process.platform === "linux") return linuxProcessIdentities();
-  return exec("ps", ["-A", "-ww", "-o", "pid=,ppid=,lstart="]).then(parsePsTable);
+  return exec("ps", ["-A", "-ww", "-o", "pid=,ppid=,pgid=,lstart="]).then(parsePosixIdentities);
 }
 
 /**
@@ -227,22 +350,6 @@ export function killProcess(pid: number): void {
   }
 }
 
-function signalPosix(
-  pid: number,
-  descendants: number[],
-  signal: NodeJS.Signals,
-  rootAlive = true,
-): void {
-  const targets = rootAlive ? [-pid, pid, ...descendants] : [-pid, ...descendants];
-  for (const target of targets) {
-    try {
-      process.kill(target, signal);
-    } catch {
-      // gone, or not a group leader
-    }
-  }
-}
-
 /** A process in the table: its parent, and when it started (ms since the epoch) where known. */
 export interface ProcessEntry {
   pid: number;
@@ -306,7 +413,7 @@ const CLOCK_SLACK_MS = 1_000;
 export function treeIn(
   rows: readonly ProcessEntry[],
   rootPid: number,
-  opts: { checkStarts: boolean; root?: ProcessLife },
+  opts: { checkStarts: boolean; root?: ProcessLife; slackMs?: number },
 ): number[] {
   const children = new Map<number, ProcessEntry[]>();
   for (const row of rows) {
@@ -318,7 +425,7 @@ export function treeIn(
   if (opts.checkStarts) {
     const life = opts.root;
     const from = life
-      ? life.startedAt - CLOCK_SLACK_MS
+      ? life.startedAt - (opts.slackMs ?? CLOCK_SLACK_MS)
       : rows.find((r) => r.pid === rootPid)?.startedAt;
     if (from === undefined || from === null) return [];
     window.set(rootPid, { from, until: life?.endedAt ?? Infinity });

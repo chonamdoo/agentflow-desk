@@ -168,7 +168,7 @@ export class DesktopApp {
       app.quit();
       return;
     } finally {
-      this.startingServer = null;
+      if (!this.startingServer?.pid) this.startingServer = null;
       this.connectAbort = null;
     }
     if (this.quitting) return;
@@ -251,11 +251,16 @@ export class DesktopApp {
           return;
         }
         this.connectAbort?.abort();
-        const toStop = [this.conn?.server, this.startingServer].filter((s): s is ServerProcess =>
-          Boolean(s),
-        );
-        this.startingServer = null;
-        await Promise.all(toStop.map((s) => s.stop({ stopRunner: false })));
+        const toStop = [
+          ...new Set(
+            [this.conn?.server, this.startingServer].filter((s): s is ServerProcess => Boolean(s)),
+          ),
+        ];
+        try {
+          await Promise.all(toStop.map((s) => s.stop({ stopRunner: false })));
+        } finally {
+          if (!this.startingServer?.pid) this.startingServer = null;
+        }
         this.tray?.destroy();
       } catch (error) {
         // A failed step must not leave the app unable to quit.

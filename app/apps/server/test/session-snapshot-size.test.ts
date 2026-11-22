@@ -206,4 +206,49 @@ describe("session snapshot by root turns", () => {
     const empty = parse((await snapshot("?turns=5")).body);
     expect(turnIds(empty)).toEqual(["u0"]);
   });
+
+  it("uses indexes without temporary B-tree sorting for paginated snapshot queries", () => {
+    const explain = (sql: string, ...params: (string | number)[]) =>
+      (
+        server.database.client.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{
+          detail: string;
+        }>
+      ).map((row) => row.detail);
+
+    const latestPlan = explain(
+      "SELECT * FROM turns WHERE session_id = ? AND thread_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 20",
+      "s1",
+      "t1",
+    );
+    expect(latestPlan.some((d) => d.includes("turns_thread_started"))).toBe(true);
+    expect(latestPlan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
+
+    const beforePlan = explain(
+      "SELECT * FROM turns WHERE session_id = ? AND thread_id = ? AND (started_at, rowid) < (?, ?) ORDER BY started_at DESC, rowid DESC LIMIT 20",
+      "s1",
+      "t1",
+      "2026-11-21T12:00:00.000Z",
+      10,
+    );
+    expect(beforePlan.some((d) => d.includes("turns_thread_started"))).toBe(true);
+    expect(beforePlan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
+
+    const countPlan = explain(
+      "SELECT count(*) FROM turns WHERE session_id = ? AND thread_id = ? AND (started_at, rowid) < (?, ?)",
+      "s1",
+      "t1",
+      "2026-11-21T12:00:00.000Z",
+      10,
+    );
+    expect(countPlan.some((d) => d.includes("COVERING INDEX turns_thread_started"))).toBe(true);
+
+    const itemsPlan = explain(
+      "SELECT * FROM items WHERE session_id = ? AND thread_id = ? AND turn_id IN (?, ?)",
+      "s1",
+      "t1",
+      "u1",
+      "u2",
+    );
+    expect(itemsPlan.some((d) => d.includes("items_turn"))).toBe(true);
+  });
 });

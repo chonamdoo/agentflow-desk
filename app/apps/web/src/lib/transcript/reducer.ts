@@ -293,3 +293,30 @@ export function activeTurn(state: TranscriptState, threadId: string): TurnState 
   }
   return null;
 }
+
+export function hasLoadedRootTurn(
+  transcript: TranscriptState | undefined,
+  itemId: string | undefined,
+): boolean {
+  if (!transcript || !itemId) return false;
+  const rootId = transcript.rootThreadId;
+  if (!rootId) return false;
+  let entry = transcript.items[itemId];
+  for (let depth = 0; entry && depth < 16; depth++) {
+    if (entry.threadId === rootId) {
+      return Boolean(transcript.turns[entry.turnId]);
+    }
+    const thread = transcript.threads[entry.threadId];
+    let parentItemId = thread?.parentItemId ?? null;
+    if (!parentItemId) {
+      for (const candidate of Object.values(transcript.items)) {
+        if (candidate.item.kind === "subagent" && candidate.item.childThreadId === entry.threadId) {
+          parentItemId = candidate.item.id;
+          break;
+        }
+      }
+    }
+    entry = parentItemId ? transcript.items[parentItemId] : undefined;
+  }
+  return false;
+}

@@ -9,7 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ago } from "@/lib/format";
 import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
-import type { TranscriptState } from "@/lib/transcript/reducer";
+import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { FactoryInboxCard, factoryInboxKind } from "./factory-inbox";
 import { InboxActions, PrReviewStatus } from "./inbox-actions";
@@ -35,7 +35,10 @@ function MirroredRequest({ item }: { item: InboxItem }) {
     turns: 1,
     ...(item.itemId ? { item: item.itemId } : {}),
   });
-  const source = item.itemId && transcript?.items[item.itemId] ? transcript : focusedTranscript;
+  const source =
+    hasLoadedRootTurn(transcript, item.itemId ?? undefined) || !focusedTranscript
+      ? transcript
+      : focusedTranscript;
   const mirrored = item.itemId ? source?.items[item.itemId]?.item : undefined;
   if (!item.sessionId) return null;
   if (!transcript) return <Skeleton className="h-24 w-full rounded-xl" />;

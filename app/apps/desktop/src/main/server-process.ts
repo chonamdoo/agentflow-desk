@@ -54,7 +54,7 @@ export interface ServerProcessOptions {
   onUnexpectedExit: (code: number | null) => void;
   log: (message: string) => void;
   platform?: NodeJS.Platform;
-  readLoginShellPath?: () => Promise<string | null>;
+  readLoginShellPath?: (opts?: { signal?: AbortSignal }) => Promise<string | null>;
 }
 
 /**
@@ -66,11 +66,25 @@ export interface ServerProcessOptions {
 export class ServerProcess {
   private child: ChildProcess | undefined;
   private stopping = false;
+  private startAbort: AbortController | undefined;
+  private childExit: Promise<void> | undefined;
+  private abortTeardown: Promise<void> | undefined;
 
   constructor(private readonly opts: ServerProcessOptions) {}
 
   get pid(): number | undefined {
     return this.child?.pid;
+  }
+
+  private async terminateChild(
+    child: ChildProcess,
+    exited: Promise<void>,
+    graceMs: number,
+  ): Promise<void> {
+    child.kill("SIGTERM");
+    if (await settlesWithin(exited, graceMs)) return;
+    child.kill("SIGKILL");
+    await settlesWithin(exited, KILL_GRACE_MS);
   }
 
   async start(signal?: AbortSignal): Promise<ServerReady> {
@@ -79,8 +93,18 @@ export class ServerProcess {
     this.stopping = false;
     const platform = this.opts.platform ?? process.platform;
     const readShellPath = this.opts.readLoginShellPath ?? readLoginShellPath;
-    const loginPath = platform === "darwin" ? await readShellPath() : null;
-    if (signal?.aborted || this.stopping)
+    const startAbort = new AbortController();
+    this.startAbort = startAbort;
+    const forwardAbort = () => startAbort.abort();
+    signal?.addEventListener("abort", forwardAbort, { once: true });
+    let loginPath: string | null;
+    try {
+      loginPath = platform === "darwin" ? await readShellPath({ signal: startAbort.signal }) : null;
+    } finally {
+      signal?.removeEventListener("abort", forwardAbort);
+      if (this.startAbort === startAbort) this.startAbort = undefined;
+    }
+    if (startAbort.signal.aborted || this.stopping)
       throw new ServerStartError("Server start cancelled", null);
     const currentPath = process.env.PATH ?? "";
     const mergedPath = loginPath ? mergeShellPath(currentPath, loginPath) : currentPath;
@@ -99,20 +123,31 @@ export class ServerProcess {
       },
       windowsHide: true,
     });
+    const exited = new Promise<void>((resolve) => {
+      child.once("exit", () => resolve());
+    });
     this.child = child;
+    this.childExit = exited;
+    this.abortTeardown = undefined;
     this.opts.log(`server: started pid ${child.pid} (port ${this.opts.port})`);
 
     return new Promise<ServerReady>((resolve, reject) => {
       let settled = false;
+      let aborting = false;
       const onAbort = () => {
-        if (settled) return;
-        settled = true;
+        if (settled || aborting) return;
+        aborting = true;
         this.stopping = true;
-        child.kill("SIGTERM");
-        setTimeout(() => {
-          if (this.child) child.kill("SIGKILL");
-        }, 1000).unref();
-        reject(new ServerStartError("Server start cancelled", null));
+        signal?.removeEventListener("abort", onAbort);
+        const teardown = this.terminateChild(child, exited, 1_000);
+        this.abortTeardown = teardown;
+        void teardown.finally(() => {
+          if (this.abortTeardown === teardown) this.abortTeardown = undefined;
+          if (!settled) {
+            settled = true;
+            reject(new ServerStartError("Server start cancelled", null));
+          }
+        });
       };
       if (signal?.aborted || this.stopping) {
         onAbort();
@@ -123,7 +158,7 @@ export class ServerProcess {
         const parsed = DesktopServerMessage.safeParse(raw);
         if (!parsed.success) return;
         const message = parsed.data;
-        if (message.type === "ready" && !settled) {
+        if (message.type === "ready" && !settled && !aborting) {
           if (this.stopping || signal?.aborted) {
             onAbort();
             return;
@@ -131,7 +166,7 @@ export class ServerProcess {
           settled = true;
           signal?.removeEventListener("abort", onAbort);
           resolve(message);
-        } else if (message.type === "failed" && !settled) {
+        } else if (message.type === "failed" && !settled && !aborting) {
           settled = true;
           signal?.removeEventListener("abort", onAbort);
           reject(new ServerStartError(message.message, message.code));
@@ -142,8 +177,10 @@ export class ServerProcess {
       child.once("exit", (code) => {
         this.opts.log(`server: exited (code ${code})`);
         this.child = undefined;
+        this.childExit = undefined;
         signal?.removeEventListener("abort", onAbort);
         if (!settled) {
+          if (aborting) return;
           settled = true;
           if (this.stopping || signal?.aborted) {
             reject(new ServerStartError("Server start cancelled", null));
@@ -170,10 +207,16 @@ export class ServerProcess {
    */
   async stop(opts: { stopRunner: boolean; timeoutMs?: number; graceMs?: number }): Promise<void> {
     this.stopping = true;
+    this.startAbort?.abort();
+    if (this.abortTeardown) {
+      await this.abortTeardown;
+      return;
+    }
     const child = this.child;
     if (!child) return;
     const grace = opts.graceMs ?? KILL_GRACE_MS;
-    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    const exited =
+      this.childExit ?? new Promise<void>((resolve) => child.once("exit", () => resolve()));
     this.send({ type: "shutdown", stopRunner: opts.stopRunner });
     if (await settlesWithin(exited, opts.timeoutMs ?? 20_000)) return;
     this.opts.log("server: did not exit in time; stopping it");

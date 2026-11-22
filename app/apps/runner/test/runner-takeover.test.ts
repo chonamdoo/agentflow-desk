@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { RUNNER_PROTOCOL_VERSION, type RunnerLock, type SessionOptions } from "@codeden/contracts";
 import { FakeProvider, type ProviderSession } from "@codeden/providers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { isAlive, type RunningRunner, readLock, startRunner } from "../src";
+import WebSocket from "ws";
+import { isAlive, type RunningRunner, readLock, startRunner, stopRunner } from "../src";
 import { assertSingleInstance, isLockOwner } from "../src/lock";
 import type { ProcessRow } from "../src/process/inside";
 import * as table from "../src/process/table";
@@ -764,6 +765,296 @@ describe("starting beside a runner that does not answer (#588)", () => {
       );
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it("reclaims a stale claim whose pid was reused by another process", async () => {
+    const other = idleProcess(["--home", join(home, "elsewhere")]);
+    await waitUntil(() => other.pid !== undefined && isAlive(other.pid));
+    const lockFile = join(home, "runner", "runner.json");
+    mkdirSync(join(home, "runner"), { recursive: true });
+    const claimFile = `${lockFile}.claim`;
+    const nonce = "e4a4909e-fea1-4821-bd6c-ab9f0bd40830";
+    const ownerFile = `${claimFile}.${other.pid}.${nonce}`;
+    writeFileSync(ownerFile, JSON.stringify({ pid: other.pid, startedAt: 1_000, nonce }));
+    linkSync(ownerFile, claimFile);
+
+    const ownership = await assertSingleInstance(lockFile, home);
+    try {
+      const current = JSON.parse(readFileSync(claimFile, "utf8")) as {
+        pid: number;
+        startedAt?: number;
+        nonce: string;
+      };
+      expect(current.pid).toBe(process.pid);
+      expect(typeof current.startedAt).toBe("number");
+      expect(current.nonce).not.toBe(nonce);
+      expect(existsSync(ownerFile)).toBe(false);
+      expect(isAlive(other.pid ?? 0)).toBe(true);
+    } finally {
+      ownership.release();
+    }
+    expect(existsSync(claimFile)).toBe(false);
+  });
+
+  it("waits on a claim whose live creator matches pid and startedAt", async () => {
+    const creator = idleProcess(["--home", home]);
+    await waitUntil(() => creator.pid !== undefined && isAlive(creator.pid));
+    const actualStart = await tree.getProcessStartTime(creator.pid ?? 0);
+    expect(actualStart).not.toBeNull();
+    const lockFile = join(home, "runner", "runner.json");
+    mkdirSync(join(home, "runner"), { recursive: true });
+    const claimFile = `${lockFile}.claim`;
+    const nonce = "a1b2c3d4-fea1-4821-bd6c-ab9f0bd40831";
+    const payload = JSON.stringify({ pid: creator.pid, startedAt: actualStart, nonce });
+    writeFileSync(claimFile, payload);
+    const startSpy = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(actualStart);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const rejected = expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "Failed to acquire runner lock claim within timeout",
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      await rejected;
+      expect(readFileSync(claimFile, "utf8")).toBe(payload);
+    } finally {
+      vi.useRealTimers();
+      startSpy.mockRestore();
+    }
+  });
+});
+
+describe("rejecting sessions and connections while runner closes", () => {
+  it("rejects /health, new WebSockets, and session creation immediately during close()", async () => {
+    const closeGate = Promise.withResolvers<void>();
+    const opened = Promise.withResolvers<void>();
+    class BlockingClose extends FakeProvider {
+      override async openSession(opts: SessionOptions): Promise<ProviderSession> {
+        const session = await super.openSession(opts);
+        return Object.assign(session, {
+          close: async () => {
+            opened.resolve();
+            await closeGate.promise;
+          },
+        });
+      }
+    }
+    runner = await startRunner({
+      home,
+      adapters: [new BlockingClose()],
+      closeGraceMs: 5_000,
+    });
+    const server = await TestServer.attach(runner);
+    await server.request({
+      name: "session.start",
+      sessionId: "s-closing",
+      providerId: "fake",
+      options: {
+        sessionId: "s-closing",
+        role: "agent",
+        cwd: home,
+        autonomy: "auto",
+        mcpServers: [],
+        additionalDirectories: [],
+        planMode: false,
+      },
+    });
+
+    const activeRunner = runner;
+    const closePromise = activeRunner.close();
+    await opened.promise;
+
+    const health = await fetch(`http://127.0.0.1:${activeRunner.port}/health`, {
+      headers: { authorization: `Bearer ${activeRunner.token}` },
+    });
+    expect(health.status).toBe(503);
+
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${activeRunner.port}/runner`, {
+          headers: { authorization: `Bearer ${activeRunner.token}` },
+        });
+        ws.once("open", () => {
+          ws.close();
+          resolve();
+        });
+        ws.once("unexpected-response", (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
+        ws.once("error", reject);
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      server.request({
+        name: "session.start",
+        sessionId: "s-late",
+        providerId: "fake",
+        options: {
+          sessionId: "s-late",
+          role: "agent",
+          cwd: home,
+          autonomy: "auto",
+          mcpServers: [],
+          additionalDirectories: [],
+          planMode: false,
+        },
+      }),
+    ).rejects.toThrow(/draining/i);
+
+    await expect(
+      server.request({
+        name: "workspace.prepare",
+        sessionId: "s-late",
+        repoPath: home,
+        strategy: "repo_root",
+        setupCommands: [],
+      }),
+    ).rejects.toThrow(/draining/i);
+
+    closeGate.resolve();
+    await closePromise;
+    runner = undefined;
+    await server.close();
+  });
+
+  it("closes and rejects an in-flight session.start when runner.close() starts mid-open", async () => {
+    const enterOpen = Promise.withResolvers<void>();
+    const finishOpen = Promise.withResolvers<void>();
+    const providerClosed = vi.fn(async () => {});
+    class SlowOpen extends FakeProvider {
+      override async openSession(opts: SessionOptions): Promise<ProviderSession> {
+        enterOpen.resolve();
+        await finishOpen.promise;
+        const session = await super.openSession(opts);
+        return Object.assign(session, { close: providerClosed });
+      }
+    }
+    runner = await startRunner({
+      home,
+      adapters: [new SlowOpen()],
+      closeGraceMs: 5_000,
+    });
+    const server = await TestServer.attach(runner);
+    const startPromise = server.request({
+      name: "session.start",
+      sessionId: "s-inflight",
+      providerId: "fake",
+      options: {
+        sessionId: "s-inflight",
+        role: "agent",
+        cwd: home,
+        autonomy: "auto",
+        mcpServers: [],
+        additionalDirectories: [],
+        planMode: false,
+      },
+    });
+    await enterOpen.promise;
+    const closePromise = runner.close();
+    finishOpen.resolve();
+    await expect(startPromise).rejects.toThrow(/draining/i);
+    await closePromise;
+    expect(providerClosed).toHaveBeenCalledOnce();
+    runner = undefined;
+    await server.close();
+  });
+
+  it("immediately rejects /health and session.start once runner.shutdown is accepted", async () => {
+    const shutdown = Promise.withResolvers<void>();
+    runner = await startRunner({
+      home,
+      enableFakeProvider: true,
+      onShutdown: () => shutdown.resolve(),
+    });
+    const activeRunner = runner;
+    const server = await TestServer.attach(activeRunner);
+    await server.request({ name: "runner.shutdown" });
+
+    const health = await fetch(`http://127.0.0.1:${activeRunner.port}/health`, {
+      headers: { authorization: `Bearer ${activeRunner.token}` },
+    });
+    expect(health.status).toBe(503);
+
+    await expect(
+      server.request({
+        name: "session.start",
+        sessionId: "s-after-shutdown",
+        providerId: "fake",
+        options: {
+          sessionId: "s-after-shutdown",
+          role: "agent",
+          cwd: home,
+          autonomy: "auto",
+          mcpServers: [],
+          additionalDirectories: [],
+          planMode: false,
+        },
+      }),
+    ).rejects.toThrow(/draining/i);
+
+    await shutdown.promise;
+    runner = undefined;
+    await server.close();
+  });
+});
+
+describe("stopRunner forced takeover identity", () => {
+  it("kills a hung runner only when entrypoint, --home, and start time match the lock", async () => {
+    const hung = idleProcess(["--home", home]);
+    const exited = once(hung, "exit");
+    await waitUntil(() => hung.pid !== undefined && isAlive(hung.pid));
+    const lockFile = join(home, "runner", "runner.json");
+    writeLockFile(lockOf({ pid: hung.pid, port: await closedPort() }));
+
+    const result = await stopRunner(lockFile, 50);
+    await exited;
+    expect(result).toBe(hung.pid);
+    expect(existsSync(lockFile)).toBe(false);
+  });
+
+  it("refuses to kill a process whose command line belongs to another home", async () => {
+    const other = idleProcess(["--home", join(home, "elsewhere")]);
+    await waitUntil(() => other.pid !== undefined && isAlive(other.pid));
+    const lockFile = join(home, "runner", "runner.json");
+    const lock = lockOf({ pid: other.pid, port: await closedPort() });
+    writeLockFile(lock);
+
+    const result = await stopRunner(lockFile, 50);
+    expect(result).toBeUndefined();
+    expect(isAlive(other.pid ?? 0)).toBe(true);
+    expect(readLock(lockFile)).toEqual(lock);
+  });
+
+  it("aborts forced kill if the lock generation changed before killTree runs", async () => {
+    const hung = idleProcess(["--home", home]);
+    await waitUntil(() => hung.pid !== undefined && isAlive(hung.pid));
+    const lockFile = join(home, "runner", "runner.json");
+    const lock = lockOf({ pid: hung.pid, port: await closedPort() });
+    writeLockFile(lock);
+    const replacement = lockOf({ pid: process.pid, token: "z".repeat(64) });
+    const tableSpy = vi.spyOn(table, "processTable").mockImplementationOnce(async () => {
+      writeLockFile(replacement);
+      return [
+        {
+          pid: hung.pid ?? 0,
+          ppid: process.pid,
+          argv: [process.execPath, "runner.js", "--home", home],
+          exe: process.execPath,
+          commandLine: null,
+          cwd: home,
+          startedAt: Date.now() - 1_000,
+        },
+      ];
+    });
+    const killSpy = vi.spyOn(tree, "killTree");
+    try {
+      const result = await stopRunner(lockFile, 50);
+      expect(result).toBeUndefined();
+      expect(killSpy).not.toHaveBeenCalled();
+      expect(isAlive(hung.pid ?? 0)).toBe(true);
+      expect(readLock(lockFile)).toEqual(replacement);
+    } finally {
+      tableSpy.mockRestore();
+      killSpy.mockRestore();
     }
   });
 });

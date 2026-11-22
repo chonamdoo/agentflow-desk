@@ -32,6 +32,7 @@ export interface ConnectOptions {
 export async function connect(opts: ConnectOptions): Promise<Connection> {
   const { args, log } = opts;
   const plan = await planServer(args.home);
+  if (opts.signal?.aborted) throw new ServerStartError("Server start cancelled", null);
   const token = plan.kind === "attach" ? readToken(args.home) : null;
   if (plan.kind === "attach" && token) {
     log(`server: attaching to pid ${plan.lock.pid} on port ${plan.lock.port}`);

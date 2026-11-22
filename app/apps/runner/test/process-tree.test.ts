@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  type KillTreeOps,
+  killTree,
   killTreeAndOrphans,
+  type PosixProcessEntry,
   type ProcessEntry,
   parseProcessRows,
   type TreeOps,
@@ -89,5 +92,195 @@ describe("killTreeAndOrphans on Windows", () => {
     const killed: number[] = [];
     await killTreeAndOrphans(100, { startedAt: 10_000 }, { ops: ops(true, killed) });
     expect(killed).toEqual([100, 300, 600, 301]);
+  });
+});
+
+describe("killTree on Windows", () => {
+  const makeOps = (opts: {
+    before: ProcessEntry[];
+    after?: ProcessEntry[];
+    alive?: Set<number>;
+    now?: number;
+    killed?: number[];
+  }): KillTreeOps => {
+    const alive = opts.alive ?? new Set(opts.before.map((r) => r.pid));
+    const killed = opts.killed ?? [];
+    let tableCalls = 0;
+    return {
+      platform: "win32",
+      isAlive: (pid) => alive.has(pid),
+      isGroupAlive: () => false,
+      now: () => opts.now ?? 20_000,
+      sleep: async () => {},
+      windowsTable: async () => {
+        tableCalls += 1;
+        return tableCalls === 1 ? opts.before : (opts.after ?? opts.before);
+      },
+      posixTable: async () => [],
+      killProcess: (pid) => {
+        killed.push(pid);
+        alive.delete(pid);
+      },
+      signal: () => {},
+    };
+  };
+
+  it("kills verified root and descendants while sparing earlier-generation and post-exit PIDs", async () => {
+    const before: ProcessEntry[] = [
+      row(100, 1, 10_000),
+      row(200, 100, 5_000),
+      row(201, 200, 6_000),
+      row(300, 100, 12_000),
+      row(301, 300, 13_000),
+      row(302, 300, 11_000),
+      row(400, 100, 25_000),
+      row(500, 100, null),
+    ];
+    const killed: number[] = [];
+    await killTree(100, 2_000, (rootAlive, startedAt) => !rootAlive || startedAt === 10_000, {
+      ops: makeOps({ before, now: 20_000, killed }),
+    });
+    expect(killed).toEqual([100, 300, 301]);
+  });
+
+  it("does nothing when verify rejects the root identity before killing", async () => {
+    const before: ProcessEntry[] = [row(100, 1, 10_000), row(300, 100, 12_000)];
+    const killed: number[] = [];
+    await killTree(100, 2_000, () => false, {
+      ops: makeOps({ before, killed }),
+    });
+    expect(killed).toEqual([]);
+  });
+
+  it("stops before killing descendants when verify rejects after killing root", async () => {
+    const before: ProcessEntry[] = [row(100, 1, 10_000), row(300, 100, 12_000)];
+    const killed: number[] = [];
+    let checks = 0;
+    await killTree(
+      100,
+      2_000,
+      () => {
+        checks += 1;
+        return checks === 1;
+      },
+      { ops: makeOps({ before, killed }) },
+    );
+    expect(killed).toEqual([100]);
+  });
+});
+
+describe("killTree on POSIX", () => {
+  it("does not signal -pid when the target is not a process group leader", async () => {
+    const signaled: Array<{ target: number; signal: NodeJS.Signals }> = [];
+    const alive = new Set([100, 300]);
+    const rows: PosixProcessEntry[] = [
+      { pid: 100, ppid: 1, pgid: 99, startedAt: 10_000 },
+      { pid: 300, ppid: 100, pgid: 300, startedAt: 12_000 },
+    ];
+    let now = 1_000;
+    const ops: KillTreeOps = {
+      platform: "darwin",
+      isAlive: (pid) => alive.has(pid),
+      isGroupAlive: () => false,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable: async () => [],
+      posixTable: async () => rows,
+      killProcess: () => {},
+      signal: (target, signal) => {
+        signaled.push({ target, signal });
+        if (signal === "SIGKILL") alive.delete(target);
+      },
+    };
+    await killTree(100, 50, undefined, { ops });
+    expect(signaled.some((entry) => entry.target === -100)).toBe(false);
+    expect(signaled).toEqual([
+      { target: 100, signal: "SIGTERM" },
+      { target: 300, signal: "SIGTERM" },
+      { target: 100, signal: "SIGKILL" },
+      { target: 300, signal: "SIGKILL" },
+    ]);
+  });
+
+  it("signals -pid for group leaders and skips descendants whose PID was reused before SIGKILL", async () => {
+    const signaled: Array<{ target: number; signal: NodeJS.Signals }> = [];
+    const alive = new Set([100, 300, 301]);
+    const before: PosixProcessEntry[] = [
+      { pid: 100, ppid: 1, pgid: 100, startedAt: 10_000 },
+      { pid: 300, ppid: 100, pgid: 100, startedAt: 12_000 },
+      { pid: 301, ppid: 100, pgid: 100, startedAt: 12_500 },
+    ];
+    const after: PosixProcessEntry[] = [
+      { pid: 100, ppid: 1, pgid: 100, startedAt: 10_000 },
+      { pid: 300, ppid: 1, pgid: 500, startedAt: 19_000 },
+      { pid: 301, ppid: 100, pgid: 100, startedAt: 12_500 },
+    ];
+    let now = 1_000;
+    let reads = 0;
+    const ops: KillTreeOps = {
+      platform: "darwin",
+      isAlive: (pid) => alive.has(pid),
+      isGroupAlive: () => true,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable: async () => [],
+      posixTable: async () => {
+        reads += 1;
+        return reads === 1 ? before : after;
+      },
+      killProcess: () => {},
+      signal: (target, signal) => {
+        signaled.push({ target, signal });
+      },
+    };
+    await killTree(100, 50, undefined, { ops });
+    expect(signaled).toEqual([
+      { target: -100, signal: "SIGTERM" },
+      { target: 100, signal: "SIGTERM" },
+      { target: 300, signal: "SIGTERM" },
+      { target: 301, signal: "SIGTERM" },
+      { target: -100, signal: "SIGKILL" },
+      { target: 100, signal: "SIGKILL" },
+      { target: 301, signal: "SIGKILL" },
+    ]);
+  });
+
+  it("aborts SIGKILL escalation when root PID was reused during grace period", async () => {
+    const signaled: Array<{ target: number; signal: NodeJS.Signals }> = [];
+    const alive = new Set([100, 300]);
+    const before: PosixProcessEntry[] = [
+      { pid: 100, ppid: 1, pgid: 100, startedAt: 10_000 },
+      { pid: 300, ppid: 100, pgid: 100, startedAt: 12_000 },
+    ];
+    const after: PosixProcessEntry[] = [
+      { pid: 100, ppid: 1, pgid: 100, startedAt: 99_000 },
+      { pid: 300, ppid: 1, pgid: 300, startedAt: 12_000 },
+    ];
+    let now = 1_000;
+    let reads = 0;
+    const ops: KillTreeOps = {
+      platform: "darwin",
+      isAlive: (pid) => alive.has(pid),
+      isGroupAlive: () => false,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable: async () => [],
+      posixTable: async () => {
+        reads += 1;
+        return reads === 1 ? before : after;
+      },
+      killProcess: () => {},
+      signal: (target, signal) => {
+        signaled.push({ target, signal });
+      },
+    };
+    await killTree(100, 50, undefined, { ops });
+    expect(signaled.filter((entry) => entry.signal === "SIGKILL")).toEqual([]);
   });
 });

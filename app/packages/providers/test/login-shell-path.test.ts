@@ -144,4 +144,42 @@ describe.runIf(process.platform !== "win32")("readLoginShellPath", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(await readLoginShellPath({ env: { SHELL: fakeShell("exit 1") } })).toBeNull();
   });
+
+  it("aborts a hanging login shell and kills its process group when signal aborts", async () => {
+    const pidFile = join(mkdtempSync(join(tmpdir(), "codeden-shell-abort-")), "pids.txt");
+    const hangs = fakeShell(
+      `sleep 30 &\nbg=$!\nprintf "%s\\n%s\\n" "$$" "$bg" > "${pidFile}"\nwait`,
+    );
+    const controller = new AbortController();
+    const started = Date.now();
+    const promise = readLoginShellPath({
+      env: { SHELL: hangs },
+      timeoutMs: 30_000,
+      signal: controller.signal,
+    });
+    await vi.waitUntil(
+      () => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().split("\n").length === 2,
+      {
+        timeout: 3_000,
+        interval: 20,
+      },
+    );
+    const pids = readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
+    controller.abort();
+    expect(await promise).toBeNull();
+    expect(Date.now() - started).toBeLessThan(3_000);
+    const isPidAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    await vi.waitUntil(() => pids.every((pid) => !isPidAlive(pid)), {
+      timeout: 3_000,
+      interval: 20,
+    });
+    expect(pids.every((pid) => !isPidAlive(pid))).toBe(true);
+  });
 });

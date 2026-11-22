@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import {
   CODEDEN_VERSION,
   RUNNER_PROTOCOL_VERSION,
@@ -5,8 +6,10 @@ import {
   RunnerToServerMessage,
 } from "@codeden/contracts";
 import WebSocket from "ws";
-import { isCurrentLock, readLock, removeLockGeneration } from "./lock";
-import { getProcessStartTime, isAlive, killTree, waitForExit } from "./process/tree";
+import { isCurrentLock, isLockOwner, readLock, removeLockGeneration } from "./lock";
+import type { ProcessRow } from "./process/inside";
+import { processTable } from "./process/table";
+import { isAlive, killTree, waitForExit } from "./process/tree";
 
 /**
  * Ask a runner to shut down over its protocol (`hello` + `runner.shutdown`), so it closes
@@ -60,16 +63,20 @@ export function requestShutdown(lock: RunnerLock, timeoutMs = 5_000): Promise<bo
 export async function stopRunner(
   lockFile: string,
   timeoutMs = 10_000,
+  home = dirname(dirname(lockFile)),
 ): Promise<number | undefined> {
   const lock = readLock(lockFile);
   if (!lock || !isAlive(lock.pid)) return undefined;
-  const startedAt = await getProcessStartTime(lock.pid);
   if (!isCurrentLock(lockFile, lock)) return undefined;
   if ((await requestShutdown(lock)) && (await waitForExit(lock.pid, timeoutMs))) return lock.pid;
-  if (startedAt === null || startedAt > Date.parse(lock.startedAt)) return undefined;
+  if (!isAlive(lock.pid) || !isCurrentLock(lockFile, lock)) return undefined;
+  const rows = await processTable().catch(() => [] as ProcessRow[]);
+  const target = rows.find((row) => row.pid === lock.pid);
+  if (!target || !isLockOwner(target, lock, home)) return undefined;
+  if (!isCurrentLock(lockFile, lock)) return undefined;
   await killTree(lock.pid, 2_000, (rootAlive, currentStart) => {
     if (!isCurrentLock(lockFile, lock)) return false;
-    return !rootAlive || currentStart === startedAt;
+    return !rootAlive || currentStart === target.startedAt;
   });
   const exited = await waitForExit(lock.pid, 5_000);
   // A killed runner cannot remove its own lock file.

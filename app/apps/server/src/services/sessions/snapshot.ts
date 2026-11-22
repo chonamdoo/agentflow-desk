@@ -90,18 +90,18 @@ export function sessionSnapshot(
   const where = before
     ? and(rootTurns, sql`(${turns.startedAt}, ${rowId}) < (${before.startedAt}, ${before.rowId})`)
     : rootTurns;
-  const page = s.db
+  const fetched = s.db
     .select()
     .from(turns)
     .where(where)
     .orderBy(desc(turns.startedAt), desc(rowId))
-    .limit(q.turns)
-    .all()
-    .reverse();
-  const earlierTurns =
-    page.length < q.turns
-      ? 0
-      : (s.db.select({ total: count() }).from(turns).where(where).get()?.total ?? 0) - page.length;
+    .limit(q.turns + 1)
+    .all();
+  const hasMore = fetched.length > q.turns;
+  const page = (hasMore ? fetched.slice(0, q.turns) : fetched).reverse();
+  const earlierTurns = hasMore
+    ? (s.db.select({ total: count() }).from(turns).where(where).get()?.total ?? 0) - page.length
+    : 0;
   const live = readPage(s, sessionId, rootId, root, page);
   const focusedTurnId = q.item && rootTurnOf(s, sessionId, q.item, rootId);
   const focused =

@@ -145,7 +145,7 @@ async function windowsTable(): Promise<ProcessRow[]> {
   return rows.map((r) => ({ ...r, cwd: cwds.get(r.pid) ?? null }));
 }
 
-type ProcessIdentity = Pick<ProcessRow, "pid" | "ppid" | "startedAt">;
+type ProcessIdentity = Pick<ProcessRow, "pid" | "ppid" | "startedAt"> & { pgid?: number | null };
 
 export async function linuxProcessIdentities(): Promise<ProcessIdentity[]> {
   const stat = await readFile("/proc/stat", "utf8").catch(() => "");
@@ -158,12 +158,18 @@ export async function linuxProcessIdentities(): Promise<ProcessIdentity[]> {
       const fields = line.slice(line.lastIndexOf(")") + 2).split(" ");
       const ppid = Number(fields[1]);
       if (!line || !Number.isFinite(ppid)) return null;
+      const pgrp = Number(fields[2]);
       // Clock ticks after boot; USER_HZ is 100 on every mainstream Linux.
       const ticks = Number(fields[19]);
       const startedAt = Number.isFinite(bootSeconds + ticks)
         ? (bootSeconds + ticks / 100) * 1000
         : null;
-      return { pid: Number(name), ppid, startedAt };
+      return {
+        pid: Number(name),
+        ppid,
+        pgid: Number.isFinite(pgrp) ? pgrp : null,
+        startedAt,
+      };
     }),
   );
   return rows.filter((row): row is ProcessIdentity => row !== null);

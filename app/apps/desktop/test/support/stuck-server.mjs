@@ -9,7 +9,9 @@ if (recordPath) {
   const home = process.argv[process.argv.indexOf("--home") + 1];
   writeFileSync(join(home, "server-path"), process.env.PATH ?? "");
 }
-const delayedReady = process.env.STUCK_SERVER_MODE === "delayed-ready";
+const delayedReady =
+  process.env.STUCK_SERVER_MODE === "delayed-ready" ||
+  process.env.STUCK_SERVER_MODE === "delayed-ignore-term";
 if (!delayedReady) {
   process.send({
     type: "ready",
@@ -31,5 +33,9 @@ process.on("message", (message) => {
   }
   if (recordPath && message.type === "shutdown") process.exit(0);
 });
-if (process.env.STUCK_SERVER_MODE === "ignore-term") process.on("SIGTERM", () => {});
+if (
+  process.env.STUCK_SERVER_MODE === "ignore-term" ||
+  process.env.STUCK_SERVER_MODE === "delayed-ignore-term"
+)
+  process.on("SIGTERM", () => {});
 setInterval(() => {}, 1_000);

@@ -58,8 +58,10 @@ export class SessionHost {
   private readonly sessions = new Map<string, Hosted>();
   /** Sessions a `start` is opening, until they are hosted. */
   private readonly opening = new Set<string>();
+  private readonly pendingOpens = new Set<Promise<void>>();
   private readonly afSessionIds = new Set<string>();
   private readonly afWorktrees = new Set<string>();
+  private closing = false;
 
   constructor(
     private readonly registry: ProviderRegistry,
@@ -107,6 +109,9 @@ export class SessionHost {
    * conversation twice (one of them with an MCP token the server has retired).
    */
   async start(cmd: RunnerCommandOf<"session.start">): Promise<{ resumeToken: string | null }> {
+    if (this.closing) {
+      throw new CommandError("draining", "Runner is draining");
+    }
     if (this.sessions.has(cmd.sessionId) || this.opening.has(cmd.sessionId)) {
       throw new CommandError("session_exists", `Session ${cmd.sessionId} is already running`);
     }
@@ -131,6 +136,8 @@ export class SessionHost {
     // such instead of failing later as a provider's `spawn ENOENT`.
     if (!existsSync(cmd.options.cwd)) throw cwdMissing(cmd.options.cwd);
     this.opening.add(cmd.sessionId);
+    const openDone = Promise.withResolvers<void>();
+    this.pendingOpens.add(openDone.promise);
     let hosted: Hosted;
     try {
       this.emit({ kind: "session.process", sessionId: cmd.sessionId, state: "starting" });
@@ -164,8 +171,16 @@ export class SessionHost {
         });
         throw new CommandError("open_failed", `Could not open the session: ${message}`);
       }
+      if (this.closing) {
+        await opened.close().catch(() => undefined);
+        throw new CommandError("draining", "Runner is draining");
+      }
       const checkpoints =
         cmd.checkpoints !== false && !cmd.options.afScope && (await isWorkTree(cmd.options.cwd));
+      if (this.closing) {
+        await opened.close().catch(() => undefined);
+        throw new CommandError("draining", "Runner is draining");
+      }
       hosted = {
         providerId: cmd.providerId,
         session: opened,
@@ -181,6 +196,8 @@ export class SessionHost {
       this.sessions.set(cmd.sessionId, hosted);
     } finally {
       this.opening.delete(cmd.sessionId);
+      this.pendingOpens.delete(openDone.promise);
+      openDone.resolve();
     }
     const { session, checkpoints } = hosted;
     if (checkpoints) this.checkpoint(cmd.sessionId, hosted, undefined, true);
@@ -303,9 +320,11 @@ export class SessionHost {
   }
 
   async closeAll(): Promise<void> {
-    await Promise.all(
-      [...this.sessions.keys()].map((id) => this.stop(id, "runner_exit").catch(() => undefined)),
-    );
+    this.closing = true;
+    await Promise.all([
+      ...[...this.sessions.keys()].map((id) => this.stop(id, "runner_exit").catch(() => undefined)),
+      ...this.pendingOpens,
+    ]);
   }
 
   /**

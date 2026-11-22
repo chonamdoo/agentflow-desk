@@ -18,7 +18,7 @@ import { parseArgs } from "node:util";
 import { RunnerLock } from "@codeden/contracts";
 import type { ProcessRow } from "./process/inside";
 import { processTable } from "./process/table";
-import { isAlive, killTree, waitForExit } from "./process/tree";
+import { getProcessStartTime, isAlive, killTree, waitForExit } from "./process/tree";
 
 /** Lock files owned by runners in this process (several embedded runners in tests). */
 const activeLocks = new Set<string>();
@@ -235,9 +235,15 @@ function passesHome(row: ProcessRow, home: string): boolean {
   }
 
   try {
-    return (
-      parseArgs({ args, options: runnerArgOptions, allowPositionals: false }).values.home === home
-    );
+    const actual = parseArgs({ args, options: runnerArgOptions, allowPositionals: false }).values
+      .home;
+    if (actual === home) return true;
+    if (!actual) return false;
+    try {
+      return realpathSync(actual) === realpathSync(home);
+    } catch {
+      return false;
+    }
   } catch {
     return false;
   }
@@ -290,16 +296,29 @@ function sameOwner(a: RunnerLock | undefined, b: RunnerLock): boolean {
   return a?.pid === b.pid && a.token === b.token && a.startedAt === b.startedAt;
 }
 
-function claimOwner(file: string, identity: FileIdentity): { pid?: number; ownerFile?: string } {
+function claimOwner(
+  file: string,
+  identity: FileIdentity,
+): { pid?: number; startedAt?: number; ownerFile?: string } {
   if (identity.raw) {
     try {
-      const { pid, nonce } = JSON.parse(identity.raw) as { pid?: number; nonce?: string };
+      const { pid, nonce, startedAt } = JSON.parse(identity.raw) as {
+        pid?: number;
+        nonce?: string;
+        startedAt?: number;
+      };
       if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0) {
         const ownerFile =
           typeof nonce === "string" && /^[0-9a-f-]{36}$/.test(nonce)
             ? `${file}.${pid}.${nonce}`
             : undefined;
-        return { pid, ownerFile };
+        const verifiedStart =
+          typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : undefined;
+        return {
+          pid,
+          ...(verifiedStart !== undefined ? { startedAt: verifiedStart } : {}),
+          ownerFile,
+        };
       }
     } catch {}
     return {};
@@ -351,6 +370,14 @@ class LockGuard {
   }
 }
 
+type AcquireResult =
+  | { acquired: true }
+  | {
+      acquired: false;
+      needsSelfStart?: boolean;
+      blockedBy?: { identity: FileIdentity; pid: number; startedAt?: number };
+    };
+
 class RunnerOwnership {
   private identity: FileIdentity | undefined;
   private ownerFile: string | undefined;
@@ -359,33 +386,55 @@ class RunnerOwnership {
 
   constructor(private readonly guard: LockGuard) {}
 
-  tryAcquire(): boolean {
+  tryAcquire(selfStartedAt?: number | null, staleIdentity?: FileIdentity): AcquireResult {
     return this.guard.run(() => {
       const file = this.guard.claimFile;
       const current = readIdentity(file);
       if (current) {
         const owner = claimOwner(file, current);
-        if (owner.pid === undefined || isAlive(owner.pid)) return false;
-        this.guard.removeClaim(current, owner.ownerFile);
+        if (staleIdentity && sameGeneration(current, staleIdentity)) {
+          this.guard.removeClaim(current, owner.ownerFile);
+        } else if (owner.pid === undefined) {
+          return { acquired: false };
+        } else if (isAlive(owner.pid)) {
+          return {
+            acquired: false,
+            blockedBy: { identity: current, pid: owner.pid, startedAt: owner.startedAt },
+          };
+        } else {
+          this.guard.removeClaim(current, owner.ownerFile);
+        }
+      }
+
+      if (selfStartedAt === undefined) {
+        return { acquired: false, needsSelfStart: true };
       }
 
       const nonce = randomUUID();
       const ownerFile = `${file}.${process.pid}.${nonce}`;
-      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, nonce }), {
-        flag: "wx",
-        mode: 0o600,
-      });
+      writeFileSync(
+        ownerFile,
+        JSON.stringify({
+          pid: process.pid,
+          nonce,
+          ...(selfStartedAt !== null ? { startedAt: selfStartedAt } : {}),
+        }),
+        {
+          flag: "wx",
+          mode: 0o600,
+        },
+      );
       try {
         linkSync(ownerFile, file);
       } catch (error) {
         rmSync(ownerFile);
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") return { acquired: false };
         throw error;
       }
       this.ownerFile = ownerFile;
       this.identity = readIdentity(ownerFile);
       this.generation = readIdentity(this.guard.lockFile);
-      return true;
+      return { acquired: true };
     });
   }
 
@@ -458,7 +507,23 @@ export async function assertSingleInstance(
   const claim = new RunnerOwnership(guard);
   try {
     const deadline = Date.now() + 5_000;
-    while (!claim.tryAcquire()) {
+    let selfStartedAt: number | null | undefined;
+    let staleClaim: FileIdentity | undefined;
+    for (;;) {
+      const attempt = claim.tryAcquire(selfStartedAt, staleClaim);
+      staleClaim = undefined;
+      if (attempt.acquired) break;
+      if (attempt.needsSelfStart) {
+        selfStartedAt = await getProcessStartTime(process.pid);
+        continue;
+      }
+      if (attempt.blockedBy?.startedAt !== undefined) {
+        const liveStart = await getProcessStartTime(attempt.blockedBy.pid);
+        if (liveStart !== null && liveStart !== attempt.blockedBy.startedAt) {
+          staleClaim = attempt.blockedBy.identity;
+          continue;
+        }
+      }
       if (Date.now() >= deadline)
         throw new Error("Failed to acquire runner lock claim within timeout");
       await new Promise((resolve) => setTimeout(resolve, 50));

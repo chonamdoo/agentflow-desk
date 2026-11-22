@@ -10,7 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { useEarlierTurns, useSessionLookup, useSnapshotData, useTranscript } from "@/lib/queries";
 import { checksRunning } from "@/lib/transcript/checks";
-import { activeTurn } from "@/lib/transcript/reducer";
+import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
 import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
@@ -91,7 +91,8 @@ export function ThreadView({
   const { transcript, focusedTranscript, isLoading, error } = useTranscript(sessionId, {
     item: focusItemId,
   });
-  const history = focusItemId && !transcript?.items[focusItemId] ? focusedTranscript : undefined;
+  const history =
+    focusItemId && !hasLoadedRootTurn(transcript, focusItemId) ? focusedTranscript : undefined;
   const visibleTranscript = history ?? transcript;
   const earlier = useEarlierTurns(sessionId);
   const threadId = transcript?.rootThreadId ?? session?.rootThreadId ?? null;
