@@ -1184,8 +1184,19 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
         _teardown_run(ctx, run_id, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
-    ctx_old, sroot_old, started_old, _ = _setup_scoped_run(
-        tmp_path, subdir="new_read_old", binary=old_bin
+    base_old = tmp_path / "new_read_old"
+    ctx_old = harness.new_repo(
+        base_old / "repo",
+        binary=old_bin,
+        state_root=base_old / "state",
+        home=base_old / "home",
+        install_args=("--ci",),
+    )
+    started_old = harness.start_run(
+        ctx_old,
+        binary=old_bin,
+        composition=harness.DEFAULT_COMPOSITION,
+        spec_text=harness.DEFAULT_SPEC,
     )
     run_id_old = started_old.run_id
     assert run_id_old
@@ -1201,4 +1212,3 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
         assert new_status.returncode == 0, f"new af must read old ledger cleanly: {new_status.stdout}{new_status.stderr}"
     finally:
         _teardown_run(ctx_old, run_id_old, binary=af_bin)
-        harness.cleanup_scope_root(sroot_old)
