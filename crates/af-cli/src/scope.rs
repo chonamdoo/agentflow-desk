@@ -1949,6 +1949,44 @@ fn run_init(root_arg: Option<&Path>, delegate: bool) -> Outcome {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn systemd_user_config_dir() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut xdg = None;
+        let mut home = None;
+        for line in text.lines() {
+            if let Some(val) = line.strip_prefix("XDG_CONFIG_HOME=")
+                && !val.is_empty()
+            {
+                xdg = Some(PathBuf::from(val));
+            } else if let Some(val) = line.strip_prefix("HOME=")
+                && !val.is_empty()
+            {
+                home = Some(PathBuf::from(val));
+            }
+        }
+        if let Some(dir) = xdg {
+            return Some(dir);
+        }
+        if let Some(h) = home {
+            return Some(h.join(".config"));
+        }
+    }
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+}
+
 fn run_init_delegate(state: &Path) -> Outcome {
     let _ = state;
     let (cls, detail) = principal::classify_scope_for_init();
@@ -1971,15 +2009,12 @@ fn run_init_delegate(state: &Path) -> Outcome {
 
     #[cfg(target_os = "linux")]
     {
-        let config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .ok_or_else(|| {
-                (
-                    "scope init --delegate: cannot resolve user config directory".to_owned(),
-                    1,
-                )
-            })?;
+        let config_home = systemd_user_config_dir().ok_or_else(|| {
+            (
+                "scope init --delegate: cannot resolve user config directory".to_owned(),
+                1,
+            )
+        })?;
         let unit_dir = config_home.join("systemd").join("user");
         fs::create_dir_all(&unit_dir).map_err(|e| {
             (

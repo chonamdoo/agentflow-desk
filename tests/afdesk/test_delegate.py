@@ -11,7 +11,58 @@ import time
 import pytest
 
 from afdesk import harness
-from afdesk.matrix import cells
+
+
+def _real_systemd_unit_path() -> Path | None:
+    res = subprocess.run(
+        ["systemctl", "--user", "show-environment"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0:
+        xdg = None
+        home = None
+        for line in res.stdout.splitlines():
+            if line.startswith("XDG_CONFIG_HOME=") and line.split("=", 1)[1]:
+                xdg = Path(line.split("=", 1)[1])
+            elif line.startswith("HOME=") and line.split("=", 1)[1]:
+                home = Path(line.split("=", 1)[1])
+        cfg = xdg or (home / ".config" if home is not None else None)
+        if cfg is not None:
+            return cfg / "systemd" / "user" / "afdesk-root.service"
+    return Path.home() / ".config" / "systemd" / "user" / "afdesk-root.service"
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_delegate_service():
+    unit_path = _real_systemd_unit_path() if sys.platform == "linux" else None
+    prev_bytes = unit_path.read_bytes() if (unit_path and unit_path.exists()) else None
+    if sys.platform == "linux":
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", "afdesk-root.service"],
+            capture_output=True,
+            text=True,
+        )
+    try:
+        yield
+    finally:
+        if sys.platform == "linux":
+            subprocess.run(
+                ["systemctl", "--user", "disable", "--now", "afdesk-root.service"],
+                capture_output=True,
+                text=True,
+            )
+            if unit_path is not None:
+                if prev_bytes is not None:
+                    unit_path.parent.mkdir(parents=True, exist_ok=True)
+                    unit_path.write_bytes(prev_bytes)
+                elif unit_path.exists():
+                    unit_path.unlink()
+            subprocess.run(
+                ["systemctl", "--user", "daemon-reload"],
+                capture_output=True,
+                text=True,
+            )
 
 
 def _require_systemd_user():
@@ -381,11 +432,11 @@ def test_keeper_death_is_reboot(tmp_path: Path):
     harness.wait_until(_service_restarted, timeout_s=15.0, interval_s=0.2)
 
     att2_res = _run_cmd(
-        [str(af_bin), "scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "2", "--", "true"],
+        [str(af_bin), "scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--", "true"],
         env=env,
         cwd=repo.path,
     )
-    assert att2_res.returncode == 0, f"scope exec attempt 2 failed after keeper restart: {att2_res.stdout}{att2_res.stderr}"
+    assert att2_res.returncode == 0, f"scope exec attempt 1 failed after keeper restart: {att2_res.stdout}{att2_res.stderr}"
 
 
 def test_matrix_run_column_as_user(tmp_path: Path):
@@ -411,5 +462,20 @@ def test_matrix_run_column_as_user(tmp_path: Path):
     init_res = _run_cmd([str(af_bin), "scope", "init", "--delegate"], env=env, cwd=repo.path)
     assert init_res.returncode == 0, f"scope init --delegate failed: {init_res.stdout}{init_res.stderr}"
 
-    cells.run_x01(tmp_path / "x01", column="run")
-    cells.run_x02(tmp_path / "x02", column="run")
+    tests_root = str(Path(__file__).resolve().parent.parent)
+    cell_env = dict(os.environ)
+    prev_pp = cell_env.get("PYTHONPATH", "")
+    cell_env["PYTHONPATH"] = f"{tests_root}:{prev_pp}" if prev_pp else tests_root
+    cell_script = (
+        "from pathlib import Path; "
+        "from afdesk.matrix import cells; "
+        f"cells.run_x01(Path({str(tmp_path / 'x01')!r}), column='run'); "
+        f"cells.run_x02(Path({str(tmp_path / 'x02')!r}), column='run')"
+    )
+    res = _run_cmd(
+        ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", sys.executable, "-c", cell_script],
+        env=cell_env,
+        cwd=repo.path,
+        timeout=120.0,
+    )
+    assert res.returncode == 0, f"matrix run column failed: {res.stdout}\n{res.stderr}"
