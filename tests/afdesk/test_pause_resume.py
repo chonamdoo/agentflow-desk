@@ -1160,15 +1160,27 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
         )
         assert p_res.returncode == 0, f"pause rc={p_res.returncode}"
 
-        old_replay = harness.run_af_env(
-            ["replay", "--run", run_id],
+        export_file = tmp_path / "paused.afexport"
+        exp_res = harness.run_af_env(
+            ["export", "--run", run_id, "--out", str(export_file)],
             cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            timeout=15.0,
+        )
+        assert exp_res.returncode == 0, f"export rc={exp_res.returncode} {exp_res.stdout}{exp_res.stderr}"
+        assert export_file.is_file()
+
+        old_replay = harness.run_af_env(
+            ["replay", "--export", str(export_file)],
+            cwd=tmp_path,
             binary=old_bin,
             home=ctx.home,
             state_root=ctx.state_root,
             timeout=15.0,
         )
-        assert old_replay.returncode != 0, f"old replay must fail on paused ledger without relay: {old_replay.stdout}{old_replay.stderr}"
+        assert old_replay.returncode != 0, f"old replay must fail on paused ledger: {old_replay.stdout}{old_replay.stderr}"
 
         old_res = harness.run_af_env(
             ["continue", "--run", run_id],
