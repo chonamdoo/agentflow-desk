@@ -1,0 +1,726 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { InboxItem, RunnerEvent, Session } from "@codeden/contracts";
+import { readScopeStatus } from "@codeden/providers";
+import type { McpTokenStore } from "../mcp/tokens";
+import { errorMessage } from "../services/errors";
+import { type RunnerPort, runnerErrorCode } from "../services/runner-port";
+import type { SessionLauncher } from "../services/sessions/launcher";
+import type { SessionRepo, StoredStartMeta } from "../services/sessions/repo";
+import type { AfInvoker } from "./invoke";
+import type { ProjectionCardRecord, ProjectionDb } from "./projection-db";
+import { isLoginShellPathApplied, resolveLockedAfPath } from "./tools";
+
+export interface AfAttachLoopDeps {
+  readonly invoker: AfInvoker;
+  readonly db: ProjectionDb;
+  readonly runner: RunnerPort;
+  readonly tokens: McpTokenStore;
+  readonly launcher: Pick<SessionLauncher, "sessionOptions">;
+  readonly repo?: SessionRepo;
+  readonly stateRoot?: string;
+  readonly log?: (message: string) => void;
+}
+
+export interface AfAttachLoopOptions {
+  readonly pollIntervalMs?: number;
+  readonly fastExitThresholdMs?: number;
+  readonly maxFastExits?: number;
+  readonly backoffMs?: number;
+  readonly lockedAfPath?: string;
+  readonly statusDir?: string;
+  readonly isLoginShellApplied?: () => boolean;
+  readonly now?: () => number;
+}
+
+export interface WorkerExitInfo {
+  readonly exitCode?: number | null;
+  readonly stderrTail?: string;
+  readonly durationMs?: number;
+  readonly exitedAt?: number;
+}
+
+export interface CardBackoffState {
+  readonly compositeKey: string;
+  readonly project: string;
+  readonly cardKey: string;
+  readonly run?: string;
+  readonly consecutiveFastExits: number;
+  readonly lastExitCode?: number | null;
+  readonly lastStderrTail?: string;
+  readonly backoffUntil?: number;
+  readonly lastStartedAt?: number;
+  readonly firstFailedAt?: number;
+  readonly lastFailedAt?: number;
+}
+
+export interface AttachTickResult {
+  readonly attachedCardKeys: string[];
+  readonly skippedCardKeys: string[];
+  readonly backedOffCardKeys: string[];
+}
+
+interface CardIdentity {
+  readonly project: string;
+  readonly cardKey: string;
+  readonly run?: string;
+}
+
+export interface ListInboxQuery {
+  readonly status?: string | string[];
+  readonly projectId?: string | null;
+  readonly sessionId?: string | null;
+}
+
+export class AfAttachLoop {
+  private timer: NodeJS.Timeout | undefined;
+  private cachedHostId: string | null = null;
+  private tickInFlight = false;
+  private readonly backoffStates = new Map<string, CardBackoffState>();
+  private readonly inFlightLaunches = new Set<string>();
+  private readonly sessionToCardMap = new Map<string, string>();
+  private readonly cardToSessionMap = new Map<string, string>();
+  private readonly sessionStartTimes = new Map<string, number>();
+  private readonly sessionStatusFiles = new Map<string, string>();
+  private readonly sessionTokens = new Map<string, string>();
+  private readonly processedExitsForSession = new Set<string>();
+  private readonly cardDetails = new Map<string, CardIdentity>();
+  private readonly statusDir: string;
+  private readonly ownStatusDir: boolean;
+
+  constructor(
+    readonly deps: AfAttachLoopDeps,
+    readonly options: AfAttachLoopOptions = {},
+  ) {
+    if (options.statusDir) {
+      this.statusDir = options.statusDir;
+      this.ownStatusDir = false;
+      mkdirSync(this.statusDir, { recursive: true, mode: 0o700 });
+    } else {
+      this.statusDir = mkdtempSync(join(tmpdir(), "af-attach-"));
+      this.ownStatusDir = true;
+    }
+  }
+
+  start(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.tick().catch((err) => {
+        this.deps.log?.(`attach loop: tick error: ${errorMessage(err)}`);
+      });
+    }, this.options.pollIntervalMs ?? 5_000);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    if (this.ownStatusDir && existsSync(this.statusDir)) {
+      try {
+        rmSync(this.statusDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  now(): number {
+    return this.options.now ? this.options.now() : Date.now();
+  }
+
+  isBackedOff(compositeKey: string, currentTime = this.now()): boolean {
+    const state = this.backoffStates.get(compositeKey);
+    if (!state?.backoffUntil) return false;
+    return currentTime < state.backoffUntil;
+  }
+
+  resetBackoff(project: string, cardKey: string): void {
+    const compositeKey = `${project}:${cardKey}`;
+    this.backoffStates.delete(compositeKey);
+  }
+
+  getBackoffStates(): CardBackoffState[] {
+    return Array.from(this.backoffStates.values());
+  }
+
+  async tick(): Promise<AttachTickResult> {
+    if (this.tickInFlight) {
+      return { attachedCardKeys: [], skippedCardKeys: [], backedOffCardKeys: [] };
+    }
+    this.tickInFlight = true;
+    try {
+      return await this.doTick();
+    } finally {
+      this.tickInFlight = false;
+    }
+  }
+
+  private async doTick(): Promise<AttachTickResult> {
+    const attachedCardKeys: string[] = [];
+    const skippedCardKeys: string[] = [];
+    const backedOffCardKeys: string[] = [];
+
+    const localHostId = await this.resolveLocalHostId();
+    if (!localHostId) {
+      return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
+    }
+
+    const hostedSessions = await this.getHostedSessionIds();
+    if (!hostedSessions) {
+      return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
+    }
+
+    for (const [key, state] of this.backoffStates.entries()) {
+      const card = this.deps.db.getCard(state.project, state.cardKey);
+      if (card?.card_state !== "IDLE" || card.host !== localHostId) {
+        this.backoffStates.delete(key);
+      }
+    }
+
+    if (this.cardDetails.size > 1000) {
+      for (const key of this.cardDetails.keys()) {
+        if (!this.backoffStates.has(key) && !this.cardToSessionMap.has(key)) {
+          this.cardDetails.delete(key);
+        }
+      }
+    }
+    if (this.processedExitsForSession.size > 1000) {
+      for (const id of this.processedExitsForSession) {
+        if (!this.sessionToCardMap.has(id)) {
+          this.processedExitsForSession.delete(id);
+        }
+      }
+    }
+
+    const allCards = this.deps.db.getCards();
+    const idleLocalCards = allCards.filter(
+      (c) => c.card_state === "IDLE" && c.host === localHostId,
+    );
+
+    const lockedAfPath = await this.resolveAfPath();
+    if (!lockedAfPath) {
+      return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
+    }
+
+    const currentTime = this.now();
+
+    for (const card of idleLocalCards) {
+      const compositeKey = `${card.project}:${card.key}`;
+      this.cardDetails.set(compositeKey, {
+        project: card.project,
+        cardKey: card.key,
+        run: card.run ?? undefined,
+      });
+
+      if (this.inFlightLaunches.has(compositeKey)) {
+        skippedCardKeys.push(compositeKey);
+        continue;
+      }
+
+      if (this.isBackedOff(compositeKey, currentTime)) {
+        backedOffCardKeys.push(compositeKey);
+        continue;
+      }
+
+      if (this.isLiveWorkerPresent(card, compositeKey, hostedSessions)) {
+        skippedCardKeys.push(compositeKey);
+        continue;
+      }
+
+      const runRecord = card.run ? this.deps.db.getRun(card.project, card.run) : null;
+      const worktree = runRecord?.row?.worktree;
+      if (!worktree || typeof worktree !== "string" || !existsSync(worktree)) {
+        skippedCardKeys.push(compositeKey);
+        continue;
+      }
+
+      this.inFlightLaunches.add(compositeKey);
+      try {
+        const attached = await this.launchWorkerForCard(
+          card,
+          compositeKey,
+          worktree,
+          runRecord,
+          lockedAfPath,
+        );
+        if (attached) {
+          attachedCardKeys.push(compositeKey);
+        } else {
+          skippedCardKeys.push(compositeKey);
+        }
+      } finally {
+        this.inFlightLaunches.delete(compositeKey);
+      }
+    }
+
+    return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
+  }
+
+  private async resolveLocalHostId(): Promise<string | null> {
+    if (this.cachedHostId) return this.cachedHostId;
+    try {
+      const res = await this.deps.invoker.af({
+        argv: ["host", "id"],
+        kind: "read",
+        cwd: tmpdir(),
+      });
+      if (res.code === 0) {
+        const trimmed = res.stdout.trim();
+        if (trimmed.length > 0) {
+          this.cachedHostId = trimmed;
+          return trimmed;
+        }
+      }
+    } catch (err) {
+      this.deps.log?.(`attach loop: failed to resolve host id: ${errorMessage(err)}`);
+    }
+    return null;
+  }
+
+  private isLiveWorkerPresent(
+    card: ProjectionCardRecord,
+    compositeKey: string,
+    hostedSessions: Set<string>,
+  ): boolean {
+    if (this.inFlightLaunches.has(compositeKey)) {
+      return true;
+    }
+
+    const currentSessionId = this.cardToSessionMap.get(compositeKey);
+    if (currentSessionId) {
+      if (hostedSessions.has(currentSessionId)) {
+        return true;
+      }
+      this.cleanupSession(currentSessionId, compositeKey);
+      if (this.deps.repo) {
+        try {
+          this.deps.repo.update(currentSessionId, (s) => ({
+            ...s,
+            status: "stopped",
+            endedAt: new Date(this.now()).toISOString(),
+          }));
+        } catch {}
+      }
+    }
+
+    if (this.deps.repo && card.run) {
+      const allSessions = this.deps.repo.list();
+      const match = allSessions.find(
+        (s) => s.projectId === card.project && s.af_run === card.run && hostedSessions.has(s.id),
+      );
+      if (match) {
+        this.cardToSessionMap.set(compositeKey, match.id);
+        this.sessionToCardMap.set(match.id, compositeKey);
+        const parsedStart = Date.parse(match.createdAt);
+        if (!Number.isNaN(parsedStart)) {
+          this.sessionStartTimes.set(match.id, parsedStart);
+        }
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async launchWorkerForCard(
+    card: ProjectionCardRecord,
+    compositeKey: string,
+    worktree: string,
+    runRecord: { row: Record<string, unknown> } | null,
+    lockedAfPath: string,
+  ): Promise<boolean> {
+    const sessionId = randomUUID();
+    const runId = card.run ?? undefined;
+    const statusFile = join(
+      this.statusDir,
+      `scope-${this.sanitize(card.project)}-${this.sanitize(runId ?? card.key)}-${sessionId}.json`,
+    );
+
+    const rawAttempt = runRecord?.row?.attempt;
+    let attemptNum = 1;
+    if (typeof rawAttempt === "number") {
+      attemptNum = rawAttempt;
+    } else if (rawAttempt && typeof rawAttempt === "object" && "n" in rawAttempt) {
+      const nVal = Number((rawAttempt as { n: unknown }).n);
+      if (!Number.isNaN(nVal) && nVal >= 1) attemptNum = nVal;
+    } else if (typeof rawAttempt === "string") {
+      const parsed = Number(rawAttempt);
+      if (!Number.isNaN(parsed) && parsed >= 1) attemptNum = parsed;
+    }
+
+    let taskStr = card.key;
+    if (typeof runRecord?.row?.task === "string") {
+      taskStr = runRecord.row.task;
+    } else if (
+      rawAttempt &&
+      typeof rawAttempt === "object" &&
+      "task" in rawAttempt &&
+      typeof (rawAttempt as { task: unknown }).task === "string"
+    ) {
+      taskStr = (rawAttempt as { task: string }).task;
+    }
+
+    const afScope = {
+      run: (runId ?? card.key) as string,
+      task: taskStr,
+      attempt: attemptNum,
+      statusFile,
+      afPath: lockedAfPath,
+    };
+
+    const rawProvider = runRecord?.row?.provider ?? card.provider;
+    const providerId = typeof rawProvider === "string" && rawProvider ? rawProvider : "claude";
+    const nowIso = new Date(this.now()).toISOString();
+
+    const session: Session = {
+      id: sessionId,
+      role: "agent",
+      startedBy: { kind: "user" },
+      purpose: card.title ?? card.key,
+      workKey: card.key,
+      scope: { projectId: card.project },
+      progress: null,
+      parentSessionId: null,
+      issue: null,
+      pr: null,
+      automationRunId: null,
+      endedAt: null,
+      status: "starting",
+      cwd: worktree,
+      worktreePath: worktree,
+      branch: null,
+      baseBranch: null,
+      projectId: card.project,
+      provider: providerId,
+      model: typeof runRecord?.row?.model === "string" ? runRecord.row.model : null,
+      effort: null,
+      autonomy: "supervised",
+      planMode: false,
+      resumeToken: null,
+      runnerId: this.deps.runner.runnerId() ?? null,
+      rootThreadId: null,
+      title: card.title ?? card.key,
+      af_run: afScope.run,
+      afScope,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const startMeta: StoredStartMeta = {
+      workspaceMode: "existing",
+      workspaceFallback: null,
+      forced: null,
+      queuedBehind: [],
+      af_run: afScope.run,
+      afScope,
+    };
+
+    if (this.deps.repo) {
+      try {
+        this.deps.repo.create(session, startMeta);
+      } catch (err) {
+        this.deps.log?.(`attach loop: repo.create failed: ${errorMessage(err)}`);
+      }
+    }
+
+    const token = this.deps.tokens.mint({
+      role: session.role,
+      sessionId: session.id,
+      projectId: session.projectId,
+    });
+
+    this.sessionToCardMap.set(sessionId, compositeKey);
+    this.cardToSessionMap.set(compositeKey, sessionId);
+    this.sessionStartTimes.set(sessionId, this.now());
+    this.sessionStatusFiles.set(sessionId, statusFile);
+    this.sessionTokens.set(sessionId, token);
+
+    const options = this.deps.launcher.sessionOptions(session, token);
+
+    try {
+      const result = await this.deps.runner.request(
+        {
+          name: "session.start",
+          sessionId: session.id,
+          providerId: session.provider,
+          options,
+          input: undefined,
+        },
+        60_000,
+      );
+      if (this.deps.repo) {
+        try {
+          this.deps.repo.update(session.id, (s) => ({
+            ...s,
+            status: s.status === "starting" ? "idle" : s.status,
+            resumeToken: result.resumeToken ?? s.resumeToken,
+            runnerId: this.deps.runner.runnerId() ?? s.runnerId,
+          }));
+        } catch {}
+      }
+      return true;
+    } catch (error) {
+      const code = runnerErrorCode(error);
+      const scopeStatus = existsSync(statusFile) ? readScopeStatus(statusFile) : null;
+      const isRefused = code === "scope_refused" || scopeStatus?.scope === "refused";
+
+      if (isRefused) {
+        if (this.deps.repo) {
+          try {
+            this.deps.repo.update(session.id, (s) => ({
+              ...s,
+              status: "stopped",
+              endedAt: new Date(this.now()).toISOString(),
+            }));
+          } catch {}
+        }
+        this.cleanupSession(sessionId, compositeKey, statusFile);
+        return false;
+      }
+
+      if (code === "session_exists") {
+        this.deps.tokens.revoke(token);
+        this.sessionTokens.delete(sessionId);
+        this.cardToSessionMap.delete(compositeKey);
+        this.sessionToCardMap.delete(sessionId);
+        this.sessionStartTimes.delete(sessionId);
+        this.sessionStatusFiles.delete(sessionId);
+        if (existsSync(statusFile)) {
+          try {
+            unlinkSync(statusFile);
+          } catch {}
+        }
+        return false;
+      }
+
+      if (code === "request_timeout") {
+        return false;
+      }
+
+      if (code === "runner_unavailable" || code === "runner_disconnected") {
+        if (this.deps.repo) {
+          try {
+            this.deps.repo.update(session.id, (s) => ({
+              ...s,
+              status: "stopped",
+              endedAt: new Date(this.now()).toISOString(),
+            }));
+          } catch {}
+        }
+        this.cleanupSession(sessionId, compositeKey, statusFile);
+        return false;
+      }
+
+      if (this.deps.repo) {
+        try {
+          this.deps.repo.update(session.id, (s) => ({
+            ...s,
+            status: "stopped",
+            endedAt: new Date(this.now()).toISOString(),
+          }));
+        } catch {}
+      }
+      this.cleanupSession(sessionId, compositeKey, statusFile);
+      if (!this.processedExitsForSession.has(sessionId)) {
+        this.processedExitsForSession.add(sessionId);
+        const errObj = error as { exitCode?: number; stderr?: string } | undefined;
+        const exitCode = typeof errObj?.exitCode === "number" ? errObj.exitCode : 1;
+        const stderrTail = typeof errObj?.stderr === "string" ? errObj.stderr : errorMessage(error);
+        this.recordWorkerExit(compositeKey, sessionId, {
+          exitCode,
+          stderrTail,
+          durationMs: 0,
+          exitedAt: this.now(),
+        });
+      }
+      return false;
+    }
+  }
+
+  handleProcessEvent(event: RunnerEvent): void {
+    if (event.kind !== "session.process") return;
+    if (event.state !== "exited" && event.state !== "crashed") return;
+
+    const compositeKey = this.sessionToCardMap.get(event.sessionId);
+    if (!compositeKey) return;
+
+    const statusFile = this.sessionStatusFiles.get(event.sessionId);
+    const scopeStatus = statusFile && existsSync(statusFile) ? readScopeStatus(statusFile) : null;
+    const isRefused = scopeStatus?.scope === "refused";
+    const isStoppedOrRunnerExit = event.reason === "stopped" || event.reason === "runner_exit";
+
+    if (isRefused) {
+      this.processedExitsForSession.add(event.sessionId);
+    } else if (!isStoppedOrRunnerExit && !this.processedExitsForSession.has(event.sessionId)) {
+      this.processedExitsForSession.add(event.sessionId);
+      const startTime = this.sessionStartTimes.get(event.sessionId);
+      const durationMs = startTime !== undefined ? Math.max(0, this.now() - startTime) : 0;
+      if (startTime !== undefined && durationMs <= (this.options.fastExitThresholdMs ?? 10_000)) {
+        const stderrTail = event.error?.detail ?? event.error?.message ?? "";
+        this.recordWorkerExit(compositeKey, event.sessionId, {
+          exitCode: event.exitCode ?? (event.state === "crashed" ? 1 : 0),
+          stderrTail,
+          durationMs,
+          exitedAt: this.now(),
+        });
+      } else if (startTime !== undefined) {
+        this.backoffStates.delete(compositeKey);
+      }
+    }
+
+    this.cleanupSession(event.sessionId, compositeKey, statusFile);
+  }
+
+  private recordWorkerExit(compositeKey: string, _sessionId: string, info: WorkerExitInfo): void {
+    const existing = this.backoffStates.get(compositeKey);
+    const consecutiveFastExits = (existing?.consecutiveFastExits ?? 0) + 1;
+    const maxFastExits = this.options.maxFastExits ?? 3;
+    const backoffMs = this.options.backoffMs ?? 300_000;
+    const currentTime = this.now();
+    const shouldBackoff = consecutiveFastExits >= maxFastExits;
+    const backoffUntil = shouldBackoff ? currentTime + backoffMs : undefined;
+
+    const cardInfo = this.cardDetails.get(compositeKey);
+    const project = cardInfo?.project ?? existing?.project ?? "";
+    const cardKey = cardInfo?.cardKey ?? existing?.cardKey ?? "";
+    const run = cardInfo?.run ?? existing?.run;
+
+    const newState: CardBackoffState = {
+      compositeKey,
+      project,
+      cardKey,
+      run,
+      consecutiveFastExits,
+      lastExitCode: info.exitCode ?? 1,
+      lastStderrTail: info.stderrTail ?? "",
+      backoffUntil,
+      lastStartedAt: existing?.lastStartedAt ?? currentTime,
+      firstFailedAt: existing?.firstFailedAt ?? currentTime,
+      lastFailedAt: currentTime,
+    };
+    this.backoffStates.set(compositeKey, newState);
+  }
+
+  private cleanupSession(sessionId: string, compositeKey?: string, statusFile?: string): void {
+    const key = compositeKey ?? this.sessionToCardMap.get(sessionId);
+    if (key && this.cardToSessionMap.get(key) === sessionId) {
+      this.cardToSessionMap.delete(key);
+    }
+    this.sessionToCardMap.delete(sessionId);
+    this.sessionStartTimes.delete(sessionId);
+    const targetStatusFile = statusFile ?? this.sessionStatusFiles.get(sessionId);
+    this.sessionStatusFiles.delete(sessionId);
+    this.deps.tokens.revokeSession(sessionId);
+    this.sessionTokens.delete(sessionId);
+    if (targetStatusFile && existsSync(targetStatusFile)) {
+      try {
+        unlinkSync(targetStatusFile);
+      } catch {}
+    }
+  }
+
+  private async getHostedSessionIds(): Promise<Set<string> | null> {
+    try {
+      const status = await this.deps.runner.request({ name: "runner.status" }, 10_000);
+      return new Set(status.sessions.map((s) => s.sessionId));
+    } catch (error) {
+      this.deps.log?.(`attach loop: runner status failed: ${errorMessage(error)}`);
+      return null;
+    }
+  }
+
+  private async resolveAfPath(): Promise<string | null> {
+    if (this.options.lockedAfPath) return this.options.lockedAfPath;
+    try {
+      const stateRoot = this.deps.stateRoot ?? (await this.deps.invoker.resolveStateRoot());
+      if (!stateRoot) return null;
+      const isApplied = this.options.isLoginShellApplied ?? isLoginShellPathApplied;
+      return resolveLockedAfPath(stateRoot, {
+        isLoginShellApplied: isApplied,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  private sanitize(segment: string): string {
+    return segment.replace(/[^a-zA-Z0-9_-]/g, "_");
+  }
+}
+
+export function getAttachFailedInboxItems(
+  loop: AfAttachLoop,
+  db: ProjectionDb,
+  localHostId?: string | null,
+  now?: number,
+  query?: ListInboxQuery,
+): InboxItem[] {
+  const currentTime = now ?? loop.now();
+  const items: InboxItem[] = [];
+
+  for (const state of loop.getBackoffStates()) {
+    if (!state.backoffUntil || currentTime >= state.backoffUntil) {
+      continue;
+    }
+    if (query?.projectId && state.project !== query.projectId) {
+      continue;
+    }
+    if (query?.sessionId) {
+      continue;
+    }
+    if (query?.status) {
+      const allowedStatuses = Array.isArray(query.status) ? query.status : [query.status];
+      if (!allowedStatuses.includes("open")) {
+        continue;
+      }
+    }
+
+    const card = db.getCard(state.project, state.cardKey);
+    if (card?.card_state !== "IDLE") {
+      continue;
+    }
+    if (localHostId && card.host !== localHostId) {
+      continue;
+    }
+
+    const id = `af:${state.project}:${state.cardKey}:attach_failed`;
+    const title = `Attach failed for ${card.title ?? state.cardKey}`;
+    const stderrText = state.lastStderrTail ? ` Stderr: ${state.lastStderrTail}` : "";
+    const body =
+      `Card ${state.cardKey} failed to attach ${state.consecutiveFastExits} consecutive times: exit code ${state.lastExitCode ?? "unknown"}.${stderrText}`.trim();
+    items.push({
+      id,
+      kind: "attach_failed",
+      status: "open",
+      priority: "high",
+      notify: "failure",
+      title,
+      body,
+      projectId: state.project,
+      sessionId: null,
+      threadId: null,
+      itemId: null,
+      requestId: card.request_id ?? null,
+      issue: null,
+      pr: null,
+      automationRunId: null,
+      attempts: state.consecutiveFastExits,
+      createdAt: new Date(state.firstFailedAt ?? currentTime).toISOString(),
+      updatedAt: new Date(state.lastFailedAt ?? currentTime).toISOString(),
+      resolvedAt: null,
+      resolution: {
+        af: {
+          project: state.project,
+          cardKey: state.cardKey,
+          ...(state.run ? { run: state.run } : {}),
+          exitCode: state.lastExitCode ?? null,
+          stderrTail: state.lastStderrTail ?? "",
+          backoffUntil: state.backoffUntil,
+        },
+      },
+    });
+  }
+  return items;
+}
