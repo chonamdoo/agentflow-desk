@@ -289,8 +289,20 @@ export class AfAttachLoop {
     }
 
     const currentSessionId = this.cardToSessionMap.get(compositeKey);
-    if (currentSessionId && hostedSessions.has(currentSessionId)) {
-      return true;
+    if (currentSessionId) {
+      if (hostedSessions.has(currentSessionId)) {
+        return true;
+      }
+      this.cleanupSession(currentSessionId, compositeKey);
+      if (this.deps.repo) {
+        try {
+          this.deps.repo.update(currentSessionId, (s) => ({
+            ...s,
+            status: "stopped",
+            endedAt: new Date(this.now()).toISOString(),
+          }));
+        } catch {}
+      }
     }
 
     if (this.deps.repo && card.run) {
@@ -301,6 +313,10 @@ export class AfAttachLoop {
       if (match) {
         this.cardToSessionMap.set(compositeKey, match.id);
         this.sessionToCardMap.set(match.id, compositeKey);
+        const parsedStart = Date.parse(match.createdAt);
+        if (!Number.isNaN(parsedStart)) {
+          this.sessionStartTimes.set(match.id, parsedStart);
+        }
         return true;
       }
     }
@@ -384,7 +400,7 @@ export class AfAttachLoop {
       planMode: false,
       resumeToken: null,
       runnerId: this.deps.runner.runnerId() ?? null,
-      rootThreadId: sessionId,
+      rootThreadId: null,
       title: card.title ?? card.key,
       af_run: afScope.run,
       afScope,
@@ -435,12 +451,14 @@ export class AfAttachLoop {
         60_000,
       );
       if (this.deps.repo) {
-        this.deps.repo.update(session.id, (s) => ({
-          ...s,
-          status: "idle",
-          resumeToken: result.resumeToken ?? s.resumeToken,
-          runnerId: this.deps.runner.runnerId() ?? s.runnerId,
-        }));
+        try {
+          this.deps.repo.update(session.id, (s) => ({
+            ...s,
+            status: s.status === "starting" ? "idle" : s.status,
+            resumeToken: result.resumeToken ?? s.resumeToken,
+            runnerId: this.deps.runner.runnerId() ?? s.runnerId,
+          }));
+        } catch {}
       }
       return true;
     } catch (error) {
@@ -450,39 +468,61 @@ export class AfAttachLoop {
 
       if (isRefused) {
         if (this.deps.repo) {
+          try {
+            this.deps.repo.update(session.id, (s) => ({
+              ...s,
+              status: "stopped",
+              endedAt: new Date(this.now()).toISOString(),
+            }));
+          } catch {}
+        }
+        this.cleanupSession(sessionId, compositeKey, statusFile);
+        return false;
+      }
+
+      if (code === "session_exists") {
+        this.deps.tokens.revoke(token);
+        this.sessionTokens.delete(sessionId);
+        this.cardToSessionMap.delete(compositeKey);
+        this.sessionToCardMap.delete(sessionId);
+        this.sessionStartTimes.delete(sessionId);
+        this.sessionStatusFiles.delete(sessionId);
+        if (existsSync(statusFile)) {
+          try {
+            unlinkSync(statusFile);
+          } catch {}
+        }
+        return false;
+      }
+
+      if (code === "request_timeout") {
+        return false;
+      }
+
+      if (code === "runner_unavailable" || code === "runner_disconnected") {
+        if (this.deps.repo) {
+          try {
+            this.deps.repo.update(session.id, (s) => ({
+              ...s,
+              status: "stopped",
+              endedAt: new Date(this.now()).toISOString(),
+            }));
+          } catch {}
+        }
+        this.cleanupSession(sessionId, compositeKey, statusFile);
+        return false;
+      }
+
+      if (this.deps.repo) {
+        try {
           this.deps.repo.update(session.id, (s) => ({
             ...s,
             status: "stopped",
             endedAt: new Date(this.now()).toISOString(),
           }));
-        }
-        this.cleanupSession(sessionId, compositeKey, token, statusFile);
-        return false;
+        } catch {}
       }
-
-      const isTransient =
-        code === "runner_unavailable" ||
-        code === "request_timeout" ||
-        code === "runner_disconnected" ||
-        code === "session_exists";
-      if (isTransient) {
-        if (code === "session_exists") {
-          this.deps.tokens.revokeSession(sessionId, token);
-          this.cleanupSession(sessionId, compositeKey, undefined, statusFile);
-        } else {
-          this.cleanupSession(sessionId, compositeKey, token, statusFile);
-        }
-        return false;
-      }
-
-      if (this.deps.repo) {
-        this.deps.repo.update(session.id, (s) => ({
-          ...s,
-          status: "stopped",
-          endedAt: new Date(this.now()).toISOString(),
-        }));
-      }
-      this.cleanupSession(sessionId, compositeKey, token, statusFile);
+      this.cleanupSession(sessionId, compositeKey, statusFile);
       if (!this.processedExitsForSession.has(sessionId)) {
         this.processedExitsForSession.add(sessionId);
         const errObj = error as { exitCode?: number; stderr?: string } | undefined;
@@ -516,8 +556,8 @@ export class AfAttachLoop {
     } else if (!isStoppedOrRunnerExit && !this.processedExitsForSession.has(event.sessionId)) {
       this.processedExitsForSession.add(event.sessionId);
       const startTime = this.sessionStartTimes.get(event.sessionId);
-      const durationMs = startTime ? Math.max(0, this.now() - startTime) : 0;
-      if (durationMs <= (this.options.fastExitThresholdMs ?? 10_000)) {
+      const durationMs = startTime !== undefined ? Math.max(0, this.now() - startTime) : 0;
+      if (startTime !== undefined && durationMs <= (this.options.fastExitThresholdMs ?? 10_000)) {
         const stderrTail = event.error?.detail ?? event.error?.message ?? "";
         this.recordWorkerExit(compositeKey, event.sessionId, {
           exitCode: event.exitCode ?? (event.state === "crashed" ? 1 : 0),
@@ -525,12 +565,12 @@ export class AfAttachLoop {
           durationMs,
           exitedAt: this.now(),
         });
-      } else {
+      } else if (startTime !== undefined) {
         this.backoffStates.delete(compositeKey);
       }
     }
 
-    this.cleanupSession(event.sessionId, compositeKey, undefined, statusFile);
+    this.cleanupSession(event.sessionId, compositeKey, statusFile);
   }
 
   private recordWorkerExit(compositeKey: string, _sessionId: string, info: WorkerExitInfo): void {
@@ -563,26 +603,20 @@ export class AfAttachLoop {
     this.backoffStates.set(compositeKey, newState);
   }
 
-  private cleanupSession(
-    sessionId: string,
-    compositeKey: string,
-    token?: string,
-    statusFile?: string,
-  ): void {
-    if (this.cardToSessionMap.get(compositeKey) === sessionId) {
-      this.cardToSessionMap.delete(compositeKey);
+  private cleanupSession(sessionId: string, compositeKey?: string, statusFile?: string): void {
+    const key = compositeKey ?? this.sessionToCardMap.get(sessionId);
+    if (key && this.cardToSessionMap.get(key) === sessionId) {
+      this.cardToSessionMap.delete(key);
     }
     this.sessionToCardMap.delete(sessionId);
     this.sessionStartTimes.delete(sessionId);
+    const targetStatusFile = statusFile ?? this.sessionStatusFiles.get(sessionId);
     this.sessionStatusFiles.delete(sessionId);
-    const tokenToRevoke = token ?? this.sessionTokens.get(sessionId);
-    if (tokenToRevoke) {
-      this.deps.tokens.revokeSession(sessionId, tokenToRevoke);
-      this.sessionTokens.delete(sessionId);
-    }
-    if (statusFile && existsSync(statusFile)) {
+    this.deps.tokens.revokeSession(sessionId);
+    this.sessionTokens.delete(sessionId);
+    if (targetStatusFile && existsSync(targetStatusFile)) {
       try {
-        unlinkSync(statusFile);
+        unlinkSync(targetStatusFile);
       } catch {}
     }
   }

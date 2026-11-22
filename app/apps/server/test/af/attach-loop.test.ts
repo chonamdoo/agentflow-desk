@@ -17,7 +17,7 @@ import {
 import type { AfCall, AfInvoker, AfResult } from "../../src/af/invoke";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
 import type { TurnRecord } from "../../src/events/reducer/types";
-import type { McpTokenStore } from "../../src/mcp/tokens";
+import { McpTokenStore } from "../../src/mcp/tokens";
 import { RunnerCommandError } from "../../src/runner/client";
 import type { Exec } from "../../src/services/exec";
 import { ProjectService } from "../../src/services/projects/project-service";
@@ -37,8 +37,6 @@ describe("AfAttachLoop", () => {
   let projDbPath: string;
   let runnerCalls: Array<RunnerCommandOf<RunnerCommandName>>;
   let hostedSessionIds: Set<string>;
-  let mintedTokens: string[];
-  let revokedTokens: Set<string>;
   let invokerCalls: AfCall[];
   let launcher: SessionLauncher;
   let fakeInvoker: AfInvoker;
@@ -101,8 +99,6 @@ describe("AfAttachLoop", () => {
     projDb = new ProjectionDb(projDbPath);
     runnerCalls = [];
     hostedSessionIds = new Set<string>();
-    mintedTokens = [];
-    revokedTokens = new Set<string>();
     invokerCalls = [];
     runnerShouldThrow = null;
 
@@ -137,19 +133,7 @@ describe("AfAttachLoop", () => {
       }) as RunnerPort["request"],
     } as unknown as RunnerPort;
 
-    tokens = {
-      mint: () => {
-        const tok = `mcp-token-${mintedTokens.length + 1}`;
-        mintedTokens.push(tok);
-        return tok;
-      },
-      revokeSession: (_sessionId: string, tok?: string) => {
-        if (tok) revokedTokens.add(tok);
-      },
-      revoke: (tok: string) => {
-        revokedTokens.add(tok);
-      },
-    } as unknown as McpTokenStore;
+    tokens = new McpTokenStore(env.db.db);
 
     launcher = new SessionLauncher({
       repo: env.repo,
@@ -360,6 +344,7 @@ describe("AfAttachLoop", () => {
       projectsDir: env2.dir,
     });
 
+    const wipedTokens = new McpTokenStore(env2.db.db);
     const wipedLauncher = new SessionLauncher({
       repo: env2.repo,
       projects: projectService,
@@ -368,12 +353,13 @@ describe("AfAttachLoop", () => {
       home: env2.dir,
       worktreesDir: join(env2.dir, "wt"),
       orchestratorDir: join(env2.dir, "orchestrator"),
-      tokens,
+      tokens: wipedTokens,
     });
 
     const loop = createLoop({
       launcher: wipedLauncher,
       repo: env2.repo,
+      tokens: wipedTokens,
     });
 
     expect(env2.repo.list()).toEqual([]);
@@ -384,6 +370,15 @@ describe("AfAttachLoop", () => {
     expect(res.attachedCardKeys).toEqual([`${env.githubProject.id}:card:c-wipe`]);
     const startCmd = runnerCalls.find((c) => c.name === "session.start");
     expect(startCmd).toBeDefined();
+    let tokenStr = "";
+    if (startCmd && startCmd.name === "session.start") {
+      const mcp = startCmd.options.mcpServers?.[0];
+      if (mcp && mcp.transport === "http") {
+        tokenStr = String(mcp.headers?.Authorization ?? "");
+      }
+    }
+    const rawToken = tokenStr.replace("Bearer ", "");
+    expect(wipedTokens.verify(rawToken)).toBeDefined();
 
     await env2.close();
   });
@@ -493,6 +488,7 @@ describe("AfAttachLoop", () => {
     );
 
     const continueAfterRestart = vi.fn(async () => {});
+    const failFn = vi.fn();
     const sessionRecovery = new SessionRecovery({
       repo: env.repo,
       sessions: {
@@ -502,13 +498,15 @@ describe("AfAttachLoop", () => {
         sessionsWithQueuedMessages: () => [],
         releaseOutboxes: () => undefined,
       } as unknown as SessionService,
-      launcher: { fail: () => {} } as unknown as SessionLauncher,
+      launcher: { fail: failFn } as unknown as SessionLauncher,
       runner,
     });
 
     await sessionRecovery.onRunnerReady();
     expect(continueAfterRestart).toHaveBeenCalledTimes(1);
     expect(continueAfterRestart).toHaveBeenCalledWith("sess-regular-cutoff", expect.any(String));
+    expect(failFn).not.toHaveBeenCalled();
+    expect(env.repo.get("sess-af-cutoff")?.status).toBe("running");
 
     const turnRecord: TurnRecord = {
       id: "u1",
@@ -794,6 +792,16 @@ describe("AfAttachLoop", () => {
     await loop.tick();
     const startCmd = runnerCalls.find((c) => c.name === "session.start");
     expect(startCmd).toBeDefined();
+    let tokenStr = "";
+    if (startCmd && startCmd.name === "session.start") {
+      const mcp = startCmd.options.mcpServers?.[0];
+      if (mcp && mcp.transport === "http") {
+        tokenStr = String(mcp.headers?.Authorization ?? "");
+      }
+    }
+    const rawToken = tokenStr.replace("Bearer ", "");
+    expect(tokens.verify(rawToken)).toBeDefined();
+
     const sessId = (startCmd as { sessionId: string }).sessionId;
     const statusFile = (startCmd as { options: { afScope?: { statusFile: string } } }).options
       .afScope?.statusFile;
@@ -811,7 +819,7 @@ describe("AfAttachLoop", () => {
     });
 
     expect(loop.getBackoffStates()).toHaveLength(0);
-    expect(revokedTokens.has("mcp-token-1")).toBe(true);
+    expect(tokens.verify(rawToken)).toBeUndefined();
   });
 
   it("reattach issues new token", async () => {
@@ -862,7 +870,8 @@ describe("AfAttachLoop", () => {
         token1 = String(mcp.headers?.Authorization ?? "");
       }
     }
-    expect(token1).toContain("Bearer mcp-token-1");
+    const rawToken1 = token1.replace("Bearer ", "");
+    expect(tokens.verify(rawToken1)).toBeDefined();
 
     hostedSessionIds.clear();
     const sessionId1 = (start1 as { sessionId: string }).sessionId;
@@ -873,6 +882,7 @@ describe("AfAttachLoop", () => {
       exitCode: 0,
       reason: "ended",
     });
+    expect(tokens.verify(rawToken1)).toBeUndefined();
 
     runnerCalls = [];
     await loop.tick();
@@ -885,9 +895,9 @@ describe("AfAttachLoop", () => {
         token2 = String(mcp.headers?.Authorization ?? "");
       }
     }
-    expect(token2).toContain("Bearer mcp-token-2");
-    expect(token1).not.toBe(token2);
-    expect(revokedTokens.has("mcp-token-1")).toBe(true);
+    const rawToken2 = token2.replace("Bearer ", "");
+    expect(rawToken1).not.toBe(rawToken2);
+    expect(tokens.verify(rawToken2)).toBeDefined();
   });
 
   it("fast exit backs off and exposes valid attach_failed inbox items", async () => {
@@ -1650,5 +1660,130 @@ describe("AfAttachLoop", () => {
 
     const totalAttached = res1.attachedCardKeys.length + res2.attachedCardKeys.length;
     expect(totalAttached).toBe(1);
+    const blockedRes = res1.attachedCardKeys.length === 0 ? res1 : res2;
+    expect(blockedRes).toEqual({
+      attachedCardKeys: [],
+      skippedCardKeys: [],
+      backedOffCardKeys: [],
+    });
+  });
+
+  it("request_timeout preserves token and statusFile on adoption, and cleans up when unhosted", async () => {
+    const worktreePath = join(env.dir, "int-run-timeout");
+    mkdirSync(worktreePath, { recursive: true });
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-timeout",
+            origin: "card:c-timeout",
+            title: "Task Timeout",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-timeout",
+            run: "run-timeout",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-timeout",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-timeout",
+            request_id: "req-timeout",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    let failWithTimeout = true;
+    const timeoutRunner = {
+      ...runner,
+      request: async (command: RunnerCommandOf<RunnerCommandName>) => {
+        if (command.name === "runner.status") {
+          return {
+            sessions: Array.from(hostedSessionIds).map((id) => ({
+              sessionId: id,
+              providerId: "claude",
+            })),
+          };
+        }
+        if (command.name === "session.start") {
+          runnerCalls.push(command);
+          if (failWithTimeout) {
+            throw new RunnerCommandError("request_timeout", "Session start timed out");
+          }
+          hostedSessionIds.add(command.sessionId);
+          return { resumeToken: `resume-${command.sessionId}` };
+        }
+        return {};
+      },
+    } as unknown as RunnerPort;
+
+    const timeoutLauncher = new SessionLauncher({
+      repo: env.repo,
+      projects: {
+        get: (id: string) => (id === env.githubProject.id ? env.githubProject : env.localProject),
+      } as unknown as ProjectService,
+      runner: timeoutRunner,
+      inbox: env.inbox,
+      home: env.dir,
+      worktreesDir: join(env.dir, "wt"),
+      orchestratorDir: join(env.dir, "orchestrator"),
+      tokens,
+    });
+
+    const loop = createLoop({ runner: timeoutRunner, launcher: timeoutLauncher });
+
+    const res1 = await loop.tick();
+    expect(res1.attachedCardKeys).toEqual([]);
+    expect(loop.getBackoffStates()).toHaveLength(0);
+
+    const startCmd = runnerCalls.find((c) => c.name === "session.start");
+    expect(startCmd).toBeDefined();
+    const sessionId = (startCmd as { sessionId: string }).sessionId;
+    let tokenStr = "";
+    if (startCmd && startCmd.name === "session.start") {
+      const mcp = startCmd.options.mcpServers?.[0];
+      if (mcp && mcp.transport === "http") {
+        tokenStr = String(mcp.headers?.Authorization ?? "");
+      }
+    }
+    const rawToken = tokenStr.replace("Bearer ", "");
+    expect(tokens.verify(rawToken)).toBeDefined();
+
+    const statusFile = (startCmd as { options: { afScope?: { statusFile: string } } }).options
+      .afScope?.statusFile;
+    expect(statusFile).toBeDefined();
+    const statusFilePath = statusFile ?? "";
+    if (statusFile) {
+      writeFileSync(statusFile, JSON.stringify({ scope: "active", reason: "running" }));
+    }
+    expect(existsSync(statusFilePath)).toBe(true);
+
+    hostedSessionIds.add(sessionId);
+    runnerCalls = [];
+    const res2 = await loop.tick();
+    expect(res2.attachedCardKeys).toEqual([]);
+    expect(runnerCalls).toHaveLength(0);
+    expect(tokens.verify(rawToken)).toBeDefined();
+    expect(existsSync(statusFilePath)).toBe(true);
+
+    hostedSessionIds.clear();
+    failWithTimeout = false;
+    const res3 = await loop.tick();
+    expect(tokens.verify(rawToken)).toBeUndefined();
+    expect(existsSync(statusFilePath)).toBe(false);
+    expect(res3.attachedCardKeys).toEqual([`${env.githubProject.id}:card:c-timeout`]);
+    expect(runnerCalls.filter((c) => c.name === "session.start")).toHaveLength(1);
   });
 });
