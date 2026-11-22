@@ -307,6 +307,7 @@ def test_project_flag_same_bytes_from_other_dir(tmp_path: Path):
 
     clock_file.write_text("1000\n", encoding="utf-8")
     seed_file.write_text("constant_seed_for_k12_test\n", encoding="utf-8")
+    (state / ".af-test-id-counter").unlink(missing_ok=True)
 
     res_start2 = harness.run_af_env(
         ["--project", pid2, "start", "--request-id", req_id, "--origin", "card:s1", "--composition", "core-stage1"],
@@ -565,7 +566,7 @@ def test_start_args_roundtrip(tmp_path: Path):
     req_id = _req_id()
     orig = "card:roundtrip"
     res1 = harness.run_af_env(
-        ["start", "--request-id", req_id, "--origin", orig, "--composition", "core-stage1", "--reason", "initial"],
+        ["start", "--request-id", req_id, "--origin", orig, "--flow", "core-stage1@1", "--reason", "initial"],
         cwd=repo.path,
         state_root=state,
         home=home,
@@ -578,7 +579,7 @@ def test_start_args_roundtrip(tmp_path: Path):
     requests = json.loads(res_board.stdout)["requests"]
     matching_req = next(r for r in requests if r["request_id"] == req_id)
     saved_args = matching_req["start_args"]
-    assert "--composition" in saved_args
+    assert "--flow" in saved_args
     assert "--reason" in saved_args
 
     res2 = harness.run_af_env(
@@ -706,41 +707,43 @@ def test_path_env_pinned_to_run(tmp_path: Path):
     home = tmp_path / "home"
     repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
 
-    p1 = str((tmp_path / "toolchain-p1").resolve())
-    p2 = str((tmp_path / "toolchain-p2").resolve())
+    with harness.scope_root_ctx(binary=af, state_root=state, home=home, repo=repo):
+        p1 = str((tmp_path / "toolchain-p1").resolve())
+        p2 = str((tmp_path / "toolchain-p2").resolve())
 
-    res_res1 = harness.run_af_env(
-        ["tools", "resolve", "--af", str(af)],
-        cwd=repo.path,
-        state_root=state,
-        home=home,
-        binary=af,
-        env={"PATH": p1},
-    )
-    assert res_res1.returncode in (0, 2), res_res1.stderr
+        res_res1 = harness.run_af_env(
+            ["tools", "resolve", "--af", str(af)],
+            cwd=repo.path,
+            state_root=state,
+            home=home,
+            binary=af,
+            env={"PATH": p1},
+        )
+        assert res_res1.returncode in (0, 2), res_res1.stderr
 
-    req1 = _req_id()
-    r1 = harness.start_run(repo, request_id=req1, composition="core-stage1", binary=af, state_root=state, home=home)
-    assert r1.run_id is not None
+        req1 = _req_id()
+        r1 = harness.start_run(repo, request_id=req1, composition="core-stage1", binary=af, state_root=state, home=home)
+        assert r1.run_id is not None
 
-    run1_scope = repo.common / "agent-flow" / "runs" / r1.run_id / "scope.json"
-    assert run1_scope.is_file()
-    assert json.loads(run1_scope.read_text(encoding="utf-8"))["path_env"] == p1
+        run1_scope = repo.common / "agent-flow" / "runs" / r1.run_id / "scope.json"
+        assert run1_scope.is_file()
+        assert json.loads(run1_scope.read_text(encoding="utf-8"))["path_env"] == p1
 
-    res_res2 = harness.run_af_env(
-        ["tools", "resolve", "--af", str(af)],
-        cwd=repo.path,
-        state_root=state,
-        home=home,
-        binary=af,
-        env={"PATH": p2},
-    )
-    assert res_res2.returncode in (0, 2), res_res2.stderr
+        res_res2 = harness.run_af_env(
+            ["tools", "resolve", "--af", str(af)],
+            cwd=repo.path,
+            state_root=state,
+            home=home,
+            binary=af,
+            env={"PATH": p2},
+        )
+        assert res_res2.returncode in (0, 2), res_res2.stderr
 
-    req2 = _req_id()
-    r2 = harness.start_run(repo, request_id=req2, composition="core-stage1", binary=af, state_root=state, home=home)
-    assert r2.run_id is not None
+        req2 = _req_id()
+        r2 = harness.start_run(repo, request_id=req2, composition="core-stage1", binary=af, state_root=state, home=home)
+        assert r2.run_id is not None
 
-    run2_scope = repo.common / "agent-flow" / "runs" / r2.run_id / "scope.json"
-    assert run2_scope.is_file()
+        run2_scope = repo.common / "agent-flow" / "runs" / r2.run_id / "scope.json"
+        assert run2_scope.is_file()
+        assert json.loads(run2_scope.read_text(encoding="utf-8"))["path_env"] == p2
     assert json.loads(run2_scope.read_text(encoding="utf-8"))["path_env"] == p2

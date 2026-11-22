@@ -4698,59 +4698,61 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
                 return Err(route_refusal(crate::routing::without_composition(route)));
             }
         }
-        let comp = composition(opts, &decls)?;
-        if route.is_none()
-            && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
-        {
-            let resolved = format!("{}@{}", comp.id, comp.version);
-            let pinned = crate::routing::pin_label(pin);
-            if pinned != resolved {
-                let hint = if pin.get("id").is_some() {
-                    format!(" (start without --composition, or with --composition {pinned})")
-                } else {
-                    " (af start does not run a path-pinned team graph yet: change or remove `composition` in                      .agent-flow/team.yaml to start a kit graph)"
-                        .to_owned()
-                };
-                let mut r = refuse(
-                    "composition_conflicts_team_pin",
-                    format!(
-                        "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins;                          --composition asked for {resolved}{hint} — nothing was written"
-                    ),
-                );
-                let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-                r.extra
-                    .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
-                return Err(r);
+        if opts.request_id.is_none() {
+            let comp = composition(opts, &decls)?;
+            if route.is_none()
+                && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
+            {
+                let resolved = format!("{}@{}", comp.id, comp.version);
+                let pinned = crate::routing::pin_label(pin);
+                if pinned != resolved {
+                    let hint = if pin.get("id").is_some() {
+                        format!(" (start without --composition, or with --composition {pinned})")
+                    } else {
+                        " (af start does not run a path-pinned team graph yet: change or remove `composition` in                      .agent-flow/team.yaml to start a kit graph)"
+                            .to_owned()
+                    };
+                    let mut r = refuse(
+                        "composition_conflicts_team_pin",
+                        format!(
+                            "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins;                          --composition asked for {resolved}{hint} — nothing was written"
+                        ),
+                    );
+                    let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+                    r.extra
+                        .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
+                    return Err(r);
+                }
             }
+            if opt_in(&comp.id, comp.version) && !opts.managed {
+                return Err(refuse(
+                    "managed_required",
+                    format!(
+                        "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
+                        comp.id, comp.version
+                    ),
+                ));
+            }
+            if let Some(route) = &route {
+                let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
+                let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+                crate::routing::bind(
+                    route,
+                    opts.composition.as_deref(),
+                    &format!("{}@{}", comp.id, comp.version),
+                    team_pin,
+                    &ids,
+                )
+                .map_err(|r| {
+                    let mut refusal = route_refusal(r);
+                    pin_guidance(&mut refusal, opts);
+                    refusal
+                })?;
+                crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
+                    .map_err(route_refusal)?;
+            }
+            let _ = providers(opts)?;
         }
-        if opt_in(&comp.id, comp.version) && !opts.managed {
-            return Err(refuse(
-                "managed_required",
-                format!(
-                    "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
-                    comp.id, comp.version
-                ),
-            ));
-        }
-        if let Some(route) = &route {
-            let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
-            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-            crate::routing::bind(
-                route,
-                opts.composition.as_deref(),
-                &format!("{}@{}", comp.id, comp.version),
-                team_pin,
-                &ids,
-            )
-            .map_err(|r| {
-                let mut refusal = route_refusal(r);
-                pin_guidance(&mut refusal, opts);
-                refusal
-            })?;
-            crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
-                .map_err(route_refusal)?;
-        }
-        let _ = providers(opts)?;
         if let Some(spec_arg) = &opts.spec {
             let path = ctx.cwd.join(spec_arg);
             let bytes = fs::read(&path)

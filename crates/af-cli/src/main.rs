@@ -456,6 +456,7 @@ fn relayable(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         None => false,
         Some(first) if SELF_HANDLED.contains(&first) => false,
+        Some("status") if args.iter().any(|a| a == "--all") => false,
         Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
         // §32.x feat/1b-export: an export archive is checked without a repository.
         Some("replay") if args.get(1).is_some_and(|a| a == "--export") => false,
