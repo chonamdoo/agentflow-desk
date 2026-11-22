@@ -5883,7 +5883,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let res = post_step5;
     if let Err(ref refusal) = res
         && let Some(ref req_id) = opts.request_id
-        && let Some(ref rid) = pre_run
+        && pre_run.is_some()
         && refusal.rc == 2
         && refusal.code != "at_capacity"
         && refusal.code != "on_hold"
