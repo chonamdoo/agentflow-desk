@@ -1,17 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
-  closeSync,
+  appendFileSync,
   existsSync,
-  fstatSync,
-  fsyncSync,
-  ftruncateSync,
   mkdirSync,
-  openSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { join } from "node:path";
 import { type RunnerEvent, RunnerEventMessage } from "@codeden/contracts";
@@ -30,6 +25,13 @@ interface Entry {
   bytes: number;
 }
 
+interface PendingEntry extends Entry {
+  line: string;
+}
+
+const STREAM_BATCH_ENTRIES = 16;
+const STREAM_BATCH_BYTES = 128 * 1024;
+
 export interface JournalOptions {
   /** Compact once this many acked events are still in the file. Default 1,000. */
   compactEntries?: number;
@@ -37,6 +39,8 @@ export interface JournalOptions {
   compactBytes?: number;
   /** While acks flow, persist (state, then compaction when due) at most this often. Default 250 ms. */
   persistMs?: number;
+  onAppend?: (message: RunnerEventMessage) => void;
+  onAppendError?: (error: Error) => void;
   isLockHeld?: () => boolean;
   onPersistError?: (err: unknown) => void;
   runnerId?: string;
@@ -69,6 +73,13 @@ export class Journal {
   private ackedBytes = 0;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private disabled = false;
+  private pending: PendingEntry[] = [];
+  private pendingBytes = 0;
+  private flushTimer: ReturnType<typeof setImmediate> | undefined;
+  private appendError: Error | undefined;
+  private appendCount = 0;
+  private appendMaxMs = 0;
+  private queuedBytesPeak = 0;
 
   constructor(
     dir: string,
@@ -105,53 +116,107 @@ export class Journal {
     return this.entries.length - this.head;
   }
 
+  get queuedBytes(): number {
+    return this.fileBytes - this.ackedBytes + this.pendingBytes;
+  }
+
+  takeAppendDiagnostics() {
+    const metrics = {
+      appendCount: this.appendCount,
+      appendMaxMs: this.appendMaxMs,
+      journalQueuedBytes: Math.max(this.queuedBytes, this.queuedBytesPeak),
+    };
+    this.appendCount = 0;
+    this.appendMaxMs = 0;
+    this.queuedBytesPeak = this.queuedBytes;
+    return metrics;
+  }
+
   /** Assign the next seq, persist the event, and return the wire message. */
   append(event: RunnerEvent): RunnerEventMessage {
+    this.ensureWritable();
+    this.flushDeltas();
+    const entry = this.prepare(event);
+    this.write([entry]);
+    return entry.msg;
+  }
+
+  queueDelta(event: RunnerEvent): void {
+    this.ensureWritable();
+    if (this.appendError) throw this.appendError;
+    const entry = this.prepare(event);
+    if (
+      this.pending.length === STREAM_BATCH_ENTRIES ||
+      this.pendingBytes + entry.bytes > STREAM_BATCH_BYTES
+    ) {
+      this.flushDeltas();
+    }
+    if (entry.bytes > STREAM_BATCH_BYTES) {
+      this.write([entry]);
+      return;
+    }
+    this.pending.push(entry);
+    this.pendingBytes += entry.bytes;
+    this.queuedBytesPeak = Math.max(this.queuedBytesPeak, this.queuedBytes);
+    this.flushTimer ??= setImmediate(() => {
+      try {
+        this.flushDeltas();
+      } catch (error) {
+        if ((error === this.appendError && this.opts.onAppendError) || this.disabled) return;
+        throw error;
+      }
+    });
+  }
+
+  flushDeltas(): void {
+    if (this.flushTimer) clearImmediate(this.flushTimer);
+    this.flushTimer = undefined;
+    this.ensureWritable();
+    if (this.appendError) throw this.appendError;
+    if (this.pending.length === 0) return;
+    const entries = this.pending;
+    this.pending = [];
+    this.pendingBytes = 0;
+    this.write(entries);
+  }
+
+  private ensureWritable(): void {
     if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
       this.disable();
       throw new Error("Journal is disabled or lock lost");
     }
-    const nextSeq = this.state.lastSeq + 1;
+  }
+
+  private prepare(event: RunnerEvent): PendingEntry {
     const msg: RunnerEventMessage = {
       type: "event",
-      seq: nextSeq,
+      seq: this.state.lastSeq + this.pending.length + 1,
       ts: new Date().toISOString(),
       event,
     };
     const line = `${JSON.stringify(msg)}\n`;
-    const fd = openSync(this.file, "a");
+    return { msg, line, bytes: Buffer.byteLength(line) };
+  }
+
+  private write(batch: PendingEntry[]): void {
+    this.ensureWritable();
+    const startedAt = performance.now();
     try {
-      if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
-        this.disable();
-        throw new Error("Journal is disabled or lock lost");
-      }
-      const prevSize = fstatSync(fd).size;
-      try {
-        writeSync(fd, line);
-        fsyncSync(fd);
-      } catch (writeErr) {
-        try {
-          ftruncateSync(fd, prevSize);
-          fsyncSync(fd);
-        } catch {}
-        throw writeErr;
-      }
-      if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
-        try {
-          ftruncateSync(fd, prevSize);
-          fsyncSync(fd);
-        } catch {}
-        this.disable();
-        throw new Error("Journal is disabled or lock lost");
-      }
-      this.state.lastSeq = nextSeq;
-      const bytes = Buffer.byteLength(line);
+      appendFileSync(this.file, batch.map((entry) => entry.line).join(""));
+    } catch (error) {
+      this.appendError = error instanceof Error ? error : new Error(String(error));
+      this.opts.onAppendError?.(this.appendError);
+      throw this.appendError;
+    }
+    this.appendCount += 1;
+    this.appendMaxMs = Math.max(this.appendMaxMs, performance.now() - startedAt);
+    for (const { msg, bytes } of batch) {
       this.entries.push({ msg, bytes });
       this.fileBytes += bytes;
-      return msg;
-    } finally {
-      closeSync(fd);
+      this.state.lastSeq = msg.seq;
     }
+    this.queuedBytesPeak = Math.max(this.queuedBytesPeak, this.queuedBytes);
+    for (const { msg } of batch) this.opts.onAppend?.(msg);
   }
 
   /** Acknowledge everything with `seq <= seq` (cumulative ack). */
@@ -183,6 +248,7 @@ export class Journal {
       this.disable();
       return;
     }
+    this.flushDeltas();
     this.persist(true);
   }
 
@@ -192,6 +258,12 @@ export class Journal {
       clearTimeout(this.persistTimer);
       this.persistTimer = undefined;
     }
+    if (this.flushTimer) {
+      clearImmediate(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    this.pending = [];
+    this.pendingBytes = 0;
   }
 
   cancelScheduled(): void {
@@ -231,6 +303,7 @@ export class Journal {
         if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
           this.disable();
         }
+        // Only the acked position is late on disk; the next ack or `close` tries again.
         this.opts.onPersistError?.(err);
       }
     }, this.persistMs);
@@ -244,6 +317,7 @@ export class Journal {
   private persist(all: boolean): void {
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = undefined;
+    if (this.appendError) throw this.appendError;
     if (this.disabled) return;
     if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
       this.disable();

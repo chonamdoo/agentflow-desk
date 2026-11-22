@@ -29,6 +29,7 @@ export const RunnerConnectionStatus = z.object({
   version: z.string().nullable(),
   providers: z.array(ProviderInfo),
   lastError: z.string().nullable(),
+  responsive: z.boolean().optional(),
 });
 export type RunnerConnectionStatus = z.infer<typeof RunnerConnectionStatus>;
 
@@ -85,6 +86,13 @@ export const SessionSnapshot = z.object({
    * (load them with `before`). Always 0 for the whole session.
    */
   earlierTurns: z.int().nonnegative().default(0),
+  focused: z
+    .object({
+      threads: z.array(Thread),
+      turns: z.array(Turn),
+      items: z.array(ItemRecord),
+    })
+    .optional(),
 });
 export type SessionSnapshot = z.infer<typeof SessionSnapshot>;
 

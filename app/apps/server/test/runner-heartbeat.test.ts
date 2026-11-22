@@ -119,6 +119,7 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       await client.start();
       await vi.waitUntil(() => pingsReceived.length >= 2, { timeout: 3_000, interval: 20 });
       expect(client.isUnresponsive()).toBe(false);
+      expect(client.status.responsive).toBe(true);
       expect(client.status.lastError).toBeNull();
     } finally {
       await client.stop();
@@ -137,14 +138,24 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       await client.start();
       await vi.waitUntil(() => pingsReceived.length >= 1, { timeout: 3_000, interval: 20 });
       expect(client.isUnresponsive()).toBe(false);
+      expect(client.status.responsive).toBe(true);
 
       autoPong = false;
       await vi.waitUntil(() => client.isUnresponsive() === true, { timeout: 3_000, interval: 20 });
-      expect(client.status.lastError).toBe("Runner is unresponsive to heartbeat");
+      expect(client.status.responsive).toBe(false);
+      expect(client.status.lastError).toBeNull();
+      expect(changes).toEqual([true]);
+
+      const stalePong: RunnerToServerMessage = { type: "pong", id: pingsReceived[0] ?? "" };
+      activeSocket?.send(JSON.stringify(stalePong));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(client.isUnresponsive()).toBe(true);
+      expect(client.status.responsive).toBe(false);
       expect(changes).toEqual([true]);
 
       autoPong = true;
       await vi.waitUntil(() => client.isUnresponsive() === false, { timeout: 3_000, interval: 20 });
+      expect(client.status.responsive).toBe(true);
       expect(client.status.lastError).toBeNull();
       expect(changes).toEqual([true, false]);
     } finally {
@@ -162,12 +173,11 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       await client.start();
       autoPong = false;
       await vi.waitUntil(
-        () => (client as unknown as { activePingId?: unknown }).activePingId !== undefined,
+        () => (client as unknown as { heartbeatId?: unknown }).heartbeatId !== undefined,
         { timeout: 3_000, interval: 20 },
       );
-      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeDefined();
-      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeDefined();
-      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeDefined();
+      expect((client as unknown as { heartbeatTimer?: unknown }).heartbeatTimer).toBeDefined();
+      expect((client as unknown as { heartbeatId?: unknown }).heartbeatId).toBeDefined();
 
       const pingsBefore = pingsReceived.length;
       const inFlight = client.request({ name: "runner.shutdown" }, 5_000).catch((err) => err);
@@ -178,9 +188,9 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
         interval: 20,
       });
       expect(client.status.state).toBe("disconnected");
-      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeUndefined();
-      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeUndefined();
-      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeUndefined();
+      expect(client.status.responsive).toBeUndefined();
+      expect((client as unknown as { heartbeatTimer?: unknown }).heartbeatTimer).toBeUndefined();
+      expect((client as unknown as { heartbeatId?: unknown }).heartbeatId).toBeUndefined();
       const err = await inFlight;
       expect(err).toBeInstanceOf(Error);
       expect(pingsReceived.length).toBe(pingsBefore);
@@ -206,6 +216,7 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       activeSocket?.terminate();
       await vi.waitUntil(() => client.isUnresponsive() === false, { timeout: 3_000, interval: 20 });
       expect(client.status.state).toBe("disconnected");
+      expect(client.status.responsive).toBeUndefined();
       expect(client.status.lastError).not.toBe("Runner is unresponsive to heartbeat");
       expect(changes).toEqual([true, false]);
     } finally {
@@ -228,17 +239,16 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       const pingsBefore = pingsReceived.length;
       expect(pingsBefore).toBeGreaterThanOrEqual(1);
       expect(client.isUnresponsive()).toBe(false);
-      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeDefined();
-      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeDefined();
-      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeDefined();
+      expect((client as unknown as { heartbeatTimer?: unknown }).heartbeatTimer).toBeDefined();
+      expect((client as unknown as { heartbeatId?: unknown }).heartbeatId).toBeDefined();
       const inFlight = client.request({ name: "runner.shutdown" }, 5_000).catch((err) => err);
       await client.stop();
       expect(client.isUnresponsive()).toBe(false);
       expect(client.status.state).toBe("disconnected");
+      expect(client.status.responsive).toBeUndefined();
       expect(client.status.lastError).toBeNull();
-      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeUndefined();
-      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeUndefined();
-      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeUndefined();
+      expect((client as unknown as { heartbeatTimer?: unknown }).heartbeatTimer).toBeUndefined();
+      expect((client as unknown as { heartbeatId?: unknown }).heartbeatId).toBeUndefined();
       const err = await inFlight;
       expect(err).toBeInstanceOf(Error);
       const origProviders = client.status.providers;

@@ -2,6 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import {
   CODEDEN_VERSION,
   RUNNER_PROTOCOL_VERSION,
@@ -124,6 +125,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   let app: Hono;
   let server: ReturnType<typeof serve> | undefined;
   let token: string | undefined;
+  let diagnostics: ReturnType<typeof setInterval> | undefined;
+  let loopDelay: ReturnType<typeof monitorEventLoopDelay> | undefined;
 
   try {
     server = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {
@@ -154,6 +157,10 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     }
 
     let superseded = false;
+    let attached: ServerConnection | undefined;
+    let stopped = false;
+    let closing: Promise<void> | undefined;
+    const finish = () => void close().then(() => opts.onShutdown?.());
     token = randomBytes(32).toString("hex");
     const startedAt = new Date().toISOString();
     const lock: RunnerLock = {
@@ -178,6 +185,29 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         if (superseded) return false;
         const current = readLock(lockFile);
         return Boolean(current && current.token === token && current.pid === process.pid);
+      },
+      onAppend: (message) => {
+        if (!superseded && !stopped) attached?.deliver(message);
+      },
+      onAppendError: (error) => {
+        if (superseded || stopped) return;
+        stopped = true;
+        log(`journal: append failed, stopping runner for recovery: ${error.message}`);
+        setImmediate(finish);
+      },
+      onPersistError: (error) => {
+        if (superseded || stopped) return;
+        if (readLock(lockFile)?.token !== token) {
+          superseded = true;
+          journal.disable();
+          stopped = true;
+          setImmediate(finish);
+          return;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        log(`journal: persist failed, stopping runner for recovery: ${message}`);
+        stopped = true;
+        setImmediate(finish);
       },
     });
     // Claude Code support is installed on demand into `<home>/deps` in the published package.
@@ -214,22 +244,19 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     }
 
     const connections = new Set<ServerConnection>();
-    let attached: ServerConnection | undefined;
     let draining = false;
     let drainExit: Promise<void> | undefined;
-    let closing: Promise<void> | undefined;
     let mcpUpstream: McpUpstream | undefined = opts.mcpUpstreamUrl
       ? new HttpMcpUpstream(opts.mcpUpstreamUrl)
       : undefined;
     // MCP over the server connection, for a runner that can't reach the server's loopback (§11).
     const mcpLink = new LinkMcpUpstream({ channel: () => attached });
 
-    let stopped = false;
     const journalEvent = (event: RunnerEvent) => {
       if (stopped || superseded) return; // late callbacks after close (killed processes)
       try {
-        const msg = journal.append(event);
-        attached?.deliver(msg);
+        if (event.kind === "agent" && event.event.type === "item.delta") journal.queueDelta(event);
+        else journal.append(event);
       } catch (error) {
         if (superseded || stopped) return;
         throw error;
@@ -263,7 +290,6 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       new BrowserManager({ stream, log, isAfSession: (id) => host.isAfSession(id) });
     const browser = createBrowserCommandHandlers({ manager: browserManager });
     const files = new WorkspaceFsHost(opts.home);
-    const finish = () => void close().then(() => opts.onShutdown?.());
 
     const core: RunnerCore = {
       home: opts.home,
@@ -346,6 +372,26 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     );
 
     log(`runner ${journal.runnerId} listening on 127.0.0.1:${port}`);
+    loopDelay = monitorEventLoopDelay({ resolution: 20 });
+    loopDelay.enable();
+    diagnostics = setInterval(() => {
+      if (!loopDelay) return;
+      const eventLoopMaxMs = Math.round(loopDelay.max / 1e6);
+      loopDelay.reset();
+      const { appendCount, appendMaxMs, journalQueuedBytes } = journal.takeAppendDiagnostics();
+      const { replayMaxMs = 0, socketQueuedBytes = 0 } = attached?.takeDiagnostics() ?? {};
+      if (
+        appendCount ||
+        replayMaxMs ||
+        journalQueuedBytes ||
+        socketQueuedBytes ||
+        eventLoopMaxMs >= 100
+      ) {
+        log(
+          `runner diagnostics: eventLoopMaxMs=${eventLoopMaxMs} appendCount=${appendCount} appendMaxMs=${appendMaxMs.toFixed(1)} replayMaxMs=${replayMaxMs.toFixed(1)} journalQueuedBytes=${journalQueuedBytes} socketQueuedBytes=${socketQueuedBytes}`,
+        );
+      }
+    }, 60_000).unref();
     // Ask providers for their models now, so pickers are right before the first session.
     // Spawns provider CLIs, so it runs in the background; it never throws.
     void registry.refreshModels();
@@ -370,6 +416,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       closing ??= (async () => {
         // Stop advertising first so a new server spawns a fresh runner instead of reconnecting.
         clearInterval(lockWatch);
+        if (diagnostics) clearInterval(diagnostics);
+        loopDelay?.disable();
         stopProviderUpdates();
         const graceful = (async () => {
           files.closeAll();
@@ -408,12 +456,13 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
             if ("closeAllConnections" in runningServer) runningServer.closeAllConnections();
           });
         }
-        deltas.flush();
-        stopped = true;
         try {
+          deltas.flush();
+          stopped = true;
           if (!superseded) journal.close();
           else journal.disable();
         } catch (error) {
+          stopped = true;
           log(`journal: ${String(error)}`);
         }
         if (!superseded) removeLock();
@@ -425,6 +474,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
 
     return { port, token, lockFile, mcpUrl: `http://127.0.0.1:${port}/mcp`, close, journal };
   } catch (error) {
+    if (diagnostics) clearInterval(diagnostics);
+    loopDelay?.disable();
     releaseLockClaim(lockFile);
     removeOwnLock(lockFile, token);
     wss.close();
