@@ -5,9 +5,8 @@ import json
 import re
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 from pathlib import Path
-
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -51,180 +50,142 @@ def _setup_installed_af(af_bin: Path, tmp_path: Path) -> tuple[Path, Path]:
     return repo, target_af
 
 
+def _run(target: Path, *command: str, expected: int = 0) -> str:
+    res = subprocess.run(
+        command, cwd=target, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=900, check=False,
+    )
+    assert res.returncode == expected, f"{command} exited {res.returncode}\n{res.stdout}"
+    return res.stdout
+
+
+def _make_fixture(tmp_path: Path, name: str, unit_file: str, e2e_file: str) -> Path:
+    source = REPO_ROOT / "tests" / "fixtures" / "profiles" / name
+    make_sh = str(source / "make.sh")
+    target = tmp_path / name
+    target.mkdir()
+    stray = target / "\n"
+    stray.write_text("keep", encoding="utf-8")
+    _run(tmp_path, make_sh, str(target), expected=1)
+    assert list(target.iterdir()) == [stray]
+    assert stray.read_text(encoding="utf-8") == "keep"
+    stray.unlink()
+
+    _run(tmp_path, make_sh, str(target))
+    assert _run(target, "git", "rev-list", "--all", "--count").strip() == "3"
+    commits = _run(target, "git", "log", "--reverse", "--format=%H %s").splitlines()
+    assert [row.split()[1] for row in commits] == ["good", "broken", "e2e-only"]
+    tags = _run(target, "git", "tag", "--list", "--format=%(objectname) %(refname:short)")
+    assert set(tags.splitlines()) == set(commits)
+    assert _run(target, "git", "status", "--porcelain", "--ignored") == ""
+    assert _run(target, "git", "diff", "--name-only", "good", "broken").strip() == unit_file
+    assert _run(target, "git", "diff", "--name-only", "good", "e2e-only").strip() == e2e_file
+
+    _run(tmp_path, make_sh, str(target), expected=1)
+    assert _run(target, "git", "log", "--reverse", "--format=%H %s").splitlines() == commits
+    assert _run(target, "git", "tag", "--list", "--format=%(objectname) %(refname:short)") == tags
+    assert _run(target, "git", "status", "--porcelain", "--ignored") == ""
+    return target
+
+
+def _checkout(target: Path, tag: str) -> None:
+    _run(target, "git", "checkout", "--quiet", "--detach", tag)
+
+
+def _gradle_cases(
+    target: Path,
+    task: str,
+    expected: int = 0,
+    report_task: str | None = None,
+    subproject: str | None = None,
+) -> dict[str, ET.Element | None]:
+    output = _run(target, "./gradlew", task, "--console=plain", expected=expected)
+    base = target / subproject if subproject else target
+    results = base / "build" / "test-results" / (report_task or task)
+    cases = [
+        case
+        for report in results.glob("TEST-*.xml")
+        for case in ET.parse(report).getroot().findall("testcase")
+    ]
+    assert cases, output
+    assert all(case.find("skipped") is None for case in cases), output
+    return {
+        f"{case.attrib['classname']}.{case.attrib['name']}": case.find("failure")
+        for case in cases
+    }
+
+
 def test_web_makes_three_commits(tmp_path: Path) -> None:
-    make_sh = REPO_ROOT / "tests" / "fixtures" / "profiles" / "web" / "make.sh"
-    target = tmp_path / "web_repo"
-    res = subprocess.run([str(make_sh), str(target)], capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
+    target = _make_fixture(tmp_path, "web", "src/App.tsx", "src/App.tsx")
+    _checkout(target, "good")
+    _run(target, "npm", "ci", "--ignore-scripts")
 
-    assert (target / ".git").is_dir()
-    log_res = subprocess.run(
-        ["git", "log", "--format=%s"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    commits = log_res.stdout.strip().splitlines()
-    assert commits == ["e2e-only", "broken", "good"]
+    for tag in ("good", "broken", "e2e-only"):
+        _checkout(target, tag)
+        unit = _run(target, "npm", "test", expected=int(tag == "broken"))
+        assert "src/App.test.tsx" in unit
+        if tag == "broken":
+            assert "Unable to find an element with the text: New Item" in unit
 
-    tag_res = subprocess.run(
-        ["git", "tag", "-l"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    tags = set(tag_res.stdout.strip().splitlines())
-    assert {"good", "broken", "e2e-only"}.issubset(tags)
-
-    subprocess.run(["git", "checkout", "-q", "good"], cwd=target, check=True)
-    assert (target / "package.json").is_file()
-    assert (target / "playwright.config.ts").is_file()
-    assert (target / "src" / "App.tsx").is_file()
-    assert (target / "src" / "App.test.tsx").is_file()
-    assert (target / "e2e" / "app.spec.ts").is_file()
-
-    subprocess.run(["git", "checkout", "-q", "broken"], cwd=target, check=True)
-    broken_content = (target / "src" / "App.tsx").read_text(encoding="utf-8")
-    assert "setItems([])" in broken_content
-
-    subprocess.run(["git", "checkout", "-q", "e2e-only"], cwd=target, check=True)
-    e2e_only_content = (target / "src" / "App.tsx").read_text(encoding="utf-8")
-    assert 'display: "none"' in e2e_only_content
+        e2e = _run(target, "npx", "playwright", "test", "--reporter=list", expected=int(tag != "good"))
+        assert "adds item via user flow" in e2e
+        if tag == "broken":
+            assert "Playwright Item" in e2e and "toBeVisible" in e2e
+        elif tag == "e2e-only":
+            assert "Add Item" in e2e and "toBeVisible" in e2e
+        else:
+            assert "1 passed" in e2e
 
 
 def test_backend_makes_three_commits(tmp_path: Path) -> None:
-    make_sh = REPO_ROOT / "tests" / "fixtures" / "profiles" / "backend" / "make.sh"
-    target = tmp_path / "backend_repo"
-    res = subprocess.run([str(make_sh), str(target)], capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
+    source = "src/main/java/com/example/backend"
+    target = _make_fixture(tmp_path, "backend", f"{source}/ItemService.java", f"{source}/ItemController.java")
+    unit_test = "com.example.backend.ItemServiceTest.testGetAllItemsReturnsItems()"
+    e2e_test = "com.example.backend.ItemE2ETest.testGetAndPostItems()"
 
-    assert (target / ".git").is_dir()
-    log_res = subprocess.run(
-        ["git", "log", "--format=%s"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    commits = log_res.stdout.strip().splitlines()
-    assert commits == ["e2e-only", "broken", "good"]
+    _checkout(target, "good")
+    assert _gradle_cases(target, "test") == {unit_test: None}
+    assert _gradle_cases(target, "e2eTest") == {e2e_test: None}
 
-    tag_res = subprocess.run(
-        ["git", "tag", "-l"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    tags = set(tag_res.stdout.strip().splitlines())
-    assert {"good", "broken", "e2e-only"}.issubset(tags)
+    _checkout(target, "broken")
+    unit_failure = _gradle_cases(target, "test", expected=1)[unit_test]
+    assert unit_failure is not None
+    assert unit_failure.attrib["type"] == "org.opentest4j.AssertionFailedError"
+    assert "expected: not <null>" in unit_failure.attrib["message"]
 
-    subprocess.run(["git", "checkout", "-q", "good"], cwd=target, check=True)
-    assert (target / "build.gradle").is_file()
-    assert (target / "settings.gradle").is_file()
-    assert (target / "gradlew").is_file()
-    assert (target / "src" / "main" / "java" / "com" / "example" / "backend" / "ItemService.java").is_file()
-    assert (target / "src" / "test" / "java" / "com" / "example" / "backend" / "ItemServiceTest.java").is_file()
-    assert (target / "src" / "e2eTest" / "java" / "com" / "example" / "backend" / "ItemE2ETest.java").is_file()
-
-    subprocess.run(["git", "checkout", "-q", "broken"], cwd=target, check=True)
-    broken_content = (target / "src" / "main" / "java" / "com" / "example" / "backend" / "ItemService.java").read_text(encoding="utf-8")
-    assert "return null;" in broken_content
-
-    subprocess.run(["git", "checkout", "-q", "e2e-only"], cwd=target, check=True)
-    e2e_only_content = (target / "src" / "main" / "java" / "com" / "example" / "backend" / "ItemController.java").read_text(encoding="utf-8")
-    assert "/other-items" in e2e_only_content
+    _checkout(target, "e2e-only")
+    assert _gradle_cases(target, "test") == {unit_test: None}
+    e2e_failure = _gradle_cases(target, "e2eTest", expected=1)[e2e_test]
+    assert e2e_failure is not None and "404 NOT_FOUND" in e2e_failure.attrib["message"]
 
 
 def test_android_makes_three_commits(tmp_path: Path) -> None:
-    make_sh = REPO_ROOT / "tests" / "fixtures" / "profiles" / "android" / "make.sh"
-    target = tmp_path / "android_repo"
-    res = subprocess.run([str(make_sh), str(target)], capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
-
-    assert (target / ".git").is_dir()
-    log_res = subprocess.run(
-        ["git", "log", "--format=%s"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    commits = log_res.stdout.strip().splitlines()
-    assert commits == ["e2e-only", "broken", "good"]
-
-    tag_res = subprocess.run(
-        ["git", "tag", "-l"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    tags = set(tag_res.stdout.strip().splitlines())
-    assert {"good", "broken", "e2e-only"}.issubset(tags)
-
-    subprocess.run(["git", "checkout", "-q", "good"], cwd=target, check=True)
-    assert (target / "build.gradle").is_file()
-    assert (target / "settings.gradle").is_file()
-    assert (target / "gradlew").is_file()
-    assert (target / "src" / "main" / "AndroidManifest.xml").is_file()
-    assert (target / "src" / "main" / "java" / "com" / "example" / "android" / "MainActivity.kt").is_file()
-    assert (target / "src" / "test" / "java" / "com" / "example" / "android" / "ItemUnitTest.kt").is_file()
-    assert (target / "src" / "screenTest" / "java" / "com" / "example" / "android" / "MainActivityTest.kt").is_file()
-
-    subprocess.run(["git", "checkout", "-q", "broken"], cwd=target, check=True)
-    broken_content = (target / "src" / "main" / "java" / "com" / "example" / "android" / "MainActivity.kt").read_text(encoding="utf-8")
-    assert "return -1" in broken_content
-
-    subprocess.run(["git", "checkout", "-q", "e2e-only"], cwd=target, check=True)
-    e2e_only_content = (target / "src" / "main" / "java" / "com" / "example" / "android" / "MainActivity.kt").read_text(encoding="utf-8")
-    assert "button.setOnClickListener" not in e2e_only_content
+    source = "src/main/java/com/example/android"
+    target = _make_fixture(tmp_path, "android", f"{source}/Counter.kt", f"{source}/MainActivity.kt")
+    _checkout(target, "broken")
+    unit_test = "com.example.android.ItemUnitTest.testCalculateCount"
+    failure = _gradle_cases(target, "testDebugUnitTest", expected=1)[unit_test]
+    assert failure is not None and "expected:<5> but was:<-1>" in failure.attrib["message"]
 
 
 def test_rn_makes_three_commits(tmp_path: Path) -> None:
-    make_sh = REPO_ROOT / "tests" / "fixtures" / "profiles" / "rn" / "make.sh"
-    target = tmp_path / "rn_repo"
-    res = subprocess.run([str(make_sh), str(target)], capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
+    target = _make_fixture(tmp_path, "rn", "src/Counter.ts", "src/App.tsx")
+    _checkout(target, "good")
+    _run(target, "npm", "ci", "--ignore-scripts")
 
-    assert (target / ".git").is_dir()
-    log_res = subprocess.run(
-        ["git", "log", "--format=%s"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    commits = log_res.stdout.strip().splitlines()
-    assert commits == ["e2e-only", "broken", "good"]
+    for tag in ("good", "broken", "e2e-only"):
+        _checkout(target, tag)
+        unit = _run(target, "npm", "test", "--", "--runInBand", expected=int(tag == "broken"))
+        assert "Counter.test.ts" in unit and "AppScreen.test.tsx" not in unit
+        if tag == "broken":
+            assert "Received: -999" in unit
 
-    tag_res = subprocess.run(
-        ["git", "tag", "-l"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    tags = set(tag_res.stdout.strip().splitlines())
-    assert {"good", "broken", "e2e-only"}.issubset(tags)
-
-    subprocess.run(["git", "checkout", "-q", "good"], cwd=target, check=True)
-    assert (target / "package.json").is_file()
-    assert (target / "jest.config.js").is_file()
-    assert (target / "src" / "Counter.ts").is_file()
-    assert (target / "src" / "App.tsx").is_file()
-    assert (target / "src" / "__tests__" / "Counter.test.ts").is_file()
-    assert (target / "src" / "screens" / "__tests__" / "AppScreen.test.tsx").is_file()
-
-    subprocess.run(["git", "checkout", "-q", "broken"], cwd=target, check=True)
-    broken_content = (target / "src" / "Counter.ts").read_text(encoding="utf-8")
-    assert "return count" in broken_content
-
-    subprocess.run(["git", "checkout", "-q", "e2e-only"], cwd=target, check=True)
-    e2e_only_content = (target / "src" / "App.tsx").read_text(encoding="utf-8")
-    assert "onPress={handlePress}" not in e2e_only_content
+        screen = _run(target, "npm", "run", "test:screens", "--", "--runInBand", expected=int(tag != "good"))
+        assert "AppScreen.test.tsx" in screen
+        if tag != "good":
+            assert "pressing increment button updates count text" in screen
+            count = -999 if tag == "broken" else 0
+            assert re.search(rf"(?m)^ *\+ +{count},$", screen), screen
 
 
 def test_fixture_profiles_pass_decl_check(af_bin: Path, tmp_path: Path) -> None:
@@ -242,11 +203,12 @@ def test_fixture_profiles_pass_decl_check(af_bin: Path, tmp_path: Path) -> None:
         original_path = REPO_ROOT / "assets" / "profiles" / f"{pid}.yaml"
         content = original_path.read_text(encoding="utf-8")
 
-        assert "#  - id: e2e" in content
-
-        uncommented = re.sub(r"(?m)^#  (- id: e2e)", r"  \1", content)
-        uncommented = re.sub(r"(?m)^#  (  command:.*)", r"  \1", uncommented)
-        uncommented = re.sub(r"(?m)^#  (  timeout_s:.*)", r"  \1", uncommented)
+        block = re.compile(r"(?m)^#  - id: e2e\n(?:^#    [^\n]+\n)+")
+        uncommented, count = block.subn(
+            lambda match: re.sub(r"(?m)^#", "", match.group()),
+            content,
+        )
+        assert count == 1
 
         profile_copy = tmp_path / f"{pid}.yaml"
         profile_copy.write_text(uncommented, encoding="utf-8")
@@ -270,52 +232,36 @@ def test_fixture_profiles_pass_decl_check(af_bin: Path, tmp_path: Path) -> None:
         assert e2e_gate is not None
         assert e2e_gate["id"] == "e2e"
         assert e2e_gate["timeout_s"] == 900
+        assert e2e_gate["mode"] == "observe"
         assert e2e_gate["command"] == expected_cmd
 
 
 def test_android_required_gate_excludes_screen_tests(tmp_path: Path) -> None:
-    make_sh = REPO_ROOT / "tests" / "fixtures" / "profiles" / "android" / "make.sh"
-    target = tmp_path / "android_repo"
-    res = subprocess.run([str(make_sh), str(target)], capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
+    source = "src/main/java/com/example/android"
+    target = _make_fixture(tmp_path, "android", f"{source}/Counter.kt", f"{source}/MainActivity.kt")
+    unit_test = "com.example.android.ItemUnitTest.testCalculateCount"
+    screen_test = "com.example.android.MainActivityTest.testButtonClickUpdatesText"
 
-    dry_run = subprocess.run(
-        ["./gradlew", "test", "--dry-run"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-    )
-    assert dry_run.returncode == 0, dry_run.stderr
-    assert "ScreenTest" not in dry_run.stdout
-    assert "screenTest" not in dry_run.stdout
+    _checkout(target, "good")
+    assert _gradle_cases(target, "test", report_task="testDebugUnitTest") == {unit_test: None}
+    assert _gradle_cases(target, "screenTest", report_task="testDebugUnitTest", subproject="screen") == {screen_test: None}
 
-    test_run = subprocess.run(
-        ["./gradlew", "test"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-    )
-    assert test_run.returncode == 0, test_run.stderr
-    report_file = target / "build" / "reports" / "tests" / "test" / "index.html"
-    assert report_file.is_file()
-    report_content = report_file.read_text(encoding="utf-8")
-    assert "ScreenTest" not in report_content
-    assert "screenTest" not in report_content
+    _checkout(target, "e2e-only")
+    for task in ("test", "testDebugUnitTest"):
+        dry_run = _run(target, "./gradlew", task, "--dry-run", "--console=plain")
+        assert ":testDebugUnitTest " in dry_run
+        assert "screentest" not in dry_run.lower()
+        assert ":screen:" not in dry_run
 
-    subprocess.run(["git", "checkout", "-q", "e2e-only"], cwd=target, check=True)
+    assert _gradle_cases(target, "test", report_task="testDebugUnitTest") == {unit_test: None}
+    assert _gradle_cases(target, "testDebugUnitTest") == {unit_test: None}
+    reports_dir = target / "build" / "reports" / "tests"
+    assert (reports_dir / "testDebugUnitTest" / "index.html").is_file()
+    for report in reports_dir.glob("*UnitTest/index.html"):
+        content = report.read_text(encoding="utf-8")
+        assert "MainActivityTest" not in content and "ScreenTest" not in content
 
-    e2e_test_run = subprocess.run(
-        ["./gradlew", "test"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-    )
-    assert e2e_test_run.returncode == 0, e2e_test_run.stderr
-
-    e2e_screen_run = subprocess.run(
-        ["./gradlew", "screenTest"],
-        cwd=target,
-        capture_output=True,
-        text=True,
-    )
-    assert e2e_screen_run.returncode != 0
+    failure = _gradle_cases(target, "screenTest", expected=1, report_task="testDebugUnitTest", subproject="screen")[screen_test]
+    assert failure is not None
+    assert failure.attrib["type"] == "org.junit.ComparisonFailure"
+    assert "expected:<Count: [1]> but was:<Count: [0]>" in failure.attrib["message"]
