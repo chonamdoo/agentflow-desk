@@ -1,8 +1,9 @@
 import type { RunnerConnectionStatus, Snapshot, UiServerMessage } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
+import { RealtimeSocket } from "@/lib/api/realtime-socket";
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
@@ -61,17 +62,8 @@ describe("realtime runner status", () => {
     expect(useConnectionStore.getState().runner).toEqual(runner);
   });
 
-  it("applies live inbox updates for PR outage entry, recovery, and run replacement while preserving resolved items", async () => {
-    const { snapshot, client, push } = await liveClient();
-    const resolvedItem = snapshot.inbox.find((item) => item.status !== "open");
-    const openItems = snapshot.inbox.filter((item) => item.status === "open");
-    const queryClient = new QueryClient();
-    stop = startRealtime(client, queryClient);
-    await expect
-      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
-      .toBe(snapshot.seq);
-
-    const outageItem = {
+  function outageItem(generatedAt: string) {
+    return {
       id: "af:p-storefront:c1:run-1:pr_unreachable",
       kind: "run_failed" as const,
       status: "open" as const,
@@ -88,24 +80,120 @@ describe("realtime runner status", () => {
       pr: null,
       automationRunId: null,
       attempts: 4,
-      createdAt: snapshot.generatedAt,
-      updatedAt: snapshot.generatedAt,
+      createdAt: generatedAt,
+      updatedAt: generatedAt,
       resolvedAt: null,
       resolution: { af: { project: "p-storefront", cardKey: "c1", run: "run-1" } },
     };
+  }
 
-    push({ type: "inbox", items: [...openItems, outageItem] });
+  it("applies live inbox updates for PR outage entry, recovery, and run replacement while preserving resolved items", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const resolvedItem = snapshot.inbox.find((item) => item.status !== "open");
+    const openItems = snapshot.inbox.filter((item) => item.status === "open");
+    const queryClient = new QueryClient();
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    const alert = outageItem(snapshot.generatedAt);
+    push({ type: "inbox", items: [...openItems, alert] });
     const afterEntry = queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox ?? [];
-    expect(afterEntry.some((item) => item.id === outageItem.id)).toBe(true);
+    expect(afterEntry.some((item) => item.id === alert.id)).toBe(true);
     if (resolvedItem) {
       expect(afterEntry.some((item) => item.id === resolvedItem.id)).toBe(true);
     }
 
     push({ type: "inbox", items: openItems });
     const afterRecovery = queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox ?? [];
-    expect(afterRecovery.some((item) => item.id === outageItem.id)).toBe(false);
+    expect(afterRecovery.some((item) => item.id === alert.id)).toBe(false);
     if (resolvedItem) {
       expect(afterRecovery.some((item) => item.id === resolvedItem.id)).toBe(true);
+    }
+  });
+
+  it("keeps a live PR recovery through a late resync snapshot on the same socket", async () => {
+    const sockets: MockWebSocket[] = [];
+    class MockWebSocket {
+      static readonly OPEN = 1;
+      readyState = 0;
+      onopen?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      readonly send = vi.fn<(message: string) => void>();
+
+      constructor() {
+        sockets.push(this);
+      }
+
+      open() {
+        this.readyState = MockWebSocket.OPEN;
+        this.onopen?.();
+      }
+
+      receive(message: UiServerMessage) {
+        this.onmessage?.({ data: JSON.stringify(message) });
+      }
+
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    const snapshot = await createMockClient().getSnapshot();
+    const alert = outageItem(snapshot.generatedAt);
+    const resolved = snapshot.inbox.filter((item) => item.status !== "open");
+    const initial = { ...snapshot, inbox: [alert, ...resolved] };
+    const nextSeq = snapshot.seq + 1;
+    const request = Promise.withResolvers<Snapshot>();
+    const getSnapshot = vi
+      .fn<CodeDenClient["getSnapshot"]>()
+      .mockResolvedValueOnce(initial)
+      .mockReturnValueOnce(request.promise);
+    const socket = new RealtimeSocket("ws://localhost/ws");
+    const client: CodeDenClient = {
+      ...createMockClient(),
+      getSnapshot,
+      subscribe: socket.subscribe.bind(socket),
+      onConnectionChange: socket.onState.bind(socket),
+    };
+    const queryClient = new QueryClient();
+    const alertCount = () =>
+      queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox.filter((item) => item.id === alert.id)
+        .length;
+    const counts: Array<number | undefined> = [];
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const offCache = queryClient.getQueryCache().subscribe(() => counts.push(alertCount()));
+    const unwatch = socket.watch("session-1", snapshot.seq, () => {});
+    stop = startRealtime(client, queryClient);
+
+    try {
+      await expect.poll(alertCount).toBe(1);
+      const ws = sockets[0];
+      if (!ws) throw new Error("Expected an active WebSocket");
+      ws.open();
+      ws.receive({ type: "resync", reason: "gap", seq: nextSeq });
+      await expect.poll(() => getSnapshot.mock.calls.length).toBe(2);
+
+      ws.receive({ type: "inbox", items: [] });
+      expect(alertCount()).toBe(0);
+      counts.length = 0;
+      request.resolve({ ...initial, seq: nextSeq });
+
+      await expect.poll(() => useConnectionStore.getState().seq).toBe(nextSeq);
+      expect(alertCount()).toBe(0);
+      expect(counts).not.toContain(1);
+      expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox).toEqual(resolved);
+      expect(ws.send).toHaveBeenCalledWith(
+        JSON.stringify({ type: "subscribe", fromSeq: nextSeq, agentEvents: false }),
+      );
+      expect(sockets).toEqual([ws]);
+      expect(ws.readyState).toBe(MockWebSocket.OPEN);
+    } finally {
+      stop?.();
+      unwatch();
+      offCache();
+      vi.unstubAllGlobals();
     }
   });
 });

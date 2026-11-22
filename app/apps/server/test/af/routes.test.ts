@@ -1,10 +1,14 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { UiServerMessage } from "@codeden/contracts";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
+import { AfPrObserver } from "../../src/af/pr-observer";
+import { ProjectionDb } from "../../src/af/projection-db";
 import {
   AF_ROUTES,
   type AfCall,
@@ -16,6 +20,8 @@ import {
   type ProjectionReader,
 } from "../../src/af/routes-table";
 import { type AfRouteDeps, afRoutes } from "../../src/routes/af";
+import { startServer } from "../../src/server";
+import { TestWsClient } from "../support/ws-client";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SERVER_SRC_DIR = join(TEST_DIR, "../../src");
@@ -1242,6 +1248,116 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(unhandled).toHaveLength(0);
     } finally {
       process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("delivers C18 merge results over loopback TCP and clears the live WebSocket inbox", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "af-c18-tcp-"));
+    const token = "s".repeat(64);
+    const project = "proj-c18";
+    const run = "run-1";
+    const expectSha = "head-sha-abc";
+    const alertId = `af:${project}:feature:${run}:pr_unreachable`;
+    const projectionDb = ProjectionDb.forHome(dir);
+    function publishBoard(merged: boolean) {
+      projectionDb.applySnapshot({
+        schema: "af-board/1",
+        projects: [
+          {
+            id: project,
+            path: dir,
+            board: {
+              runs: [],
+              cards: [
+                {
+                  key: "feature",
+                  title: "Feature",
+                  origin: "card:feature",
+                  host: null,
+                  provider: null,
+                  request_id: null,
+                  run,
+                  card_state: merged ? "MERGED" : "PR_OPEN",
+                },
+              ],
+              prs: [
+                { run, sha: expectSha, url: "https://github.com/acme/widgets/pull/42", merged },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    const calls: AfCall[] = [];
+    const result = { code: 0, stdout: '{"merged":true}\n', stderr: "", timedOut: false };
+    const invoker: AfInvokeFn = async (call) => {
+      calls.push(call);
+      publishBoard(true);
+      return result;
+    };
+    let now = 1_700_000_000_000;
+    const beforeOutage = now;
+    const prObserver = new AfPrObserver(
+      { invoker, db: projectionDb, fetch: async () => new Response(null, { status: 503 }) },
+      { now: () => now },
+    );
+    let server: Awaited<ReturnType<typeof startServer>> | undefined;
+    let ws: TestWsClient | undefined;
+    try {
+      publishBoard(false);
+      server = await startServer({
+        dataDir: dir,
+        port: 0,
+        token,
+        runner: false,
+        secrets: "memory",
+        checkSetupOnStart: false,
+        github: { sync: false },
+        projectionDb,
+        prObserver,
+        invoker,
+      });
+      for (const elapsed of [0, 60_000, 180_000, 420_000, 600_001]) {
+        now = beforeOutage + elapsed;
+        await prObserver.tick();
+      }
+      ws = await TestWsClient.connect(server.url, token);
+      ws.send({ type: "subscribe", fromSeq: server.store.headSeq(), agentEvents: false });
+      const currentInbox = await ws.waitFor((msg) => msg.type === "inbox", 5_000);
+      expect(UiServerMessage.parse(currentInbox)).toMatchObject({
+        type: "inbox",
+        items: [{ id: alertId }],
+      });
+      const res = await fetch(`${server.url}/api/af/merge`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ project, run, expect: expectSha }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(result);
+      expect(calls).toEqual([
+        {
+          argv: ["merge", "--run", run, "--expect", expectSha],
+          cwd: dir,
+          kind: "write",
+          human: true,
+          timeoutMs: 60_000,
+        },
+      ]);
+      expect(
+        UiServerMessage.parse(
+          await ws.waitFor((msg) => msg.type === "inbox" && msg.items.length === 0, 5_000),
+        ),
+      ).toEqual({ type: "inbox", items: [] });
+    } finally {
+      ws?.close();
+      if (server) await server.close();
+      else {
+        await prObserver.stop();
+        projectionDb.close();
+      }
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

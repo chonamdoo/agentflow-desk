@@ -97,6 +97,14 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     return Promise.resolve(new Response(bodyText, { status, statusText, headers: resHeaders }));
   }
 
+  function mergedPrResponse({ headers }: FakeHttpRequest): Response {
+    const etag = '"merged-etag"';
+    if (headers.get("if-none-match") === etag) {
+      return new Response(null, { status: 304, headers: { etag } });
+    }
+    return Response.json({ number: 42, state: "closed", merged: true }, { headers: { etag } });
+  }
+
   const fakeAf = async (call: AfCall): Promise<AfResult> => {
     invokerCalls.push(call);
     return { code: 0, stdout: "", stderr: "", timedOut: false };
@@ -651,7 +659,7 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     let state = observer.getPollState(projectId, "run-1");
     expect(state?.consecutiveFailures).toBe(1);
     expect(state?.firstFailureAt).toBe(simulatedTime);
-    expect(state?.backoffUntil).toBe(simulatedTime + 60_000);
+    expect(state?.githubBackoffUntil).toBe(simulatedTime + 60_000);
     expect(raisedInboxItems).toHaveLength(0);
 
     simulatedTime += 59_999;
@@ -663,7 +671,7 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     expect(httpRequests).toHaveLength(2);
     state = observer.getPollState(projectId, "run-1");
     expect(state?.consecutiveFailures).toBe(2);
-    expect(state?.backoffUntil).toBe(simulatedTime + 120_000);
+    expect(state?.githubBackoffUntil).toBe(simulatedTime + 120_000);
     expect(raisedInboxItems).toHaveLength(0);
 
     simulatedTime += 119_999;
@@ -675,7 +683,7 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     expect(httpRequests).toHaveLength(3);
     state = observer.getPollState(projectId, "run-1");
     expect(state?.consecutiveFailures).toBe(3);
-    expect(state?.backoffUntil).toBe(simulatedTime + 240_000);
+    expect(state?.githubBackoffUntil).toBe(simulatedTime + 240_000);
     expect(raisedInboxItems).toHaveLength(0);
 
     simulatedTime += 239_999;
@@ -687,7 +695,7 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     expect(httpRequests).toHaveLength(4);
     state = observer.getPollState(projectId, "run-1");
     expect(state?.consecutiveFailures).toBe(4);
-    expect(state?.backoffUntil).toBe(simulatedTime + 480_000);
+    expect(state?.githubBackoffUntil).toBe(simulatedTime + 480_000);
     expect(raisedInboxItems).toHaveLength(0);
 
     simulatedTime += 180_000;
@@ -753,7 +761,7 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     { code: 1, timedOut: false },
     { code: 0, timedOut: true },
   ])(
-    "af merge failure ($code, timeout=$timedOut) retries on 304 and keeps the prior ETag until success",
+    "af merge failure ($code, timeout=$timedOut) retries on a 304 for the verified merged ETag",
     async (failure) => {
       commitBoard("PR_OPEN");
       const failingAf = async (call: AfCall): Promise<AfResult> => {
@@ -769,17 +777,15 @@ describe("M2 C18 AfPrObserver & merge route", () => {
       await observer.tick();
 
       simulatedTime += 60_000;
-      httpConfig = {
-        headers: { etag: '"merged"' },
-        body: { number: 42, state: "closed", merged: true },
-      };
+      httpConfig = { handler: mergedPrResponse };
       expect((await observer.tick()).mergedCards).toEqual([]);
       expect(invokerCalls).toHaveLength(1);
       expect(observer.getPollState(projectId, "run-1")).toMatchObject({
         observedMergePending: true,
-        etag: '"open"',
+        etag: '"merged-etag"',
+        mergedEtag: '"merged-etag"',
         consecutiveFailures: 0,
-        backoffUntil: simulatedTime + 60_000,
+        afBackoffUntil: simulatedTime + 60_000,
       });
       expect(observer.getPollState(projectId, "run-1")?.firstFailureAt).toBeUndefined();
 
@@ -788,19 +794,67 @@ describe("M2 C18 AfPrObserver & merge route", () => {
       expect(httpRequests).toHaveLength(2);
       expect(invokerCalls).toHaveLength(1);
       simulatedTime += 1;
-      httpConfig = { status: 304, headers: { etag: '"open"' } };
 
       expect((await observer.tick()).mergedCards).toEqual([`${projectId}:run-1`]);
       expect(invokerCalls).toHaveLength(2);
-      expect(httpRequests[2]?.headers.get("if-none-match")).toBe('"open"');
+      expect(httpRequests[1]?.headers.get("if-none-match")).toBe('"open"');
+      expect(httpRequests[2]?.headers.get("if-none-match")).toBe('"merged-etag"');
       expect(observer.getPollState(projectId, "run-1")).toMatchObject({
-        etag: '"merged"',
+        etag: '"merged-etag"',
         consecutiveFailures: 0,
         observedMergePending: false,
       });
       expect(observer.getPollState(projectId, "run-1")?.firstFailureAt).toBeUndefined();
     },
   );
+
+  it("does not confirm a merge on an open ETag or a 304 after a headerless merged response", async () => {
+    commitBoard("PR_OPEN");
+    const failingAf = async (call: AfCall): Promise<AfResult> => ({
+      ...(await fakeAf(call)),
+      code: 3,
+    });
+    const observer = new AfPrObserver(
+      { invoker: failingAf, db: projDb, fetch: fakeFetch },
+      { now: () => simulatedTime },
+    );
+
+    httpConfig = { headers: { etag: '"open"' } };
+    await observer.tick();
+    httpConfig = {
+      handler: ({ headers }) => {
+        expect(headers.get("if-none-match")).toBe('"open"');
+        return new Response(null, { status: 304, headers: { etag: '"open"' } });
+      },
+    };
+    simulatedTime += 60_000;
+    expect((await observer.tick()).mergedCards).toEqual([]);
+    expect(invokerCalls).toHaveLength(0);
+    expect(observer.getPollState(projectId, "run-1")?.consecutiveFailures).toBe(0);
+
+    httpConfig = { body: { number: 42, state: "closed", merged: true } };
+    simulatedTime += 60_000;
+    await observer.tick();
+    expect(invokerCalls).toHaveLength(1);
+    httpConfig = { status: 304 };
+    simulatedTime += 60_000;
+    expect((await observer.tick()).mergedCards).toEqual([]);
+    expect(httpRequests[3]?.headers.get("if-none-match")).toBeNull();
+    expect(invokerCalls).toHaveLength(1);
+    expect(observer.getPollState(projectId, "run-1")).toMatchObject({
+      observedMergePending: true,
+      mergedEtag: null,
+      consecutiveFailures: 1,
+      lastError: expect.stringContaining("304"),
+    });
+
+    httpConfig = { handler: mergedPrResponse };
+    simulatedTime += 60_000;
+    await observer.tick();
+    expect(httpRequests[4]?.headers.get("if-none-match")).toBeNull();
+    expect(invokerCalls).toHaveLength(2);
+    expect(observer.getPollState(projectId, "run-1")?.consecutiveFailures).toBe(0);
+  });
 
   it("keeps PR unreachable clear across >10m of af merge --observed failures while retrying on 304", async () => {
     commitBoard("PR_OPEN");
@@ -832,43 +886,128 @@ describe("M2 C18 AfPrObserver & merge route", () => {
 
     simulatedTime += 60_000;
     const firstMergeFailureAt = simulatedTime;
-    httpConfig = {
-      headers: { etag: '"merged"' },
-      body: { number: 42, state: "closed", merged: true },
-    };
+    httpConfig = { handler: mergedPrResponse };
     expect((await observer.tick()).mergedCards).toEqual([]);
     expect(invokerCalls).toHaveLength(1);
 
-    httpConfig = { status: 304, headers: { etag: '"open"' } };
     for (const delayMs of [60_000, 120_000, 240_000]) {
       simulatedTime += delayMs;
       expect((await observer.tick()).mergedCards).toEqual([]);
     }
     expect(invokerCalls).toHaveLength(4);
 
-    simulatedTime += 479_999;
+    simulatedTime += 420_000;
     expect(simulatedTime - firstMergeFailureAt).toBeGreaterThan(600_000);
     await observer.tick();
+    expect(httpRequests.at(-1)?.headers.get("if-none-match")).toBe('"merged-etag"');
     expect(invokerCalls).toHaveLength(4);
     expect(getPrUnreachableInboxItems(observer, projDb)).toEqual([]);
     expect(raisedInboxItems).toHaveLength(0);
     expect(inboxChanges).not.toHaveBeenCalled();
     expect(observer.getPollState(projectId, "run-1")).toMatchObject({
       observedMergePending: true,
-      etag: '"open"',
+      etag: '"merged-etag"',
       consecutiveFailures: 0,
     });
     expect(observer.getPollState(projectId, "run-1")?.firstFailureAt).toBeUndefined();
 
-    simulatedTime += 1;
+    simulatedTime += 60_000;
     expect((await observer.tick()).mergedCards).toEqual([`${projectId}:run-1`]);
     expect(invokerCalls).toHaveLength(5);
     expect(observer.getPollState(projectId, "run-1")).toMatchObject({
       observedMergePending: false,
-      etag: '"merged"',
+      etag: '"merged-etag"',
       consecutiveFailures: 0,
     });
     expect(getPrUnreachableInboxItems(observer, projDb)).toEqual([]);
+  });
+
+  it("starts the GitHub outage clock on schedule during a 16 minute af retry backoff", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(simulatedTime);
+    commitBoard("PR_OPEN");
+    const onInboxRaise = vi.fn();
+    const failingAf = async (call: AfCall): Promise<AfResult> => ({
+      ...(await fakeAf(call)),
+      code: 3,
+    });
+    const observer = new AfPrObserver({
+      invoker: failingAf,
+      db: projDb,
+      fetch: fakeFetch,
+      onInboxRaise,
+    });
+
+    httpConfig = { handler: mergedPrResponse };
+    observer.start();
+    try {
+      await observer.tick();
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      expect(invokerCalls).toHaveLength(5);
+      const readsBeforeOutage = httpRequests.length;
+      const lastAfFailureAt = Date.now();
+
+      httpConfig = { status: 503 };
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(httpRequests).toHaveLength(readsBeforeOutage);
+      await vi.advanceTimersByTimeAsync(1);
+      const firstFailureAt = Date.now();
+      expect(firstFailureAt).toBe(lastAfFailureAt + 60_000);
+      expect(httpRequests).toHaveLength(readsBeforeOutage + 1);
+      expect(readsBeforeOutage).toBe(16);
+      expect(observer.getPollState(projectId, "run-1")).toMatchObject({
+        afBackoffUntil: lastAfFailureAt + 16 * 60_000,
+        afConsecutiveFailures: 5,
+        firstFailureAt,
+        lastError: expect.stringContaining("503"),
+      });
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(onInboxRaise).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onInboxRaise).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ title: "PR unreachable: PR Feature Card" }),
+      );
+      expect(getPrUnreachableInboxItems(observer, projDb)).toHaveLength(1);
+      expect(httpRequests).toHaveLength(readsBeforeOutage + 4);
+      expect(invokerCalls).toHaveLength(5);
+    } finally {
+      await observer.stop();
+    }
+  });
+
+  it("continues polling GitHub while an observed merge is in flight at the next poll", async () => {
+    commitBoard("PR_OPEN");
+    httpConfig = { handler: mergedPrResponse };
+    const invoked = Promise.withResolvers<void>();
+    const afResult = Promise.withResolvers<AfResult>();
+    const invoker = vi.fn(() => {
+      invoked.resolve();
+      return afResult.promise;
+    });
+    const observer = new AfPrObserver(
+      { invoker, db: projDb, fetch: fakeFetch },
+      { now: () => simulatedTime },
+    );
+    const firstTick = observer.tick();
+    await invoked.promise;
+
+    try {
+      simulatedTime += 60_000;
+      await observer.tick();
+      expect(httpRequests).toHaveLength(2);
+      expect(invoker).toHaveBeenCalledTimes(1);
+
+      httpConfig = { status: 503 };
+      simulatedTime += 60_000;
+      await observer.tick();
+      expect(httpRequests).toHaveLength(3);
+      expect(observer.getPollState(projectId, "run-1")?.firstFailureAt).toBe(simulatedTime);
+      expect(invoker).toHaveBeenCalledTimes(1);
+    } finally {
+      afResult.resolve({ code: 0, stdout: "", stderr: "", timedOut: true });
+      await firstTick;
+    }
   });
 
   it("clears PR unreachable immediately when GitHub recovers with a merged PR even if af merge fails", async () => {
@@ -901,11 +1040,7 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     expect(inboxChanges).toHaveBeenCalledTimes(1);
 
     simulatedTime = 1_700_000_900_000;
-    httpConfig = {
-      status: 200,
-      headers: { etag: '"merged"' },
-      body: { number: 42, state: "closed", merged: true },
-    };
+    httpConfig = { handler: mergedPrResponse };
     expect((await observer.tick()).mergedCards).toEqual([]);
     expect(invokerCalls).toHaveLength(1);
     expect(getPrUnreachableInboxItems(observer, projDb)).toEqual([]);
@@ -917,10 +1052,10 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     expect(observer.getPollState(projectId, "run-1")?.firstFailureAt).toBeUndefined();
 
     simulatedTime += 60_000;
-    httpConfig = { status: 304, headers: { etag: '"merged"' } };
     expect((await observer.tick()).mergedCards).toEqual([`${projectId}:run-1`]);
     expect(invokerCalls).toHaveLength(2);
-    expect(observer.getPollState(projectId, "run-1")?.etag).toBe('"merged"');
+    expect(httpRequests.at(-1)?.headers.get("if-none-match")).toBe('"merged-etag"');
+    expect(observer.getPollState(projectId, "run-1")?.etag).toBe('"merged-etag"');
   });
 
   it("invalid PR JSON response does not reset failures or advance etag", async () => {
@@ -971,7 +1106,7 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     expect(httpRequests).toHaveLength(3);
     expect(state?.consecutiveFailures).toBe(3);
     expect(state?.firstFailureAt).toBe(firstFailureAt);
-    expect(state?.backoffUntil).toBe(simulatedTime + 240_000);
+    expect(state?.githubBackoffUntil).toBe(simulatedTime + 240_000);
     expect(state?.etag).toBeUndefined();
     expect(invokerCalls).toHaveLength(0);
   });

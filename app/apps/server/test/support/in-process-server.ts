@@ -1,6 +1,6 @@
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
-import type { UiServerMessage } from "@codeden/contracts";
+import type { UiClientMessage, UiServerMessage } from "@codeden/contracts";
 import { createAdaptorServer, upgradeWebSocket } from "@hono/node-server";
 import type { WSContext, WSEvents } from "hono/ws";
 import { vi } from "vitest";
@@ -47,6 +47,11 @@ export async function startInProcessServer(options: StartServerOptions) {
         handlers.onOpen?.(new Event("open"), ws);
         return {
           messages,
+          send: (message: UiClientMessage) =>
+            handlers.onMessage?.(
+              new MessageEvent("message", { data: JSON.stringify(message) }),
+              ws,
+            ),
           close: () => ws.close(),
         };
       },

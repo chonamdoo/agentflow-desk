@@ -88,7 +88,7 @@ it("serves the current run's PR outage in inbox list, counts, detail, snapshot a
         await prObserver.tick();
       }
       expect(readPr).toHaveBeenCalledTimes(4);
-      expect(prObserver.getPollState(projectId, "run-1")?.backoffUntil).toBe(900_000);
+      expect(prObserver.getPollState(projectId, "run-1")?.githubBackoffUntil).toBe(900_000);
 
       now = 600_000;
       expect(await get("/inbox")).toEqual([]);
@@ -257,6 +257,11 @@ it("broadcasts live inbox updates on outage entry, recovery, and run replacement
       githubHealthy = true;
       await vi.advanceTimersByTimeAsync(300_000);
       expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
+      const broadcastsBeforeSubscribe = inboxBroadcasts().length;
+      await ws.send({ type: "subscribe", fromSeq: server.store.headSeq(), agentEvents: false });
+      expect(inboxBroadcasts().slice(broadcastsBeforeSubscribe)).toEqual([
+        { type: "inbox", items: [] },
+      ]);
 
       githubHealthy = false;
       await vi.advanceTimersByTimeAsync(60_000);

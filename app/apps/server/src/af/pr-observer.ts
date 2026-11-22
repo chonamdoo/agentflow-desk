@@ -2,95 +2,36 @@ import { createHash } from "node:crypto";
 import type { InboxItem, ListInboxQuery } from "@codeden/contracts";
 import {
   GITHUB_API,
-  parseMerged,
   prApiRequest,
-  rateLimitWait,
+  readGithubPr,
   withAbort,
   withDeadline,
 } from "./pr-observer-github";
-import type { ProjectionCardRecord, ProjectionDb } from "./projection-db";
-import type { AfInvokerLike } from "./routes-table";
+import { PrObserverInbox } from "./pr-observer-inbox";
+import { PrObserverMerge } from "./pr-observer-merge";
+import {
+  type AfPrObserverDeps,
+  type AfPrObserverOptions,
+  type CardPollState,
+  type PollOutcome,
+  type PrObserverTickResult,
+  type PrPollState,
+  setRateLimit,
+} from "./pr-observer-state";
+import type { ProjectionDb } from "./projection-db";
 
 export { resolvePrApiUrl } from "./pr-observer-github";
+export type {
+  AfPrObserverDeps,
+  AfPrObserverOptions,
+  PrObserverTickResult,
+  PrPollState,
+} from "./pr-observer-state";
 
-const AF_WRITE_TIMEOUT_MS = 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_UNREACHABLE_THRESHOLD_MS = 600_000;
 const DEFAULT_SECONDARY_LIMIT_WAIT_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
-
-export interface PrPollState {
-  readonly compositeKey: string;
-  readonly project: string;
-  readonly cardKey: string;
-  readonly run: string;
-  etag?: string;
-  consecutiveFailures: number;
-  firstFailureAt?: number;
-  lastFailureAt?: number;
-  lastPolledAt?: number;
-  backoffUntil?: number;
-  rateLimitedUntil?: number;
-  lastError?: string;
-  inboxRaised?: boolean;
-  observedMergePending?: boolean;
-}
-
-interface CardPollState extends PrPollState {
-  authScope?: string;
-  requestUrl?: string;
-  pendingEtag?: string;
-  observedMergeFailures: number;
-  failureWaitSince?: number;
-  failureWaitMs: number;
-}
-
-export interface PrObserverTickResult {
-  readonly polledCards: string[];
-  readonly mergedCards: string[];
-  readonly skippedCards: string[];
-  readonly backedOffCards: string[];
-}
-
-export interface AfPrObserverDeps {
-  readonly invoker: AfInvokerLike;
-  readonly db: ProjectionDb | (() => ProjectionDb | null | undefined);
-  readonly refreshBoard?: (signal: AbortSignal) => Promise<void>;
-  readonly fetch?: typeof fetch;
-  readonly githubToken?:
-    | string
-    | (() => string | null | undefined | Promise<string | null | undefined>);
-  readonly invalidateGithubToken?: (token: string) => void;
-  readonly getProjectPath?: (projectId: string) => string | undefined | Promise<string | undefined>;
-  readonly log?: (message: string) => void;
-  readonly inbox?: { put: (item: InboxItem) => void };
-  readonly onInboxRaise?: (item: InboxItem) => void;
-  readonly onInboxChange?: () => void;
-}
-
-export interface AfPrObserverOptions {
-  readonly pollIntervalMs?: number;
-  readonly unreachableThresholdMs?: number;
-  readonly secondaryLimitWaitMs?: number;
-  readonly requestTimeoutMs?: number;
-  readonly githubBaseUrl?: string;
-  readonly now?: () => number;
-}
-
-type PollOutcome = "polled" | "merged" | "skipped" | "backedOff";
-
-function pausedFailureTime(state: CardPollState, now: number): number {
-  if (state.failureWaitSince === undefined || state.rateLimitedUntil === undefined) return 0;
-  return Math.max(0, Math.min(now, state.rateLimitedUntil) - state.failureWaitSince);
-}
-
-function setRateLimit(state: CardPollState, until: number | undefined, now: number): void {
-  if (state.rateLimitedUntil === until) return;
-  state.failureWaitMs += pausedFailureTime(state, now);
-  state.rateLimitedUntil = until;
-  state.failureWaitSince =
-    state.firstFailureAt !== undefined && until !== undefined && until > now ? now : undefined;
-}
 
 export class AfPrObserver {
   private timer: NodeJS.Timeout | undefined;
@@ -99,8 +40,8 @@ export class AfPrObserver {
   private readonly ticks = new Set<Promise<PrObserverTickResult>>();
   private readonly activeCards = new Set<string>();
   private readonly states = new Map<string, CardPollState>();
-  private readonly outageTimers = new Map<string, NodeJS.Timeout>();
-  private readonly inboxChangeListeners = new Set<() => void>();
+  private readonly inbox: PrObserverInbox;
+  private readonly merge: PrObserverMerge;
   private dbUnsubscribe: (() => void) | undefined;
   private readonly rateLimits = new Map<string, number>();
   private readonly pollIntervalMs: number;
@@ -115,13 +56,14 @@ export class AfPrObserver {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.unreachableThresholdMs =
       options.unreachableThresholdMs ?? DEFAULT_UNREACHABLE_THRESHOLD_MS;
+    this.inbox = new PrObserverInbox(deps, this.unreachableThresholdMs, (state) =>
+      this.checkOutage(state),
+    );
+    this.merge = new PrObserverMerge(deps.invoker, this.pollIntervalMs, () => this.now(), deps.log);
   }
 
   onInboxChange(listener: () => void): () => void {
-    this.inboxChangeListeners.add(listener);
-    return () => {
-      this.inboxChangeListeners.delete(listener);
-    };
+    return this.inbox.onChange(listener);
   }
 
   start(): void {
@@ -137,10 +79,7 @@ export class AfPrObserver {
       });
     }, this.pollIntervalMs);
     this.timer.unref();
-    const now = this.now();
-    for (const state of this.states.values()) {
-      this.scheduleOutageCheck(state, now);
-    }
+    this.inbox.start(this.states.values(), this.now());
   }
 
   async stop(): Promise<void> {
@@ -148,10 +87,7 @@ export class AfPrObserver {
     this.timer = undefined;
     this.dbUnsubscribe?.();
     this.dbUnsubscribe = undefined;
-    for (const timer of this.outageTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.outageTimers.clear();
+    this.inbox.stop();
     this.abortController.abort();
     await Promise.allSettled(this.ticks);
   }
@@ -213,26 +149,22 @@ export class AfPrObserver {
         currentRuns.add(key);
         let state = this.states.get(key);
         if (!state || state.cardKey !== card.key) {
-          if (state) {
-            if (state.inboxRaised === true || this.isUnreachableAt(state, now)) {
-              outageCleared = true;
-            }
-            this.clearOutageTimer(key);
-          }
+          if (state && this.removeState(state, now)) outageCleared = true;
           state = {
             compositeKey: key,
             project: card.project,
             cardKey: card.key,
             run: card.run,
             consecutiveFailures: 0,
-            observedMergeFailures: 0,
+            afConsecutiveFailures: 0,
+            mergedEtag: null,
             failureWaitMs: 0,
           };
           this.states.set(key, state);
         }
-        this.notify(card, state, now);
+        this.inbox.notify(card, state, now);
         if (this.activeCards.has(key)) continue;
-        if (now < (state.backoffUntil ?? 0)) {
+        if (now < (state.githubBackoffUntil ?? 0)) {
           result.backedOffCards.push(key);
           continue;
         }
@@ -241,22 +173,12 @@ export class AfPrObserver {
           continue;
         }
         this.activeCards.add(key);
-        const poll = this.pollCard(db, state, projects.get(card.project), signal);
-        polls.set(
-          key,
-          poll.finally(() => this.activeCards.delete(key)),
-        );
+        polls.set(key, this.pollCard(db, state, projects.get(card.project), signal));
       }
       for (const [key, state] of this.states) {
-        if (!currentRuns.has(key)) {
-          if (state.inboxRaised === true || this.isUnreachableAt(state, now)) {
-            outageCleared = true;
-          }
-          this.clearOutageTimer(key);
-          this.states.delete(key);
-        }
+        if (!currentRuns.has(key) && this.removeState(state, now)) outageCleared = true;
       }
-      if (outageCleared) this.emitInboxChange();
+      if (outageCleared) this.inbox.emitChange();
     } catch (error) {
       if (!signal.aborted) throw error;
     } finally {
@@ -297,12 +219,13 @@ export class AfPrObserver {
       const scope = token ? createHash("sha256").update(token).digest("hex") : "anonymous";
       const now = this.now();
       const until = this.rateLimits.get(scope);
-      if (scope !== state.authScope || request.url.href !== state.requestUrl) {
+      const changedPr = request.url.href !== state.requestUrl;
+      if (scope !== state.authScope || changedPr) {
         state.etag = undefined;
-        state.pendingEtag = undefined;
+        state.mergedEtag = null;
         state.observedMergePending = false;
-        state.observedMergeFailures = 0;
       }
+      if (changedPr) this.merge.resetBackoff(state);
       state.authScope = scope;
       state.requestUrl = request.url.href;
       setRateLimit(state, until, now);
@@ -314,34 +237,15 @@ export class AfPrObserver {
       signal.throwIfAborted();
       const current = db.getCard(state.project, state.cardKey);
       if (current?.card_state !== "PR_OPEN" || current.run !== state.run) return "polled";
-      try {
-        const invoker = this.deps.invoker;
-        const call = {
-          argv: ["merge", "--run", state.run, "--observed"],
-          cwd: path,
-          kind: "write" as const,
-          human: false,
-          timeoutMs: AF_WRITE_TIMEOUT_MS,
-          signal,
-        };
-        const result = await (typeof invoker === "function" ? invoker(call) : invoker.af(call));
-        signal.throwIfAborted();
-        if (result.code !== 0 || result.timedOut) {
-          throw new Error(`af merge exited with code=${result.code} timedOut=${result.timedOut}`);
-        }
-      } catch (error) {
-        if (signal.aborted) return "skipped";
-        this.recordObservedMergeFailure(state, error);
-        return "polled";
-      }
-      this.recordObservedMergeSuccess(state);
-      return "merged";
+      return this.merge.record(state, path, signal);
     } catch (error) {
       if (signal.aborted || this.states.get(state.compositeKey) !== state) return "skipped";
-      this.recordGithubFailure(state, error);
+      this.inbox.recordFailure(state, error, this.now(), this.pollIntervalMs);
       const current = db.getCard(state.project, state.cardKey);
-      if (current) this.notify(current, state, this.now());
+      if (current) this.inbox.notify(current, state, this.now());
       return "polled";
+    } finally {
+      this.activeCards.delete(state.compositeKey);
     }
   }
 
@@ -349,75 +253,36 @@ export class AfPrObserver {
     return typeof this.deps.db === "function" ? this.deps.db() : this.deps.db;
   }
 
-  private emitInboxChange(): void {
-    try {
-      this.deps.onInboxChange?.();
-    } catch (error) {
-      this.deps.log?.(`PR observer inbox callback failed: ${String(error)}`);
+  private checkOutage(state: CardPollState): void {
+    if (this.abortController.signal.aborted || this.states.get(state.compositeKey) !== state) {
+      return;
     }
-    for (const listener of [...this.inboxChangeListeners]) {
-      try {
-        listener();
-      } catch (error) {
-        this.deps.log?.(`PR observer inbox listener failed: ${String(error)}`);
-      }
+    const db = this.resolveDb();
+    if (!db) return;
+    const now = this.now();
+    const card = db.getCard(state.project, state.cardKey);
+    if (card?.card_state !== "PR_OPEN" || card.run !== state.run) {
+      this.handleProjectionChange();
+      return;
     }
-  }
-
-  private clearOutageTimer(key: string): void {
-    const existing = this.outageTimers.get(key);
-    if (!existing) return;
-    clearTimeout(existing);
-    this.outageTimers.delete(key);
-  }
-
-  private scheduleOutageCheck(state: CardPollState, now: number): void {
-    this.clearOutageTimer(state.compositeKey);
-    if (!this.timer || state.inboxRaised || state.firstFailureAt === undefined) return;
-    const elapsed =
-      now - state.firstFailureAt - state.failureWaitMs - pausedFailureTime(state, now);
-    const remaining = this.unreachableThresholdMs + 1 - elapsed;
-    const ratePause =
-      state.rateLimitedUntil !== undefined && state.rateLimitedUntil > now
-        ? state.rateLimitedUntil - now
-        : 0;
-    const delay = Math.min(Math.max(1, remaining + ratePause), 2_147_483_647);
-    const timer = setTimeout(() => {
-      if (this.outageTimers.get(state.compositeKey) === timer) {
-        this.outageTimers.delete(state.compositeKey);
-      }
-      if (this.abortController.signal.aborted || this.states.get(state.compositeKey) !== state) {
-        return;
-      }
-      const db = this.resolveDb();
-      if (!db) return;
-      const currentNow = this.now();
-      const card = db.getCard(state.project, state.cardKey);
-      if (card?.card_state !== "PR_OPEN" || card.run !== state.run) {
-        this.handleProjectionChange();
-        return;
-      }
-      this.notify(card, state, currentNow);
-      if (!state.inboxRaised && state.firstFailureAt !== undefined) {
-        this.scheduleOutageCheck(state, currentNow);
-      }
-    }, delay);
-    timer.unref();
-    this.outageTimers.set(state.compositeKey, timer);
+    this.inbox.notify(card, state, now);
+    if (!state.inboxRaised && state.firstFailureAt !== undefined) this.inbox.schedule(state, now);
   }
 
   private pruneStaleStates(db: ProjectionDb, now: number): boolean {
     let outageCleared = false;
-    for (const [key, state] of this.states) {
+    for (const state of this.states.values()) {
       const card = db.getCard(state.project, state.cardKey);
       if (card?.card_state === "PR_OPEN" && card.run === state.run) continue;
-      if (state.inboxRaised === true || this.isUnreachableAt(state, now)) {
-        outageCleared = true;
-      }
-      this.clearOutageTimer(key);
-      this.states.delete(key);
+      if (this.removeState(state, now)) outageCleared = true;
     }
     return outageCleared;
+  }
+
+  private removeState(state: CardPollState, now: number): boolean {
+    this.inbox.clearTimer(state.compositeKey);
+    this.states.delete(state.compositeKey);
+    return state.inboxRaised === true || this.inbox.isUnreachableAt(state, now);
   }
 
   private handleProjectionChange(): void {
@@ -426,7 +291,7 @@ export class AfPrObserver {
       const db = this.resolveDb();
       if (!db) return;
       if (this.pruneStaleStates(db, this.now())) {
-        this.emitInboxChange();
+        this.inbox.emitChange();
       }
     } catch (error) {
       this.deps.log?.(`PR observer projection sync failed: ${String(error)}`);
@@ -453,200 +318,48 @@ export class AfPrObserver {
     scope: string,
     signal: AbortSignal,
   ): Promise<PollOutcome> {
-    return withDeadline(signal, this.requestTimeoutMs, async (requestSignal) => {
-      const headers = new Headers({
-        Accept: "application/vnd.github+json",
-        "User-Agent": "agentflow-desk",
-      });
-      if (state.etag) headers.set("If-None-Match", state.etag);
-      if (token) headers.set("Authorization", `token ${token}`);
-      const fetchPr = this.deps.fetch ?? globalThis.fetch;
-      const response = await fetchPr(request.url.href, {
-        headers,
-        redirect: "error",
-        signal: requestSignal,
-      });
-      requestSignal.throwIfAborted();
-      if (response.status === 401 && token) this.deps.invalidateGithubToken?.(token);
-      const wait = await rateLimitWait(
-        response,
-        this.options.secondaryLimitWaitMs ?? DEFAULT_SECONDARY_LIMIT_WAIT_MS,
-        () => this.now(),
-      );
-      requestSignal.throwIfAborted();
-      if (wait !== undefined) {
-        const now = this.now();
-        const until = Math.max(this.rateLimits.get(scope) ?? 0, now + wait);
-        this.rateLimits.set(scope, until);
-        for (const tracked of this.states.values()) {
-          if (tracked.authScope === scope) {
-            setRateLimit(tracked, until, now);
-            this.scheduleOutageCheck(tracked, now);
-          }
-        }
-        return "polled";
-      }
-      if (response.status === 304) {
-        if (state.observedMergePending) {
-          this.recordGithubReachable(state);
-          return "merged";
-        }
-        if (!state.etag) throw new Error("GitHub returned 304 without a validated ETag");
-        this.recordOpenSuccess(state, state.etag);
-        return "polled";
-      }
-      if (response.status !== 200)
-        throw new Error(`GitHub PR request returned HTTP ${response.status}`);
-
-      const data: unknown = await response.json();
-      requestSignal.throwIfAborted();
-      const merged = parseMerged(data, request.number);
-      const etag = response.headers.get("etag") ?? undefined;
-      if (merged) {
-        state.observedMergePending = true;
-        state.pendingEtag = etag;
-        this.recordGithubReachable(state);
-        return "merged";
-      }
-      if (state.observedMergePending) {
-        throw new Error("GitHub no longer reports the previously observed merge");
-      }
-      this.recordOpenSuccess(state, etag);
-      return "polled";
-    });
-  }
-
-  private isUnreachableAt(state: CardPollState, now: number): boolean {
-    const failedAt = state.firstFailureAt;
-    if (failedAt === undefined) return false;
-    const duration = now - failedAt - state.failureWaitMs - pausedFailureTime(state, now);
-    return duration > this.unreachableThresholdMs;
-  }
-
-  private recordGithubReachable(state: CardPollState): void {
-    if (this.states.get(state.compositeKey) !== state) return;
-    const hadOutage = state.inboxRaised === true || this.isUnreachableAt(state, this.now());
-    this.clearOutageTimer(state.compositeKey);
-    state.consecutiveFailures = 0;
-    state.firstFailureAt = undefined;
-    state.lastFailureAt = undefined;
-    state.lastError = undefined;
-    state.backoffUntil = undefined;
-    state.failureWaitSince = undefined;
-    state.failureWaitMs = 0;
-    state.inboxRaised = false;
-    if (hadOutage) this.emitInboxChange();
-  }
-
-  private recordOpenSuccess(state: CardPollState, etag: string | undefined): void {
-    if (this.states.get(state.compositeKey) !== state) return;
-    state.etag = etag;
-    state.observedMergePending = false;
-    state.pendingEtag = undefined;
-    state.observedMergeFailures = 0;
-    this.recordGithubReachable(state);
-  }
-
-  private recordObservedMergeSuccess(state: CardPollState): void {
-    if (this.states.get(state.compositeKey) !== state) return;
-    state.etag = state.pendingEtag;
-    state.observedMergePending = false;
-    state.pendingEtag = undefined;
-    state.observedMergeFailures = 0;
-    state.backoffUntil = undefined;
-  }
-
-  private recordObservedMergeFailure(state: CardPollState, error: unknown): void {
-    if (this.states.get(state.compositeKey) !== state) return;
-    const now = this.now();
-    const factor = 2 ** Math.min(state.observedMergeFailures, 6);
-    state.observedMergeFailures += 1;
-    state.backoffUntil = now + this.pollIntervalMs * factor;
-    this.deps.log?.(
-      `Observed merge failed for ${state.project}/${state.run}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  private recordGithubFailure(state: CardPollState, error: unknown): void {
-    if (this.states.get(state.compositeKey) !== state) return;
-    const now = this.now();
-    state.firstFailureAt ??= now;
-    if (state.rateLimitedUntil !== undefined && now < state.rateLimitedUntil) {
-      state.failureWaitSince ??= now;
-    }
-    state.lastFailureAt = now;
-    state.lastError = error instanceof Error ? error.message : String(error);
-    const factor = 2 ** Math.min(state.consecutiveFailures, 6);
-    state.consecutiveFailures += 1;
-    state.backoffUntil = now + this.pollIntervalMs * factor;
-    this.scheduleOutageCheck(state, now);
-    if (state.inboxRaised) this.emitInboxChange();
-  }
-
-  private notify(card: ProjectionCardRecord, state: CardPollState, now: number): void {
-    if (state.inboxRaised) return;
-    const item = this.unreachableItem(card, state, now);
-    if (!item) return;
-    state.inboxRaised = true;
-    this.clearOutageTimer(state.compositeKey);
-    this.deps.onInboxRaise?.(item);
-    this.deps.inbox?.put(item);
-    this.emitInboxChange();
-  }
-
-  private unreachableItem(
-    card: ProjectionCardRecord,
-    state: CardPollState,
-    now: number,
-  ): InboxItem | undefined {
-    const failedAt = state.firstFailureAt;
-    if (failedAt === undefined || card.card_state !== "PR_OPEN" || card.run !== state.run) return;
-    if (!this.isUnreachableAt(state, now)) return;
-    return {
-      id: `af:${state.project}:${state.cardKey}:${state.run}:pr_unreachable`,
-      kind: "run_failed",
-      status: "open",
-      priority: "high",
-      notify: "failure",
-      title: `PR unreachable: ${card.title ?? state.cardKey}`,
-      body: `GitHub PR polling failed: ${state.lastError ?? "unreachable"}`,
-      projectId: state.project,
-      sessionId: null,
-      threadId: null,
-      itemId: null,
-      requestId: card.request_id ?? null,
-      issue: null,
-      pr: null,
-      automationRunId: null,
-      attempts: state.consecutiveFailures,
-      createdAt: new Date(failedAt).toISOString(),
-      updatedAt: new Date(state.lastFailureAt ?? failedAt).toISOString(),
-      resolvedAt: null,
-      resolution: {
-        af: {
-          project: state.project,
-          cardKey: state.cardKey,
-          run: state.run,
-          consecutiveFailures: state.consecutiveFailures,
-          firstFailureAt: failedAt,
-          lastFailureAt: state.lastFailureAt ?? failedAt,
-          error: state.lastError ?? "",
+    const response = await withDeadline(signal, this.requestTimeoutMs, (requestSignal) =>
+      readGithubPr(
+        request,
+        {
+          fetch: this.deps.fetch,
+          invalidateGithubToken: this.deps.invalidateGithubToken,
+          token,
+          etag: state.etag,
+          secondaryLimitWaitMs:
+            this.options.secondaryLimitWaitMs ?? DEFAULT_SECONDARY_LIMIT_WAIT_MS,
+          now: () => this.now(),
         },
-      },
-    };
+        requestSignal,
+      ),
+    );
+    signal.throwIfAborted();
+    const now = this.now();
+    if (response.type === "rateLimited") {
+      const until = Math.max(this.rateLimits.get(scope) ?? 0, now + response.waitMs);
+      this.rateLimits.set(scope, until);
+      for (const tracked of this.states.values()) {
+        if (tracked.authScope !== scope) continue;
+        setRateLimit(tracked, until, now);
+        this.inbox.schedule(tracked, now);
+      }
+      return "polled";
+    }
+    if (this.states.get(state.compositeKey) !== state) return "skipped";
+    if (response.type === "pr") {
+      state.etag = response.etag ?? undefined;
+      state.mergedEtag = response.merged ? response.etag : null;
+      state.observedMergePending = response.merged;
+      if (!response.merged) this.merge.resetBackoff(state);
+    } else if (state.observedMergePending && response.requestEtag !== state.mergedEtag) {
+      throw new Error("GitHub returned 304 without the verified merged ETag");
+    }
+    this.inbox.recordReachable(state, now);
+    return state.observedMergePending ? "merged" : "polled";
   }
 
   getUnreachableInboxItems(db: ProjectionDb, now: number, query?: ListInboxQuery): InboxItem[] {
-    if (query?.sessionId || (query?.status !== undefined && query.status !== "open")) return [];
-    const items: InboxItem[] = [];
-    for (const state of this.states.values()) {
-      if (query?.projectId && query.projectId !== state.project) continue;
-      const card = db.getCard(state.project, state.cardKey);
-      if (!card) continue;
-      const item = this.unreachableItem(card, state, now);
-      if (item) items.push(item);
-    }
-    return items;
+    return this.inbox.items(this.states.values(), db, now, query);
   }
 }
 

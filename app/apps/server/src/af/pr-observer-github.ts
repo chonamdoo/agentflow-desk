@@ -1,6 +1,24 @@
 import { addAbortListener } from "node:events";
+import type { AfPrObserverDeps } from "./pr-observer-state";
 
 export const GITHUB_API = "https://api.github.com";
+
+interface PrApiRequest {
+  url: URL;
+  number: number;
+}
+
+type PrObservation =
+  | { type: "rateLimited"; waitMs: number }
+  | { type: "notModified"; requestEtag: string }
+  | { type: "pr"; merged: boolean; etag: string | null };
+
+interface PrReadOptions extends Pick<AfPrObserverDeps, "fetch" | "invalidateGithubToken"> {
+  token: string | null | undefined;
+  etag: string | undefined;
+  secondaryLimitWaitMs: number;
+  now: () => number;
+}
 
 function parsePrUrl(url: string): { owner: string; repo: string; number: number } | null {
   if (/[\s\\?#]/.test(url)) return null;
@@ -16,10 +34,7 @@ function parsePrUrl(url: string): { owner: string; repo: string; number: number 
   return { owner, repo, number };
 }
 
-export function prApiRequest(
-  url: string,
-  baseUrl = GITHUB_API,
-): { url: URL; number: number } | null {
+export function prApiRequest(url: string, baseUrl = GITHUB_API): PrApiRequest | null {
   const pr = parsePrUrl(url);
   if (!pr || !URL.canParse(baseUrl)) return null;
   const base = new URL(baseUrl);
@@ -84,7 +99,7 @@ export async function withDeadline<T>(
   }
 }
 
-export async function rateLimitWait(
+async function rateLimitWait(
   response: Response,
   fallbackMs: number,
   now: () => number,
@@ -112,7 +127,7 @@ export async function rateLimitWait(
   return fallbackMs;
 }
 
-export function parseMerged(data: unknown, expectedNumber: number): boolean {
+function parseMerged(data: unknown, expectedNumber: number): boolean {
   if (
     !data ||
     typeof data !== "object" ||
@@ -127,4 +142,39 @@ export function parseMerged(data: unknown, expectedNumber: number): boolean {
     throw new Error("Invalid GitHub PR payload");
   }
   return data.merged;
+}
+
+export async function readGithubPr(
+  request: PrApiRequest,
+  options: PrReadOptions,
+  signal: AbortSignal,
+): Promise<PrObservation> {
+  const headers = new Headers({
+    Accept: "application/vnd.github+json",
+    "User-Agent": "agentflow-desk",
+  });
+  if (options.etag) headers.set("If-None-Match", options.etag);
+  if (options.token) headers.set("Authorization", `token ${options.token}`);
+  const requestEtag = headers.get("If-None-Match");
+  const fetchPr = options.fetch ?? globalThis.fetch;
+  const response = await fetchPr(request.url.href, { headers, redirect: "error", signal });
+  signal.throwIfAborted();
+  if (response.status === 401 && options.token) options.invalidateGithubToken?.(options.token);
+  const waitMs = await rateLimitWait(response, options.secondaryLimitWaitMs, options.now);
+  signal.throwIfAborted();
+  if (waitMs !== undefined) return { type: "rateLimited", waitMs };
+  if (response.status === 304) {
+    if (!requestEtag) throw new Error("GitHub returned 304 without a validated ETag");
+    return { type: "notModified", requestEtag };
+  }
+  if (response.status !== 200)
+    throw new Error(`GitHub PR request returned HTTP ${response.status}`);
+
+  const data: unknown = await response.json();
+  signal.throwIfAborted();
+  return {
+    type: "pr",
+    merged: parseMerged(data, request.number),
+    etag: response.headers.get("etag"),
+  };
 }

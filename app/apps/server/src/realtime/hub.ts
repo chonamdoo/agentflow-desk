@@ -101,8 +101,7 @@ export class WsHub {
         send(ws, { type: "runner", ...this.runnerStatus() });
         const update = this.opts.updateStatus?.();
         if (update) send(ws, { type: "update", update });
-        const inbox = this.opts.inboxSnapshot?.();
-        if (inbox) send(ws, { type: "inbox", items: inbox });
+        this.sendInbox(client);
       },
       onMessage: (event, ws) => {
         if (!client) return;
@@ -190,6 +189,12 @@ export class WsHub {
       if (batch.length < BATCH) break;
     }
     client.lastSent = Math.max(cursor, head);
+    this.sendInbox(client);
+  }
+
+  private sendInbox(client: Client): void {
+    const inbox = this.opts.inboxSnapshot?.();
+    if (inbox) send(client.ws, { type: "inbox", items: inbox });
   }
 
   private watch(client: Client, sessionId: string, fromSeq: number, threadIds?: string[]): void {
