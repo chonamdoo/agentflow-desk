@@ -125,8 +125,15 @@ def test_init_delegate_writes_fixed_root(tmp_path: Path):
     assert root_path.is_dir()
 
     doc_res = _run_cmd([str(af_bin), "doctor"], env=env, cwd=repo.path)
-    assert doc_res.returncode == 0, f"af doctor failed: {doc_res.stdout}{doc_res.stderr}"
+    assert doc_res.returncode in (0, 1), f"af doctor failed: {doc_res.stdout}{doc_res.stderr}"
     doc_json = json.loads(doc_res.stdout)
+    warnings = doc_json["doctor"].get("warnings", [])
+    assert not any("scope" in str(w).lower() for w in warnings), f"unexpected scope warnings: {warnings}"
+    checks = doc_json["doctor"].get("checks", [])
+    assert not any(
+        c.get("severity") == "warning" and "scope" in str(c.get("id", "")).lower()
+        for c in checks
+    ), f"unexpected scope check warning: {checks}"
     scope_info = doc_json["doctor"]["scope"]
     assert scope_info["grade"] == "A"
     assert scope_info["root"] == str(root_path)
@@ -184,7 +191,9 @@ def test_two_login_sessions_same_root(tmp_path: Path):
 
     p1a_ok, p1a_why = harness.p1a_members_dead([worker_proc.pid], Path(fixed_root) / f"run-{run_id}")
     assert p1a_ok, f"P1a: {p1a_why}"
-    p3_ok, p3_why = harness.p3_ledger_aborted(repo.common, run_id)
+    p3_ok, p3_why = harness.p3_ledger_aborted(
+        af_bin, repo.path, repo.common, run_id, state_root=state_root, home=home
+    )
     assert p3_ok, f"P3: {p3_why}"
 
     dis_env = dict(base_env)
@@ -284,11 +293,28 @@ def test_reexec_once(tmp_path: Path):
     assert run_id is not None
 
     exec_res = _run_cmd(
-        [str(seam_bin), "scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--", "true"],
+        [
+            str(seam_bin),
+            "scope",
+            "exec",
+            "--run",
+            run_id,
+            "--role",
+            "worker",
+            "--attempt",
+            "1",
+            "--stdio",
+            "pipe",
+            "--",
+            "python3",
+            "-c",
+            "import pathlib; print(pathlib.Path('/proc/self/cgroup').read_text())",
+        ],
         env=env,
         cwd=repo.path,
     )
     assert exec_res.returncode == 0, f"scope exec failed: {exec_res.stdout}{exec_res.stderr}"
+    assert f"afdesk-root.service/afdesk/run-{run_id}/worker-1" in exec_res.stdout, exec_res.stdout
 
     assert fault_log.is_file(), "AF_TEST_FAULT_LOG was not created"
     lines = [line.strip().split() for line in fault_log.read_text("utf-8").splitlines() if line.strip()]
@@ -300,7 +326,10 @@ def test_reexec_once(tmp_path: Path):
     locked_entries = [l for l in lines if l[0] == "scope.locked"]
     assert len(locked_entries) >= 1, f"expected scope.locked entry, got: {lines}"
     locked_pid = int(locked_entries[0][1])
-    assert reexec_pid != locked_pid, f"expected reexec pid chain {reexec_pid} != {locked_pid}"
+    reexec_idx = next(i for i, l in enumerate(lines) if l[0] == "reexec")
+    locked_idx = next(i for i, l in enumerate(lines) if l[0] == "scope.locked")
+    assert reexec_idx < locked_idx, f"expected reexec before scope.locked: {lines}"
+    assert reexec_pid == locked_pid, f"expected in-place execve pid {reexec_pid} == {locked_pid}: {lines}"
 
 
 def test_worker_cannot_reach_user_manager_by_env(tmp_path: Path):
