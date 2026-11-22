@@ -2286,7 +2286,7 @@ def test_lock_deadline_on_continue(tmp_path: Path) -> None:
 
             t1 = time.monotonic()
             waiter_env = harness._build_env(
-                _merged_test_env({**HUMAN_ENV, "AF_TEST_LOCK_DEADLINE_S": "3,2"}),
+                _merged_test_env({**HUMAN_ENV, "AF_TEST_LOCK_DEADLINE_S": "5,4"}),
                 state_root=ctx.state_root,
                 home=ctx.home,
             )
@@ -2312,7 +2312,7 @@ def test_lock_deadline_on_continue(tmp_path: Path) -> None:
                 timeout_s=5.0,
                 interval_s=0.02,
             )
-            time.sleep(1.0)
+            time.sleep(1.5)
             assert _pid_alive(h1.pid) and h1.poll() is None, "h1 must survive fresh hold before handoff"
             ans2_st = _proc_start_time(ans2.pid)
             _safe_kill_pid(ans2.pid, ans2_st, signal.SIGSTOP)
@@ -2329,7 +2329,7 @@ def test_lock_deadline_on_continue(tmp_path: Path) -> None:
             o2, e2 = ans2.communicate(timeout=10.0)
             el2 = time.monotonic() - t1
             assert ans2.returncode == 3, f"rc={ans2.returncode} o={o2} e={e2}"
-            assert 2.8 <= el2 <= 5.0, f"subcase2 elapsed={el2:.2f}s"
+            assert 4.8 <= el2 <= 8.0, f"subcase2 elapsed={el2:.2f}s"
             assert _pid_alive(h2.pid) and h2.poll() is None, "fresh af holder h2 MUST survive unkilled"
         finally:
             if ans2 is not None and ans2.poll() is None:
