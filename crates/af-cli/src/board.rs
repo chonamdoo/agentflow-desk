@@ -477,7 +477,15 @@ pub fn run_desired_ro(common: &Path, run_id: &str) -> &'static str {
     } else {
         None
     };
-    let analysis = analyze_run_records(&run_dir, has_genesis, recs.as_deref(), None, None);
+    let analysis = analyze_run_records(
+        common,
+        run_id,
+        &run_dir,
+        has_genesis,
+        recs.as_deref(),
+        None,
+        None,
+    );
     analysis.desired
 }
 
@@ -496,6 +504,8 @@ struct RunAnalysis {
 }
 
 fn analyze_run_records(
+    common: &Path,
+    run_id: &str,
     run_dir: &Path,
     has_genesis: bool,
     records: Option<&[Record]>,
@@ -571,7 +581,7 @@ fn analyze_run_records(
         "live"
     };
     let intent_pending = has_intent && !has_aborted && !has_done && !has_aborted_marker;
-    let pause_request = scope::read_pause_request_in_dir(run_dir)
+    let pause_request = scope::read_pause_request(common, run_id)
         .ok()
         .flatten()
         .is_some();
@@ -887,7 +897,8 @@ pub fn pending_run_cleanups_ro_with_budget(
         } else {
             None
         };
-        let analysis = analyze_run_records(&run_dir, has_genesis, recs, None, None);
+        let analysis =
+            analyze_run_records(common, &run_id, &run_dir, has_genesis, recs, None, None);
         let scope_view = inspect_run_scope_ro(common, &run_dir, &run_id);
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
         let lock_held = lock["held"].as_bool() == Some(true);
@@ -1027,6 +1038,8 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             .map(|r| r.origin.clone());
         let fallback_request = req_meta.map(|r| r.request_id.clone());
         let analysis = analyze_run_records(
+            &common,
+            run_id,
             &run_dir,
             has_genesis,
             recs,

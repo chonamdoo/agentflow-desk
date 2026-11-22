@@ -5194,7 +5194,11 @@ pub fn perform_pause_procedure(
         }
     }
 
-    let _ = scope::remove_pause_request(common, run);
+    if let Some(exp) = expected_request {
+        let _ = scope::remove_pause_request_if_matching(common, run, exp);
+    } else {
+        let _ = scope::remove_pause_request(common, run);
+    }
 
     drop(lock);
 
@@ -5204,7 +5208,16 @@ pub fn perform_pause_procedure(
 
     let mut done = Vec::new();
     let mut pending = Vec::new();
-    crate::reconcile::reconcile_paused(leader, common, run, dl, false, &mut done, &mut pending);
+    crate::reconcile::reconcile_one_run(
+        leader,
+        common,
+        run,
+        false,
+        dl,
+        false,
+        &mut done,
+        &mut pending,
+    );
 
     if !pending.is_empty() {
         return Ok((
@@ -5213,6 +5226,7 @@ pub fn perform_pause_procedure(
                 "state": "paused",
                 "cause": cause_str,
                 "pending": pending,
+                "recovery": recovery_list(common, run, dl),
             })),
             4,
         ));
@@ -5310,18 +5324,29 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         return Err((format!("conflict_state: run {run} is not paused"), 2));
     }
 
-    if let Ok(Some(ctl)) = control::read(&w.common) {
-        if let Some(rec) = ctl
-            .records
-            .iter()
-            .rev()
-            .find(|r| r.kind == "hold.set" || r.kind == "hold.cleared")
-        {
-            if rec.kind == "hold.set" {
-                drop(lock);
-                return Err((format!("on_hold: repository is on hold"), 2));
+    let check_hold = |comm: &Path| -> Result<(), (String, u8)> {
+        match control::read(comm) {
+            Ok(Some(ctl)) => {
+                if let Some(rec) = ctl
+                    .records
+                    .iter()
+                    .rev()
+                    .find(|r| r.kind == "hold.set" || r.kind == "hold.cleared")
+                {
+                    if rec.kind == "hold.set" {
+                        return Err(("on_hold: repository is on hold".to_string(), 2));
+                    }
+                }
+                Ok(())
             }
+            Ok(None) => Ok(()),
+            Err(e) => Err((format!("cannot read control ledger: {e}"), 1)),
         }
+    };
+
+    if let Err(e) = check_hold(&w.common) {
+        drop(lock);
+        return Err(e);
     }
 
     let check_clean = |comm: &Path, rid: &str| -> Result<bool, (String, u8)> {
@@ -5331,13 +5356,7 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
             RunScopeLookup::Active { scope: sc, .. } => match sc.populated() {
                 Ok(true) => Ok(false),
                 Ok(false) => match sc.frozen() {
-                    Ok(true) => {
-                        let _ = sc.thaw();
-                        match sc.frozen() {
-                            Ok(false) => Ok(true),
-                            _ => Ok(false),
-                        }
-                    }
+                    Ok(true) => Ok(false),
                     Ok(false) => Ok(true),
                     Err(e) => Err((format!("cannot inspect scope freeze state: {e}"), 1)),
                 },
@@ -5352,10 +5371,11 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         let mut done = Vec::new();
         let mut pending = Vec::new();
         let rec_dl = Instant::now() + Duration::from_secs(10);
-        crate::reconcile::reconcile_paused(
+        crate::reconcile::reconcile_one_run(
             &w.leader,
             &w.common,
             &run,
+            false,
             rec_dl,
             false,
             &mut done,
@@ -5389,11 +5409,23 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
             return Err((format!("conflict_state: run {run} is not paused"), 2));
         }
 
+        if let Err(e) = check_hold(&w.common) {
+            drop(lock2);
+            return Err(e);
+        }
+
         let is_clean2 = check_clean(&w.common, &run)?;
         if !is_clean2 {
             drop(lock2);
-            return Err((
-                format!("members_present: run {run} scope cannot be cleared"),
+            let dl = Instant::now() + Duration::from_secs(20);
+            return Ok((
+                line(&json!({
+                    "run": run,
+                    "state": "paused",
+                    "error": "members_present",
+                    "pending": [{"name": "kill_scope", "detail": "members_remain"}],
+                    "recovery": recovery_list(&w.common, &run, dl),
+                })),
                 4,
             ));
         }

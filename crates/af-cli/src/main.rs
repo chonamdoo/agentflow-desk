@@ -388,6 +388,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["scope", rest @ ..] => scope::parse(rest).map(Command::Scope),
         ["work", rest @ ..] => scope::parse_work(rest).map(Command::Work),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
+        ["pause", "--help" | "-h"] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
+        ["resume", "--help" | "-h"] => Some(Command::Help(lifecycle::RESUME_USAGE)),
         ["pause", rest @ ..] => lifecycle::parse_pause(rest).map(Command::Pause),
         ["resume", rest @ ..] => lifecycle::parse_resume(rest).map(Command::Resume),
         ["verify-done", rest @ ..] => lifecycle::parse_verify_done(rest).map(Command::VerifyDone),
@@ -484,6 +486,10 @@ fn is_help_request(args: &[String]) -> bool {
         Some("help" | "--help" | "-h") => true,
         Some("skill") => skill_cmd::is_help_args(&args[1..]),
         Some("stack") => stack_staging::is_help_args(&args[1..]),
+        Some("pause" | "resume") => {
+            args.get(1).map(String::as_str) == Some("--help")
+                || args.get(1).map(String::as_str) == Some("-h")
+        }
         _ => false,
     }
 }

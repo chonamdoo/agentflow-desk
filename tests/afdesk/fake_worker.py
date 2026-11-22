@@ -168,13 +168,11 @@ def main(argv: list[str] | None = None) -> int:
                 "stdout": res.stdout,
                 "stderr": res.stderr,
             })
-            report["call_exit_code"] = res.returncode
             report["call_stdout"] = res.stdout
             report["call_stderr"] = res.stderr
-            _write_report(report_path, report)
-
-        if args.check_req_exists:
-            report["req_file_existed"] = Path(args.check_req_exists).is_file()
+            if args.check_req_exists:
+                report["req_file_existed"] = Path(args.check_req_exists).is_file()
+            report["call_exit_code"] = res.returncode
             _write_report(report_path, report)
 
         if args.drive is not None:

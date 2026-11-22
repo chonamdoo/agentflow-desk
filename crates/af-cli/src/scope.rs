@@ -1018,24 +1018,12 @@ pub fn desired_state_checked(
     Ok(DesiredState::Live)
 }
 
-pub fn read_pause_request_in_dir(run_dir: &Path) -> io::Result<Option<PauseRequest>> {
-    let run = run_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .strip_prefix("run-")
-        .unwrap_or("");
-    let run_fd = match rustix::fs::open(
-        run_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io::Error::from(e)),
-    };
+pub fn read_pause_request_fd(
+    run_fd: &OwnedFd,
+    expected_run: Option<&str>,
+) -> io::Result<Option<PauseRequest>> {
     let fd = match openat(
-        &run_fd,
+        run_fd,
         "pause.request",
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -1060,18 +1048,51 @@ pub fn read_pause_request_in_dir(run_dir: &Path) -> io::Result<Option<PauseReque
             format!("invalid pause.request: {e}"),
         )
     })?;
-    if req.schema != 1 || (!run.is_empty() && req.run != run) {
+    if req.schema != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "pause.request schema or run mismatch",
+            "pause.request schema mismatch",
         ));
+    }
+    if let Some(exp) = expected_run {
+        if !exp.is_empty() && req.run != exp {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pause.request run mismatch",
+            ));
+        }
     }
     Ok(Some(req))
 }
 
+#[allow(dead_code)]
+pub fn read_pause_request_in_dir(run_dir: &Path) -> io::Result<Option<PauseRequest>> {
+    let name = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let expected_run = if let Some(stripped) = name.strip_prefix("run-") {
+        stripped
+    } else {
+        name
+    };
+    let parent = run_dir
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "run_dir has no parent"))?;
+    let runs_fd =
+        rustix::fs::open(parent, dir_nofollow_flags(), Mode::empty()).map_err(io::Error::from)?;
+    let run_fd =
+        openat(&runs_fd, name, dir_nofollow_flags(), Mode::empty()).map_err(io::Error::from)?;
+    read_pause_request_fd(
+        &run_fd,
+        if expected_run.is_empty() {
+            None
+        } else {
+            Some(expected_run)
+        },
+    )
+}
+
 pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<PauseRequest>> {
-    let run_dir = common.join("agent-flow").join("runs").join(run);
-    read_pause_request_in_dir(&run_dir)
+    let run_fd = open_run_dirfd(common, run)?;
+    read_pause_request_fd(&run_fd, Some(run))
 }
 
 pub fn publish_pause_request(
@@ -1162,6 +1183,45 @@ pub fn publish_pause_request(
     }
 }
 
+pub fn remove_pause_request_if_matching(
+    common: &Path,
+    run: &str,
+    expected: &PauseRequest,
+) -> io::Result<bool> {
+    let run_fd = open_run_dirfd(common, run)?;
+    let fd = match openat(
+        &run_fd,
+        "pause.request",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io::Error::from(e)),
+    };
+    let st = fstat(&fd).map_err(io::Error::from)?;
+    if !FileType::from_raw_mode(st.st_mode).is_file() {
+        return Ok(false);
+    }
+    let file = File::from(fd);
+    let mut bytes = Vec::new();
+    file.take(MAX_SMALL_FILE_BYTES).read_to_end(&mut bytes)?;
+    let Ok(actual) = serde_json::from_slice::<PauseRequest>(&bytes) else {
+        return Ok(false);
+    };
+    if actual != *expected {
+        return Ok(false);
+    }
+    match unlinkat(&run_fd, "pause.request", AtFlags::empty()) {
+        Ok(()) => {
+            let _ = fsync(&run_fd);
+            Ok(true)
+        }
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io::Error::from(e)),
+    }
+}
+
 pub fn remove_pause_request(common: &Path, run: &str) -> io::Result<()> {
     let run_fd = open_run_dirfd(common, run)?;
     match unlinkat(&run_fd, "pause.request", AtFlags::empty()) {
@@ -1182,20 +1242,6 @@ pub fn find_inleaf_worker_identity(common: &Path, run: &str) -> io::Result<(Stri
         && let Ok(Some(rc)) = read_receipt_checked(common, run, &leaf)
     {
         return Ok((leaf, rc));
-    }
-    let scope_dir = run_dir.join("scope");
-    if let Ok(entries) = std::fs::read_dir(&scope_dir) {
-        let my_pid = std::process::id();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(leaf) = name.strip_suffix(".json") {
-                if let Ok(Some(rc)) = read_receipt_checked(common, run, leaf) {
-                    if rc.child.as_ref().is_some_and(|c| c.pid == my_pid) {
-                        return Ok((leaf.to_owned(), rc));
-                    }
-                }
-            }
-        }
     }
     Err(io::Error::other("cannot resolve caller leaf identity"))
 }
@@ -2948,7 +2994,7 @@ fn execute_gated(
                                     break;
                                 }
                             } else {
-                                let _ = remove_pause_request(&common_c, &run_c);
+                                let _ = remove_pause_request_if_matching(&common_c, &run_c, &preq);
                             }
                         }
                     }
