@@ -1,6 +1,7 @@
 import { existsSync, rmSync } from "node:fs";
 import {
   CODEDEN_VERSION,
+  EventEnvelope,
   HOME_RUNNER_ID,
   type InboxDismissFilter,
   type ServerLock,
@@ -66,6 +67,7 @@ import { type AppServices, createServices, type ServicesOptions } from "./servic
 import { ServiceError } from "./services/errors";
 import { type Exec, runTool } from "./services/exec";
 import { FILE_RESET_NOTICES, reportFileReset } from "./services/file-reset-notice";
+import { afProjectView } from "./services/projects/af-projects";
 import { SearchBackfill } from "./services/search/backfill";
 import { createSecretStore, MemorySecretStore, type SecretStore } from "./services/secrets";
 import { sessionWorkdir } from "./services/sessions/workdir";
@@ -223,41 +225,39 @@ export function createLiveAfLegacyGuard(
   projectionDb: ProjectionDb,
   afInvoker: AfInvokeFn,
   homeDir: string,
+  workerIsHosted: (session: Session) => Promise<boolean> = async () => false,
 ): AfLegacyRouteGuard {
   const sessionRun = (session: Session): string | null => {
     const s = session as { af_run?: string | null; afScope?: { run?: string | null } | null };
     return s.af_run ?? s.afScope?.run ?? null;
   };
 
-  const runStatus = (runId: string, _session?: Session): AfRunStatus | null => {
+  const runStatus = (runId: string, session?: Session): AfRunStatus | null => {
     for (const proj of projectionDb.getProjects()) {
       const run = projectionDb.getRun(proj.id, runId);
-      if (run) {
-        const leaves = Array.isArray(run.row?.scope?.leaves)
-          ? (run.row.scope.leaves as Array<{
-              leaf?: string;
-              members?: number;
-              supervisor_alive?: boolean;
-            }>)
-          : [];
-        const hasLiveWorkerLeaf = leaves.some((l) =>
-          Boolean(
-            l.leaf &&
-              l.leaf !== "control" &&
-              !l.leaf.startsWith("control-") &&
-              (l.members ?? 0) > 0 &&
-              l.supervisor_alive === true,
-          ),
-        );
-        const hasLiveWorker = hasLiveWorkerLeaf;
-        return {
-          run: run.run,
-          projectId: run.project,
-          desired: (run.desired as AfRunDesired) ?? "unknown",
-          hasLiveWorker,
-          worktree: run.row?.worktree ?? null,
-        };
-      }
+      if (!run) continue;
+      const scope = session?.afScope;
+      const attempt = run.row.attempt;
+      const hasLiveWorker =
+        !!session &&
+        sessionRun(session) === runId &&
+        !session.archivedAt &&
+        (session.status === "idle" ||
+          session.status === "running" ||
+          session.status === "waiting" ||
+          session.status === "interrupted") &&
+        (scope?.role === undefined || scope.role === "worker") &&
+        (!attempt || (scope?.attempt === attempt.n && scope.task === attempt.task)) &&
+        run.desired === "live" &&
+        run.row.intent_pending === false &&
+        (run.card_state === "WORKING" || run.card_state === "NEEDS_YOU");
+      return {
+        run: run.run,
+        projectId: run.project,
+        desired: (run.desired as AfRunDesired) ?? "unknown",
+        hasLiveWorker,
+        worktree: run.row.worktree ?? null,
+      };
     }
     return null;
   };
@@ -300,7 +300,7 @@ export function createLiveAfLegacyGuard(
     return sessionWorkdir(session) || homeDir;
   };
 
-  const abortRun = async (runId: string, session: Session): Promise<void> => {
+  const abortRun = async (runId: string, session: Session): Promise<boolean> => {
     const cwd = resolveProjectCwd(runId, session);
     const res = await afInvoker({
       argv: ["abort", "--run", runId],
@@ -312,6 +312,7 @@ export function createLiveAfLegacyGuard(
     if (res.code !== 0 && res.code !== 4) {
       throw new Error(`af abort failed with code ${res.code}: ${res.stderr || res.stdout}`);
     }
+    return res.code === 0;
   };
 
   const closeRun = async (runId: string, session: Session): Promise<void> => {
@@ -323,7 +324,14 @@ export function createLiveAfLegacyGuard(
       human: true,
     });
     if (res.timedOut) throw new Error(`af reconcile --end-workers timed out for run ${runId}`);
-    if (res.code !== 0 && res.code !== 4) {
+    if (res.code === 4) {
+      throw new ServiceError(
+        409,
+        "af_cleanup_pending",
+        "Cannot archive while af cleanup is pending",
+      );
+    }
+    if (res.code !== 0) {
       throw new Error(
         `af reconcile --end-workers failed with code ${res.code}: ${res.stderr || res.stdout}`,
       );
@@ -339,6 +347,7 @@ export function createLiveAfLegacyGuard(
     afInboxIdsForFilter,
     abortRun,
     closeRun,
+    workerIsHosted,
   };
 
   return createAfLegacyRouteGuard(backing);
@@ -410,6 +419,35 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     flushMs: opts.realtimeFlushMs,
     updateStatus: () => services.updates.snapshot(),
     artifacts: { artifactForPath: (path) => services.artifacts.artifactForPath(path) },
+    presentDomainEvents: (events) => {
+      if (!projectionDb?.isInitialized()) return events;
+      const projects = afProjectView(
+        services.projects.list({ includeArchived: true }),
+        projectionDb,
+      );
+      return events.map((event) => {
+        if (
+          event.type !== "session.created" &&
+          event.type !== "session.updated" &&
+          event.type !== "project.created" &&
+          event.type !== "project.updated"
+        )
+          return event;
+        const parsed = EventEnvelope.safeParse(event);
+        if (!parsed.success) return event;
+        const env = parsed.data;
+        if (env.type === "session.created" || env.type === "session.updated") {
+          return {
+            ...event,
+            payload: { ...env.payload, session: projects.publicSession(env.payload.session) },
+          };
+        }
+        if (env.type === "project.created" || env.type === "project.updated") {
+          return { ...event, payload: { project: projects.publicProject(env.payload.project) } };
+        }
+        return event;
+      });
+    },
   });
   const secrets =
     opts.secrets === "memory"
@@ -453,6 +491,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
 
   let projector: Projector | undefined;
   if (projectionDb) {
+    const activeProjection = projectionDb;
     let lastSnapshotJson: string | undefined;
     projector = new Projector({
       db: projectionDb,
@@ -461,6 +500,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       onSnapshot: (snapshot) => {
         const json = JSON.stringify(snapshot);
         if (json !== lastSnapshotJson) {
+          saveAfProjectLinks(activeProjection);
           lastSnapshotJson = json;
           hub.broadcastResync("projection_updated");
         }
@@ -469,13 +509,23 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         log(`Projector error: ${err instanceof Error ? err.message : String(err)}`);
       },
     });
-    void projector.start();
   }
 
   const afGuard =
     opts.afLegacyGuard ??
     (projectionDb
-      ? createLiveAfLegacyGuard(projectionDb, afInvokeFn, paths.home)
+      ? createLiveAfLegacyGuard(projectionDb, afInvokeFn, paths.home, async (session) => {
+          const runner = runners.forSession(session.id);
+          if (!runner.isConnected()) return false;
+          try {
+            const status = await runner.request({ name: "runner.status" });
+            return status.sessions.some(
+              (worker) => worker.sessionId === session.id && worker.state !== "closing",
+            );
+          } catch {
+            return false;
+          }
+        })
       : DEFAULT_AF_LEGACY_GUARD);
 
   let instanceResolvedHostId: string | null | undefined;
@@ -538,6 +588,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     afInvoker,
     log,
   });
+  function saveAfProjectLinks(db: ProjectionDb) {
+    afProjectView(services.projects.list({ includeArchived: true }), db).saveLinks();
+  }
+
+  if (projectionDb) saveAfProjectLinks(projectionDb);
+  void projector?.start();
   // Find out early whether `generate_image` can be offered to agents.
   void services.images.refresh();
   services.lifecycle.start();

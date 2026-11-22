@@ -130,22 +130,26 @@ fi
 
 if [ "$cmd" = "start" ]; then
   req_id="req-e2e"
+  origin=""
   while [ $# -gt 0 ]; do
     if [ "$1" = "--request-id" ]; then
       req_id="$2"
+      shift 2
+    elif [ "$1" = "--origin" ]; then
+      origin="$2"
       shift 2
     else
       shift
     fi
   done
-  printf '{"requested":"%s","run":"run-e2e"}\\n' "$req_id"
+  printf '{"requested":"%s","origin":"%s","run":"run-e2e"}\\n' "$req_id" "$origin"
   exit 0
 fi
 
 if [ "$cmd" = "project" ] && [ "$1" = "add" ]; then
   proj_path="$2"
   [ -z "$proj_path" ] && proj_path="/repo"
-  node -e '
+  exec node -e '
     const fs = require("node:fs");
     const path = require("node:path");
     const stateRoot = process.env.AGENT_FLOW_STATE_ROOT || process.argv[1];
@@ -159,13 +163,16 @@ if [ "$cmd" = "project" ] && [ "$1" = "add" ]; then
     const existing = board.projects.find((p) => p.path === pPath);
     const projId = existing ? existing.id : (pPath === "/repo" ? "proj-c13" : "proj-" + path.basename(pPath));
     if (!existing) {
-      board.projects.push({ id: projId, path: pPath });
+      board.projects.push({
+        id: projId,
+        path: pPath,
+        board: { cards: [], runs: [] },
+      });
     }
     fs.writeFileSync(boardFile, JSON.stringify(board));
-    fs.appendFileSync(path.join(stateRoot, "events.log"), JSON.stringify({ event: "board", path: pPath }) + "\n");
-    console.log(JSON.stringify({ ok: true, project: { id: projId, path: pPath }, kit: { action: "current", version: "0.2.0" } }));
+    fs.appendFileSync(path.join(stateRoot, "events.log"), JSON.stringify({ event: "board", path: pPath }) + "\\n");
+    console.log(JSON.stringify({ project: { id: projId, path: pPath }, added: !existing, kit: { action: "current", version: "0.2.0", capabilities: [] } }));
   ' "\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}" "$proj_path"
-  exit 0
 fi
 
 if [ "$cmd" = "install" ]; then

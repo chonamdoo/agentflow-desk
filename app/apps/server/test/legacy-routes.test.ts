@@ -131,6 +131,7 @@ function createTestBacking(): {
       state.abortedRuns.push(runId);
       const rec = state.runs.get(runId);
       if (rec) rec.desired = "aborted";
+      return true;
     },
     closeRun: async (runId) => {
       state.closedRuns.push(runId);
@@ -1234,14 +1235,14 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     state.sessionToRun.set("q-undef-worker", "run-undef-worker");
     const resUndefWorker = await api(srv, "POST", "/sessions/q-undef-worker/queue/m1/send-now");
     expect(resUndefWorker.status).toBe(409);
-    expect(guard.canAutoDeliverQueue(undefWorkerRunning)).toBe(false);
+    expect(await guard.canAutoDeliverQueue(undefWorkerRunning)).toBe(false);
 
-    expect(guard.canAutoDeliverQueue(withWorkerSess)).toBe(true);
-    expect(guard.canAutoDeliverQueue(makeSessionRecord({ id: "non-af-q", cwd: repoDir }))).toBe(
-      true,
-    );
-    expect(guard.canAutoDeliverQueue(noWorkerSess)).toBe(false);
-    expect(guard.canAutoDeliverQueue(pausedSess)).toBe(false);
+    expect(await guard.canAutoDeliverQueue(withWorkerSess)).toBe(true);
+    expect(
+      await guard.canAutoDeliverQueue(makeSessionRecord({ id: "non-af-q", cwd: repoDir })),
+    ).toBe(true);
+    expect(await guard.canAutoDeliverQueue(noWorkerSess)).toBe(false);
+    expect(await guard.canAutoDeliverQueue(pausedSess)).toBe(false);
 
     const resPaused = await api(srv, "POST", "/sessions/q-paused/queue/m1/send-now");
     expect(resPaused.status).toBe(409);

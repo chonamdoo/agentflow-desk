@@ -34,6 +34,32 @@ export type ApiError = z.infer<typeof ApiError>;
 
 // ---------------------------------------------------------------- projects
 
+export const AfProjectRegistration = z.object({
+  project: z.object({
+    id: z.string().min(1),
+    path: z.string().min(1),
+  }),
+  added: z.boolean(),
+  kit: z.object({
+    action: z.enum(["installed", "upgraded", "current", "blocked"]),
+    version: z.string(),
+    capabilities: z.array(z.string()),
+  }),
+});
+export type AfProjectRegistration = z.infer<typeof AfProjectRegistration>;
+
+export const AfOperationResult = z.object({
+  code: z.number(),
+  stdout: z.string(),
+  stderr: z.string(),
+  timedOut: z.boolean(),
+  requested: z.string().optional(),
+  origin: z.string().optional(),
+  run: z.string().optional(),
+  registration: AfProjectRegistration.optional(),
+});
+export type AfOperationResult = z.infer<typeof AfOperationResult>;
+
 /** Package managers CodeDen recognises when adding a project (§14 step 5). */
 export const PackageManager = z.enum(["pnpm", "npm", "yarn", "bun"]);
 export type PackageManager = z.infer<typeof PackageManager>;

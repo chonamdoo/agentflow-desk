@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  AfOperationResult,
   ARCHIVED_SESSIONS_DEFAULT_LIMIT,
   ArchivedSessionsPage,
   ArchivedSessionsQuery,
@@ -484,4 +485,25 @@ describe("api schemas", () => {
   it("defaults setup to not completed", () => {
     expect(defaultSettings().setup).toEqual({ completed: false, completedAt: null });
   });
+});
+
+it("round-trips AF project registration with an authoritative ID", () => {
+  const result = {
+    code: 0,
+    stdout: "",
+    stderr: "",
+    timedOut: false,
+    registration: {
+      project: { id: "registered-af-project", path: "/repos/demo" },
+      added: true,
+      kit: { action: "installed", version: "0.2.0", capabilities: ["afdesk/1"] },
+    },
+  };
+  expect(AfOperationResult.parse(JSON.parse(JSON.stringify(result)))).toEqual(result);
+  expect(
+    AfOperationResult.safeParse({
+      ...result,
+      registration: { ...result.registration, project: { path: "/repos/demo" } },
+    }).success,
+  ).toBe(false);
 });

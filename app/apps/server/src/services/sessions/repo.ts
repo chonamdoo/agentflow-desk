@@ -173,9 +173,10 @@ export class SessionRepo {
     return meta ? SessionStartMeta.parse(meta) : null;
   }
 
-  list(query: ListSessionsQuery = {}): Session[] {
+  list(query: ListSessionsQuery = {}, projectIds?: string[]): Session[] {
     const conditions: SQL[] = [];
-    if (query.projectId) conditions.push(eq(sessions.projectId, query.projectId));
+    if (projectIds) conditions.push(inArray(sessions.projectId, projectIds));
+    else if (query.projectId) conditions.push(eq(sessions.projectId, query.projectId));
     if (query.status?.length) conditions.push(inArray(sessions.status, query.status));
     if (query.workKey) conditions.push(eq(sessions.workKey, query.workKey));
     if (query.role) conditions.push(eq(sessions.role, query.role));

@@ -498,6 +498,8 @@ function runInTransaction(client: DatabaseSync, fn: () => void): void {
   }
 }
 
+const DISPLAY_PROJECT_LINK_PREFIX = "display_project_link:";
+
 export class ProjectionDb {
   readonly dbPath: string;
   private client!: DatabaseSync;
@@ -527,6 +529,9 @@ export class ProjectionDb {
     this.withRecovery(() => {
       runInTransaction(this.client, () => {
         this.writeProjectInActiveTxn(entry);
+        this.client
+          .prepare("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)")
+          .run("board_schema", "af-board/1");
       });
     });
   }
@@ -619,6 +624,31 @@ export class ProjectionDb {
     }
   }
 
+  isInitialized(): boolean {
+    return this.getMeta("board_schema") !== null;
+  }
+
+  getProjectDisplayLinks(): ReadonlyMap<string, string> {
+    return this.withRecovery(() => {
+      const rows = this.client
+        .prepare("SELECT k, v FROM meta WHERE k GLOB ?")
+        .all(`${DISPLAY_PROJECT_LINK_PREFIX}*`) as Array<{ k: string; v: string }>;
+      return new Map(rows.map(({ k, v }) => [k.slice(DISPLAY_PROJECT_LINK_PREFIX.length), v]));
+    });
+  }
+
+  rememberProjectDisplayLinks(links: Array<[string, string]>): void {
+    if (links.length === 0) return;
+    this.withRecovery(() => {
+      runInTransaction(this.client, () => {
+        const insert = this.client.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)");
+        for (const [storedId, afId] of links) {
+          insert.run(`${DISPLAY_PROJECT_LINK_PREFIX}${storedId}`, afId);
+        }
+      });
+    });
+  }
+
   getProjects(): ProjectionProjectRecord[] {
     return this.withRecovery(() => this.readProjects(this.client));
   }
@@ -697,8 +727,8 @@ export class ProjectionDb {
         const runs = this.readRuns(this.client);
         const cards = this.readCards(this.client);
         const metaRows = this.client
-          .prepare("SELECT k, v FROM meta ORDER BY k ASC")
-          .all() as Array<{
+          .prepare("SELECT k, v FROM meta WHERE k NOT GLOB ? ORDER BY k ASC")
+          .all(`${DISPLAY_PROJECT_LINK_PREFIX}*`) as Array<{
           k: string;
           v: string;
         }>;

@@ -90,6 +90,7 @@ export function mockProjectApi(world: MockWorld): MockProjectApi {
         updatedAt: now,
         archivedAt: null,
       };
+      world.addedProjects.set(path, project);
       world.emitDomain({ type: "project.created", sessionId: null, payload: { project } });
       return later(
         {

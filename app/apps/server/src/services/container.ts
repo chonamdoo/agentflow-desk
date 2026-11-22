@@ -1,12 +1,8 @@
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import { messageFrom, Project, type Session } from "@codeden/contracts";
+import { join } from "node:path";
+import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
-import {
-  type AfLegacyRouteGuard,
-  canonicalPath,
-  DEFAULT_AF_LEGACY_GUARD,
-} from "../af/legacy-guard";
+import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
 import type { ProjectionDb } from "../af/projection-db";
 import type { AfInvokerLike } from "../af/routes-table";
 import {
@@ -28,7 +24,6 @@ import { reportedCommands } from "./agent-config/slash-commands";
 import { ArtifactService } from "./artifacts";
 import { AutomationService, type AutomationServiceDeps } from "./automations/automation-service";
 import { BrowserService } from "./browser/browser-service";
-import { ServiceError } from "./errors";
 import { type Exec, runTool } from "./exec";
 import { type FactoryOptions, FactoryService } from "./factory/factory-service";
 import { type FactoryGithub, GithubFactoryPort } from "./factory/github-port";
@@ -46,7 +41,8 @@ import {
   OrchestrationService,
 } from "./orchestration/orchestration-service";
 import type { AutomationPort, GithubPort } from "./orchestration/ports";
-import { ProjectService, slugify } from "./projects/project-service";
+import { afProjectView } from "./projects/af-projects";
+import { ProjectService } from "./projects/project-service";
 import { ProjectRedetector } from "./projects/redetector";
 import { ProviderHistoryService } from "./providers/history";
 import {
@@ -256,49 +252,13 @@ export function createServices(opts: ServicesOptions): AppServices {
         return (id: string) => {
           const pdb =
             typeof opts.projectionDb === "function" ? opts.projectionDb() : opts.projectionDb;
-          const afProj = pdb
-            ? pdb
-                .getProjects()
-                .find((p) => p.id === id || canonicalPath(p.path) === canonicalPath(id))
-            : undefined;
-          try {
-            const project = target.get(id);
-            if (afProj) {
-              return { ...project, id: afProj.id, path: afProj.path };
-            }
-            return project;
-          } catch (err) {
-            if (!(err instanceof ServiceError && err.status === 404)) throw err;
-            if (afProj) {
-              const canonAfPath = canonicalPath(afProj.path);
-              const existing = target
-                .list({ includeArchived: true })
-                .find((p) => canonicalPath(p.path) === canonAfPath);
-              if (existing) {
-                return { ...existing, id: afProj.id, path: afProj.path };
-              }
-              const name = basename(afProj.path) || afProj.id;
-              const now = new Date().toISOString();
-              return Project.parse({
-                kind: "local",
-                id: afProj.id,
-                name,
-                slug: slugify(name),
-                path: afProj.path,
-                isGitRepo: true,
-                defaultBranch: "main",
-                defaultProvider: null,
-                defaultModel: null,
-                defaultEffort: null,
-                autonomy: null,
-                timezone: null,
-                archivedAt: null,
-                createdAt: now,
-                updatedAt: now,
-              });
-            }
-            throw err;
-          }
+          if (!pdb) return target.get(id);
+          const view = afProjectView(target.list({ includeArchived: true }), pdb);
+          const af = view.projected(id);
+          if (!af) return target.get(id);
+          const stored = view.storageProject(id);
+          if (stored) return { ...stored, path: af.path };
+          return view.get(id) ?? target.get(id);
         };
       }
       return Reflect.get(target, prop, receiver);

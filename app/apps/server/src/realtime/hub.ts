@@ -49,6 +49,7 @@ export interface WsHubOptions {
    * it, such paths are cut down to their file name.
    */
   artifacts?: ArtifactLookup;
+  presentDomainEvents?: (events: RawEventEnvelope[]) => RawEventEnvelope[];
 }
 
 const noArtifacts: ArtifactLookup = { artifactForPath: () => undefined };
@@ -284,7 +285,8 @@ export class WsHub {
 
   /** Events as sent to a client: deltas merged, attachment paths mapped. */
   private present(events: RawEventEnvelope[]): RawEventEnvelope[] {
-    return coalesceEvents(events).map((e) => clientEvent(e, this.artifacts));
+    const coalesced = coalesceEvents(events).map((e) => clientEvent(e, this.artifacts));
+    return this.opts.presentDomainEvents?.(coalesced) ?? coalesced;
   }
 }
 

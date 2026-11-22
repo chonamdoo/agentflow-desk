@@ -80,7 +80,9 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
   const orchestrator = data?.sessions.find((s) => s.role === "orchestrator");
   const waiting = data?.sessions.filter((s) => s.status === "waiting" && s.role === "agent") ?? [];
   const projectName = (id: string | null) => data?.projects.find((p) => p.id === id)?.name ?? "";
-  const { pinned, others } = splitPinned(data?.projects ?? []);
+  const fixedOrder = data?.af !== undefined;
+  const projects = data?.projects ?? [];
+  const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
 
   return (
     <aside
@@ -207,6 +209,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
               projects={others}
               sessions={data?.sessions ?? []}
               label="Projects"
+              fixedOrder={fixedOrder}
             />
           </section>
           {data && data.projects.length === 0 && (

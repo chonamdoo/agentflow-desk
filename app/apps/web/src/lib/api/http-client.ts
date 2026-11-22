@@ -1,4 +1,5 @@
 import {
+  AfOperationResult,
   type AfState,
   ArchivedSessionsPage,
   ClaudeSdkStatus,
@@ -147,7 +148,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     // A 409 conflict is persisted by the server (`conflictId`) and listed by `listConflicts`.
     startSession: (input) => fetchStart(origin, input),
     async stopSession(id) {
-      await post(`/sessions/${enc(id)}/stop`);
+      const response = await http.raw("POST", `/sessions/${enc(id)}/stop`);
+      return response.status === 202 ? "pending" : undefined;
     },
     forkSession: (id, req) =>
       post(`/sessions/${enc(id)}/fork`, req ?? {}, (v) => ForkSessionResponse.parse(v)),
@@ -264,20 +266,13 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     speechSummary: (text) =>
       post("/utility/speech-summary", { text }, (v) => SpeechSummaryResponse.parse(v)),
     afOp: async (op, body) => {
-      const res = (await post(`/af/${enc(op)}`, body ?? {}, (v) => v)) as {
-        code?: number;
-        stdout?: string;
-        stderr?: string;
-        timedOut?: boolean;
-        requested?: string;
-        origin?: string;
-        run?: string;
-      };
-      if (res?.timedOut) {
+      const res = await post(`/af/${enc(op)}`, body ?? {}, AfOperationResult.parse);
+      if (res.timedOut) {
         throw new Error(`af ${op} timed out`);
       }
-      if (typeof res?.code === "number" && res.code !== 0 && res.code !== 4) {
-        const detail = (res.stderr || res.stdout || "").trim();
+      const reportsPartial = op === "abort" || op === "abort-run" || op === "resume";
+      if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
+        const detail = (res.stderr || res.stdout).trim();
         throw new Error(
           detail
             ? `af ${op} failed (exit ${res.code}): ${detail}`

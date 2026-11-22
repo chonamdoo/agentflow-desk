@@ -1,4 +1,5 @@
 import type {
+  AfOperationResult,
   AfState,
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
@@ -169,7 +170,7 @@ export interface CodeDenClient {
   compactSession(sessionId: string): Promise<CompactSessionResponse>;
   respond(sessionId: string, requestId: string, response: RuntimeResponse): Promise<void>;
   startSession(input: StartSessionRequestInit): Promise<StartSessionResponse>;
-  stopSession(sessionId: string): Promise<void>;
+  stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**
    * A new session that continues this one's conversation (the provider's fork) in a new
    * worktree started from its latest checkpoint (§9). The source is left as it is.
@@ -252,7 +253,7 @@ export interface CodeDenClient {
   /** Autonomy modes, the vision, the factory panel and kill switches (§10.1, experimental). */
   readonly factory: FactoryApi;
 
-  afOp(op: string, body?: unknown): Promise<unknown>;
+  afOp(op: string, body?: unknown): Promise<AfOperationResult>;
   getAfState(): Promise<AfState>;
 
   // Settings.

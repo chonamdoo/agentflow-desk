@@ -1,3 +1,4 @@
+import type { AfOperationResult } from "@codeden/contracts";
 import type { z } from "zod";
 import { conflict, ServiceError } from "../services/errors";
 import {
@@ -12,7 +13,9 @@ import {
   RunScopedSchema,
   type StartInput,
   StartSchema,
+  UuidSchema,
 } from "./routes-schemas";
+import { parseProjectAddOutput } from "./tools";
 
 export interface AfCall {
   argv: string[];
@@ -90,6 +93,7 @@ export interface AfRouteEntry<TInput = unknown> {
   readonly schema: z.ZodType<TInput>;
   readonly cwdScope: AfCwdScope;
   readonly responseMode: AfResponseMode;
+  readonly mapResult?: (result: AfOperationResult) => AfOperationResult;
   readonly buildCall: (input: TInput, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
 }
 
@@ -213,12 +217,14 @@ function defineRoute<TSchema extends z.ZodType>(entry: {
   readonly schema: TSchema;
   readonly cwdScope: AfCwdScope;
   readonly responseMode: AfResponseMode;
+  readonly mapResult?: (result: AfOperationResult) => AfOperationResult;
   readonly buildCall: (input: z.infer<TSchema>, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
 }): AfRouteEntry {
   return Object.freeze({
     schema: entry.schema,
     cwdScope: entry.cwdScope,
     responseMode: entry.responseMode,
+    mapResult: entry.mapResult,
     buildCall: entry.buildCall as (input: unknown, ctx: AfBuildContext) => AfCall | Promise<AfCall>,
   });
 }
@@ -285,7 +291,20 @@ const ROUTE_DEFINITIONS = {
       };
     },
   }),
-  abort: cardScopedRoute((card) => ["abort", "--origin", `card:${card}`]),
+  abort: defineRoute({
+    schema: CardScopedSchema.or(ProjectScopedSchema.extend({ request_id: UuidSchema })),
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv:
+        "request_id" in input
+          ? ["abort", "--request", input.request_id]
+          : ["abort", "--origin", `card:${input.card}`],
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  }),
   "abort-run": runScopedRoute((run) => ["abort", "--run", run]),
   pause: runScopedRoute((run) => ["pause", "--run", run]),
   resume: runScopedRoute((run) => ["resume", "--run", run]),
@@ -323,6 +342,19 @@ const ROUTE_DEFINITIONS = {
     schema: ProjectAddSchema,
     cwdScope: "home",
     responseMode: "exit",
+    mapResult: (result) => {
+      if (result.timedOut || result.code !== 0) return result;
+      try {
+        const registration = parseProjectAddOutput(result);
+        return registration.ok ? { ...result, registration } : result;
+      } catch (error) {
+        throw new ServiceError(
+          502,
+          "invalid_project_add_output",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    },
     buildCall: (input, ctx) => ({
       argv: ["project", "add", input.path],
       cwd: ctx.cwd,

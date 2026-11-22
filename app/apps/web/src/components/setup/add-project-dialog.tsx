@@ -1,4 +1,4 @@
-import type { CreateProjectRequest, Project, Snapshot } from "@codeden/contracts";
+import type { CreateProjectRequest, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { FolderOpen, GitBranch } from "lucide-react";
@@ -15,9 +15,9 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { platform } from "@/lib/platform";
-import { snapshotKey } from "@/lib/queries";
-import { withCreatedProject } from "@/lib/snapshot-reducer";
+import { snapshotKey, snapshotQuery } from "@/lib/snapshot-query";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
@@ -38,137 +38,49 @@ export function ProjectSourcePicker({
   const [url, setUrl] = useState("");
   const create = useMutation({
     mutationFn: async (input: CreateProjectRequest) => {
-      if (input.source.type === "local") {
-        const afRes = (await client.afOp("project-add", { path: input.source.path })) as {
-          code?: number;
-          stdout?: string;
-          stderr?: string;
-          timedOut?: boolean;
-          kit?: { action?: string };
-          project?: { id?: string; path?: string };
-        };
-        if (afRes.timedOut || (typeof afRes.code === "number" && afRes.code !== 0)) {
-          throw new Error(afRes.stderr || `af project-add failed with code ${afRes.code}`);
-        }
-        const stdoutTrimmed = (afRes?.stdout || "").trim();
-        let action = afRes?.kit?.action;
-        let afProjId = afRes?.project?.id;
-        if (stdoutTrimmed.startsWith("{")) {
-          try {
-            const parsed = JSON.parse(stdoutTrimmed) as {
-              project?: { id?: string; path?: string };
-              kit?: { action?: string };
-            };
-            if (!afProjId) afProjId = parsed.project?.id;
-            if (!action) action = parsed.kit?.action;
-          } catch {
-            throw new Error("Failed to parse project information from agentflow output");
-          }
-        } else if (!afProjId) {
-          throw new Error("Agentflow did not return valid project JSON");
-        }
-        if (action === "blocked") {
-          throw new Error("Kit upgrade is blocked: unresolved runs exist");
-        }
-        if (action) {
-          toast.info(`Kit: ${action}`);
-        }
-        let createdRes: Awaited<ReturnType<typeof client.createProject>> | undefined;
-        try {
-          createdRes = await client.createProject(input);
-        } catch (err: unknown) {
-          const code = (err as { code?: string })?.code;
-          if (code === "project_exists") {
-            createdRes = undefined;
-          } else {
-            throw err;
-          }
-        }
-        const norm = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
-        let project: Project | undefined;
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          const snap = await client.getSnapshot();
-          const found = snap.projects.find(
-            (p) => (afProjId && p.id === afProjId) || norm(p.path) === norm(input.source.path),
-          );
-          if (found) {
-            project = found;
-            break;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        if (!project) {
-          throw new Error(`Project was registered but not found in server snapshot`);
-        }
-        return {
-          project,
-          detected: createdRes?.detected ?? {
-            github: null,
-            packageManager: null,
-            suggestedSetupCommands: [],
-          },
-          afMode: true,
-        };
-      }
-      const created = await client.createProject(input);
-      const afRes = (await client.afOp("project-add", { path: created.project.path })) as {
-        code?: number;
-        stdout?: string;
-        stderr?: string;
-        timedOut?: boolean;
-        kit?: { action?: string };
-        project?: { id?: string; path?: string };
-      };
-      if (afRes.timedOut || (typeof afRes.code === "number" && afRes.code !== 0)) {
-        throw new Error(afRes.stderr || `af project-add failed with code ${afRes.code}`);
-      }
-      const stdoutTrimmed = (afRes?.stdout || "").trim();
-      let action = afRes?.kit?.action;
-      let afProjId = afRes?.project?.id;
-      if (stdoutTrimmed.startsWith("{")) {
-        try {
-          const parsed = JSON.parse(stdoutTrimmed) as {
-            project?: { id?: string; path?: string };
-            kit?: { action?: string };
-          };
-          if (!afProjId) afProjId = parsed.project?.id;
-          if (!action) action = parsed.kit?.action;
-        } catch {
-          throw new Error("Failed to parse project information from agentflow output");
-        }
-      } else if (!afProjId) {
-        throw new Error("Agentflow did not return valid project JSON");
-      }
-      if (action === "blocked") {
+      const cloned = input.source.type === "clone" ? await client.createProject(input) : undefined;
+      const path = input.source.type === "local" ? input.source.path : cloned?.project.path;
+      if (!path) throw new Error("The cloned project has no path");
+      const { registration } = await client.afOp("project-add", { path });
+      if (!registration) throw new Error("AgentFlow did not return project registration");
+      const { project: registered, kit } = registration;
+      if (kit.action === "blocked") {
         throw new Error("Kit upgrade is blocked: unresolved runs exist");
       }
-      if (action) {
-        toast.info(`Kit: ${action}`);
+      toast.info(`Kit: ${kit.action}`);
+      let detected = cloned?.detected;
+      if (input.source.type === "local" && client.kind === "http") {
+        try {
+          detected = (await client.createProject(input)).detected;
+        } catch (error) {
+          if (!(error instanceof ApiRequestError && error.code === "project_exists")) throw error;
+        }
       }
-      const project: Project = {
-        ...created.project,
-        id: afProjId || created.project.id,
-      };
-      return { project, detected: created.detected, afMode: true };
+
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        await queryClient.fetchQuery({ ...snapshotQuery(client), staleTime: 0 });
+        const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
+        const project = snapshot?.projects.find((entry) => entry.id === registered.id);
+        if (project && snapshot?.af?.projects.some((entry) => entry.id === registered.id)) {
+          return { project, detected };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error("Project was registered but not found in server snapshot");
     },
-    onSuccess: async ({ project, detected, afMode }) => {
-      if (!afMode) {
-        // Known before its live event arrives, so the page `onCreated` opens never says "not found".
-        queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-          s ? withCreatedProject(s, project) : s,
-        );
-      }
+    onSuccess: ({ project, detected }) => {
       const facts = [
-        detected.github ? `GitHub ${detected.github.owner}/${detected.github.repo}` : null,
-        detected.packageManager ? `Detected ${detected.packageManager}` : null,
-        detected.suggestedSetupCommands.length
+        detected?.github ? `GitHub ${detected.github.owner}/${detected.github.repo}` : null,
+        detected?.packageManager ? `Detected ${detected.packageManager}` : null,
+        detected?.suggestedSetupCommands.length
           ? `suggested setup: ${detected.suggestedSetupCommands.join(" && ")}`
           : null,
       ].filter(Boolean);
       toast.success(`Added ${project.name}`, {
         description: facts.length ? facts.join(" · ") : undefined,
       });
+      // Known before its live event arrives, so the page `onCreated` opens never says "not found".
       onCreated(project.id);
     },
     onError: (e) => toast.error("Couldn't add the project", { description: e.message }),

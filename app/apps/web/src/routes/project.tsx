@@ -1,9 +1,7 @@
 import { isFactoryMode } from "@codeden/contracts";
-import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangle,
-  ArrowUpCircle,
   Bot,
   FileText,
   FolderGit2,
@@ -11,9 +9,9 @@ import {
   MessageSquarePlus,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { toast } from "sonner";
 import { AfCardList } from "@/components/af/af-card-list";
 import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
+import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
 import { AfRunPanel } from "@/components/af/af-run-panel";
 import { AutomationsPanel } from "@/components/automations/automations-panel";
 import { SectionLabel } from "@/components/common/bits";
@@ -28,9 +26,8 @@ import { ProjectSettings } from "@/components/project/project-settings";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
-import { useClient } from "@/lib/api";
 import { useProjectStatus } from "@/lib/orchestration";
-import { snapshotKey, useSnapshot } from "@/lib/queries";
+import { useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "./page-header";
@@ -58,12 +55,9 @@ export function ProjectPage({
 }) {
   const { data } = useSnapshot();
   const navigate = useNavigate();
-  const client = useClient();
-  const queryClient = useQueryClient();
   const { work } = useProjectStatus(projectId);
   const sessionsRef = useRef<HTMLElement>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [kitInstalling, setKitInstalling] = useState(false);
   const showArchived = sessionView === "archived";
   useEffect(() => {
     if (showArchived) sessionsRef.current?.scrollIntoView({ block: "start" });
@@ -98,21 +92,6 @@ export function ProjectPage({
     data.af?.runs?.filter((r) => r.project === effectiveAfProjId || r.project === projectId) ??
     [];
   const selectedRun = selectedRunId ? runs.find((r) => r.run === selectedRunId) : null;
-
-  const handleKitInstall = async () => {
-    setKitInstalling(true);
-    try {
-      await client.afOp("install", { project: projectId });
-      await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success("kit 업그레이드가 완료되었습니다.");
-    } catch (err) {
-      toast.error("kit 업그레이드 실패", {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setKitInstalling(false);
-    }
-  };
 
   return (
     <>
@@ -158,17 +137,7 @@ export function ProjectPage({
                     기계와 다름
                   </span>
                 )}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={kitInstalling}
-                  onClick={handleKitInstall}
-                  data-testid="af-kit-install"
-                  className="h-6 px-1.5 text-2xs"
-                >
-                  <ArrowUpCircle className="mr-1 size-3" />
-                  kit 올리기
-                </Button>
+                <AfKitInstallButton projectId={projectId} testId="af-kit-install" />
               </span>
             )}
           </span>

@@ -24,9 +24,10 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
     if (!op) return;
     setBusy(true);
     try {
-      await client.afOp(op, overrideBody ?? body ?? {});
+      const result = await client.afOp(op, overrideBody ?? body ?? {});
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success("처리가 완료되었습니다.");
+      if (result.code === 4) toast.info("취소가 접수되었습니다 (정리 대기 중)");
+      else toast.success("처리가 완료되었습니다.");
     } catch (err) {
       toast.error("처리 실패", {
         description: err instanceof Error ? err.message : String(err),

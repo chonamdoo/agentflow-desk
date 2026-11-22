@@ -511,11 +511,24 @@ export class SessionService {
     const next = this.deps.outbox.peek(id);
     if (!next) return;
     const session = this.deps.repo.get(id);
-    if (this.deps.legacyGuard && !this.deps.legacyGuard.canAutoDeliverQueue(session)) return;
     if (!FLUSHABLE.has(session.status)) return;
+    const afSession = Boolean(
+      this.deps.legacyGuard?.sessionRun(session) ?? session.af_run ?? session.afScope?.run,
+    );
+    if (afSession) {
+      if (!(await this.deps.legacyGuard?.canAutoDeliverQueue(session))) return;
+      if (
+        this.delivering.has(id) ||
+        this.holds.isHeld(id) ||
+        this.deps.outbox.peek(id)?.id !== next.id
+      )
+        return;
+      const current = this.deps.repo.get(id);
+      if (current.archivedAt || !FLUSHABLE.has(current.status)) return;
+    }
     this.deps.outbox.remove(next, "sent");
     try {
-      await this.sendNow(session, next.input, next.from);
+      await this.sendNow(session, next.input, next.from, !afSession);
     } catch (error) {
       if (isTurnRunningError(error)) {
         this.deps.outbox.restore(next);
@@ -525,7 +538,7 @@ export class SessionService {
       const transient = isTransientRunnerError(error);
       this.holds.hold(id, transient);
       this.deps.outbox.restore(next);
-      if (!transient && session.status !== "failed") {
+      if (!afSession && !transient && session.status !== "failed") {
         this.deps.launcher.fail(id, `send-${Date.now()}`, error);
       }
     }
@@ -578,7 +591,12 @@ export class SessionService {
    * Start a turn. Marks the session `delivering` before anything is awaited; messages queued
    * meanwhile are delivered once it is settled again (`flushIfSettled`).
    */
-  private async sendNow(session: Session, raw: UserInput, from: QueueSender): Promise<void> {
+  private async sendNow(
+    session: Session,
+    raw: UserInput,
+    from: QueueSender,
+    allowResume = true,
+  ): Promise<void> {
     this.delivering.add(session.id);
     try {
       // A new message takes over from a check run; the loop's own message comes after its run.
@@ -586,7 +604,7 @@ export class SessionService {
       this.countChecksRound(session.id, raw, from);
       const decorated = this.inputDecorator?.(session, raw, from) ?? { input: raw };
       try {
-        await this.deliver(session, this.forRunner(session, decorated.input));
+        await this.deliver(session, this.forRunner(session, decorated.input), allowResume);
       } catch (error) {
         decorated.failed?.(error);
         throw error;
@@ -624,7 +642,7 @@ export class SessionService {
   }
 
   /** Hand a turn's input to the runner, resuming the session when it no longer hosts it. */
-  private async deliver(session: Session, input: UserInput): Promise<void> {
+  private async deliver(session: Session, input: UserInput, allowResume: boolean): Promise<void> {
     const runner = this.runnerOf(session.id);
     await applyPendingConfig(this.deps.repo, runner, session);
     const previous = session.status;
@@ -638,7 +656,7 @@ export class SessionService {
     try {
       // Cleanup removed the worktree (§9), or a container session's start failed and took its
       // container with it: make it again, then resume through the provider.
-      if (session.worktreeRemovedAt || this.needsSandbox(session)) {
+      if (allowResume && (session.worktreeRemovedAt || this.needsSandbox(session))) {
         await this.deps.launcher.resume(this.deps.repo.get(session.id), input);
         return;
       }
@@ -646,7 +664,7 @@ export class SessionService {
         await runner.request({ name: "session.send", sessionId: session.id, input });
       } catch (error) {
         // The runner no longer hosts it (restart, stopped): resume through the provider.
-        if (runnerErrorCode(error) !== "unknown_session") throw error;
+        if (!allowResume || runnerErrorCode(error) !== "unknown_session") throw error;
         await this.deps.launcher.resume(this.deps.repo.get(session.id), input);
       }
     } catch (error) {

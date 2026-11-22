@@ -12,7 +12,7 @@ import type { CodeDenClient } from "./api/client";
 import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
 import { invalidateFactory } from "./factory";
-import { snapshotKey } from "./queries";
+import { newerSnapshot, snapshotKey } from "./snapshot-query";
 import { applyDomainEvent } from "./snapshot-reducer";
 import { updatesKey } from "./updates";
 
@@ -83,48 +83,91 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     for (const l of listeners) l(env);
   };
 
-  let inFlight: Promise<Snapshot> | null = null;
-  let queued = false;
+  let inFlight: ReturnType<typeof load> | undefined;
+  let restartInProgress = false;
+  let generation = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryDelay = 500;
+  let projectionPending = false;
 
-  const doFetch = async (restarted?: boolean): Promise<Snapshot> => {
+  const invalidateOtherQueries = () =>
+    void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
+
+  const load = async () => {
+    const requestedGeneration = generation;
     const snap = await client.getSnapshot();
-    let resolved = snap;
-    queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
-      if (!restarted && current && current.seq > snap.seq) {
-        resolved = {
-          ...current,
-          af: snap.af,
-        };
-        return resolved;
-      }
-      resolved = snap;
-      return snap;
+    if (stopped || requestedGeneration !== generation || restartInProgress) {
+      return { snap, stale: false };
+    }
+    let stale = false;
+    const cached = queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
+      const next = newerSnapshot(current, snap);
+      stale = next !== snap;
+      return next;
     });
-    return resolved;
+    return { snap: cached ?? snap, stale };
   };
 
-  const load = async (restarted?: boolean): Promise<Snapshot> => {
-    if (inFlight) {
-      if (!restarted) {
-        queued = true;
-        return inFlight;
-      }
-      try {
-        await inFlight;
-      } catch {}
-      if (stopped) return client.getSnapshot();
+  const recoverRestart = async () => {
+    try {
+      const snap = await client.getSnapshot();
+      if (stopped) return;
+      await queryClient.cancelQueries({ queryKey: snapshotKey }, { revert: false, silent: true });
+      if (stopped) return;
+      queryClient.getQueryCache().find({ queryKey: snapshotKey, exact: true })?.reset();
+      queryClient.setQueryData(snapshotKey, snap);
+      restartInProgress = false;
+      retryDelay = 500;
+      conn().setSeq(snap.seq);
+      conn().setRunner(snap.runner, snap.runners);
+      invalidateOtherQueries();
+      connect(snap.seq);
+    } catch {
+      if (stopped) return;
+      retryTimer = setTimeout(() => void recoverRestart(), retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 10_000);
     }
-    const currentPromise = doFetch(restarted).finally(() => {
-      if (inFlight === currentPromise) {
-        inFlight = null;
+  };
+
+  const refresh = (reason: "gap" | "too_far_behind" | "projection_updated") => {
+    if (restartInProgress) return;
+    if (inFlight) {
+      if (reason === "projection_updated") {
+        projectionPending = true;
+      } else {
+        void inFlight.then(
+          () => refresh(reason),
+          () => refresh(reason),
+        );
       }
-      if (queued && !stopped) {
-        queued = false;
-        void load().catch(() => conn().setSocket("closed"));
-      }
-    });
-    inFlight = currentPromise;
-    return currentPromise;
+      return;
+    }
+    if (stopped) return;
+    const requestedGeneration = generation;
+    const request = load();
+    inFlight = request;
+    void request
+      .then(({ snap, stale }) => {
+        if (stopped || requestedGeneration !== generation || restartInProgress) return;
+        if (stale && reason === "projection_updated") projectionPending = true;
+        const effectiveSeq = Math.max(snap.seq, conn().seq);
+        conn().setSeq(effectiveSeq);
+        invalidateOtherQueries();
+        if (reason !== "projection_updated") connect(effectiveSeq);
+      })
+      .catch(() => {
+        if (!stopped && requestedGeneration === generation && !restartInProgress) {
+          conn().setSocket("closed");
+        }
+      })
+      .finally(() => {
+        if (inFlight !== request) return;
+        inFlight = undefined;
+        if (projectionPending && !stopped) {
+          projectionPending = false;
+          refresh("projection_updated");
+        }
+      });
   };
 
   const connect = (fromSeq: number) => {
@@ -142,24 +185,25 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           queryClient.setQueryData(updatesKey, msg.update);
           break;
         case "events":
-          for (const e of msg.events) apply(e);
+          if (!restartInProgress) for (const e of msg.events) apply(e);
           break;
         case "resync":
           // The server can't replay the gap: reload everything and resubscribe.
-          void load(msg.reason === "server_restarted")
-            .then((snap) => {
-              if (stopped) return;
-              const effectiveSeq =
-                msg.reason === "server_restarted" ? snap.seq : Math.max(snap.seq, conn().seq);
-              conn().setSeq(effectiveSeq);
-              void queryClient.invalidateQueries({
-                predicate: (q) => q.queryKey[0] !== "snapshot",
-              });
-              if (msg.reason !== "projection_updated") {
-                connect(effectiveSeq);
-              }
-            })
-            .catch(() => conn().setSocket("closed"));
+          if (msg.reason === "server_restarted") {
+            if (!restartInProgress) {
+              restartInProgress = true;
+              generation += 1;
+              inFlight = undefined;
+              projectionPending = false;
+              void queryClient.cancelQueries(
+                { queryKey: snapshotKey },
+                { revert: false, silent: true },
+              );
+              void recoverRestart();
+            }
+          } else {
+            refresh(msg.reason);
+          }
           break;
         default:
           break;
@@ -168,7 +212,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   load()
-    .then((snap) => {
+    .then(({ snap }) => {
       if (stopped) return;
       conn().setAuth("ok");
       conn().setSeq(snap.seq);
@@ -179,6 +223,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   return () => {
     stopped = true;
+    clearTimeout(retryTimer);
     offState();
     unsubscribe?.();
   };

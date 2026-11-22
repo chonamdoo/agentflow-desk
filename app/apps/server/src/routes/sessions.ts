@@ -1,4 +1,3 @@
-import { basename } from "node:path";
 import {
   ArchiveSessionRequest,
   type CompactSessionResponse,
@@ -8,7 +7,7 @@ import {
   HandoffSessionRequest,
   type HandoffSessionResponse,
   ListSessionsQuery,
-  Project,
+  type Project,
   type QueuedMessageList,
   RespondRequest,
   ReviewSessionRequest,
@@ -21,19 +20,16 @@ import {
   type ToolOutputResponse,
   UpdateSessionRequest,
 } from "@codeden/contracts";
-import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   type AfLegacyRouteGuard,
-  canonicalPath,
   DEFAULT_AF_LEGACY_GUARD,
   isPureSlashCommand,
   isSessionTurnActive,
 } from "../af/legacy-guard";
-import { projects } from "../db/schema";
 import type { AppServices } from "../services/container";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
-import { slugify } from "../services/projects/project-service";
+import { afProjectDefaults, afProjectView } from "../services/projects/af-projects";
 import { clientItemRecord } from "../services/sessions/client-items";
 import { exportSessionTranscript } from "../services/sessions/transcript-export";
 import { jsonBody, queryOf } from "./validate";
@@ -45,113 +41,39 @@ import { jsonBody, queryOf } from "./validate";
  */
 export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLegacyRouteGuard) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
+  const projectView = () =>
+    afProjectView(
+      s.projects.list({ includeArchived: true }),
+      typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb,
+    );
   return (
     new Hono()
       .get("/", queryOf(ListSessionsQuery), (c) => {
         const query = c.req.valid("query");
-        let list = s.sessionRepo.list(query);
-        const pdb = typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb;
-        if (pdb) {
-          const afProjects = pdb.getProjects();
-          const sqliteProjects = s.db.select().from(projects).all();
-          const sqliteToAf = new Map<string, string>();
-          for (const af of afProjects) {
-            const canonAf = canonicalPath(af.path);
-            const foundSqlite = sqliteProjects.find((p) =>
-              Boolean(p.path && canonicalPath(p.path) === canonAf),
-            );
-            if (foundSqlite) {
-              sqliteToAf.set(foundSqlite.id, af.id);
-            }
-          }
-          if (query.projectId && list.length === 0) {
-            for (const [sqId, afId] of sqliteToAf.entries()) {
-              if (afId === query.projectId || sqId === query.projectId) {
-                list = s.sessionRepo.list({ ...query, projectId: sqId });
-                break;
-              }
-            }
-          }
-          list = list.map((sess) => {
-            if (sess.projectId) {
-              const mappedId = sqliteToAf.get(sess.projectId);
-              if (mappedId) {
-                return { ...sess, projectId: mappedId };
-              }
-            }
-            return sess;
-          });
-        }
-        return c.json(list);
+        const view = projectView();
+        const ids = query.projectId ? view.storageIds(query.projectId) : undefined;
+        return c.json(s.sessionRepo.list(query, ids).map(view.publicSession));
       })
       .post("/", jsonBody(StartSessionRequest), async (c) => {
         const req = c.req.valid("json");
         let projectPath: string | null = null;
         let projectToMaterialize: Project | null = null;
         if (req.projectId) {
-          const pdb = typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb;
-          const afProj = pdb ? pdb.getProjects().find((p) => p.id === req.projectId) : undefined;
-          if (afProj) {
-            projectPath = afProj.path;
+          const storedProjects = s.projects.list({ includeArchived: true });
+          const db = typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb;
+          const view = afProjectView(storedProjects, db);
+          const af = view.projected(req.projectId);
+          if (af) {
+            projectPath = af.path;
+            const stored = view.storageProject(req.projectId);
+            req.projectId = stored?.id ?? af.id;
+            if (!stored) projectToMaterialize = afProjectDefaults(af, storedProjects);
           } else {
             try {
               projectPath = s.projects.get(req.projectId).path;
             } catch (err) {
               if (!(err instanceof ServiceError && err.status === 404)) throw err;
               projectPath = null;
-            }
-          }
-          if (pdb) {
-            const row = s.db.select().from(projects).where(eq(projects.id, req.projectId)).get();
-            if (!row) {
-              const sqliteProjects = s.db.select().from(projects).all();
-              const targetPath = projectPath;
-              const existingRowByPath = targetPath
-                ? sqliteProjects.find((r) =>
-                    Boolean(r.path && canonicalPath(r.path) === canonicalPath(targetPath)),
-                  )
-                : null;
-              if (existingRowByPath) {
-                req.projectId = existingRowByPath.id;
-              } else if (afProj) {
-                const name = basename(afProj.path) || afProj.id;
-                const now = new Date().toISOString();
-                const existingSlugs = new Set(
-                  s.db
-                    .select({ slug: projects.slug })
-                    .from(projects)
-                    .all()
-                    .map((r) => r.slug),
-                );
-                let slug = slugify(name);
-                if (existingSlugs.has(slug)) {
-                  for (let n = 2; ; n++) {
-                    const candidate = `${slug.slice(0, 36)}-${n}`;
-                    if (!existingSlugs.has(candidate)) {
-                      slug = candidate;
-                      break;
-                    }
-                  }
-                }
-                projectToMaterialize = Project.parse({
-                  kind: "local",
-                  id: afProj.id,
-                  name,
-                  slug,
-                  path: afProj.path,
-                  isGitRepo: true,
-                  defaultBranch: "main",
-                  defaultProvider: null,
-                  defaultModel: null,
-                  defaultEffort: null,
-                  autonomy: null,
-                  timezone: null,
-                  archivedAt: null,
-                  createdAt: now,
-                  updatedAt: now,
-                });
-                req.projectId = afProj.id;
-              }
             }
           }
         }
@@ -180,10 +102,14 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         const record = s.orchestration.conflicts.record(req, result.existing);
         return c.json({ ...result, conflictId: record.id }, 409);
       })
-      .get("/:id", (c) => c.json(s.sessions.detail(c.req.param("id"))))
-      .patch("/:id", jsonBody(UpdateSessionRequest), async (c) =>
-        c.json(await s.sessions.update(c.req.param("id"), c.req.valid("json"))),
-      )
+      .get("/:id", (c) => {
+        const detail = s.sessions.detail(c.req.param("id"));
+        return c.json({ ...detail, session: projectView().publicSession(detail.session) });
+      })
+      .patch("/:id", jsonBody(UpdateSessionRequest), async (c) => {
+        const session = await s.sessions.update(c.req.param("id"), c.req.valid("json"));
+        return c.json(projectView().publicSession(session));
+      })
       .post("/:id/messages", jsonBody(SendMessageRequest), async (c) => {
         const id = c.req.param("id");
         const session = s.sessionRepo.get(id);
@@ -234,10 +160,11 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         const session = s.sessionRepo.get(id);
         const afRun = afGuard.sessionRun(session);
         if (afRun) {
-          await afGuard.abortRun(afRun, session);
-          return c.json(s.sessionRepo.get(id));
+          const completed = await afGuard.abortRun(afRun, session);
+          return c.json(projectView().publicSession(s.sessionRepo.get(id)), completed ? 200 : 202);
         }
-        return c.json(await s.sessions.stop(id));
+        const stopped = await s.sessions.stop(id);
+        return c.json(projectView().publicSession(stopped));
       })
       // A new session continuing this one's conversation and code (§9); 409 when it can't.
       .post("/:id/fork", jsonBody(ForkSessionRequest), async (c) => {
@@ -277,7 +204,7 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
             curr.archivedAt ? curr : { ...curr, archivedAt: new Date().toISOString() },
           );
           return c.json({
-            session: updated,
+            session: projectView().publicSession(updated),
             worktree: { status: "none" as const, message: null },
           });
         }
@@ -300,7 +227,7 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         const id = c.req.param("id");
         const messageId = c.req.param("messageId");
         const session = s.sessionRepo.get(id);
-        afGuard.assertAfSendNowAllowed(session);
+        await afGuard.assertAfSendNowAllowed(session);
         const queued = s.queue.list(id).find((m) => m.id === messageId);
         if (
           afGuard.sessionRun(session) !== null &&

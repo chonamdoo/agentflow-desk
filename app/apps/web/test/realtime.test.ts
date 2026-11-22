@@ -5,11 +5,12 @@ import type {
   UiServerMessage,
 } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
+import { snapshotQuery } from "@/lib/snapshot-query";
 import { useConnectionStore } from "@/stores/connection";
 
 let stop: (() => void) | undefined;
@@ -176,17 +177,16 @@ describe("realtime runner status", () => {
       },
     });
 
-    await expect
-      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.af?.projects)
-      .toEqual([]);
+    await expect.poll(() => calls).toBe(3);
 
     const cached = queryClient.getQueryData<Snapshot>(snapshotKey);
     expect(cached?.seq).toBe(nextSeq);
+    expect(cached?.af).toBe(snapshot.af);
     expect(cached?.sessions.some((s) => s.id === "sess-late-race")).toBe(true);
     expect(useConnectionStore.getState().seq).toBe(nextSeq);
   });
 
-  it("preserves projects and inbox updates when merging late snapshot", async () => {
+  it("retries an outdated projection response without mixing snapshot fields", async () => {
     const { snapshot, client, push } = await liveClient();
     const queryClient = new QueryClient();
     let resolveSnapshot: ((snap: Snapshot) => void) | undefined;
@@ -254,13 +254,18 @@ describe("realtime runner status", () => {
       },
     });
 
+    await expect.poll(() => calls).toBe(3);
+    expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.af).toBe(snapshot.af);
+    resolveSnapshot?.({
+      ...snapshot,
+      seq: nextSeq,
+      projects: [...snapshot.projects, newProj],
+      af: { projects: [], cards: [], runs: [], state_root_warning: "Fresh projection" },
+    });
+
     await expect
-      .poll(() =>
-        queryClient
-          .getQueryData<Snapshot>(snapshotKey)
-          ?.af?.projects.some((p) => p.id === "p-af-late"),
-      )
-      .toBe(true);
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.af?.state_root_warning)
+      .toBe("Fresh projection");
 
     const cached = queryClient.getQueryData<Snapshot>(snapshotKey);
     expect(cached?.seq).toBe(nextSeq);
@@ -294,5 +299,126 @@ describe("realtime runner status", () => {
 
     await expect.poll(() => useConnectionStore.getState().seq).toBe(1);
     expect(subscribeSeq).toBe(1);
+  });
+  it("keeps the seq 11 event when TanStack commits the seq 10 GET", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const initial = {
+      ...snapshot,
+      seq: 10,
+      af: {
+        projects: snapshot.projects.map((project) => ({
+          id: project.id,
+          path: project.path,
+          kit: null,
+          cards: [],
+          runs: [],
+        })),
+        cards: [],
+        runs: [],
+        state_root_warning: "Current AF",
+      },
+    };
+    client.getSnapshot = async () => initial;
+    stop = startRealtime(client, queryClient);
+    await expect.poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq).toBe(10);
+
+    const project = initial.projects[0];
+    const item = initial.inbox[0];
+    if (!project || !item) throw new Error("Expected mock project and inbox item");
+    let finishGet: ((value: Snapshot) => void) | undefined;
+    client.getSnapshot = () =>
+      new Promise((resolve) => {
+        finishGet = resolve;
+      });
+    const http = queryClient.fetchQuery({ ...snapshotQuery(client), staleTime: 0 });
+    finishGet?.({
+      ...initial,
+      projects: [],
+      inbox: [],
+      af: { ...initial.af, projects: [], state_root_warning: "Stale AF" },
+    });
+    queueMicrotask(() =>
+      push({
+        type: "events",
+        events: [
+          {
+            seq: 11,
+            ts: initial.generatedAt,
+            sessionId: null,
+            type: "inbox.updated",
+            payload: { item: { ...item, title: "Live inbox" } },
+          },
+        ],
+      }),
+    );
+    await http;
+
+    const cached = queryClient.getQueryData<Snapshot>(snapshotKey);
+    expect(cached?.seq).toBe(11);
+    expect(cached?.projects).toEqual(initial.projects);
+    expect(cached?.inbox.find((entry) => entry.id === item.id)?.title).toBe("Live inbox");
+    expect(cached?.af).toEqual(initial.af);
+  });
+
+  it("keeps the newest complete projection when HTTP snapshots share a domain seq", async () => {
+    const { snapshot, client } = await liveClient();
+    const queryClient = new QueryClient();
+    const ts = "2026-11-23T00:00:00.000Z";
+    const older = { ...snapshot, generatedAt: ts };
+    let finishGet: ((value: Snapshot) => void) | undefined;
+    client.getSnapshot = () =>
+      new Promise((resolve) => {
+        finishGet = resolve;
+      });
+
+    const http = queryClient.fetchQuery(snapshotQuery(client));
+    const current = {
+      ...older,
+      generatedAt: "2026-11-23T00:00:00.001Z",
+      projects: [],
+      inbox: [],
+      af: { projects: [], cards: [], runs: [] },
+    };
+    queryClient.setQueryData(snapshotKey, current);
+    finishGet?.(older);
+    await http;
+    expect(queryClient.getQueryData<Snapshot>(snapshotKey)).toEqual(current);
+  });
+
+  it("retries the restart snapshot after one GET failure and resubscribes", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const subscribe = client.subscribe;
+    const subscriptions: number[] = [];
+    let calls = 0;
+    client.getSnapshot = async () => {
+      calls += 1;
+      if (calls === 2) throw new Error("Temporary snapshot failure");
+      return { ...snapshot, seq: calls === 1 ? 100 : 1 };
+    };
+    client.subscribe = (seq, listener) => {
+      subscriptions.push(seq);
+      return subscribe(seq, listener);
+    };
+
+    vi.useFakeTimers();
+    try {
+      stop = startRealtime(client, queryClient);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscriptions).toEqual([100]);
+      push({ type: "resync", reason: "server_restarted", seq: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(2);
+      expect(subscriptions).toEqual([100]);
+      expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.seq).toBe(100);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(subscriptions).toEqual([100, 1]);
+      expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.seq).toBe(1);
+      expect(useConnectionStore.getState().seq).toBe(1);
+    } finally {
+      stop?.();
+      vi.useRealTimers();
+    }
   });
 });

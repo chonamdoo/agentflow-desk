@@ -60,7 +60,7 @@ function applySession(
  * copy is the server's latest). The event still applies when it arrives: the seq is unchanged.
  */
 export function withCreatedProject(snap: Snapshot, project: Project): Snapshot {
-  if (snap.projects.some((p) => p.id === project.id)) return snap;
+  if (snap.af || snap.projects.some((p) => p.id === project.id)) return snap;
   return { ...snap, projects: upsertProject(snap.projects, project) };
 }
 
@@ -74,7 +74,7 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
   switch (env.type) {
     case "project.created":
     case "project.updated": {
-      const isAfMode = Boolean(snap.af?.projects && snap.af.projects.length > 0);
+      const isAfMode = snap.af !== undefined;
       if (isAfMode) {
         const matchingAf = snap.af?.projects?.find(
           (p) => p.id === env.payload.project.id || p.path === env.payload.project.path,
@@ -99,10 +99,10 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
       break;
     }
     case "project.archived":
-      next.projects = snap.projects.filter((p) => p.id !== env.payload.projectId);
+      if (!snap.af) next.projects = snap.projects.filter((p) => p.id !== env.payload.projectId);
       break;
     case "projects.reordered": {
-      const isAfMode = Boolean(snap.af?.projects && snap.af.projects.length > 0);
+      const isAfMode = snap.af !== undefined;
       if (!isAfMode) {
         next.projects = withOrder(snap.projects, env.payload.projectIds);
       }

@@ -25,7 +25,8 @@ export interface AfLegacyGuardBacking {
   isAfProject?(projectId: string, projectPath?: string | null): boolean;
   inboxOrigin?(id: string): AfInboxOriginInfo | null | undefined;
   afInboxIdsForFilter?(filter: InboxDismissFilter): readonly string[];
-  abortRun?(runId: string, session: Session): Promise<void> | void;
+  workerIsHosted?(session: Session): Promise<boolean>;
+  abortRun?(runId: string, session: Session): Promise<boolean> | boolean;
   closeRun?(runId: string, session: Session): Promise<void> | void;
 }
 
@@ -39,10 +40,10 @@ export interface AfLegacyRouteGuard {
   assertTerminalOpenAllowed(cwd: string): void;
   assertNotAfSession(session: Session, action: AfGuardedSessionAction): void;
   assertAfSessionLive(session: Session, action: "messages" | "steer" | "compact"): void;
-  assertAfSendNowAllowed(session: Session): void;
-  canAutoDeliverQueue(session: Session): boolean;
+  assertAfSendNowAllowed(session: Session): Promise<void>;
+  canAutoDeliverQueue(session: Session): Promise<boolean>;
   assertAfArchiveAllowed(session: Session): string | null;
-  abortRun(runId: string, session: Session): Promise<void>;
+  abortRun(runId: string, session: Session): Promise<boolean>;
   closeRun(runId: string, session: Session): Promise<void>;
   assertInboxActionAllowed(id: string, action: "resolve" | "retry"): void;
   partitionInboxIds(ids: readonly string[]): { nonAfIds: string[]; skippedAfIds: string[] };
@@ -149,6 +150,16 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
     return status;
   };
 
+  const hasLiveWorker = async (runId: string, session: Session): Promise<boolean> => {
+    const eligible = () => {
+      const status = runStatus(runId, session);
+      return status?.desired === "live" && status.hasLiveWorker === true;
+    };
+    if (!eligible()) return false;
+    if (!backing.workerIsHosted) return true;
+    return (await backing.workerIsHosted(session)) && eligible();
+  };
+
   return Object.freeze({
     sessionRun,
     runStatus,
@@ -189,21 +200,19 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
     assertAfSessionLive(session: Session, action: "messages" | "steer" | "compact"): void {
       assertAfRunLive(session, action);
     },
-    assertAfSendNowAllowed(session: Session): void {
+    async assertAfSendNowAllowed(session: Session): Promise<void> {
       const status = assertAfRunLive(session, "send-now on");
       if (!status) return;
-      if (status.hasLiveWorker !== true) {
+      if (!(await hasLiveWorker(status.run, session))) {
         throw conflict(
           "Cannot send queued message: af session has no live worker",
           "af_no_live_worker",
         );
       }
     },
-    canAutoDeliverQueue(session: Session): boolean {
+    async canAutoDeliverQueue(session: Session): Promise<boolean> {
       const runId = sessionRun(session);
-      if (!runId) return true;
-      const status = runStatus(runId, session);
-      return status?.desired === "live" && status.hasLiveWorker === true;
+      return !runId || hasLiveWorker(runId, session);
     },
     assertAfArchiveAllowed(session: Session): string | null {
       const runId = sessionRun(session);
@@ -220,11 +229,11 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
       }
       return runId;
     },
-    async abortRun(runId: string, session: Session): Promise<void> {
+    async abortRun(runId: string, session: Session): Promise<boolean> {
       if (!backing.abortRun) {
         throw conflict("af abort-run handler is not configured", "af_guard_unconfigured");
       }
-      await backing.abortRun(runId, session);
+      return backing.abortRun(runId, session);
     },
     async closeRun(runId: string, session: Session): Promise<void> {
       if (!backing.closeRun) {

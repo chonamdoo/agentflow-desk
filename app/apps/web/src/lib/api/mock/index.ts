@@ -232,8 +232,9 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       running.get(sessionId)?.cancel();
       // Like the server: a session that already finished keeps its status.
       const status = world.snapshot.sessions.find((s) => s.id === sessionId)?.status;
-      if (status === "completed" || status === "failed" || status === "stopped") return;
+      if (status === "completed" || status === "failed" || status === "stopped") return undefined;
       world.updateSession(sessionId, { status: "stopped", endedAt: new Date().toISOString() });
+      return undefined;
     },
     async forkSession(sessionId, req) {
       const source = world.snapshot.sessions.find((s) => s.id === sessionId);
@@ -439,8 +440,57 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       world.emitDomain({ type: "settings.updated", sessionId: null, payload: { settings } });
       return settings;
     },
-    async afOp(op: string, body?: unknown) {
-      return { ok: true, op, body };
+    async afOp(op, body) {
+      const result = { code: 0, stdout: "", stderr: "", timedOut: false };
+      if (op !== "project-add") return result;
+      const { path } = body as { path: string };
+      const existing =
+        world.addedProjects.get(path) ??
+        world.snapshot.projects.find((project) => project.path === path);
+      const project =
+        existing ?? (await client.createProject({ source: { type: "local", path } })).project;
+      const kit = { action: "current" as const, version: "0.2.0", capabilities: [] };
+      const projection = world.snapshot.af ?? {
+        projects: world.snapshot.projects
+          .filter((entry) => entry.id !== project.id)
+          .map((entry) => ({
+            id: entry.id,
+            path: entry.path,
+            kit: null,
+            cards: [],
+            runs: [],
+          })),
+        cards: [],
+        runs: [],
+      };
+      const registered =
+        world.snapshot.af?.projects.some((entry) => entry.id === project.id) ?? false;
+      if (!registered) {
+        world.snapshot = {
+          ...world.snapshot,
+          generatedAt: new Date().toISOString(),
+          projects: world.snapshot.projects.some((entry) => entry.id === project.id)
+            ? world.snapshot.projects
+            : [...world.snapshot.projects, project],
+          af: {
+            ...projection,
+            projects: [
+              ...projection.projects,
+              {
+                id: project.id,
+                path,
+                kit: { ...kit, differs_from_machine: false },
+                cards: [],
+                runs: [],
+              },
+            ],
+          },
+        };
+      }
+      return {
+        ...result,
+        registration: { project: { id: project.id, path }, added: !registered, kit },
+      };
     },
     async getAfState(): Promise<AfState> {
       return (

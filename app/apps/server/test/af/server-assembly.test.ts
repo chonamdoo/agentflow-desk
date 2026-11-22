@@ -1,14 +1,23 @@
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  CreateProjectResponse,
+  SessionSnapshot,
+  Snapshot,
+  UiServerMessage,
+} from "@codeden/contracts";
 import type { WSContext } from "hono/ws";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
 import { createLiveAfLegacyGuard, type RunningServer, startServer } from "../../src";
 import { ProjectionDb, projectionDbPath } from "../../src/af/projection-db";
 import type { AfCall, AfResult } from "../../src/af/routes-table";
 import type { Db } from "../../src/db/client";
 import type { EventStore } from "../../src/events/store";
 import { WsHub } from "../../src/realtime/hub";
+import { afProjectDefaults, afProjectView } from "../../src/services/projects/af-projects";
+import { sampleSession } from "../helpers";
 import { removeTree } from "../support/remove-tree";
 
 const TOKEN = "a".repeat(64);
@@ -19,9 +28,13 @@ describe("server af assembly and integration", () => {
   let server: RunningServer;
   let projectionDb: ProjectionDb;
   const calls: AfCall[] = [];
+  let incompleteCleanup: boolean;
 
   const fakeInvoker = async (call: AfCall): Promise<AfResult> => {
     calls.push(call);
+    if (incompleteCleanup && (call.argv[0] === "abort" || call.argv.includes("--end-workers"))) {
+      return { code: 4, stdout: '{"pending":["workers"]}', stderr: "", timedOut: false };
+    }
     if (call.argv[0] === "start") {
       const reqIdx = call.argv.indexOf("--request-id");
       const reqId = reqIdx >= 0 ? call.argv[reqIdx + 1] : "req-1";
@@ -48,7 +61,8 @@ describe("server af assembly and integration", () => {
         code: 0,
         stdout: JSON.stringify({
           project: { id: "p1", path: projPath },
-          kit: { action: "current", version: "0.2.0" },
+          added: true,
+          kit: { action: "current", version: "0.2.0", capabilities: [] },
         }),
         stderr: "",
         timedOut: false,
@@ -63,6 +77,7 @@ describe("server af assembly and integration", () => {
   };
 
   beforeEach(async () => {
+    incompleteCleanup = false;
     home = mkdtempSync(join(tmpdir(), "codeden-af-assembly-"));
     const projectDir = join(home, "my-project");
     mkdirSync(projectDir, { recursive: true });
@@ -227,6 +242,132 @@ describe("server af assembly and integration", () => {
     expect(snapshot.inbox.some((item) => item.id.startsWith("af:p1:card-1"))).toBe(true);
   });
 
+  it("keeps legacy session and archive IDs linked across an AF rebind in snapshots and events", async () => {
+    const oldPath = join(home, "my-project");
+    const created = await fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ source: { type: "local", path: oldPath } }),
+    });
+    expect(created.status).toBe(201);
+    const { project } = CreateProjectResponse.parse(await created.json());
+    expect(project.id).not.toBe("p1");
+
+    const session = {
+      ...sampleSession,
+      projectId: project.id,
+      scope: { projectId: project.id },
+      cwd: oldPath,
+    };
+    server.services.sessionRepo.create(session, {
+      workspaceMode: "repo_root",
+      workspaceFallback: null,
+      forced: null,
+      queuedBehind: [],
+    });
+    const readSnapshot = async () =>
+      Snapshot.parse(await (await fetch(`${server.url}/api/snapshot`, { headers: auth })).json());
+    const before = await readSnapshot();
+    expect(before.sessions.find((entry) => entry.id === session.id)?.projectId).toBe("p1");
+
+    const newPath = join(home, "rebound-project");
+    projectionDb.replaceProject({ id: "p1", path: newPath, board: { cards: [], runs: [] } });
+    projectionDb.replaceProject({ id: "p2", path: oldPath, board: { cards: [], runs: [] } });
+    const ws = new WebSocket(`${server.url.replace("http", "ws")}/ws`, { headers: auth });
+    try {
+      const event = await new Promise<unknown>((resolve, reject) => {
+        ws.once("error", reject);
+        ws.on("message", (data) => {
+          const message = UiServerMessage.parse(JSON.parse(data.toString()));
+          if (message.type === "hello") {
+            ws.send(JSON.stringify({ type: "subscribe", fromSeq: before.seq }));
+            server.services.sessionRepo.update(session.id, (entry) => ({
+              ...entry,
+              archivedAt: new Date().toISOString(),
+            }));
+          }
+          if (message.type === "events") {
+            const found = message.events.find((entry) => entry.type === "session.updated");
+            if (found) resolve(found);
+          }
+        });
+      });
+      expect(event).toMatchObject({
+        payload: { session: { projectId: "p1", scope: { projectId: "p1" } } },
+      });
+      const after = await readSnapshot();
+      expect(after.projects).toMatchObject([
+        { id: "p1", path: newPath },
+        { id: "p2", path: oldPath },
+      ]);
+      expect(after.sessions.find((entry) => entry.id === session.id)?.projectId).toBe("p1");
+      expect(after.archivedSessionCounts).toEqual({ p1: 1 });
+      const transcript = await fetch(`${server.url}/api/sessions/${session.id}/snapshot`, {
+        headers: auth,
+      });
+      expect(SessionSnapshot.parse(await transcript.json()).session.projectId).toBe("p1");
+      const archive = await fetch(`${server.url}/api/projects/p1/sessions/archived`, {
+        headers: auth,
+      });
+      expect(archive.status).toBe(200);
+      expect(await archive.json()).toMatchObject({
+        sessions: [{ id: session.id, projectId: "p1" }],
+      });
+    } finally {
+      ws.close();
+    }
+
+    projectionDb.applySnapshot({ schema: "af-board/1", projects: [] });
+    const empty = await readSnapshot();
+    expect(empty.projects).toEqual([]);
+    expect(empty.af?.projects).toEqual([]);
+  });
+
+  it("reports a partial Stop and keeps an archive open while close is incomplete", async () => {
+    const run = projectionDb.getRun("p1", "run-1");
+    if (!run) throw new Error("Missing fixture AF run");
+    projectionDb.replaceProject({
+      id: "p1",
+      path: join(home, "my-project"),
+      board: { cards: [], runs: [{ ...run.row, desired: "done", card_state: "READY_TO_MERGE" }] },
+    });
+    server.services.sessionRepo.create(
+      { ...sampleSession, af_run: run.run },
+      { workspaceMode: "repo_root", workspaceFallback: null, forced: null, queuedBehind: [] },
+    );
+    incompleteCleanup = true;
+
+    const stop = await fetch(`${server.url}/api/sessions/${sampleSession.id}/stop`, {
+      method: "POST",
+      headers: auth,
+    });
+    expect(stop.status).toBe(202);
+    expect(await stop.json()).toMatchObject({ status: "running" });
+
+    const archive = await fetch(`${server.url}/api/sessions/${sampleSession.id}/archive`, {
+      method: "POST",
+      headers: auth,
+      body: "{}",
+    });
+    expect(archive.status).toBe(409);
+    expect(await archive.json()).toMatchObject({ error: { code: "af_cleanup_pending" } });
+    expect(server.services.sessionRepo.get(sampleSession.id).archivedAt).toBeNull();
+  });
+
+  it("orders snapshots generated in the same clock millisecond", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const read = async () =>
+        Snapshot.parse(await (await fetch(`${server.url}/api/snapshot`, { headers: auth })).json());
+      const first = await read();
+      const second = await read();
+      expect(second.seq).toBe(first.seq);
+      expect(second.generatedAt > first.generatedAt).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("counts open af inbox items in /api/activity", async () => {
     const res = await fetch(`${server.url}/api/activity`, {
       headers: auth,
@@ -376,125 +517,166 @@ describe("server af assembly and integration", () => {
       customDb.close();
     }
   });
+});
 
-  it("verifies createLiveAfLegacyGuard checks worker leaves not control leaves", () => {
-    const customDb = new ProjectionDb(join(home, "guard-test.db"));
-    customDb.applySnapshot({
-      schema: "af-board/1",
-      state_root: "/var/af/state",
-      projects: [
-        {
-          id: "p-guard",
-          path: "/work/p-guard",
-          kit: { version: "0.2.0", digest: "test", capabilities: [], differs_from_machine: false },
-          board: {
-            cards: [
-              {
-                key: "run:run-control-only",
-                origin: null,
-                title: "Run Control Only",
-                provider: "codex",
-                host: "host-1",
-                request_id: null,
-                run: "run-control-only",
-                card_state: "WORKING",
+it("verifies createLiveAfLegacyGuard checks a hosted worker and ignores diagnostic leaves", async () => {
+  const customDb = new ProjectionDb(":memory:");
+  customDb.applySnapshot({
+    schema: "af-board/1",
+    state_root: "/var/af/state",
+    projects: [
+      {
+        id: "p-guard",
+        path: "/work/p-guard",
+        kit: { version: "0.2.0", digest: "test", capabilities: [], differs_from_machine: false },
+        board: {
+          cards: [
+            {
+              key: "run:run-control-only",
+              origin: null,
+              title: "Run Control Only",
+              provider: "codex",
+              host: "host-1",
+              request_id: null,
+              run: "run-control-only",
+              card_state: "WORKING",
+            },
+            {
+              key: "run:run-control-pid",
+              origin: null,
+              title: "Run Control PID",
+              provider: "codex",
+              host: "host-1",
+              request_id: null,
+              run: "run-control-pid",
+              card_state: "WORKING",
+            },
+            {
+              key: "run:run-with-worker",
+              origin: null,
+              title: "Run With Worker",
+              provider: "codex",
+              host: "host-1",
+              request_id: null,
+              run: "run-with-worker",
+              card_state: "WORKING",
+            },
+          ],
+          runs: [
+            {
+              run: "run-control-only",
+              desired: "live",
+              intent_pending: false,
+              origin: null,
+              request_id: null,
+              attempt: null,
+              waiting_on: "none",
+              card_state: "WORKING",
+              scope: {
+                frozen: false,
+                leaves: [{ leaf: "control", members: 1, supervisor_alive: true }],
               },
-              {
-                key: "run:run-control-pid",
-                origin: null,
-                title: "Run Control PID",
-                provider: "codex",
-                host: "host-1",
-                request_id: null,
-                run: "run-control-pid",
-                card_state: "WORKING",
+              cleanup: { pending: [], recovery: [] },
+              lock: { held: false },
+            },
+            {
+              run: "run-control-pid",
+              desired: "live",
+              intent_pending: false,
+              origin: null,
+              request_id: null,
+              attempt: null,
+              waiting_on: "none",
+              card_state: "WORKING",
+              scope: {
+                frozen: false,
+                leaves: [
+                  { leaf: "control-4321", members: 1, supervisor_alive: true },
+                  { leaf: "verify-1", members: 1, supervisor_alive: true },
+                ],
               },
-              {
-                key: "run:run-with-worker",
-                origin: null,
-                title: "Run With Worker",
-                provider: "codex",
-                host: "host-1",
-                request_id: null,
-                run: "run-with-worker",
-                card_state: "WORKING",
+              cleanup: { pending: [], recovery: [] },
+              lock: { held: false },
+            },
+            {
+              run: "run-with-worker",
+              desired: "live",
+              intent_pending: false,
+              origin: null,
+              request_id: null,
+              attempt: null,
+              waiting_on: "none",
+              card_state: "WORKING",
+              scope: {
+                frozen: false,
+                leaves: [
+                  { leaf: "control", members: 1, supervisor_alive: true },
+                  { leaf: "verify-2", members: 1, supervisor_alive: true },
+                ],
               },
-            ],
-            runs: [
-              {
-                run: "run-control-only",
-                desired: "live",
-                intent_pending: false,
-                origin: null,
-                request_id: null,
-                attempt: null,
-                waiting_on: "none",
-                card_state: "WORKING",
-                scope: {
-                  frozen: false,
-                  leaves: [{ leaf: "control", members: 1, supervisor_alive: true }],
-                },
-                cleanup: { pending: [], recovery: [] },
-                lock: { held: false },
-              },
-              {
-                run: "run-control-pid",
-                desired: "live",
-                intent_pending: false,
-                origin: null,
-                request_id: null,
-                attempt: null,
-                waiting_on: "none",
-                card_state: "WORKING",
-                scope: {
-                  frozen: false,
-                  leaves: [{ leaf: "control-4321", members: 1, supervisor_alive: true }],
-                },
-                cleanup: { pending: [], recovery: [] },
-                lock: { held: false },
-              },
-              {
-                run: "run-with-worker",
-                desired: "live",
-                intent_pending: false,
-                origin: null,
-                request_id: null,
-                attempt: null,
-                waiting_on: "none",
-                card_state: "WORKING",
-                scope: {
-                  frozen: false,
-                  leaves: [
-                    { leaf: "control", members: 1, supervisor_alive: true },
-                    { leaf: "worker-1", members: 1, supervisor_alive: true },
-                  ],
-                },
-                cleanup: { pending: [], recovery: [] },
-                lock: { held: false },
-              },
-            ],
-          },
+              cleanup: { pending: [], recovery: [] },
+              lock: { held: false },
+            },
+          ],
         },
-      ],
-      global: { hold: null },
-    });
-
-    try {
-      const guard = createLiveAfLegacyGuard(
-        customDb,
-        async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
-        home,
-      );
-      const controlStatus = guard.runStatus("run-control-only");
-      expect(controlStatus?.hasLiveWorker).toBe(false);
-
-      const controlPidStatus = guard.runStatus("run-control-pid", { status: "running" } as never);
-      expect(controlPidStatus?.hasLiveWorker).toBe(false);
-
-      const workerStatus = guard.runStatus("run-with-worker");
-      expect(workerStatus?.hasLiveWorker).toBe(true);
-    } finally {
-      customDb.close();
-    }
+      },
+    ],
+    global: { hold: null },
   });
+
+  try {
+    const guard = createLiveAfLegacyGuard(
+      customDb,
+      async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+      "/",
+      async (session) => session.id === "hosted-worker",
+    );
+    const session = (id: string, run: string) =>
+      ({
+        id,
+        af_run: run,
+        status: "running",
+      }) as Parameters<typeof guard.canAutoDeliverQueue>[0];
+
+    expect(await guard.canAutoDeliverQueue(session("control", "run-control-only"))).toBe(false);
+    expect(await guard.canAutoDeliverQueue(session("verify", "run-control-pid"))).toBe(false);
+    expect(await guard.canAutoDeliverQueue(session("hosted-worker", "run-with-worker"))).toBe(true);
+    expect(await guard.canAutoDeliverQueue(session("stale-worker", "run-with-worker"))).toBe(false);
+  } finally {
+    customDb.close();
+  }
+});
+
+it("preserves existing display links on path reuse and excludes them from the board dump", () => {
+  const projection = new ProjectionDb(":memory:");
+  const rebuilt = new ProjectionDb(":memory:");
+  const oldPath = "/repos/old";
+  const newPath = "/repos/rebound";
+  const board = { cards: [], runs: [] };
+  try {
+    const project = afProjectDefaults({ id: "stored-a", path: oldPath, kit: null }, []);
+    projection.replaceProject({ id: "af-a", path: oldPath, board });
+    afProjectView([project], projection).saveLinks();
+    expect(projection.getProjectDisplayLinks().get(project.id)).toBe("af-a");
+
+    const snapshot = {
+      schema: "af-board/1" as const,
+      projects: [
+        { id: "af-b", path: oldPath, board },
+        { id: "af-a", path: newPath, board },
+      ],
+    };
+    projection.applySnapshot(snapshot);
+    rebuilt.applySnapshot(snapshot);
+    const view = afProjectView([project], projection);
+    expect(view.publicSession({ ...sampleSession, projectId: project.id }).projectId).toBe("af-a");
+    expect(view.storageIds("af-b")).toEqual(["af-b"]);
+    expect(view.storageIds("af-a")).toEqual(["af-a", project.id]);
+    expect(view.get("af-a")).toMatchObject({ id: "af-a", path: newPath });
+    expect(view.list().map((entry) => entry.id)).toEqual(["af-b", "af-a"]);
+    expect(projection.dumpSnapshot()).toEqual(rebuilt.dumpSnapshot());
+  } finally {
+    rebuilt.close();
+    projection.close();
+  }
 });

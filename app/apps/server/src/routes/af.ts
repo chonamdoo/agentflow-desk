@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { AfOperationResult } from "@codeden/contracts";
 import { Hono } from "hono";
 import { z } from "zod";
 import { canonicalPath } from "../af/legacy-guard";
@@ -34,15 +35,7 @@ export interface AfRouteDeps {
   log?: AfLogger;
 }
 
-export interface AfRouteResponse {
-  code: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-  requested?: string;
-  origin?: string;
-  run?: string;
-}
+export type AfRouteResponse = AfOperationResult;
 
 interface RequestedLine {
   requested: string;
@@ -296,6 +289,6 @@ export function afRoutes(deps: AfRouteDeps) {
         (error) => notifyBackgroundError(deps, op, error),
       );
       deps.onAfterOp?.(op);
-      return c.json(responseBody, 200);
+      return c.json(entry.mapResult?.(responseBody) ?? responseBody, 200);
     });
 }

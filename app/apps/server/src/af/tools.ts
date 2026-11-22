@@ -1,5 +1,6 @@
 import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { AfProjectRegistration } from "@codeden/contracts";
 import { usesLoginShellPath } from "@codeden/providers";
 import { z } from "zod";
 
@@ -284,21 +285,8 @@ export function diagnoseAfExit(result: {
   };
 }
 
-const ProjectAddSuccessSchema = z.object({
-  project: z.object({
-    id: z.string().min(1),
-    path: z.string().min(1),
-  }),
-  added: z.boolean(),
-  kit: z.object({
-    action: z.enum(["installed", "upgraded", "current", "blocked"]),
-    version: z.string(),
-    capabilities: z.array(z.string()),
-  }),
-});
-
 export type ProjectAddOutcome =
-  | ({ ok: true } & z.infer<typeof ProjectAddSuccessSchema>)
+  | ({ ok: true } & AfProjectRegistration)
   | {
       ok: false;
       exitCode: number;
@@ -331,7 +319,7 @@ export function parseProjectAddOutput(result: {
     );
   }
 
-  const validated = ProjectAddSuccessSchema.safeParse(parsedJson);
+  const validated = AfProjectRegistration.safeParse(parsedJson);
   if (!validated.success) {
     throw new AfToolsError(
       "config_error",

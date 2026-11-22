@@ -26,6 +26,7 @@ import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
 import type { AppServices } from "../services/container";
 import { badRequest } from "../services/errors";
+import { afProjectView } from "../services/projects/af-projects";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
 import { type AfRouteDeps, afRoutes } from "./af";
@@ -39,7 +40,7 @@ import { imageRoutes } from "./images";
 import { inboxRoutes } from "./inbox";
 import { authRoutes, type NetworkRouteContext, networkRoutes } from "./network";
 import { conflictRoutes, orchestrationRoutes } from "./orchestration";
-import { mergeProjectsWithAf, projectRoutes } from "./projects";
+import { projectRoutes } from "./projects";
 import { remoteImageRoutes } from "./remote-image";
 import { searchRoutes } from "./search";
 import { sessionFileRoutes } from "./session-files";
@@ -84,6 +85,9 @@ export function createApi(ctx: ApiContext) {
     if (typeof s.projectionDb === "function") return s.projectionDb();
     return s.projectionDb;
   };
+  const projectView = () =>
+    afProjectView(s.projects.list({ includeArchived: true }), getProjectionDb());
+  let lastSnapshotTime = Number.NEGATIVE_INFINITY;
   const afInvoker = ctx.afInvoker ?? s.afInvoker ?? ((call: AfCall) => af(call));
   const afInvokeFn: AfInvokeFn =
     typeof afInvoker === "function"
@@ -97,10 +101,7 @@ export function createApi(ctx: ApiContext) {
       getRun: async (project, run) => getProjectionDb()?.getRun(project, run) ?? null,
     },
     resolveProjectPath: async (idOrPath: string) => {
-      const p = s.projects
-        .list({ includeArchived: true })
-        .find((x) => x.id === idOrPath || canonicalPath(x.path) === canonicalPath(idOrPath));
-      return p?.path;
+      return projectView().get(idOrPath)?.path;
     },
     hostId: ctx.hostId ?? "",
     homeDir: s.paths.home,
@@ -121,14 +122,20 @@ export function createApi(ctx: ApiContext) {
         };
         return c.json(body);
       })
-      .get("/snapshot", (c) => c.json(buildSnapshot(ctx, getProjectionDb())))
+      .get("/snapshot", (c) => {
+        lastSnapshotTime = Math.max(lastSnapshotTime + 1, Date.now());
+        return c.json(
+          buildSnapshot(ctx, getProjectionDb(), new Date(lastSnapshotTime).toISOString()),
+        );
+      })
       .get("/activity", (c) => c.json(buildActivity(s, getProjectionDb())))
       .route("/", afRoutes(afDeps))
       .get("/af/state", (c) => c.json(buildAfState(getProjectionDb(), ctx)))
       // A session's transcript: whole, or its latest root turns a page at a time (`?turns=`).
-      .get("/sessions/:id/snapshot", queryOf(SessionSnapshotQuery), (c) =>
-        c.json(sessionSnapshot(s, c.req.param("id"), c.req.valid("query"))),
-      )
+      .get("/sessions/:id/snapshot", queryOf(SessionSnapshotQuery), (c) => {
+        const snapshot = sessionSnapshot(s, c.req.param("id"), c.req.valid("query"));
+        return c.json({ ...snapshot, session: projectView().publicSession(snapshot.session) });
+      })
       .route("/projects", projectRoutes(s, afGuard, getProjectionDb))
       .route("/execution", executionRoutes(s))
       .route("/projects", projectGithubRoutes(s))
@@ -313,50 +320,27 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
   };
 }
 
-function buildSnapshot(ctx: ApiContext, projectionDb?: ProjectionDb | null): Snapshot {
+function buildSnapshot(
+  ctx: ApiContext,
+  projectionDb: ProjectionDb | null | undefined,
+  generatedAt: string,
+): Snapshot {
   const s = ctx.services;
   // Read the head first: anything appended later arrives through the WebSocket.
   const seq = s.store.headSeq();
-  const rawSessions = snapshotSessions(s.db);
-  const rawArchivedCounts = archivedSessionCounts(s.db);
-  let mappedSessions = rawSessions;
-  let mappedArchivedCounts = rawArchivedCounts;
-  if (projectionDb) {
-    const afProjects = projectionDb.getProjects();
-    const sqliteProjects = s.projects.list({ includeArchived: true });
-    const sqliteToAf = new Map<string, string>();
-    for (const af of afProjects) {
-      const canonAf = canonicalPath(af.path);
-      const found = sqliteProjects.find((p) => canonicalPath(p.path) === canonAf);
-      if (found && found.id !== af.id) {
-        sqliteToAf.set(found.id, af.id);
-      }
-    }
-    if (sqliteToAf.size > 0) {
-      mappedSessions = rawSessions.map((sess) => {
-        if (sess.projectId) {
-          const mappedId = sqliteToAf.get(sess.projectId);
-          if (mappedId) {
-            return { ...sess, projectId: mappedId };
-          }
-        }
-        return sess;
-      });
-      const counts: Record<string, number> = {};
-      for (const [k, v] of Object.entries(rawArchivedCounts)) {
-        const targetKey = sqliteToAf.get(k) ?? k;
-        counts[targetKey] = (counts[targetKey] ?? 0) + v;
-      }
-      mappedArchivedCounts = counts;
-    }
+  const projects = afProjectView(s.projects.list({ includeArchived: true }), projectionDb);
+  const mappedArchivedCounts: Record<string, number> = {};
+  for (const [id, count] of Object.entries(archivedSessionCounts(s.db))) {
+    const projectId = projects.publicId(id);
+    mappedArchivedCounts[projectId] = (mappedArchivedCounts[projectId] ?? 0) + count;
   }
   return {
     seq,
     serverVersion: CODEDEN_VERSION,
-    generatedAt: new Date().toISOString(),
+    generatedAt,
     settings: s.settings.get(),
-    projects: mergeProjectsWithAf(s.projects.list(), projectionDb),
-    sessions: mappedSessions,
+    projects: projects.active ? projects.list() : s.projects.list(),
+    sessions: snapshotSessions(s.db).map(projects.publicSession),
     archivedSessionCounts: mappedArchivedCounts,
     inbox: listMergedInbox(s, { status: "open" }, projectionDb ?? undefined),
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
@@ -366,7 +350,7 @@ function buildSnapshot(ctx: ApiContext, projectionDb?: ProjectionDb | null): Sna
       ? s.orchestration.automation.listScheduledRuns(null, 20)
       : [],
     roleSessions: s.orchestration.roles.refs(),
-    af: buildAfState(projectionDb, ctx),
+    af: projects.active ? buildAfState(projectionDb, ctx) : undefined,
     ...ctx.runnerStatus(),
   };
 }

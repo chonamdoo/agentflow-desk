@@ -560,6 +560,17 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         op: "project-add",
         body: { path: "/tmp/af-repos/proj-2" },
         expectedArgv: ["project", "add", "/tmp/af-repos/proj-2"],
+        setupResponder: () =>
+          h.setResponder(() => ({
+            code: 0,
+            stdout: JSON.stringify({
+              project: { id: "proj-2", path: "/tmp/af-repos/proj-2" },
+              added: true,
+              kit: { action: "current", version: "0.2.0", capabilities: [] },
+            }),
+            stderr: "",
+            timedOut: false,
+          })),
         expectedCwd: "/tmp/af-home",
         expectedTimeoutMs: 60_000,
       },
@@ -604,6 +615,24 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(call?.timeoutMs).toBe(item.expectedTimeoutMs);
       expect(call?.argv).toEqual(item.expectedArgv);
     }
+
+    const queuedId = "19d80c32-a467-4f0d-9e95-3e7c287d24e4";
+    h.calls.length = 0;
+    h.setResponder(() => ({ code: 4, stdout: "", stderr: "", timedOut: false }));
+    const queuedAbort = await postOp(h.app, "abort", { project: "proj-1", request_id: queuedId });
+    expect(queuedAbort.status).toBe(200);
+    expect(h.calls[0]?.argv).toEqual(["abort", "--request", queuedId]);
+    const conflictingTarget = await postOp(h.app, "abort", {
+      project: "proj-1",
+      card: "c-10",
+      request_id: queuedId,
+    });
+    expect(conflictingTarget.status).toBe(400);
+    expect(h.calls).toHaveLength(1);
+
+    h.setResponder(() => ({ code: 0, stdout: "{}", stderr: "", timedOut: false }));
+    const invalidAdd = await postOp(h.app, "project-add", { path: "/tmp/af-repos/invalid" });
+    expect(invalidAdd.status).toBe(502);
 
     h.calls.length = 0;
     h.setResponder(() => ({
