@@ -8,6 +8,7 @@ import { useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import type { ExecuteAf } from "./af-card-actions";
 import { AfCardRow } from "./af-card-row";
+import { afPendingMessage } from "./af-feedback";
 import { AfStartDialog } from "./af-start-dialog";
 
 export { cardStateBadgeClass } from "./af-card-row";
@@ -40,7 +41,7 @@ export function AfCardList({
       if (result.code === 4 && op === "resume") {
         toast.warning("정리가 남아 있어 작업을 재개하지 못했습니다.");
       } else if (result.code === 4) {
-        toast.info("취소가 접수되었습니다 (정리 대기 중)");
+        toast.info(afPendingMessage(op));
       } else {
         toast.success(successMsg);
       }

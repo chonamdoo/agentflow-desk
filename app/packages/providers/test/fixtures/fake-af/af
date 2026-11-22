@@ -22,5 +22,14 @@ if [ -n "$FAKE_AF_REFUSE" ]; then
   printf '{"scope":"refused","code":"busy"}' > "$status"
   exit 3
 fi
-printf '{"scope":"admitted"}' > "$status"
+if [ -n "$FAKE_AF_KEEP_WRAPPER" ]; then
+  exec 3<&0
+  "$@" <&3 &
+  worker=$!
+  printf '{"scope":"admitted","pid":%s}' "$worker" > "$status"
+  wait "$worker"
+  while IFS= read -r line <&3; do :; done
+  exit 0
+fi
+printf '{"scope":"admitted","pid":%s}' "$$" > "$status"
 exec "$@"

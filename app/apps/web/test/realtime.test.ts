@@ -100,6 +100,46 @@ describe("realtime runner status", () => {
     await expect.poll(() => subscribeCount).toBe(2);
   });
 
+  it("retries a failed projection_updated GET and applies the new card state", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const boardSnapshot = (card_state: "WORKING" | "CANCELLED"): Snapshot => ({
+      ...snapshot,
+      af: {
+        projects: [],
+        runs: [],
+        cards: [
+          {
+            project: "p1",
+            key: "card-1",
+            origin: "card:card-1",
+            title: "Run",
+            provider: "codex",
+            host: "host-1",
+            request_id: "req-1",
+            run: "run-1",
+            card_state,
+          },
+        ],
+      },
+    });
+    client.getSnapshot = vi
+      .fn(client.getSnapshot)
+      .mockResolvedValueOnce(boardSnapshot("WORKING"))
+      .mockRejectedValueOnce(new Error("temporary snapshot failure"))
+      .mockResolvedValueOnce(boardSnapshot("CANCELLED"));
+    const subscribe = vi.spyOn(client, "subscribe");
+    const state = () => queryClient.getQueryData<Snapshot>(snapshotKey)?.af?.cards[0]?.card_state;
+
+    stop = startRealtime(client, queryClient);
+    await expect.poll(state).toBe("WORKING");
+    push({ type: "resync", reason: "projection_updated", seq: snapshot.seq });
+
+    await expect.poll(state, { timeout: 2000 }).toBe("CANCELLED");
+    expect(client.getSnapshot).toHaveBeenCalledTimes(3);
+    expect(subscribe).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves newer live domain events when late snapshot arrives on projection_updated", async () => {
     const { snapshot, client, push } = await liveClient();
     const queryClient = new QueryClient();

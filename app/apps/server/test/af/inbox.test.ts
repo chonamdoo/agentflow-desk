@@ -479,7 +479,13 @@ describe("C12 computed af INBOX module", () => {
       af: {
         op: "act",
         endpoint: "/api/af/act",
-        body: { project: "proj-1", run: "run-needs-approval", op: "approve", index: 0 },
+        body: {
+          project: "proj-1",
+          run: "run-needs-approval",
+          op: "approve",
+          index: 0,
+          action_key: expect.stringContaining("tok-xyz"),
+        },
         project: "proj-1",
         run: "run-needs-approval",
         argv: ["continue", "--run", "run-needs-approval", "--approve", "tok-xyz"],
@@ -494,7 +500,13 @@ describe("C12 computed af INBOX module", () => {
       af: {
         op: "act",
         endpoint: "/api/af/act",
-        body: { project: "proj-1", run: "run-needs-decision", op: "decide", index: 0 },
+        body: {
+          project: "proj-1",
+          run: "run-needs-decision",
+          op: "decide",
+          index: 0,
+          action_key: expect.stringContaining("choose_db"),
+        },
         project: "proj-1",
         run: "run-needs-decision",
       },

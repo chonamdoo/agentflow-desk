@@ -12,8 +12,9 @@ export class ServiceError extends Error {
     readonly status: ServiceStatus,
     readonly code: string,
     message: string,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "ServiceError";
   }
 }

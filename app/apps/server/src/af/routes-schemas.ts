@@ -110,7 +110,9 @@ export const ActSchema = z
     run: SafeIdSchema,
     op: ActOpSchema,
     index: z.number().int().nonnegative(),
+    action_key: NonEmptyTextSchema.optional(),
     choice: z.union([z.number().int().nonnegative(), NonEmptyTextSchema]).optional(),
+    choice_key: NonEmptyTextSchema.optional(),
     text: NonEmptyTextSchema.optional(),
   })
   .strict()
@@ -126,7 +128,7 @@ export const ActSchema = z
       }
       return;
     }
-    if (val.choice !== undefined || val.text !== undefined) {
+    if (val.choice !== undefined || val.choice_key !== undefined || val.text !== undefined) {
       ctx.addIssue({
         code: "custom",
         message: "choice and text are only valid for decide",

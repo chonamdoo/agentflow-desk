@@ -1,0 +1,309 @@
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  watch,
+  writeFileSync,
+} from "node:fs";
+import { basename, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
+const [, , fallbackRoot, command, ...args] = process.argv;
+const stateRoot = process.env.AGENT_FLOW_STATE_ROOT || fallbackRoot;
+const boardFile = join(stateRoot, "board.json");
+const eventsFile = join(stateRoot, "events.log");
+const hostId = "e2e-host-id";
+const kitVersion = "0.2.0";
+
+function flag(name) {
+  const index = args.indexOf(name);
+  return index === -1 ? undefined : args[index + 1];
+}
+
+function required(value, name) {
+  if (!value) throw new Error(`${command}: missing ${name}`);
+  return value;
+}
+
+function output(payload) {
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+}
+
+function readBoard() {
+  return existsSync(boardFile)
+    ? JSON.parse(readFileSync(boardFile, "utf8"))
+    : { schema: "af-board/1", host: hostId, projects: [] };
+}
+
+function writeBoard(board) {
+  const tempFile = `${boardFile}.${process.pid}`;
+  writeFileSync(tempFile, JSON.stringify(board));
+  renameSync(tempFile, boardFile);
+  appendFileSync(eventsFile, `${JSON.stringify({ event: "board", command })}\n`);
+}
+
+function watchBoard() {
+  let offset = readFileSync(eventsFile).length;
+  const emitNewEvents = () => {
+    const events = readFileSync(eventsFile);
+    if (offset > events.length) offset = 0;
+    process.stdout.write(events.subarray(offset));
+    offset = events.length;
+  };
+  watch(eventsFile, emitNewEvents);
+  output({ event: "ready" });
+  emitNewEvents();
+}
+
+function targetProject(board) {
+  const target = flag("--project") ?? process.cwd();
+  return required(
+    board.projects.find((project) => project.id === target || project.path === target),
+    `project ${target}`,
+  );
+}
+
+function registerProject(board, projectPath) {
+  const existing = board.projects.find((project) => project.path === projectPath);
+  if (existing) return existing;
+  const project = {
+    id: projectPath === "/repo" ? "proj-c13" : `proj-${basename(projectPath)}`,
+    path: projectPath,
+    kit: { version: kitVersion, capabilities: [], differs_from_machine: false },
+    board: { cards: [], runs: [] },
+  };
+  board.projects.push(project);
+  return project;
+}
+
+function start(board) {
+  const project = targetProject(board);
+  if (project.board.control?.hold) throw new Error("start: project is on hold");
+  const requestId = flag("--request-id") ?? null;
+  const origin = flag("--origin") ?? null;
+  const previous = requestId && project.board.runs.find((row) => row.request_id === requestId);
+  if (previous) {
+    output({ requested: requestId, origin, run: previous.run });
+    return;
+  }
+
+  const stem = origin ? "run-e2e" : "orphan-term";
+  const run = project.board.runs.some((row) => row.run === stem)
+    ? `${stem}-${project.board.runs.length + 1}`
+    : stem;
+  const title = flag("--title") ?? args.at(-1);
+  const provider = flag("--provider") ?? "claude";
+  const host = flag("--host") ?? "host-1";
+  const card = {
+    key: origin ?? `run:${run}`,
+    origin,
+    title,
+    provider,
+    host,
+    request_id: requestId,
+    run,
+    card_state: "WORKING",
+  };
+  project.board.cards = project.board.cards.filter((row) => row.key !== card.key);
+  project.board.cards.push(card);
+  project.board.runs.push({
+    ...card,
+    desired: "live",
+    intent_pending: false,
+    attempt: { task: origin ? "flow-task" : "term-task", n: 1 },
+    waiting_on: "none",
+    scope: {
+      frozen: false,
+      leaves: [{ leaf: `leaf-${run}`, members: 1, supervisor_alive: true }],
+    },
+    cleanup: { pending: origin ? [] : ["stale-dir"], recovery: [] },
+    lock: { held: true, pid: origin ? 1234 : 9999, verb: origin ? "start" : "terminal" },
+    worktree: join(project.path, "wt", run),
+  });
+  writeBoard(board);
+  output(requestId ? { requested: requestId, origin, run } : { run });
+}
+
+function transition(project, run, desired, cardState) {
+  run.desired = desired;
+  run.card_state = cardState;
+  const card = project.board.cards.find((row) => row.run === run.run);
+  if (card) card.card_state = cardState;
+  if (cardState !== "WORKING") {
+    run.scope = { frozen: false, leaves: [] };
+    run.lock = { held: false };
+  }
+}
+
+function targetRun(project) {
+  const runId = flag("--run");
+  const origin = flag("--origin");
+  const worktree = flag("--worktree");
+  return required(
+    project.board.runs.find(
+      (row) =>
+        row.run === runId ||
+        (origin && row.origin === origin) ||
+        (worktree && row.worktree === worktree),
+    ),
+    `run ${runId ?? origin ?? worktree}`,
+  );
+}
+
+function abort(project) {
+  const requestId = flag("--request");
+  const request = project.board.requests?.find((row) => row.request_id === requestId);
+  if (request) {
+    request.state = "cancelled";
+    const card = project.board.cards.find((row) => row.request_id === requestId);
+    if (card) card.card_state = "CANCELLED";
+    return;
+  }
+  const run = targetRun(project);
+  transition(project, run, "aborted", run.cleanup.pending.length > 0 ? "ABORTING" : "CANCELLED");
+}
+
+function hold(project) {
+  const previous = project.board.control?.hold;
+  if (command === "unhold" || args.includes("--clear")) {
+    project.board.control = { ...project.board.control, hold: null };
+    for (const run of project.board.runs) {
+      if (run.desired === "held") transition(project, run, "live", "IDLE");
+    }
+    return;
+  }
+  const mode = args.includes("--cancel") ? "cancel" : args.includes("--pause") ? "pause" : null;
+  required(mode, "hold mode");
+  project.board.control = {
+    ...project.board.control,
+    hold: { gen: (previous?.gen ?? 0) + 1, mode, scope: "repo" },
+  };
+  for (const run of project.board.runs) {
+    if (mode === "cancel" && ["live", "paused", "held"].includes(run.desired)) {
+      transition(
+        project,
+        run,
+        "aborted",
+        run.cleanup.pending.length > 0 ? "ABORTING" : "CANCELLED",
+      );
+    } else if (mode === "pause" && run.desired === "live") {
+      transition(project, run, "held", "PAUSED");
+    }
+  }
+}
+
+function resolveAction(project, op) {
+  const run = targetRun(project);
+  const argv = [command, ...args];
+  const action = required(
+    run.actions?.find(
+      (entry) =>
+        entry.op === op &&
+        (op === "decide"
+          ? entry.choices.some((choice) => isDeepStrictEqual(choice.argv, argv))
+          : isDeepStrictEqual(entry.argv, argv)),
+    ),
+    `open ${op} action`,
+  );
+  run.actions = run.actions.filter((entry) => entry !== action);
+  if (run.actions.length === 0) {
+    run.waiting_on = "none";
+    transition(project, run, "live", "IDLE");
+  }
+}
+
+function reconcile(project, run) {
+  run.cleanup.pending = [];
+  run.cleanup.recovery = [];
+  if (run.desired === "aborted") transition(project, run, "aborted", "CANCELLED");
+}
+
+function applyCommand(board) {
+  if (command === "project" && args[0] === "add") {
+    const projectPath = required(args[1], "project path");
+    const added = !board.projects.some((project) => project.path === projectPath);
+    const project = registerProject(board, projectPath);
+    return {
+      project: { id: project.id, path: project.path },
+      added,
+      kit: { action: "current", version: kitVersion, capabilities: [] },
+    };
+  }
+  if (command === "project" && args[0] === "remove") {
+    board.projects = board.projects.filter((project) => project.id !== args[1]);
+    return { ok: true };
+  }
+
+  const project = targetProject(board);
+  switch (command) {
+    case "abort":
+      abort(project);
+      break;
+    case "pause":
+      transition(project, targetRun(project), "paused", "PAUSED");
+      break;
+    case "resume":
+      transition(project, targetRun(project), "live", "IDLE");
+      break;
+    case "hold":
+    case "unhold":
+      hold(project);
+      break;
+    case "install":
+      project.kit = { ...project.kit, version: kitVersion, differs_from_machine: false };
+      return { ok: true, kit: project.kit };
+    case "decision":
+      if (args[0] !== "answer") throw new Error(`Unsupported af decision command: ${args[0]}`);
+      resolveAction(project, "decide");
+      break;
+    case "approve":
+      resolveAction(project, "approve");
+      break;
+    case "reconcile":
+      reconcile(project, targetRun(project));
+      break;
+    case "host":
+      if (args[0] !== "claim") throw new Error(`Unsupported af host command: ${args[0]}`);
+      required(
+        project.board.cards.find((card) => card.origin === flag("--origin")),
+        "card",
+      ).host = hostId;
+      break;
+    default:
+      throw new Error(`Unsupported af command: ${command}`);
+  }
+  return { ok: true };
+}
+
+appendFileSync(join(stateRoot, "af-calls.jsonl"), `${JSON.stringify({ cmd: command, args })}\n`);
+
+if (command === "state-root") {
+  process.stdout.write(`${stateRoot}\n`);
+} else if (command === "host" && args[0] === "id") {
+  process.stdout.write(`${hostId}\n`);
+} else if (command === "status" && args.includes("--watch")) {
+  watchBoard();
+} else if (command === "status") {
+  if (existsSync(boardFile)) output(readBoard());
+  else process.exitCode = 1;
+} else if (command === "start") {
+  start(readBoard());
+} else if (command === "reconcile" && args.includes("--all")) {
+  const board = readBoard();
+  let changed = false;
+  for (const project of board.projects) {
+    for (const run of project.board.runs) {
+      if (run.desired !== "aborted" || run.cleanup.pending.length === 0) continue;
+      reconcile(project, run);
+      changed = true;
+    }
+  }
+  if (changed) writeBoard(board);
+  output({ ok: true });
+} else {
+  const board = readBoard();
+  const result = applyCommand(board);
+  writeBoard(board);
+  output(result);
+}

@@ -1,4 +1,5 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
@@ -25,12 +26,20 @@ const readAfCalls = (): AfInvokerCallRecord[] => {
     .map((line) => JSON.parse(line));
 };
 
-const applyE2eSnapshot = (snapshot: Record<string, unknown>) => {
-  writeFileSync(join(server.afStateDir, "board.json"), JSON.stringify(snapshot));
+const seedE2eSnapshot = (snapshot: Record<string, unknown>) => {
+  const seededBoard = join(server.afStateDir, "board.seed.json");
+  writeFileSync(seededBoard, JSON.stringify(snapshot));
+  renameSync(seededBoard, join(server.afStateDir, "board.json"));
   appendFileSync(
     join(server.afStateDir, "events.log"),
-    `${JSON.stringify({ event: "snapshot", at: Date.now() })}\n`,
+    `${JSON.stringify({ event: "fixture_seeded" })}\n`,
   );
+};
+
+const expectHumanCall = async (argv: string[]) => {
+  await expect
+    .poll(readAfCalls)
+    .toContainEqual(expect.objectContaining({ argv, code: 0, human: true, exe: server.afBin }));
 };
 
 const openPage = async (page: Page, path: string) => {
@@ -47,7 +56,7 @@ const openPage = async (page: Page, path: string) => {
 
 test.describe("M1 C13 Web UI & Server Assembly", () => {
   test.beforeAll(async () => {
-    server = await startE2eServer();
+    server = await startE2eServer({ useAfStub: true });
   });
   test.afterAll(async () => {
     await server?.stop();
@@ -57,7 +66,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     const repo = server.repo;
     const queuedRequestId = "8f62d477-88f1-4c9b-9792-183fec6dd677";
 
-    applyE2eSnapshot({
+    seedE2eSnapshot({
       schema: "af-board/1",
       state_root: "/var/af/state",
       projects: [
@@ -82,36 +91,8 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 run: null,
                 card_state: "QUEUED",
               },
-              {
-                key: "run:orphan-term",
-                origin: null,
-                title: "터미널 직접 실행",
-                provider: "fake",
-                host: "host-1",
-                request_id: null,
-                run: "orphan-term",
-                card_state: "WORKING",
-              },
             ],
-            runs: [
-              {
-                run: "orphan-term",
-                desired: "live",
-                intent_pending: false,
-                origin: null,
-                request_id: null,
-                attempt: { task: "term-task", n: 1 },
-                waiting_on: "none",
-                scope: {
-                  frozen: false,
-                  leaves: [{ leaf: "leaf-term", members: 1, supervisor_alive: true }],
-                },
-                cleanup: { pending: ["stale-dir"], recovery: [] },
-                lock: { held: true, pid: 9999, verb: "terminal" },
-                card_state: "WORKING",
-                worktree: `${repo}/wt/orphan`,
-              },
-            ],
+            runs: [],
             requests: [
               {
                 request_id: queuedRequestId,
@@ -157,20 +138,35 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(installRes.status()).toBe(200);
 
-    await expect
-      .poll(() => {
-        const installCall = readAfCalls().find((c) => c.argv[0] === "install");
-        return Boolean(
-          installCall?.argv.includes("--project") &&
-            installCall.argv.includes("proj-c13") &&
-            installCall.code === 0 &&
-            installCall.human,
-        );
-      })
-      .toBe(true);
+    await expectHumanCall(["install", "--project", "proj-c13"]);
+    await expect(sidebarKit).toHaveText("v0.2.0");
+    await expect(kitVersion).toHaveText("kit v0.2.0");
+    await expect(sidebarDiffers).toHaveCount(0);
+    await expect(kitDiffers).toHaveCount(0);
 
     const orphanCard = page.getByTestId("af-card-run:orphan-term");
+    await expect(orphanCard).toHaveCount(0);
+    const terminalStart = [
+      "start",
+      "--title",
+      "터미널 직접 실행",
+      "--provider",
+      "fake",
+      "terminal work",
+    ];
+    const terminalOutput = execFileSync(server.afBin, terminalStart, {
+      cwd: repo,
+      env: { ...process.env, AGENT_FLOW_STATE_ROOT: server.afStateDir },
+      encoding: "utf8",
+    });
+    expect(JSON.parse(terminalOutput)).toEqual({ run: "orphan-term" });
+    const terminalCalls = readFileSync(join(server.afStateDir, "af-calls.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(terminalCalls).toContainEqual({ cmd: "start", args: terminalStart.slice(1) });
     await expect(orphanCard).toBeVisible();
+    await expect(orphanCard).toContainText("터미널 직접 실행");
     await expect(orphanCard.getByTestId("af-card-state")).toHaveText("WORKING");
     await expect(orphanCard.getByTestId("af-scope-grade")).toHaveText("Grade: A");
     await expect(orphanCard.getByTestId("af-scope-containment")).toHaveText("landlock");
@@ -187,22 +183,18 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(runPanel).toContainText("점유 중 (PID: 9999) [terminal]");
     await expect(runPanel).toContainText("stale-dir");
 
+    await orphanCard.getByTestId("af-action-reconcile").click();
+    await expectHumanCall(["reconcile", "--run", "orphan-term"]);
+    await expect(orphanCard.getByTestId("af-cleanup-pending")).toHaveCount(0);
+    await expect(runPanel).not.toContainText("stale-dir");
+
     const queuedCard = page.getByTestId("af-card-card:queued");
     await expect(queuedCard.getByTestId("af-card-state")).toHaveText("QUEUED");
     await expect(queuedCard.getByRole("button", { name: "시작", exact: true })).toHaveCount(0);
     await expect(queuedCard.getByTestId("af-action-restart")).toHaveCount(0);
     await queuedCard.getByTestId("af-action-abort").click();
-    await expect
-      .poll(() =>
-        readAfCalls().some(
-          (call) =>
-            call.argv[0] === "abort" &&
-            call.argv[1] === "--request" &&
-            call.argv[2] === queuedRequestId &&
-            call.human,
-        ),
-      )
-      .toBe(true);
+    await expectHumanCall(["abort", "--request", queuedRequestId]);
+    await expect(queuedCard.getByTestId("af-card-state")).toHaveText("CANCELLED");
 
     await page.getByTestId("af-action-new-task").click();
 
@@ -226,74 +218,22 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     expect(requested).toMatch(/^[0-9a-f-]{36}$/);
     expect(run).toBe("run-e2e");
 
-    await expect
-      .poll(() => {
-        const startCall = readAfCalls().find((c) => c.argv[0] === "start");
-        if (!startCall) return false;
-        return (
-          startCall.argv.includes("--title") &&
-          startCall.argv.includes("--provider") &&
-          startCall.argv.includes("claude") &&
-          startCall.argv.includes("--composition") &&
-          startCall.argv.includes("single") &&
-          startCall.argv.includes("flow execution description") &&
-          startCall.code === 0 &&
-          startCall.human
-        );
-      })
-      .toBe(true);
-
-    applyE2eSnapshot({
-      schema: "af-board/1",
-      state_root: "/var/af/state",
-      projects: [
-        {
-          id: "proj-c13",
-          path: repo,
-          kit: {
-            version: "0.2.0",
-            digest: "sha256-test",
-            capabilities: ["run"],
-            differs_from_machine: false,
-          },
-          board: {
-            cards: [
-              {
-                key: origin,
-                origin,
-                title: "작업 흐름 카드",
-                provider: "claude",
-                host: "host-1",
-                request_id: requested,
-                run,
-                card_state: "WORKING",
-              },
-            ],
-            runs: [
-              {
-                run,
-                desired: "live",
-                intent_pending: false,
-                origin,
-                request_id: requested,
-                attempt: { task: "flow-task", n: 1 },
-                waiting_on: "none",
-                scope: {
-                  frozen: false,
-                  leaves: [{ leaf: "leaf-flow", members: 1, supervisor_alive: true }],
-                },
-                cleanup: { pending: [], recovery: [] },
-                lock: { held: true, pid: 1234 },
-                card_state: "WORKING",
-                worktree: `${repo}/wt/flow`,
-              },
-            ],
-            scope: { grade: "A", containment: "landlock", root: repo },
-            control: { hold: null },
-          },
-        },
-      ],
-    });
+    await expectHumanCall([
+      "start",
+      "--request-id",
+      requested,
+      "--origin",
+      origin,
+      "--host",
+      "e2e-host-id",
+      "--title",
+      "작업 흐름 카드",
+      "--provider",
+      "claude",
+      "--composition",
+      "single",
+      "flow execution description",
+    ]);
 
     const workingCard = page.getByTestId(`af-card-${origin}`);
     await expect(workingCard.getByTestId("af-card-state")).toHaveText("WORKING");
@@ -307,67 +247,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(abortRes.status()).toBe(200);
 
-    await expect
-      .poll(() => {
-        const abortCall = readAfCalls().find(
-          (c) => c.argv[0] === "abort" && c.argv[1] === "--origin",
-        );
-        return Boolean(
-          abortCall?.argv.includes("--origin") &&
-            abortCall.argv.includes(origin) &&
-            abortCall.code === 0 &&
-            abortCall.human,
-        );
-      })
-      .toBe(true);
-
-    applyE2eSnapshot({
-      schema: "af-board/1",
-      state_root: "/var/af/state",
-      projects: [
-        {
-          id: "proj-c13",
-          path: repo,
-          kit: {
-            version: "0.2.0",
-            digest: "sha256-test",
-            capabilities: ["run"],
-            differs_from_machine: false,
-          },
-          board: {
-            cards: [
-              {
-                key: origin,
-                origin,
-                title: "작업 흐름 카드",
-                provider: "claude",
-                host: "host-1",
-                request_id: requested,
-                run,
-                card_state: "CANCELLED",
-              },
-            ],
-            runs: [
-              {
-                run,
-                desired: "aborted",
-                intent_pending: false,
-                origin,
-                request_id: requested,
-                attempt: null,
-                waiting_on: "none",
-                scope: { frozen: false, leaves: [] },
-                cleanup: { pending: [], recovery: [] },
-                lock: { held: false },
-                card_state: "CANCELLED",
-              },
-            ],
-            scope: { grade: "A", containment: "landlock", root: repo },
-            control: { hold: null },
-          },
-        },
-      ],
-    });
+    await expectHumanCall(["abort", "--origin", origin]);
 
     const cancelledCard = page.getByTestId(`af-card-${origin}`);
     await expect(cancelledCard.getByTestId("af-card-state")).toHaveText("CANCELLED");
@@ -377,7 +257,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
   test("일시정지 → 재개 흐름", async ({ page }) => {
     const repo = server.repo;
 
-    applyE2eSnapshot({
+    seedE2eSnapshot({
       schema: "af-board/1",
       state_root: "/var/af/state",
       projects: [
@@ -435,58 +315,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(pauseRes.status()).toBe(200);
 
-    await expect
-      .poll(() => {
-        const pauseCall = readAfCalls().find((c) => c.argv[0] === "pause");
-        return Boolean(
-          pauseCall?.argv.includes("--run") &&
-            pauseCall.argv.includes("run-pr") &&
-            pauseCall.code === 0 &&
-            pauseCall.human,
-        );
-      })
-      .toBe(true);
-
-    applyE2eSnapshot({
-      schema: "af-board/1",
-      state_root: "/var/af/state",
-      projects: [
-        {
-          id: "proj-pause-resume",
-          path: repo,
-          board: {
-            cards: [
-              {
-                key: "card-p-r",
-                origin: "card:card-p-r",
-                title: "일시정지 재개 테스트",
-                provider: "claude",
-                host: "host-1",
-                request_id: "req-pr",
-                run: "run-pr",
-                card_state: "PAUSED",
-              },
-            ],
-            runs: [
-              {
-                run: "run-pr",
-                desired: "paused",
-                intent_pending: false,
-                origin: "card:card-p-r",
-                request_id: "req-pr",
-                attempt: null,
-                waiting_on: "none",
-                scope: { frozen: false, leaves: [] },
-                cleanup: { pending: [], recovery: [] },
-                lock: { held: false },
-                card_state: "PAUSED",
-                worktree: `${repo}/wt/pr`,
-              },
-            ],
-          },
-        },
-      ],
-    });
+    await expectHumanCall(["pause", "--run", "run-pr"]);
 
     const pausedCard = page.getByTestId("af-card-card-p-r");
     await expect(pausedCard.getByTestId("af-card-state")).toHaveText("PAUSED");
@@ -500,23 +329,15 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(resumeRes.status()).toBe(200);
 
-    await expect
-      .poll(() => {
-        const resumeCall = readAfCalls().find((c) => c.argv[0] === "resume");
-        return Boolean(
-          resumeCall?.argv.includes("--run") &&
-            resumeCall.argv.includes("run-pr") &&
-            resumeCall.code === 0 &&
-            resumeCall.human,
-        );
-      })
-      .toBe(true);
+    await expectHumanCall(["resume", "--run", "run-pr"]);
+    await expect(card.getByTestId("af-card-state")).toHaveText("IDLE");
+    await expect(resumeBtn).toHaveCount(0);
   });
 
   test("저장소 보류 → 해제 흐름 (취소 확인 다이얼로그 포함)", async ({ page }) => {
     const repo = server.repo;
 
-    applyE2eSnapshot({
+    seedE2eSnapshot({
       schema: "af-board/1",
       state_root: "/var/af/state",
       projects: [
@@ -550,32 +371,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(holdRes.status()).toBe(200);
 
-    await expect
-      .poll(() => {
-        const holdCall = readAfCalls().find(
-          (c) => c.argv[0] === "hold" && c.argv.includes("--cancel"),
-        );
-        return Boolean(holdCall && holdCall.code === 0 && holdCall.human);
-      })
-      .toBe(true);
-
-    applyE2eSnapshot({
-      schema: "af-board/1",
-      state_root: "/var/af/state",
-      projects: [
-        {
-          id: "proj-hold",
-          path: repo,
-          board: {
-            cards: [],
-            runs: [],
-            control: {
-              hold: { gen: 2, mode: "cancel", scope: "repo" },
-            },
-          },
-        },
-      ],
-    });
+    await expectHumanCall(["hold", "--cancel"]);
 
     const banner = page.getByTestId("af-hold-banner");
     await expect(banner).toBeVisible();
@@ -590,36 +386,13 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(clearRes.status()).toBe(200);
 
-    await expect
-      .poll(() => {
-        const clearCall = readAfCalls().find(
-          (c) => c.argv[0] === "hold" && c.argv.includes("--clear"),
-        );
-        return Boolean(clearCall && clearCall.code === 0 && clearCall.human);
-      })
-      .toBe(true);
-
-    applyE2eSnapshot({
-      schema: "af-board/1",
-      state_root: "/var/af/state",
-      projects: [
-        {
-          id: "proj-hold",
-          path: repo,
-          board: {
-            cards: [],
-            runs: [],
-            control: { hold: null },
-          },
-        },
-      ],
-    });
-
+    await expectHumanCall(["hold", "--clear"]);
     await expect(page.getByTestId("af-hold-banner")).toHaveCount(0);
+    await expect(holdTrigger).toBeVisible();
   });
 
   test("설정 화면 상태 뿌리 경로 및 불일치 경고 표시", async ({ page }) => {
-    applyE2eSnapshot({
+    seedE2eSnapshot({
       schema: "af-board/1",
       state_root: "/custom/af/state",
       projects: [],
@@ -637,8 +410,11 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
   test("INBOX 화면에서 계산된 AF 항목 렌더링 및 해소 버튼 동작", async ({ page }) => {
     const repo = server.repo;
+    const decisionWorktree = join(repo, "wt", "decision");
+    const approveArgv = ["approve", "--run", "run-app", "--token", "approval-e2e"];
+    const choiceArgv = ["decision", "answer", "--worktree", decisionWorktree, "safe"];
 
-    applyE2eSnapshot({
+    seedE2eSnapshot({
       schema: "af-board/1",
       state_root: "/var/af/state",
       projects: [
@@ -655,6 +431,16 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 host: "host-1",
                 request_id: "req-app",
                 run: "run-app",
+                card_state: "NEEDS_YOU",
+              },
+              {
+                key: "card-needs-decision",
+                origin: "card:card-needs-decision",
+                title: "선택 필요 작업",
+                provider: "claude",
+                host: "host-1",
+                request_id: "req-decision",
+                run: "run-decision",
                 card_state: "NEEDS_YOU",
               },
             ],
@@ -675,7 +461,37 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                   {
                     op: "approve",
                     label: "작업 승인하기",
-                    argv: ["approve", "--run", "run-app"],
+                    approval_id: "approval-e2e",
+                    argv: approveArgv,
+                  },
+                ],
+              },
+              {
+                run: "run-decision",
+                desired: "live",
+                intent_pending: false,
+                origin: "card:card-needs-decision",
+                request_id: "req-decision",
+                attempt: null,
+                waiting_on: "human_decision",
+                scope: { frozen: false, leaves: [] },
+                cleanup: { pending: [], recovery: [] },
+                lock: { held: false },
+                card_state: "NEEDS_YOU",
+                worktree: decisionWorktree,
+                actions: [
+                  {
+                    op: "decide",
+                    decision: "decision-e2e",
+                    question: "실행 방식을 선택하세요",
+                    choices: [
+                      {
+                        label: "빠르게 실행",
+                        value: "fast",
+                        argv: ["decision", "answer", "--worktree", decisionWorktree, "fast"],
+                      },
+                      { label: "안전하게 실행", value: "safe", argv: choiceArgv },
+                    ],
                   },
                 ],
               },
@@ -692,6 +508,12 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(inboxEntry).toBeVisible();
     await expect(inboxEntry.getByText("승인 필요 작업")).toBeVisible();
 
+    const decisionEntry = page.getByTestId(
+      "af-inbox-entry-af:proj-inbox:card-needs-decision:question:0",
+    );
+    await expect(decisionEntry).toBeVisible();
+    await expect(decisionEntry.getByText("실행 방식을 선택하세요")).toBeVisible();
+
     const approveBtn = inboxEntry.getByTestId("af-inbox-approve");
     await expect(approveBtn).toBeVisible();
     await expect(approveBtn).toHaveText("작업 승인하기");
@@ -702,16 +524,16 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(actRes.status()).toBe(200);
 
-    await expect
-      .poll(() => {
-        const approveCall = readAfCalls().find((c) => c.argv[0] === "approve");
-        return Boolean(
-          approveCall?.argv.includes("--run") &&
-            approveCall.argv.includes("run-app") &&
-            approveCall.code === 0 &&
-            approveCall.human,
-        );
-      })
-      .toBe(true);
+    await expectHumanCall(approveArgv);
+    await expect(inboxEntry).toHaveCount(0);
+    await expect(decisionEntry).toBeVisible();
+
+    const [decisionRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/af/act") && res.status() === 200),
+      decisionEntry.getByRole("button", { name: "안전하게 실행" }).click(),
+    ]);
+    expect(decisionRes.status()).toBe(200);
+    await expectHumanCall(choiceArgv);
+    await expect(decisionEntry).toHaveCount(0);
   });
 });

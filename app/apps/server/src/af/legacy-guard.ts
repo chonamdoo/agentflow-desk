@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { InboxDismissFilter, Session, StartSessionRequest } from "@codeden/contracts";
-import { badRequest, conflict } from "../services/errors";
+import { badRequest, conflict, ServiceError } from "../services/errors";
 
 export type AfRunDesired = "live" | "paused" | "held" | "aborted" | "done" | "unknown";
 
@@ -21,7 +21,7 @@ export interface AfInboxOriginInfo {
 export interface AfLegacyGuardBacking {
   sessionRun?(session: Session): string | null | undefined;
   runStatus?(runId: string, session?: Session): AfRunStatus | null | undefined;
-  registeredWorktrees?(): readonly string[];
+  registeredWorktrees?(): readonly string[] | null;
   isAfProject?(projectId: string, projectPath?: string | null): boolean;
   inboxOrigin?(id: string): AfInboxOriginInfo | null | undefined;
   afInboxIdsForFilter?(filter: InboxDismissFilter): readonly string[];
@@ -37,7 +37,7 @@ export interface AfLegacyRouteGuard {
   runStatus(runId: string, session?: Session): AfRunStatus | null;
   isAfWorktreePath(targetPath: string): boolean;
   assertCreateSessionAllowed(req: StartSessionRequest, projectPath: string | null): void;
-  assertTerminalOpenAllowed(cwd: string): void;
+  assertTerminalOpenAllowed(cwd: string | null): void;
   assertNotAfSession(session: Session, action: AfGuardedSessionAction): void;
   assertAfSessionLive(session: Session, action: "messages" | "steer" | "compact"): void;
   assertAfSendNowAllowed(session: Session): Promise<void>;
@@ -131,11 +131,25 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
   const runStatus = (runId: string, session?: Session): AfRunStatus | null =>
     backing.runStatus?.(runId, session) ?? null;
 
-  const isAfWorktreePath = (targetPath: string): boolean => {
-    if (!targetPath.trim()) return false;
-    const worktrees = backing.registeredWorktrees?.() ?? [];
+  const registeredWorktrees = (): readonly string[] => {
+    if (!backing.registeredWorktrees) return [];
+    try {
+      const worktrees = backing.registeredWorktrees();
+      if (worktrees?.every((path) => typeof path === "string")) return worktrees;
+    } catch (error) {
+      throw new ServiceError(503, "projection_unavailable", "Cannot read af worktrees", {
+        cause: error,
+      });
+    }
+    throw new ServiceError(503, "projection_unavailable", "af worktree projection is unavailable");
+  };
+
+  const containsWorktreePath = (worktrees: readonly string[], targetPath: string): boolean => {
     return worktrees.some((wt) => wt.trim().length > 0 && isPathInside(wt, targetPath));
   };
+
+  const isAfWorktreePath = (targetPath: string): boolean =>
+    containsWorktreePath(registeredWorktrees(), targetPath);
 
   const assertAfRunLive = (session: Session, action: string): AfRunStatus | null => {
     const runId = sessionRun(session);
@@ -174,15 +188,23 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
       if (projectPath?.trim()) {
         candidates.push(projectPath);
       }
-      if (candidates.some((candidate) => isAfWorktreePath(candidate))) {
+      const worktrees = registeredWorktrees();
+      if (candidates.some((candidate) => containsWorktreePath(worktrees, candidate))) {
         throw conflict(
           "Cannot create a CodeDen session inside a registered af run worktree",
           "af_worktree_forbidden",
         );
       }
     },
-    assertTerminalOpenAllowed(cwd: string): void {
-      if (isAfWorktreePath(cwd)) {
+    assertTerminalOpenAllowed(cwd: string | null): void {
+      const worktrees = registeredWorktrees();
+      if (cwd === null) {
+        if (worktrees.length > 0) {
+          throw new ServiceError(503, "projection_unavailable", "Cannot verify terminal path");
+        }
+        return;
+      }
+      if (containsWorktreePath(worktrees, cwd)) {
         throw conflict(
           "Cannot open a terminal inside a registered af run worktree",
           "af_worktree_forbidden",

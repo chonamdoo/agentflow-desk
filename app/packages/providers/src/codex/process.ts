@@ -1,7 +1,7 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import { agentEnv } from "../util/agent-env";
 import { type ResolvedCommand, spawnResolved } from "../util/exec";
-import { type AfScope, readScopeStatus } from "../util/scope";
+import { type AfScope, clearScopeStatus, readScopeStatus } from "../util/scope";
 import type { InitializeParams, InitializeResponse } from "./protocol";
 import { CodexRpc, type CodexRpcHandlers } from "./rpc";
 
@@ -30,6 +30,7 @@ export async function startAppServer(
   } = {},
 ): Promise<{ rpc: CodexRpc; info: InitializeResponse }> {
   const env = agentEnv(opts.env);
+  if (opts.scope) clearScopeStatus(opts.scope);
   const child = spawnResolved(
     exe,
     ["app-server"],

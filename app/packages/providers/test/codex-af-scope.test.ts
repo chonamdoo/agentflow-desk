@@ -81,8 +81,8 @@ describe("Codex worker under af scope exec", () => {
       .filter(Boolean)
       .map((line) => JSON.parse(line) as { pid: number; argv0: string; session: string | null });
 
-  async function openSession(scoped: boolean) {
-    const session = new CodexSession(options(scoped), {
+  async function openSession(scoped: boolean, env?: Record<string, string>) {
+    const session = new CodexSession(options(scoped, env), {
       executable: fakeCodex,
       archiveTimeoutMs: 100,
     });
@@ -102,7 +102,12 @@ describe("Codex worker under af scope exec", () => {
     expect(call).toContain("scope exec --run run-1 --role worker --task t1 --attempt 1");
     expect(call).toContain(`--status-file ${statusFile} -- ${process.execPath}`);
     expect(call).toContain("app-server");
-    expect(JSON.parse(readFileSync(statusFile, "utf8"))).toEqual({ scope: "admitted" });
+    const worker = spawnLog().find((entry) => entry.session === "s1");
+    expect(worker?.pid).toBeGreaterThan(1);
+    expect(JSON.parse(readFileSync(statusFile, "utf8"))).toEqual({
+      scope: "admitted",
+      pid: worker?.pid,
+    });
     expect(spawnLog()).toContainEqual(expect.objectContaining({ argv0: fakeAf, session: "s1" }));
   });
 
@@ -118,13 +123,39 @@ describe("Codex worker under af scope exec", () => {
   it("no aux process after exit: an af session whose app-server dies archives nothing and spawns nothing more", async () => {
     process.env.FAKE_CODEX_TURN = "exit";
     const { session, events } = await openSession(true);
-    await session.send({ text: "Go", attachments: [] });
+    expect(session.hasLiveWorker()).toBe(true);
+    await session.send({ text: "Go", attachments: [] }, { requireLiveWorker: true });
     await vi.waitFor(() => expect(events.some((e) => e.type === "turn.failed")).toBe(true), WAIT);
+    expect(session.hasLiveWorker()).toBe(false);
+    await expect(
+      session.send({ text: "queued work", attachments: [] }, { requireLiveWorker: true }),
+    ).rejects.toMatchObject({ code: "af_no_live_worker" });
     await new Promise((resolve) => setTimeout(resolve, 400));
 
     expect(archived()).toEqual([]);
     expect(initializes()).toBe(1);
     expect(readFileSync(afLog, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("refuses queued turns after the admitted app-server exits while the AF wrapper lives", async () => {
+    process.env.FAKE_CODEX_TURN = "exit";
+    const { session, events } = await openSession(true, { FAKE_AF_KEEP_WRAPPER: "1" });
+    const wrapper = spawnLog().find((entry) => entry.session === "s1");
+    const { pid } = JSON.parse(readFileSync(statusFile, "utf8")) as { pid: number };
+    if (!wrapper) throw new Error("missing AF wrapper spawn");
+    expect(pid).toBeGreaterThan(1);
+    expect(pid).not.toBe(wrapper.pid);
+    expect(session.hasLiveWorker()).toBe(true);
+
+    await session.send({ text: "Go", attachments: [] }, { requireLiveWorker: true });
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), WAIT);
+    expect(process.kill(wrapper.pid, 0)).toBe(true);
+    expect(events.some((event) => event.type === "turn.failed")).toBe(false);
+    expect(session.hasLiveWorker()).toBe(false);
+    await expect(
+      session.send({ text: "queued work", attachments: [] }, { requireLiveWorker: true }),
+    ).rejects.toMatchObject({ code: "af_no_live_worker" });
+    expect(initializes()).toBe(1);
   });
 
   it("disable proof: a regular session whose app-server dies still archives its thread through a second app-server", async () => {

@@ -91,6 +91,11 @@ export const projects = sqliteTable(
   (t) => [uniqueIndex("projects_slug").on(t.slug)],
 );
 
+export const afProjectBindings = sqliteTable("af_project_bindings", {
+  storedProjectId: text("stored_project_id").primaryKey(),
+  afProjectId: text("af_project_id").notNull(),
+});
+
 export const sessions = sqliteTable(
   "sessions",
   {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { AfOperationResult } from "@codeden/contracts";
+import { type AfOperationResult, AfStartReceipt } from "@codeden/contracts";
 import { Hono } from "hono";
 import { z } from "zod";
 import { canonicalPath } from "../af/legacy-guard";
@@ -13,10 +13,11 @@ import {
   type AfInvokerLike,
   type AfOp,
   type AfResponseMode,
+  type AfStartTarget,
   extractRunActions,
   type ProjectionReader,
 } from "../af/routes-table";
-import { badRequest, notFound } from "../services/errors";
+import { badRequest, notFound, ServiceError } from "../services/errors";
 import { errorResponse } from "./validate";
 
 export type AfLogger = ((message: string) => void) | { readonly error: (message: string) => void };
@@ -37,12 +38,6 @@ export interface AfRouteDeps {
 
 export type AfRouteResponse = AfOperationResult;
 
-interface RequestedLine {
-  requested: string;
-  origin?: string;
-  run?: string;
-}
-
 function writeLog(logger: AfLogger | undefined, message: string): void {
   if (!logger) return;
   if (typeof logger === "function") {
@@ -52,7 +47,7 @@ function writeLog(logger: AfLogger | undefined, message: string): void {
   logger.error(message);
 }
 
-function parseRequestedLine(line: string, expectedRequestId?: string): RequestedLine | null {
+function parseRequestedLine(line: string, expected: AfStartTarget): AfStartReceipt | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith("{")) return null;
   let parsed: unknown;
@@ -61,15 +56,15 @@ function parseRequestedLine(line: string, expectedRequestId?: string): Requested
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const record = parsed as Record<string, unknown>;
-  if (typeof record.requested !== "string" || record.requested.length === 0) return null;
-  if (expectedRequestId !== undefined && record.requested !== expectedRequestId) return null;
-  return {
-    requested: record.requested,
-    origin: typeof record.origin === "string" ? record.origin : undefined,
-    run: typeof record.run === "string" ? record.run : undefined,
-  };
+  const receipt = AfStartReceipt.safeParse(parsed);
+  if (
+    !receipt.success ||
+    receipt.data.requested !== expected.requestId ||
+    receipt.data.origin !== expected.origin
+  ) {
+    return null;
+  }
+  return receipt.data;
 }
 
 async function resolveCwd(
@@ -129,7 +124,7 @@ async function invokeUntilExit(invoke: AfInvokeFn, call: AfCall): Promise<AfRout
 function invokeUntilRequestedLine(
   invoke: AfInvokeFn,
   call: AfCall,
-  expectedRequestId: string | undefined,
+  expected: AfStartTarget,
   onBackgroundFailure: (error: unknown) => void,
 ): Promise<AfRouteResponse> {
   return new Promise<AfRouteResponse>((resolve, reject) => {
@@ -142,7 +137,7 @@ function invokeUntilRequestedLine(
         onLine: (line) => {
           call.onLine?.(line);
           if (httpSettled) return;
-          const requested = parseRequestedLine(line, expectedRequestId);
+          const requested = parseRequestedLine(line, expected);
           if (!requested) return;
           httpSettled = true;
           resolve({
@@ -150,9 +145,7 @@ function invokeUntilRequestedLine(
             stdout: line,
             stderr: "",
             timedOut: false,
-            requested: requested.requested,
-            origin: requested.origin,
-            run: requested.run,
+            ...requested,
           });
         },
       }),
@@ -162,12 +155,24 @@ function invokeUntilRequestedLine(
       (result) => {
         if (!httpSettled) {
           httpSettled = true;
-          resolve({
-            code: result.code,
-            stdout: result.stdout,
-            stderr: result.stderr,
-            timedOut: result.timedOut,
-          });
+          if (result.code !== 0 || result.timedOut) {
+            resolve(result);
+            return;
+          }
+          for (const line of result.stdout.split("\n")) {
+            const requested = parseRequestedLine(line, expected);
+            if (requested) {
+              resolve({ ...result, ...requested });
+              return;
+            }
+          }
+          reject(
+            new ServiceError(
+              502,
+              "invalid_start_response",
+              "af start did not confirm the requested run",
+            ),
+          );
           return;
         }
         if (result.code !== 0 || result.timedOut) {
@@ -196,14 +201,16 @@ const RESPONSE_EXECUTORS: Readonly<
     (
       invoke: AfInvokeFn,
       call: AfCall,
-      expectedRequestId: string | undefined,
+      expected: AfStartTarget | undefined,
       onBackgroundFailure: (error: unknown) => void,
     ) => Promise<AfRouteResponse>
   >
 > = Object.freeze({
   exit: (invoke, call) => invokeUntilExit(invoke, call),
-  on_requested_line: (invoke, call, expectedRequestId, onBackgroundFailure) =>
-    invokeUntilRequestedLine(invoke, call, expectedRequestId, onBackgroundFailure),
+  on_requested_line: (invoke, call, expected, onBackgroundFailure) => {
+    if (!expected) throw new ServiceError(500, "missing_start_target", "Missing af start target");
+    return invokeUntilRequestedLine(invoke, call, expected, onBackgroundFailure);
+  },
 });
 
 export function afRoutes(deps: AfRouteDeps) {
@@ -252,11 +259,11 @@ export function afRoutes(deps: AfRouteDeps) {
         }
       }
       const cwd = await resolveCwd(entry.cwdScope, inputRecord, deps);
-      let expectedRequestId: string | undefined;
+      let expectedStartTarget: AfStartTarget | undefined;
       const ctx: AfBuildContext = {
         cwd,
         getHostId: async () => (typeof deps.hostId === "function" ? deps.hostId() : deps.hostId),
-        resolveRequestId: (candidate) => {
+        resolveStartTarget: (candidate, card) => {
           let resolved: string;
           if (deps.testMode === true && candidate !== undefined) {
             const parsedReqId = UuidSchema.safeParse(candidate);
@@ -267,10 +274,12 @@ export function afRoutes(deps: AfRouteDeps) {
           } else {
             resolved = (deps.newRequestId ?? randomUUID)();
           }
-          expectedRequestId = resolved;
-          return resolved;
+          expectedStartTarget = {
+            requestId: resolved,
+            origin: `card:${card ?? (deps.newCardId ?? randomUUID)()}`,
+          };
+          return expectedStartTarget;
         },
-        newCardId: deps.newCardId ?? randomUUID,
         readRunActions: async (project, run) => {
           try {
             return extractRunActions(await deps.projection.getRun(project, run));
@@ -285,7 +294,7 @@ export function afRoutes(deps: AfRouteDeps) {
       const responseBody = await RESPONSE_EXECUTORS[entry.responseMode](
         invokeFn,
         call,
-        expectedRequestId,
+        expectedStartTarget,
         (error) => notifyBackgroundError(deps, op, error),
       );
       deps.onAfterOp?.(op);

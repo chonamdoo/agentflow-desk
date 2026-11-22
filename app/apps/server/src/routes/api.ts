@@ -65,7 +65,7 @@ export interface ApiContext {
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
-  getMachineStateRoot?: () => string | null;
+  getMachineStateRoot?: () => string | null | Promise<string | null>;
   onAfterOp?: (op: string) => void;
   testMode?: boolean;
   log?: (message: string) => void;
@@ -86,13 +86,17 @@ export function createApi(ctx: ApiContext) {
     return s.projectionDb;
   };
   const projectView = () =>
-    afProjectView(s.projects.list({ includeArchived: true }), getProjectionDb());
+    afProjectView(s.projects.list({ includeArchived: true }), getProjectionDb(), s.db);
   let lastSnapshotTime = Number.NEGATIVE_INFINITY;
   const afInvoker = ctx.afInvoker ?? s.afInvoker ?? ((call: AfCall) => af(call));
   const afInvokeFn: AfInvokeFn =
     typeof afInvoker === "function"
       ? afInvoker
       : (call) => (afInvoker as { readonly af: AfInvokeFn }).af(call);
+  const getMachineStateRoot = async (): Promise<string | null> => {
+    if (ctx.getMachineStateRoot) return ctx.getMachineStateRoot();
+    return process.env.AGENT_FLOW_STATE_ROOT?.trim() || null;
+  };
 
   const afDeps: AfRouteDeps = {
     af: afInvokeFn,
@@ -122,15 +126,25 @@ export function createApi(ctx: ApiContext) {
         };
         return c.json(body);
       })
-      .get("/snapshot", (c) => {
+      .get("/snapshot", async (c) => {
+        const projectionDb = getProjectionDb();
+        const machineStateRoot = projectionDb?.isInitialized() ? await getMachineStateRoot() : null;
         lastSnapshotTime = Math.max(lastSnapshotTime + 1, Date.now());
         return c.json(
-          buildSnapshot(ctx, getProjectionDb(), new Date(lastSnapshotTime).toISOString()),
+          buildSnapshot(
+            ctx,
+            projectionDb,
+            new Date(lastSnapshotTime).toISOString(),
+            machineStateRoot,
+          ),
         );
       })
       .get("/activity", (c) => c.json(buildActivity(s, getProjectionDb())))
       .route("/", afRoutes(afDeps))
-      .get("/af/state", (c) => c.json(buildAfState(getProjectionDb(), ctx)))
+      .get("/af/state", async (c) => {
+        const machineStateRoot = await getMachineStateRoot();
+        return c.json(buildAfState(getProjectionDb(), machineStateRoot, ctx.log));
+      })
       // A session's transcript: whole, or its latest root turns a page at a time (`?turns=`).
       .get("/sessions/:id/snapshot", queryOf(SessionSnapshotQuery), (c) => {
         const snapshot = sessionSnapshot(s, c.req.param("id"), c.req.valid("query"));
@@ -200,11 +214,15 @@ export function createApi(ctx: ApiContext) {
 
 export type ApiRoutes = ReturnType<typeof createApi>;
 
-function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiContext): AfState {
+function buildAfState(
+  projectionDb: ProjectionDb | null | undefined,
+  machineStateRoot: string | null,
+  log?: ApiContext["log"],
+): AfState {
   if (!projectionDb) {
     return {
       state_root: null,
-      host_state_root: process.env.AGENT_FLOW_STATE_ROOT ?? null,
+      host_state_root: machineStateRoot,
       state_root_mismatch: false,
       state_root_warning: null,
       hold: null,
@@ -221,15 +239,10 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
       const parsed = JSON.parse(globalMetaRaw);
       globalHold = parsed?.hold ?? null;
     } catch (err) {
-      _ctx.log?.(
-        `Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      log?.(`Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   const stateRootFromMeta = projectionDb.getMeta("state_root") || null;
-  const machineStateRoot =
-    (_ctx.getMachineStateRoot ? _ctx.getMachineStateRoot() : process.env.AGENT_FLOW_STATE_ROOT) ??
-    null;
   const canonMachineRoot = machineStateRoot ? canonicalPath(machineStateRoot) : null;
 
   let anyProjectMismatch = false;
@@ -324,11 +337,12 @@ function buildSnapshot(
   ctx: ApiContext,
   projectionDb: ProjectionDb | null | undefined,
   generatedAt: string,
+  machineStateRoot: string | null,
 ): Snapshot {
   const s = ctx.services;
   // Read the head first: anything appended later arrives through the WebSocket.
   const seq = s.store.headSeq();
-  const projects = afProjectView(s.projects.list({ includeArchived: true }), projectionDb);
+  const projects = afProjectView(s.projects.list({ includeArchived: true }), projectionDb, s.db);
   const mappedArchivedCounts: Record<string, number> = {};
   for (const [id, count] of Object.entries(archivedSessionCounts(s.db))) {
     const projectId = projects.publicId(id);
@@ -350,7 +364,7 @@ function buildSnapshot(
       ? s.orchestration.automation.listScheduledRuns(null, 20)
       : [],
     roleSessions: s.orchestration.roles.refs(),
-    af: projects.active ? buildAfState(projectionDb, ctx) : undefined,
+    af: projects.active ? buildAfState(projectionDb, machineStateRoot, ctx.log) : undefined,
     ...ctx.runnerStatus(),
   };
 }

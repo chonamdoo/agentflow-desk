@@ -10,6 +10,7 @@ export interface E2eServer {
   token: string;
   home: string;
   afStateDir: string;
+  afBin: string;
   /**
    * The folder the server treats as `~` for agent config (`~/.claude`, `~/.codex`): a temp
    * folder, so tests never touch the real user's files. Seeded with `~/.claude/CLAUDE.md`.
@@ -37,7 +38,12 @@ export function makeTempRepo(parent: string): string {
   writeFileSync(join(repo, "README.md"), "# Demo repo\n\nUsed by the CodeDen end-to-end tests.\n");
   writeFileSync(join(repo, "package.json"), '{ "name": "demo-repo", "version": "1.0.0" }\n');
   git("add", ".");
-  git("commit", "-q", "-m", "Initial commit");
+  const tree = execFileSync("git", ["write-tree"], { cwd: repo, encoding: "utf8" }).trim();
+  const initialCommit = execFileSync("git", ["commit-tree", tree, "-m", "Initial commit"], {
+    cwd: repo,
+    encoding: "utf8",
+  }).trim();
+  git("update-ref", "HEAD", initialCommit);
   return repo;
 }
 
@@ -54,6 +60,8 @@ export interface E2eServerOptions {
    * checks, so tools installed on this machine stay out of a test that pins PATH.
    */
   pinPath?: boolean;
+  useAfStub?: boolean;
+  legacyFixture?: boolean;
 }
 
 /**
@@ -77,111 +85,14 @@ export async function startE2eServer(opts: E2eServerOptions = {}): Promise<E2eSe
   mkdirSync(afStateDir, { recursive: true });
   writeFileSync(join(afStateDir, "events.log"), "");
   mkdirSync(home, { recursive: true });
-  const afBin = process.env.AF_SEAM_BIN || join(afBinDir, "af");
-  if (!process.env.AF_SEAM_BIN) {
+  const stubPath = join(afBinDir, "af");
+  const afBin = (opts.useAfStub ? undefined : process.env.AF_SEAM_BIN) || stubPath;
+  if (afBin === stubPath) {
+    const script = [process.execPath, join(here, "af-stub.mjs"), afStateDir]
+      .map((arg) => `'${arg.replaceAll("'", "'\\''")}'`)
+      .join(" ");
     const afScript = `#!/bin/sh
-cmd="$1"
-shift
-
-node -e '
-  const fs = require("node:fs");
-  const path = require("node:path");
-  const stateRoot = process.env.AGENT_FLOW_STATE_ROOT || process.argv[1];
-  const cmd = process.argv[2];
-  const args = process.argv.slice(3);
-  try {
-    fs.mkdirSync(stateRoot, { recursive: true });
-    fs.appendFileSync(path.join(stateRoot, "af-calls.jsonl"), JSON.stringify({ cmd, args }) + "\\n");
-  } catch (err) {
-    console.error(err);
-  }
-' "${afStateDir}" "$cmd" "$@"
-
-if [ "$cmd" = "state-root" ]; then
-  echo "\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}"
-  exit 0
-fi
-
-if [ "$cmd" = "host" ] && [ "$1" = "id" ]; then
-  echo "e2e-host-id"
-  exit 0
-fi
-
-if [ "$cmd" = "status" ]; then
-  board_file="\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}/board.json"
-  events_file="\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}/events.log"
-  is_watch=0
-  for a in "$@"; do
-    if [ "$a" = "--watch" ]; then
-      is_watch=1
-    fi
-  done
-  if [ "$is_watch" = "1" ]; then
-    printf '{"event":"ready"}\\n'
-    touch "$events_file"
-    exec tail -n 0 -F "$events_file" 2>/dev/null
-  fi
-  if [ -f "$board_file" ]; then
-    cat "$board_file"
-    exit 0
-  fi
-  exit 1
-fi
-
-if [ "$cmd" = "start" ]; then
-  req_id="req-e2e"
-  origin=""
-  while [ $# -gt 0 ]; do
-    if [ "$1" = "--request-id" ]; then
-      req_id="$2"
-      shift 2
-    elif [ "$1" = "--origin" ]; then
-      origin="$2"
-      shift 2
-    else
-      shift
-    fi
-  done
-  printf '{"requested":"%s","origin":"%s","run":"run-e2e"}\\n' "$req_id" "$origin"
-  exit 0
-fi
-
-if [ "$cmd" = "project" ] && [ "$1" = "add" ]; then
-  proj_path="$2"
-  [ -z "$proj_path" ] && proj_path="/repo"
-  exec node -e '
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const stateRoot = process.env.AGENT_FLOW_STATE_ROOT || process.argv[1];
-    const pPath = process.argv[2];
-    const boardFile = path.join(stateRoot, "board.json");
-    let board = { schema: "af-board/1", host: "e2e-host-id", projects: [], cards: [], runs: [] };
-    if (fs.existsSync(boardFile)) {
-      try { board = JSON.parse(fs.readFileSync(boardFile, "utf-8")); } catch {}
-    }
-    if (!board.projects) board.projects = [];
-    const existing = board.projects.find((p) => p.path === pPath);
-    const projId = existing ? existing.id : (pPath === "/repo" ? "proj-c13" : "proj-" + path.basename(pPath));
-    if (!existing) {
-      board.projects.push({
-        id: projId,
-        path: pPath,
-        board: { cards: [], runs: [] },
-      });
-    }
-    fs.writeFileSync(boardFile, JSON.stringify(board));
-    fs.appendFileSync(path.join(stateRoot, "events.log"), JSON.stringify({ event: "board", path: pPath }) + "\\n");
-    console.log(JSON.stringify({ project: { id: projId, path: pPath }, added: !existing, kit: { action: "current", version: "0.2.0", capabilities: [] } }));
-  ' "\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}" "$proj_path"
-fi
-
-if [ "$cmd" = "install" ]; then
-  printf '{"ok":true,"kit":{"version":"0.2.0"}}\\n'
-  exit 0
-fi
-
-printf '{"ok":true}\\n'
-exit 0
+exec ${script} "$@"
 `;
     writeFileSync(afBin, afScript, { mode: 0o755 });
   }
@@ -219,6 +130,7 @@ exit 0
       "--exit-with-stdin",
       ...(opts.builtin ? ["--builtin"] : []),
       ...(opts.pinPath ? ["--no-path-refresh"] : []),
+      ...(opts.legacyFixture ? ["--legacy-fixture"] : []),
     ],
     {
       cwd: repoRoot,
@@ -258,6 +170,7 @@ exit 0
     userHome,
     repo,
     afStateDir,
+    afBin,
     async stop() {
       await fetch(`${ready.url}/api/shutdown`, {
         method: "POST",

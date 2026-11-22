@@ -45,6 +45,7 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
     afProjectView(
       s.projects.list({ includeArchived: true }),
       typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb,
+      s.db,
     );
   return (
     new Hono()
@@ -61,7 +62,7 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         if (req.projectId) {
           const storedProjects = s.projects.list({ includeArchived: true });
           const db = typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb;
-          const view = afProjectView(storedProjects, db);
+          const view = afProjectView(storedProjects, db, s.db);
           const af = view.projected(req.projectId);
           if (af) {
             projectPath = af.path;

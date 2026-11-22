@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { afActionChoiceKey, afActionKey } from "@codeden/contracts";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
@@ -509,7 +510,13 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       },
       {
         op: "act",
-        body: { project: "proj-1", run: "run-1", op: "approve", index: 0 },
+        body: {
+          project: "proj-1",
+          run: "run-1",
+          op: "approve",
+          index: 0,
+          action_key: afActionKey(boardActions[0]),
+        },
         expectedArgv: ["continue", "--run", "run-1", "--approve", "tok-1"],
         expectedCwd: "/tmp/af-repos/proj-1",
         expectedTimeoutMs: 60_000,
@@ -937,6 +944,59 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(badHostRes.json).toMatchObject({ error: { code: "missing_host_id" } });
       expect(badHostHarness.calls).toHaveLength(0);
     }
+  });
+
+  it.each([
+    "{}",
+    "{malformed",
+    '{"requested":"00000000-0000-4000-8000-000000000001","run":"run-1"}',
+    '{"requested":"00000000-0000-4000-8000-000000000001","origin":"card:other","run":"run-1"}',
+    '{"requested":"99999999-9999-4999-8999-999999999999","origin":"card:c-1","run":"run-1"}',
+    '{"requested":"00000000-0000-4000-8000-000000000001","origin":"card:c-1","run":"--wrong"}',
+  ])("rejects a successful start exit without a matching requested line: %s", async (stdout) => {
+    const h = createHarness();
+    h.setResponder((call) => {
+      call.onLine?.(stdout);
+      return { code: 0, stdout, stderr: "", timedOut: false };
+    });
+    const res = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-1",
+      title: "Start",
+      provider: "claude",
+      composition: "single",
+      task: "Run",
+    });
+
+    expect(res.status).toBe(502);
+    expect(res.json).toMatchObject({ error: { code: "invalid_start_response" } });
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it("validates a requested line received in the final stdout", async () => {
+    const h = createHarness();
+    const requested = {
+      requested: "00000000-0000-4000-8000-000000000001",
+      origin: "card:c-1",
+      run: "run-1",
+    };
+    h.setResponder(() => ({
+      code: 0,
+      stdout: `diagnostic\n${JSON.stringify(requested)}\n`,
+      stderr: "",
+      timedOut: false,
+    }));
+    const res = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-1",
+      title: "Start",
+      provider: "claude",
+      composition: "single",
+      task: "Run",
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({ code: 0, ...requested });
   });
 
   it("start responds after requested line while still observing the in-flight af promise", async () => {
@@ -1412,7 +1472,11 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       },
     });
 
-    const actCases: Array<{ body: Record<string, unknown>; expectedArgv: string[] }> = [
+    const actCases: Array<{
+      body: { index: number } & Record<string, unknown>;
+      expectedArgv: string[];
+      choiceKey?: string;
+    }> = [
       {
         body: { project: "proj-1", run: "run-act", op: "approve", index: 0 },
         expectedArgv: approveArgv,
@@ -1428,14 +1492,17 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       {
         body: { project: "proj-1", run: "run-act", op: "decide", index: 3, choice: 1 },
         expectedArgv: choice1Argv,
+        choiceKey: afActionChoiceKey({ label: "Safe", argv: choice1Argv }),
       },
       {
         body: { project: "proj-1", run: "run-act", op: "decide", index: 3, choice: "Fast" },
         expectedArgv: choice0Argv,
+        choiceKey: afActionChoiceKey({ label: "Fast", argv: choice0Argv }),
       },
       {
         body: { project: "proj-1", run: "run-act", op: "decide", index: 3, text: "Safe" },
         expectedArgv: choice1Argv,
+        choiceKey: afActionChoiceKey({ label: "Safe", argv: choice1Argv }),
       },
       {
         body: { project: "proj-1", run: "run-c4", op: "approve", index: 0 },
@@ -1444,12 +1511,17 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       {
         body: { project: "proj-1", run: "run-c4", op: "decide", index: 3, choice: 0 },
         expectedArgv: choice0Argv,
+        choiceKey: afActionChoiceKey({ label: "Fast", argv: choice0Argv }),
       },
     ];
 
     for (const item of actCases) {
       h.calls.length = 0;
-      const res = await postOp(h.app, "act", item.body);
+      const res = await postOp(h.app, "act", {
+        ...item.body,
+        action_key: afActionKey(parsedActions[item.body.index]),
+        choice_key: item.choiceKey,
+      });
       expect(res.status).toBe(200);
       expect(h.calls).toHaveLength(1);
       expect(h.calls[0]?.argv).toEqual(item.expectedArgv);
@@ -1498,28 +1570,94 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     }
   });
 
+  it("rejects stale approval tokens, decision IDs, and choice targets in unchanged slots", async () => {
+    const h = createHarness();
+    const project = "proj-1";
+    const run = "run-stale";
+    const approval = (token: string) => ({
+      op: "approve",
+      label: "Approve",
+      argv: ["continue", "--run", run, "--approve", token],
+    });
+    const choice = (value: string) => ({
+      label: "Continue",
+      argv: ["decision", "answer", "--worktree", "/wt", value],
+    });
+    const decision = (id: string, value: string) => ({
+      op: "decide",
+      decision: id,
+      question: "Proceed?",
+      choices: [choice(value)],
+    });
+    const cases = [
+      { rendered: approval("old"), projected: approval("new"), selection: {} },
+      {
+        rendered: decision("d1", "continue"),
+        projected: decision("d2", "continue"),
+        selection: { choice: 0, choice_key: afActionChoiceKey(choice("continue")) },
+      },
+      {
+        rendered: decision("d1", "old"),
+        projected: decision("d1", "new"),
+        selection: { choice: "Continue", choice_key: afActionChoiceKey(choice("old")) },
+      },
+    ];
+    for (const { rendered, projected, selection } of cases) {
+      h.setRun(project, run, { project, run, actions: [rendered] });
+      const body = {
+        project,
+        run,
+        op: rendered.op,
+        index: 0,
+        action_key: afActionKey(rendered),
+        ...selection,
+      };
+      const current = await postOp(h.app, "act", body);
+      expect(current.status).toBe(200);
+
+      h.calls.length = 0;
+      h.setRun(project, run, { project, run, actions: [projected] });
+      const stale = await postOp(h.app, "act", body);
+      expect(stale.status).toBe(409);
+      expect(stale.json).toMatchObject({ error: { code: "action_unavailable" } });
+      expect(h.calls).toHaveLength(0);
+    }
+
+    const indexOnly = await postOp(h.app, "act", {
+      project,
+      run,
+      op: "decide",
+      index: 0,
+      choice: 0,
+    });
+    expect(indexOnly.status).toBe(409);
+    expect(indexOnly.json).toMatchObject({ error: { code: "action_unavailable" } });
+    expect(h.calls).toHaveLength(0);
+  });
+
   it("act without action is 409", async () => {
+    const approval = {
+      op: "approve",
+      label: "Approve",
+      argv: ["continue", "--run", "run-mismatch", "--approve", "tok"],
+    };
+    const onlyChoice = { label: "Only", argv: ["decision", "answer", "--worktree", "/wt", "only"] };
+    const decision = {
+      op: "decide",
+      decision: "d1",
+      argv: ["decision", "answer", "--worktree", "/wt", "fallback-never-used"],
+      choices: [onlyChoice],
+    };
+    const approvalKey = afActionKey(approval);
+    const decideKey = afActionKey(decision);
+    const choiceKey = afActionChoiceKey(onlyChoice);
     const h = createHarness({
       runs: {
         "proj-1:run-empty": { project: "proj-1", run: "run-empty", actions: [] },
         "proj-1:run-mismatch": {
           project: "proj-1",
           run: "run-mismatch",
-          actions: [
-            {
-              op: "approve",
-              label: "Approve",
-              argv: ["continue", "--run", "run-mismatch", "--approve", "tok"],
-            },
-            {
-              op: "decide",
-              decision: "d1",
-              argv: ["decision", "answer", "--worktree", "/wt", "fallback-never-used"],
-              choices: [
-                { label: "Only", argv: ["decision", "answer", "--worktree", "/wt", "only"] },
-              ],
-            },
-          ],
+          actions: [approval, decision],
         },
         "proj-1:run-malformed": {
           project: "proj-1",
@@ -1528,8 +1666,8 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
             run: "run-malformed",
             actions: [
               null,
-              { op: "decide", choices: "not-an-array" },
-              { op: "decide", choices: [null, "bad", { label: "Broken", argv: [] }] },
+              { ...decision, choices: "not-an-array" },
+              { ...decision, choices: [null, "bad", { label: "Broken", argv: [] }] },
             ],
           }),
         },
@@ -1541,6 +1679,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       run: "run-missing",
       op: "approve",
       index: 0,
+      action_key: approvalKey,
     });
     expect(missingRun.status).toBe(409);
     expect(missingRun.json).toMatchObject({ error: { code: "action_unavailable" } });
@@ -1550,6 +1689,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       run: "run-empty",
       op: "approve",
       index: 0,
+      action_key: approvalKey,
     });
     expect(emptyActions.status).toBe(409);
     expect(emptyActions.json).toMatchObject({ error: { code: "action_unavailable" } });
@@ -1559,6 +1699,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       run: "run-mismatch",
       op: "approve",
       index: 2,
+      action_key: approvalKey,
     });
     expect(outOfRange.status).toBe(409);
     expect(outOfRange.json).toMatchObject({ error: { code: "action_unavailable" } });
@@ -1568,6 +1709,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       run: "run-mismatch",
       op: "spec_approve",
       index: 0,
+      action_key: approvalKey,
     });
     expect(opMismatch.status).toBe(409);
     expect(opMismatch.json).toMatchObject({ error: { code: "action_unavailable" } });
@@ -1577,7 +1719,9 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       run: "run-mismatch",
       op: "decide",
       index: 1,
+      action_key: decideKey,
       choice: 5,
+      choice_key: choiceKey,
     });
     expect(missingChoiceIndex.status).toBe(409);
     expect(missingChoiceIndex.json).toMatchObject({ error: { code: "action_unavailable" } });
@@ -1587,7 +1731,9 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       run: "run-mismatch",
       op: "decide",
       index: 1,
+      action_key: decideKey,
       choice: "Nonexistent",
+      choice_key: choiceKey,
     });
     expect(missingChoiceLabel.status).toBe(409);
     expect(missingChoiceLabel.json).toMatchObject({ error: { code: "action_unavailable" } });
@@ -1597,19 +1743,25 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       run: "run-mismatch",
       op: "decide",
       index: 1,
+      action_key: decideKey,
       text: "arbitrary",
+      choice_key: choiceKey,
     });
     expect(unmatchedText.status).toBe(409);
     expect(unmatchedText.json).toMatchObject({ error: { code: "action_unavailable" } });
 
     for (const malformedBody of [
-      { project: "proj-1", run: "run-malformed", op: "approve", index: 0 },
-      { project: "proj-1", run: "run-malformed", op: "decide", index: 1, choice: 0 },
-      { project: "proj-1", run: "run-malformed", op: "decide", index: 2, choice: 0 },
-      { project: "proj-1", run: "run-malformed", op: "decide", index: 2, choice: "Broken" },
-      { project: "proj-1", run: "run-malformed", op: "decide", index: 2, text: "Broken" },
+      { op: "approve", index: 0, action_key: approvalKey },
+      { op: "decide", index: 1, action_key: decideKey, choice: 0, choice_key: choiceKey },
+      { op: "decide", index: 2, action_key: decideKey, choice: 0, choice_key: choiceKey },
+      { op: "decide", index: 2, action_key: decideKey, choice: "Broken", choice_key: choiceKey },
+      { op: "decide", index: 2, action_key: decideKey, text: "Broken", choice_key: choiceKey },
     ]) {
-      const malformedRes = await postOp(h.app, "act", malformedBody);
+      const malformedRes = await postOp(h.app, "act", {
+        project: "proj-1",
+        run: "run-malformed",
+        ...malformedBody,
+      });
       expect(malformedRes.status).toBe(409);
       expect(malformedRes.json).toMatchObject({ error: { code: "action_unavailable" } });
     }
@@ -1633,6 +1785,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       run: "run-corrupt",
       op: "approve",
       index: 0,
+      action_key: approvalKey,
     });
     expect(throwingRes.status).toBe(409);
     expect(throwingRes.json).toMatchObject({ error: { code: "action_unavailable" } });

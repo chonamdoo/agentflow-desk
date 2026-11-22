@@ -1,5 +1,11 @@
 import { existsSync } from "node:fs";
-import type { InboxCounts, InboxItem, JsonValue, ListInboxQuery } from "@codeden/contracts";
+import {
+  afActionKey,
+  type InboxCounts,
+  type InboxItem,
+  type JsonValue,
+  type ListInboxQuery,
+} from "@codeden/contracts";
 import type { AppServices } from "../services/container";
 import {
   type AfBoardAction,
@@ -111,14 +117,17 @@ function buildActionResolution(
   if (typeof rawAction.rev === "number") payloadAction.rev = rawAction.rev;
   if (typeof rawAction.delta === "string") payloadAction.delta = rawAction.delta;
 
-  const body: JsonValue | null = card.run
-    ? {
-        project: card.project,
-        run: card.run,
-        op: action.op,
-        index: actionIdx,
-      }
-    : null;
+  const actionKey = afActionKey(action);
+  const body: JsonValue | null =
+    card.run && actionKey
+      ? {
+          project: card.project,
+          run: card.run,
+          op: action.op,
+          index: actionIdx,
+          action_key: actionKey,
+        }
+      : null;
 
   const afPayload: Record<string, JsonValue> = {
     op: "act",

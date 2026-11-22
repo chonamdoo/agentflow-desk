@@ -89,6 +89,7 @@ export class TerminalBridge {
       if (query.ptyId) {
         const runner = this.runners.get(query.ptyId) ?? this.runnerFor(query.sessionId);
         const attached = await runner.request({ name: "pty.attach", ptyId: query.ptyId });
+        this.deps.legacyGuard?.assertTerminalOpenAllowed(attached.cwd ?? null);
         this.runners.set(query.ptyId, runner);
         this.attach(query.ptyId, ws);
         onReady(query.ptyId);

@@ -387,7 +387,7 @@ export class SessionService {
     return { status: "sent" };
   }
 
-  async steer(id: string, raw: UserInput): Promise<void> {
+  async steer(id: string, raw: UserInput, options?: { queued: boolean }): Promise<void> {
     const session = this.deps.repo.get(id);
     this.deps.legacyGuard?.assertAfSessionLive(session, "steer");
     if (!BUSY.has(session.status)) throw conflict("No turn is running", "no_turn");
@@ -396,8 +396,14 @@ export class SessionService {
     }
     if (compactionRunning(this.deps.repo, session)) throw compactingRefusal();
     const input = this.forRunner(session, raw);
+    const requireLiveWorker = options?.queued && this.isAfSession(session);
     await this.runnerOf(id)
-      .request({ name: "session.steer", sessionId: id, input })
+      .request({
+        name: "session.steer",
+        sessionId: id,
+        input,
+        ...(requireLiveWorker ? { requireLiveWorker } : {}),
+      })
       .catch((e) => {
         throw toServiceError(e);
       });
@@ -512,9 +518,7 @@ export class SessionService {
     if (!next) return;
     const session = this.deps.repo.get(id);
     if (!FLUSHABLE.has(session.status)) return;
-    const afSession = Boolean(
-      this.deps.legacyGuard?.sessionRun(session) ?? session.af_run ?? session.afScope?.run,
-    );
+    const afSession = this.isAfSession(session);
     if (afSession) {
       if (!(await this.deps.legacyGuard?.canAutoDeliverQueue(session))) return;
       if (
@@ -535,7 +539,8 @@ export class SessionService {
         this.flushIfSettled(id);
         return;
       }
-      const transient = isTransientRunnerError(error);
+      const transient =
+        isTransientRunnerError(error) || runnerErrorCode(error) === "af_no_live_worker";
       this.holds.hold(id, transient);
       this.deps.outbox.restore(next);
       if (!afSession && !transient && session.status !== "failed") {
@@ -586,6 +591,12 @@ export class SessionService {
   }
 
   // ---------------------------------------------------------------- internals
+
+  private isAfSession(session: Session): boolean {
+    return Boolean(
+      this.deps.legacyGuard?.sessionRun(session) ?? session.af_run ?? session.afScope?.run,
+    );
+  }
 
   /**
    * Start a turn. Marks the session `delivering` before anything is awaited; messages queued
@@ -661,7 +672,12 @@ export class SessionService {
         return;
       }
       try {
-        await runner.request({ name: "session.send", sessionId: session.id, input });
+        await runner.request({
+          name: "session.send",
+          sessionId: session.id,
+          input,
+          ...(!allowResume ? { requireLiveWorker: true } : {}),
+        });
       } catch (error) {
         // The runner no longer hosts it (restart, stopped): resume through the provider.
         if (!allowResume || runnerErrorCode(error) !== "unknown_session") throw error;

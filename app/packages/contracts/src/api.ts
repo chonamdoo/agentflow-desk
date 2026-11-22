@@ -48,6 +48,42 @@ export const AfProjectRegistration = z.object({
 });
 export type AfProjectRegistration = z.infer<typeof AfProjectRegistration>;
 
+export const AfStartReceipt = z.object({
+  requested: z.string().regex(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i),
+  origin: z.string().regex(/^card:[A-Za-z0-9_-]{1,64}$/),
+  run: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/),
+});
+export type AfStartReceipt = z.infer<typeof AfStartReceipt>;
+
+const AfActionArgv = z.array(z.string().min(1)).min(1);
+const AfBoardActionIdentity = z.object({
+  op: z.enum(["approve", "spec_approve", "spec_confirm", "decide"]),
+  approval_id: z.string().optional(),
+  token: z.string().optional(),
+  rev: z.number().optional(),
+  decision: z.string().min(1).optional(),
+  argv: AfActionArgv.optional(),
+});
+
+export const AfActionChoice = z.object({
+  label: z.string().min(1),
+  value: z.string().optional(),
+  argv: AfActionArgv,
+});
+export type AfActionChoice = z.infer<typeof AfActionChoice>;
+
+export function afActionKey(action: unknown): string | null {
+  const parsed = AfBoardActionIdentity.safeParse(action);
+  if (!parsed.success) return null;
+  const { op, approval_id, token, rev, decision, argv } = parsed.data;
+  if (op === "decide" ? !decision : !argv) return null;
+  return JSON.stringify([op, approval_id, token, rev, decision, argv]);
+}
+
+export function afActionChoiceKey(choice: AfActionChoice): string {
+  return JSON.stringify([choice.label, choice.value, choice.argv]);
+}
+
 export const AfOperationResult = z.object({
   code: z.number(),
   stdout: z.string(),

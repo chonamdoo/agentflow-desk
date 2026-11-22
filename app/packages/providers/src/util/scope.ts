@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute } from "node:path";
 
 export interface AfScope {
@@ -83,7 +83,7 @@ export function wrapperScript(scope: AfScope, exe: string, afPath?: string): str
 
 export function readScopeStatus(
   statusFile: string,
-): { scope: "admitted" | "refused"; code?: string } | null {
+): { scope: "admitted" | "refused"; code?: string; pid?: number } | null {
   try {
     if (!existsSync(statusFile)) return null;
     const content = readFileSync(statusFile, "utf8").trim();
@@ -93,11 +93,31 @@ export function readScopeStatus(
     const scope = (parsed as { scope?: unknown }).scope;
     if (scope !== "admitted" && scope !== "refused") return null;
     const code = (parsed as { code?: unknown }).code;
+    const pid = (parsed as { pid?: unknown }).pid;
     return {
       scope,
       ...(typeof code === "string" ? { code } : {}),
+      ...(typeof pid === "number" && Number.isInteger(pid) && pid > 1 && pid <= 0x7fff_ffff
+        ? { pid }
+        : {}),
     };
   } catch {
     return null;
+  }
+}
+
+export function clearScopeStatus(scope: AfScope): void {
+  rmSync(scope.statusFile, { force: true });
+}
+
+export function scopedWorkerIsAlive(scope?: AfScope): boolean {
+  if (!scope || (scope.role ?? "worker") !== "worker") return false;
+  const status = readScopeStatus(scope.statusFile);
+  if (status?.scope !== "admitted" || !status.pid) return false;
+  try {
+    process.kill(status.pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }

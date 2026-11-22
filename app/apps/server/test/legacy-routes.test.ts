@@ -19,6 +19,11 @@ import {
   DEFAULT_AF_LEGACY_GUARD,
   isPureSlashCommand,
 } from "../src/af/legacy-guard";
+import { createLiveAfLegacyGuard } from "../src/af/live-legacy-guard";
+import { ProjectionDb } from "../src/af/projection-db";
+import { openDatabase } from "../src/db/client";
+import { EventStore } from "../src/events/store";
+import { ensureHome } from "../src/paths";
 import { TerminalBridge } from "../src/realtime/terminals";
 import { inboxRoutes } from "../src/routes/inbox";
 import { projectRoutes } from "../src/routes/projects";
@@ -28,7 +33,13 @@ import { workbenchRoutes } from "../src/routes/workbench";
 import { type RunningServer, startServer } from "../src/server";
 import { createServices } from "../src/services/container";
 import type { Exec } from "../src/services/exec";
-import type { RunnerPort, RunnerRouter } from "../src/services/runner-port";
+import {
+  type RunnerPort,
+  type RunnerRouter,
+  runnerHasLiveAfWorker,
+} from "../src/services/runner-port";
+import { MemorySecretStore } from "../src/services/secrets";
+import { SettingsStore } from "../src/settings-store";
 
 const TOKEN = "c".repeat(64);
 
@@ -1276,6 +1287,113 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     ]);
 
     expect(queuedId).toBeTruthy();
+  });
+
+  it("keeps queued input when a WORKING run has no worker or loses its worker after preflight", async () => {
+    const dir = createTempDir();
+    const paths = ensureHome(dir);
+    const database = openDatabase(":memory:");
+    const projection = new ProjectionDb(":memory:");
+    const calls: RunnerCommand[] = [];
+    let liveWorker = false;
+    const runner = createFakeRunnerPort(calls);
+    const baseRequest = runner.request.bind(runner);
+    runner.request = (async (command: RunnerCommand) => {
+      if (command.name === "runner.status") {
+        return { sessions: [{ sessionId: "queued-worker", state: "idle", liveWorker }] };
+      }
+      if (
+        (command.name === "session.send" || command.name === "session.steer") &&
+        command.requireLiveWorker
+      ) {
+        calls.push(command);
+        throw Object.assign(new Error("worker exited"), { code: "af_no_live_worker" });
+      }
+      return baseRequest(command);
+    }) as RunnerPort["request"];
+
+    try {
+      const run = {
+        run: "run-in-progress",
+        desired: "live" as const,
+        intent_pending: false,
+        origin: null,
+        request_id: null,
+        attempt: null,
+        waiting_on: "none",
+        scope: {
+          frozen: false,
+          leaves: [{ leaf: "verify-1", members: 1, supervisor_alive: true }],
+        },
+        cleanup: { pending: [], recovery: [] },
+        lock: { held: false },
+        card_state: "WORKING",
+      };
+      projection.replaceProject({ id: "project", path: dir, board: { cards: [], runs: [run] } });
+      const guard = createLiveAfLegacyGuard(
+        projection,
+        async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+        dir,
+        (session) => runnerHasLiveAfWorker(runner, session.id),
+      );
+      const services = createServices({
+        db: database.db,
+        store: new EventStore(database.db),
+        settings: new SettingsStore(paths.settings),
+        paths,
+        secrets: new MemorySecretStore(),
+        runner,
+        exec: noopExec,
+        afLegacyGuard: guard,
+      });
+      const sessionId = "queued-worker";
+      services.sessionRepo.create(
+        makeSessionRecord({
+          id: sessionId,
+          cwd: dir,
+          status: "running",
+          af_run: run.run,
+        }),
+        { workspaceMode: "repo_root", workspaceFallback: null, forced: null, queuedBehind: [] },
+      );
+      const input = { text: "queued work", attachments: [] };
+      await expect(
+        services.sessions.send(sessionId, { input, whenBusy: "queue" }),
+      ).resolves.toEqual({ status: "queued" });
+      const [queued] = services.queue.list(sessionId);
+      if (!queued) throw new Error("missing queued message");
+      const routes = new Hono()
+        .onError((error, c) => errorResponse(error, c))
+        .route("/", sessionRoutes(services, TOKEN));
+      const requestSendNow = () =>
+        routes.request(`/${sessionId}/queue/${queued.id}/send-now`, { method: "POST" });
+      const drain = async () => {
+        services.sessionRepo.update(sessionId, (session) => ({ ...session, status: "idle" }));
+        await services.sessions.flushOutbox(sessionId);
+        expect(services.queue.list(sessionId).map((message) => message.id)).toEqual([queued.id]);
+      };
+
+      const verifyOnly = await requestSendNow();
+      expect(verifyOnly.status).toBe(409);
+      expect(await verifyOnly.json()).toMatchObject({ error: { code: "af_no_live_worker" } });
+      await drain();
+      expect(calls).toEqual([]);
+
+      liveWorker = true;
+      services.sessionRepo.update(sessionId, (session) => ({ ...session, status: "running" }));
+      const race = await requestSendNow();
+      expect(race.status).toBe(409);
+      expect(await race.json()).toMatchObject({ error: { code: "af_no_live_worker" } });
+      await drain();
+      expect(calls).toEqual([
+        { name: "session.steer", sessionId, input, requireLiveWorker: true },
+        { name: "session.send", sessionId, input, requireLiveWorker: true },
+      ]);
+      services.sessions.releaseOutboxes();
+    } finally {
+      projection.close();
+      database.close();
+    }
   });
 
   it("enforces t3code #40316 for af sessions only: queues pure slash commands on steer/messages/send-now during active turn, steers paths, and leaves non-af sessions untouched", async () => {

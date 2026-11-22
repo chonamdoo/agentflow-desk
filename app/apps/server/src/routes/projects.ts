@@ -41,6 +41,7 @@ export function projectRoutes(
     afProjectView(
       s.projects.list({ includeArchived: true }),
       typeof projectionDb === "function" ? projectionDb() : projectionDb,
+      s.db,
     );
   return new Hono()
     .get("/", queryOf(z.object({ archived: z.enum(["true", "false"]).optional() })), (c) => {

@@ -290,8 +290,22 @@ describe("afdesk feature flags SSOT", () => {
   it("disables docker backend endpoints, project switching, and pre-existing docker sessions", async () => {
     const dir = createTempDir();
     const token = "afdesk-test-token";
-    const running = await startFlagTestServer(dir, token);
+    const running = await startFlagTestServer(dir, token, {
+      afInvoker: {
+        resolveStateRoot: async () => dir,
+        af: async ({ argv }) =>
+          argv.includes("--watch")
+            ? new Promise(() => {})
+            : {
+                code: 0,
+                stdout: JSON.stringify({ schema: "af-board/1", projects: [] }),
+                stderr: "",
+                timedOut: false,
+              },
+      },
+    });
     try {
+      await running.projector?.refresh();
       const backendsRes = await apiJson(running.url, token, "/api/execution/backends");
       expect([404, 409]).toContain(backendsRes.status);
       expect(backendsRes.body).toEqual({ error: "feature_disabled", feature: "dockerBackend" });

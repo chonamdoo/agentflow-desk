@@ -145,6 +145,7 @@ export class Projector {
   private watchStartCount = 0;
   private lastRefreshAt: number | null = null;
   private lastReconcileAt: number | null = null;
+  private worktreeProjectionReady = false;
 
   constructor(options: ProjectorOptions) {
     this.db = options.db;
@@ -175,6 +176,7 @@ export class Projector {
     const epoch = this.lifecycleEpoch;
     this.started = true;
     this.stopped = false;
+    this.worktreeProjectionReady = false;
     this.watchStatus = "idle";
     this.consecutiveErrors = 0;
     this.inboxAlert = false;
@@ -205,6 +207,7 @@ export class Projector {
     this.lifecycleEpoch += 1;
     this.stopped = true;
     this.started = false;
+    this.worktreeProjectionReady = false;
     this.startPromise = null;
     this.watchStatus = "stopped";
     this.pendingRefresh = false;
@@ -284,6 +287,10 @@ export class Projector {
       this.inFlightReconcile = reconcilePromise;
     }
     return reconcilePromise;
+  }
+
+  isWorktreeProjectionReady(): boolean {
+    return this.worktreeProjectionReady;
   }
 
   getWatchState(): WatchState {
@@ -382,6 +389,7 @@ export class Projector {
       });
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
       if (result.timedOut || result.code !== 0) {
+        this.worktreeProjectionReady = false;
         this.safeReportError(
           new Error(
             `af status --all --board failed (code=${result.code}, timedOut=${result.timedOut}): ${result.stderr}`,
@@ -393,9 +401,11 @@ export class Projector {
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
       try {
         this.db.applySnapshot(snapshot);
+        this.worktreeProjectionReady = true;
         this.lastRefreshAt = Date.now();
         this.safeNotifySnapshot(snapshot);
       } catch (applyErr) {
+        this.worktreeProjectionReady = false;
         if (applyErr instanceof SnapshotValidationError) {
           this.lastRefreshAt = Date.now();
           this.safeNotifySnapshot(applyErr.committedSnapshot);
@@ -404,6 +414,7 @@ export class Projector {
       }
     } catch (err) {
       if (!this.stopped && this.lifecycleEpoch === epoch) {
+        this.worktreeProjectionReady = false;
         this.safeReportError(err);
       }
     }

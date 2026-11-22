@@ -1,4 +1,9 @@
-import type { AfOperationResult } from "@codeden/contracts";
+import {
+  AfActionChoice,
+  type AfOperationResult,
+  afActionChoiceKey,
+  afActionKey,
+} from "@codeden/contracts";
 import type { z } from "zod";
 import { conflict, ServiceError } from "../services/errors";
 import {
@@ -35,7 +40,9 @@ export interface AfResult {
 }
 
 export type AfInvokeFn = (call: AfCall) => Promise<AfResult>;
-export type AfInvokerLike = AfInvokeFn | { readonly af: AfInvokeFn };
+export type AfInvokerLike =
+  | AfInvokeFn
+  | { readonly af: AfInvokeFn; readonly resolveStateRoot?: () => Promise<string> };
 
 export interface ProjectedProject {
   id: string;
@@ -81,11 +88,15 @@ export interface ProjectionReader {
 export type AfCwdScope = "project" | "home";
 export type AfResponseMode = "on_requested_line" | "exit";
 
+export interface AfStartTarget {
+  requestId: string;
+  origin: string;
+}
+
 export interface AfBuildContext {
   cwd: string;
   getHostId: () => Promise<string>;
-  resolveRequestId: (candidate: unknown) => string;
-  newCardId: () => string;
+  resolveStartTarget: (candidate: unknown, card: string | undefined) => AfStartTarget;
   readRunActions: (project: string, run: string) => Promise<readonly BoardAction[]>;
 }
 
@@ -155,53 +166,29 @@ export function extractRunActions(run: ProjectedRun | null | undefined): readonl
   return [];
 }
 
-function isValidChoice(choice: unknown): choice is BoardActionChoice {
-  return (
-    Boolean(choice) &&
-    typeof choice === "object" &&
-    !Array.isArray(choice) &&
-    isValidArgv((choice as { argv?: unknown }).argv)
-  );
-}
-
-function findChoiceByLabel(
+function resolveActionChoice(
+  input: ActInput,
   choices: readonly unknown[],
-  label: string | undefined,
-): BoardActionChoice | undefined {
-  if (label === undefined) return undefined;
-  for (const item of choices) {
-    if (
-      item &&
-      typeof item === "object" &&
-      !Array.isArray(item) &&
-      (item as { label?: unknown }).label === label &&
-      isValidChoice(item)
-    ) {
-      return item;
-    }
+): AfActionChoice | undefined {
+  const selector = input.choice ?? input.text;
+  const candidates = typeof selector === "number" ? [choices[selector]] : choices;
+  for (const candidate of candidates) {
+    const choice = AfActionChoice.safeParse(candidate);
+    if (!choice.success || afActionChoiceKey(choice.data) !== input.choice_key) continue;
+    if (typeof selector === "number" || choice.data.label === selector) return choice.data;
   }
-  return undefined;
 }
 
 function resolveActionArgv(input: ActInput, actions: readonly BoardAction[]): string[] {
   const action = actions[input.index];
-  if (!action || typeof action !== "object" || Array.isArray(action) || action.op !== input.op) {
+  if (!action || action.op !== input.op || afActionKey(action) !== input.action_key) {
     throw conflict("Action is not available in projection", "action_unavailable");
   }
   if (input.op === "decide") {
     if (!Array.isArray(action.choices)) {
       throw conflict("Action choices are not available in projection", "action_unavailable");
     }
-    const choices: readonly unknown[] = action.choices;
-    if (typeof input.choice === "number") {
-      const matched = choices[input.choice];
-      if (!isValidChoice(matched)) {
-        throw conflict("Action choice is not available in projection", "action_unavailable");
-      }
-      return [...matched.argv];
-    }
-    const targetLabel = typeof input.choice === "string" ? input.choice : input.text;
-    const matched = findChoiceByLabel(choices, targetLabel);
+    const matched = resolveActionChoice(input, action.choices);
     if (!matched) {
       throw conflict("Action choice is not available in projection", "action_unavailable");
     }
@@ -263,19 +250,18 @@ const ROUTE_DEFINITIONS = {
     cwdScope: "project",
     responseMode: "on_requested_line",
     buildCall: async (input, ctx) => {
-      const requestId = ctx.resolveRequestId(input.request_id);
+      const { requestId, origin } = ctx.resolveStartTarget(input.request_id, input.card);
       const hostId = await ctx.getHostId();
       if (!hostId || hostId.startsWith("-") || /[\s\0\p{Cc}]/u.test(hostId)) {
         throw new ServiceError(500, "missing_host_id", "Host ID is unavailable");
       }
-      const card = input.card ?? ctx.newCardId();
       return {
         argv: [
           "start",
           "--request-id",
           requestId,
           "--origin",
-          `card:${card}`,
+          origin,
           "--host",
           hostId,
           "--title",

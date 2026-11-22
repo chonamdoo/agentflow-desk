@@ -1,0 +1,242 @@
+import { type AfProjectState, afActionKey, InboxItem } from "@codeden/contracts";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { toast } from "sonner";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AfCardList } from "@/components/af/af-card-list";
+import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
+import { AfInboxCard } from "@/components/af/af-inbox-card";
+import { createHttpClient } from "@/lib/api/http-client";
+import { createMockClient } from "@/lib/api/mock";
+import { renderWithClient } from "./utils";
+
+const project = "project-1";
+const run = "run-1";
+const projectState: AfProjectState = {
+  id: project,
+  path: "/repos/project-1",
+  runs: [],
+  cards: [],
+};
+const cliSuccess = { code: 0, stdout: "", stderr: "", timedOut: false };
+const cliPending = { ...cliSuccess, code: 4 };
+const missingReceipt = "af start did not confirm the requested run";
+
+async function snapshotResponse(state: AfProjectState) {
+  const snapshot = await createMockClient().getSnapshot();
+  return {
+    ...snapshot,
+    af: { projects: [state], cards: state.cards, runs: state.runs },
+  };
+}
+
+function inboxItem(kind: InboxItem["kind"], resolution: InboxItem["resolution"]) {
+  return InboxItem.parse({
+    id: `af:${project}:${run}:${kind}`,
+    kind,
+    status: "open",
+    title: "AgentFlow action",
+    body: null,
+    projectId: project,
+    sessionId: null,
+    threadId: null,
+    itemId: null,
+    requestId: null,
+    issue: null,
+    pr: null,
+    automationRunId: null,
+    createdAt: "2026-11-21T12:00:00.000Z",
+    updatedAt: "2026-11-21T12:00:00.000Z",
+    resolvedAt: null,
+    resolution,
+  });
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("AgentFlow UI operations", () => {
+  it.each([
+    [
+      "HTTP 502",
+      () =>
+        Response.json(
+          { error: { code: "invalid_start_response", message: missingReceipt } },
+          { status: 502 },
+        ),
+    ],
+    ["missing receipt on HTTP 200", () => Response.json(cliSuccess)],
+  ] as const)("keeps Start open on %s until a valid receipt arrives", async (_, failure) => {
+    const snapshot = await snapshotResponse(projectState);
+    const error = vi.spyOn(toast, "error");
+    const success = vi.spyOn(toast, "success");
+    const valid = {
+      ...cliSuccess,
+      requested: "00000000-0000-4000-8000-000000000001",
+      origin: "card:card-1",
+      run,
+    };
+    const start = vi
+      .fn()
+      .mockImplementationOnce(failure)
+      .mockImplementationOnce(() => Response.json(valid));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        expect(url).toBe("http://desk/api/af/start");
+        return start();
+      }),
+    );
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+    fireEvent.click(screen.getByTestId("af-action-new-task"));
+    fireEvent.change(screen.getByTestId("af-task-title-input"), { target: { value: "New task" } });
+    fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Run it" } });
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("조작 실패", { description: missingReceipt }),
+    );
+    expect(success).not.toHaveBeenCalled();
+    expect(screen.getByTestId("af-start-dialog")).toBeTruthy();
+    expect((screen.getByTestId("af-task-title-input") as HTMLInputElement).value).toBe("New task");
+
+    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+    await waitFor(() => expect(screen.queryByTestId("af-start-dialog")).toBeNull());
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(success).toHaveBeenCalledExactlyOnceWith("작업을 시작했습니다.");
+  });
+
+  it("refreshes and shows pending feedback when hold is recorded with exit 4", async () => {
+    const before = await snapshotResponse(projectState);
+    const after = await snapshotResponse({
+      ...projectState,
+      hold: { gen: 1, mode: "pause", scope: "repo", drained: false },
+    });
+    const info = vi.spyOn(toast, "info");
+    const error = vi.spyOn(toast, "error");
+    const fetchSnapshot = vi
+      .fn()
+      .mockImplementationOnce(() => Response.json(before))
+      .mockImplementationOnce(() => Response.json(after));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) return fetchSnapshot();
+        expect(url).toBe("http://desk/api/af/hold");
+        expect(JSON.parse(String(init.body))).toEqual({ project, mode: "pause" });
+        return Response.json(cliPending);
+      }),
+    );
+    renderWithClient(
+      <>
+        <AfHoldBanner projectId={project} />
+        <AfHoldButton projectId={project} />
+      </>,
+      createHttpClient("http://desk"),
+    );
+
+    await waitFor(() => expect(fetchSnapshot).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByTestId("af-hold-button-pause"));
+    expect((await screen.findByTestId("af-hold-banner")).textContent).toContain("저장소 보류 중");
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+    expect(info).toHaveBeenCalledExactlyOnceWith("보류 변경이 접수되었습니다 (조정 대기 중)");
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it.each(["card", "inbox"] as const)(
+    "refreshes and shows pending feedback after %s reconcile exits 4",
+    async (surface) => {
+      const before = await snapshotResponse({
+        ...projectState,
+        cards: [{ key: "card:task", run, card_state: "ABORTING", title: "Before cleanup" }],
+      });
+      const after = await snapshotResponse({
+        ...projectState,
+        cards: [{ key: "card:task", run, card_state: "ABORTING", title: "Cleanup still pending" }],
+      });
+      const item = inboxItem("cleanup_failed", { af: { op: "reconcile", body: { project, run } } });
+      const info = vi.spyOn(toast, "info");
+      const error = vi.spyOn(toast, "error");
+      const fetchSnapshot = vi
+        .fn()
+        .mockImplementationOnce(() => Response.json(before))
+        .mockImplementationOnce(() => Response.json(after));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          if (url.endsWith("/api/snapshot")) return fetchSnapshot();
+          expect(url).toBe("http://desk/api/af/reconcile");
+          expect(JSON.parse(String(init.body))).toEqual({ project, run });
+          return Response.json(cliPending);
+        }),
+      );
+      renderWithClient(
+        <>
+          <AfCardList projectId={project} />
+          {surface === "inbox" && <AfInboxCard item={item} />}
+        </>,
+        createHttpClient("http://desk"),
+      );
+
+      await screen.findByText("Before cleanup");
+      fireEvent.click(
+        screen.getByTestId(surface === "card" ? "af-action-reconcile" : "af-inbox-reconcile"),
+      );
+      expect(await screen.findByText("Cleanup still pending")).toBeTruthy();
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      expect(info).toHaveBeenCalledExactlyOnceWith("정리할 작업이 남아 있습니다.");
+      expect(error).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["card", "inbox"] as const)(
+    "sends the displayed %s decision and choice identity",
+    async (surface) => {
+      const action = {
+        op: "decide",
+        decision: "decision-one",
+        question: "Proceed?",
+        choices: [{ label: "Yes", argv: ["decision", "answer", "yes-original"] }],
+      };
+      const snapshot = await snapshotResponse({
+        ...projectState,
+        cards: [{ key: "card:task", run, card_state: "NEEDS_YOU", title: "Decision test" }],
+        runs: [{ run, card_state: "NEEDS_YOU", actions: [action] }],
+      });
+      const body = { project, run, op: "decide", index: 0, action_key: afActionKey(action) };
+      const item = inboxItem("question", { af: { op: "act", body, action } });
+      const error = vi.spyOn(toast, "error");
+      const act = vi.fn((_body: unknown) =>
+        Response.json(
+          { error: { code: "action_unavailable", message: "Stale target" } },
+          { status: 409 },
+        ),
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+          expect(url).toBe("http://desk/api/af/act");
+          return act(JSON.parse(String(init.body)));
+        }),
+      );
+      renderWithClient(
+        surface === "card" ? <AfCardList projectId={project} /> : <AfInboxCard item={item} />,
+        createHttpClient("http://desk"),
+      );
+
+      fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(expect.any(String), { description: "Stale target" }),
+      );
+      expect(act).toHaveBeenCalledExactlyOnceWith({
+        ...body,
+        action_key: expect.stringContaining("decision-one"),
+        choice: "Yes",
+        choice_key: expect.stringContaining("yes-original"),
+      });
+    },
+  );
+});

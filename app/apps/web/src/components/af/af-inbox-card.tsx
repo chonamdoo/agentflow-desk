@@ -1,4 +1,4 @@
-import type { InboxItem } from "@codeden/contracts";
+import { AfActionChoice, afActionChoiceKey, type InboxItem } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, CheckCircle2, GitPullRequest, HelpCircle, RefreshCw, XCircle } from "lucide-react";
 import { useState } from "react";
@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { snapshotKey } from "@/lib/queries";
+import { afPendingMessage } from "./af-feedback";
 
 export function AfInboxCard({ item }: { item: InboxItem }) {
   const client = useClient();
@@ -16,17 +17,15 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
   const op = typeof afPayload?.op === "string" ? afPayload.op : null;
   const body = (afPayload?.body as Record<string, unknown>) ?? null;
   const action = (afPayload?.action as Record<string, unknown>) ?? null;
-  const choices = Array.isArray(action?.choices)
-    ? (action.choices as Array<{ label: string }>)
-    : [];
+  const choices = Array.isArray(action?.choices) ? action.choices : [];
 
   const handleAction = async (overrideBody?: Record<string, unknown>) => {
-    if (!op) return;
+    if (!op || !body) return;
     setBusy(true);
     try {
-      const result = await client.afOp(op, overrideBody ?? body ?? {});
+      const result = await client.afOp(op, overrideBody ?? body);
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      if (result.code === 4) toast.info("취소가 접수되었습니다 (정리 대기 중)");
+      if (result.code === 4) toast.info(afPendingMessage(op));
       else toast.success("처리가 완료되었습니다.");
     } catch (err) {
       toast.error("처리 실패", {
@@ -77,7 +76,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         </p>
       )}
 
-      {op && (
+      {op && body && (
         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border/40">
           {op === "act" && action?.op === "approve" && (
             <Button
@@ -105,30 +104,31 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
 
           {op === "act" && action?.op === "decide" && choices.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
-              {choices
-                .map((c, idx) => ({
-                  key: `choice-${idx}-${c.label}`,
-                  label: c.label,
-                  choiceIndex: idx,
-                }))
-                .map((c) => (
+              {choices.map((value, index) => {
+                const choice = AfActionChoice.safeParse(value);
+                if (!choice.success) return null;
+                const { label } = choice.data;
+                const choiceKey = afActionChoiceKey(choice.data);
+                return (
                   <Button
-                    key={c.key}
+                    key={choiceKey}
                     size="sm"
                     variant="outline"
                     disabled={busy}
-                    data-testid={`af-inbox-decide-${c.choiceIndex}`}
+                    data-testid={`af-inbox-decide-${index}`}
                     onClick={() =>
                       void handleAction({
-                        ...(body ?? {}),
-                        choice: c.choiceIndex,
+                        ...body,
+                        choice: label,
+                        choice_key: choiceKey,
                       })
                     }
                   >
                     <HelpCircle className="mr-1.5 size-3.5" />
-                    {c.label}
+                    {label}
                   </Button>
-                ))}
+                );
+              })}
             </div>
           )}
 

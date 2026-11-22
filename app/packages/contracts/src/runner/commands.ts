@@ -196,9 +196,19 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     checkpoints: z.boolean().optional(),
   }),
   /** Start a new turn. */
-  z.object({ name: z.literal("session.send"), sessionId: Id, input: UserInput }),
+  z.object({
+    name: z.literal("session.send"),
+    sessionId: Id,
+    input: UserInput,
+    requireLiveWorker: z.boolean().optional(),
+  }),
   /** Inject input into the running turn (requires `capabilities.steer`). */
-  z.object({ name: z.literal("session.steer"), sessionId: Id, input: UserInput }),
+  z.object({
+    name: z.literal("session.steer"),
+    sessionId: Id,
+    input: UserInput,
+    requireLiveWorker: z.boolean().optional(),
+  }),
   z.object({ name: z.literal("session.interrupt"), sessionId: Id }),
   /**
    * Compact the conversation now, as a turn of its own (`capabilities.compact`): the provider
@@ -382,6 +392,7 @@ export const RunnerSessionInfo = z.object({
   providerId: ProviderId,
   state: z.enum(["idle", "running", "closing"]),
   resumeToken: z.string().nullable(),
+  liveWorker: z.boolean().optional(),
 });
 export type RunnerSessionInfo = z.infer<typeof RunnerSessionInfo>;
 
@@ -473,6 +484,7 @@ export const RunnerCommandResults = {
   "pty.close": Empty,
   "pty.attach": z.object({
     pid: z.int(),
+    cwd: z.string().min(1).optional(),
     cols: z.int().positive(),
     rows: z.int().positive(),
     /** Bounded scrollback to replay into a fresh view. */

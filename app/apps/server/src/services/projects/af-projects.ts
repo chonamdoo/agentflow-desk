@@ -2,6 +2,8 @@ import { basename } from "node:path";
 import { Project, type Session } from "@codeden/contracts";
 import { canonicalPath } from "../../af/legacy-guard";
 import type { ProjectionDb, ProjectionProjectRecord } from "../../af/projection-db";
+import type { Db } from "../../db/client";
+import { afProjectBindings } from "../../db/schema";
 import { slugify } from "./project-service";
 
 export function afProjectDefaults(af: ProjectionProjectRecord, storedProjects: Project[]): Project {
@@ -33,12 +35,20 @@ export function afProjectDefaults(af: ProjectionProjectRecord, storedProjects: P
   });
 }
 
-export function afProjectView(stored: Project[], db: ProjectionDb | null | undefined) {
+export function afProjectView(stored: Project[], db: ProjectionDb | null | undefined, appDb: Db) {
   const active = db?.isInitialized() ?? false;
   const projected = db?.getProjects() ?? [];
   const byId = new Map(projected.map((project) => [project.id, project]));
   const byPath = new Map(projected.map((project) => [canonicalPath(project.path), project]));
-  const links = active ? db?.getProjectDisplayLinks() : undefined;
+  const links = new Map(
+    active
+      ? appDb
+          .select()
+          .from(afProjectBindings)
+          .all()
+          .map((row) => [row.storedProjectId, row.afProjectId])
+      : [],
+  );
   const storedById = new Map(stored.map((project) => [project.id, project]));
   const storedByPath = new Map<string, Project>();
   const byStoredId = new Map<string, ProjectionProjectRecord>();
@@ -47,8 +57,8 @@ export function afProjectView(stored: Project[], db: ProjectionDb | null | undef
     const path = canonicalPath(project.path);
     storedByPath.set(path, project);
     const exact = byId.get(project.id);
-    const linkedId = links?.get(project.id);
-    const af = exact ?? (linkedId ? byId.get(linkedId) : byPath.get(path));
+    const linkedId = links.get(project.id);
+    const af = linkedId ? byId.get(linkedId) : (exact ?? byPath.get(path));
     if (!af) continue;
     byStoredId.set(project.id, af);
     const priority = exact ? 3 : linkedId ? 2 : 1;
@@ -58,7 +68,7 @@ export function afProjectView(stored: Project[], db: ProjectionDb | null | undef
   }
 
   const find = (id: string) => byId.get(id) ?? byStoredId.get(id) ?? byPath.get(canonicalPath(id));
-  const publicId = (id: string): string => byStoredId.get(id)?.id ?? links?.get(id) ?? id;
+  const publicId = (id: string): string => links.get(id) ?? byStoredId.get(id)?.id ?? id;
   const publicSession = (session: Session): Session => {
     if (session.projectId === null) return session;
     const projectId = publicId(session.projectId);
@@ -79,6 +89,20 @@ export function afProjectView(stored: Project[], db: ProjectionDb | null | undef
     return existing
       ? { ...existing, id: af.id, path: af.path, archivedAt: null }
       : afProjectDefaults(af, stored);
+  };
+
+  const persistLinks = (resolveAfId: (storedId: string) => string | undefined) => {
+    const missing = stored.flatMap(({ id }) => {
+      if (links.has(id)) return [];
+      const afProjectId = resolveAfId(id);
+      return afProjectId && afProjectId !== id ? [{ storedProjectId: id, afProjectId }] : [];
+    });
+    if (missing.length === 0) return;
+    appDb.transaction((tx) => {
+      for (const binding of missing) {
+        tx.insert(afProjectBindings).values(binding).onConflictDoNothing().run();
+      }
+    });
   };
 
   return {
@@ -105,12 +129,13 @@ export function afProjectView(stored: Project[], db: ProjectionDb | null | undef
     publicId,
     publicSession,
     saveLinks() {
-      db?.rememberProjectDisplayLinks(
-        stored.flatMap(({ id }): Array<[string, string]> => {
-          const afId = byStoredId.get(id)?.id;
-          return afId && id !== afId && !links?.has(id) ? [[id, afId]] : [];
-        }),
-      );
+      if (!active) return;
+      persistLinks((id) => byStoredId.get(id)?.id);
+    },
+    migrateLegacyLinks() {
+      if (!active || !db) return;
+      const legacy = db.getLegacyProjectDisplayLinks();
+      persistLinks((id) => legacy.get(id));
     },
   };
 }

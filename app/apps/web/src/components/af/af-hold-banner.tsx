@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import { useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { afPendingMessage } from "./af-feedback";
 
 export function AfHoldBanner({ projectId }: { projectId?: string }) {
   const client = useClient();
@@ -35,9 +36,10 @@ export function AfHoldBanner({ projectId }: { projectId?: string }) {
     if (!projectId || !projectHold) return;
     setBusy(true);
     try {
-      await client.afOp("hold", { project: projectId, mode: "clear" });
+      const result = await client.afOp("hold", { project: projectId, mode: "clear" });
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success("저장소 보류가 해제되었습니다.");
+      if (result.code === 4) toast.info(afPendingMessage("hold"));
+      else toast.success("저장소 보류가 해제되었습니다.");
     } catch (err) {
       toast.error("보류 해제 실패", {
         description: err instanceof Error ? err.message : String(err),
@@ -90,13 +92,17 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
     if (!projectId || (mode === "clear" && !projectHold)) return;
     setBusy(true);
     try {
-      await client.afOp("hold", { project: projectId, mode });
+      const result = await client.afOp("hold", { project: projectId, mode });
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success(
-        mode === "clear"
-          ? "저장소 보류가 해제되었습니다."
-          : `저장소 보류가 설정되었습니다 (${mode === "pause" ? "일시정지" : "취소"}).`,
-      );
+      if (result.code === 4) {
+        toast.info(afPendingMessage("hold"));
+      } else {
+        toast.success(
+          mode === "clear"
+            ? "저장소 보류가 해제되었습니다."
+            : `저장소 보류가 설정되었습니다 (${mode === "pause" ? "일시정지" : "취소"}).`,
+        );
+      }
     } catch (err) {
       toast.error("보류 설정 실패", {
         description: err instanceof Error ? err.message : String(err),

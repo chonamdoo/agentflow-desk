@@ -1,5 +1,5 @@
 import { closeSync, existsSync, mkdirSync, openSync, readSync, rmSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export interface AfBoardSelf {
@@ -339,6 +339,14 @@ function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntr
     if (seenRunIds.has(runItem.run)) {
       throw new Error(`Duplicate run id ${runItem.run} at index ${j} for ${entry.id}`);
     }
+    if (
+      runItem.worktree != null &&
+      (typeof runItem.worktree !== "string" ||
+        !isAbsolute(runItem.worktree) ||
+        runItem.worktree.includes("\0"))
+    ) {
+      throw new Error(`Invalid worktree for run ${runItem.run} in ${entry.id}`);
+    }
     seenRunIds.add(runItem.run);
     validateRunActions(runItem.actions, entry.id, j);
   }
@@ -628,24 +636,12 @@ export class ProjectionDb {
     return this.getMeta("board_schema") !== null;
   }
 
-  getProjectDisplayLinks(): ReadonlyMap<string, string> {
+  getLegacyProjectDisplayLinks(): ReadonlyMap<string, string> {
     return this.withRecovery(() => {
       const rows = this.client
         .prepare("SELECT k, v FROM meta WHERE k GLOB ?")
         .all(`${DISPLAY_PROJECT_LINK_PREFIX}*`) as Array<{ k: string; v: string }>;
       return new Map(rows.map(({ k, v }) => [k.slice(DISPLAY_PROJECT_LINK_PREFIX.length), v]));
-    });
-  }
-
-  rememberProjectDisplayLinks(links: Array<[string, string]>): void {
-    if (links.length === 0) return;
-    this.withRecovery(() => {
-      runInTransaction(this.client, () => {
-        const insert = this.client.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)");
-        for (const [storedId, afId] of links) {
-          insert.run(`${DISPLAY_PROJECT_LINK_PREFIX}${storedId}`, afId);
-        }
-      });
     });
   }
 

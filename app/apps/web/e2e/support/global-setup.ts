@@ -5,7 +5,7 @@ import { startE2eServer } from "./server";
  * environment (workers inherit it). Returns the teardown.
  */
 export default async function globalSetup() {
-  const server = await startE2eServer();
+  const server = await startE2eServer({ legacyFixture: true });
   process.env.CODEDEN_E2E_URL = server.url;
   process.env.CODEDEN_E2E_LAUNCH_URL = server.launchUrl;
   process.env.CODEDEN_E2E_REPO = server.repo;

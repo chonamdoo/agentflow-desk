@@ -61,7 +61,7 @@ export class QueueService {
     // Taken out before anything is awaited: delivery can no longer pick it up.
     this.deps.outbox.remove(message, "sent");
     try {
-      await this.deps.sessions.steer(sessionId, message.input);
+      await this.deps.sessions.steer(sessionId, message.input, { queued: true });
       return { status: "steered" };
     } catch (error) {
       this.deps.outbox.restore(message);

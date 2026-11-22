@@ -89,6 +89,14 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryDelay = 500;
   let projectionPending = false;
+  let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let projectionRetryDelay = 500;
+
+  const resetProjectionRetry = () => {
+    clearTimeout(projectionRetryTimer);
+    projectionRetryTimer = undefined;
+    projectionRetryDelay = 500;
+  };
 
   const invalidateOtherQueries = () =>
     void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
@@ -130,7 +138,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const refresh = (reason: "gap" | "too_far_behind" | "projection_updated") => {
-    if (restartInProgress) return;
+    if (restartInProgress || (reason === "projection_updated" && projectionRetryTimer)) return;
     if (inFlight) {
       if (reason === "projection_updated") {
         projectionPending = true;
@@ -149,14 +157,25 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     void request
       .then(({ snap, stale }) => {
         if (stopped || requestedGeneration !== generation || restartInProgress) return;
-        if (stale && reason === "projection_updated") projectionPending = true;
+        if (reason === "projection_updated") {
+          resetProjectionRetry();
+          if (stale) projectionPending = true;
+        }
         const effectiveSeq = Math.max(snap.seq, conn().seq);
         conn().setSeq(effectiveSeq);
         invalidateOtherQueries();
         if (reason !== "projection_updated") connect(effectiveSeq);
       })
       .catch(() => {
-        if (!stopped && requestedGeneration === generation && !restartInProgress) {
+        if (stopped || requestedGeneration !== generation || restartInProgress) return;
+        if (reason === "projection_updated") {
+          projectionPending = false;
+          projectionRetryTimer = setTimeout(() => {
+            projectionRetryTimer = undefined;
+            refresh("projection_updated");
+          }, projectionRetryDelay);
+          projectionRetryDelay = Math.min(projectionRetryDelay * 2, 10_000);
+        } else {
           conn().setSocket("closed");
         }
       })
@@ -195,6 +214,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
               generation += 1;
               inFlight = undefined;
               projectionPending = false;
+              resetProjectionRetry();
               void queryClient.cancelQueries(
                 { queryKey: snapshotKey },
                 { revert: false, silent: true },
@@ -224,6 +244,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   return () => {
     stopped = true;
     clearTimeout(retryTimer);
+    resetProjectionRetry();
     offState();
     unsubscribe?.();
   };

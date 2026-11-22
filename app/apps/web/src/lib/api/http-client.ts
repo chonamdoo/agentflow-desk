@@ -1,5 +1,6 @@
 import {
   AfOperationResult,
+  AfStartReceipt,
   type AfState,
   ArchivedSessionsPage,
   ClaudeSdkStatus,
@@ -270,7 +271,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       if (res.timedOut) {
         throw new Error(`af ${op} timed out`);
       }
-      const reportsPartial = op === "abort" || op === "abort-run" || op === "resume";
+      const reportsPartial = ["abort", "abort-run", "resume", "hold", "reconcile"].includes(op);
       if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
         const detail = (res.stderr || res.stdout).trim();
         throw new Error(
@@ -278,6 +279,16 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
             ? `af ${op} failed (exit ${res.code}): ${detail}`
             : `af ${op} failed with exit code ${res.code}`,
         );
+      }
+      if (op === "start") {
+        const receipt = AfStartReceipt.safeParse(res);
+        const card = (body as { card?: unknown } | null | undefined)?.card;
+        if (
+          !receipt.success ||
+          (typeof card === "string" && receipt.data.origin !== `card:${card}`)
+        ) {
+          throw new Error("af start did not confirm the requested run");
+        }
       }
       return res;
     },
