@@ -12,6 +12,7 @@ export default async function globalSetup() {
   process.env.CODEDEN_E2E_TOKEN = server.token;
   process.env.CODEDEN_E2E_HOME = server.home;
   process.env.CODEDEN_E2E_USER_HOME = server.userHome;
+  process.env.CODEDEN_E2E_AF_STATE = server.afStateDir;
   return async () => {
     await server.stop();
   };

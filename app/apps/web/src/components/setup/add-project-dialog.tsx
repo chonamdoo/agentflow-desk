@@ -1,4 +1,4 @@
-import type { CreateProjectRequest, Snapshot } from "@codeden/contracts";
+import type { CreateProjectRequest } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { FolderOpen, GitBranch } from "lucide-react";
@@ -17,7 +17,6 @@ import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
-import { withCreatedProject } from "@/lib/snapshot-reducer";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
@@ -39,30 +38,28 @@ export function ProjectSourcePicker({
   const create = useMutation({
     mutationFn: async (input: CreateProjectRequest) => {
       if (input.source.type === "local") {
-        try {
-          const afRes = (await client.afOp("project-add", { path: input.source.path })) as {
-            stdout?: string;
-            kit?: { action?: string };
-          };
-          let action = afRes?.kit?.action;
-          if (!action && afRes?.stdout) {
-            try {
-              const parsed = JSON.parse(afRes.stdout);
-              action = parsed.kit?.action;
-            } catch {}
-          }
-          if (action) {
-            toast.info(`Kit: ${action}`);
-          }
-        } catch {}
+        const afRes = (await client.afOp("project-add", { path: input.source.path })) as {
+          code?: number;
+          stdout?: string;
+          stderr?: string;
+          timedOut?: boolean;
+          kit?: { action?: string };
+        };
+        let action = afRes?.kit?.action;
+        if (!action && afRes?.stdout) {
+          try {
+            const parsed = JSON.parse(afRes.stdout);
+            action = parsed.kit?.action;
+          } catch {}
+        }
+        if (action) {
+          toast.info(`Kit: ${action}`);
+        }
       }
       return client.createProject(input);
     },
-    onSuccess: ({ project, detected }) => {
-      // Known before its live event arrives, so the page `onCreated` opens never says "not found".
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s ? withCreatedProject(s, project) : s,
-      );
+    onSuccess: async ({ project, detected }) => {
+      await queryClient.invalidateQueries({ queryKey: snapshotKey });
       const facts = [
         detected.github ? `GitHub ${detected.github.owner}/${detected.github.repo}` : null,
         detected.packageManager ? `Detected ${detected.packageManager}` : null,

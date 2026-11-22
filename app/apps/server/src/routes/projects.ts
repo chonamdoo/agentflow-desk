@@ -1,7 +1,9 @@
+import { basename } from "node:path";
 import {
   ArchivedSessionsQuery,
   CreateProjectRequest,
   checksOf,
+  Project,
   type ProjectChecksResponse,
   ProjectCommandsQuery,
   ReorderProjectsRequest,
@@ -11,14 +13,82 @@ import {
 } from "@codeden/contracts";
 import { Hono } from "hono";
 import { z } from "zod";
-import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
+import {
+  type AfLegacyRouteGuard,
+  canonicalPath,
+  DEFAULT_AF_LEGACY_GUARD,
+} from "../af/legacy-guard";
+import type { ProjectionDb } from "../af/projection-db";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import type { AppServices } from "../services/container";
 import { listFolderFiles } from "../services/files/session-files";
 import { readProjectConfig } from "../services/projects/project-config";
+import { slugify } from "../services/projects/project-service";
 import { archivedSessionsPage } from "../services/sessions/archived";
 import { featureDisabledResponse } from "./feature-guard";
 import { jsonBody, queryOf } from "./validate";
+
+export function mergeProjectsWithAf(
+  storedProjects: Project[],
+  projectionDbInput: ProjectionDb | (() => ProjectionDb | null | undefined) | null | undefined,
+): Project[] {
+  const projectionDb =
+    typeof projectionDbInput === "function" ? projectionDbInput() : projectionDbInput;
+  if (!projectionDb) return storedProjects;
+  const afProjects = projectionDb.getProjects();
+  const storedByPath = new Map<string, Project>();
+  const storedById = new Map<string, Project>();
+  for (const p of storedProjects) {
+    storedByPath.set(canonicalPath(p.path), p);
+    storedById.set(p.id, p);
+  }
+
+  const merged: Project[] = [];
+  const consumedStoredIds = new Set<string>();
+  const now = new Date().toISOString();
+
+  for (const afProj of afProjects) {
+    const canonAfPath = canonicalPath(afProj.path);
+    const existing = storedByPath.get(canonAfPath) ?? storedById.get(afProj.id);
+    if (existing) {
+      consumedStoredIds.add(existing.id);
+      merged.push({
+        ...existing,
+        id: afProj.id,
+        path: afProj.path,
+      });
+    } else {
+      const name = basename(afProj.path) || afProj.id;
+      merged.push(
+        Project.parse({
+          kind: "local",
+          id: afProj.id,
+          name,
+          slug: slugify(name),
+          path: afProj.path,
+          isGitRepo: true,
+          defaultBranch: "main",
+          defaultProvider: null,
+          defaultModel: null,
+          defaultEffort: null,
+          autonomy: null,
+          timezone: null,
+          archivedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
+    }
+  }
+
+  for (const p of storedProjects) {
+    if (!consumedStoredIds.has(p.id)) {
+      merged.push(p);
+    }
+  }
+
+  return merged;
+}
 
 /**
  * `/api/projects`: add from a folder or clone, list, reorder, update (and pin), archive, and
@@ -29,19 +99,30 @@ import { jsonBody, queryOf } from "./validate";
  * the session and its worktree exist: they read the project folder. `checks` lists the project's
  * checks a new session would freeze, for "Keep going until checks pass" (§9 Project checks).
  */
-export function projectRoutes(s: AppServices, guard?: AfLegacyRouteGuard) {
+export function projectRoutes(
+  s: AppServices,
+  guard?: AfLegacyRouteGuard,
+  projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined),
+) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   return new Hono()
-    .get("/", queryOf(z.object({ archived: z.enum(["true", "false"]).optional() })), (c) =>
-      c.json(s.projects.list({ includeArchived: c.req.valid("query").archived === "true" })),
-    )
+    .get("/", queryOf(z.object({ archived: z.enum(["true", "false"]).optional() })), (c) => {
+      const list = s.projects.list({ includeArchived: c.req.valid("query").archived === "true" });
+      return c.json(mergeProjectsWithAf(list, projectionDb));
+    })
     .post("/", jsonBody(CreateProjectRequest), async (c) =>
       c.json(await s.projects.create(c.req.valid("json")), 201),
     )
     .put("/order", jsonBody(ReorderProjectsRequest), (c) =>
       c.json({ projects: s.projects.reorder(c.req.valid("json").projectIds) }),
     )
-    .get("/:id", (c) => c.json(s.projects.get(c.req.param("id"))))
+    .get("/:id", (c) => {
+      const id = c.req.param("id");
+      const list = mergeProjectsWithAf(s.projects.list({ includeArchived: true }), projectionDb);
+      const found = list.find((p) => p.id === id);
+      if (found) return c.json(found);
+      return c.json(s.projects.get(id));
+    })
     .patch("/:id", jsonBody(UpdateProjectRequest), async (c) => {
       const patch = c.req.valid("json");
       if (patch.execution) {

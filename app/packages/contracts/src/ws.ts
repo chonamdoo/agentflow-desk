@@ -75,6 +75,21 @@ export const AfRunSchema = z.object({
   desired: z.string().optional(),
   card_state: z.string(),
   worktree: z.string().nullable().optional(),
+  attempt: z
+    .object({
+      task: z.string(),
+      n: z.number(),
+    })
+    .nullable()
+    .optional(),
+  lock: z
+    .object({
+      held: z.boolean(),
+      pid: z.number().optional(),
+      verb: z.string().optional(),
+      age_s: z.number().optional(),
+    })
+    .optional(),
   cleanup: z
     .object({
       pending: z.array(z.unknown()).default([]),
@@ -221,7 +236,7 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
   /** The client must reload its snapshot and resubscribe from `seq`. */
   z.object({
     type: z.literal("resync"),
-    reason: z.enum(["gap", "too_far_behind", "server_restarted"]),
+    reason: z.enum(["gap", "too_far_behind", "server_restarted", "projection_updated"]),
     seq: z.int().nonnegative(),
   }),
   /**

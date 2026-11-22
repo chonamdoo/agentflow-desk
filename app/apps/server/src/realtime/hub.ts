@@ -145,6 +145,19 @@ export class WsHub {
     for (const client of this.clients) send(client.ws, { type: "update", update });
   }
 
+  broadcastResync(
+    reason:
+      | "gap"
+      | "too_far_behind"
+      | "server_restarted"
+      | "projection_updated" = "projection_updated",
+  ): void {
+    const head = this.store.headSeq();
+    for (const client of this.clients) {
+      send(client.ws, { type: "resync", reason, seq: head });
+    }
+  }
+
   close(): void {
     this.unsubscribe();
     for (const client of this.clients) {

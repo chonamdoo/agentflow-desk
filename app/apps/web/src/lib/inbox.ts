@@ -51,6 +51,10 @@ export function splitForDismiss(items: InboxItem[]): { dismiss: InboxItem[]; sta
   const stay: InboxItem[] = [];
   for (const item of items) {
     if (item.status !== "open") continue;
+    if (typeof item.id === "string" && item.id.startsWith("af:")) {
+      stay.push(item);
+      continue;
+    }
     (inboxWaitsOnYou(item) ? stay : dismiss).push(item);
   }
   return { dismiss, stay };

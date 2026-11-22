@@ -37,7 +37,8 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
   };
 
   const kindLabel = () => {
-    switch (item.kind) {
+    const kind = item.kind as string;
+    switch (kind) {
       case "approval":
         return "승인 요청";
       case "question":
@@ -50,6 +51,8 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         return "PR 준비됨";
       case "cleanup_failed":
         return "정리 실패";
+      case "attach_failed":
+        return "세션 연결 실패";
       default:
         return item.kind;
     }

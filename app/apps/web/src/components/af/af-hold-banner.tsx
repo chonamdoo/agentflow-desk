@@ -26,13 +26,18 @@ export function AfHoldBanner({ projectId }: { projectId?: string }) {
   if (!hold) return null;
 
   const modeLabel = hold.mode === "pause" ? "일시정지" : "취소";
+  const title = projectHold ? `저장소 보류 중 (${modeLabel})` : `전체 보류 중 (${modeLabel})`;
 
   const onClear = async () => {
     setBusy(true);
     try {
-      await client.afOp("hold", { project: projectId, mode: "clear" });
+      if (projectHold && projectId) {
+        await client.afOp("hold", { project: projectId, mode: "clear" });
+      } else {
+        await client.afOp("hold", { mode: "clear" });
+      }
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success("저장소 보류가 해제되었습니다.");
+      toast.success(projectHold ? "저장소 보류가 해제되었습니다." : "전체 보류가 해제되었습니다.");
     } catch (err) {
       toast.error("보류 해제 실패", {
         description: err instanceof Error ? err.message : String(err),
@@ -49,7 +54,7 @@ export function AfHoldBanner({ projectId }: { projectId?: string }) {
     >
       <div className="flex items-center gap-2 font-medium">
         <ShieldAlert className="size-4 shrink-0" />
-        <span>저장소 보류 중 ({modeLabel})</span>
+        <span>{title}</span>
       </div>
       <Button
         size="sm"
@@ -79,11 +84,21 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
   const applyHold = async (mode: "pause" | "cancel" | "clear") => {
     setBusy(true);
     try {
-      await client.afOp("hold", { project: projectId, mode });
+      if (mode === "clear") {
+        if (projectHold && projectId) {
+          await client.afOp("hold", { project: projectId, mode: "clear" });
+        } else {
+          await client.afOp("hold", { mode: "clear" });
+        }
+      } else {
+        await client.afOp("hold", projectId ? { project: projectId, mode } : { mode });
+      }
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
       toast.success(
         mode === "clear"
-          ? "저장소 보류가 해제되었습니다."
+          ? projectHold
+            ? "저장소 보류가 해제되었습니다."
+            : "전체 보류가 해제되었습니다."
           : `저장소 보류가 설정되었습니다 (${mode === "pause" ? "일시정지" : "취소"}).`,
       );
     } catch (err) {

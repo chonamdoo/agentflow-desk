@@ -29,6 +29,7 @@ export interface AfRouteDeps {
   newRequestId?: () => string;
   newCardId?: () => string;
   onBackgroundError?: (op: string, error: unknown) => void;
+  onAfterOp?: (op: string) => void;
   log?: AfLogger;
 }
 
@@ -264,6 +265,9 @@ export function afRoutes(deps: AfRouteDeps) {
         expectedRequestId,
         (error) => notifyBackgroundError(deps, op, error),
       );
+      try {
+        deps.onAfterOp?.(op);
+      } catch {}
       return c.json(responseBody, 200);
     });
 }

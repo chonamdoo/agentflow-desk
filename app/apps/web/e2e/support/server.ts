@@ -9,6 +9,7 @@ export interface E2eServer {
   launchUrl: string;
   token: string;
   home: string;
+  afStateDir: string;
   /**
    * The folder the server treats as `~` for agent config (`~/.claude`, `~/.codex`): a temp
    * folder, so tests never touch the real user's files. Seeded with `~/.claude/CLAUDE.md`.
@@ -81,6 +82,18 @@ export async function startE2eServer(opts: E2eServerOptions = {}): Promise<E2eSe
 cmd="$1"
 shift
 
+node -e '
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const stateRoot = process.env.AGENT_FLOW_STATE_ROOT || process.argv[1];
+  const cmd = process.argv[2];
+  const args = process.argv.slice(3);
+  try {
+    fs.mkdirSync(stateRoot, { recursive: true });
+    fs.appendFileSync(path.join(stateRoot, "af-calls.jsonl"), JSON.stringify({ cmd, args }) + "\\n");
+  } catch {}
+' "${afStateDir}" "$cmd" "$@"
+
 if [ "$cmd" = "state-root" ]; then
   echo "\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}"
   exit 0
@@ -89,6 +102,15 @@ fi
 if [ "$cmd" = "host" ] && [ "$1" = "id" ]; then
   echo "e2e-host-id"
   exit 0
+fi
+
+if [ "$cmd" = "status" ]; then
+  board_file="\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}/board.json"
+  if [ -f "$board_file" ]; then
+    cat "$board_file"
+    exit 0
+  fi
+  exit 1
 fi
 
 if [ "$cmd" = "start" ]; then
@@ -192,6 +214,7 @@ exit 0
     home,
     userHome,
     repo,
+    afStateDir,
     async stop() {
       await fetch(`${ready.url}/api/shutdown`, {
         method: "POST",

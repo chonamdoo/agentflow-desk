@@ -1,4 +1,4 @@
-import type { AfRun } from "@codeden/contracts";
+import type { AfCard, AfRun } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
@@ -8,6 +8,7 @@ import {
   Pause,
   Pin,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Trash2,
@@ -16,24 +17,36 @@ import {
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
 export function cardStateBadgeClass(state: string): string {
   switch (state.toUpperCase()) {
-    case "RUNNING":
+    case "WORKING":
       return "border-blue-500/30 bg-blue-500/10 text-blue-500";
-    case "STARTING":
+    case "IDLE":
+      return "border-sky-500/30 bg-sky-500/10 text-sky-500";
     case "QUEUED":
       return "border-amber-500/30 bg-amber-500/10 text-amber-500";
+    case "PAUSED":
+      return "border-yellow-500/30 bg-yellow-500/10 text-yellow-500";
     case "NEEDS_YOU":
       return "border-purple-500/30 bg-purple-500/10 text-purple-500 animate-pulse";
     case "READY_TO_MERGE":
-    case "DONE":
+    case "PR_OPEN":
+    case "MERGED":
       return "border-emerald-500/30 bg-emerald-500/10 text-emerald-500";
     case "BLOCKED":
-    case "FAILED":
       return "border-rose-500/30 bg-rose-500/10 text-rose-500";
     case "ABORTING":
     case "CANCELLED":
@@ -56,6 +69,12 @@ export function AfCardList({
   const queryClient = useQueryClient();
   const afState = useSnapshotData((s) => s.af, undefined);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const [startDialogOpen, setStartDialogOpen] = useState(false);
+  const [startTargetCard, setStartTargetCard] = useState<AfCard | null>(null);
+  const [startTitle, setStartTitle] = useState("");
+  const [startTask, setStartTask] = useState("");
+  const [startProvider, setStartProvider] = useState<"claude" | "codex">("claude");
 
   const projectAf = afState?.projects?.find((p) => p.id === projectId);
   const cards = projectAf?.cards ?? afState?.cards?.filter((c) => c.project === projectId) ?? [];
@@ -90,19 +109,143 @@ export function AfCardList({
     }
   };
 
+  const openStartDialog = (card: AfCard | null) => {
+    setStartTargetCard(card);
+    setStartTitle(card?.title || card?.key || "");
+    setStartTask(card?.title || card?.key || "");
+    setStartProvider(card?.provider === "codex" ? "codex" : "claude");
+    setStartDialogOpen(true);
+  };
+
+  const onStartSubmit = async () => {
+    if (!startTitle.trim()) {
+      toast.error("제목을 입력해주세요.");
+      return;
+    }
+    if (!startTask.trim()) {
+      toast.error("작업 내용을 입력해주세요.");
+      return;
+    }
+    const cardKey = startTargetCard
+      ? startTargetCard.origin?.startsWith("card:")
+        ? startTargetCard.origin.slice("card:".length)
+        : startTargetCard.key
+      : undefined;
+
+    await executeAf(
+      `start-${cardKey ?? "new"}`,
+      "start",
+      {
+        project: projectId,
+        card: cardKey,
+        title: startTitle.trim(),
+        task: startTask.trim(),
+        provider: startProvider,
+        composition: "single",
+      },
+      "작업을 시작했습니다.",
+    );
+    setStartDialogOpen(false);
+  };
+
+  const renderStartDialog = () => (
+    <Dialog open={startDialogOpen} onOpenChange={setStartDialogOpen}>
+      <DialogContent data-testid="af-start-dialog">
+        <DialogHeader>
+          <DialogTitle>{startTargetCard ? "작업 시작" : "새 AgentFlow 작업 시작"}</DialogTitle>
+          <DialogDescription>실행할 작업 내용과 모델 제공자를 지정하세요.</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3 py-2 text-sm">
+          <div className="space-y-1">
+            <label htmlFor="af-task-title" className="text-xs font-medium text-foreground">
+              작업 제목
+            </label>
+            <Input
+              id="af-task-title"
+              data-testid="af-task-title-input"
+              value={startTitle}
+              onChange={(e) => setStartTitle(e.target.value)}
+              placeholder="예: 카드 목록 화면 구현"
+            />
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="af-task-desc" className="text-xs font-medium text-foreground">
+              작업 내용 (Task)
+            </label>
+            <Input
+              id="af-task-desc"
+              data-testid="af-task-desc-input"
+              value={startTask}
+              onChange={(e) => setStartTask(e.target.value)}
+              placeholder="실행할 작업을 상세히 입력하세요"
+            />
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="af-task-provider" className="text-xs font-medium text-foreground">
+              모델 제공자
+            </label>
+            <select
+              id="af-task-provider"
+              data-testid="af-task-provider-select"
+              value={startProvider}
+              onChange={(e) => setStartProvider(e.target.value as "claude" | "codex")}
+              className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground"
+            >
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+            </select>
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => setStartDialogOpen(false)}>
+            취소
+          </Button>
+          <Button
+            data-testid="af-start-dialog-submit"
+            onClick={onStartSubmit}
+            disabled={Boolean(busyAction)}
+          >
+            시작하기
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+
   if (cards.length === 0 && runs.length === 0) {
     return (
       <div
         data-testid="af-cards-empty"
-        className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-xs text-muted-foreground"
+        className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-xs text-muted-foreground space-y-3"
       >
-        등록된 AgentFlow 작업(카드)이 없습니다.
+        <p>등록된 AgentFlow 작업(카드)이 없습니다.</p>
+        <Button
+          size="sm"
+          variant="outline"
+          data-testid="af-action-new-task"
+          onClick={() => openStartDialog(null)}
+        >
+          <Plus className="mr-1 size-3" />새 작업 시작
+        </Button>
+        {renderStartDialog()}
       </div>
     );
   }
 
   return (
     <div className="space-y-3" data-testid="af-card-list">
+      <div className="flex items-center justify-between pb-1">
+        <span className="text-xs font-medium text-muted-foreground">작업 카드 목록</span>
+        <Button
+          size="sm"
+          variant="outline"
+          data-testid="af-action-new-task"
+          onClick={() => openStartDialog(null)}
+        >
+          <Plus className="mr-1 size-3" />새 작업 시작
+        </Button>
+      </div>
+
       {cards.map((card) => {
         const matchingRun = card.run ? runMap.get(card.run) : undefined;
         const cardKey = card.key;
@@ -192,75 +335,50 @@ export function AfCardList({
                   variant="outline"
                   disabled={Boolean(busyAction)}
                   data-testid="af-action-start"
-                  onClick={() =>
-                    void executeAf(
-                      `start-${cardKey}`,
-                      "start",
-                      {
-                        project: projectId,
-                        card: card.origin?.startsWith("card:")
-                          ? card.origin.slice("card:".length)
-                          : cardKey,
-                        title: card.title || cardKey,
-                      },
-                      "작업을 시작했습니다.",
-                    )
-                  }
+                  onClick={() => openStartDialog(card)}
                 >
                   <Play className="mr-1 size-3" />
                   시작
                 </Button>
               )}
 
-              {(card.card_state === "DONE" ||
-                card.card_state === "CANCELLED" ||
-                card.card_state === "FAILED") && (
+              {(card.card_state === "CANCELLED" || card.card_state === "MERGED") && (
                 <Button
                   size="sm"
                   variant="outline"
                   disabled={Boolean(busyAction)}
                   data-testid="af-action-restart"
-                  onClick={() =>
-                    void executeAf(
-                      `restart-${cardKey}`,
-                      "start",
-                      {
-                        project: projectId,
-                        card: card.origin?.startsWith("card:")
-                          ? card.origin.slice("card:".length)
-                          : cardKey,
-                        title: card.title || cardKey,
-                      },
-                      "작업을 다시 시작했습니다.",
-                    )
-                  }
+                  onClick={() => openStartDialog(card)}
                 >
                   <RotateCcw className="mr-1 size-3" />
                   다시 시작
                 </Button>
               )}
 
-              {card.run && card.card_state === "RUNNING" && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={Boolean(busyAction)}
-                  data-testid="af-action-pause"
-                  onClick={() =>
-                    void executeAf(
-                      `pause-${card.run}`,
-                      "pause",
-                      { project: projectId, run: card.run },
-                      "작업을 일시정지했습니다.",
-                    )
-                  }
-                >
-                  <Pause className="mr-1 size-3" />
-                  일시정지
-                </Button>
-              )}
+              {card.run &&
+                (card.card_state === "WORKING" ||
+                  card.card_state === "IDLE" ||
+                  card.card_state === "NEEDS_YOU") && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={Boolean(busyAction)}
+                    data-testid="af-action-pause"
+                    onClick={() =>
+                      void executeAf(
+                        `pause-${card.run}`,
+                        "pause",
+                        { project: projectId, run: card.run },
+                        "작업을 일시정지했습니다.",
+                      )
+                    }
+                  >
+                    <Pause className="mr-1 size-3" />
+                    일시정지
+                  </Button>
+                )}
 
-              {card.run && (card.card_state === "BLOCKED" || matchingRun?.desired === "paused") && (
+              {card.run && card.card_state === "PAUSED" && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -280,8 +398,8 @@ export function AfCardList({
                 </Button>
               )}
 
-              {card.card_state !== "DONE" &&
-                card.card_state !== "CANCELLED" &&
+              {card.card_state !== "CANCELLED" &&
+                card.card_state !== "MERGED" &&
                 card.card_state !== "ABORTING" && (
                   <Button
                     size="sm"
@@ -354,28 +472,28 @@ export function AfCardList({
                 </Button>
               )}
 
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={Boolean(busyAction)}
-                data-testid="af-action-claim"
-                onClick={() =>
-                  void executeAf(
-                    `claim-${cardKey}`,
-                    "claim",
-                    {
-                      project: projectId,
-                      card: card.origin?.startsWith("card:")
-                        ? card.origin.slice("card:".length)
-                        : cardKey,
-                    },
-                    "작업을 이 호스트에 연결했습니다.",
-                  )
-                }
-              >
-                <Pin className="mr-1 size-3" />
-                여기에 붙이기
-              </Button>
+              {Boolean(card.origin?.startsWith("card:")) && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={Boolean(busyAction)}
+                  data-testid="af-action-claim"
+                  onClick={() =>
+                    void executeAf(
+                      `claim-${cardKey}`,
+                      "claim",
+                      {
+                        project: projectId,
+                        card: card.origin?.slice("card:".length) ?? "",
+                      },
+                      "작업을 이 호스트에 연결했습니다.",
+                    )
+                  }
+                >
+                  <Pin className="mr-1 size-3" />
+                  여기에 붙이기
+                </Button>
+              )}
 
               {card.run && matchingRun?.worktree && (
                 <Button
@@ -401,10 +519,11 @@ export function AfCardList({
                 actions.map((act, index) => {
                   const actOp = act.op as string;
                   const actLabel = (act.label as string) || actOp;
+                  const actionKey = `${card.run}-${actOp}-${actLabel}-${(act.argv as string[] | undefined)?.join("_") || act.question || act.delta || ""}`;
                   if (actOp === "approve") {
                     return (
                       <Button
-                        key={`${card.run}-act-${actOp}-${actLabel}`}
+                        key={actionKey}
                         size="sm"
                         variant="default"
                         disabled={Boolean(busyAction)}
@@ -426,7 +545,7 @@ export function AfCardList({
                   if (actOp === "spec_approve" || actOp === "spec_confirm") {
                     return (
                       <Button
-                        key={`${card.run}-act-${actOp}-${actLabel}`}
+                        key={actionKey}
                         size="sm"
                         variant="default"
                         disabled={Boolean(busyAction)}
@@ -449,37 +568,40 @@ export function AfCardList({
                     const choices = Array.isArray(act.choices)
                       ? (act.choices as Array<{ label: string }>)
                       : [];
+                    const question = typeof act.question === "string" ? act.question : undefined;
                     return (
-                      <div
-                        key={`${card.run}-act-${actOp}-${actLabel}`}
-                        className="flex items-center gap-1"
-                      >
-                        {choices.map((c, cIdx) => (
-                          <Button
-                            key={`${card.run}-choice-${c.label}`}
-                            size="sm"
-                            variant="outline"
-                            disabled={Boolean(busyAction)}
-                            data-testid={`af-action-decide-${index}-${cIdx}`}
-                            onClick={() =>
-                              void executeAf(
-                                `act-${card.run}-${index}-${cIdx}`,
-                                "act",
-                                {
-                                  project: projectId,
-                                  run: card.run,
-                                  op: "decide",
-                                  index,
-                                  choice: c.label,
-                                },
-                                `${c.label} 결정이 전달되었습니다.`,
-                              )
-                            }
-                          >
-                            <HelpCircle className="mr-1 size-3" />
-                            {c.label}
-                          </Button>
-                        ))}
+                      <div key={actionKey} className="flex flex-col gap-1.5 w-full pt-1">
+                        {question && (
+                          <span className="text-2xs font-medium text-foreground">{question}</span>
+                        )}
+                        <div className="flex flex-wrap items-center gap-1">
+                          {choices.map((c) => (
+                            <Button
+                              key={`${actionKey}-${c.label}`}
+                              size="sm"
+                              variant="outline"
+                              disabled={Boolean(busyAction)}
+                              data-testid={`af-action-decide-${index}-${c.label}`}
+                              onClick={() =>
+                                void executeAf(
+                                  `act-${card.run}-${index}-${c.label}`,
+                                  "act",
+                                  {
+                                    project: projectId,
+                                    run: card.run,
+                                    op: "decide",
+                                    index,
+                                    choice: c.label,
+                                  },
+                                  `${c.label} 결정이 전달되었습니다.`,
+                                )
+                              }
+                            >
+                              <HelpCircle className="mr-1 size-3" />
+                              {c.label}
+                            </Button>
+                          ))}
+                        </div>
                       </div>
                     );
                   }
@@ -489,6 +611,8 @@ export function AfCardList({
           </div>
         );
       })}
+
+      {renderStartDialog()}
     </div>
   );
 }

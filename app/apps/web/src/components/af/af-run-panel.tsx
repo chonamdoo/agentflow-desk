@@ -13,10 +13,8 @@ export function AfRunPanel({
 }) {
   if (!run) return null;
 
-  const attempt = run as unknown as { attempt?: { task?: string; n?: number } | null };
-  const lock = run as unknown as {
-    lock?: { held?: boolean; pid?: number; verb?: string; age_s?: number } | null;
-  };
+  const attempt = run.attempt;
+  const lock = run.lock;
   const waiting = run.waiting;
   const cleanup = run.cleanup;
 
@@ -52,21 +50,20 @@ export function AfRunPanel({
           <span className="text-muted-foreground">워크트리 경로: </span>
           <span className="font-mono">{run.worktree || "없음"}</span>
         </div>
-        {attempt.attempt && (
+        {attempt && (
           <div>
             <span className="text-muted-foreground">시도(Attempt): </span>
             <span>
-              {attempt.attempt.task} (#{attempt.attempt.n})
+              {attempt.task} (#{attempt.n})
             </span>
           </div>
         )}
-        {lock.lock && (
+        {lock && (
           <div>
             <span className="text-muted-foreground">잠금(Lock): </span>
             <span>
-              {lock.lock.held ? "점유 중" : "해제됨"}{" "}
-              {lock.lock.pid ? `(PID: ${lock.lock.pid})` : ""}{" "}
-              {lock.lock.verb ? `[${lock.lock.verb}]` : ""}
+              {lock.held ? "점유 중" : "해제됨"} {lock.pid ? `(PID: ${lock.pid})` : ""}{" "}
+              {lock.verb ? `[${lock.verb}]` : ""}
             </span>
           </div>
         )}
@@ -82,11 +79,18 @@ export function AfRunPanel({
       </div>
 
       {cleanup && (cleanup.pending?.length > 0 || cleanup.recovery?.length > 0) && (
-        <div className="rounded-lg border border-border/50 bg-muted/40 p-3 space-y-1 text-xs">
+        <div className="rounded-lg border border-border/50 bg-muted/40 p-3 space-y-2 text-xs">
           <div className="font-medium">정리(Cleanup) 상태</div>
           {cleanup.pending && cleanup.pending.length > 0 && (
-            <div className="text-muted-foreground">
-              대기 중인 정리 작업: {cleanup.pending.length}건
+            <div className="space-y-1">
+              <div className="text-muted-foreground">
+                대기 중인 정리 작업: {cleanup.pending.length}건
+              </div>
+              <ul className="list-disc list-inside space-y-0.5 text-2xs font-mono text-muted-foreground">
+                {cleanup.pending.map((p) => (
+                  <li key={`cleanup-${String(p)}`}>{String(p)}</li>
+                ))}
+              </ul>
             </div>
           )}
           {cleanup.recovery && cleanup.recovery.length > 0 && (

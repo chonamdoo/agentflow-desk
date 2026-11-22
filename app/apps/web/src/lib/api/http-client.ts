@@ -263,7 +263,29 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     speechSummary: (text) =>
       post("/utility/speech-summary", { text }, (v) => SpeechSummaryResponse.parse(v)),
-    afOp: (op, body) => post(`/af/${enc(op)}`, body ?? {}, (v) => v),
+    afOp: async (op, body) => {
+      const res = (await post(`/af/${enc(op)}`, body ?? {}, (v) => v)) as {
+        code?: number;
+        stdout?: string;
+        stderr?: string;
+        timedOut?: boolean;
+        requested?: string;
+        origin?: string;
+        run?: string;
+      };
+      if (res?.timedOut) {
+        throw new Error(`af ${op} timed out`);
+      }
+      if (typeof res?.code === "number" && res.code !== 0) {
+        const detail = (res.stderr || res.stdout || "").trim();
+        throw new Error(
+          detail
+            ? `af ${op} failed (exit ${res.code}): ${detail}`
+            : `af ${op} failed with exit code ${res.code}`,
+        );
+      }
+      return res;
+    },
     getAfState: () => get("/af/state", (v) => v as AfState),
 
     browser: httpBrowserApi(http, wsBase),
