@@ -6291,15 +6291,17 @@ mod k5_reconcile_unit_tests {
         });
         let mut bytes =
             af_core::ledger::seal_genesis(rid, genesis.as_object().unwrap().clone()).unwrap();
-        let read = af_core::read(&bytes, rid);
-        let ws_rec = af_core::ledger::seal_append(
-            &read.ledger,
-            "2026-01-01T00:00:01Z",
-            json!({"kind": "human"}),
-            "ws.allocated",
-            json!({"name": "int-test", "path": wt, "identity": "0:0"}),
-        )
-        .unwrap();
+        let ws_unsealed = json!({
+            "schema": 1,
+            "run": rid,
+            "ts": "2026-01-01T00:00:01Z",
+            "actor": {"kind": "human"},
+            "type": "ws.allocated",
+            "payload": {"name": "int-test", "path": wt, "identity": "0:0"},
+        });
+        let ws_rec =
+            af_core::ledger::seal_next(&bytes, rid, ws_unsealed.as_object().unwrap().clone())
+                .unwrap();
         bytes.extend_from_slice(&ws_rec);
         fs::write(run_dir.join("ledger.jsonl"), bytes).unwrap();
 
