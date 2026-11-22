@@ -1077,3 +1077,270 @@ def test_hold_clear_requires_pre_genesis_tombstone(tmp_path: Path) -> None:
     aborted = run(["abort", "--request", request_id])
     assert aborted.returncode == 0, f"abort rc={aborted.returncode} {aborted.stdout} {aborted.stderr}"
     assert run(["hold", "--clear"]).returncode == 0
+
+
+def test_hold_clear_refuses_unfsynced_intent_while_commit_gate_held(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started, _ = _setup_scoped_run(tmp_path, binary=af_bin)
+    run_id = started.run_id
+    assert run_id
+    fault_log = tmp_path / "intent_linked.log"
+    abort_proc = None
+    try:
+        h_res = harness.run_af_env(
+            ["hold", "--cancel"],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    **HUMAN_ENV,
+                    "AF_TEST_DISABLE": "sweep,guard,timer",
+                    "AF_TEST_FAULT": "hold.recorded:kill",
+                }
+            ),
+            timeout=10.0,
+        )
+        assert h_res.returncode in (137, -9)
+
+        abort_proc = harness.popen_af_env(
+            ["abort", "--run", run_id],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    **HUMAN_ENV,
+                    "AF_TEST_DISABLE": "sweep,guard,timer",
+                    "AF_TEST_FAULT": "abort.intent_linked:hang",
+                    "AF_TEST_FAULT_LOG": str(fault_log),
+                }
+            ),
+        )
+        hit = harness.wait_fault(fault_log, "abort.intent_linked", timeout=10.0)
+        _wait_stopped(hit.pid)
+
+        cl_held = harness.run_af_env(
+            ["hold", "--clear"],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep"}),
+            timeout=10.0,
+        )
+        assert cl_held.returncode == 2, f"clear while commit.gate held must be 2, got {cl_held.returncode} {cl_held.stdout} {cl_held.stderr}"
+        assert "hold_unfulfilled" in cl_held.stderr or "hold_unfulfilled" in cl_held.stdout
+
+        _safe_kill_pid(hit.pid, _proc_start_time(hit.pid), signal.SIGCONT)
+        out, err = abort_proc.communicate(timeout=15.0)
+        assert abort_proc.returncode == 0, f"abort rc={abort_proc.returncode} {out} {err}"
+
+        cl_ok = harness.run_af_env(
+            ["hold", "--clear"],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(HUMAN_ENV),
+            timeout=10.0,
+        )
+        assert cl_ok.returncode == 0, f"clear after fsync must be 0, got {cl_ok.returncode} {cl_ok.stderr}"
+    finally:
+        _kill_proc(abort_proc)
+        _teardown_run(ctx, run_id, binary=af_bin)
+        _cleanup_sroot(sroot)
+
+
+def test_hold_cancel_guard_recovers_stalled_control_lock_holder(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started1, env = _setup_scoped_run(tmp_path, binary=af_bin, subdir="case1")
+    r1 = started1.run_id
+    assert r1
+    started2 = harness.start_run(
+        ctx,
+        binary=af_bin,
+        composition=harness.DEFAULT_COMPOSITION,
+        env=env,
+        request_id=_uuid(),
+    )
+    r2 = started2.run_id
+    assert r2
+    rec_log = tmp_path / "rec_stalled.log"
+    rec_proc = None
+    try:
+        h_res = harness.run_af_env(
+            ["hold", "--cancel"],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    **HUMAN_ENV,
+                    "AF_TEST_DISABLE": "sweep,guard,timer",
+                    "AF_TEST_FAULT": "hold.recorded:kill",
+                }
+            ),
+            timeout=10.0,
+        )
+        assert h_res.returncode in (137, -9)
+
+        rec_proc = harness.popen_af_env(
+            ["reconcile", "--run", r1],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    **HUMAN_ENV,
+                    "AF_TEST_DISABLE": "sweep,guard,timer",
+                    "AF_TEST_FAULT": "abort.intent_linked:hang",
+                    "AF_TEST_FAULT_LOG": str(rec_log),
+                }
+            ),
+        )
+        hit = harness.wait_fault(rec_log, "abort.intent_linked", timeout=10.0)
+        _wait_stopped(hit.pid)
+        owner_file = ctx.common / "agent-flow" / "control.lock.owner"
+        assert owner_file.is_file()
+        assert json.loads(owner_file.read_text(encoding="utf-8")).get("pid") == hit.pid
+
+        cont_res = harness.run_af_env(
+            ["continue", "--run", r2],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    **HUMAN_ENV,
+                    "AF_TEST_LOCK_DEADLINE_S": "2",
+                    "AF_TEST_DISABLE": "timer",
+                }
+            ),
+            timeout=15.0,
+        )
+        assert cont_res.returncode == 2, f"continue rc={cont_res.returncode} {cont_res.stdout} {cont_res.stderr}"
+
+        def _both_aborted() -> tuple[bool, str]:
+            recs1 = harness.ledger_records(ctx.common, r1)
+            recs2 = harness.ledger_records(ctx.common, r2)
+            ok1 = bool(recs1 and recs1[-1]["type"] == "run.aborted" and recs1[-1].get("payload", {}).get("cause") == "hold")
+            ok2 = bool(recs2 and recs2[-1]["type"] == "run.aborted" and recs2[-1].get("payload", {}).get("cause") == "hold")
+            if ok1 and ok2:
+                return True, "ok"
+            return False, f"r1={recs1[-1:] if recs1 else []} r2={recs2[-1:] if recs2 else []}"
+
+        harness.wait_until(_both_aborted, timeout_s=20.0, interval_s=0.1)
+
+        cl_res = harness.run_af_env(
+            ["hold", "--clear"],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(HUMAN_ENV),
+            timeout=10.0,
+        )
+        assert cl_res.returncode == 0, f"clear rc={cl_res.returncode} {cl_res.stderr}"
+    finally:
+        _kill_proc(rec_proc)
+        _teardown_run(ctx, r1, binary=af_bin)
+        _teardown_run(ctx, r2, binary=af_bin)
+        _cleanup_sroot(sroot)
+
+
+def test_unscoped_hold_and_pause_keep_young_index_lock(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    base = tmp_path / "unscoped"
+    base.mkdir(parents=True, exist_ok=True)
+    ctx = harness.new_repo(
+        base / "repo",
+        binary=af_bin,
+        state_root=base / "state",
+        home=base / "home",
+    )
+    started = harness.start_run(
+        ctx,
+        binary=af_bin,
+        composition=harness.DEFAULT_COMPOSITION,
+        env=_merged_test_env(HUMAN_ENV),
+    )
+    rid = started.run_id
+    ws = started.ws_path
+    assert rid and ws
+    git_dir = Path(harness.run_git(ws, "rev-parse", "--git-dir").stdout.strip())
+    if not git_dir.is_absolute():
+        git_dir = (ws / git_dir).resolve()
+    idx_lock = git_dir / "index.lock"
+    try:
+        idx_lock.write_text("young-unscoped-lock\n", encoding="utf-8")
+        assert idx_lock.is_file()
+
+        hold_res = harness.run_af_env(
+            ["hold", "--pause"],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}),
+            timeout=15.0,
+        )
+        assert hold_res.returncode == 4, f"hold pause with young unscoped index.lock must be 4, got {hold_res.returncode} {hold_res.stdout} {hold_res.stderr}"
+        assert idx_lock.is_file(), "unscoped hold must not delete young index.lock"
+        hold_body = json.loads(hold_res.stdout.splitlines()[-1])
+        assert any(
+            isinstance(item, dict)
+            and item.get("what") == "index_lock"
+            and item.get("why") == "lock_too_young_unscoped"
+            for item in hold_body.get("pending", [])
+        ), f"hold pending={hold_body}"
+
+        cl_res = harness.run_af_env(
+            ["hold", "--clear"],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}),
+            timeout=10.0,
+        )
+        assert cl_res.returncode == 0
+
+        pause_res = harness.run_af_env(
+            ["pause", "--run", rid],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}),
+            timeout=15.0,
+        )
+        assert pause_res.returncode == 0, f"pause rc={pause_res.returncode} {pause_res.stderr}"
+        assert idx_lock.is_file(), "unscoped pause must not delete young index.lock"
+
+        rec_res = harness.run_af_env(
+            ["reconcile", "--run", rid],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}),
+            timeout=15.0,
+        )
+        assert rec_res.returncode == 4, f"reconcile rc={rec_res.returncode} {rec_res.stdout} {rec_res.stderr}"
+        assert idx_lock.is_file(), "unscoped paused reconcile must not delete young index.lock"
+        rec_body = json.loads(rec_res.stdout.splitlines()[-1])
+        assert any(
+            isinstance(item, dict)
+            and item.get("what") == "index_lock"
+            and item.get("why") == "lock_too_young_unscoped"
+            for item in rec_body.get("pending", [])
+        ), f"reconcile pending={rec_body}"
+    finally:
+        idx_lock.unlink(missing_ok=True)
+        _teardown_run(ctx, rid, binary=af_bin)

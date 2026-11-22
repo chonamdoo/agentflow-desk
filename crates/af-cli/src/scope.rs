@@ -1227,11 +1227,64 @@ pub fn valid_aborted_marker(common: &Path, run: &str) -> io::Result<bool> {
             format!("invalid aborted.json: {e}"),
         )
     })?;
+    let Some(obj) = marker.as_object() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "aborted.json must be a JSON object",
+        ));
+    };
+    let required_keys = [
+        "run",
+        "ts",
+        "last_valid_hash",
+        "valid_records",
+        "kind",
+        "corrupt",
+        "archive",
+        "sealed",
+    ];
+    let has_all_required = required_keys.iter().all(|k| obj.contains_key(*k));
+    let has_only_allowed = obj
+        .keys()
+        .all(|k| required_keys.contains(&k.as_str()) || k == "unreadable");
+    let run_ok = obj.get("run").and_then(Value::as_str) == Some(run);
+    let ts_ok = obj
+        .get("ts")
+        .and_then(Value::as_str)
+        .and_then(crate::project::epoch_seconds)
+        .is_some();
+    let valid_records = obj.get("valid_records").and_then(Value::as_u64);
     let kind_matches = matches!(
-        (marker["kind"].as_str(), marker["corrupt"].as_bool()),
+        (
+            obj.get("kind").and_then(Value::as_str),
+            obj.get("corrupt").and_then(Value::as_bool),
+        ),
         (Some("corrupt"), Some(true)) | (Some("schema_ahead"), Some(false))
     );
-    if marker["run"].as_str() != Some(run) || !kind_matches {
+    let payload_ok = if let Some(unreadable) = obj.get("unreadable") {
+        unreadable.as_str().is_some_and(|s| !s.is_empty())
+            && obj.get("kind").and_then(Value::as_str) == Some("corrupt")
+            && obj.get("corrupt").and_then(Value::as_bool) == Some(true)
+            && valid_records == Some(0)
+            && obj.get("last_valid_hash").is_some_and(Value::is_null)
+            && obj.get("archive").is_some_and(Value::is_null)
+            && obj.get("sealed").is_some_and(Value::is_null)
+    } else {
+        valid_records.is_some()
+            && obj
+                .get("last_valid_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && obj
+                .get("archive")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && obj
+                .get("sealed")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+    };
+    if !has_all_required || !has_only_allowed || !run_ok || !ts_ok || !kind_matches || !payload_ok {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "aborted.json schema or run mismatch",
@@ -1289,6 +1342,64 @@ pub struct AbortIntentPublish {
     pub post_publish_err: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FAIL_INTENT_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_next_intent_dir_sync_failure() {
+    TEST_FAIL_INTENT_DIR_SYNC.with(|c| c.set(true));
+}
+
+fn sync_run_dir_fd(run_fd: &OwnedFd) -> io::Result<()> {
+    #[cfg(test)]
+    if TEST_FAIL_INTENT_DIR_SYNC.with(|c| c.replace(false)) {
+        return Err(io::Error::other("injected intent dir fsync EIO"));
+    }
+    fsync(run_fd).map_err(io::Error::from)
+}
+
+pub fn sync_run_dir(common: &Path, run: &str) -> io::Result<()> {
+    let run_fd = open_run_dirfd(common, run)?;
+    sync_run_dir_fd(&run_fd)
+}
+
+pub fn ensure_abort_intent_durable(
+    common: &Path,
+    run: &str,
+    budget_deadline: Option<Instant>,
+) -> io::Result<bool> {
+    let run_fd = open_run_dirfd(common, run)?;
+    let commit_gate =
+        lock_commit_gate_in_with_budget(&run_fd, COMMIT_GATE_TIMEOUT, budget_deadline, false)?;
+    let Some(_) = read_abort_intent_in_dirfd(&run_fd, run)? else {
+        drop(commit_gate);
+        return Ok(false);
+    };
+    if let Some(g) = commit_gate.as_ref() {
+        g.verify_inode()?;
+    }
+    let intent_fd = openat(
+        &run_fd,
+        "abort.intent",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let st = fstat(&intent_fd).map_err(io::Error::from)?;
+    if !FileType::from_raw_mode(st.st_mode).is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "abort.intent is not a regular file",
+        ));
+    }
+    fsync(&intent_fd).map_err(io::Error::from)?;
+    sync_run_dir_fd(&run_fd)?;
+    drop(commit_gate);
+    Ok(true)
+}
+
 fn finish_intent_publish_post_link(
     run_fd: &OwnedFd,
     commit_gate: Option<crate::store::CommitGateLock>,
@@ -1301,7 +1412,7 @@ fn finish_intent_publish_post_link(
     let durable = if seams::disabled("intent_fsync") {
         true
     } else {
-        match fsync(run_fd) {
+        match sync_run_dir_fd(run_fd) {
             Ok(()) => {
                 if post_err.is_none() {
                     post_err = seams::fault("abort.intent_synced").err().map(|(m, _)| m);
@@ -5566,11 +5677,102 @@ mod tests {
         assert!(read_abort_intent(&tmp, SAMPLE_RUN).is_err());
 
         let path = run_dir.join("aborted.json");
-        let marker = json!({"run": "other", "kind": "corrupt", "corrupt": true});
+        let marker = json!({
+            "run": "other",
+            "ts": "2026-01-01T00:00:00Z",
+            "last_valid_hash": "0".repeat(64),
+            "valid_records": 1,
+            "kind": "corrupt",
+            "corrupt": true,
+            "archive": "ledger.corrupt.jsonl",
+            "sealed": "/tmp/sealed"
+        });
         fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
         assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).is_err());
-        let marker = json!({"run": SAMPLE_RUN, "kind": "corrupt", "corrupt": true});
-        fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+
+        let truncated = json!({"run": SAMPLE_RUN, "kind": "corrupt", "corrupt": true});
+        fs::write(&path, serde_json::to_vec(&truncated).unwrap()).unwrap();
+        assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).is_err());
+
+        let bad_ts = json!({
+            "run": SAMPLE_RUN,
+            "ts": "not-rfc3339",
+            "last_valid_hash": "0".repeat(64),
+            "valid_records": 1,
+            "kind": "corrupt",
+            "corrupt": true,
+            "archive": "ledger.corrupt.jsonl",
+            "sealed": "/tmp/sealed"
+        });
+        fs::write(&path, serde_json::to_vec(&bad_ts).unwrap()).unwrap();
+        assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).is_err());
+
+        let extra_field = json!({
+            "run": SAMPLE_RUN,
+            "ts": "2026-01-01T00:00:00Z",
+            "last_valid_hash": "0".repeat(64),
+            "valid_records": 1,
+            "kind": "corrupt",
+            "corrupt": true,
+            "archive": "ledger.corrupt.jsonl",
+            "sealed": "/tmp/sealed",
+            "extra": 1
+        });
+        fs::write(&path, serde_json::to_vec(&extra_field).unwrap()).unwrap();
+        assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).is_err());
+
+        let bad_unreadable = json!({
+            "run": SAMPLE_RUN,
+            "ts": "2026-01-01T00:00:00Z",
+            "last_valid_hash": "0".repeat(64),
+            "valid_records": 0,
+            "kind": "corrupt",
+            "corrupt": true,
+            "archive": null,
+            "sealed": null,
+            "unreadable": "directory"
+        });
+        fs::write(&path, serde_json::to_vec(&bad_unreadable).unwrap()).unwrap();
+        assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).is_err());
+
+        let regular = json!({
+            "run": SAMPLE_RUN,
+            "ts": "2026-01-01T00:00:00Z",
+            "last_valid_hash": "0".repeat(64),
+            "valid_records": 2,
+            "kind": "corrupt",
+            "corrupt": true,
+            "archive": "ledger.corrupt.jsonl",
+            "sealed": "/tmp/sealed"
+        });
+        fs::write(&path, serde_json::to_vec(&regular).unwrap()).unwrap();
+        assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).unwrap());
+
+        let schema_ahead = json!({
+            "run": SAMPLE_RUN,
+            "ts": "2026-01-01T00:00:00Z",
+            "last_valid_hash": "0".repeat(64),
+            "valid_records": 2,
+            "kind": "schema_ahead",
+            "corrupt": false,
+            "archive": "ledger.corrupt.jsonl",
+            "sealed": "/tmp/sealed"
+        });
+        fs::write(&path, serde_json::to_vec(&schema_ahead).unwrap()).unwrap();
+        assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).unwrap());
+
+        let unreadable = json!({
+            "run": SAMPLE_RUN,
+            "ts": "2026-01-01T00:00:00Z",
+            "last_valid_hash": null,
+            "valid_records": 0,
+            "kind": "corrupt",
+            "corrupt": true,
+            "archive": null,
+            "sealed": null,
+            "unreadable": "directory"
+        });
+        fs::write(&path, serde_json::to_vec(&unreadable).unwrap()).unwrap();
         assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).unwrap());
 
         fs::remove_dir_all(&tmp).unwrap();

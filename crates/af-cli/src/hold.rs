@@ -212,7 +212,18 @@ pub(crate) fn cancel_covers(desired: &str) -> bool {
         }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelObligation {
+    NotApplicable,
+    Published { durable: bool },
+}
+
 fn run_needs_cancel(common: &Path, run: &str) -> Result<bool, String> {
+    match scope::valid_aborted_marker(common, run) {
+        Ok(true) => return Ok(false),
+        Ok(false) => {}
+        Err(e) => return Err(format!("run {run} aborted.json is invalid: {e}")),
+    }
     match board::probe_genesis_ro(common, run) {
         GenesisProbe::Absent => Ok(false),
         GenesisProbe::Unreadable => Err(format!("run {run} genesis is unreadable")),
@@ -228,24 +239,24 @@ pub(crate) fn publish_cancel_obligation(
     run: &str,
     generation: u64,
     deadline: Instant,
-) -> Result<bool, String> {
+) -> Result<CancelObligation, String> {
     let lock = control::TimedLock::acquire_until(
         &control::control_lock_path(common),
         "hold-obligation",
-        deadline.min(Instant::now() + STOP_LOCK_WAIT),
-        control::HolderKillPolicy::Never,
+        deadline.min(Instant::now() + STOP_LOCK_WAIT.saturating_mul(2)),
+        control::HolderKillPolicy::AfterWaitOrAge(STOP_LOCK_WAIT),
     )
     .map_err(|e| format!("control.lock: {e}"))?;
     let active = control::check_held(common).map_err(|e| format!("control ledger: {e}"))?;
     if !active.is_some_and(|h| h.mode == "cancel" && h.r#gen == generation)
         || !run_needs_cancel(common, run)?
     {
-        return Ok(false);
+        return Ok(CancelObligation::NotApplicable);
     }
 
     lock.verify_lock_inode()
         .map_err(|e| format!("control.lock: {e}"))?;
-    scope::publish_abort_intent_with_opts(
+    let durable = scope::publish_abort_intent_with_opts(
         common,
         run,
         scope::AbortCause::Hold,
@@ -253,35 +264,118 @@ pub(crate) fn publish_cancel_obligation(
         Some(deadline),
     )
     .map_err(|e| format!("{e}"))?;
-    Ok(true)
+    Ok(CancelObligation::Published { durable })
 }
 
 fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<(), (String, u8)> {
     let runs = repo_run_ids(common).map_err(|e| (format!("cannot list runs: {e}"), 1))?;
     for run in runs {
-        match run_needs_cancel(common, &run) {
-            Ok(false) => {}
+        match scope::valid_aborted_marker(common, &run) {
             Ok(true) => {
+                scope::sync_run_dir(common, &run).map_err(|e| {
+                    (
+                        format!("hold_unfulfilled: run {run} aborted marker not durable: {e}"),
+                        2,
+                    )
+                })?;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
                 return Err((
-                    format!("hold_unfulfilled: run {run} has no abort intent"),
+                    format!("hold_unfulfilled: run {run} invalid aborted.json: {e}"),
                     2,
                 ));
             }
-            Err(e) => return Err((format!("hold_unfulfilled: {e}"), 2)),
+        }
+        match board::probe_genesis_ro(common, &run) {
+            GenesisProbe::Absent => continue,
+            GenesisProbe::Unreadable => {
+                return Err((
+                    format!("hold_unfulfilled: run {run} genesis is unreadable"),
+                    2,
+                ));
+            }
+            GenesisProbe::Present => {}
+        }
+        let desired = board::run_desired_ro(common, &run);
+        if desired == "unknown" {
+            return Err((format!("hold_unfulfilled: run {run} state is unknown"), 2));
+        }
+        if cancel_covers(desired) {
+            return Err((
+                format!("hold_unfulfilled: run {run} has no abort intent"),
+                2,
+            ));
+        }
+        let ended_in_ledger = control::read_run_ledger_checked(common, &run)
+            .ok()
+            .flatten()
+            .is_some_and(|bytes| {
+                let read = af_core::ledger::read(&bytes, &run);
+                read.error.is_none() && runsel::ended(&read.ledger.records)
+            });
+        if ended_in_ledger {
+            scope::sync_run_dir(common, &run).map_err(|e| {
+                (
+                    format!("hold_unfulfilled: run {run} dir fsync failed: {e}"),
+                    2,
+                )
+            })?;
+        } else if desired == "aborted" {
+            let sync_dl = Instant::now() + crate::store::COMMIT_GATE_TIMEOUT;
+            match scope::ensure_abort_intent_durable(common, &run, Some(sync_dl)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err((
+                        format!("hold_unfulfilled: run {run} has no abort intent"),
+                        2,
+                    ));
+                }
+                Err(e) => {
+                    return Err((
+                        format!("hold_unfulfilled: run {run} abort intent not durable: {e}"),
+                        2,
+                    ));
+                }
+            }
         }
     }
     for req in ctl.requests_by_id.values() {
         match board::probe_genesis_ro(common, &req.run) {
             GenesisProbe::Present => continue,
-            GenesisProbe::Unreadable => {
-                return Err((
-                    format!(
-                        "hold_unfulfilled: request {} genesis is unreadable",
-                        req.request_id
-                    ),
-                    2,
-                ));
-            }
+            GenesisProbe::Unreadable => match scope::valid_aborted_marker(common, &req.run) {
+                Ok(true) => {
+                    scope::sync_run_dir(common, &req.run).map_err(|e| {
+                        (
+                            format!(
+                                "hold_unfulfilled: request {} run {} aborted marker not durable: {e}",
+                                req.request_id, req.run
+                            ),
+                            2,
+                        )
+                    })?;
+                    continue;
+                }
+                Ok(false) => {
+                    return Err((
+                        format!(
+                            "hold_unfulfilled: request {} genesis is unreadable",
+                            req.request_id
+                        ),
+                        2,
+                    ));
+                }
+                Err(e) => {
+                    return Err((
+                        format!(
+                            "hold_unfulfilled: request {} invalid aborted.json: {e}",
+                            req.request_id
+                        ),
+                        2,
+                    ));
+                }
+            },
             GenesisProbe::Absent => {}
         }
         let cancelled = ctl.cancellation(&req.request_id).is_some();
@@ -395,7 +489,10 @@ mod tests {
         drop(lock);
 
         let deadline = Instant::now() + STOP_LOCK_WAIT;
-        assert!(!publish_cancel_obligation(&common, run, 1, deadline).unwrap());
+        assert_eq!(
+            publish_cancel_obligation(&common, run, 1, deadline).unwrap(),
+            CancelObligation::NotApplicable
+        );
         assert!(scope::read_abort_intent(&common, run).unwrap().is_none());
 
         let lock = control::TimedLock::acquire(
@@ -409,9 +506,15 @@ mod tests {
         drop(lock);
 
         let deadline = Instant::now() + STOP_LOCK_WAIT;
-        assert!(!publish_cancel_obligation(&common, run, 1, deadline).unwrap());
+        assert_eq!(
+            publish_cancel_obligation(&common, run, 1, deadline).unwrap(),
+            CancelObligation::NotApplicable
+        );
         assert!(scope::read_abort_intent(&common, run).unwrap().is_none());
-        assert!(publish_cancel_obligation(&common, run, 2, deadline).unwrap());
+        assert_eq!(
+            publish_cancel_obligation(&common, run, 2, deadline).unwrap(),
+            CancelObligation::Published { durable: true }
+        );
         assert_eq!(
             scope::read_abort_intent(&common, run)
                 .unwrap()
@@ -426,6 +529,7 @@ mod tests {
     #[test]
     fn accepted_hold_reports_pending_and_recovery_when_runs_are_unreadable() {
         let common = std::env::temp_dir().join(format!("af-hold-pending-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&common);
         fs::create_dir_all(common.join("agent-flow")).unwrap();
         fs::write(common.join("agent-flow").join("runs"), b"not a directory").unwrap();
 
@@ -435,6 +539,196 @@ mod tests {
         assert_eq!(status["accepted"], true);
         assert_eq!(status["pending"][0]["what"], "runs");
         assert_eq!(status["recovery"], json!(["next_af_call"]));
+
+        fs::remove_dir_all(&common).unwrap();
+    }
+
+    fn seed_run_genesis(common: &Path, run: &str) {
+        let run_dir = common.join("agent-flow").join("runs").join(run);
+        fs::create_dir_all(&run_dir).unwrap();
+        let genesis = json!({
+            "schema": 1,
+            "run": run,
+            "ts": "2026-01-01T00:00:00Z",
+            "actor": {"kind": "human"},
+            "type": "run.created",
+            "payload": {
+                "kit_version": "2.0.0-alpha.0",
+                "render_format": "1",
+                "pricing_digest": "0".repeat(64),
+                "prompt_protocol_digest": "0".repeat(64),
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": false, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "0".repeat(40),
+                "cost": {"coverage": "controller_spawned_only"},
+            }
+        });
+        let ledger =
+            af_core::ledger::seal_genesis(run, genesis.as_object().unwrap().clone()).unwrap();
+        fs::write(run_dir.join("ledger.jsonl"), ledger).unwrap();
+    }
+
+    #[test]
+    fn publish_cancel_obligation_reports_undurable_when_dir_fsync_fails() {
+        let common = std::env::temp_dir().join(format!("af-hold-undurable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&common);
+        let run = "0196f3a0-1111-7222-8333-888888888889";
+        seed_run_genesis(&common, run);
+
+        let lock = control::TimedLock::acquire(
+            &control::control_lock_path(&common),
+            "hold-test",
+            STOP_LOCK_WAIT,
+            control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        control::append_under_lock(
+            &common,
+            &lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "cancel", "by": "human"}),
+        )
+        .unwrap();
+        drop(lock);
+
+        scope::inject_next_intent_dir_sync_failure();
+        let res =
+            publish_cancel_obligation(&common, run, 1, Instant::now() + STOP_LOCK_WAIT).unwrap();
+        assert_eq!(res, CancelObligation::Published { durable: false });
+
+        fs::remove_dir_all(&common).unwrap();
+    }
+
+    #[test]
+    fn hold_clear_refuses_unfsynced_or_commit_gated_abort_intent() {
+        let common =
+            std::env::temp_dir().join(format!("af-hold-clear-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&common);
+        let run = "0196f3a0-1111-7222-8333-888888888890";
+        seed_run_genesis(&common, run);
+
+        let lock = control::TimedLock::acquire(
+            &control::control_lock_path(&common),
+            "hold-test",
+            STOP_LOCK_WAIT,
+            control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        control::append_under_lock(
+            &common,
+            &lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "cancel", "by": "human"}),
+        )
+        .unwrap();
+        drop(lock);
+
+        assert!(scope::publish_abort_intent(&common, run, scope::AbortCause::Hold).unwrap());
+
+        scope::inject_next_intent_dir_sync_failure();
+        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        assert_eq!(code, 2, "{msg}");
+        assert!(msg.contains("hold_unfulfilled"), "{msg}");
+        assert!(control::check_held(&common).unwrap().is_some());
+
+        let run_dir = common.join("agent-flow").join("runs").join(run);
+        let dir_fd = rustix::fs::open(
+            &run_dir,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let held_gate =
+            crate::store::lock_commit_gate_in(&dir_fd, crate::store::COMMIT_GATE_TIMEOUT).unwrap();
+        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        assert_eq!(code, 2, "{msg}");
+        assert!(msg.contains("hold_unfulfilled"), "{msg}");
+        assert!(control::check_held(&common).unwrap().is_some());
+
+        drop(held_gate);
+        let (_, code) = run_hold_clear(&common).unwrap();
+        assert_eq!(code, 0);
+        assert!(control::check_held(&common).unwrap().is_none());
+
+        fs::remove_dir_all(&common).unwrap();
+    }
+
+    #[test]
+    fn hold_clear_handles_damaged_genesis_with_strict_aborted_marker() {
+        let common = std::env::temp_dir().join(format!(
+            "af-hold-clear-damaged-genesis-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&common);
+        let run = "0196f3a0-1111-7222-8333-888888888891";
+        let req_id = "0196f3a0-1111-7222-8333-888888888892";
+        let run_dir = common.join("agent-flow").join("runs").join(run);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("ledger.jsonl"), b"{corrupt\n").unwrap();
+
+        let lock = control::TimedLock::acquire(
+            &control::control_lock_path(&common),
+            "hold-test",
+            STOP_LOCK_WAIT,
+            control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        control::append_under_lock(
+            &common,
+            &lock,
+            "start.requested",
+            json!({
+                "request_id": req_id,
+                "origin": "card:damaged",
+                "run": run,
+                "by": "human",
+            }),
+        )
+        .unwrap();
+        control::append_under_lock(
+            &common,
+            &lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "cancel", "by": "human"}),
+        )
+        .unwrap();
+        drop(lock);
+
+        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        assert_eq!(code, 2, "{msg}");
+        assert!(msg.contains("hold_unfulfilled"), "{msg}");
+
+        fs::write(
+            run_dir.join("aborted.json"),
+            serde_json::to_vec(&json!({"run": run, "kind": "corrupt", "corrupt": true})).unwrap(),
+        )
+        .unwrap();
+        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        assert_eq!(code, 2, "{msg}");
+        assert!(msg.contains("hold_unfulfilled"), "{msg}");
+
+        fs::write(
+            run_dir.join("aborted.json"),
+            serde_json::to_vec(&json!({
+                "run": run,
+                "ts": "2026-01-01T00:00:00Z",
+                "last_valid_hash": "0".repeat(64),
+                "valid_records": 0,
+                "kind": "corrupt",
+                "corrupt": true,
+                "archive": "ledger.corrupt.jsonl",
+                "sealed": "/tmp/sealed",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, code) = run_hold_clear(&common).unwrap();
+        assert_eq!(code, 0);
+        assert!(control::check_held(&common).unwrap().is_none());
 
         fs::remove_dir_all(&common).unwrap();
     }

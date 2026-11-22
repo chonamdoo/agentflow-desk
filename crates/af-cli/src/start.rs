@@ -5554,6 +5554,17 @@ fn write_journaled(
     Ok(WriteOutcome::Committed(setup, genesis))
 }
 
+fn check_plain_start_hold_step6(common: &Path) -> R<()> {
+    if crate::seams::disabled("start_common_checks") {
+        return Ok(());
+    }
+    let held = crate::control::check_held(common).map_err(|e| fail("io", format!("{e}")))?;
+    if held.is_some() {
+        return Err(refuse("on_hold", "repository is on hold"));
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let has_k7_flag = args.iter().any(|a| {
         a == "--request-id"
@@ -5870,11 +5881,9 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 }
             }
             drop(s6_ctl_lock);
-        } else if !crate::seams::disabled("start_common_checks")
-            && crate::control::is_held(&ctx.common)
-        {
+        } else if let Err(err) = check_plain_start_hold_step6(&ctx.common) {
             drop(create_lock);
-            return Err(refuse("on_hold", "repository is on hold"));
+            return Err(err);
         }
         let write_outcome = write_with_lock(&ctx, &plan, &create_lock, caller_in_scope)?;
         drop(create_lock);
@@ -6427,5 +6436,48 @@ mod tests {
         assert!(matches_glob("*.properties", "local.properties"));
         assert!(!matches_glob("*.properties", "local.cfg"));
         assert!(matches_glob("a?c", "abc"));
+    }
+
+    #[test]
+    fn plain_start_step6_propagates_control_ledger_errors() {
+        let common =
+            std::env::temp_dir().join(format!("af-start-step6-control-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&common);
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        fs::write(
+            common.join("agent-flow").join("control.jsonl"),
+            b"not-json\n",
+        )
+        .unwrap();
+
+        let corrupt_err = check_plain_start_hold_step6(&common).unwrap_err();
+        assert_eq!(corrupt_err.rc, 1);
+        assert_eq!(corrupt_err.code, "io");
+
+        fs::remove_file(common.join("agent-flow").join("control.jsonl")).unwrap();
+        let lock = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(&common),
+            "start-step6-test",
+            std::time::Duration::from_secs(1),
+            crate::control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        crate::control::append_under_lock(
+            &common,
+            &lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "pause", "by": "human"}),
+        )
+        .unwrap();
+        let held_err = check_plain_start_hold_step6(&common).unwrap_err();
+        assert_eq!(held_err.rc, 2);
+        assert_eq!(held_err.code, "on_hold");
+
+        crate::control::append_under_lock(&common, &lock, "hold.cleared", json!({"gen": 1}))
+            .unwrap();
+        assert!(check_plain_start_hold_step6(&common).is_ok());
+
+        drop(lock);
+        fs::remove_dir_all(&common).unwrap();
     }
 }

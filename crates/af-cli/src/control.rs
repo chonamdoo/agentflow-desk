@@ -473,10 +473,12 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
             "hold.set" => {
                 let p: HoldSet = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
-                if p.r#gen <= state.latest_hold_gen {
+                let expected_gen = state.latest_hold_gen.checked_add(1);
+                if expected_gen != Some(p.r#gen) {
                     return Err(ControlError::Corrupt(format!(
-                        "line {lineno}: hold.set gen {} must exceed {}",
-                        p.r#gen, state.latest_hold_gen
+                        "line {lineno}: hold.set gen {} must equal {}",
+                        p.r#gen,
+                        expected_gen.unwrap_or(u64::MAX)
                     )));
                 }
                 if p.mode != "pause" && p.mode != "cancel" {
@@ -580,10 +582,6 @@ pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
 pub fn check_held(common: &Path) -> Result<Option<HoldSet>, ControlError> {
     let ctl = read(common)?;
     Ok(ctl.and_then(|c| c.active_hold))
-}
-
-pub fn is_held(common: &Path) -> bool {
-    check_held(common).unwrap_or(None).is_some()
 }
 
 /// Look up a `request_id` for a pre-genesis `run` in `control.jsonl` (so `af abort --run`
@@ -4102,6 +4100,7 @@ mod tests {
     #[test]
     fn hold_set_generation_must_advance_after_clear() {
         let dir = std::env::temp_dir().join(format!("af-hold-generation-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let lock = TimedLock::acquire(
             &control_lock_path(&dir),
             "hold-test",
@@ -4109,20 +4108,12 @@ mod tests {
             HolderKillPolicy::Never,
         )
         .unwrap();
-        append_under_lock(
-            &dir,
-            &lock,
-            "hold.set",
-            json!({"gen": 2, "mode": "cancel", "by": "human"}),
-        )
-        .unwrap();
-        append_under_lock(&dir, &lock, "hold.cleared", json!({"gen": 2})).unwrap();
-        for generation in [1, 2] {
+        for bad_initial in [0, 2] {
             let result = append_under_lock(
                 &dir,
                 &lock,
                 "hold.set",
-                json!({"gen": generation, "mode": "cancel", "by": "human"}),
+                json!({"gen": bad_initial, "mode": "cancel", "by": "human"}),
             );
             assert!(matches!(result, Err(ControlError::Corrupt(_))));
         }
@@ -4130,10 +4121,27 @@ mod tests {
             &dir,
             &lock,
             "hold.set",
-            json!({"gen": 3, "mode": "pause", "by": "human"}),
+            json!({"gen": 1, "mode": "cancel", "by": "human"}),
         )
         .unwrap();
-        assert_eq!(check_held(&dir).unwrap().unwrap().r#gen, 3);
+        append_under_lock(&dir, &lock, "hold.cleared", json!({"gen": 1})).unwrap();
+        for bad_next in [0, 1, 3] {
+            let result = append_under_lock(
+                &dir,
+                &lock,
+                "hold.set",
+                json!({"gen": bad_next, "mode": "cancel", "by": "human"}),
+            );
+            assert!(matches!(result, Err(ControlError::Corrupt(_))));
+        }
+        append_under_lock(
+            &dir,
+            &lock,
+            "hold.set",
+            json!({"gen": 2, "mode": "pause", "by": "human"}),
+        )
+        .unwrap();
+        assert_eq!(check_held(&dir).unwrap().unwrap().r#gen, 2);
         drop(lock);
         fs::remove_dir_all(&dir).unwrap();
     }
