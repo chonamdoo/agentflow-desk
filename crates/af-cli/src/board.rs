@@ -369,28 +369,7 @@ fn run_orphaned_dead_receipts_exist(
 }
 
 fn run_receipts_exist(common: &Path, run_id: &str) -> bool {
-    let Ok(run_fd) = open_run_dir_fd_ro(common, run_id) else {
-        return false;
-    };
-    let Ok(scope_fd) = rustix::fs::openat(
-        &run_fd,
-        "scope",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return false;
-    };
-    let Ok(dir) = rustix::fs::Dir::read_from(&scope_fd) else {
-        return false;
-    };
-    for entry in dir.flatten() {
-        if let Ok(name) = entry.file_name().to_str()
-            && name.ends_with(".json")
-        {
-            return true;
-        }
-    }
-    false
+    !matches!(scope::has_any_receipt(common, run_id), Ok(false))
 }
 
 fn intent_tmp_owner_is_dead(name: &str) -> bool {
@@ -428,7 +407,10 @@ fn run_has_stale_files(run_dir: &Path, timer_cap: Duration) -> bool {
         if name == "guard.pid" && !control::run_guard_is_valid(run_dir) {
             return true;
         }
-        if name == "timer.unit" && !control::timer_unit_is_active_bounded(run_dir, timer_cap) {
+        if name == "timer.unit"
+            && !timer_cap.is_zero()
+            && !control::timer_unit_is_active_bounded(run_dir, timer_cap)
+        {
             return true;
         }
         if crate::reconcile::is_dead_leader_ff_tmp(&name)
@@ -462,9 +444,9 @@ fn run_index_lock_exists(common: &Path, records: Option<&[Record]>) -> bool {
 /// Authoritative CONTRACTS.md §2.4 `desired` state for `run_id` (shared by `board` & `reconcile`).
 pub fn run_desired_ro(common: &Path, run_id: &str) -> &'static str {
     let probe = probe_genesis_ro(common, run_id);
-    let Some(run_dir) = run_dir_is_real_dir(common, run_id) else {
+    if run_dir_is_real_dir(common, run_id).is_none() {
         return "unknown";
-    };
+    }
     let has_genesis = probe != GenesisProbe::Absent;
     let recs = if probe == GenesisProbe::Present {
         control::read_run_ledger_checked(common, run_id)
@@ -477,8 +459,18 @@ pub fn run_desired_ro(common: &Path, run_id: &str) -> &'static str {
     } else {
         None
     };
-    let is_held = control::is_held(common);
-    let analysis = analyze_run_records(&run_dir, has_genesis, recs.as_deref(), None, None, is_held);
+    let Ok(hold) = control::check_held(common) else {
+        return "unknown";
+    };
+    let analysis = analyze_run_records(
+        common,
+        run_id,
+        has_genesis,
+        recs.as_deref(),
+        None,
+        None,
+        hold.as_ref(),
+    );
     analysis.desired
 }
 
@@ -488,6 +480,9 @@ struct RunAnalysis {
     intent_pending: bool,
     pause_request: bool,
     has_intent: bool,
+    has_aborted_marker: bool,
+    invalid_abort_sidecar: bool,
+    cancel_obligation: bool,
     ledger_unreadable: bool,
     origin: Option<String>,
     request_id: Option<String>,
@@ -497,26 +492,24 @@ struct RunAnalysis {
 }
 
 fn analyze_run_records(
-    run_dir: &Path,
+    common: &Path,
+    run_id: &str,
     has_genesis: bool,
     records: Option<&[Record]>,
     fallback_origin: Option<String>,
     fallback_request: Option<String>,
-    is_held: bool,
+    active_hold: Option<&control::HoldSet>,
 ) -> RunAnalysis {
-    let has_intent = fs::read(run_dir.join("abort.intent"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<scope::AbortIntent>(&bytes).ok())
-        .map_or(false, |intent| {
-            intent.schema == scope::INTENT_SCHEMA
-                && run_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map_or(false, |name| intent.run == name)
-        });
-    let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok()
-        || fs::symlink_metadata(run_dir.join("corrupt.aborted")).is_ok();
-    let runtime_replaced = af_install::status::lock_replaced(run_dir);
+    let run_dir = common.join("agent-flow").join("runs").join(run_id);
+    let intent = scope::read_abort_intent(common, run_id);
+    let marker = scope::valid_aborted_marker(common, run_id);
+    let invalid_abort_sidecar = intent.is_err() || marker.is_err();
+    let has_intent = matches!(intent, Ok(Some(_)));
+    let has_legacy_marker = !active_hold.is_some_and(|h| h.mode == "cancel")
+        && fs::symlink_metadata(run_dir.join("corrupt.aborted")).is_ok();
+    let has_aborted_marker = matches!(marker, Ok(true)) || has_legacy_marker;
+    let is_held = active_hold.is_some();
+    let runtime_replaced = af_install::status::lock_replaced(&run_dir);
 
     let mut has_done = false;
     let mut has_aborted = false;
@@ -554,22 +547,16 @@ fn analyze_run_records(
     // 3. abort.intent -> aborted (pending promotion)
     // 4. unreadable ledger without markers -> unknown
     // 5. otherwise -> live
-    let desired = if has_aborted || has_aborted_marker {
+    let desired = if invalid_abort_sidecar {
+        "unknown"
+    } else if has_aborted || has_aborted_marker {
         "aborted"
     } else if has_done {
         "done"
     } else if has_intent {
         "aborted"
     } else if let Some(recs) = records {
-        let mut paused = false;
-        for r in recs {
-            if matches!(r.payload, Payload::RunPaused(_)) {
-                paused = true;
-            } else if matches!(r.payload, Payload::RunResumed(_)) {
-                paused = false;
-            }
-        }
-        if paused {
+        if scope::is_run_paused(recs) {
             "paused"
         } else if is_held {
             "held"
@@ -647,6 +634,10 @@ fn analyze_run_records(
         intent_pending,
         pause_request,
         has_intent,
+        has_aborted_marker,
+        invalid_abort_sidecar,
+        cancel_obligation: active_hold.is_some_and(|h| h.mode == "cancel")
+            && crate::hold::cancel_covers(desired),
         ledger_unreadable,
         origin,
         request_id,
@@ -670,6 +661,12 @@ fn run_cleanup_ro(
     let run_dir = common.join("agent-flow").join("runs").join(run_id);
     let run_dir = run_dir.as_path();
     let mut pending = Vec::new();
+    if analysis.invalid_abort_sidecar {
+        pending.push("intent_durability".to_owned());
+    }
+    if analysis.cancel_obligation {
+        pending.push("abort_intent".to_owned());
+    }
     if scope_view.scope_error {
         pending.push("rmdir".to_owned());
     }
@@ -792,6 +789,17 @@ fn run_cleanup_ro(
             if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref()) {
                 pending.push("verify_dir".to_owned());
             }
+            if run_index_lock_exists(common, records) {
+                pending.push("index_lock".to_owned());
+            }
+            if analysis.desired == "paused" && analysis.pause_request {
+                match scope::read_pause_request(common, run_id) {
+                    Ok(Some(req))
+                        if scope::supervisor_process_alive(&req.supervisor, &req.boot_id) => {}
+                    Ok(Some(_)) | Err(_) => pending.push("pause_request".to_owned()),
+                    Ok(None) => {}
+                }
+            }
             if analysis.ledger_unreadable {
                 pending.push("ledger_unreadable".to_owned());
             }
@@ -811,7 +819,7 @@ fn run_cleanup_ro(
         if control::run_guard_is_valid(run_dir) {
             recovery.push("guard");
         }
-        if control::timer_unit_is_active_bounded(run_dir, timer_cap) {
+        if !timer_cap.is_zero() && control::timer_unit_is_active_bounded(run_dir, timer_cap) {
             recovery.push("timer");
         }
     }
@@ -872,6 +880,7 @@ pub fn pending_run_cleanups_ro_with_budget(
         .into_iter()
         .filter_map(|v| Some((v.run, v.records?)))
         .collect();
+    let active_hold = control::check_held(common).ok().flatten();
     let total = u32::try_from(names.len().max(1)).unwrap_or(u32::MAX);
     for (idx, run_id) in names.into_iter().enumerate() {
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
@@ -880,28 +889,28 @@ pub fn pending_run_cleanups_ro_with_budget(
         };
         let probe = probe_genesis_ro(common, &run_id);
         let run_dir = common.join("agent-flow").join("runs").join(&run_id);
-        let has_intent = fs::read(run_dir.join("abort.intent"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<scope::AbortIntent>(&bytes).ok())
-            .map_or(false, |intent| {
-                intent.schema == scope::INTENT_SCHEMA
-                    && run_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map_or(false, |name| intent.run == name)
-            });
-        let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok();
-        if probe == GenesisProbe::Absent && !has_intent && !has_aborted_marker {
-            continue;
-        }
         let has_genesis = probe != GenesisProbe::Absent;
         let recs = if probe == GenesisProbe::Present {
             views.get(&run_id).map(Vec::as_slice)
         } else {
             None
         };
-        let is_held = control::is_held(common);
-        let analysis = analyze_run_records(&run_dir, has_genesis, recs, None, None, is_held);
+        let analysis = analyze_run_records(
+            common,
+            &run_id,
+            has_genesis,
+            recs,
+            None,
+            None,
+            active_hold.as_ref(),
+        );
+        if !has_genesis
+            && !analysis.has_intent
+            && !analysis.has_aborted_marker
+            && !analysis.invalid_abort_sidecar
+        {
+            continue;
+        }
         let scope_view = inspect_run_scope_ro(common, &run_dir, &run_id);
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
         let lock_held = lock["held"].as_bool() == Some(true);
@@ -935,9 +944,8 @@ fn collect_all_run_ids(common: &Path) -> Vec<String> {
                 && runsel::is_uuidv7(&name)
             {
                 let probe = probe_genesis_ro(common, &name);
-                let run_dir = runs_dir.join(&name);
                 if probe != GenesisProbe::Absent
-                    || fs::symlink_metadata(run_dir.join("abort.intent")).is_ok()
+                    || !matches!(scope::read_abort_intent(common, &name), Ok(None))
                 {
                     names.insert(name);
                 }
@@ -1041,12 +1049,13 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             .map(|r| r.origin.clone());
         let fallback_request = req_meta.map(|r| r.request_id.clone());
         let analysis = analyze_run_records(
-            &run_dir,
+            &common,
+            run_id,
             has_genesis,
             recs,
             fallback_origin,
             fallback_request,
-            ctl_state.is_held(),
+            ctl_state.active_hold(),
         );
         let scope_view = inspect_run_scope_ro(&common, &run_dir, run_id);
         // Canonical run lock is `ledger.lock` (`store::LOCK_NAME`, CONTRACTS.md §1, §3.7, §6.5).

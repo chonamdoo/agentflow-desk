@@ -953,7 +953,7 @@ fn has_stale_intent_tmp(common: &Path, run: &str) -> bool {
     false
 }
 
-fn has_any_receipt(common: &Path, run: &str) -> io::Result<bool> {
+pub(crate) fn has_any_receipt(common: &Path, run: &str) -> io::Result<bool> {
     let run_fd = match open_run_dirfd(common, run) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -978,7 +978,7 @@ fn has_any_receipt(common: &Path, run: &str) -> io::Result<bool> {
 // --- Abort intent & desired state (CONTRACTS.md §2.3, §2.4, §6.2, §6.5) -------------------
 
 pub fn intent_pending_checked(dir: &RunDir, records: &[Record]) -> io::Result<bool> {
-    if !dir.has_checked("abort.intent")? {
+    if !dir.read_abort_intent().map(|intent| intent.is_some())? {
         return Ok(false);
     }
     if dir.has_checked("aborted.json")? {
@@ -991,7 +991,8 @@ pub fn desired_state_checked(
     dir: &RunDir,
     read: &af_core::ledger::Read,
 ) -> io::Result<DesiredState> {
-    if dir.has_checked("aborted.json")?
+    let has_intent = dir.read_abort_intent()?.is_some();
+    if valid_aborted_marker(dir.common(), dir.run())?
         || read.ledger.records.iter().any(|r| r.kind == "run.aborted")
     {
         return Ok(DesiredState::Aborted);
@@ -999,21 +1000,20 @@ pub fn desired_state_checked(
     if read.ledger.records.iter().any(|r| r.kind == "run.done") {
         return Ok(DesiredState::Done);
     }
-    if dir.has_checked("abort.intent")? {
+    if has_intent {
         return Ok(DesiredState::Aborted);
     }
     if read.error.is_some() {
         return Ok(DesiredState::Unknown);
     }
-    let mut paused = false;
-    for r in &read.ledger.records {
-        if r.kind == "run.paused" {
-            paused = true;
-        } else if r.kind == "run.resumed" {
-            paused = false;
-        }
-    }
-    if paused {
+    desired_state_without_abort(dir, read)
+}
+
+fn desired_state_without_abort(
+    dir: &RunDir,
+    read: &af_core::ledger::Read,
+) -> io::Result<DesiredState> {
+    if is_run_paused(&read.ledger.records) {
         return Ok(DesiredState::Paused);
     }
     match crate::control::check_held(dir.common()) {
@@ -1022,6 +1022,18 @@ pub fn desired_state_checked(
         Err(e) => return Err(io::Error::other(format!("control ledger: {e}"))),
     }
     Ok(DesiredState::Live)
+}
+
+pub(crate) fn is_run_paused(records: &[Record]) -> bool {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record.payload {
+            af_core::record::Payload::RunPaused(_) => Some(true),
+            af_core::record::Payload::RunResumed(_) => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<PauseRequest>> {
@@ -1157,14 +1169,14 @@ pub fn find_inleaf_worker_identity(common: &Path, run: &str) -> io::Result<(Stri
         let mut candidates = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(leaf) = name.strip_suffix(".json") {
-                if let Ok(Some(rc)) = read_receipt_checked(common, run, leaf) {
-                    if rc.child.as_ref().is_some_and(|c| c.pid == my_pid) {
-                        return Ok((leaf.to_owned(), rc));
-                    }
-                    if rc.role == "worker" {
-                        candidates.push((leaf.to_owned(), rc));
-                    }
+            if let Some(leaf) = name.strip_suffix(".json")
+                && let Ok(Some(rc)) = read_receipt_checked(common, run, leaf)
+            {
+                if rc.child.as_ref().is_some_and(|c| c.pid == my_pid) {
+                    return Ok((leaf.to_owned(), rc));
+                }
+                if rc.role == "worker" {
+                    candidates.push((leaf.to_owned(), rc));
                 }
             }
         }
@@ -1179,26 +1191,16 @@ pub fn find_inleaf_worker_identity(common: &Path, run: &str) -> io::Result<(Stri
 /// + `fstat` regular-file check. Validates `schema == 1`, `run == expected_run`, and closed `AbortCause`.
 pub fn read_abort_intent(common: &Path, run: &str) -> io::Result<Option<AbortIntent>> {
     let run_fd = open_run_dirfd(common, run)?;
-    let fd = match openat(
-        &run_fd,
-        "abort.intent",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io::Error::from(e)),
+    read_abort_intent_in_dirfd(&run_fd, run)
+}
+
+pub(crate) fn read_abort_intent_in_dirfd(
+    run_fd: &OwnedFd,
+    run: &str,
+) -> io::Result<Option<AbortIntent>> {
+    let Some(bytes) = read_run_sidecar(run_fd, "abort.intent")? else {
+        return Ok(None);
     };
-    let st = fstat(&fd).map_err(io::Error::from)?;
-    if !FileType::from_raw_mode(st.st_mode).is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "abort.intent is not a regular file",
-        ));
-    }
-    let file = File::from(fd);
-    let mut bytes = Vec::new();
-    file.take(MAX_SMALL_FILE_BYTES).read_to_end(&mut bytes)?;
     let intent: AbortIntent = serde_json::from_slice(&bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1212,6 +1214,61 @@ pub fn read_abort_intent(common: &Path, run: &str) -> io::Result<Option<AbortInt
         ));
     }
     Ok(Some(intent))
+}
+
+pub fn valid_aborted_marker(common: &Path, run: &str) -> io::Result<bool> {
+    let run_fd = open_run_dirfd(common, run)?;
+    let Some(bytes) = read_run_sidecar(&run_fd, "aborted.json")? else {
+        return Ok(false);
+    };
+    let marker: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid aborted.json: {e}"),
+        )
+    })?;
+    let kind_matches = matches!(
+        (marker["kind"].as_str(), marker["corrupt"].as_bool()),
+        (Some("corrupt"), Some(true)) | (Some("schema_ahead"), Some(false))
+    );
+    if marker["run"].as_str() != Some(run) || !kind_matches {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "aborted.json schema or run mismatch",
+        ));
+    }
+    Ok(true)
+}
+
+fn read_run_sidecar(run_fd: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let fd = match openat(
+        run_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(io::Error::from(e)),
+    };
+    let st = fstat(&fd).map_err(io::Error::from)?;
+    if !FileType::from_raw_mode(st.st_mode).is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name} is not a regular file"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(MAX_SMALL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SMALL_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name} exceeds the size limit"),
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 /// Atomically publish `<run_dir>/abort.intent` via `commit.gate` flock, dirfd,
@@ -1285,7 +1342,7 @@ pub fn publish_abort_intent_with_opts_status(
     // Pre-check an already-published `abort.intent` BEFORE attempting temp-file creation
     // so retrying `af abort` on an already-accepted abort (e.g. read-only/full fs) still
     // sees the valid intent and resumes cleanup (#129 M5).
-    match read_abort_intent(common, run) {
+    match read_abort_intent_in_dirfd(&run_fd, run) {
         Ok(Some(_)) => {
             if let Some(g) = commit_gate.as_ref() {
                 g.verify_inode()?;
@@ -1353,7 +1410,7 @@ pub fn publish_abort_intent_with_opts_status(
         Ok(()) => {}
         Err(e) if io::Error::from(e).kind() == io::ErrorKind::AlreadyExists => {
             let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
-            match read_abort_intent(common, run) {
+            match read_abort_intent_in_dirfd(&run_fd, run) {
                 Ok(Some(_)) => {}
                 Ok(None) => {
                     return Err(io::Error::new(
@@ -1621,8 +1678,8 @@ pub fn check_intent_under_lock(
     run: &str,
     lock: &RunLock,
 ) -> Result<(), (String, u8)> {
-    let has_intent = dir
-        .has_checked("abort.intent")
+    let has_intent = read_abort_intent(common, run)
+        .map(|intent| intent.is_some())
         .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?;
     if !has_intent {
         return Ok(());
@@ -2873,7 +2930,6 @@ fn execute_gated(
         let leader_c = repo.leader.clone();
         let run_c = req.run.to_owned();
         let leaf_name_c = leaf_name.clone();
-        let sup_stamp = sup_stamp;
         let watch_dir = RunDir::open(&repo.common, req.run).ok();
         Some(std::thread::spawn(move || {
             let (lock, cv) = &*ws;
@@ -2881,7 +2937,7 @@ fn execute_gated(
             while !*stopped {
                 let intent_present = watch_dir
                     .as_ref()
-                    .is_none_or(|d| d.has_checked("abort.intent").unwrap_or(true));
+                    .is_some_and(|watch_dir| matches!(watch_dir.read_abort_intent(), Ok(Some(_))));
                 if wa.load(Ordering::Acquire) && intent_present {
                     it.store(true, Ordering::Release);
                     drop(stopped);
@@ -2900,35 +2956,35 @@ fn execute_gated(
                         break;
                     }
                 }
-                if wa.load(Ordering::Acquire) {
-                    if let Ok(Some(preq)) = read_pause_request(&common_c, &run_c) {
-                        let owner_match = seams::disabled("req_owner_check")
-                            || (preq.supervisor == sup_stamp && preq.leaf == leaf_name_c);
-                        if owner_match {
-                            let live = watch_dir
-                                .as_ref()
-                                .map(|d| {
-                                    let b = d.read_ledger_quiet().unwrap_or_default();
-                                    let rd = af_core::read(&b, &run_c);
-                                    matches!(desired_state_checked(d, &rd), Ok(DesiredState::Live))
-                                })
-                                .unwrap_or(false);
-                            if live {
-                                drop(stopped);
-                                let _ = crate::lifecycle::perform_pause_procedure(
-                                    &leader_c,
-                                    &common_c,
-                                    &run_c,
-                                    "request",
-                                    Instant::now() + Duration::from_secs(10),
-                                );
-                                stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                if *stopped {
-                                    break;
-                                }
-                            } else {
-                                let _ = remove_pause_request(&common_c, &run_c);
+                if wa.load(Ordering::Acquire)
+                    && let Ok(Some(preq)) = read_pause_request(&common_c, &run_c)
+                {
+                    let owner_match = seams::disabled("req_owner_check")
+                        || (preq.supervisor == sup_stamp && preq.leaf == leaf_name_c);
+                    if owner_match {
+                        let live = watch_dir
+                            .as_ref()
+                            .map(|d| {
+                                let b = d.read_ledger_quiet().unwrap_or_default();
+                                let rd = af_core::read(&b, &run_c);
+                                matches!(desired_state_checked(d, &rd), Ok(DesiredState::Live))
+                            })
+                            .unwrap_or(false);
+                        if live {
+                            drop(stopped);
+                            let _ = crate::lifecycle::perform_pause_procedure(
+                                &leader_c,
+                                &common_c,
+                                &run_c,
+                                "request",
+                                Instant::now() + Duration::from_secs(10),
+                            );
+                            stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if *stopped {
+                                break;
                             }
+                        } else {
+                            let _ = remove_pause_request(&common_c, &run_c);
                         }
                     }
                 }
@@ -2971,7 +3027,7 @@ fn execute_gated(
 
             // Fast intent takeover path (§4.5).
             let saw_intent = intent_triggered.load(Ordering::Acquire)
-                || dir.has_checked("abort.intent").unwrap_or(true);
+                || matches!(dir.read_abort_intent(), Ok(Some(_)));
             if saw_intent && !seams::disabled("sup_watch") {
                 let _ = kill_leaf(
                     leaf_ref,
@@ -3021,7 +3077,7 @@ fn execute_gated(
 
             // RE-CHECK `abort.intent` WHILE HOLDING `run.lock` (#108 M10) so intent published
             // right after child exit or during lock wait is never missed!
-            if dir.has_checked("abort.intent").unwrap_or(true) && !seams::disabled("sup_watch") {
+            if matches!(dir.read_abort_intent(), Ok(Some(_))) && !seams::disabled("sup_watch") {
                 drop(cleanup_lock);
                 let _ = kill_leaf(
                     leaf_ref,
@@ -3113,7 +3169,7 @@ fn execute_gated(
             let bytes = dir.read_ledger()?;
             let read = af_core::read(&bytes, req.run);
             let has_aborted_json = dir.has_checked("aborted.json")?;
-            let has_intent_file = dir.has_checked("abort.intent")?;
+            let has_intent_file = dir.read_abort_intent().map(|intent| intent.is_some())?;
             let ended_aborted =
                 has_aborted_json || read.ledger.records.iter().any(|r| r.kind == "run.aborted");
             let ended_done = read.ledger.records.iter().any(|r| r.kind == "run.done");
@@ -3122,10 +3178,6 @@ fn execute_gated(
                 refused_step6.store(true, Ordering::Release);
                 intent_seen_step6.store(true, Ordering::Release);
                 return Err(io::Error::other("run_not_live"));
-            }
-            if matches!(desired_state_checked(dir, &read), Ok(DesiredState::Held)) {
-                held_step6.store(true, Ordering::Release);
-                return Err(io::Error::other("on_hold"));
             }
             if ended_aborted || ended_done || has_intent_file {
                 refused_step6.store(true, Ordering::Release);
@@ -3137,6 +3189,17 @@ fn execute_gated(
             if read.error.is_some() {
                 unknown_step6.store(true, Ordering::Release);
                 return Err(io::Error::other("ledger unreadable or damaged"));
+            }
+            match desired_state_without_abort(dir, &read)? {
+                DesiredState::Live => {}
+                DesiredState::Held => {
+                    held_step6.store(true, Ordering::Release);
+                    return Err(io::Error::other("on_hold"));
+                }
+                _ => {
+                    refused_step6.store(true, Ordering::Release);
+                    return Err(io::Error::other("run_not_live"));
+                }
             }
         }
 
@@ -3461,7 +3524,7 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
             continue;
         };
         let mut pending: Vec<String> = Vec::new();
-        match dir.has_checked("abort.intent") {
+        match dir.read_abort_intent().map(|intent| intent.is_some()) {
             Ok(false) => {
                 if !has_stale_intent_tmp(common, &run_id) {
                     continue;
@@ -3469,9 +3532,7 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
                 pending.push("intent_durability".to_owned());
             }
             Ok(true) => {
-                if read_abort_intent(common, &run_id).is_err()
-                    || has_stale_intent_tmp(common, &run_id)
-                {
+                if has_stale_intent_tmp(common, &run_id) {
                     pending.push("intent_durability".to_owned());
                 }
             }
@@ -4362,8 +4423,8 @@ fn enter_control_scope_locked_for_caller(
             // Wrap EVERY fallible step so `guard.leave_and_cleanup_locked()` ALWAYS runs
             // while caller holds `run.lock` (never letting `Drop` re-lock!, #152 M8).
             let post_setup: Result<(), (String, u8)> = (|| {
-                let has_intent = dir
-                    .has_checked("abort.intent")
+                let has_intent = read_abort_intent(common, run)
+                    .map(|intent| intent.is_some())
                     .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?;
                 let has_marker = dir
                     .has_checked("aborted.json")
@@ -4509,7 +4570,7 @@ pub fn execute_in_run_leaf(
 
     // Step 2: check desired == live && !abort.intent && !aborted.json (only `spawn_gate` skips).
     if !seams::disabled("spawn_gate") {
-        let has_intent = match dir.has_checked("abort.intent") {
+        let has_intent = match dir.read_abort_intent().map(|intent| intent.is_some()) {
             Ok(v) => v,
             Err(e) => return refused_clean(format!("cannot stat abort.intent: {e}"), 1),
         };
@@ -4705,7 +4766,7 @@ pub fn execute_in_run_leaf(
 
         // Step 6: re-check abort.intent & desired == live STILL under run.lock before admit byte.
         if !seams::disabled("gate_recheck") && !seams::disabled("spawn_gate") {
-            let has_intent = dir.has_checked("abort.intent")?;
+            let has_intent = dir.read_abort_intent().map(|intent| intent.is_some())?;
             let has_marker = dir.has_checked("aborted.json")?;
             if has_intent || has_marker {
                 if has_intent {
@@ -4816,7 +4877,7 @@ pub fn execute_in_run_leaf(
                     }
                     // Release condvar lock before filesystem / cgroup I/O.
                     drop(done);
-                    match wdir.has_checked("abort.intent") {
+                    match wdir.read_abort_intent().map(|intent| intent.is_some()) {
                         Ok(true) => {
                             trig.store(true, Ordering::Release);
                             let _ = kill_leaf(
@@ -4830,13 +4891,6 @@ pub fn execute_in_run_leaf(
                         Ok(false) => {}
                         Err(_) => {
                             werr.store(true, Ordering::Release);
-                            let _ = kill_leaf(
-                                &wleaf,
-                                &wcommon,
-                                &wrun,
-                                Instant::now() + Duration::from_millis(600),
-                            );
-                            return;
                         }
                     }
                     done = lock
@@ -4858,7 +4912,7 @@ pub fn execute_in_run_leaf(
             let interrupt_dl = (reason == PostCleanupReason::Interrupted)
                 .then(|| Instant::now() + Duration::from_millis(800));
 
-            let has_intent = match dir.has_checked("abort.intent") {
+            let has_intent = match dir.read_abort_intent().map(|intent| intent.is_some()) {
                 Ok(true) => {
                     intent_triggered_post.store(true, Ordering::Release);
                     true
@@ -4867,7 +4921,7 @@ pub fn execute_in_run_leaf(
                 Err(_) => {
                     // Fail closed with error code 1 (not abort code 2!) if `abort.intent` stat fails (#165 M5).
                     watch_err_post.store(true, Ordering::Release);
-                    true
+                    false
                 }
             };
             if has_intent {
@@ -5497,6 +5551,29 @@ mod tests {
         )
         .unwrap();
         assert!(!ok, "ScopeLookup::Error MUST NOT confirm frozen!");
+    }
+
+    #[test]
+    fn abort_sidecars_reject_oversize_and_wrong_run() {
+        let tmp = std::env::temp_dir().join(format!("af-scope-sidecars-{}", std::process::id()));
+        let run_dir = tmp.join("agent-flow").join("runs").join(SAMPLE_RUN);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let intent = json!({"schema": INTENT_SCHEMA, "run": SAMPLE_RUN, "cause": "hold", "ts": 1});
+        let mut bytes = serde_json::to_vec(&intent).unwrap();
+        bytes.resize(MAX_SMALL_FILE_BYTES as usize + 1, b' ');
+        fs::write(run_dir.join("abort.intent"), bytes).unwrap();
+        assert!(read_abort_intent(&tmp, SAMPLE_RUN).is_err());
+
+        let path = run_dir.join("aborted.json");
+        let marker = json!({"run": "other", "kind": "corrupt", "corrupt": true});
+        fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).is_err());
+        let marker = json!({"run": SAMPLE_RUN, "kind": "corrupt", "corrupt": true});
+        fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).unwrap());
+
+        fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

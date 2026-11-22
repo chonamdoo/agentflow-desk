@@ -866,6 +866,7 @@ fn run(command: &Command) -> Outcome {
             | Command::Managed(_)
             | Command::VerifyDone(_)
             | Command::Gc(true)
+            | Command::Hold(_)
             | Command::Stack(_)
             | Command::Skill(_)
             | Command::Publish(_)
@@ -908,9 +909,9 @@ fn run(command: &Command) -> Outcome {
                 )
             }
         }
-        Command::Pause(opts) => lifecycle::pause_cmd(&opts),
-        Command::Resume(opts) => lifecycle::resume_cmd(&opts),
-        Command::Hold(opts) => hold::run(&opts),
+        Command::Pause(opts) => lifecycle::pause_cmd(opts),
+        Command::Resume(opts) => lifecycle::resume_cmd(opts),
+        Command::Hold(opts) => hold::run(opts),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),

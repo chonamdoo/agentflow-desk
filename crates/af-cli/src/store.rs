@@ -1152,6 +1152,10 @@ impl RunDir {
         }
     }
 
+    pub fn read_abort_intent(&self) -> io::Result<Option<crate::scope::AbortIntent>> {
+        crate::scope::read_abort_intent_in_dirfd(&self.dir, &self.run)
+    }
+
     /// Write a sidecar next to the ledger (never the ledger itself: INV-6).
     pub fn write_sidecar(&self, lock: &RunLock, name: &str, bytes: &[u8]) -> io::Result<()> {
         assert!(name != LEDGER && name != LOCK && name != LOCK_ANCHOR && name != COMMIT_GATE);
@@ -1213,7 +1217,7 @@ impl RunDir {
             } else {
                 self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?
             };
-            if self.has_checked("abort.intent")? {
+            if self.read_abort_intent()?.is_some() {
                 return Err(AppendError::AbortedIntent);
             }
             crate::seams::fault("append.checked")
@@ -1264,7 +1268,7 @@ impl RunDir {
         }
         let _commit_gate = if kinds.iter().any(|k| k != "run.aborted") {
             let gate = self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?;
-            if self.has_checked("abort.intent")? {
+            if self.read_abort_intent()?.is_some() {
                 return Err(AppendError::AbortedIntent);
             }
             crate::seams::fault("append.checked")

@@ -496,8 +496,9 @@ impl crate::interp::Ledger for Writer<'_> {
             })?;
         if self
             .dir
-            .has_checked("abort.intent")
+            .read_abort_intent()
             .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?
+            .is_some()
         {
             drop(gate);
             crate::scope::check_intent_under_lock(
@@ -528,8 +529,9 @@ impl crate::interp::Ledger for Writer<'_> {
             })?;
         if self
             .dir
-            .has_checked("abort.intent")
+            .read_abort_intent()
             .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?
+            .is_some()
         {
             drop(gate);
             return Ok(false);
@@ -3414,7 +3416,7 @@ fn close_start_journal(
     Ok(Some(body))
 }
 
-fn recovery_list(common: &Path, run: &str, dl: std::time::Instant) -> Vec<&'static str> {
+pub(crate) fn recovery_list(common: &Path, run: &str, dl: std::time::Instant) -> Vec<&'static str> {
     let run_dir = common.join("agent-flow").join("runs").join(run);
     let mut r = Vec::new();
     if crate::control::run_guard_is_valid(&run_dir) {
@@ -5252,7 +5254,7 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         .map_err(|e| (format!("cannot inspect control ledger: {e}"), 1))?;
     if active_hold.is_some() || desired == scope::DesiredState::Held {
         drop(lock);
-        return Err((format!("on_hold: repository is on hold"), 2));
+        return Err(("on_hold: repository is on hold".to_owned(), 2));
     }
     if desired != scope::DesiredState::Paused {
         drop(lock);
@@ -5260,12 +5262,11 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     }
 
     let scope_lookup = scope::lookup_run_scope(&w.common, &run);
-    let mut has_members_or_frozen = false;
-    if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
-        if !matches!(sc.populated(), Ok(false)) || !matches!(sc.frozen(), Ok(false)) {
-            has_members_or_frozen = true;
-        }
-    }
+    let has_members_or_frozen = matches!(
+        &scope_lookup,
+        RunScopeLookup::Active { scope: sc, .. }
+            if !matches!(sc.populated(), Ok(false)) || !matches!(sc.frozen(), Ok(false))
+    );
 
     if has_members_or_frozen {
         drop(lock);
@@ -5299,21 +5300,21 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
             .map_err(|e| (format!("cannot inspect control ledger: {e}"), 1))?;
         if active_hold_recheck.is_some() || desired_recheck == scope::DesiredState::Held {
             drop(lock);
-            return Err((format!("on_hold: repository is on hold"), 2));
+            return Err(("on_hold: repository is on hold".to_owned(), 2));
         }
         if desired_recheck != scope::DesiredState::Paused {
             drop(lock);
             return Err((format!("conflict_state: run {run} is not paused"), 2));
         }
         let sl2 = scope::lookup_run_scope(&w.common, &run);
-        if let RunScopeLookup::Active { scope: sc, .. } = &sl2 {
-            if !matches!(sc.populated(), Ok(false)) || !matches!(sc.frozen(), Ok(false)) {
-                drop(lock);
-                return Err((
-                    format!("members_present: run {run} scope still has members or is frozen"),
-                    4,
-                ));
-            }
+        if let RunScopeLookup::Active { scope: sc, .. } = &sl2
+            && (!matches!(sc.populated(), Ok(false)) || !matches!(sc.frozen(), Ok(false)))
+        {
+            drop(lock);
+            return Err((
+                format!("members_present: run {run} scope still has members or is frozen"),
+                4,
+            ));
         }
     }
 

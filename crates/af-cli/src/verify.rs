@@ -1124,9 +1124,14 @@ impl Sandbox<'_> {
         if crate::seams::disabled("spawn_gate") {
             return true;
         }
-        if self.dir.has_checked("abort.intent").unwrap_or(false)
-            || self.dir.has_checked("aborted.json").unwrap_or(false)
-        {
+        let intent = match self.dir.read_abort_intent() {
+            Ok(intent) => intent,
+            Err(e) => {
+                *self.refused.borrow_mut() = Some((format!("cannot read abort.intent: {e}"), 1));
+                return false;
+            }
+        };
+        if intent.is_some() || self.dir.has_checked("aborted.json").unwrap_or(false) {
             *self.refused.borrow_mut() = Some((
                 format!("run_not_live: run {} has pending abort intent", self.run),
                 2,

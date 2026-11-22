@@ -2640,7 +2640,10 @@ pub(crate) fn abort_stop_until(run: &str, deadline: std::time::Instant) {
     if records.iter().any(|r| r.kind == "run.done") {
         return;
     }
-    let has_intent = cx.dir.has_checked("abort.intent").unwrap_or(true);
+    let Ok(intent) = cx.dir.read_abort_intent() else {
+        return;
+    };
+    let has_intent = intent.is_some();
     let lock_wait = deadline
         .saturating_duration_since(std::time::Instant::now())
         .min(Duration::from_secs(5));
