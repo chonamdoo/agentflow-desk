@@ -989,19 +989,24 @@ pub fn doctor_all() -> Outcome {
 
     let mut projects_json = Vec::new();
     for proj in projects.values() {
-        let mut pending = Vec::new();
-        let (pinned_str, mismatch) = match af_git::common_dir(&proj.path) {
+        let (pending, pinned_str, mismatch) = match af_git::common_dir(&proj.path) {
             Ok(common) => {
                 let leader =
                     af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
-                let items = crate::board::pending_run_cleanups_ro(&leader, &common);
-                for item in items {
-                    if let Some(run) = item.get("run").and_then(Value::as_str) {
-                        pending.push(run.to_owned());
+                let mut p_entries = Vec::new();
+                match crate::control::pending_request_cleanups(&common) {
+                    Ok(items) => p_entries.extend(items),
+                    Err(e) => {
+                        let msg =
+                            format!("repository control ledger is corrupt or unreadable: {e}");
+                        p_entries.push(json!({"pending": ["control_ledger"], "error": msg}));
                     }
                 }
+                p_entries.extend(crate::board::pending_run_cleanups_ro(&leader, &common));
+                p_entries.extend(crate::scope::pending_cleanup_entries(&leader, &common));
+
                 let pj = crate::registry::read_project_json(&common).ok().flatten();
-                if let Some(ref p) = pj {
+                let pin_info = if let Some(ref p) = pj {
                     let active_canon = fs::canonicalize(&sr).unwrap_or(sr.clone());
                     let pinned_canon =
                         fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
@@ -1011,9 +1016,17 @@ pub fn doctor_all() -> Outcome {
                     )
                 } else {
                     (None, false)
-                }
+                };
+                (p_entries, pin_info.0, pin_info.1)
             }
-            Err(_) => (None, false),
+            Err(e) => (
+                vec![json!({
+                    "pending": ["git_common_dir"],
+                    "error": format!("cannot read git common dir: {e}"),
+                })],
+                None,
+                false,
+            ),
         };
         projects_json.push(json!({
             "id": proj.id,

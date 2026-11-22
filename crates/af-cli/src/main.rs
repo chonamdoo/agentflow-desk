@@ -595,10 +595,12 @@ fn exec_fd(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Err
         }
         Err(e) => return e.into(),
     };
-    std::process::Command::new(path)
-        .arg0(argv0)
-        .args(args)
-        .exec()
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg0(argv0).args(args);
+    if let Some(pinned) = af_install::state_root::pinned_state_root() {
+        cmd.env("AGENT_FLOW_STATE_ROOT", pinned);
+    }
+    cmd.exec()
 }
 
 /// A command's outcome: stdout text and exit code, or an error for stderr.
@@ -1031,6 +1033,19 @@ pub(crate) fn flag_takes_val(flag: &str) -> bool {
             | "--message"
             | "--tag"
             | "--model"
+            | "--transcript"
+            | "--path"
+            | "--status-file"
+            | "--status-fd"
+            | "--toolchain"
+            | "--after-seq"
+            | "--attempt"
+            | "--stdio"
+            | "--af"
+            | "--key"
+            | "--cert"
+            | "--skill"
+            | "--stack"
     )
 }
 
@@ -1093,6 +1108,10 @@ fn main() -> ExitCode {
         }
     }
 
+    if args.iter().any(|a| a == "--all") && project_target.is_some() {
+        return write_all("", "af: --project and --all cannot be used together\n", 2);
+    }
+
     if let Some(ref target_str) = project_target {
         let target = match registry::resolve_project_target(target_str) {
             Ok(p) => p,
@@ -1108,10 +1127,12 @@ fn main() -> ExitCode {
     }
 
     let verb = args.first().map(String::as_str).unwrap_or("");
+    let is_all = args.iter().any(|a| a == "--all");
     if verb != "project"
         && verb != "state-root"
         && verb != "install"
         && verb != "uninstall"
+        && !is_all
         && !is_help_request(&args)
         && let Ok(cwd) = std::env::current_dir()
         && let Ok(common) = af_git::common_dir(&cwd)

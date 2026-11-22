@@ -961,17 +961,26 @@ pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
             Ok(common) => {
                 let leader =
                     af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
-                if let Ok(inner_board) = build_board_for_repo(&common, &leader, None) {
-                    projects_json.push(json!({
-                        "id": proj.id,
-                        "path": proj.path.display().to_string(),
-                        "kit": {
-                            "version": crate::VERSION,
-                            "capabilities": ["afdesk/1"],
-                            "differs_from_machine": false,
-                        },
-                        "board": inner_board,
-                    }));
+                match build_board_for_repo(&common, &leader, None) {
+                    Ok(inner_board) => {
+                        projects_json.push(json!({
+                            "id": proj.id,
+                            "path": proj.path.display().to_string(),
+                            "kit": {
+                                "version": crate::VERSION,
+                                "capabilities": ["afdesk/1"],
+                                "differs_from_machine": false,
+                            },
+                            "board": inner_board,
+                        }));
+                    }
+                    Err(e) => {
+                        projects_json.push(json!({
+                            "id": proj.id,
+                            "path": proj.path.display().to_string(),
+                            "error": format!("{}: {}", e.1, e.0),
+                        }));
+                    }
                 }
             }
             Err(e) => {
@@ -1091,6 +1100,18 @@ pub fn build_board_for_repo(
                     })
                 })
                 .collect();
+            let run_host = analysis
+                .origin
+                .as_ref()
+                .and_then(|orig| ctl_state.host_claims_by_origin.get(orig).cloned())
+                .or_else(|| {
+                    analysis.request_id.as_ref().and_then(|req_id| {
+                        ctl_state
+                            .requests_by_id
+                            .get(req_id)
+                            .and_then(|r| r.host.clone())
+                    })
+                });
             runs_json.push(json!({
                 "run": run_id,
                 "desired": analysis.desired,
@@ -1099,6 +1120,7 @@ pub fn build_board_for_repo(
                 "request_id": analysis.request_id,
                 "attempt": analysis.attempt,
                 "waiting_on": analysis.waiting_on,
+                "host": run_host,
                 "scope": {
                     "frozen": scope_view.frozen,
                     "leaves": leaves_json,
@@ -1182,7 +1204,10 @@ pub fn build_board_for_repo(
         cards_by_origin.insert(
             req.origin.clone(),
             json!({
+                "key": req.origin,
                 "origin": req.origin,
+                "title": req.title,
+                "provider": req.provider,
                 "request_id": req.request_id,
                 "run": if has_genesis { Some(&req.run) } else { None },
                 "card_state": cs,
@@ -1194,6 +1219,7 @@ pub fn build_board_for_repo(
     let prs = build_prs_view(&ctl_state);
     let scope_top = template_scope_ro();
     let self_info = control::self_info_json();
+    let hold_val = Value::Null;
 
     let repo_id = crate::registry::project_id(common).unwrap_or_default();
     let abs_repo = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
@@ -1221,6 +1247,9 @@ pub fn build_board_for_repo(
         "cards": cards,
         "prs": prs,
         "scope": scope_top,
+        "control": {
+            "hold": hold_val,
+        },
         "project": proj_val,
         "self": self_info,
     });

@@ -123,12 +123,20 @@ fn write_atomic(dir_fd: &OwnedFd, filename: &str, bytes: &[u8]) -> io::Result<()
     write_res
 }
 
-pub fn read_global_control(
+pub struct GlobalLedgerValidation {
+    pub projects: BTreeMap<String, RegisteredProject>,
+    pub last_seq: u64,
+    pub last_hash: String,
+}
+
+pub fn read_global_control_validated(
     state_root: &Path,
-) -> Result<Option<BTreeMap<String, RegisteredProject>>, (String, u8)> {
+) -> Result<Option<GlobalLedgerValidation>, (String, u8)> {
     let path = state_root.join(GLOBAL_CONTROL_LEDGER);
-    if !path.exists() {
-        return Ok(None);
+    match fs::metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err((format!("global control ledger metadata: {e}"), 1)),
     }
     let bytes = fs::read(&path).map_err(|e| (format!("global control ledger: {e}"), 1))?;
     if bytes.is_empty() {
@@ -146,6 +154,8 @@ pub fn read_global_control(
     let mut expected_prev =
         "0000000000000000000000000000000000000000000000000000000000000000".to_owned();
     let mut projects: BTreeMap<String, RegisteredProject> = BTreeMap::new();
+    let mut last_seq = 0;
+    let mut last_hash = String::new();
 
     for (idx, raw_line) in body.split('\n').enumerate() {
         let lineno = idx + 1;
@@ -214,6 +224,8 @@ pub fn read_global_control(
             ));
         }
         expected_prev = hash.to_owned();
+        last_seq = seq;
+        last_hash = hash.to_owned();
 
         let rec_type = obj.get("type").and_then(Value::as_str).ok_or_else(|| {
             (
@@ -221,12 +233,22 @@ pub fn read_global_control(
                 1,
             )
         })?;
-        let payload = obj.get("payload").ok_or_else(|| {
-            (
-                format!("global control ledger line {lineno}: missing payload"),
+        let payload = obj
+            .get("payload")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                (
+                    format!("global control ledger line {lineno}: missing or invalid payload"),
+                    1,
+                )
+            })?;
+
+        if lineno == 1 && rec_type != "control.created" {
+            return Err((
+                format!("global control ledger line 1: first record must be control.created"),
                 1,
-            )
-        })?;
+            ));
+        }
 
         match rec_type {
             "control.created" => {
@@ -264,6 +286,12 @@ pub fn read_global_control(
                         1,
                     )
                 })?;
+                let _by = payload.get("by").and_then(Value::as_str).ok_or_else(|| {
+                    (
+                        format!("global control ledger line {lineno}: project.added missing by"),
+                        1,
+                    )
+                })?;
                 projects.insert(
                     id.to_owned(),
                     RegisteredProject {
@@ -279,12 +307,44 @@ pub fn read_global_control(
                         1,
                     )
                 })?;
+                let _path_str = payload.get("path").and_then(Value::as_str).ok_or_else(|| {
+                    (
+                        format!(
+                            "global control ledger line {lineno}: project.removed missing path"
+                        ),
+                        1,
+                    )
+                })?;
+                let _by = payload.get("by").and_then(Value::as_str).ok_or_else(|| {
+                    (
+                        format!("global control ledger line {lineno}: project.removed missing by"),
+                        1,
+                    )
+                })?;
                 projects.remove(id);
             }
-            _ => {}
+            "hold.set" | "hold.cleared" | "hold.drained" | "project.config" => {}
+            _ => {
+                return Err((
+                    format!(
+                        "global control ledger line {lineno}: unsupported record type {rec_type:?}"
+                    ),
+                    1,
+                ));
+            }
         }
     }
-    Ok(Some(projects))
+    Ok(Some(GlobalLedgerValidation {
+        projects,
+        last_seq,
+        last_hash,
+    }))
+}
+
+pub fn read_global_control(
+    state_root: &Path,
+) -> Result<Option<BTreeMap<String, RegisteredProject>>, (String, u8)> {
+    Ok(read_global_control_validated(state_root)?.map(|v| v.projects))
 }
 
 pub fn active_projects(
@@ -297,45 +357,39 @@ fn append_global_record(state_root: &Path, kind: &str, payload: Value) -> Result
     let dir_fd = open_dir_fd(state_root, true).map_err(|e| (format!("state root dir: {e}"), 1))?;
     let path = state_root.join(GLOBAL_CONTROL_LEDGER);
     let mut out = Vec::new();
-    let (next_seq, prev_hash) = if path.exists() {
-        let existing = fs::read(&path).map_err(|e| (format!("global control ledger: {e}"), 1))?;
-        out.extend_from_slice(&existing);
-        if !out.is_empty() && !out.ends_with(b"\n") {
-            out.push(b'\n');
+    let validated = read_global_control_validated(state_root)?;
+    let (next_seq, prev_hash) = match validated {
+        Some(v) => {
+            let existing =
+                fs::read(&path).map_err(|e| (format!("global control ledger: {e}"), 1))?;
+            out.extend_from_slice(&existing);
+            (v.last_seq + 1, v.last_hash)
         }
-        let lines: Vec<&[u8]> = existing
-            .split(|&b| b == b'\n')
-            .filter(|l| !l.is_empty())
-            .collect();
-        let last_val: Value = lines
-            .last()
-            .and_then(|l| serde_json::from_slice(l).ok())
-            .unwrap_or(Value::Null);
-        let seq = last_val.get("seq").and_then(Value::as_u64).unwrap_or(0) + 1;
-        let h = last_val
-            .get("hash")
-            .and_then(Value::as_str)
-            .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000")
-            .to_owned();
-        (seq, h)
-    } else {
-        let ts = crate::now_rfc3339();
-        let mut obj = serde_json::Map::new();
-        obj.insert("seq".into(), json!(1));
-        obj.insert("ts".into(), json!(ts));
-        obj.insert("type".into(), json!("control.created"));
-        obj.insert(
-            "prev_hash".into(),
-            json!("0000000000000000000000000000000000000000000000000000000000000000"),
-        );
-        obj.insert("payload".into(), json!({"schema": 1, "scope": "global"}));
-        let hash =
-            af_core::ledger::sha256_hex(&af_core::ledger::canonical(&Value::Object(obj.clone())));
-        obj.insert("hash".into(), json!(hash));
-        let mut genesis_line = af_core::ledger::canonical(&Value::Object(obj));
-        genesis_line.push(b'\n');
-        out.extend_from_slice(&genesis_line);
-        (2, hash)
+        None => {
+            let ts = crate::now_rfc3339();
+            let mut obj = serde_json::Map::new();
+            obj.insert("seq".into(), json!(1));
+            obj.insert("ts".into(), json!(ts));
+            obj.insert("type".into(), json!("control.created"));
+            obj.insert(
+                "prev_hash".into(),
+                json!("0000000000000000000000000000000000000000000000000000000000000000"),
+            );
+            obj.insert(
+                "payload".into(),
+                json!({
+                    "schema": 1,
+                    "scope": "global",
+                }),
+            );
+            let unsealed = Value::Object(obj.clone());
+            let hash = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&unsealed));
+            obj.insert("hash".into(), json!(hash));
+            let mut genesis_line = af_core::ledger::canonical(&Value::Object(obj));
+            genesis_line.push(b'\n');
+            out.extend_from_slice(&genesis_line);
+            (2, hash)
+        }
     };
 
     let ts = crate::now_rfc3339();
@@ -345,8 +399,8 @@ fn append_global_record(state_root: &Path, kind: &str, payload: Value) -> Result
     obj.insert("type".into(), json!(kind));
     obj.insert("prev_hash".into(), json!(prev_hash));
     obj.insert("payload".into(), payload);
-    let hash =
-        af_core::ledger::sha256_hex(&af_core::ledger::canonical(&Value::Object(obj.clone())));
+    let unsealed = Value::Object(obj.clone());
+    let hash = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&unsealed));
     obj.insert("hash".into(), json!(hash));
     let mut rec_line = af_core::ledger::canonical(&Value::Object(obj));
     rec_line.push(b'\n');
@@ -379,28 +433,81 @@ pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
     let sr =
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
 
-    if let Ok(Some(existing_pj)) = read_project_json(&common) {
-        let existing_canon =
-            fs::canonicalize(&existing_pj.state_root).unwrap_or(existing_pj.state_root.clone());
+    let ctl_lock_path = control::control_lock_path(&common);
+    let repo_lock = match control::TimedLock::acquire(
+        &ctl_lock_path,
+        "project-add",
+        std::time::Duration::from_secs(control::DEFAULT_LOCK_SECS),
+        control::HolderKillPolicy::AfterOwnerAge,
+    ) {
+        Ok(l) => l,
+        Err(e) => return Err((format!("cannot acquire repository control.lock: {e}"), 3)),
+    };
+
+    let existing_pj = read_project_json(&common)?;
+    let old_sr_opt = existing_pj.as_ref().map(|p| p.state_root.clone());
+    let mut old_sr_different = false;
+    if let Some(ref old_sr) = old_sr_opt {
+        let existing_canon = fs::canonicalize(old_sr).unwrap_or(old_sr.clone());
         let active_canon = fs::canonicalize(&sr).unwrap_or(sr.clone());
-        if existing_canon != active_canon && !rebind {
-            return Err((
-                format!(
-                    "state_root_mismatch: project is already pinned to state root ({}) — run `af project add --rebind` to update",
-                    existing_pj.state_root.display()
-                ),
-                78,
-            ));
+        if existing_canon != active_canon {
+            if !rebind {
+                drop(repo_lock);
+                return Err((
+                    format!(
+                        "state_root_mismatch: project is already pinned to state root ({}) — run `af project add --rebind` to update",
+                        old_sr.display()
+                    ),
+                    78,
+                ));
+            }
+            old_sr_different = true;
         }
     }
 
-    let lock = acquire_global_lock(&sr)?;
+    let (_lock_a, _lock_b) = if let Some(old_sr) = old_sr_opt.as_ref().filter(|_| old_sr_different)
+    {
+        if old_sr < &sr {
+            let l1 = acquire_global_lock(old_sr)?;
+            let l2 = acquire_global_lock(&sr)?;
+            (Some(l1), Some(l2))
+        } else {
+            let l1 = acquire_global_lock(&sr)?;
+            let l2 = acquire_global_lock(old_sr)?;
+            (Some(l1), Some(l2))
+        }
+    } else {
+        let l = acquire_global_lock(&sr)?;
+        (Some(l), None)
+    };
+
+    if old_sr_different {
+        if let Some(old_sr) = old_sr_opt.as_ref() {
+            if let Ok(old_projects) = active_projects(old_sr) {
+                if old_projects.contains_key(&id) {
+                    append_global_record(
+                        old_sr,
+                        "project.removed",
+                        json!({
+                            "id": id,
+                            "path": abs_repo.display().to_string(),
+                            "by": "human",
+                        }),
+                    )?;
+                }
+            }
+        }
+    }
+
     let projects = active_projects(&sr)?;
 
     if let Some(existing) = projects.get(&id) {
         if existing.path == abs_repo {
-            let _ = write_project_json(&common, &id, &sr);
-            drop(lock);
+            write_project_json(&common, &id, &sr)
+                .map_err(|e| (format!("write project.json: {e}"), 1))?;
+            drop(_lock_a);
+            drop(_lock_b);
+            drop(repo_lock);
             let resp = json!({
                 "project": {
                     "id": id,
@@ -415,7 +522,9 @@ pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
             });
             return Ok((crate::line(&resp), 0));
         } else if !rebind {
-            drop(lock);
+            drop(_lock_a);
+            drop(_lock_b);
+            drop(repo_lock);
             return Err((
                 format!(
                     "project_moved: project {} was registered at {} — run `af project add --rebind` to update",
@@ -437,7 +546,9 @@ pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
         }),
     )?;
     write_project_json(&common, &id, &sr).map_err(|e| (format!("write project.json: {e}"), 1))?;
-    drop(lock);
+    drop(_lock_a);
+    drop(_lock_b);
+    drop(repo_lock);
 
     let resp = json!({
         "project": {
@@ -467,6 +578,25 @@ pub fn auto_register(common: &Path) -> io::Result<()> {
     };
     let repo_root = af_install::target::leader_of(common).unwrap_or_else(|| common.to_path_buf());
     let abs_repo = fs::canonicalize(&repo_root).unwrap_or(repo_root);
+
+    let ctl_lock_path = control::control_lock_path(common);
+    let Ok(_repo_lock) = control::TimedLock::acquire(
+        &ctl_lock_path,
+        "auto-register",
+        std::time::Duration::from_secs(control::DEFAULT_LOCK_SECS),
+        control::HolderKillPolicy::AfterOwnerAge,
+    ) else {
+        return Ok(());
+    };
+
+    if let Ok(Some(existing_pj)) = read_project_json(common) {
+        let existing_canon =
+            fs::canonicalize(&existing_pj.state_root).unwrap_or(existing_pj.state_root);
+        let active_canon = fs::canonicalize(&sr).unwrap_or_else(|_| sr.clone());
+        if existing_canon != active_canon {
+            return Ok(());
+        }
+    }
 
     let Ok(lock) = acquire_global_lock(&sr) else {
         eprintln!("af: warning: cannot record project registration in global control ledger");
@@ -500,31 +630,51 @@ pub fn auto_register(common: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn check_repo_busy(common: &Path) -> bool {
+fn check_repo_busy(common: &Path) -> Result<bool, (String, u8)> {
     let runs_dir = common.join("agent-flow").join("runs");
     if let Ok(entries) = fs::read_dir(&runs_dir) {
         for entry in entries.flatten() {
             if entry.path().is_dir() {
                 let run_id = entry.file_name().to_string_lossy().into_owned();
+                match control::run_ledger_state(common, &run_id) {
+                    control::LedgerState::Corrupt(why) => {
+                        return Err((format!("run {run_id} ledger corrupt: {why}"), 1));
+                    }
+                    control::LedgerState::Valid(_, _) | control::LedgerState::Absent => {}
+                }
                 let desired = control::run_desired(common, &run_id);
                 if desired != "aborted" && desired != "done" {
-                    return true;
+                    return Ok(true);
                 }
             }
         }
     }
-    if let Ok(Some(ctl)) = control::read(common) {
-        for req_id in &ctl.request_order {
-            if let Some(req) = ctl.requests_by_id.get(req_id) {
-                let has_genesis = control::ledger_exists(common, &req.run);
-                let cancelled = ctl.cancelled_by_id.contains_key(req_id);
-                if !has_genesis && !cancelled {
-                    return true;
+    match control::read(common) {
+        Ok(Some(ctl)) => {
+            for req_id in &ctl.request_order {
+                if let Some(req) = ctl.requests_by_id.get(req_id) {
+                    match control::run_ledger_state(common, &req.run) {
+                        control::LedgerState::Corrupt(why) => {
+                            return Err((
+                                format!("request {} run {} ledger corrupt: {why}", req_id, req.run),
+                                1,
+                            ));
+                        }
+                        control::LedgerState::Valid(_, _) => {}
+                        control::LedgerState::Absent => {
+                            let cancelled = ctl.cancelled_by_id.contains_key(req_id);
+                            if !cancelled {
+                                return Ok(true);
+                            }
+                        }
+                    }
                 }
             }
         }
+        Ok(None) => {}
+        Err(e) => return Err((format!("control.jsonl corrupt or unreadable: {e}"), 1)),
     }
-    false
+    Ok(false)
 }
 
 pub fn project_remove(target: &str) -> Outcome {
@@ -564,7 +714,7 @@ pub fn project_remove(target: &str) -> Outcome {
         }
     };
 
-    if check_repo_busy(&common) {
+    if check_repo_busy(&common)? {
         drop(ctl_lock);
         drop(lock);
         return Err((
@@ -585,7 +735,13 @@ pub fn project_remove(target: &str) -> Outcome {
             "by": "human",
         }),
     )?;
-    let _ = remove_project_json(&common);
+    if let Ok(Some(pj)) = read_project_json(&common) {
+        let pj_canon = fs::canonicalize(&pj.state_root).unwrap_or(pj.state_root.clone());
+        let sr_canon = fs::canonicalize(&sr).unwrap_or(sr.clone());
+        if pj_canon == sr_canon {
+            remove_project_json(&common).map_err(|e| (format!("remove project.json: {e}"), 1))?;
+        }
+    }
     drop(ctl_lock);
     drop(lock);
 
@@ -651,7 +807,7 @@ pub fn check_state_root_pin(
     let is_cancel_task = verb == "cancel" && args.iter().any(|a| a == "--task");
     let is_allowed = matches!(
         verb,
-        "abort" | "reconcile" | "pause" | "hold" | "status" | "doctor"
+        "abort" | "reconcile" | "pause" | "hold" | "status" | "doctor" | "scope" | "work"
     ) || is_cancel_task;
 
     if is_allowed {
@@ -674,11 +830,18 @@ pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
         return Err(("missing or empty project target".to_string(), 2));
     }
     let p = Path::new(trimmed);
-    if p.exists() {
-        let dir = if p.is_dir() {
-            p.to_path_buf()
+    let abs_p = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| (format!("current dir: {e}"), 2))?
+            .join(p)
+    };
+    if abs_p.exists() {
+        let dir = if abs_p.is_dir() {
+            abs_p.clone()
         } else {
-            p.parent().unwrap_or(p).to_path_buf()
+            abs_p.parent().unwrap_or(&abs_p).to_path_buf()
         };
         if let Ok(common) = af_git::common_dir(&dir) {
             if let Some(leader) = af_install::target::leader_of(&common) {
@@ -686,7 +849,7 @@ pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
             }
             return Ok(common);
         }
-        return fs::canonicalize(&dir).map_err(|e| (format!("project path {trimmed}: {e}"), 2));
+        return Err((format!("project path {trimmed:?}: not a git repository"), 2));
     }
     let env = af_install::state_root::Env::from_process();
     let Ok(sr) = af_install::state_root::state_root(&env) else {
@@ -701,7 +864,7 @@ pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
     }
     let matches: Vec<&RegisteredProject> = projects
         .values()
-        .filter(|proj| proj.path == p || proj.id.starts_with(trimmed))
+        .filter(|proj| proj.path == p || proj.path == abs_p || proj.id.starts_with(trimmed))
         .collect();
     if matches.len() == 1 {
         return Ok(matches[0].path.clone());

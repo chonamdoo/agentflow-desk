@@ -11,6 +11,7 @@
 //! `--timeout`; the run's end ends the watch (rc 0).
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -190,47 +191,98 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
     let mut emitted: u64 = 0;
     let mut seen_records: std::collections::BTreeMap<(String, String), u64> =
         std::collections::BTreeMap::new();
-    let mut known_projects = crate::registry::active_projects(&sr)?;
+    let mut known_projects: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    let mut global_ctl_last_seq: u64 = 0;
+
+    let global_ctl_path = sr.join(crate::registry::GLOBAL_CONTROL_LEDGER);
+    if let Ok(bytes) = std::fs::read(&global_ctl_path) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            for line in text.split('\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                    let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                    if seq > global_ctl_last_seq {
+                        global_ctl_last_seq = seq;
+                    }
+                    if let Some(t) = val.get("type").and_then(Value::as_str) {
+                        if t == "project.added" {
+                            if let Some(id) = val["payload"]["id"].as_str() {
+                                if let Some(p) = val["payload"]["path"].as_str() {
+                                    known_projects.insert(id.to_string(), PathBuf::from(p));
+                                }
+                            }
+                        } else if t == "project.removed" {
+                            if let Some(id) = val["payload"]["id"].as_str() {
+                                known_projects.remove(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     loop {
-        if let Ok(current_projects) = crate::registry::active_projects(&sr) {
-            for (id, proj) in &current_projects {
-                if !known_projects.contains_key(id) {
-                    let evt = json!({
-                        "project": id,
-                        "event": "project.added",
-                        "path": proj.path.display().to_string(),
-                    });
-                    emit(&evt)?;
-                    emitted += 1;
-                    if emitted >= opts.max_events {
-                        return Err((format!("status --watch: max events reached"), 1));
+        if let Ok(bytes) = std::fs::read(&global_ctl_path) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                for line in text.split('\n') {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(line) {
+                        let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                        if seq > global_ctl_last_seq {
+                            global_ctl_last_seq = seq;
+                            if let Some(t) = val.get("type").and_then(Value::as_str) {
+                                if t == "project.added" {
+                                    if let Some(id) = val["payload"]["id"].as_str() {
+                                        let p = val["payload"]["path"].as_str().unwrap_or("");
+                                        known_projects.insert(id.to_string(), PathBuf::from(p));
+                                        let evt = json!({
+                                            "project": id,
+                                            "event": "project.added",
+                                            "path": p,
+                                        });
+                                        emit(&evt)?;
+                                        emitted += 1;
+                                        if emitted >= opts.max_events {
+                                            return Err((
+                                                format!("status --watch: max events reached"),
+                                                1,
+                                            ));
+                                        }
+                                    }
+                                } else if t == "project.removed" {
+                                    if let Some(id) = val["payload"]["id"].as_str() {
+                                        let p = val["payload"]["path"].as_str().unwrap_or("");
+                                        known_projects.remove(id);
+                                        let evt = json!({
+                                            "project": id,
+                                            "event": "project.removed",
+                                            "path": p,
+                                        });
+                                        emit(&evt)?;
+                                        emitted += 1;
+                                        if emitted >= opts.max_events {
+                                            return Err((
+                                                format!("status --watch: max events reached"),
+                                                1,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            for (id, proj) in &known_projects {
-                if !current_projects.contains_key(id) {
-                    let evt = json!({
-                        "project": id,
-                        "event": "project.removed",
-                        "path": proj.path.display().to_string(),
-                    });
-                    emit(&evt)?;
-                    emitted += 1;
-                    if emitted >= opts.max_events {
-                        return Err((format!("status --watch: max events reached"), 1));
-                    }
-                }
-            }
-            if current_projects.len() != known_projects.len()
-                || current_projects.keys().ne(known_projects.keys())
-            {
-                known_projects = current_projects;
             }
         }
 
-        for (proj_id, proj) in &known_projects {
-            if let Ok(common) = af_git::common_dir(&proj.path) {
+        for (proj_id, proj_path) in &known_projects {
+            if let Ok(common) = af_git::common_dir(proj_path) {
                 let runs_dir = common.join("agent-flow").join("runs");
                 if let Ok(entries) = std::fs::read_dir(&runs_dir) {
                     for entry in entries.flatten() {
@@ -241,7 +293,8 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
                         {
                             let read = af_core::read(&bytes, &name);
                             let key = (proj_id.clone(), name.clone());
-                            let last_seq = seen_records.get(&key).copied().unwrap_or(0);
+                            let last_seq =
+                                seen_records.get(&key).copied().unwrap_or(opts.after_seq);
                             let records = read.ledger.records;
                             let tail_seq = records.last().map_or(0, |r| r.seq);
                             if tail_seq > last_seq {

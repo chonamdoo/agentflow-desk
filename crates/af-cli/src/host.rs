@@ -141,36 +141,39 @@ pub fn resolve_host_id() -> Result<String, (String, u8)> {
     let _ = std::fs::create_dir_all(&sr);
 
     for _ in 0..50 {
-        if path.exists() {
-            if let Ok(id) = std::fs::read_to_string(&path) {
-                let trimmed = id.trim();
-                if !trimmed.is_empty() {
-                    return Ok(trimmed.to_owned());
-                }
+        if let Ok(id) = std::fs::read_to_string(&path) {
+            let trimmed = id.trim();
+            if let Some(canon) = crate::control::canonicalize_uuid(trimmed) {
+                return Ok(canon);
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            continue;
         }
 
         let new_id = crate::start::uuidv7().map_err(|e| (format!("uuid: {e}"), 1))?;
+        let tmp_path = sr.join(format!("host-id.tmp.{}", std::process::id()));
         match std::fs::OpenOptions::new()
             .write(true)
-            .create_new(true)
-            .open(&path)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
         {
             Ok(mut file) => {
                 use std::io::Write;
-                file.write_all(format!("{new_id}\n").as_bytes())
-                    .map_err(|e| (format!("write host-id: {e}"), 1))?;
-                file.sync_all()
-                    .map_err(|e| (format!("sync host-id: {e}"), 1))?;
-                return Ok(new_id);
+                if file.write_all(format!("{new_id}\n").as_bytes()).is_ok()
+                    && file.sync_all().is_ok()
+                {
+                    match std::fs::rename(&tmp_path, &path) {
+                        Ok(()) => return Ok(new_id),
+                        Err(_) => {
+                            let _ = std::fs::remove_file(&tmp_path);
+                        }
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                continue;
-            }
-            Err(e) => return Err((format!("cannot create host-id: {e}"), 1)),
+            Err(_) => {}
         }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     Err(("cannot resolve or initialize host-id".to_owned(), 1))
 }
@@ -240,10 +243,23 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
             let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
             let leader = af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
             let layout = af_install::kitjson::Layout::new(&leader, &common);
-            if let af_install::kitjson::Installed::Present(rec) = af_install::kitjson::read(&layout)
-            {
-                if !rec.has_capability("afdesk/1") {
-                    return Err(("kit_too_old: kit lacks required capability".to_string(), 78));
+            match af_install::kitjson::read(&layout) {
+                af_install::kitjson::Installed::Present(rec) => {
+                    if !rec.has_capability("afdesk/1") {
+                        return Err((
+                            "kit_too_old: kit lacks required capability afdesk/1".to_string(),
+                            78,
+                        ));
+                    }
+                }
+                af_install::kitjson::Installed::Missing => {
+                    return Err((
+                        "kit_missing: repository kit is not installed".to_string(),
+                        78,
+                    ));
+                }
+                af_install::kitjson::Installed::Damaged(why) => {
+                    return Err((format!("kit_damaged: repository kit is damaged: {why}"), 78));
                 }
             }
 

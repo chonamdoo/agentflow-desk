@@ -15,6 +15,10 @@ pub fn pin_process_state_root(path: PathBuf) {
     let _ = PINNED_STATE_ROOT.set(path);
 }
 
+pub fn pinned_state_root() -> Option<PathBuf> {
+    PINNED_STATE_ROOT.get().cloned()
+}
+
 /// The environment inputs of the judgement (read once by the caller).
 #[derive(Clone, Debug, Default)]
 pub struct Env {

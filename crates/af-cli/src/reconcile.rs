@@ -2540,6 +2540,46 @@ pub(crate) fn sweep_repo_until_with_request(
 // #185 M4/m9, #184 B9)
 // ---------------------------------------------------------------------------
 
+fn caller_is_in_scope_fail_closed_without_repo() -> Result<(), (String, u8)> {
+    #[cfg(target_os = "linux")]
+    {
+        let cg = control::self_cgroup_v2_path().map_err(|e| {
+            (
+                format!("in_scope: cannot confirm outside scope: /proc/self/cgroup: {e}"),
+                2,
+            )
+        })?;
+        if control::cgroup_path_has_scope_segment(&cg) {
+            return Err((
+                "in_scope: reconcile must be called outside worker/run scope".to_owned(),
+                2,
+            ));
+        }
+    }
+    let state_dir =
+        match af_install::state_root::state_root(&af_install::state_root::Env::from_process()) {
+            Ok(sr) => Some(sr),
+            Err(e) => {
+                return Err((
+                    format!("in_scope: cannot resolve state_root for scope check: {e}"),
+                    2,
+                ));
+            }
+        };
+    if let Err(why) = control::self_in_scope_checked(None, state_dir.as_deref(), None) {
+        return Err((format!("in_scope: cannot confirm outside scope: {why}"), 2));
+    } else if matches!(
+        control::self_in_scope_checked(None, state_dir.as_deref(), None),
+        Ok(true)
+    ) {
+        return Err((
+            "in_scope: reconcile must be called outside worker/run scope".to_owned(),
+            2,
+        ));
+    }
+    Ok(())
+}
+
 fn caller_is_in_scope_fail_closed(
     common: &Path,
     target_run: Option<&str>,
@@ -4754,6 +4794,8 @@ pub fn run_cmd(args: &[String]) -> Outcome {
     if opts.all {
         if let Ok(w) = lifecycle::here() {
             caller_is_in_scope_fail_closed(&w.common, None)?;
+        } else {
+            caller_is_in_scope_fail_closed_without_repo()?;
         }
         let mut all_done: Vec<String> = Vec::new();
         let mut all_pending: Vec<Value> = Vec::new();
@@ -4942,6 +4984,7 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         return Ok((line(&body), if converged { 0 } else { 4 }));
     }
 
+    // `--all`: reconcile tombstoned requests (continuing to independent runs even if control ledger is corrupt, #184 M13).
     reconcile_repo_internal(
         &w.leader,
         &w.common,
@@ -5029,6 +5072,7 @@ fn reconcile_repo_internal(
 
     let runs_dir = common.join("agent-flow").join("runs");
     let mut run_ids: Vec<String> = Vec::new();
+    let mut repo_unconverged_runs: Vec<String> = Vec::new();
     match fs::read_dir(&runs_dir) {
         Ok(entries) => {
             for entry_res in entries {
@@ -5067,6 +5111,7 @@ fn reconcile_repo_internal(
         if Instant::now() >= dl {
             push_pending_for_run(all_pending, Some(rid), "lock_holder", "timeout");
             unconverged_runs.push(rid.clone());
+            repo_unconverged_runs.push(rid.clone());
             continue;
         }
         if opts.rearm {
@@ -5096,9 +5141,11 @@ fn reconcile_repo_internal(
                     format!("bump_rearm:{e}"),
                 );
                 unconverged_runs.push(rid.clone());
+                repo_unconverged_runs.push(rid.clone());
             }
         } else {
             unconverged_runs.push(rid.clone());
+            repo_unconverged_runs.push(rid.clone());
             for p in r_pending {
                 let what = p
                     .get("what")
@@ -5115,8 +5162,8 @@ fn reconcile_repo_internal(
         }
     }
 
-    if opts.rearm && !unconverged_runs.is_empty() {
-        for rid in &*unconverged_runs {
+    if opts.rearm && !repo_unconverged_runs.is_empty() {
+        for rid in &repo_unconverged_runs {
             if Instant::now() >= dl {
                 break;
             }

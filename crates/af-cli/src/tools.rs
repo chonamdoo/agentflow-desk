@@ -169,24 +169,66 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 fn login_shell_path_env() -> Option<String> {
+    #[cfg(feature = "test-seams")]
     if let Ok(val) = std::env::var("AF_TEST_LOGIN_SHELL_PATH") {
         return Some(val);
     }
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
     let shell = af_sandbox::current_user_login_shell()?;
     let mut cmd = Command::new(shell);
     cmd.args(["-lc", "printf %s \"$PATH\""])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let output = cmd.output().ok()?;
-    if output.status.success() {
-        let text = String::from_utf8(output.stdout).ok()?;
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let mut out_pipe = child.stdout.take();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.take(64 * 1024).read_to_end(&mut buf);
         }
+        let _ = tx.send(buf);
+    });
+    let dl = Instant::now() + Duration::from_secs(5);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                if Instant::now() >= dl {
+                    af_sandbox::supervise::kill_pgrp(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                af_sandbox::supervise::kill_pgrp(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !ok {
+        return None;
     }
-    None
+    let stdout = rx.recv_timeout(Duration::from_millis(500)).ok()?;
+    let text = String::from_utf8(stdout).ok()?;
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 fn find_in_login_shell(name: &str) -> Option<PathBuf> {
@@ -496,8 +538,12 @@ fn run_resolve(opts: &ResolveOpts) -> Outcome {
         None => Value::Null,
     };
 
-    let path_env =
-        login_shell_path_env().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+    let path_env = login_shell_path_env().ok_or_else(|| {
+        (
+            "tools resolve: failed to determine login shell PATH".to_string(),
+            1,
+        )
+    })?;
     let doc = json!({
         "schema": TOOLS_LOCK_SCHEMA,
         "af": af_val,

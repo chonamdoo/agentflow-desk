@@ -4639,109 +4639,106 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             format!("--provider {provider:?} must be `claude` or `codex` — nothing was recorded"),
         ));
     }
-    if let Some(title) = &opts.title
-        && af_core::secret::secret_shaped(title).is_some()
-    {
-        return Err(refuse(
-            "secret_shaped",
-            "--title is secret-shaped — nothing was recorded",
-        ));
-    }
     // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
     // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
     // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
     // before seal_all secret check in `tests/test_auto_assemble.py`).
-    if opts.request_id.is_some() || opts.origin.is_some() {
-        let text_fields: [(&str, Option<&str>); 7] = [
-            ("--reason", opts.reason.as_deref()),
-            ("--origin", opts.origin.as_deref()),
-            ("--flow", opts.flow.as_deref()),
-            ("--composition", opts.composition.as_deref()),
-            ("--profile", opts.profile.as_deref()),
-            ("--spec", opts.spec.as_deref()),
-            ("--route", opts.route.as_deref()),
-        ];
-        for (flag, val) in text_fields {
-            if let Some(text) = val
-                && af_core::secret::secret_shaped(text).is_some()
+    let text_fields: [(&str, Option<&str>); 8] = [
+        ("--title", opts.title.as_deref()),
+        ("--reason", opts.reason.as_deref()),
+        ("--origin", opts.origin.as_deref()),
+        ("--flow", opts.flow.as_deref()),
+        ("--composition", opts.composition.as_deref()),
+        ("--profile", opts.profile.as_deref()),
+        ("--spec", opts.spec.as_deref()),
+        ("--host", opts.host.as_deref()),
+    ];
+    for (flag, val) in text_fields {
+        if let Some(text) = val
+            && af_core::secret::secret_shaped(text).is_some()
+        {
+            return Err(refuse(
+                "secret_shaped",
+                format!("{flag} is secret-shaped — nothing was recorded"),
+            ));
+        }
+    }
+    for model in &opts.models {
+        if af_core::secret::secret_shaped(model).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                "--model is secret-shaped — nothing was recorded",
+            ));
+        }
+    }
+    if let Some(path) = &opts.route {
+        let route = read_route(ctx, path)?;
+        if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
+            && af_core::secret::secret_shaped(reason_str).is_some()
+        {
+            return Err(refuse(
+                "secret_shaped",
+                "route.recorded.payload.reason is secret-shaped — nothing was recorded",
+            ));
+        }
+    }
+    if let Some(flow) = &opts.flow {
+        if crate::routing::split(flow).is_none() {
+            return Err(refuse(
+                "route_invalid",
+                format!("--flow {flow:?}: flow must be <id>@<version>"),
+            ));
+        }
+    }
+    if let Some(spec_arg) = &opts.spec {
+        let path = ctx.cwd.join(spec_arg);
+        let bytes = fs::read(&path)
+            .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
+        let doc = parse_spec_doc(&text)
+            .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+        for (i, item) in doc.items.iter().enumerate() {
+            if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or("")).is_some()
             {
                 return Err(refuse(
                     "secret_shaped",
-                    format!("{flag} is secret-shaped — nothing was recorded"),
+                    format!(
+                        "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
+                    ),
                 ));
             }
         }
-        for model in &opts.models {
-            if af_core::secret::secret_shaped(model).is_some() {
+        let trace = doc
+            .assumptions
+            .iter()
+            .enumerate()
+            .flat_map(|(i, a)| {
+                [
+                    (
+                        format!("assumptions[{i}].text"),
+                        a["text"].as_str().unwrap_or(""),
+                    ),
+                    (
+                        format!("assumptions[{i}].source"),
+                        a["source"].as_str().unwrap_or(""),
+                    ),
+                ]
+            })
+            .chain(
+                doc.decision_sources
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
+            );
+        for (field, text) in trace {
+            if af_core::secret::secret_shaped(text).is_some() {
                 return Err(refuse(
                     "secret_shaped",
-                    "--model is secret-shaped — nothing was recorded",
+                    format!(
+                        "spec.baselined.payload.{field} is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
+                    ),
                 ));
-            }
-        }
-        if let Some(path) = &opts.route {
-            if let Ok(route) = read_route(ctx, path) {
-                if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
-                    && af_core::secret::secret_shaped(reason_str).is_some()
-                {
-                    return Err(refuse(
-                        "secret_shaped",
-                        "route.recorded.payload.reason is secret-shaped — nothing was recorded",
-                    ));
-                }
-            }
-        }
-        if let Some(spec_arg) = &opts.spec {
-            let path = ctx.cwd.join(spec_arg);
-            let bytes = fs::read(&path)
-                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
-            let doc = parse_spec_doc(&text)
-                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-            for (i, item) in doc.items.iter().enumerate() {
-                if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
-                    .is_some()
-                {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove                              the credential from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
-                }
-            }
-            let trace = doc
-                .assumptions
-                .iter()
-                .enumerate()
-                .flat_map(|(i, a)| {
-                    [
-                        (
-                            format!("assumptions[{i}].text"),
-                            a["text"].as_str().unwrap_or(""),
-                        ),
-                        (
-                            format!("assumptions[{i}].source"),
-                            a["source"].as_str().unwrap_or(""),
-                        ),
-                    ]
-                })
-                .chain(
-                    doc.decision_sources
-                        .iter()
-                        .enumerate()
-                        .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
-                );
-            for (field, text) in trace {
-                if af_core::secret::secret_shaped(text).is_some() {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.{field} is secret-shaped; remove the credential                              from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
-                }
             }
         }
     }
@@ -5379,66 +5376,59 @@ fn write_journaled(
     // Step 7 (CONTRACTS.md §3.4): re-acquire control.lock before genesis, re-check
     // tombstone / idempotent genesis / origin conflict, then write genesis.
     // Note: run `<run_dir>/scope.json` is owned by Track A K3 (not written by K7, #85 #6).
-    if plan.request_id.is_some() || plan.origin.is_some() {
-        let ctl_policy = if caller_in_scope {
-            crate::control::HolderKillPolicy::Never
-        } else {
-            crate::control::HolderKillPolicy::AfterOwnerAge
-        };
-        let ctl_lock = crate::control::TimedLock::acquire(
-            &crate::control::control_lock_path(common),
-            "start-genesis",
-            std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
-            ctl_policy,
-        )
-        .map_err(|e| match e {
-            crate::control::LockError::Busy(m) => Refusal {
-                rc: 3,
-                code: "busy",
-                message: m,
-                extra: Map::new(),
-            },
-            crate::control::LockError::Io(ioe) => io_fail("control.lock", ioe),
-        })?;
-        let ctl_state = crate::control::read(common)
-            .map_err(|e| fail("io", format!("{e}")))?
-            .unwrap_or_default();
-        if let Some(req_id) = &plan.request_id
-            && ctl_state.cancellation(req_id).is_some()
-        {
-            return Err(refuse(
-                "start_cancelled",
-                format!("start request {req_id} was cancelled before genesis"),
-            ));
-        }
-        match crate::control::run_ledger_state(common, &plan.run) {
-            crate::control::LedgerState::Valid(_, _) => {
-                return Ok(WriteOutcome::AlreadyCommitted(plan.run.clone()));
-            }
-            crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
-            crate::control::LedgerState::Absent => {}
-        }
-        if let Some(origin) = &plan.origin
-            && !crate::seams::disabled("origin_single_run")
-            && crate::control::has_live_run_for_origin(common, &ctl_state, origin, Some(&plan.run))
-        {
-            return Err(refuse(
-                "conflict_state",
-                format!("origin {origin} already has a non-terminal run"),
-            ));
-        }
-        seam_fault("start.final_checked")?;
-        crate::scope::pin_run_scope(common, &plan.run, run_lock)
-            .map_err(|e| io_fail("scope pin", e))?;
-        dir.write_genesis(run_lock, &genesis)
-            .map_err(|e| io_fail("ledger", e))?;
-        drop(ctl_lock);
+    let ctl_policy = if caller_in_scope {
+        crate::control::HolderKillPolicy::Never
     } else {
-        crate::scope::pin_run_scope(common, &plan.run, run_lock)
-            .map_err(|e| io_fail("scope pin", e))?;
-        dir.write_genesis(run_lock, &genesis)
-            .map_err(|e| io_fail("ledger", e))?;
+        crate::control::HolderKillPolicy::AfterOwnerAge
+    };
+    let ctl_lock = crate::control::TimedLock::acquire(
+        &crate::control::control_lock_path(common),
+        "start-genesis",
+        std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+        ctl_policy,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => Refusal {
+            rc: 3,
+            code: "busy",
+            message: m,
+            extra: Map::new(),
+        },
+        crate::control::LockError::Io(ioe) => io_fail("control.lock", ioe),
+    })?;
+    let ctl_state = crate::control::read(common)
+        .map_err(|e| fail("io", format!("{e}")))?
+        .unwrap_or_default();
+    if let Some(req_id) = &plan.request_id
+        && ctl_state.cancellation(req_id).is_some()
+    {
+        return Err(refuse(
+            "start_cancelled",
+            format!("start request {req_id} was cancelled before genesis"),
+        ));
     }
+    match crate::control::run_ledger_state(common, &plan.run) {
+        crate::control::LedgerState::Valid(_, _) => {
+            return Ok(WriteOutcome::AlreadyCommitted(plan.run.clone()));
+        }
+        crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
+        crate::control::LedgerState::Absent => {}
+    }
+    if let Some(origin) = &plan.origin
+        && !crate::seams::disabled("origin_single_run")
+        && crate::control::has_live_run_for_origin(common, &ctl_state, origin, Some(&plan.run))
+    {
+        return Err(refuse(
+            "conflict_state",
+            format!("origin {origin} already has a non-terminal run"),
+        ));
+    }
+    seam_fault("start.final_checked")?;
+    crate::scope::pin_run_scope(common, &plan.run, run_lock)
+        .map_err(|e| io_fail("scope pin", e))?;
+    dir.write_genesis(run_lock, &genesis)
+        .map_err(|e| io_fail("ledger", e))?;
+    drop(ctl_lock);
     // The commit point (§6 v2.10.11): from here the run exists.
     if fault("kill_after_genesis") {
         std::process::abort();
@@ -5467,36 +5457,47 @@ pub(crate) fn tombstone_refused_request(
     principal_kind: &str,
     req_id: &str,
     code: &str,
-) {
-    let lock_res = crate::control::TimedLock::acquire(
+) -> R<()> {
+    let ctl_lock = crate::control::TimedLock::acquire(
         &crate::control::control_lock_path(common),
         "start-refusal-tombstone",
         std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
         crate::control::HolderKillPolicy::AfterOwnerAge,
-    );
-    if let Ok(ctl_lock) = lock_res {
-        if let Ok(Some(ctl)) = crate::control::read(common) {
-            let is_queued = ctl.requests_by_id.contains_key(req_id)
-                && !ctl.cancelled_by_id.contains_key(req_id)
-                && ctl
-                    .requests_by_id
-                    .get(req_id)
-                    .map(|r| !crate::control::ledger_exists(common, &r.run))
-                    .unwrap_or(false);
-            if is_queued {
-                let _ = crate::control::append_under_lock(
-                    common,
-                    &ctl_lock,
-                    "start.cancelled",
-                    json!({
-                        "request_id": req_id,
-                        "cause": format!("refused:{code}"),
-                        "by": principal_kind,
-                    }),
-                );
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => Refusal {
+            rc: 3,
+            code: "busy",
+            message: m,
+            extra: Map::new(),
+        },
+        crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
+    })?;
+    let ctl = crate::control::read(common)
+        .map_err(|e| fail("io", format!("{e}")))?
+        .unwrap_or_default();
+    if let Some(r) = ctl.requests_by_id.get(req_id) {
+        if !ctl.cancelled_by_id.contains_key(req_id) {
+            match crate::control::run_ledger_state(common, &r.run) {
+                crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
+                crate::control::LedgerState::Valid(_, _) => {}
+                crate::control::LedgerState::Absent => {
+                    crate::control::append_under_lock(
+                        common,
+                        &ctl_lock,
+                        "start.cancelled",
+                        json!({
+                            "request_id": req_id,
+                            "cause": format!("refused:{code}"),
+                            "by": principal_kind,
+                        }),
+                    )
+                    .map_err(|e| fail("io", format!("append start.cancelled: {e}")))?;
+                }
             }
         }
     }
+    Ok(())
 }
 
 pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
@@ -5527,6 +5528,11 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             continue;
         }
         start_args.push(arg.clone());
+        if crate::flag_takes_val(arg) {
+            if let Some(val) = it.next() {
+                start_args.push(val.clone());
+            }
+        }
     }
     let start_args_len: usize = start_args.iter().map(|s| s.len() + 1).sum();
     if start_args_len > 64 * 1024 {
@@ -5536,7 +5542,9 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
     let outcome = (|| -> R<(String, u8)> {
         let ctx = context(&opts)?;
+        // Step 0: validate ALL args (and canonicalize request_id) before sweep and control.jsonl.
         validate_step0(&mut opts, &ctx)?;
+        // Capture caller scope ONCE before joining our own `start-<request_id>` (#113 #5, #114 #7, #125 B2).
         let state = state_root()?;
         if let Some(why) = unsafe_dir(&state) {
             return Err(refuse("state_root", why));
@@ -5731,14 +5739,18 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                         ctx.principal.kind(),
                         req_id,
                         refusal.code,
-                    );
+                    )?;
                 }
                 return Err(refusal);
             }
         };
 
+        // Step 6: acquire worktree-create.lock (60s + .owner + >60s holder kill per §6.5(c)),
+        // re-check tombstone/genesis, roll back any dead starter's journal, then write.
         let create_lock = acquire_create_lock()?;
         if let Some(ref req_id) = opts.request_id {
+            // S5 (#125 B1): hold `control.lock` under `worktree-create.lock` across tombstone check
+            // and any Step-6 `rollback_request()` so cancellation cannot interleave!
             let s6_ctl_lock = crate::control::TimedLock::acquire(
                 &crate::control::control_lock_path(&ctx.common),
                 "start-step6-check",
@@ -5852,7 +5864,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                         ctx.principal.kind(),
                         req_id,
                         refusal.code,
-                    );
+                    )?;
                 }
                 return Err(refusal);
             }
