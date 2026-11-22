@@ -4828,6 +4828,36 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
     };
 
     if opts.request_id.is_none() && opts.origin.is_none() {
+        if !crate::seams::disabled("start_common_checks") {
+            let ctl_policy = if caller_in_scope {
+                crate::control::HolderKillPolicy::Never
+            } else {
+                crate::control::HolderKillPolicy::AfterOwnerAge
+            };
+            let ctl_lock = crate::control::TimedLock::acquire(
+                &crate::control::control_lock_path(&ctx.common),
+                "start-check",
+                std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+                ctl_policy,
+            )
+            .map_err(|e| match e {
+                crate::control::LockError::Busy(m) => Refusal {
+                    rc: 3,
+                    code: "busy",
+                    message: m,
+                    extra: Map::new(),
+                },
+                crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
+            })?;
+            let ctl_state = crate::control::read(&ctx.common)
+                .map_err(|e| fail("io", format!("{e}")))?
+                .unwrap_or_default();
+            if ctl_state.is_held() {
+                drop(ctl_lock);
+                return Err(refuse("on_hold", "repository is on hold"));
+            }
+            drop(ctl_lock);
+        }
         return Ok(PreparedRequest::Proceed {
             run_id: None,
             scope_root: template_scope_root,
@@ -4860,6 +4890,9 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
         .unwrap_or_default();
 
     // Step 2: tombstone check.
+    if ctl_state.is_held() {
+        return Err(refuse("on_hold", "repository is on hold"));
+    }
     if let Some(req_id) = &opts.request_id
         && ctl_state.cancellation(req_id).is_some()
     {
@@ -5423,7 +5456,10 @@ fn write_journaled(
     // Step 7 (CONTRACTS.md §3.4): re-acquire control.lock before genesis, re-check
     // tombstone / idempotent genesis / origin conflict, then write genesis.
     // Note: run `<run_dir>/scope.json` is owned by Track A K3 (not written by K7, #85 #6).
-    if plan.request_id.is_some() || plan.origin.is_some() {
+    let do_ctl_check = plan.request_id.is_some()
+        || plan.origin.is_some()
+        || !crate::seams::disabled("start_common_checks");
+    if do_ctl_check {
         let ctl_policy = if caller_in_scope {
             crate::control::HolderKillPolicy::Never
         } else {
@@ -5447,6 +5483,9 @@ fn write_journaled(
         let ctl_state = crate::control::read(common)
             .map_err(|e| fail("io", format!("{e}")))?
             .unwrap_or_default();
+        if ctl_state.is_held() {
+            return Err(refuse("on_hold", "repository is on hold"));
+        }
         if let Some(req_id) = &plan.request_id
             && ctl_state.cancellation(req_id).is_some()
         {
@@ -5471,12 +5510,21 @@ fn write_journaled(
                 format!("origin {origin} already has a non-terminal run"),
             ));
         }
-        seam_fault("start.final_checked")?;
-        crate::scope::pin_run_scope(common, &plan.run, run_lock)
-            .map_err(|e| io_fail("scope pin", e))?;
-        dir.write_genesis(run_lock, &genesis)
-            .map_err(|e| io_fail("ledger", e))?;
-        drop(ctl_lock);
+        if crate::seams::disabled("final_check_lock") {
+            drop(ctl_lock);
+            seam_fault("start.final_checked")?;
+            crate::scope::pin_run_scope(common, &plan.run, run_lock)
+                .map_err(|e| io_fail("scope pin", e))?;
+            dir.write_genesis(run_lock, &genesis)
+                .map_err(|e| io_fail("ledger", e))?;
+        } else {
+            seam_fault("start.final_checked")?;
+            crate::scope::pin_run_scope(common, &plan.run, run_lock)
+                .map_err(|e| io_fail("scope pin", e))?;
+            dir.write_genesis(run_lock, &genesis)
+                .map_err(|e| io_fail("ledger", e))?;
+            drop(ctl_lock);
+        }
     } else {
         crate::scope::pin_run_scope(common, &plan.run, run_lock)
             .map_err(|e| io_fail("scope pin", e))?;
@@ -5584,6 +5632,9 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
                 .unwrap_or_default();
+            if ctl_state.is_held() {
+                return Err(refuse("on_hold", "repository is on hold"));
+            }
             if ctl_state.cancellation(req_id).is_some() {
                 return Err(refuse(
                     "start_cancelled",
@@ -5622,6 +5673,11 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                     let fresh_ctl = crate::control::read(&ctx.common)
                         .map_err(|e| fail("io", format!("{e}")))?
                         .unwrap_or_default();
+                    if fresh_ctl.active_hold().is_some() {
+                        drop(rb_ctl_lock);
+                        drop(rb_lock);
+                        return Err(refuse("on_hold", "repository is on hold"));
+                    }
                     if fresh_ctl.cancellation(req_id).is_some() {
                         drop(rb_ctl_lock);
                         drop(rb_lock);
@@ -5731,6 +5787,11 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
                 .unwrap_or_default();
+            if ctl_state.is_held() {
+                drop(s6_ctl_lock);
+                drop(create_lock);
+                return Err(refuse("on_hold", "repository is on hold"));
+            }
             if ctl_state.cancellation(req_id).is_some() {
                 drop(s6_ctl_lock);
                 drop(create_lock);
@@ -5809,6 +5870,11 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 }
             }
             drop(s6_ctl_lock);
+        } else if !crate::seams::disabled("start_common_checks")
+            && crate::control::is_held(&ctx.common)
+        {
+            drop(create_lock);
+            return Err(refuse("on_hold", "repository is on hold"));
         }
         let write_outcome = write_with_lock(&ctx, &plan, &create_lock, caller_in_scope)?;
         drop(create_lock);

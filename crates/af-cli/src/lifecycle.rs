@@ -5064,7 +5064,9 @@ pub fn perform_pause_procedure(
     let _ = crate::reconcile::arm_os_timer_with_deadline(leader, common, run, dl, false);
 
     let lock_wait = Duration::from_secs(5);
-    let lock = match dir.lock_timeout_or_kill_holder(lock_wait, Instant::now() + Duration::from_secs(10)) {
+    let lock = match dir
+        .lock_timeout_or_kill_holder(lock_wait, Instant::now() + Duration::from_secs(10))
+    {
         Ok(l) => l,
         Err(e) => {
             if e.kind() == io::ErrorKind::TimedOut {
@@ -5080,7 +5082,9 @@ pub fn perform_pause_procedure(
         return Err((msg, code));
     }
 
-    let bytes = dir.read_ledger_quiet().map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+    let bytes = dir
+        .read_ledger_quiet()
+        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
     let read = af_core::read(&bytes, run);
     if read.error.is_some() {
         drop(lock);
@@ -5089,6 +5093,10 @@ pub fn perform_pause_procedure(
 
     let desired = scope::desired_state_checked(&dir, &read)
         .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
+    if desired == scope::DesiredState::Held {
+        drop(lock);
+        return Err((format!("on_hold: run {run} is on hold"), 2));
+    }
     if desired != scope::DesiredState::Live {
         drop(lock);
         return Err((format!("run_not_live: run {run} is not live"), 2));
@@ -5107,7 +5115,10 @@ pub fn perform_pause_procedure(
                 _ => {
                     let _ = sc.thaw();
                     drop(lock);
-                    return Err((format!("timeout waiting for scope freeze confirmation for run {run}"), 3));
+                    return Err((
+                        format!("timeout waiting for scope freeze confirmation for run {run}"),
+                        3,
+                    ));
                 }
             }
         }
@@ -5121,7 +5132,14 @@ pub fn perform_pause_procedure(
     let paused_payload = json!({
         "cause": cause_str,
     });
-    let paused_rec = start::record("run.paused", paused_payload, start::controller_actor(), None, None);
+    let mut paused_rec = start::record(
+        "run.paused",
+        paused_payload,
+        start::controller_actor(),
+        None,
+        None,
+    );
+    paused_rec.insert("run".into(), json!(run));
 
     let tail_hash = read.ledger.tail_hash().to_owned();
     match dir.append_locked(&lock, paused_rec, &tail_hash) {
@@ -5132,7 +5150,10 @@ pub fn perform_pause_procedure(
         }
         Err(AppendError::Conflict) => {
             drop(lock);
-            return Err(("the ledger changed under the run lock; nothing more appended".to_string(), 1));
+            return Err((
+                "the ledger changed under the run lock; nothing more appended".to_string(),
+                1,
+            ));
         }
         Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
             drop(lock);
@@ -5165,7 +5186,10 @@ pub fn perform_pause_procedure(
         &mut pending,
     );
 
-    Ok((line(&json!({"run": run, "state": "paused", "cause": cause_str})), 0))
+    Ok((
+        line(&json!({"run": run, "state": "paused", "cause": cause_str})),
+        0,
+    ))
 }
 
 pub fn pause_cmd(opts: &PauseOpts) -> Outcome {
@@ -5206,9 +5230,16 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     let lock_dl = Instant::now() + Duration::from_secs(60);
     let mut lock = dir
         .lock_timeout_or_kill_holder(Duration::from_secs(60), lock_dl)
-        .map_err(|e| (format!("busy: timed out waiting for run {run} lock: {e}"), 3))?;
+        .map_err(|e| {
+            (
+                format!("busy: timed out waiting for run {run} lock: {e}"),
+                3,
+            )
+        })?;
 
-    let mut bytes = dir.read_ledger_quiet().map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+    let mut bytes = dir
+        .read_ledger_quiet()
+        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
     let mut read = af_core::read(&bytes, &run);
     if read.error.is_some() {
         drop(lock);
@@ -5217,6 +5248,12 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
 
     let desired = scope::desired_state_checked(&dir, &read)
         .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
+    let active_hold = crate::control::check_held(&w.common)
+        .map_err(|e| (format!("cannot inspect control ledger: {e}"), 1))?;
+    if active_hold.is_some() || desired == scope::DesiredState::Held {
+        drop(lock);
+        return Err((format!("on_hold: repository is on hold"), 2));
+    }
     if desired != scope::DesiredState::Paused {
         drop(lock);
         return Err((format!("conflict_state: run {run} is not paused"), 2));
@@ -5246,11 +5283,24 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         );
         lock = dir
             .lock_timeout_or_kill_holder(Duration::from_secs(60), lock_dl)
-            .map_err(|e| (format!("busy: timed out waiting for run {run} lock: {e}"), 3))?;
-        bytes = dir.read_ledger_quiet().map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+            .map_err(|e| {
+                (
+                    format!("busy: timed out waiting for run {run} lock: {e}"),
+                    3,
+                )
+            })?;
+        bytes = dir
+            .read_ledger_quiet()
+            .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
         read = af_core::read(&bytes, &run);
         let desired_recheck = scope::desired_state_checked(&dir, &read)
             .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
+        let active_hold_recheck = crate::control::check_held(&w.common)
+            .map_err(|e| (format!("cannot inspect control ledger: {e}"), 1))?;
+        if active_hold_recheck.is_some() || desired_recheck == scope::DesiredState::Held {
+            drop(lock);
+            return Err((format!("on_hold: repository is on hold"), 2));
+        }
         if desired_recheck != scope::DesiredState::Paused {
             drop(lock);
             return Err((format!("conflict_state: run {run} is not paused"), 2));
@@ -5259,7 +5309,10 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         if let RunScopeLookup::Active { scope: sc, .. } = &sl2 {
             if !matches!(sc.populated(), Ok(false)) || !matches!(sc.frozen(), Ok(false)) {
                 drop(lock);
-                return Err((format!("members_present: run {run} scope still has members or is frozen"), 4));
+                return Err((
+                    format!("members_present: run {run} scope still has members or is frozen"),
+                    4,
+                ));
             }
         }
     }
@@ -5280,7 +5333,14 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
 
     let resumed_payload = json!({});
-    let resumed_rec = start::record("run.resumed", resumed_payload, start::controller_actor(), None, None);
+    let mut resumed_rec = start::record(
+        "run.resumed",
+        resumed_payload,
+        start::controller_actor(),
+        None,
+        None,
+    );
+    resumed_rec.insert("run".into(), json!(run));
 
     let mut reserved_payload = json!({
         "task": task,
@@ -5293,13 +5353,14 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     if last_attempt > 0 {
         reserved_payload["supersedes_attempt"] = json!(last_attempt);
     }
-    let reserved_rec = start::record(
+    let mut reserved_rec = start::record(
         "attempt.reserved",
         reserved_payload,
         start::controller_actor(),
         Some(&task),
         Some(next_attempt),
     );
+    reserved_rec.insert("run".into(), json!(run));
 
     let tail_hash = read.ledger.tail_hash().to_owned();
     match dir.append_batch_locked(&lock, vec![resumed_rec, reserved_rec], &tail_hash) {
@@ -5310,7 +5371,10 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         }
         Err(AppendError::Conflict) => {
             drop(lock);
-            return Err(("the ledger changed under the run lock; nothing more appended".to_string(), 1));
+            return Err((
+                "the ledger changed under the run lock; nothing more appended".to_string(),
+                1,
+            ));
         }
         Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
             drop(lock);
@@ -5322,7 +5386,10 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     }
 
     drop(lock);
-    Ok((line(&json!({"run": run, "resumed": true, "attempt": next_attempt})), 0))
+    Ok((
+        line(&json!({"run": run, "resumed": true, "attempt": next_attempt})),
+        0,
+    ))
 }
 
 #[cfg(test)]

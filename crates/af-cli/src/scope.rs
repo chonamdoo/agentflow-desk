@@ -23,7 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_core::ledger::Record;
-use af_core::record::AbortCause;
+pub(crate) use af_core::record::AbortCause;
 use af_sandbox::cgroup::{
     GRADE_A, InitError, Leaf, Root, SCOPE_SCHEMA, Scope, ScopeJson, join_self_hint, read_scope_json,
 };
@@ -324,6 +324,7 @@ pub enum DesiredState {
     Done,
     Live,
     Paused,
+    Held,
     Unknown,
 }
 
@@ -1015,6 +1016,11 @@ pub fn desired_state_checked(
     if paused {
         return Ok(DesiredState::Paused);
     }
+    match crate::control::check_held(dir.common()) {
+        Ok(Some(_)) => return Ok(DesiredState::Held),
+        Ok(None) => {}
+        Err(e) => return Err(io::Error::other(format!("control ledger: {e}"))),
+    }
     Ok(DesiredState::Live)
 }
 
@@ -1075,7 +1081,11 @@ pub fn publish_pause_request(
     };
     let mut bytes = serde_json::to_vec(&req).map_err(io::Error::other)?;
     bytes.push(b'\n');
-    let tmp_name = format!("pause.request.tmp.{}.{}", std::process::id(), next_tmp_seq());
+    let tmp_name = format!(
+        "pause.request.tmp.{}.{}",
+        std::process::id(),
+        next_tmp_seq()
+    );
     let tmp_fd = match openat(
         &run_fd,
         &tmp_name,
@@ -1095,7 +1105,13 @@ pub fn publish_pause_request(
         let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
         return Err(e);
     }
-    match linkat(&run_fd, &tmp_name, &run_fd, "pause.request", AtFlags::empty()) {
+    match linkat(
+        &run_fd,
+        &tmp_name,
+        &run_fd,
+        "pause.request",
+        AtFlags::empty(),
+    ) {
         Ok(()) => {
             let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
             fsync(&run_fd).map_err(io::Error::from)?;
@@ -1127,10 +1143,7 @@ pub fn remove_pause_request(common: &Path, run: &str) -> io::Result<()> {
     }
 }
 
-pub fn find_inleaf_worker_identity(
-    common: &Path,
-    run: &str,
-) -> io::Result<(String, LeafReceipt)> {
+pub fn find_inleaf_worker_identity(common: &Path, run: &str) -> io::Result<(String, LeafReceipt)> {
     let run_dir = common.join("agent-flow").join("runs").join(run);
     if let Ok(Some(root)) = af_sandbox::cgroup::Root::from_run(&run_dir)
         && let Ok(Some((_, leaf))) = af_sandbox::cgroup::self_leaf(&root)
@@ -1368,7 +1381,6 @@ pub fn publish_abort_intent_with_opts_status(
 /// Publish `<run_dir>/abort.intent` atomically under `commit.gate` (1s + §6.5(e)
 /// holder eviction + 1s, bounded by `budget_deadline`), recording caller principal
 /// kind in `by` when supplied (CONTRACTS.md §2.3, §5.3(2), §6.4 step 2).
-#[cfg(test)]
 pub fn publish_abort_intent_with_opts(
     common: &Path,
     run: &str,
@@ -2512,6 +2524,15 @@ fn execute_gated(
                     .map_err(|e| (format!("scope exec: check desired state: {e}"), 1))?
                 {
                     DesiredState::Live => {}
+                    DesiredState::Held => {
+                        drop(lock);
+                        return refuse(
+                            req.status,
+                            "on_hold",
+                            2,
+                            format!("run {} is on hold", req.run),
+                        );
+                    }
                     DesiredState::Paused | DesiredState::Aborted | DesiredState::Done => {
                         drop(lock);
                         return refuse(
@@ -2884,11 +2905,14 @@ fn execute_gated(
                         let owner_match = seams::disabled("req_owner_check")
                             || (preq.supervisor == sup_stamp && preq.leaf == leaf_name_c);
                         if owner_match {
-                            let live = watch_dir.as_ref().map(|d| {
-                                let b = d.read_ledger_quiet().unwrap_or_default();
-                                let rd = af_core::read(&b, &run_c);
-                                matches!(desired_state_checked(d, &rd), Ok(DesiredState::Live))
-                            }).unwrap_or(false);
+                            let live = watch_dir
+                                .as_ref()
+                                .map(|d| {
+                                    let b = d.read_ledger_quiet().unwrap_or_default();
+                                    let rd = af_core::read(&b, &run_c);
+                                    matches!(desired_state_checked(d, &rd), Ok(DesiredState::Live))
+                                })
+                                .unwrap_or(false);
                             if live {
                                 drop(stopped);
                                 let _ = crate::lifecycle::perform_pause_procedure(
@@ -2920,6 +2944,7 @@ fn execute_gated(
 
     let admitted_child: Mutex<Option<ProcessStamp>> = Mutex::new(None);
     let refused_step6 = AtomicBool::new(false);
+    let held_step6 = AtomicBool::new(false);
     let unknown_step6 = AtomicBool::new(false);
     let intent_seen_step6 = AtomicBool::new(false);
     let confine = !seams::disabled("landlock");
@@ -3098,6 +3123,10 @@ fn execute_gated(
                 intent_seen_step6.store(true, Ordering::Release);
                 return Err(io::Error::other("run_not_live"));
             }
+            if matches!(desired_state_checked(dir, &read), Ok(DesiredState::Held)) {
+                held_step6.store(true, Ordering::Release);
+                return Err(io::Error::other("on_hold"));
+            }
             if ended_aborted || ended_done || has_intent_file {
                 refused_step6.store(true, Ordering::Release);
                 if has_intent_file {
@@ -3218,6 +3247,11 @@ fn execute_gated(
                     ),
                     1,
                 ));
+            }
+            if held_step6.load(Ordering::Acquire) {
+                let _ =
+                    write_status_line(req.status, &json!({"scope": "refused", "code": "on_hold"}));
+                return Err((format!("on_hold: run {} is on hold", req.run), 2));
             }
             if refused_step6.load(Ordering::Acquire) {
                 let _ = write_status_line(
@@ -4247,10 +4281,12 @@ fn enter_control_scope_locked_for_caller(
                     1,
                 ));
             }
-            if desired_state_checked(dir, &read)
-                .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?
-                != DesiredState::Live
-            {
+            let d = desired_state_checked(dir, &read)
+                .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
+            if d == DesiredState::Held {
+                return Err((format!("on_hold: run {run} is on hold"), 2));
+            }
+            if d != DesiredState::Live {
                 return Err((format!("run_not_live: run {run} is not live"), 2));
             }
 
@@ -4332,22 +4368,32 @@ fn enter_control_scope_locked_for_caller(
                 let has_marker = dir
                     .has_checked("aborted.json")
                     .map_err(|e| (format!("cannot stat aborted.json: {e}"), 1))?;
-                let post_live = if has_intent || has_marker {
-                    false
-                } else {
-                    let post_bytes = dir
-                        .read_ledger()
-                        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-                    let post_read = af_core::read(&post_bytes, run);
-                    if post_read.error.is_some() {
-                        false
-                    } else {
-                        desired_state_checked(dir, &post_read)
-                            .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?
-                            == DesiredState::Live
-                    }
-                };
-                if !post_live {
+                if has_intent || has_marker {
+                    return Err((
+                        format!(
+                            "run_not_live: run {run} is no longer live after joining control leaf"
+                        ),
+                        2,
+                    ));
+                }
+                let post_bytes = dir
+                    .read_ledger()
+                    .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+                let post_read = af_core::read(&post_bytes, run);
+                if post_read.error.is_some() {
+                    return Err((
+                        format!(
+                            "run_not_live: run {run} is no longer live after joining control leaf"
+                        ),
+                        2,
+                    ));
+                }
+                let post_desired = desired_state_checked(dir, &post_read)
+                    .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
+                if post_desired == DesiredState::Held {
+                    return Err((format!("on_hold: run {run} is on hold"), 2));
+                }
+                if post_desired != DesiredState::Live {
                     return Err((
                         format!(
                             "run_not_live: run {run} is no longer live after joining control leaf"
@@ -4503,6 +4549,9 @@ pub fn execute_in_run_leaf(
             Ok(d) => d,
             Err(e) => return refused_clean(format!("cannot inspect desired state: {e}"), 1),
         };
+        if desired == DesiredState::Held {
+            return refused_clean(format!("on_hold: run {run} is on hold"), 2);
+        }
         if desired != DesiredState::Live {
             return refused_clean(format!("run_not_live: run {run} is {desired:?}"), 2);
         }
@@ -4658,17 +4707,40 @@ pub fn execute_in_run_leaf(
         if !seams::disabled("gate_recheck") && !seams::disabled("spawn_gate") {
             let has_intent = dir.has_checked("abort.intent")?;
             let has_marker = dir.has_checked("aborted.json")?;
-            let still_live = if has_intent || has_marker {
-                false
-            } else {
-                let bytes = dir.read_ledger()?;
-                let read = af_core::read(&bytes, run);
-                read.error.is_none() && desired_state_checked(dir, &read)? == DesiredState::Live
-            };
-            if !still_live {
+            if has_intent || has_marker {
                 if has_intent {
                     intent_triggered.store(true, Ordering::Release);
                 }
+                *refused_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                    format!("run_not_live: run {run} became non-live before admitting {leaf_name}"),
+                    2,
+                ));
+                return Err(io::Error::other("run_not_live"));
+            }
+            let bytes = dir.read_ledger()?;
+            let read = af_core::read(&bytes, run);
+            if read.error.is_some() {
+                *refused_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                    format!(
+                        "run_not_live: run {run} ledger is corrupt before admitting {leaf_name}"
+                    ),
+                    1,
+                ));
+                return Err(io::Error::other("corrupt"));
+            }
+            let desired = desired_state_checked(dir, &read)?;
+            if desired == DesiredState::Held {
+                *refused_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((format!("on_hold: run {run} is on hold"), 2));
+                return Err(io::Error::other("on_hold"));
+            }
+            if desired != DesiredState::Live {
                 *refused_slot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((

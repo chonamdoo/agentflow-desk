@@ -2490,6 +2490,51 @@ pub(crate) fn sweep_repo_until_with_request(
         sweep_common_agent_flow_stale_owners(common);
     }
 
+    if let Some(active) = control::active_hold(common) {
+        if active.mode == "cancel" && !seams::disabled("hold_obligation") {
+            let runs_dir = common.join("agent-flow").join("runs");
+            if let Ok(entries) = fs::read_dir(&runs_dir) {
+                for e in entries.flatten() {
+                    if let Ok(name) = e.file_name().into_string() {
+                        if runsel::is_uuidv7(&name)
+                            && exclude_run != Some(name.as_str())
+                            && board::probe_genesis_ro(common, &name)
+                                == board::GenesisProbe::Present
+                        {
+                            let d = board::run_desired_ro(common, &name);
+                            if d != "aborted" && d != "done" {
+                                if d != "paused" || !seams::disabled("obligation_paused") {
+                                    if scope::publish_abort_intent_with_opts(
+                                        common,
+                                        &name,
+                                        scope::AbortCause::Hold,
+                                        Some("human"),
+                                        Some(work_deadline),
+                                    )
+                                    .is_ok()
+                                    {
+                                        let mut done_items = Vec::new();
+                                        let mut pending_items = Vec::new();
+                                        reconcile_one_run(
+                                            leader,
+                                            common,
+                                            &name,
+                                            false,
+                                            work_deadline,
+                                            false,
+                                            &mut done_items,
+                                            &mut pending_items,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if Instant::now() >= sweep_deadline {
         return;
     }
@@ -2970,6 +3015,8 @@ fn reconcile_one_run_with_actor_cleanup(
                         }
                         if is_paused {
                             "paused"
+                        } else if control::is_held(common) {
+                            "held"
                         } else {
                             "live"
                         }
@@ -3069,8 +3116,79 @@ fn reconcile_one_run_with_actor_cleanup(
             "aborted"
         }
         "paused" => {
-            reconcile_paused(leader, common, rid, dl, from_guard, done_out, pending_out);
-            "paused"
+            let active_hold = control::active_hold(common);
+            let hold_mode = active_hold
+                .as_ref()
+                .map(|h| h.mode.as_str())
+                .unwrap_or("pause");
+            if hold_mode == "cancel"
+                && !seams::disabled("hold_obligation")
+                && !seams::disabled("obligation_paused")
+            {
+                match scope::publish_abort_intent_with_opts(
+                    common,
+                    rid,
+                    scope::AbortCause::Hold,
+                    Some("human"),
+                    Some(dl),
+                ) {
+                    Ok(_) => {
+                        reconcile_aborted(
+                            leader,
+                            common,
+                            rid,
+                            dl,
+                            from_guard,
+                            done_out,
+                            pending_out,
+                        );
+                        "aborted"
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "abort_intent", format!("{e}"));
+                        "paused"
+                    }
+                }
+            } else {
+                reconcile_paused(leader, common, rid, dl, from_guard, done_out, pending_out);
+                "paused"
+            }
+        }
+        "held" => {
+            let active_hold = control::active_hold(common);
+            let hold_mode = active_hold
+                .as_ref()
+                .map(|h| h.mode.as_str())
+                .unwrap_or("pause");
+            if hold_mode == "cancel" && !seams::disabled("hold_obligation") {
+                match scope::publish_abort_intent_with_opts(
+                    common,
+                    rid,
+                    scope::AbortCause::Hold,
+                    Some("human"),
+                    Some(dl),
+                ) {
+                    Ok(_) => {
+                        reconcile_aborted(
+                            leader,
+                            common,
+                            rid,
+                            dl,
+                            from_guard,
+                            done_out,
+                            pending_out,
+                        );
+                        "aborted"
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "abort_intent", format!("{e}"));
+                        "held"
+                    }
+                }
+            } else {
+                reconcile_held(leader, common, rid, dl, from_guard, done_out, pending_out);
+                "held"
+            }
         }
         "done" => reconcile_done(
             leader,
@@ -3085,17 +3203,51 @@ fn reconcile_one_run_with_actor_cleanup(
             done_out,
             pending_out,
         ),
-        "live" => reconcile_live(
-            leader,
-            common,
-            rid,
-            &initial_records,
-            &initial_dead_leaves,
-            dl,
-            from_guard,
-            done_out,
-            pending_out,
-        ),
+        "live" => {
+            let active_hold = control::active_hold(common);
+            let hold_mode = active_hold
+                .as_ref()
+                .map(|h| h.mode.as_str())
+                .unwrap_or("pause");
+            if hold_mode == "cancel" && !seams::disabled("hold_obligation") {
+                match scope::publish_abort_intent_with_opts(
+                    common,
+                    rid,
+                    scope::AbortCause::Hold,
+                    Some("human"),
+                    Some(dl),
+                ) {
+                    Ok(_) => {
+                        reconcile_aborted(
+                            leader,
+                            common,
+                            rid,
+                            dl,
+                            from_guard,
+                            done_out,
+                            pending_out,
+                        );
+                        "aborted"
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "abort_intent", format!("{e}"));
+                        "live"
+                    }
+                }
+            } else {
+                reconcile_live(
+                    leader,
+                    common,
+                    rid,
+                    &initial_records,
+                    &initial_dead_leaves,
+                    dl,
+                    from_guard,
+                    done_out,
+                    pending_out,
+                )
+            }
+        }
         _ => {
             if let Some(why) = ledger_err_msg {
                 push_pending_item(pending_out, "ledger_unreadable", why);
@@ -3369,7 +3521,9 @@ fn reconcile_paused(
         }
     };
 
-    let lock_wait = dl.saturating_duration_since(Instant::now()).min(STEP_LOCK_WAIT);
+    let lock_wait = dl
+        .saturating_duration_since(Instant::now())
+        .min(STEP_LOCK_WAIT);
     let lock = match dir.lock_timeout_or_kill_holder(lock_wait, dl) {
         Ok(l) => l,
         Err(e) => {
@@ -3438,7 +3592,9 @@ fn reconcile_paused(
         return;
     }
 
-    let lock_wait2 = dl.saturating_duration_since(Instant::now()).min(STEP_LOCK_WAIT);
+    let lock_wait2 = dl
+        .saturating_duration_since(Instant::now())
+        .min(STEP_LOCK_WAIT);
     let lock2 = match dir.lock_timeout_or_kill_holder(lock_wait2, dl) {
         Ok(l) => l,
         Err(e) => {
@@ -3468,6 +3624,147 @@ fn reconcile_paused(
             }
         }
         if !paused {
+            drop(lock2);
+            return;
+        }
+    }
+
+    if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
+        if !seams::disabled("recheck_empty") && !matches!(sc.populated(), Ok(false)) {
+            push_pending_item(pending_out, "rmdir", "scope_not_empty");
+            drop(lock2);
+            return;
+        }
+        if let Ok(leaves) = sc.leaves() {
+            for leaf in leaves {
+                let _ = leaf.remove();
+            }
+        }
+        let _ = scope::remove_all_receipts_checked(common, rid);
+        match sc.thaw() {
+            Ok(()) => push_done_once(done_out, "thaw"),
+            Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
+        }
+    } else {
+        let _ = scope::remove_all_receipts_checked(common, rid);
+    }
+
+    drop(lock2);
+}
+
+fn reconcile_held(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    from_guard: bool,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    let _ = leader;
+    let _ = from_guard;
+    let dir = match RunDir::open(common, rid) {
+        Ok(d) => d,
+        Err(e) => {
+            push_pending_item(pending_out, "ledger_unreadable", format!("open_run:{e}"));
+            return;
+        }
+    };
+
+    let lock_wait = dl
+        .saturating_duration_since(Instant::now())
+        .min(STEP_LOCK_WAIT);
+    let lock = match dir.lock_timeout_or_kill_holder(lock_wait, dl) {
+        Ok(l) => l,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::TimedOut {
+                push_pending_item(pending_out, "lock_holder", "busy: lock held");
+            } else {
+                push_pending_item(pending_out, "lock_holder", format!("run_lock:{e}"));
+            }
+            return;
+        }
+    };
+
+    let mut records = Vec::new();
+    if !seams::disabled("relock_recheck") {
+        let bytes = dir.read_ledger_quiet().unwrap_or_default();
+        let read = af_core::read(&bytes, rid);
+        if read.error.is_some() {
+            drop(lock);
+            push_pending_item(pending_out, "ledger_unreadable", "corrupt_under_lock");
+            return;
+        }
+        let d = scope::desired_state_checked(&dir, &read).unwrap_or(scope::DesiredState::Unknown);
+        if d != scope::DesiredState::Held {
+            drop(lock);
+            return;
+        }
+        records = read.ledger.records;
+    }
+
+    let scope_lookup = scope::lookup_run_scope(common, rid);
+    let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
+    if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
+        match scope::kill_scope(sc, common, rid, dl) {
+            Ok(_) => {}
+            Err(e) => push_pending_item(pending_out, "kill_scope", format!("{e}")),
+        }
+        if let Ok(leaves) = sc.leaves() {
+            for leaf in leaves {
+                let _ = leaf.kill(dl);
+            }
+        }
+        if !seams::disabled("recheck_empty") && !matches!(sc.populated(), Ok(false)) {
+            push_pending_item(pending_out, "kill_scope", "scope_not_empty");
+            drop(lock);
+            return;
+        }
+        if let Ok(leaves) = sc.leaves() {
+            for leaf in leaves {
+                let _ = leaf.remove();
+            }
+        }
+        let _ = scope::remove_all_receipts_checked(common, rid);
+    } else {
+        let _ = scope::remove_all_receipts_checked(common, rid);
+    }
+
+    let _ = scope::remove_run_verify_and_caches(common, rid, pinned_sr.as_deref(), &records);
+    let _ = cleanup_index_lock_3cond(common, rid, &records, true, done_out, pending_out);
+
+    drop(lock);
+
+    if let Err((msg, _)) = seams::fault("reconcile.killed") {
+        push_pending_item(pending_out, "rmdir", msg);
+        return;
+    }
+
+    let lock_wait2 = dl
+        .saturating_duration_since(Instant::now())
+        .min(STEP_LOCK_WAIT);
+    let lock2 = match dir.lock_timeout_or_kill_holder(lock_wait2, dl) {
+        Ok(l) => l,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::TimedOut {
+                push_pending_item(pending_out, "lock_holder", "busy: lock held");
+            } else {
+                push_pending_item(pending_out, "lock_holder", format!("run_lock:{e}"));
+            }
+            return;
+        }
+    };
+
+    if !seams::disabled("relock_recheck") {
+        let bytes = dir.read_ledger_quiet().unwrap_or_default();
+        let read = af_core::read(&bytes, rid);
+        if read.error.is_some() {
+            drop(lock2);
+            push_pending_item(pending_out, "ledger_unreadable", "corrupt_under_lock");
+            return;
+        }
+        let d = scope::desired_state_checked(&dir, &read).unwrap_or(scope::DesiredState::Unknown);
+        if d != scope::DesiredState::Held {
             drop(lock2);
             return;
         }
@@ -4489,11 +4786,76 @@ fn reconcile_live(
                 if is_paused {
                     drop(lock);
                     if Instant::now() < dl {
-                        reconcile_paused(leader, common, rid, dl, from_guard, done_out, pending_out);
+                        reconcile_paused(
+                            leader,
+                            common,
+                            rid,
+                            dl,
+                            from_guard,
+                            done_out,
+                            pending_out,
+                        );
                     } else {
                         push_pending_item(pending_out, "thaw", "desired_changed_to_paused");
                     }
                     return "paused";
+                }
+                if control::is_held(common) {
+                    drop(lock);
+                    let active_hold = control::active_hold(common);
+                    let hold_mode = active_hold
+                        .as_ref()
+                        .map(|h| h.mode.as_str())
+                        .unwrap_or("pause");
+                    if hold_mode == "cancel" && !seams::disabled("hold_obligation") {
+                        match scope::publish_abort_intent_with_opts(
+                            common,
+                            rid,
+                            scope::AbortCause::Hold,
+                            Some("human"),
+                            Some(dl),
+                        ) {
+                            Ok(_) => {
+                                if Instant::now() < dl {
+                                    reconcile_aborted(
+                                        leader,
+                                        common,
+                                        rid,
+                                        dl,
+                                        from_guard,
+                                        done_out,
+                                        pending_out,
+                                    );
+                                } else {
+                                    push_pending_item(
+                                        pending_out,
+                                        "promote",
+                                        "desired_changed_to_aborted",
+                                    );
+                                }
+                                return "aborted";
+                            }
+                            Err(e) => {
+                                push_pending_item(pending_out, "abort_intent", format!("{e}"));
+                                return "held";
+                            }
+                        }
+                    } else {
+                        if Instant::now() < dl {
+                            reconcile_held(
+                                leader,
+                                common,
+                                rid,
+                                dl,
+                                from_guard,
+                                done_out,
+                                pending_out,
+                            );
+                        } else {
+                            push_pending_item(pending_out, "thaw", "desired_changed_to_held");
+                        }
+                        return "held";
+                    }
                 }
                 match dir.has_checked("abort.intent") {
                     Ok(true) => {

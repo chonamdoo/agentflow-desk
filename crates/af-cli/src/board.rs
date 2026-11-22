@@ -477,7 +477,8 @@ pub fn run_desired_ro(common: &Path, run_id: &str) -> &'static str {
     } else {
         None
     };
-    let analysis = analyze_run_records(&run_dir, has_genesis, recs.as_deref(), None, None);
+    let is_held = control::is_held(common);
+    let analysis = analyze_run_records(&run_dir, has_genesis, recs.as_deref(), None, None, is_held);
     analysis.desired
 }
 
@@ -501,8 +502,18 @@ fn analyze_run_records(
     records: Option<&[Record]>,
     fallback_origin: Option<String>,
     fallback_request: Option<String>,
+    is_held: bool,
 ) -> RunAnalysis {
-    let has_intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
+    let has_intent = fs::read(run_dir.join("abort.intent"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<scope::AbortIntent>(&bytes).ok())
+        .map_or(false, |intent| {
+            intent.schema == scope::INTENT_SCHEMA
+                && run_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map_or(false, |name| intent.run == name)
+        });
     let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok()
         || fs::symlink_metadata(run_dir.join("corrupt.aborted")).is_ok();
     let runtime_replaced = af_install::status::lock_replaced(run_dir);
@@ -560,6 +571,8 @@ fn analyze_run_records(
         }
         if paused {
             "paused"
+        } else if is_held {
+            "held"
         } else if ledger_unreadable {
             "unknown"
         } else {
@@ -567,6 +580,8 @@ fn analyze_run_records(
         }
     } else if ledger_unreadable {
         "unknown"
+    } else if is_held {
+        "held"
     } else {
         "live"
     };
@@ -764,6 +779,23 @@ fn run_cleanup_ro(
                 pending.push("stale_files".to_owned());
             }
         }
+        "paused" | "held" => {
+            if scope_view.frozen {
+                pending.push("thaw".to_owned());
+            }
+            for leaf in &scope_view.leaves {
+                pending.push(format!("leaf:{}", leaf.name));
+            }
+            if run_receipts_exist(common, run_id) {
+                pending.push("receipt".to_owned());
+            }
+            if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref()) {
+                pending.push("verify_dir".to_owned());
+            }
+            if analysis.ledger_unreadable {
+                pending.push("ledger_unreadable".to_owned());
+            }
+        }
         _ => {
             if analysis.ledger_unreadable {
                 pending.push("ledger_unreadable".to_owned());
@@ -848,7 +880,16 @@ pub fn pending_run_cleanups_ro_with_budget(
         };
         let probe = probe_genesis_ro(common, &run_id);
         let run_dir = common.join("agent-flow").join("runs").join(&run_id);
-        let has_intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
+        let has_intent = fs::read(run_dir.join("abort.intent"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<scope::AbortIntent>(&bytes).ok())
+            .map_or(false, |intent| {
+                intent.schema == scope::INTENT_SCHEMA
+                    && run_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map_or(false, |name| intent.run == name)
+            });
         let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok();
         if probe == GenesisProbe::Absent && !has_intent && !has_aborted_marker {
             continue;
@@ -859,7 +900,8 @@ pub fn pending_run_cleanups_ro_with_budget(
         } else {
             None
         };
-        let analysis = analyze_run_records(&run_dir, has_genesis, recs, None, None);
+        let is_held = control::is_held(common);
+        let analysis = analyze_run_records(&run_dir, has_genesis, recs, None, None, is_held);
         let scope_view = inspect_run_scope_ro(common, &run_dir, &run_id);
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
         let lock_held = lock["held"].as_bool() == Some(true);
@@ -1004,6 +1046,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             recs,
             fallback_origin,
             fallback_request,
+            ctl_state.is_held(),
         );
         let scope_view = inspect_run_scope_ro(&common, &run_dir, run_id);
         // Canonical run lock is `ledger.lock` (`store::LOCK_NAME`, CONTRACTS.md §1, §3.7, §6.5).

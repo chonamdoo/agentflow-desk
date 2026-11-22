@@ -130,6 +130,20 @@ pub struct PrMerged {
     pub observed: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HoldSet {
+    pub r#gen: u64,
+    pub mode: String,
+    pub by: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HoldCleared {
+    pub r#gen: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlPayload {
     ControlCreated(ControlCreated),
@@ -137,6 +151,8 @@ pub enum ControlPayload {
     StartCancelled(StartCancelled),
     PrOpened(PrOpened),
     PrMerged(PrMerged),
+    HoldSet(HoldSet),
+    HoldCleared(HoldCleared),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,9 +174,18 @@ pub struct ControlState {
     pub cancelled_by_id: BTreeMap<String, StartCancelled>,
     pub prs_by_run: BTreeMap<String, PrOpened>,
     pub merged_prs_by_run: BTreeMap<String, PrMerged>,
+    pub active_hold: Option<HoldSet>,
+    pub latest_hold_gen: u64,
 }
 
 impl ControlState {
+    pub fn is_held(&self) -> bool {
+        self.active_hold.is_some()
+    }
+
+    pub fn active_hold(&self) -> Option<&HoldSet> {
+        self.active_hold.as_ref()
+    }
     pub fn tail_hash(&self) -> &str {
         self.records.last().map_or(GENESIS, |r| r.hash.as_str())
     }
@@ -445,6 +470,42 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                 state.merged_prs_by_run.insert(p.run.clone(), p.clone());
                 ControlPayload::PrMerged(p)
             }
+            "hold.set" => {
+                let p: HoldSet = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if p.r#gen == 0 {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid hold.set gen 0"
+                    )));
+                }
+                if p.mode != "pause" && p.mode != "cancel" {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid hold.set mode {:?}",
+                        p.mode
+                    )));
+                }
+                if p.by.is_empty() {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: empty hold.set by"
+                    )));
+                }
+                state.active_hold = Some(p.clone());
+                state.latest_hold_gen = p.r#gen;
+                ControlPayload::HoldSet(p)
+            }
+            "hold.cleared" => {
+                let p: HoldCleared = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if p.r#gen == 0 {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid hold.cleared gen 0"
+                    )));
+                }
+                if state.active_hold.as_ref().map(|h| h.r#gen) == Some(p.r#gen) {
+                    state.active_hold = None;
+                }
+                ControlPayload::HoldCleared(p)
+            }
             other => {
                 return Err(ControlError::Corrupt(format!(
                     "line {lineno}: unknown control record type {other:?}"
@@ -513,6 +574,19 @@ pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(ControlError::Io)?;
     parse_control_bytes(&bytes).map(Some)
+}
+
+pub fn check_held(common: &Path) -> Result<Option<HoldSet>, ControlError> {
+    let ctl = read(common)?;
+    Ok(ctl.and_then(|c| c.active_hold))
+}
+
+pub fn is_held(common: &Path) -> bool {
+    check_held(common).unwrap_or(None).is_some()
+}
+
+pub fn active_hold(common: &Path) -> Option<HoldSet> {
+    check_held(common).unwrap_or(None)
 }
 
 /// Look up a `request_id` for a pre-genesis `run` in `control.jsonl` (so `af abort --run`

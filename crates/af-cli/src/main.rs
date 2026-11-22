@@ -42,6 +42,7 @@ mod export;
 mod findings;
 mod gitctl;
 mod gradle;
+mod hold;
 mod hook;
 mod host;
 mod integrate;
@@ -158,6 +159,7 @@ const KNOWN: [&str; 46] = [
     "fsck",
     "gc",
     "handoff",
+    "hold",
     "hook",
     "host",
     "install",
@@ -196,7 +198,7 @@ const KNOWN: [&str; 46] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 14] = [
+const SELF_HANDLED: [&str; 15] = [
     "--version",
     "install",
     "uninstall",
@@ -209,6 +211,7 @@ const SELF_HANDLED: [&str; 14] = [
     "abort",
     "pause",
     "resume",
+    "hold",
     "reconcile",
     "tools",
 ];
@@ -257,6 +260,7 @@ enum Command {
     Abort(lifecycle::AbortOpts),
     Pause(lifecycle::PauseOpts),
     Resume(lifecycle::ResumeOpts),
+    Hold(hold::HoldOpts),
     VerifyDone(lifecycle::Select),
     Install(Vec<String>),
     Uninstall(Vec<String>),
@@ -391,6 +395,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
         ["pause", rest @ ..] => lifecycle::parse_pause(rest).map(Command::Pause),
         ["resume", rest @ ..] => lifecycle::parse_resume(rest).map(Command::Resume),
+        ["hold", rest @ ..] => hold::parse(rest).map(Command::Hold),
         ["verify-done", rest @ ..] => lifecycle::parse_verify_done(rest).map(Command::VerifyDone),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
@@ -905,6 +910,7 @@ fn run(command: &Command) -> Outcome {
         }
         Command::Pause(opts) => lifecycle::pause_cmd(&opts),
         Command::Resume(opts) => lifecycle::resume_cmd(&opts),
+        Command::Hold(opts) => hold::run(&opts),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
@@ -963,6 +969,23 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    if args.first().map(String::as_str) == Some("hold") {
+        let scope_cls = principal::classify_scope(None, None);
+        if matches!(
+            scope_cls,
+            principal::ScopeClass::WorkerLeaf
+                | principal::ScopeClass::ControlOrTaskLeaf
+                | principal::ScopeClass::StartScope
+                | principal::ScopeClass::RoleScope
+                | principal::ScopeClass::Error
+        ) {
+            return write_all(
+                "",
+                "af: forbidden_in_leaf: hold is forbidden inside a leaf (CONTRACTS.md §5.3); nothing was written\n",
+                2,
+            );
+        }
+    }
     // A managed checkout is mutable worker data, including its private Git.
     // Refuse before self-handled mutations and before either relay shortcut.
     // This external, read-only lookup never trusts task-local kit metadata.
@@ -1211,9 +1234,11 @@ mod tests {
         assert!(!relayable(&words(&["abort"])));
         assert!(!relayable(&words(&["pause"])));
         assert!(!relayable(&words(&["resume"])));
+        assert!(!relayable(&words(&["hold"])));
         assert!(KNOWN.contains(&"work"));
         assert!(KNOWN.contains(&"pause"));
         assert!(KNOWN.contains(&"resume"));
+        assert!(KNOWN.contains(&"hold"));
         assert!(matches!(
             parse(&words(&["scope", "init"])),
             Some(Command::Scope(_))

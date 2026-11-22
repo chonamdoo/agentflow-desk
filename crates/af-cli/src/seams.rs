@@ -55,6 +55,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "pause.locked",
     "pause.frozen",
     "pause.recorded",
+    "hold.recorded",
 ];
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).
@@ -92,6 +93,10 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "apply_human_only",
     "req_owner_check",
     "recheck_empty",
+    "start_common_checks",
+    "hold_obligation",
+    "obligation_paused",
+    "final_check_lock",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -652,19 +657,24 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 43);
-        assert_eq!(devices.len(), 32);
+        assert_eq!(points.len(), 44);
+        assert_eq!(devices.len(), 36);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(points.contains("pause.locked"));
         assert!(points.contains("pause.frozen"));
         assert!(points.contains("pause.recorded"));
+        assert!(points.contains("hold.recorded"));
         assert!(devices.contains("origin_single_run"));
         assert!(devices.contains("start_scope_unique"));
         assert!(devices.contains("pin_verb_guard"));
         assert!(devices.contains("apply_human_only"));
         assert!(devices.contains("req_owner_check"));
         assert!(devices.contains("recheck_empty"));
+        assert!(devices.contains("start_common_checks"));
+        assert!(devices.contains("hold_obligation"));
+        assert!(devices.contains("obligation_paused"));
+        assert!(devices.contains("final_check_lock"));
         assert!(!devices.contains("pin_write_guard"));
     }
 
