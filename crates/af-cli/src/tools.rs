@@ -168,6 +168,74 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn login_shell_path_env() -> Option<String> {
+    #[cfg(feature = "test-seams")]
+    if let Ok(val) = std::env::var("AF_TEST_LOGIN_SHELL_PATH") {
+        return (!val.is_empty() && !val.contains('\0')).then_some(val);
+    }
+    let shell = af_sandbox::current_user_login_shell()?;
+    login_shell_path(Command::new(shell))
+}
+
+fn login_shell_path(mut cmd: Command) -> Option<String> {
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    cmd.args(["-lc", "printf '\\000af.path_env.v1\\000%s\\000' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let out_pipe = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let read = out_pipe.take(64 * 1024 + 1).read_to_end(&mut buf);
+        let _ = tx.send(read.ok().filter(|&size| size <= 64 * 1024).map(|_| buf));
+    });
+    let dl = Instant::now() + Duration::from_secs(5);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                if Instant::now() >= dl {
+                    af_sandbox::supervise::kill_pgrp(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                af_sandbox::supervise::kill_pgrp(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !ok {
+        return None;
+    }
+    let stdout = rx.recv_timeout(Duration::from_millis(500)).ok()??;
+    let mut fields = stdout.split(|&byte| byte == 0);
+    fields.next()?;
+    if fields.next()? != b"af.path_env.v1" {
+        return None;
+    }
+    let path = fields.next()?;
+    fields.next()?;
+    if fields.next().is_some() || path.is_empty() {
+        return None;
+    }
+    String::from_utf8(path.to_vec()).ok()
+}
+
 fn find_in_login_shell(name: &str) -> Option<PathBuf> {
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
@@ -475,7 +543,7 @@ fn run_resolve(opts: &ResolveOpts) -> Outcome {
         None => Value::Null,
     };
 
-    let doc = json!({
+    let mut doc = json!({
         "schema": TOOLS_LOCK_SCHEMA,
         "af": af_val,
         "providers": {
@@ -483,6 +551,11 @@ fn run_resolve(opts: &ResolveOpts) -> Outcome {
             "codex": codex_val,
         },
     });
+    if let Some(path_env) = login_shell_path_env()
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert("path_env".to_owned(), Value::String(path_env));
+    }
     let mut encoded = serde_json::to_vec_pretty(&doc)
         .map_err(|e| (format!("tools resolve: serialize: {e}"), 1))?;
     encoded.push(b'\n');

@@ -440,8 +440,29 @@ def test_reconcile_preserves_live_managed_task(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(ih, "env", managed_env)
     roots = []
+    expected_paths = []
 
     def configure(repo):
+        provider = tmp_path / "provider"
+        resolved = _assert_ok(
+            _run_cmd(
+                [
+                    str(repo.binary),
+                    "tools",
+                    "resolve",
+                    "--af",
+                    str(repo.binary),
+                    "--claude",
+                    str(provider),
+                    "--codex",
+                    str(provider),
+                ],
+                env=managed_env(repo.home),
+                cwd=repo.leader,
+            )
+        )
+        lock_doc = json.loads(resolved.stdout)
+        expected_paths.append(lock_doc["path_env"])
         roots.append(_init_delegate(repo.binary, managed_env(repo.home), repo.leader))
 
     program = (
@@ -453,16 +474,18 @@ def test_reconcile_preserves_live_managed_task(tmp_path: Path, monkeypatch):
     )
     repo, started = mh.setup(af_bin, tmp_path, program, configure=configure)
     root, = roots
+    expected_path, = expected_paths
+    assert isinstance(expected_path, str) and expected_path and expected_path != "/bin"
     run = started["run"]
     run_dir = repo.common / "agent-flow" / "runs" / run
     config = json.loads((run_dir / "scope.json").read_text())
-    assert config["path_env"] == "/usr/bin:/bin:/usr/local/bin"
+    assert config["path_env"] == expected_path
     leaf = root / f"run-{run}" / "task-t1-1"
     runtime_parent = Path(started["ws"]["path"]).parent / f"task-{run}-t1-g1" / "scratch"
     runtime_parent.parent.mkdir()
     runtime_parent.touch()
     cmd = [str(repo.binary), "run-tasks", "--run", run, "--provider", "codex"]
-    launch_env = managed_env(repo.home, path="/bin:/usr/bin")
+    launch_env = managed_env(repo.home, path="/bin")
     refused, _ = _run_login(cmd, launch_env, repo.leader)
     assert refused.returncode != 0 and "scratch is not a directory" in refused.stderr, refused
     assert not mh.records(repo, started, "managed.allocated")

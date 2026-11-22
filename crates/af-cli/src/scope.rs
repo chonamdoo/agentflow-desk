@@ -656,9 +656,7 @@ pub fn pin_run_scope(
     let template_path = read_scope_json(&state)?
         .filter(|config| config.root == root)
         .and_then(|config| config.path_env);
-    let path_env = crate::tools::resolved_path_env(&state)
-        .or(template_path)
-        .or_else(|| std::env::var("PATH").ok());
+    let path_env = crate::tools::resolved_path_env(&state).or(template_path);
     let sj = ScopeJson {
         schema: SCOPE_SCHEMA,
         root,
