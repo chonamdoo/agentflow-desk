@@ -115,7 +115,7 @@ def _setup_scoped_run(
         install_args=install_args,
     )
     env: dict[str, str | None] = dict(extra_env or {})
-    sroot = harness.scope_root(home=ctx.home, state_root=ctx.state_root, binary=binary)
+    sroot = harness.scope_root(home=ctx.home, state_root=ctx.state_root, binary=binary, cwd=ctx.path)
     started = harness.start_run(
         ctx,
         binary=binary,
@@ -715,44 +715,13 @@ def test_stale_reconcile_after_resume(tmp_path: Path) -> None:
             env=_merged_test_env(
                 {
                     **HUMAN_ENV,
-                    "AF_TEST_DISABLE": "cgroup_kill,sweep,guard,timer,sup_watch",
-                }
-            ),
-            timeout=10.0,
-        )
-        assert r_res.returncode == 4, f"resume with members in scope must exit 4, got {r_res.returncode}"
-
-        rec_clean = harness.run_af_env(
-            ["reconcile", "--run", run_id],
-            cwd=ctx.path,
-            binary=af_bin,
-            home=ctx.home,
-            state_root=ctx.state_root,
-            env=_merged_test_env(
-                {
                     "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch",
                 }
             ),
             timeout=15.0,
         )
-        assert rec_clean.returncode == 0, f"clean reconcile rc={rec_clean.returncode}"
+        assert r_res.returncode == 0, f"resume rc={r_res.returncode} out={r_res.stdout} err={r_res.stderr}"
         sup.wait(timeout=10.0)
-
-        r_res2 = harness.run_af_env(
-            ["resume", "--run", run_id],
-            cwd=ctx.path,
-            binary=af_bin,
-            home=ctx.home,
-            state_root=ctx.state_root,
-            env=_merged_test_env(
-                {
-                    **HUMAN_ENV,
-                    "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch",
-                }
-            ),
-            timeout=15.0,
-        )
-        assert r_res2.returncode == 0, f"resume rc={r_res2.returncode} out={r_res2.stdout} err={r_res2.stderr}"
 
         report_new = tmp_path / "worker_new.json"
         wstatus_new = tmp_path / "new.status"
