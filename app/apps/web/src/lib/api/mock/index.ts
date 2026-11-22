@@ -1,4 +1,5 @@
 import {
+  type AfState,
   type MessageSender,
   Settings,
   type SettingsPatch,
@@ -437,6 +438,23 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       const settings = Settings.parse(deepMerge(world.snapshot.settings, patch));
       world.emitDomain({ type: "settings.updated", sessionId: null, payload: { settings } });
       return settings;
+    },
+    async afOp(op: string, body?: unknown) {
+      return { ok: true, op, body };
+    },
+    async getAfState(): Promise<AfState> {
+      return (
+        world.snapshot.af ?? {
+          state_root: null,
+          host_state_root: null,
+          state_root_mismatch: false,
+          state_root_warning: null,
+          hold: null,
+          projects: [],
+          cards: [],
+          runs: [],
+        }
+      );
     },
     ...workbenchApi(world),
     ...mockFeatureApis(world),

@@ -69,10 +69,70 @@ export async function startE2eServer(opts: E2eServerOptions = {}): Promise<E2eSe
   mkdirSync(join(userHome, ".claude"), { recursive: true });
   mkdirSync(join(userHome, ".codex"), { recursive: true });
   writeFileSync(join(userHome, ".claude", "CLAUDE.md"), E2E_CLAUDE_MD);
+
+  const afBinDir = join(base, "af-bin");
+  const afStateDir = join(base, "af-state");
+  mkdirSync(afBinDir, { recursive: true });
+  mkdirSync(afStateDir, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  const afBin = process.env.AF_SEAM_BIN || join(afBinDir, "af");
+  if (!process.env.AF_SEAM_BIN) {
+    const afScript = `#!/bin/sh
+cmd="$1"
+shift
+
+if [ "$cmd" = "state-root" ]; then
+  echo "\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}"
+  exit 0
+fi
+
+if [ "$cmd" = "host" ] && [ "$1" = "id" ]; then
+  echo "e2e-host-id"
+  exit 0
+fi
+
+if [ "$cmd" = "start" ]; then
+  req_id="req-e2e"
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--request-id" ]; then
+      req_id="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  printf '{"requested":"%s","run":"run-e2e"}\\n' "$req_id"
+  exit 0
+fi
+
+if [ "$cmd" = "project" ] && [ "$1" = "add" ]; then
+  printf '{"ok":true,"kit":{"action":"installed","version":"0.2.0"}}\\n'
+  exit 0
+fi
+
+if [ "$cmd" = "install" ]; then
+  printf '{"ok":true,"kit":{"version":"0.2.0"}}\\n'
+  exit 0
+fi
+
+printf '{"ok":true}\\n'
+exit 0
+`;
+    writeFileSync(afBin, afScript, { mode: 0o755 });
+  }
+  const toolsLockJson = JSON.stringify({
+    schema: 1,
+    af: { path: afBin, version: "0.1.0" },
+  });
+  writeFileSync(join(home, "tools.lock.json"), toolsLockJson);
+  writeFileSync(join(afStateDir, "tools.lock.json"), toolsLockJson);
+
   const baseEnv = {
     ...process.env,
     CODEDEN_HOME: home,
     CODEDEN_UPDATE_CHECK: "0",
+    AGENT_FLOW_STATE_ROOT: afStateDir,
+    AFDESK_TEST: "1",
     // A real OpenCode on this machine (the setup check) never sees the user's own data.
     XDG_DATA_HOME: join(base, "xdg", "data"),
     XDG_CONFIG_HOME: join(base, "xdg", "config"),

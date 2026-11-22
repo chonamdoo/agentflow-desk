@@ -1,15 +1,36 @@
-import { rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   CODEDEN_VERSION,
   HOME_RUNNER_ID,
+  type InboxDismissFilter,
   type ServerLock,
+  type Session,
   TerminalQuery,
 } from "@codeden/contracts";
 import { ImageEngineRegistry } from "@codeden/providers";
 import { createAdaptorServer, upgradeWebSocket } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
-import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "./af/legacy-guard";
+import { computeAfInboxItems, isAfInboxId } from "./af/inbox";
+import { af } from "./af/invoke";
+import {
+  type AfInboxOriginInfo,
+  type AfLegacyGuardBacking,
+  type AfLegacyRouteGuard,
+  type AfRunDesired,
+  type AfRunStatus,
+  createAfLegacyRouteGuard,
+  DEFAULT_AF_LEGACY_GUARD,
+} from "./af/legacy-guard";
+import {
+  type AfBoardAllSnapshot,
+  type AfBoardProjectEntry,
+  ProjectionDb,
+  projectionDbPath,
+} from "./af/projection-db";
+import type { AfInvokeFn, AfInvokerLike } from "./af/routes-table";
 import {
   type AfdeskFlagOverrides,
   isAfdeskFeatureEnabled,
@@ -163,6 +184,10 @@ export interface StartServerOptions {
   networkInterfaces?: () => InterfaceMap;
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
+  afInvoker?: AfInvokerLike;
+  projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
+  hostId?: string | (() => string | Promise<string>);
+  testMode?: boolean;
   log?: (message: string) => void;
 }
 
@@ -182,8 +207,143 @@ export interface RunningServer {
   runners: RunnerHub;
   /** Network access (§15.1): the switch, password, remote sessions and the listener binding. */
   network: NetworkAccess;
+  projectionDb?: ProjectionDb | null;
+  afInvoker?: AfInvokerLike;
+  afGuard?: AfLegacyRouteGuard;
+  getProjectionSnapshot?: () => AfBoardAllSnapshot | null;
   /** Stop listening and disconnect from the runner (which keeps running). */
   close(opts?: { stopRunner?: boolean }): Promise<void>;
+}
+
+function createLiveAfLegacyGuard(
+  projectionDb: ProjectionDb,
+  afInvoker: AfInvokeFn,
+  homeDir: string,
+): AfLegacyRouteGuard {
+  const sessionRun = (session: Session): string | null =>
+    (session as { af_run?: string | null }).af_run ?? null;
+
+  const runStatus = (runId: string, _session?: Session): AfRunStatus | null => {
+    for (const proj of projectionDb.getProjects()) {
+      const run = projectionDb.getRun(proj.id, runId);
+      if (run) {
+        const leaves = run.row?.scope?.leaves ?? [];
+        const hasLiveWorker = leaves.some((l) => l.members > 0 && l.supervisor_alive);
+        return {
+          run: run.run,
+          projectId: run.project,
+          desired: (run.desired as AfRunDesired) ?? "unknown",
+          hasLiveWorker,
+          worktree: run.row?.worktree ?? null,
+        };
+      }
+    }
+    return null;
+  };
+
+  const registeredWorktrees = (): readonly string[] => {
+    const list: string[] = [];
+    for (const proj of projectionDb.getProjects()) {
+      for (const run of projectionDb.getRuns(proj.id)) {
+        if (run.row?.worktree) {
+          list.push(run.row.worktree);
+        }
+      }
+    }
+    return list;
+  };
+
+  const isAfProject = (projectId: string, projectPath?: string | null): boolean => {
+    const projects = projectionDb.getProjects();
+    return projects.some((p) => p.id === projectId || (projectPath && p.path === projectPath));
+  };
+
+  const inboxOrigin = (id: string): AfInboxOriginInfo => ({
+    afOrigin: isAfInboxId(id),
+  });
+
+  const afInboxIdsForFilter = (filter: InboxDismissFilter): readonly string[] => {
+    const items = computeAfInboxItems(projectionDb, filter);
+    return items.map((i) => i.id);
+  };
+
+  const resolveProjectCwd = (runId: string, session: Session): string => {
+    for (const proj of projectionDb.getProjects()) {
+      if (projectionDb.getRun(proj.id, runId)) {
+        return proj.path;
+      }
+    }
+    return sessionWorkdir(session) || homeDir;
+  };
+
+  const abortRun = async (runId: string, session: Session): Promise<void> => {
+    const cwd = resolveProjectCwd(runId, session);
+    await afInvoker({
+      argv: ["abort", "--run", runId],
+      cwd,
+      kind: "write",
+      human: true,
+    });
+  };
+
+  const closeRun = async (runId: string, session: Session): Promise<void> => {
+    const cwd = resolveProjectCwd(runId, session);
+    await afInvoker({
+      argv: ["reconcile", "--run", runId, "--end-workers"],
+      cwd,
+      kind: "write",
+      human: true,
+    });
+  };
+
+  const backing: AfLegacyGuardBacking = {
+    sessionRun,
+    runStatus,
+    registeredWorktrees,
+    isAfProject,
+    inboxOrigin,
+    afInboxIdsForFilter,
+    abortRun,
+    closeRun,
+  };
+
+  return createAfLegacyRouteGuard(backing);
+}
+
+async function resolveHostId(
+  explicitHostId: string | (() => string | Promise<string>) | undefined,
+  homeDir: string,
+  invoke: AfInvokeFn,
+): Promise<string> {
+  if (explicitHostId) {
+    return typeof explicitHostId === "function" ? explicitHostId() : explicitHostId;
+  }
+  const hostIdFile = join(homeDir, "host-id");
+  if (existsSync(hostIdFile)) {
+    try {
+      const read = readFileSync(hostIdFile, "utf-8").trim();
+      if (read.length > 0 && !read.startsWith("-") && !/[\s\0\p{Cc}]/u.test(read)) {
+        return read;
+      }
+    } catch {}
+  }
+  try {
+    const res = await invoke({ argv: ["host", "id"], cwd: homeDir, kind: "read", timeoutMs: 5000 });
+    const trimmed = res.stdout.trim();
+    if (
+      res.code === 0 &&
+      trimmed.length > 0 &&
+      !trimmed.startsWith("-") &&
+      !/[\s\0\p{Cc}]/u.test(trimmed)
+    ) {
+      return trimmed;
+    }
+  } catch {}
+  const generated = randomUUID();
+  try {
+    writeFileSync(hostIdFile, `${generated}\n`, "utf-8");
+  } catch {}
+  return generated;
 }
 
 /**
@@ -248,6 +408,34 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     connectTimeoutMs: opts.sandboxConnectTimeoutMs,
     log,
   });
+
+  const afInvoker: AfInvokerLike = opts.afInvoker ?? ((call) => af(call));
+  const afInvokeFn: AfInvokeFn =
+    typeof afInvoker === "function" ? afInvoker : (call) => afInvoker.af(call);
+
+  let ownsProjectionDb = false;
+  let projectionDb: ProjectionDb | null = null;
+  if (opts.projectionDb) {
+    projectionDb =
+      typeof opts.projectionDb === "function" ? (opts.projectionDb() ?? null) : opts.projectionDb;
+  } else if (existsSync(paths.home)) {
+    try {
+      projectionDb = new ProjectionDb(projectionDbPath(paths.home));
+      ownsProjectionDb = true;
+    } catch {
+      projectionDb = null;
+    }
+  }
+
+  const afGuard =
+    opts.afLegacyGuard ??
+    (projectionDb
+      ? createLiveAfLegacyGuard(projectionDb, afInvokeFn, paths.home)
+      : DEFAULT_AF_LEGACY_GUARD);
+
+  const hostId = opts.hostId ?? (() => resolveHostId(undefined, paths.home, afInvokeFn));
+  const testMode = opts.testMode ?? process.env.AFDESK_TEST === "1";
+
   const services = createServices({
     db: database.db,
     store,
@@ -277,7 +465,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     autoRetry: opts.autoRetry,
     gitBroker: opts.gitBroker,
     afdeskFlags: opts.afdeskFlags,
-    afLegacyGuard: opts.afLegacyGuard,
+    afLegacyGuard: afGuard,
+    projectionDb: projectionDb ?? undefined,
+    afInvoker,
     log,
   });
   // Find out early whether `generate_image` can be offered to agents.
@@ -360,6 +550,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         void close({ stopRunner }).then(() => opts.onShutdownRequest?.());
       }, 50);
     },
+    afGuard,
+    projectionDb: projectionDb ?? undefined,
+    afInvoker,
+    hostId,
+    testMode,
   });
   app.route("/api", api);
   const mcp = createMcpHandler({ tokens: services.mcpTokens, registry: services.tools, log });
@@ -368,7 +563,6 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     "/ws",
     upgradeWebSocket(() => hub.handlers()),
   );
-  const afGuard = opts.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const terminals = new TerminalBridge({
     runner: services.runner,
     runners,
@@ -493,11 +687,61 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       wss.close();
       await listener.close();
       if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
+      if (ownsProjectionDb && projectionDb) {
+        projectionDb.close();
+      }
       database.close();
       rmSync(paths.serverLock, { force: true });
     })();
     return closing;
   }
+
+  const getProjectionSnapshot = (): AfBoardAllSnapshot | null => {
+    if (!projectionDb) return null;
+    const dump = projectionDb.dumpSnapshot();
+    const globalMetaRaw = projectionDb.getMeta("global_json");
+    let global: AfBoardAllSnapshot["global"];
+    if (globalMetaRaw) {
+      try {
+        global = JSON.parse(globalMetaRaw);
+      } catch {}
+    }
+    const selfRaw = projectionDb.getMeta("self_json");
+    let self: AfBoardAllSnapshot["self"];
+    if (selfRaw) {
+      try {
+        self = JSON.parse(selfRaw);
+      } catch {}
+    }
+    const projects: AfBoardProjectEntry[] = dump.projects.map((p) => {
+      const boardMeta = projectionDb.getBoardMeta(p.id);
+      const runs = dump.runs.filter((r) => r.project === p.id).map((r) => r.row);
+      const cards = dump.cards.filter((c) => c.project === p.id);
+      return {
+        id: p.id,
+        path: p.path,
+        kit: p.kit,
+        board: {
+          runs,
+          cards,
+          requests: boardMeta?.requests ?? [],
+          prs: boardMeta?.prs ?? [],
+          scope: boardMeta?.scope ?? undefined,
+          control: boardMeta?.control ?? undefined,
+          project: boardMeta?.project ?? undefined,
+          roles: boardMeta?.roles ?? [],
+          capacity: boardMeta?.capacity ?? undefined,
+        },
+      };
+    });
+    return {
+      schema: "af-board/1",
+      projects,
+      global,
+      self,
+      state_root: projectionDb.getMeta("state_root") ?? undefined,
+    };
+  };
 
   return {
     port,
@@ -510,6 +754,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     runner,
     runners,
     network,
+    projectionDb,
+    afInvoker,
+    afGuard,
+    getProjectionSnapshot,
     close,
   };
 }

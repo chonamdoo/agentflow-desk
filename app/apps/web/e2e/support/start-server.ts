@@ -7,7 +7,14 @@
  *     [--port 0] [--builtin] [--exit-with-stdin] [--no-path-refresh]
  */
 import { parseArgs } from "node:util";
-import { ensureHome, ensureInstallToken, startServer } from "@codeden/server";
+import {
+  ensureHome,
+  ensureInstallToken,
+  markLoginShellPathApplied,
+  startServer,
+} from "@codeden/server";
+
+markLoginShellPathApplied();
 
 const { values } = parseArgs({
   options: {

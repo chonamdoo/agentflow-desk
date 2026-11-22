@@ -1,4 +1,5 @@
 import type {
+  AfState,
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
@@ -250,6 +251,9 @@ export interface CodeDenClient {
   readonly automations: AutomationsApi;
   /** Autonomy modes, the vision, the factory panel and kill switches (§10.1, experimental). */
   readonly factory: FactoryApi;
+
+  afOp(op: string, body?: unknown): Promise<unknown>;
+  getAfState(): Promise<AfState>;
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;

@@ -14,6 +14,12 @@ export {
   setDefaultAfHome,
 } from "./af/invoke";
 export {
+  type AfBoardAllSnapshot,
+  type AfBoardProjectEntry,
+  ProjectionDb,
+  projectionDbPath,
+} from "./af/projection-db";
+export {
   type AfToolDiagnostic,
   AfToolsError,
   type AfToolsErrorCode,

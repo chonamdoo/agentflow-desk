@@ -1,4 +1,5 @@
 import {
+  type AfState,
   ArchivedSessionsPage,
   ClaudeSdkStatus,
   CompactSessionResponse,
@@ -262,6 +263,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     speechSummary: (text) =>
       post("/utility/speech-summary", { text }, (v) => SpeechSummaryResponse.parse(v)),
+    afOp: (op, body) => post(`/af/${enc(op)}`, body ?? {}, (v) => v),
+    getAfState: () => get("/af/state", (v) => v as AfState),
 
     browser: httpBrowserApi(http, wsBase),
     agentConfig: httpAgentConfigApi(http),

@@ -1,6 +1,7 @@
 import { type InboxItem, InboxSettlement } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
+import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
 import { QuestionCard } from "@/components/thread/cards/question-card";
@@ -75,6 +76,8 @@ export const FOCUSED_ENTRY =
 export function InboxEntry({ item, focused = false }: { item: InboxItem; focused?: boolean }) {
   const project = useProject(item.projectId);
   const resolved = item.status !== "open";
+  const isAfItem =
+    item.id.startsWith("af:") || Boolean((item.resolution as unknown as { af?: unknown })?.af);
   const mirrors = item.kind === "approval" || item.kind === "question";
   return (
     <article
@@ -123,7 +126,9 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
           )}
         </span>
       </div>
-      {mirrors && !resolved ? (
+      {isAfItem && !resolved ? (
+        <AfInboxCard item={item} />
+      ) : mirrors && !resolved ? (
         <MirroredRequest item={item} />
       ) : item.kind === "triage" ? (
         <TriageCard item={item} />

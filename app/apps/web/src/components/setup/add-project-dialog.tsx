@@ -37,7 +37,27 @@ export function ProjectSourcePicker({
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const create = useMutation({
-    mutationFn: (input: CreateProjectRequest) => client.createProject(input),
+    mutationFn: async (input: CreateProjectRequest) => {
+      if (input.source.type === "local") {
+        try {
+          const afRes = (await client.afOp("project-add", { path: input.source.path })) as {
+            stdout?: string;
+            kit?: { action?: string };
+          };
+          let action = afRes?.kit?.action;
+          if (!action && afRes?.stdout) {
+            try {
+              const parsed = JSON.parse(afRes.stdout);
+              action = parsed.kit?.action;
+            } catch {}
+          }
+          if (action) {
+            toast.info(`Kit: ${action}`);
+          }
+        } catch {}
+      }
+      return client.createProject(input);
+    },
     onSuccess: ({ project, detected }) => {
       // Known before its live event arrives, so the page `onCreated` opens never says "not found".
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
@@ -121,6 +141,7 @@ export function ProjectSourcePicker({
       <div className="flex justify-end">
         <Button
           disabled={!valid || create.isPending}
+          data-testid="add-project-submit"
           onClick={() =>
             create.mutate(
               source === "folder"
