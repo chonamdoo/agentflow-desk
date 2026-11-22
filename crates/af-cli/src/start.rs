@@ -2956,6 +2956,7 @@ struct Plan {
     request_id: Option<String>,
     origin: Option<String>,
     scope_root: Option<String>,
+    scope_delegated: bool,
     ws_name: String,
     ws_path: PathBuf,
     reuse: bool,
@@ -3396,6 +3397,7 @@ fn plan(
     ctx: &Ctx,
     preallocated_run: Option<String>,
     scope_root: Option<String>,
+    scope_delegated: bool,
 ) -> R<Plan> {
     // Composition and declarations.
     let decls = declarations(ctx).map_err(decl_refusal)?;
@@ -4380,6 +4382,7 @@ fn plan(
         request_id: opts.request_id.clone(),
         origin: opts.origin.clone(),
         scope_root,
+        scope_delegated,
         ws_name,
         ws_path,
         reuse,
@@ -4877,6 +4880,7 @@ enum PreparedRequest {
     Proceed {
         run_id: Option<String>,
         scope_root: Option<String>,
+        scope_delegated: bool,
     },
 }
 
@@ -4886,22 +4890,29 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
     if let Some(why) = unsafe_dir(&state) {
         return Err(refuse("state_root", why));
     }
-    let template_scope_root = match af_sandbox::cgroup::Root::from_template(&state) {
-        Ok(opt) => opt.map(|r| r.path().to_string_lossy().into_owned()),
-        Err(e) => {
-            return Err(Refusal {
-                rc: 78,
-                code: "no_scope",
-                message: format!("scope.json: {e}"),
-                extra: Map::new(),
-            });
-        }
+    let scope_error = |message: String| Refusal {
+        rc: 78,
+        code: "no_scope",
+        message: format!("scope.json: {message}"),
+        extra: Map::new(),
     };
+    let template_scope =
+        af_sandbox::cgroup::read_scope_json(&state).map_err(|e| scope_error(e.to_string()))?;
+    let template_scope_root = if let Some(config) = &template_scope {
+        let root = af_sandbox::cgroup::Root::open_existing_path(&config.root)
+            .map_err(|e| scope_error(e.to_string()))?
+            .ok_or_else(|| scope_error(format!("root {} does not exist", config.root.display())))?;
+        Some(root.path().to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let template_delegated = template_scope.is_some_and(|cfg| cfg.delegated);
 
     if opts.request_id.is_none() && opts.origin.is_none() {
         return Ok(PreparedRequest::Proceed {
             run_id: None,
             scope_root: template_scope_root,
+            scope_delegated: template_delegated,
         });
     }
 
@@ -5017,6 +5028,7 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
         return Ok(PreparedRequest::Proceed {
             run_id: None,
             scope_root: template_scope_root,
+            scope_delegated: template_delegated,
         });
     };
 
@@ -5024,10 +5036,14 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
         Some(req) => req.scope_root.as_deref(),
         None => template_scope_root.as_deref(),
     };
+    let request_delegated = existing
+        .as_ref()
+        .and_then(|req| req.scope_delegated)
+        .unwrap_or_else(|| request_root == template_scope_root.as_deref() && template_delegated);
     if !caller_in_scope
         && !crate::seams::disabled("start_scope")
         && let Some(root) = request_root
-        && crate::scope::needs_systemd_reexec(Path::new(root))
+        && crate::scope::needs_systemd_reexec(request_delegated)
     {
         let no_scope = |message| Refusal {
             rc: 78,
@@ -5070,8 +5086,13 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
             if let Some(sr) = &template_scope_root {
                 payload["scope_root"] = json!(sr);
             }
-            crate::control::append_under_lock(&ctx.common, &ctl_lock, "start.requested", payload)
-                .map_err(|e| fail("io", format!("{e}")))?;
+            crate::control::append_start_requested_under_lock(
+                &ctx.common,
+                &ctl_lock,
+                payload,
+                template_scope_root.as_ref().map(|_| template_delegated),
+            )
+            .map_err(|e| fail("io", format!("{e}")))?;
             (run, template_scope_root, origin_str)
         }
     };
@@ -5160,6 +5181,7 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
     Ok(PreparedRequest::Proceed {
         run_id: Some(run_id),
         scope_root,
+        scope_delegated: request_delegated,
     })
 }
 
@@ -5571,14 +5593,26 @@ fn write_journaled(
             ));
         }
         seam_fault("start.final_checked")?;
-        crate::scope::pin_run_scope(common, &plan.run, run_lock)
-            .map_err(|e| io_fail("scope pin", e))?;
+        crate::scope::pin_run_scope(
+            common,
+            &plan.run,
+            run_lock,
+            plan.scope_root.as_deref(),
+            plan.scope_delegated,
+        )
+        .map_err(|e| io_fail("scope pin", e))?;
         dir.write_genesis(run_lock, &genesis)
             .map_err(|e| io_fail("ledger", e))?;
         drop(ctl_lock);
     } else {
-        crate::scope::pin_run_scope(common, &plan.run, run_lock)
-            .map_err(|e| io_fail("scope pin", e))?;
+        crate::scope::pin_run_scope(
+            common,
+            &plan.run,
+            run_lock,
+            plan.scope_root.as_deref(),
+            plan.scope_delegated,
+        )
+        .map_err(|e| io_fail("scope pin", e))?;
         dir.write_genesis(run_lock, &genesis)
             .map_err(|e| io_fail("ledger", e))?;
     }
@@ -5645,12 +5679,17 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
         // Steps 1-5 & 5a: request registration, origin conflict check, start scope.
-        let (pre_run, scope_root) = match prepare_request(&mut opts, &ctx, caller_in_scope)? {
-            PreparedRequest::AlreadyCommitted(run_id) => {
-                return existing_run_report(&ctx, &run_id);
-            }
-            PreparedRequest::Proceed { run_id, scope_root } => (run_id, scope_root),
-        };
+        let (pre_run, scope_root, scope_delegated) =
+            match prepare_request(&mut opts, &ctx, caller_in_scope)? {
+                PreparedRequest::AlreadyCommitted(run_id) => {
+                    return existing_run_report(&ctx, &run_id);
+                }
+                PreparedRequest::Proceed {
+                    run_id,
+                    scope_root,
+                    scope_delegated,
+                } => (run_id, scope_root, scope_delegated),
+            };
         let create_policy = if caller_in_scope {
             crate::control::HolderKillPolicy::Never
         } else {
@@ -5804,7 +5843,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
 
         // Plan outside `worktree-create.lock` (avoids self-deadlock with `repoid::resolve`
         // and minimizes lock hold duration, #85 #13).
-        let plan = plan(&opts, &ctx, pre_run.clone(), scope_root)?;
+        let plan = plan(&opts, &ctx, pre_run.clone(), scope_root, scope_delegated)?;
 
         // Step 6: acquire worktree-create.lock (60s + .owner + >60s holder kill per §6.5(c)),
         // re-check tombstone/genesis, roll back any dead starter's journal, then write.

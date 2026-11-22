@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use af_core::ledger::{Record, sha256_hex};
 use af_core::record::{ManagedAllocated, Payload};
@@ -570,6 +570,12 @@ fn launch(
             (attempt.task.clone(), attempt.attempt)
         }
     };
+    if resolved.is_some() && cancelled(&records, &task, n) {
+        return Err(fail(format!("attempt_cancelled: {task} attempt {n}")));
+    }
+    if resolved.is_some() && crate::scope::latest_attempt_for_task(&records, &task) != Some(n) {
+        return Err(fail(format!("stale_attempt: {task} attempt {n}")));
+    }
     let generation: u32 = if spawn.is_some() {
         u32::try_from(n).map_err(io_fail)?
     } else {
@@ -656,6 +662,22 @@ fn launch(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(io_fail(e)),
     }
+    let scratch = parent.join("scratch");
+    let runtime = if resolved.is_some() {
+        match fs::create_dir(&scratch) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&scratch).map_err(io_fail)?.is_dir() {
+                    return Err(fail("managed scratch is not a directory"));
+                }
+            }
+            Err(e) => return Err(io_fail(e)),
+        }
+        crate::scope::WorkerRuntimeDir::create(&scratch)
+            .map_err(|e| fail(format!("managed worker runtime directory: {e}")))?
+    } else {
+        None
+    };
     let journal_path = parent.join(journal::MANAGED_JOURNAL);
     match fs::create_dir(&journal_path) {
         Ok(()) => {}
@@ -707,8 +729,9 @@ fn launch(
         &task,
         n,
     )?;
-    for name in ["home", "scratch"] {
-        fs::create_dir(parent.join(name)).map_err(io_fail)?;
+    fs::create_dir(parent.join("home")).map_err(io_fail)?;
+    if resolved.is_none() {
+        fs::create_dir(&scratch).map_err(io_fail)?;
     }
     let view = match &spawn {
         Some((task, _, _)) => state.instance_view(task).ok_or_else(unknown)?,
@@ -822,7 +845,7 @@ fn launch(
     let paths = af_sandbox::ManagedWorkerPaths {
         checkout: allocation.path.clone(),
         provider_home: parent.join("home"),
-        scratch: parent.join("scratch"),
+        scratch,
         toolchain_dirs: vec![],
         input_files: vec![
             PathBuf::from(&provider_path),
@@ -853,11 +876,6 @@ fn launch(
     let mut argv: Vec<OsString> = vec![provider_path.clone().into()];
     argv.extend(args.iter().map(OsString::from));
     let leaf_name = format!("task-{task}-{n}");
-    let runtime = if resolved.is_some() {
-        crate::scope::WorkerRuntimeDir::create(&paths.scratch).map_err(io_fail)?
-    } else {
-        None
-    };
     if let Some(runtime) = &runtime {
         profile.env.push((
             "XDG_RUNTIME_DIR".into(),
@@ -865,6 +883,10 @@ fn launch(
         ));
     }
     if let Some(resolved) = resolved {
+        profile.env.retain(|(key, _)| key != "PATH");
+        profile
+            .env
+            .push(("PATH".into(), crate::scope::worker_path(&resolved.json)));
         profile.env.push(("AF_RUN".into(), cx.run.clone()));
         profile
             .env
@@ -876,7 +898,17 @@ fn launch(
             ));
         }
     }
-    let leaf = if let Some(resolved) = resolved {
+    let scoped_task = if let Some(resolved) = resolved {
+        let receipt = crate::scope::LeafReceipt::preparing_task(&cx.run, &leaf_name, &task, n)
+            .map_err(io_fail)?;
+        if crate::scope::read_receipt_checked(&cx.w.common, &cx.run, &leaf_name)
+            .map_err(io_fail)?
+            .is_some_and(|r| crate::scope::receipt_supervisor_alive(&r))
+        {
+            return Err(fail(format!(
+                "already_running: {leaf_name} has a live supervisor"
+            )));
+        }
         let leaf = resolved
             .root
             .scope(&cx.run)
@@ -885,11 +917,17 @@ fn launch(
         if leaf.populated().map_err(io_fail)? {
             return Err(fail(format!("already_running: {leaf_name} is populated")));
         }
-        Some(leaf)
+        if let Err(e) = crate::scope::write_receipt(&cx.w.common, &cx.run, &receipt) {
+            if leaf.remove().unwrap_or(false) {
+                let _ = crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, &leaf_name);
+            }
+            return Err(io_fail(e));
+        }
+        Some((leaf, receipt))
     } else {
         None
     };
-    let mut admission_lock = Mutex::new(if leaf.is_some() {
+    let mut admission_lock = Mutex::new(if scoped_task.is_some() {
         Some(lock)
     } else {
         drop(lock);
@@ -903,6 +941,7 @@ fn launch(
         grace: Duration::from_secs(1),
         output_limit: 1024 * 1024,
     };
+    let admitted_receipt = Mutex::new(None);
     let mut admit = |id: supervise::ProcessIdentity| {
         let scoped = admission_lock
             .lock()
@@ -971,6 +1010,13 @@ fn launch(
         verify::append_held(&cx.dir, lock, &cx.run, facts, &[])
             .map_err(|e| io::Error::other(e.0))?;
         cx.dir.confirm_durable(lock)?;
+        if let Some((_, preparing)) = &scoped_task {
+            let receipt = preparing.admitted_task(id, &provider_path);
+            crate::scope::write_receipt(&cx.w.common, &cx.run, &receipt)?;
+            *admitted_receipt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
+        }
         Ok(())
     };
     let mut after_admit = || {
@@ -979,8 +1025,33 @@ fn launch(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
     };
-    let outcome = match &leaf {
-        Some(leaf) => af_sandbox::execute_admitted_in_leaf(
+    let mut post_cleanup = |leaf: &af_sandbox::cgroup::Leaf, _| {
+        let _lock = cx.dir.lock_timeout(crate::scope::GATE_LOCK_TIMEOUT)?;
+        let current = crate::scope::read_receipt_checked(&cx.w.common, &cx.run, leaf.name())?;
+        let expected = admitted_receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.is_none() || current != *expected {
+            let removed = leaf.is_gone()?;
+            return Ok(supervise::LeafCleanupStatus {
+                emptied: removed || !leaf.populated()?,
+                removed,
+            });
+        }
+        let emptied = crate::scope::kill_leaf(
+            leaf,
+            &cx.w.common,
+            &cx.run,
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        let removed = emptied && leaf.remove()?;
+        if removed {
+            crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, leaf.name())?;
+        }
+        Ok(supervise::LeafCleanupStatus { emptied, removed })
+    };
+    let outcome = match &scoped_task {
+        Some((leaf, _)) => af_sandbox::execute_admitted_in_leaf(
             backend,
             &profile,
             &[],
@@ -992,19 +1063,21 @@ fn launch(
                 true,
                 Duration::from_secs(5),
             )
-            .with_after_admit_byte(&mut after_admit),
+            .with_after_admit_byte(&mut after_admit)
+            .with_post_cleanup(&mut post_cleanup),
             &mut admit,
         ),
         None => af_sandbox::execute_admitted(backend, &profile, &[], &argv, limits, &mut admit),
     };
     supervise::interrupt_handlers(false);
-    if let Some(leaf) = leaf
+    if let Some((leaf, _)) = scoped_task
         && admission_lock
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
+        && leaf.remove().unwrap_or(false)
     {
-        let _ = leaf.remove();
+        let _ = crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, &leaf_name);
     }
     drop(admission_lock);
     drop(journal);

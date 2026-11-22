@@ -140,14 +140,14 @@ fn parse_init(rest: &[&str]) -> Option<ScopeCommand> {
         match rest[i] {
             "--root" => {
                 let val = *rest.get(i + 1)?;
-                if val.is_empty() || val.starts_with("--") || root.is_some() {
+                if val.is_empty() || val.starts_with("--") || root.is_some() || delegate {
                     return None;
                 }
                 root = Some(PathBuf::from(val));
                 i += 2;
             }
             "--delegate" => {
-                if delegate {
+                if delegate || root.is_some() {
                     return None;
                 }
                 delegate = true;
@@ -318,6 +318,53 @@ pub struct LeafReceipt {
     pub child: Option<ProcessStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv0: Option<String>,
+}
+
+impl LeafReceipt {
+    pub(crate) fn preparing_task(
+        run: &str,
+        leaf: &str,
+        task: &str,
+        attempt: u64,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            schema: RECEIPT_SCHEMA,
+            state: "preparing".to_owned(),
+            run: run.to_owned(),
+            leaf: leaf.to_owned(),
+            role: "worker".to_owned(),
+            task: task.to_owned(),
+            attempt,
+            supervisor: self_process_stamp()?,
+            boot_id: current_boot_id(),
+            created: now_unix_secs(),
+            child: None,
+            argv0: None,
+        })
+    }
+
+    pub(crate) fn admitted_task(&self, child: ProcessIdentity, argv0: &str) -> Self {
+        Self {
+            state: "admitted".to_owned(),
+            child: Some(ProcessStamp {
+                pid: child.pid,
+                start_time: child.start_time,
+            }),
+            argv0: safe_argv0(argv0),
+            ..self.clone()
+        }
+    }
+
+    fn matches_task_leaf(&self) -> bool {
+        self.role == "worker"
+            && !self.task.is_empty()
+            && self.attempt > 0
+            && self.leaf == format!("task-{}-{}", self.task, self.attempt)
+            && matches!(
+                (self.state.as_str(), &self.child),
+                ("preparing", None) | ("admitted", Some(_))
+            )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,19 +635,38 @@ fn valid_leaf_name(leaf: &str) -> bool {
 /// Pin `<state>/scope.json` into `<run_dir>/scope.json` with `state_root` during
 /// `af start` genesis preparation (under `run.lock`, BEFORE `write_genesis`).
 /// Never overwrites an existing file.
-pub fn pin_run_scope(common: &Path, run: &str, lock: &RunLock) -> io::Result<()> {
-    let env = af_install::state_root::Env::from_process();
-    let Ok(state) = af_install::state_root::state_root(&env) else {
+pub fn pin_run_scope(
+    common: &Path,
+    run: &str,
+    lock: &RunLock,
+    root: Option<&str>,
+    delegated: bool,
+) -> io::Result<()> {
+    let Some(root) = root.map(PathBuf::from) else {
         return Ok(());
     };
-    let Some(mut sj) = read_scope_json(&state)? else {
+    let env = af_install::state_root::Env::from_process();
+    let Ok(state) = af_install::state_root::state_root(&env) else {
         return Ok(());
     };
     let dir = RunDir::open(common, run)?;
     if dir.has("scope.json") {
         return Ok(());
     }
-    sj.state_root = Some(state);
+    let template_path = read_scope_json(&state)?
+        .filter(|config| config.root == root)
+        .and_then(|config| config.path_env);
+    let path_env = crate::tools::resolved_path_env(&state)
+        .or(template_path)
+        .or_else(|| std::env::var("PATH").ok());
+    let sj = ScopeJson {
+        schema: SCOPE_SCHEMA,
+        root,
+        grade: GRADE_A.to_owned(),
+        delegated,
+        state_root: Some(state),
+        path_env,
+    };
     let mut bytes = serde_json::to_vec(&sj).map_err(io::Error::other)?;
     bytes.push(b'\n');
     dir.write_sidecar(lock, "scope.json", &bytes)
@@ -705,7 +771,11 @@ pub fn read_receipt_checked(
             format!("corrupt receipt {name}: {e}"),
         )
     })?;
-    if receipt.schema != RECEIPT_SCHEMA || receipt.run != run || receipt.leaf != leaf {
+    if receipt.schema != RECEIPT_SCHEMA
+        || receipt.run != run
+        || receipt.leaf != leaf
+        || (leaf.starts_with("task-") && !receipt.matches_task_leaf())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("receipt {name} metadata mismatch"),
@@ -1956,25 +2026,8 @@ fn systemd_user_config_dir() -> Option<PathBuf> {
         .output()
         && out.status.success()
     {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut xdg = None;
-        let mut home = None;
-        for line in text.lines() {
-            if let Some(val) = line.strip_prefix("XDG_CONFIG_HOME=")
-                && !val.is_empty()
-            {
-                xdg = Some(PathBuf::from(val));
-            } else if let Some(val) = line.strip_prefix("HOME=")
-                && !val.is_empty()
-            {
-                home = Some(PathBuf::from(val));
-            }
-        }
-        if let Some(dir) = xdg {
+        if let Some(dir) = systemd_config_from_environment(&out.stdout) {
             return Some(dir);
-        }
-        if let Some(h) = home {
-            return Some(h.join(".config"));
         }
     }
     std::env::var_os("XDG_CONFIG_HOME")
@@ -1985,6 +2038,73 @@ fn systemd_user_config_dir() -> Option<PathBuf> {
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".config"))
         })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn systemd_config_from_environment(output: &[u8]) -> Option<PathBuf> {
+    let path = |key: &[u8]| {
+        output
+            .split(|&byte| byte == b'\n')
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(systemd_environment_path)
+            .filter(|path| path.is_absolute())
+    };
+    path(b"XDG_CONFIG_HOME=").or_else(|| path(b"HOME=").map(|home| home.join(".config")))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn systemd_environment_path(value: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let quoted = value
+        .strip_prefix(b"$'")
+        .and_then(|value| value.strip_suffix(b"'"))
+        .or_else(|| {
+            value
+                .strip_prefix(b"\"")
+                .and_then(|value| value.strip_suffix(b"\""))
+        });
+    let bytes = if let Some(quoted) = quoted {
+        let mut decoded = Vec::with_capacity(quoted.len());
+        let mut rest = quoted.iter().copied();
+        while let Some(byte) = rest.next() {
+            let byte = if byte == b'\\' {
+                match rest.next()? {
+                    b'a' => 7,
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'v' => 11,
+                    b'e' | b'E' => 27,
+                    b'x' => {
+                        let high = char::from(rest.next()?).to_digit(16)?;
+                        let low = char::from(rest.next()?).to_digit(16)?;
+                        (high * 16 + low) as u8
+                    }
+                    first @ b'0'..=b'7' => {
+                        let mid = char::from(rest.next()?).to_digit(8)?;
+                        let low = char::from(rest.next()?).to_digit(8)?;
+                        u8::try_from(u32::from(first - b'0') * 64 + mid * 8 + low).ok()?
+                    }
+                    escaped @ (b'\\' | b'\'' | b'"' | b'$' | b'\x60' | b'!') => escaped,
+                    _ => return None,
+                }
+            } else {
+                byte
+            };
+            decoded.push(byte);
+        }
+        decoded
+    } else {
+        value
+            .strip_prefix(b"'")
+            .and_then(|value| value.strip_suffix(b"'"))
+            .unwrap_or(value)
+            .to_vec()
+    };
+    (!bytes.is_empty() && !bytes.contains(&0)).then(|| std::ffi::OsString::from_vec(bytes).into())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2168,7 +2288,7 @@ fn run_init_delegate(state: &Path) -> Outcome {
             service_cgroup.join("afdesk")
         };
 
-        let root = Root::init_checked(state, Some(&target_root)).map_err(|e| match e {
+        let root = Root::init_delegated(state, &target_root).map_err(|e| match e {
             InitError::NoScope(m) => (m, 78),
             InitError::Io(err) => (format!("scope init --delegate: {err}"), 1),
         })?;
@@ -2176,6 +2296,7 @@ fn run_init_delegate(state: &Path) -> Outcome {
             "schema": SCOPE_SCHEMA,
             "root": root.path(),
             "grade": root.grade(),
+            "delegated": true,
         });
         Ok((line(&body), 0))
     }
@@ -2391,18 +2512,18 @@ fn map_lock_err(status: Option<&StatusTarget>, run: &str, err: io::Error) -> (St
     }
 }
 
-pub(crate) fn needs_systemd_reexec(root: &Path) -> bool {
+pub(crate) fn needs_systemd_reexec(delegated: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
-        !seams::disabled("reexec")
+        delegated
+            && !seams::disabled("reexec")
             && std::env::var_os("AF_SCOPE_REEXEC").as_deref() != Some(std::ffi::OsStr::new("1"))
             && rustix::process::geteuid().as_raw() != 0
-            && af_sandbox::cgroup::is_systemd_delegated_root(root)
             && !af_sandbox::cgroup::is_under_systemd_user_manager()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = root;
+        let _ = delegated;
         false
     }
 }
@@ -2463,14 +2584,18 @@ fn systemd_exec() -> Result<std::convert::Infallible, (String, u8)> {
     ))
 }
 
-pub(crate) fn reexec_for_run(common: &Path, run: &str) -> Result<(), (String, u8)> {
+pub(crate) fn run_needs_systemd_reexec(common: &Path, run: &str) -> bool {
     let dir = common.join("agent-flow").join("runs").join(run);
-    if let Ok(Some(config)) = read_scope_json(&dir)
-        && config.grade == GRADE_A
-        && needs_systemd_reexec(&config.root)
-    {
+    read_scope_json(&dir)
+        .ok()
+        .flatten()
+        .is_some_and(|config| needs_systemd_reexec(config.delegated))
+}
+
+pub(crate) fn reexec_for_run(common: &Path, run: &str) -> Result<(), (String, u8)> {
+    if run_needs_systemd_reexec(common, run) {
         match resolve_run_scope(common, run) {
-            Ok(Some(resolved)) if needs_systemd_reexec(resolved.root.path()) => {
+            Ok(Some(resolved)) if resolved.json.delegated => {
                 return Err(reexec_via_systemd());
             }
             Ok(_) => {}
@@ -2516,7 +2641,7 @@ fn run_exec(opts: &ScopeExecOpts) -> Outcome {
         }
     };
 
-    if needs_systemd_reexec(resolved.root.path()) {
+    if needs_systemd_reexec(resolved.json.delegated) {
         return Err(reexec_via_systemd());
     }
 
@@ -2610,7 +2735,7 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
         Err(InitError::Io(e)) => return Err((format!("work: {e}"), 1)),
     };
 
-    if needs_systemd_reexec(resolved.root.path()) {
+    if needs_systemd_reexec(resolved.json.delegated) {
         return Err(reexec_via_systemd());
     }
 
@@ -2978,7 +3103,7 @@ fn execute_gated(
         }
     };
 
-    let runtime = WorkerRuntimeDir::create(&std::env::temp_dir())
+    let runtime = WorkerRuntimeDir::create_in_temp()
         .map_err(|e| (format!("scope exec: worker runtime directory: {e}"), 1))?;
 
     // Step 5: ONLY NOW create `run-<id>` scope and `worker-<attempt>` leaf, write `preparing` receipt.
@@ -3462,19 +3587,80 @@ fn execute_gated(
 pub(crate) struct WorkerRuntimeDir(pub(crate) PathBuf);
 
 impl WorkerRuntimeDir {
+    fn create_in_temp() -> io::Result<Option<Self>> {
+        if seams::disabled("worker_env") {
+            return Ok(None);
+        }
+        let mut parent = fs::canonicalize(std::env::temp_dir())?;
+        if Self::is_cgroupfs(&open(&parent, dir_nofollow_flags(), Mode::empty())?)? {
+            parent = fs::canonicalize("/tmp")?;
+        }
+        Self::create(&parent)
+    }
+
+    fn is_cgroupfs(dir: &OwnedFd) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            let magic = rustix::fs::fstatfs(dir)?.f_type as u64;
+            Ok(matches!(magic, 0x0027_e0eb | 0x6367_7270))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dir;
+            Ok(false)
+        }
+    }
+
+    fn validate_empty(dir: &Path) -> io::Result<OwnedFd> {
+        let fd = open(dir, dir_nofollow_flags(), Mode::empty())?;
+        if Self::is_cgroupfs(&fd)? || fs::read_dir(dir)?.next().is_some() {
+            return Err(io::Error::other(
+                "worker runtime directory is not an empty filesystem directory",
+            ));
+        }
+        Ok(fd)
+    }
+
     pub(crate) fn create(parent: &Path) -> io::Result<Option<Self>> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::DirBuilderExt;
 
         if seams::disabled("worker_env") {
             return Ok(None);
+        }
+        if Self::is_cgroupfs(&open(parent, dir_nofollow_flags(), Mode::empty())?)? {
+            return Err(io::Error::other(
+                "worker runtime directory parent is on cgroupfs",
+            ));
         }
 
         let dir =
             fs::canonicalize(parent)?.join(format!("af-worker-runtime-{}", crate::start::nonce()?));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let runtime = Self(dir);
-        fs::set_permissions(&runtime.0, fs::Permissions::from_mode(0o700))?;
+        let fd = Self::validate_empty(&runtime.0)?;
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700))?;
         Ok(Some(runtime))
+    }
+}
+
+pub(crate) fn worker_path(scope_json: &ScopeJson) -> String {
+    let base_path = scope_json
+        .path_env
+        .clone()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        let prefix = exe_dir.to_string_lossy();
+        if base_path.is_empty() {
+            prefix.into_owned()
+        } else {
+            format!("{prefix}:{base_path}")
+        }
+    } else {
+        base_path
     }
 }
 
@@ -3520,24 +3706,9 @@ fn build_worker_command(
     }
 
     // PATH: supervisor executable directory prepended to scope.json path_env (or inherited PATH).
-    let base_path = scope_json
-        .path_env
-        .clone()
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-    if let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-    {
-        let prefix = exe_dir.to_string_lossy();
-        let combined = if base_path.is_empty() {
-            prefix.into_owned()
-        } else {
-            format!("{prefix}:{base_path}")
-        };
-        cmd.env("PATH", combined);
-    } else if !base_path.is_empty() {
-        cmd.env("PATH", base_path);
+    let path = worker_path(scope_json);
+    if !path.is_empty() {
+        cmd.env("PATH", path);
     }
 
     cmd.env("AF_RUN", run);
@@ -3562,6 +3733,21 @@ fn build_worker_command(
 
 /// Build the `scope` object for `af doctor` (strictly read-only, deterministic).
 pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
+    let (mut report, config) = doctor_scope_snapshot(leader, common, cwd);
+    #[cfg(target_os = "linux")]
+    if let Some(config) = config
+        && report["grade"] == GRADE_A
+        && let Err(err) = Root::probe_grade_a(&config)
+    {
+        report["grade"] = json!("none");
+        report["error"] = json!(err.to_string());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&mut report, config);
+    report
+}
+
+fn doctor_scope_snapshot(leader: &Path, common: &Path, cwd: &Path) -> (Value, Option<ScopeJson>) {
     #[cfg(target_os = "linux")]
     let lock_evidence = af_sandbox::cgroup::proc_locks_readable();
     #[cfg(not(target_os = "linux"))]
@@ -3592,15 +3778,18 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
         None
     };
     if let Some(err) = run_scope_err {
-        return json!({
-            "grade": "none",
-            "root": Value::Null,
-            "can_freeze": false,
-            "can_kill": false,
-            "lock_evidence": lock_evidence,
-            "containment": containment,
-            "error": err,
-        });
+        return (
+            json!({
+                "grade": "none",
+                "root": Value::Null,
+                "can_freeze": false,
+                "can_kill": false,
+                "lock_evidence": lock_evidence,
+                "containment": containment,
+                "error": err,
+            }),
+            None,
+        );
     }
     let sj = pinned_sj.or_else(|| {
         let env = af_install::state_root::Env::from_process();
@@ -3641,23 +3830,29 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
             } else {
                 "none"
             };
+            (
+                json!({
+                    "grade": grade,
+                    "root": sj.root,
+                    "can_freeze": can_freeze,
+                    "can_kill": can_kill,
+                    "lock_evidence": lock_evidence,
+                    "containment": containment,
+                }),
+                Some(sj),
+            )
+        }
+        None => (
             json!({
-                "grade": grade,
-                "root": sj.root,
-                "can_freeze": can_freeze,
-                "can_kill": can_kill,
+                "grade": "none",
+                "root": Value::Null,
+                "can_freeze": false,
+                "can_kill": false,
                 "lock_evidence": lock_evidence,
                 "containment": containment,
-            })
-        }
-        None => json!({
-            "grade": "none",
-            "root": Value::Null,
-            "can_freeze": false,
-            "can_kill": false,
-            "lock_evidence": lock_evidence,
-            "containment": containment,
-        }),
+            }),
+            None,
+        ),
     }
 }
 
@@ -4565,7 +4760,7 @@ fn enter_control_scope_locked_for_caller(
                 .root
                 .path()
                 .parent()
-                .filter(|_| af_sandbox::cgroup::is_systemd_delegated_root(resolved.root.path()))
+                .filter(|_| resolved.json.delegated)
                 .map(|service| service.join("keeper/cgroup.procs"));
 
             let my_pid = std::process::id();
@@ -5483,10 +5678,74 @@ mod tests {
             &["init", "--root", ""][..],
             &["init", "--root", "--bogus"][..],
             &["init", "--root", "/a", "--root", "/b"][..],
+            &["init", "--root", "/a", "--delegate"][..],
+            &["init", "--delegate", "--root", "/a"][..],
             &["init", "--unknown"][..],
         ] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn systemd_environment_decodes_quoted_config_paths() {
+        let output = br#"HOME=/home/user
+XDG_CONFIG_HOME=$'/tmp/config with spaces/%i $\x27quote\047 "double"\\dir\tline\nnext'
+"#;
+        assert_eq!(
+            systemd_config_from_environment(output),
+            Some(PathBuf::from(
+                "/tmp/config with spaces/%i $'quote' \"double\"\\dir\tline\nnext"
+            ))
+        );
+        assert_eq!(
+            systemd_config_from_environment(
+                br#"HOME="/tmp/home \$literal\"quote"
+XDG_CONFIG_HOME=''
+"#
+            ),
+            Some(PathBuf::from("/tmp/home $literal\"quote/.config"))
+        );
+        assert_eq!(systemd_config_from_environment(b"HOME=relative\n"), None);
+    }
+
+    #[test]
+    fn worker_path_prefers_the_run_pin_over_the_parent_environment() {
+        let config: ScopeJson = serde_json::from_value(json!({
+            "schema": 1,
+            "root": "/sys/fs/cgroup/afdesk",
+            "grade": "A",
+            "delegated": true,
+            "path_env": "/pinned tool/bin:/usr/bin"
+        }))
+        .unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let expected = format!(
+            "{}:/pinned tool/bin:/usr/bin",
+            executable.parent().unwrap().display()
+        );
+        assert_eq!(worker_path(&config), expected);
+        let command = build_worker_command(
+            &["true".into()],
+            None,
+            None,
+            SAMPLE_RUN,
+            "worker-1",
+            &config,
+        );
+        assert!(command.get_envs().any(|(key, value)| key == "PATH" && value == Some(std::ffi::OsStr::new(&expected))));
+    }
+
+    #[test]
+    fn worker_runtime_directory_rejects_real_entries_and_symlinks() {
+        let parent = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let runtime = WorkerRuntimeDir::create(&parent).unwrap().unwrap();
+        assert!(fs::read_dir(&runtime.0).unwrap().next().is_none());
+        let subdir = runtime.0.join("target");
+        fs::create_dir(&subdir).unwrap();
+        assert!(WorkerRuntimeDir::validate_empty(&runtime.0).is_err());
+        let link = runtime.0.join("link");
+        std::os::unix::fs::symlink(&subdir, &link).unwrap();
+        assert!(WorkerRuntimeDir::validate_empty(&link).is_err());
     }
 
     #[test]

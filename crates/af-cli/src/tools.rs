@@ -500,6 +500,18 @@ struct ToolsLockFile {
     schema: u64,
     #[serde(default)]
     providers: BTreeMap<String, Option<ToolEntry>>,
+    path_env: Option<String>,
+}
+
+pub(crate) fn resolved_path_env(state: &Path) -> Option<String> {
+    let bytes =
+        control::read_regular_file_limited(&state.join(TOOLS_LOCK_FILE), MAX_TOOLS_LOCK_BYTES)
+            .ok()?;
+    let tools: ToolsLockFile = serde_json::from_slice(&bytes).ok()?;
+    (tools.schema == TOOLS_LOCK_SCHEMA)
+        .then_some(tools.path_env)
+        .flatten()
+        .filter(|path| !path.contains('\0'))
 }
 
 #[derive(Deserialize)]

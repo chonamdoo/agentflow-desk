@@ -28,6 +28,8 @@ pub struct ScopeJson {
     pub schema: u32,
     pub root: PathBuf,
     pub grade: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1542,6 +1544,7 @@ mod linux {
         proc_locks_path: &Path,
         backend: crate::Backend,
         test_ruleset: bool,
+        delegated: bool,
     ) -> Result<Root, InitError> {
         let (target, expected_mnt_id) = match root {
             Some(path) => {
@@ -1565,6 +1568,7 @@ mod linux {
             schema: SCOPE_SCHEMA,
             root: canonical.clone(),
             grade: GRADE_A.to_owned(),
+            delegated,
             state_root: None,
             path_env: None,
         };
@@ -1708,16 +1712,7 @@ mod linux {
             else {
                 return Ok(None);
             };
-            if is_systemd_delegated_root(&cfg.root)
-                && !cfg.root.parent().is_some_and(|service| {
-                    fs::read_to_string(service.join("keeper/cgroup.events"))
-                        .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
-                })
-            {
-                return Err(InitError::NoScope(
-                    "delegated scope keeper is not ready".to_owned(),
-                ));
-            }
+            check_delegate_keeper(&cfg)?;
             check_grade_a_non_mutating(Path::new("/proc/locks"), crate::probe(), true)?;
             match open_verified_cgroup2_root(&cfg.root) {
                 Ok((fd, actual_path, mnt_id)) => {
@@ -1771,7 +1766,33 @@ mod linux {
         /// Like [`Root::init`], returning [`InitError`] so CLI can distinguish
         /// `no_scope` (exit 78) from storage I/O failures.
         pub fn init_checked(state: &Path, root: Option<&Path>) -> Result<Root, InitError> {
-            init_with_probes(state, root, Path::new("/proc/locks"), crate::probe(), true)
+            init_with_probes(
+                state,
+                root,
+                Path::new("/proc/locks"),
+                crate::probe(),
+                true,
+                false,
+            )
+        }
+
+        pub fn init_delegated(state: &Path, root: &Path) -> Result<Root, InitError> {
+            init_with_probes(
+                state,
+                Some(root),
+                Path::new("/proc/locks"),
+                crate::probe(),
+                true,
+                true,
+            )
+        }
+
+        pub fn probe_grade_a(cfg: &ScopeJson) -> Result<(), InitError> {
+            check_delegate_keeper(cfg)?;
+            check_grade_a_non_mutating(Path::new("/proc/locks"), crate::probe(), true)?;
+            let (fd, actual_path, _) =
+                open_verified_cgroup2_root(&cfg.root).map_err(InitError::Io)?;
+            probe_cgroup2_controls(&fd, &actual_path)
         }
 
         pub fn path(&self) -> &Path {
@@ -2093,6 +2114,10 @@ mod linux {
             &self.name
         }
 
+        pub fn is_gone(&self) -> io::Result<bool> {
+            is_dir_gone(&self.dir)
+        }
+
         pub fn try_clone(&self) -> io::Result<Leaf> {
             Ok(Leaf {
                 dir: self.dir.try_clone()?,
@@ -2279,7 +2304,22 @@ mod linux {
         PathBuf::from(format!("/user.slice/user-{uid}.slice/user@{uid}.service"))
     }
 
-    pub fn is_systemd_delegated_root(root: &Path) -> bool {
+    fn check_delegate_keeper(cfg: &ScopeJson) -> Result<(), InitError> {
+        if cfg.delegated
+            && !(is_systemd_delegated_root(&cfg.root)
+                && cfg.root.parent().is_some_and(|service| {
+                    fs::read_to_string(service.join("keeper/cgroup.events"))
+                        .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
+                }))
+        {
+            return Err(InitError::NoScope(
+                "delegated scope keeper is not ready".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_systemd_delegated_root(root: &Path) -> bool {
         let Ok(mount) = cgroup2_mount_point() else {
             return false;
         };
@@ -2553,6 +2593,7 @@ mod linux {
                 Path::new("/proc/locks"),
                 crate::Backend::Landlock { abi: 4 },
                 false,
+                false,
             )
             .unwrap_err();
             assert!(matches!(err, InitError::NoScope(_)), "{err:?}");
@@ -2581,6 +2622,7 @@ mod linux {
                 schema: SCOPE_SCHEMA,
                 root: PathBuf::from("/sys/fs/cgroup/afdesk"),
                 grade: GRADE_A.to_owned(),
+                delegated: false,
                 state_root: None,
                 path_env: None,
             };
@@ -2788,6 +2830,7 @@ mod linux {
                 schema: SCOPE_SCHEMA,
                 root: guard_root.clone(),
                 grade: GRADE_A.to_owned(),
+                delegated: false,
                 state_root: None,
                 path_env: None,
             };
@@ -3029,6 +3072,10 @@ mod stub {
             &self.name
         }
 
+        pub fn is_gone(&self) -> io::Result<bool> {
+            unsupported()
+        }
+
         pub fn try_clone(&self) -> io::Result<Leaf> {
             Ok(Leaf {
                 name: self.name.clone(),
@@ -3071,7 +3118,7 @@ mod stub {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path, is_systemd_delegated_root,
+    Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path,
     is_under_systemd_user_manager, join_self_hint, pid_cgroup_rel, pid_in_frozen_scope,
     proc_locks_readable, self_leaf, self_scope_rel, systemd_user_manager_path,
 };
@@ -3089,6 +3136,21 @@ mod common_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn service_shaped_manual_root_stays_manual_in_schema_one() {
+        let root = "/sys/fs/cgroup/user.slice/user-501.slice/user@501.service/app.slice/afdesk-root.service/afdesk";
+        let mut value = serde_json::json!({"schema": 1, "root": root, "grade": "A"});
+        let manual: ScopeJson = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(manual.root, Path::new(root));
+        assert!(!manual.delegated);
+        assert_eq!(serde_json::to_value(&manual).unwrap(), value);
+        value["delegated"] = true.into();
+        let delegated: ScopeJson = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(delegated.root, manual.root);
+        assert!(delegated.delegated);
+        assert_eq!(serde_json::to_value(&delegated).unwrap(), value);
+    }
 
     #[test]
     fn read_scope_json_allows_ancestral_symlink_and_rejects_bad_files() {

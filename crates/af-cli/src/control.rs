@@ -100,6 +100,8 @@ pub struct StartRequested {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_root: Option<String>,
+    #[serde(skip)]
+    pub scope_delegated: Option<bool>,
     pub by: String,
 }
 
@@ -345,6 +347,11 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
             "start.requested" => {
                 let mut p: StartRequested = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if let Some(value) = obj.get("scope_delegated") {
+                    p.scope_delegated = Some(value.as_bool().ok_or_else(|| {
+                        ControlError::Corrupt(format!("line {lineno}: invalid scope_delegated"))
+                    })?);
+                }
                 let Some(canon_req) = canonicalize_uuid(&p.request_id) else {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid request_id {:?}",
@@ -544,7 +551,13 @@ pub fn sync_control_ledger(common: &Path, _lock: &TimedLock) -> io::Result<()> {
     Ok(())
 }
 
-fn seal_control_line(seq: u64, prev_hash: &str, kind: &str, payload: Value) -> (Vec<u8>, String) {
+fn seal_control_line(
+    seq: u64,
+    prev_hash: &str,
+    kind: &str,
+    payload: Value,
+    scope_delegated: Option<bool>,
+) -> (Vec<u8>, String) {
     let ts = crate::seams::record_ts();
     let mut obj = Map::new();
     obj.insert("seq".into(), json!(seq));
@@ -552,6 +565,9 @@ fn seal_control_line(seq: u64, prev_hash: &str, kind: &str, payload: Value) -> (
     obj.insert("type".into(), json!(kind));
     obj.insert("prev_hash".into(), json!(prev_hash));
     obj.insert("payload".into(), payload);
+    if let Some(delegated) = scope_delegated {
+        obj.insert("scope_delegated".into(), json!(delegated));
+    }
     let hash = sha256_hex(&canonical(&Value::Object(obj.clone())));
     obj.insert("hash".into(), json!(hash));
     let mut line = canonical(&Value::Object(obj));
@@ -598,6 +614,24 @@ pub fn append_under_lock(
     kind: &str,
     payload: Value,
 ) -> Result<ControlState, ControlError> {
+    append_control(common, kind, payload, None)
+}
+
+pub(crate) fn append_start_requested_under_lock(
+    common: &Path,
+    _lock: &TimedLock,
+    payload: Value,
+    scope_delegated: Option<bool>,
+) -> Result<ControlState, ControlError> {
+    append_control(common, "start.requested", payload, scope_delegated)
+}
+
+fn append_control(
+    common: &Path,
+    kind: &str,
+    payload: Value,
+    scope_delegated: Option<bool>,
+) -> Result<ControlState, ControlError> {
     let dir_fd = open_runtime_dir_fd(common, true).map_err(ControlError::Io)?;
     let existing = read(common)?;
     let mut out = Vec::new();
@@ -615,13 +649,14 @@ pub fn append_under_lock(
                 GENESIS,
                 "control.created",
                 json!({"schema": 1, "scope": "repo"}),
+                None,
             );
             out.extend_from_slice(&genesis_line);
             (2, genesis_hash)
         }
     };
 
-    let (rec_line, _) = seal_control_line(next_seq, &prev_hash, kind, payload);
+    let (rec_line, _) = seal_control_line(next_seq, &prev_hash, kind, payload, scope_delegated);
     out.extend_from_slice(&rec_line);
 
     let parsed = parse_control_bytes(&out)?;
@@ -4174,6 +4209,36 @@ mod tests {
             "legacy --origin-only live run MUST be detected even when control.jsonl has history for card:x"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_request_delegation_is_hash_chained_outside_the_strict_payload() {
+        let request_id = "0196f3a0-1111-7222-8333-444444444443";
+        let root = "/sys/fs/cgroup/afdesk";
+        let payload = json!({
+            "request_id": request_id,
+            "origin": "card:delegation",
+            "run": "0196f3a0-2222-7333-8444-555555555555",
+            "scope_root": root,
+            "by": "human",
+        });
+        let (genesis, hash) = seal_control_line(
+            1,
+            GENESIS,
+            "control.created",
+            json!({"schema": 1, "scope": "repo"}),
+            None,
+        );
+        for delegated in [None, Some(false), Some(true)] {
+            let (row, _) =
+                seal_control_line(2, &hash, "start.requested", payload.clone(), delegated);
+            let envelope: Value = serde_json::from_slice(&row).unwrap();
+            assert_eq!(envelope["payload"], payload);
+            let ctl = parse_control_bytes(&[genesis.as_slice(), row.as_slice()].concat()).unwrap();
+            let request = ctl.request(request_id).unwrap();
+            assert_eq!(request.scope_root.as_deref(), Some(root));
+            assert_eq!(request.scope_delegated, delegated);
+        }
     }
 
     #[test]

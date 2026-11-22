@@ -4446,13 +4446,24 @@ fn reconcile_live(
             let mut dead_aux_removed = false;
             let mut any_live_aux = false;
             let mut active_leaf_names: Vec<String> = Vec::new();
+            let cancelled_task_leaves: BTreeSet<_> = records
+                .iter()
+                .filter_map(|record| match &record.payload {
+                    Payload::AttemptCancelled(cancel) => {
+                        Some(format!("task-{}-{}", cancel.task, cancel.attempt))
+                    }
+                    _ => None,
+                })
+                .collect();
             match sc.leaves() {
                 Ok(leaves) => {
                     for leaf in leaves {
                         let lname = leaf.name().to_owned();
                         let is_aux = board::is_aux_leaf(&lname);
                         let was_dead_initially = initial_dead_leaves.contains(&lname);
-                        let should_kill = if relock_disabled {
+                        let should_kill = if cancelled_task_leaves.contains(&lname) {
+                            true
+                        } else if relock_disabled {
                             // Minimal `relock_recheck` disable (#185 m12): trust stale pre-lock
                             // snapshot without re-checking current owner liveness!
                             was_dead_initially

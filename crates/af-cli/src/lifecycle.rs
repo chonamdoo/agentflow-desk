@@ -1413,6 +1413,13 @@ fn with_collected((text, code): (String, u8), collected: Vec<Value>) -> (String,
     (format!("{}{rest}", line(&report)), code)
 }
 
+fn continue_can_reexec(opts: &ContinueOpts, read: &af_core::Read) -> bool {
+    !opts.observe_only
+        && !opts.take_over
+        && read.error.is_none()
+        && !runsel::ended(&read.ledger.records)
+}
+
 fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     let w = here()?;
     // Out-of-scope sweep of ALL runs with pending cleanup BEFORE `--command` / target lock (#189 #16).
@@ -1436,15 +1443,26 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     }
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(&w, &views, &run)?;
-    if !opts.observe_only {
-        crate::scope::reexec_for_run(&w.common, &run)?;
-    }
     let dir = open_run(&w.common, &run)?;
     let root = w.common.join("agent-flow").join("runs").join(&run);
     let mut read = read_records(&dir)?;
+    if continue_can_reexec(opts, &read) && crate::scope::run_needs_systemd_reexec(&w.common, &run) {
+        let lock = crate::scope::acquire_run_lock(&dir, &run)?;
+        read = read_records(&dir)?;
+        if continue_can_reexec(opts, &read) {
+            crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock)?;
+            if !dir
+                .has_checked("aborted.json")
+                .map_err(|e| (e.to_string(), 1))?
+            {
+                crate::scope::reexec_for_run(&w.common, &run)?;
+            }
+        }
+    }
     if !opts.observe_only
         && !opts.take_over
         && read.error.is_none()
+        && !runsel::ended(&read.ledger.records)
         && crate::managed::has_collectible(&read.ledger.records)
     {
         observe_for_managed(&run)?;
@@ -4984,6 +5002,52 @@ mod tests {
     use crate::interp::Driven;
     use af_core::Blocked;
     use serde_json::json;
+
+    #[test]
+    fn continue_reexec_is_only_eligible_for_a_readable_live_run() {
+        use super::*;
+
+        let run = "0192f3a4-5b6c-7000-8000-000000000078";
+        let mut genesis = rec(
+            "run.created",
+            json!({
+                "kit_version": "v", "render_format": "r", "pricing_digest": "p",
+                "prompt_protocol_digest": "q", "providers": [],
+                "host_compat": {"host": "generic", "registered": false, "roles": []},
+                "enforcement": "none", "integration_base_oid": "aaaa",
+                "cost": {"coverage": "controller_spawned_only"}
+            }),
+            None,
+            None,
+        );
+        genesis.insert("run".into(), json!(run));
+        let opts = ContinueOpts::default();
+        let live = af_core::ledger::seal_genesis(run, genesis).unwrap();
+        assert!(continue_can_reexec(&opts, &af_core::read(&live, run)));
+        assert!(!continue_can_reexec(
+            &opts,
+            &af_core::read(b"corrupt\n", run)
+        ));
+        for (kind, payload) in [
+            ("run.done", json!({"sha": "aaaa"})),
+            (
+                "run.aborted",
+                json!({
+                    "authorized_by": Principal::Human.authorized_by(),
+                    "recorded_by": principal::recorded_by_agent(),
+                }),
+            ),
+        ] {
+            let mut terminal = rec(kind, payload, None, None);
+            terminal.insert("run".into(), json!(run));
+            let mut bytes = live.clone();
+            bytes.extend(af_core::ledger::seal_next(&live, run, terminal).unwrap());
+            let read = af_core::read(&bytes, run);
+            assert!(read.error.is_none());
+            assert!(runsel::ended(&read.ledger.records));
+            assert!(!continue_can_reexec(&opts, &read));
+        }
+    }
 
     #[test]
     fn merge_more_replaces_render_and_render_blocked_and_adds_edges() {
