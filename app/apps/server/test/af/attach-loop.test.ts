@@ -45,6 +45,7 @@ describe("AfAttachLoop", () => {
   let tokens: McpTokenStore;
   let runner: RunnerPort;
   let runnerShouldThrow: Error | null;
+  let simulatedTime: number;
 
   const localHost = "desktop-local-id-123";
 
@@ -86,6 +87,7 @@ describe("AfAttachLoop", () => {
       {
         lockedAfPath: "/opt/af/bin/af",
         statusDir: join(env.dir, "af-status"),
+        now: () => simulatedTime,
         ...optionsPartial,
       },
     );
@@ -93,6 +95,7 @@ describe("AfAttachLoop", () => {
 
   beforeEach(() => {
     env = createGithubEnv();
+    simulatedTime = 1_700_000_000_000;
     projDir = mkdtempSync(join(tmpdir(), "af-test-proj-"));
     projDbPath = join(projDir, "test-projection.db");
     projDb = new ProjectionDb(projDbPath);
@@ -226,11 +229,18 @@ describe("AfAttachLoop", () => {
     if (startCmd && startCmd.name === "session.start") {
       expect(startCmd.input).toBeUndefined();
       expect(startCmd.providerId).toBe("claude");
+      expect(startCmd.options.autonomy).toBe("supervised");
       expect(startCmd.options.afScope).toBeDefined();
       expect(startCmd.options.afScope?.run).toBe("run-1");
       expect(startCmd.options.afScope?.task).toBe("t1");
       expect(startCmd.options.afScope?.attempt).toBe(1);
       expect(startCmd.options.afScope?.afPath).toBe("/opt/af/bin/af");
+
+      const repoSession = env.repo.get(startCmd.sessionId);
+      expect(repoSession).toBeDefined();
+      expect(repoSession.status).toBe("idle");
+      expect(repoSession.af_run).toBe("run-1");
+      expect(repoSession.workKey).toBe("card:c1");
     }
   });
 
@@ -251,6 +261,16 @@ describe("AfAttachLoop", () => {
             run: "run-other",
             card_state: "IDLE",
           },
+          {
+            key: "card:c-nullhost",
+            origin: "card:c-nullhost",
+            title: "Task Null Host",
+            provider: "claude",
+            host: null,
+            request_id: "req-nullhost",
+            run: "run-nullhost",
+            card_state: "IDLE",
+          },
         ],
         [
           {
@@ -259,6 +279,20 @@ describe("AfAttachLoop", () => {
             intent_pending: false,
             origin: "card:c-other",
             request_id: "req-other",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+          {
+            run: "run-nullhost",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-nullhost",
+            request_id: "req-nullhost",
             attempt: { task: "t1", n: 1 },
             waiting_on: "none",
             scope: { frozen: false, leaves: [] },
@@ -402,6 +436,7 @@ describe("AfAttachLoop", () => {
       {
         ...sampleSession,
         id: "sess-live-af",
+        projectId: env.githubProject.id,
         workKey: "card:c-live",
         status: "running",
         af_run: "run-live",
@@ -418,10 +453,44 @@ describe("AfAttachLoop", () => {
 
     hostedSessionIds.add("sess-live-af");
 
-    const loop = createLoop();
-    const res = await loop.tick();
+    const restartLoop = createLoop();
+    const res = await restartLoop.tick();
     expect(res.attachedCardKeys).toEqual([]);
     expect(res.skippedCardKeys).toEqual([`${env.githubProject.id}:card:c-live`]);
+    expect(runnerCalls.filter((c) => c.name === "session.start")).toHaveLength(0);
+
+    env.repo.create(
+      {
+        ...sampleSession,
+        id: "sess-af-cutoff",
+        projectId: env.githubProject.id,
+        workKey: "card:c-cutoff",
+        status: "running",
+        af_run: "run-cutoff",
+        afScope: {
+          run: "run-cutoff",
+          task: "t1",
+          attempt: 1,
+          statusFile: join(env.dir, "scope-cutoff.json"),
+          afPath: "/opt/af/bin/af",
+        },
+        resumeToken: "tok-af-cutoff",
+      },
+      startMeta,
+    );
+
+    env.repo.create(
+      {
+        ...sampleSession,
+        id: "sess-regular-cutoff",
+        status: "running",
+        provider: "claude",
+        resumeToken: "tok-normal",
+        af_run: null,
+        afScope: undefined,
+      },
+      startMeta,
+    );
 
     const continueAfterRestart = vi.fn(async () => {});
     const sessionRecovery = new SessionRecovery({
@@ -438,7 +507,8 @@ describe("AfAttachLoop", () => {
     });
 
     await sessionRecovery.onRunnerReady();
-    expect(continueAfterRestart).not.toHaveBeenCalled();
+    expect(continueAfterRestart).toHaveBeenCalledTimes(1);
+    expect(continueAfterRestart).toHaveBeenCalledWith("sess-regular-cutoff", expect.any(String));
 
     const turnRecord: TurnRecord = {
       id: "u1",
@@ -453,7 +523,7 @@ describe("AfAttachLoop", () => {
     };
 
     const afSession = env.repo.get("sess-live-af");
-    const afDecision = planRetry(afSession, [turnRecord], {
+    const afDecision = planRetry({ ...afSession, status: "idle" }, [turnRecord], {
       enabled: true,
       delaysMs: [1000],
       usageMarginMs: 1000,
@@ -474,21 +544,6 @@ describe("AfAttachLoop", () => {
       usageMarginMs: 1000,
     });
     expect(regDecision.action).toBe("retry");
-
-    env.repo.create(
-      {
-        ...sampleSession,
-        id: "sess-regular-cutoff",
-        status: "running",
-        provider: "claude",
-        resumeToken: "tok-normal",
-        af_run: null,
-        afScope: undefined,
-      },
-      startMeta,
-    );
-    await sessionRecovery.onRunnerReady();
-    expect(continueAfterRestart).toHaveBeenCalledWith("sess-regular-cutoff", expect.any(String));
   });
 
   it("no continue string", async () => {
@@ -581,12 +636,42 @@ describe("AfAttachLoop", () => {
   });
 
   it("not live means no attach", async () => {
-    const worktreePath = join(env.dir, "int-run-refused");
+    const worktreePath = join(env.dir, "int-run-notlive");
     mkdirSync(worktreePath, { recursive: true });
 
     projDb.applySnapshot(
       buildSnapshot(
         [
+          {
+            key: "card:c-paused",
+            origin: "card:c-paused",
+            title: "Paused",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-paused",
+            run: "run-paused",
+            card_state: "PAUSED",
+          },
+          {
+            key: "card:c-aborting",
+            origin: "card:c-aborting",
+            title: "Aborting",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-aborting",
+            run: "run-aborting",
+            card_state: "ABORTING",
+          },
+          {
+            key: "card:c-cancelled",
+            origin: "card:c-cancelled",
+            title: "Cancelled",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-cancelled",
+            run: "run-cancelled",
+            card_state: "CANCELLED",
+          },
           {
             key: "card:c-refused",
             origin: "card:c-refused",
@@ -599,6 +684,48 @@ describe("AfAttachLoop", () => {
           },
         ],
         [
+          {
+            run: "run-paused",
+            desired: "paused",
+            intent_pending: false,
+            origin: "card:c-paused",
+            request_id: "req-paused",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "PAUSED",
+            worktree: worktreePath,
+          },
+          {
+            run: "run-aborting",
+            desired: "aborted",
+            intent_pending: false,
+            origin: "card:c-aborting",
+            request_id: "req-aborting",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "ABORTING",
+            worktree: worktreePath,
+          },
+          {
+            run: "run-cancelled",
+            desired: "aborted",
+            intent_pending: false,
+            origin: "card:c-cancelled",
+            request_id: "req-cancelled",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "CANCELLED",
+            worktree: worktreePath,
+          },
           {
             run: "run-refused",
             desired: "live",
@@ -624,6 +751,67 @@ describe("AfAttachLoop", () => {
     expect(res.attachedCardKeys).toEqual([]);
     expect(res.skippedCardKeys).toEqual([`${env.githubProject.id}:card:c-refused`]);
     expect(loop.getBackoffStates()).toHaveLength(0);
+  });
+
+  it("treats scope status refused file on process event as refusal without fast exit", async () => {
+    const worktreePath = join(env.dir, "int-run-scoperef");
+    mkdirSync(worktreePath, { recursive: true });
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-scoperef",
+            origin: "card:c-scoperef",
+            title: "Scope Refused",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-scoperef",
+            run: "run-scoperef",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-scoperef",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-scoperef",
+            request_id: "req-scoperef",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    const loop = createLoop();
+    await loop.tick();
+    const startCmd = runnerCalls.find((c) => c.name === "session.start");
+    expect(startCmd).toBeDefined();
+    const sessId = (startCmd as { sessionId: string }).sessionId;
+    const statusFile = (startCmd as { options: { afScope?: { statusFile: string } } }).options
+      .afScope?.statusFile;
+    expect(statusFile).toBeDefined();
+    if (statusFile) {
+      writeFileSync(statusFile, JSON.stringify({ scope: "refused", reason: "gate closed" }));
+    }
+
+    loop.handleProcessEvent({
+      kind: "session.process",
+      sessionId: sessId,
+      state: "exited",
+      exitCode: 2,
+      reason: "ended",
+    });
+
+    expect(loop.getBackoffStates()).toHaveLength(0);
+    expect(revokedTokens.has("mcp-token-1")).toBe(true);
   });
 
   it("reattach issues new token", async () => {
@@ -715,7 +903,7 @@ describe("AfAttachLoop", () => {
             title: "Task Fast",
             provider: "claude",
             host: localHost,
-            request_id: "req-fast",
+            request_id: "req-fast-id",
             run: "run-fast",
             card_state: "IDLE",
           },
@@ -726,7 +914,7 @@ describe("AfAttachLoop", () => {
             desired: "live",
             intent_pending: false,
             origin: "card:c-fast",
-            request_id: "req-fast",
+            request_id: "req-fast-id",
             attempt: { task: "t1", n: 1 },
             waiting_on: "none",
             scope: { frozen: false, leaves: [] },
@@ -761,7 +949,7 @@ describe("AfAttachLoop", () => {
         sessionId: sessId,
         state: "exited",
         exitCode: 1,
-        error: { message: "Segmentation fault in worker" },
+        error: { message: "Segmentation fault in worker", detail: "stderr trace tail line 42" },
         reason: "ended",
       });
     }
@@ -780,17 +968,30 @@ describe("AfAttachLoop", () => {
     expect(item.id).toBe(`af:${env.githubProject.id}:card:c-fast:attach_failed`);
     expect(item.kind).toBe("attach_failed");
     expect(item.attempts).toBe(3);
+    expect(item.requestId).toBe("req-fast-id");
     expect(item.body).toContain("exit code 1");
-    expect(item.body).toContain("Segmentation fault in worker");
+    expect(item.body).toContain("stderr trace tail line 42");
 
     const parsed = InboxItem.safeParse(item);
     expect(parsed.success).toBe(true);
 
-    const futureTime = Date.now() + 300_001;
-    expect(loop.isBackedOff(`${env.githubProject.id}:card:c-fast`, futureTime)).toBe(false);
+    const matchingQuery = getAttachFailedInboxItems(loop, projDb, localHost, undefined, {
+      projectId: env.githubProject.id,
+      status: "open",
+    });
+    expect(matchingQuery).toHaveLength(1);
 
-    const futureInbox = getAttachFailedInboxItems(loop, projDb, localHost, futureTime);
-    expect(futureInbox).toHaveLength(0);
+    const nonMatchingQuery = getAttachFailedInboxItems(loop, projDb, localHost, undefined, {
+      projectId: "other-project",
+    });
+    expect(nonMatchingQuery).toHaveLength(0);
+
+    simulatedTime += 300_001;
+    expect(loop.isBackedOff(`${env.githubProject.id}:card:c-fast`)).toBe(false);
+
+    runnerCalls = [];
+    const tick5 = await loop.tick();
+    expect(tick5.attachedCardKeys).toEqual([`${env.githubProject.id}:card:c-fast`]);
   });
 
   it("disable proof: healthy run duration resets fast exit counter and avoids backoff", async () => {
@@ -833,22 +1034,39 @@ describe("AfAttachLoop", () => {
     const loop = createLoop(
       {},
       {
-        fastExitThresholdMs: 50,
+        fastExitThresholdMs: 5_000,
         maxFastExits: 2,
       },
     );
 
     await loop.tick();
-    const startCmd = runnerCalls.find((c) => c.name === "session.start");
-    expect(startCmd).toBeDefined();
-    const sessId = (startCmd as { sessionId: string }).sessionId;
+    const start1 = runnerCalls.find((c) => c.name === "session.start");
+    expect(start1).toBeDefined();
+    const sess1 = (start1 as { sessionId: string }).sessionId;
     hostedSessionIds.clear();
-
-    await new Promise((r) => setTimeout(r, 60));
 
     loop.handleProcessEvent({
       kind: "session.process",
-      sessionId: sessId,
+      sessionId: sess1,
+      state: "exited",
+      exitCode: 1,
+      reason: "ended",
+    });
+    expect(loop.getBackoffStates()).toHaveLength(1);
+    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
+
+    runnerCalls = [];
+    await loop.tick();
+    const start2 = runnerCalls.find((c) => c.name === "session.start");
+    expect(start2).toBeDefined();
+    const sess2 = (start2 as { sessionId: string }).sessionId;
+    hostedSessionIds.clear();
+
+    simulatedTime += 6_000;
+
+    loop.handleProcessEvent({
+      kind: "session.process",
+      sessionId: sess2,
       state: "exited",
       exitCode: 0,
       reason: "ended",
@@ -856,6 +1074,67 @@ describe("AfAttachLoop", () => {
 
     expect(loop.getBackoffStates()).toHaveLength(0);
     expect(loop.isBackedOff(`${env.githubProject.id}:card:c-healthy`)).toBe(false);
+  });
+
+  it("deduplicates launch rejection with handleProcessEvent exit", async () => {
+    const worktreePath = join(env.dir, "int-run-dedup");
+    mkdirSync(worktreePath, { recursive: true });
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-dedup",
+            origin: "card:c-dedup",
+            title: "Task Dedup",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-dedup",
+            run: "run-dedup",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-dedup",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-dedup",
+            request_id: "req-dedup",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    runnerShouldThrow = new RunnerCommandError("open_failed", "failed to spawn process");
+
+    const loop = createLoop();
+    await loop.tick();
+
+    expect(loop.getBackoffStates()).toHaveLength(1);
+    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
+
+    const startCmd = runnerCalls.find((c) => c.name === "session.start");
+    expect(startCmd).toBeDefined();
+    const sessId = (startCmd as { sessionId: string }).sessionId;
+
+    loop.handleProcessEvent({
+      kind: "session.process",
+      sessionId: sessId,
+      state: "exited",
+      exitCode: 1,
+      reason: "ended",
+    });
+
+    expect(loop.getBackoffStates()).toHaveLength(1);
+    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
   });
 
   it("transient runner failure does not count toward fast exit backoff", async () => {
@@ -1020,7 +1299,7 @@ describe("AfAttachLoop", () => {
             host: localHost,
             request_id: "req-prune",
             run: "run-prune",
-            card_state: "RUNNING",
+            card_state: "WORKING",
           },
         ],
         [
@@ -1035,7 +1314,92 @@ describe("AfAttachLoop", () => {
             scope: { frozen: false, leaves: [] },
             cleanup: { pending: [], recovery: [] },
             lock: { held: false },
-            card_state: "RUNNING",
+            card_state: "WORKING",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    await loop.tick();
+    expect(loop.getBackoffStates()).toHaveLength(0);
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-prune",
+            origin: "card:c-prune",
+            title: "Task Prune",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-prune",
+            run: "run-prune",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-prune",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-prune",
+            request_id: "req-prune",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    runnerCalls = [];
+    await loop.tick();
+    const start2 = runnerCalls.find((c) => c.name === "session.start");
+    expect(start2).toBeDefined();
+    const sessId2 = (start2 as { sessionId: string }).sessionId;
+    hostedSessionIds.clear();
+
+    loop.handleProcessEvent({
+      kind: "session.process",
+      sessionId: sessId2,
+      state: "exited",
+      exitCode: 1,
+      reason: "ended",
+    });
+    expect(loop.getBackoffStates()).toHaveLength(1);
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-prune",
+            origin: "card:c-prune",
+            title: "Task Prune",
+            provider: "claude",
+            host: "different-host-now",
+            request_id: "req-prune",
+            run: "run-prune",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-prune",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-prune",
+            request_id: "req-prune",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
             worktree: worktreePath,
           },
         ],
@@ -1116,7 +1480,6 @@ describe("AfAttachLoop", () => {
       lockPath,
       JSON.stringify({
         schema: 1,
-        updated_at: new Date().toISOString(),
         af: {
           path: fakeAfBin,
           sha256: "0".repeat(64),
@@ -1157,7 +1520,10 @@ describe("AfAttachLoop", () => {
       ),
     );
 
-    const loop = createLoop({}, { lockedAfPath: undefined });
+    const loop = createLoop(
+      { stateRoot: undefined },
+      { lockedAfPath: undefined, isLoginShellApplied: () => true },
+    );
     const res = await loop.tick();
     expect(res.attachedCardKeys).toEqual([`${env.githubProject.id}:card:c-lockres`]);
 
@@ -1225,5 +1591,64 @@ describe("AfAttachLoop", () => {
     const res = await loop.tick();
     expect(res.attachedCardKeys).toEqual([]);
     expect(runnerCalls.filter((c) => c.name === "session.start")).toHaveLength(0);
+  });
+
+  it("tickInFlight guards against concurrent execution", async () => {
+    const worktreePath = join(env.dir, "int-run-concurrent");
+    mkdirSync(worktreePath, { recursive: true });
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-concurrent",
+            origin: "card:c-concurrent",
+            title: "Task Concurrent",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-concurrent",
+            run: "run-concurrent",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-concurrent",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-concurrent",
+            request_id: "req-concurrent",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    const slowRunner = {
+      ...runner,
+      request: async (command: RunnerCommandOf<RunnerCommandName>) => {
+        if (command.name === "session.start") {
+          await new Promise((r) => setTimeout(r, 50));
+          return { resumeToken: "tok-slow" };
+        }
+        if (command.name === "runner.status") {
+          return { sessions: [] };
+        }
+        return {};
+      },
+    } as unknown as RunnerPort;
+
+    const loop = createLoop({ runner: slowRunner });
+
+    const [res1, res2] = await Promise.all([loop.tick(), loop.tick()]);
+
+    const totalAttached = res1.attachedCardKeys.length + res2.attachedCardKeys.length;
+    expect(totalAttached).toBe(1);
   });
 });
