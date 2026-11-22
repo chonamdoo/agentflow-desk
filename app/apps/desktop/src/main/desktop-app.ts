@@ -148,7 +148,6 @@ export class DesktopApp {
         onUnexpectedExit: (code) => void this.onServerExit(code),
         log: this.log,
       });
-      this.startingServer = null;
     } catch (error) {
       this.log(`app: no server: ${String(error)}`);
       await dialog.showMessageBox({
@@ -159,6 +158,8 @@ export class DesktopApp {
       });
       app.quit();
       return;
+    } finally {
+      this.startingServer = null;
     }
     this.conn.server?.send({ type: "update.state", state: this.updates.state });
     this.browser.connect(this.conn);
@@ -236,8 +237,11 @@ export class DesktopApp {
           await this.updates.installOnQuit();
           return;
         }
-        await (this.conn?.server ?? this.startingServer)?.stop({ stopRunner: false });
+        const toStop = [this.conn?.server, this.startingServer].filter((s): s is ServerProcess =>
+          Boolean(s),
+        );
         this.startingServer = null;
+        await Promise.all(toStop.map((s) => s.stop({ stopRunner: false })));
         this.tray?.destroy();
       } catch (error) {
         // A failed step must not leave the app unable to quit.

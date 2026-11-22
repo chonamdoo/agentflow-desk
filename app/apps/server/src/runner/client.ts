@@ -456,6 +456,7 @@ export class RunnerClient {
   }
 
   private handle(msg: RunnerToServerMessage, settle: (error?: Error) => void): void {
+    if (this.stopped) return;
     switch (msg.type) {
       case "welcome":
         this.onWelcome(msg);

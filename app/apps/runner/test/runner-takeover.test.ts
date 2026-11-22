@@ -4,10 +4,11 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { RUNNER_PROTOCOL_VERSION, type RunnerLock, type SessionOptions } from "@codeden/contracts";
 import { FakeProvider, type ProviderSession } from "@codeden/providers";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isAlive, type RunningRunner, readLock, startRunner } from "../src";
-import { isLockOwner } from "../src/lock";
+import { assertSingleInstance, isLockOwner } from "../src/lock";
 import type { ProcessRow } from "../src/process/inside";
+import * as tree from "../src/process/tree";
 import { removeDir, TestServer, tempDir, waitUntil } from "./helpers";
 
 let home: string;
@@ -114,6 +115,13 @@ describe("isLockOwner (#588)", () => {
         "/home/me/.codeden",
       ),
     ).toBe(false);
+    expect(
+      isLockOwner(
+        row({ commandLine: "/usr/bin/python3 --home /tmp/runner-test/home" }),
+        lock,
+        "/tmp/runner-test/home",
+      ),
+    ).toBe(false);
     expect(isLockOwner(row({ commandLine: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ startedAt: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ pid: 43 }), lock, "/home/me/.codeden")).toBe(false);
@@ -199,5 +207,21 @@ describe("starting beside a runner that does not answer (#588)", () => {
 
     runner = await startRunner({ home, enableFakeProvider: true });
     expect(isAlive(other.pid ?? 0)).toBe(true);
+  });
+
+  it("refuses to start when stopping previous runner times out or fails", async () => {
+    const hung = idleProcess(["--home", home]);
+    await waitUntil(() => hung.pid !== undefined && isAlive(hung.pid));
+    const lock = lockOf({ pid: hung.pid, port: await closedPort() });
+    writeLockFile(lock);
+
+    const spy = vi.spyOn(tree, "waitForExit").mockResolvedValue(false);
+    try {
+      await expect(assertSingleInstance(join(home, "runner", "runner.json"), home)).rejects.toThrow(
+        `Failed to stop previous runner (pid ${hung.pid}); refusing to start duplicate runner`,
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

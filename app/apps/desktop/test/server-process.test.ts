@@ -73,13 +73,18 @@ describe("ServerProcess.start", () => {
     async () => {
       const home = mkdtempSync(join(tmpdir(), "codeden-shell-path-off-"));
       const server = stuckServer([], home);
+      const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
       vi.stubEnv("CODEDEN_LOGIN_SHELL", "0");
       vi.stubEnv("SHELL", "/bin/zsh");
+      vi.stubEnv("ZDOTDIR", home);
+      vi.stubEnv("PATH", systemPath);
       vi.stubEnv("STUCK_SERVER_MODE", "record-path");
+      writeFileSync(join(home, ".zprofile"), 'export PATH="$ZDOTDIR/homebrew/bin:$PATH"\n');
       try {
         await server.start();
         const path = readFileSync(join(home, "server-path"), "utf8");
-        expect(path).toBe(process.env.PATH);
+        expect(path).toBe(systemPath);
+        expect(path).not.toContain("homebrew/bin");
       } finally {
         await server.stop({ stopRunner: false });
       }

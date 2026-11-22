@@ -37,13 +37,14 @@ const START_SLACK_MS = 2_000;
 
 function passesHome(line: string, home: string): boolean {
   if (!home) return false;
-  if (!/(?:runner(?:\.js)?|main\.ts|codeden-runner)\b/i.test(line)) return false;
-  for (let at = line.indexOf(home); at !== -1; at = line.indexOf(home, at + 1)) {
-    const before = line.slice(0, at);
-    const after = line[at + home.length] ?? " ";
-    if (/[\s"']/.test(after) && /(?:--home(?:=|\s+)["']?$)/.test(before)) return true;
-  }
-  return false;
+  const homeArgMatch = /(?:^|\s)--home(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(line);
+  if (!homeArgMatch) return false;
+  const passedHome = homeArgMatch[1] ?? homeArgMatch[2] ?? homeArgMatch[3];
+  if (passedHome !== home) return false;
+  const leader = line.slice(0, homeArgMatch.index);
+  return /(?:^|[/\s"'])(?:codeden-runner|runner(?:\.(?:[cm]?[jt]s|exe))?|main\.[jt]s|codeden\s+runner)(?:[\s"']|$)/i.test(
+    leader,
+  );
 }
 
 export function isLockOwner(row: ProcessRow | undefined, lock: RunnerLock, home: string): boolean {
