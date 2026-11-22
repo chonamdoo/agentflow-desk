@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import {
   type AfBoardAllSnapshot,
+  hasCompleteWorktreeProjection,
   type ProjectionDb,
   parseBoardSnapshot,
   SnapshotValidationError,
@@ -401,7 +402,7 @@ export class Projector {
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
       try {
         this.db.applySnapshot(snapshot);
-        this.worktreeProjectionReady = true;
+        this.worktreeProjectionReady = hasCompleteWorktreeProjection(snapshot);
         this.lastRefreshAt = Date.now();
         this.safeNotifySnapshot(snapshot);
       } catch (applyErr) {

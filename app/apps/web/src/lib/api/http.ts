@@ -44,6 +44,10 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
       const payload = (await res.json().catch(() => null)) as {
         error?: string | { code?: string; message?: string };
         feature?: string;
+        code?: number;
+        stdout?: string;
+        stderr?: string;
+        timedOut?: boolean;
       } | null;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
       const errMessage =
@@ -52,12 +56,25 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
             ? `Feature "${payload.feature}" is disabled`
             : payload.error
           : payload?.error?.message;
+      const hasAfResult =
+        typeof payload?.code === "number" && typeof payload?.timedOut === "boolean";
+      const fallbackCode = hasAfResult
+        ? payload.timedOut
+          ? "af_timeout"
+          : "af_failed"
+        : res.status === 404
+          ? "not_found"
+          : "http_error";
+      const afDetail = hasAfResult ? (payload.stderr || payload.stdout || "").trim() : "";
+      const fallbackMessage = hasAfResult
+        ? payload.timedOut
+          ? `${method} ${path} timed out`
+          : afDetail
+            ? `${method} ${path} failed (exit ${payload.code}): ${afDetail}`
+            : `${method} ${path} failed (exit ${payload.code})`
+        : `${method} ${path} failed (${res.status})`;
       if (res.status === 401) onUnauthorized(errCode ?? "unauthorized");
-      throw new ApiRequestError(
-        res.status,
-        errCode ?? (res.status === 404 ? "not_found" : "http_error"),
-        errMessage ?? `${method} ${path} failed (${res.status})`,
-      );
+      throw new ApiRequestError(res.status, errCode ?? fallbackCode, errMessage ?? fallbackMessage);
     }
     return res;
   }

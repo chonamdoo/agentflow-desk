@@ -257,7 +257,8 @@ function applyCommand(board) {
       if (args[0] !== "answer") throw new Error(`Unsupported af decision command: ${args[0]}`);
       resolveAction(project, "decide");
       break;
-    case "approve":
+    case "continue":
+      if (!flag("--approve")) throw new Error("Missing --approve flag");
       resolveAction(project, "approve");
       break;
     case "reconcile":

@@ -59,54 +59,101 @@ afterEach(() => {
 describe("AgentFlow UI operations", () => {
   it.each([
     [
-      "HTTP 502",
+      "HTTP 502 missing receipt",
       () =>
         Response.json(
           { error: { code: "invalid_start_response", message: missingReceipt } },
           { status: 502 },
         ),
+      missingReceipt,
     ],
-    ["missing receipt on HTTP 200", () => Response.json(cliSuccess)],
-  ] as const)("keeps Start open on %s until a valid receipt arrives", async (_, failure) => {
-    const snapshot = await snapshotResponse(projectState);
-    const error = vi.spyOn(toast, "error");
-    const success = vi.spyOn(toast, "success");
-    const valid = {
-      ...cliSuccess,
-      requested: "00000000-0000-4000-8000-000000000001",
-      origin: "card:card-1",
-      run,
-    };
-    const start = vi
-      .fn()
-      .mockImplementationOnce(failure)
-      .mockImplementationOnce(() => Response.json(valid));
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
-        expect(url).toBe("http://desk/api/af/start");
-        return start();
-      }),
-    );
-    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+    [
+      "HTTP 502 non-zero exit",
+      () =>
+        Response.json(
+          {
+            error: { code: "af_start_failed", message: "af start failed (exit 2): on_hold" },
+            code: 2,
+            stdout: "",
+            stderr: "on_hold",
+            timedOut: false,
+          },
+          { status: 502 },
+        ),
+      "af start failed (exit 2): on_hold",
+    ],
+    [
+      "HTTP 502 raw non-zero exit body",
+      () =>
+        Response.json(
+          { code: 2, stdout: "", stderr: "repo is held", timedOut: false },
+          { status: 502 },
+        ),
+      "POST /af/start failed (exit 2): repo is held",
+    ],
+    [
+      "HTTP 504 timeout",
+      () =>
+        Response.json(
+          {
+            error: { code: "af_start_timeout", message: "af start timed out" },
+            code: 124,
+            stdout: "",
+            stderr: "",
+            timedOut: true,
+          },
+          { status: 504 },
+        ),
+      "af start timed out",
+    ],
+    ["missing receipt on HTTP 200", () => Response.json(cliSuccess), missingReceipt],
+  ] as const)(
+    "keeps Start open on %s until a valid receipt arrives",
+    async (_, failure, expectedMessage) => {
+      const snapshot = await snapshotResponse(projectState);
+      const error = vi.spyOn(toast, "error");
+      const success = vi.spyOn(toast, "success");
+      const valid = {
+        ...cliSuccess,
+        requested: "00000000-0000-4000-8000-000000000001",
+        origin: "card:card-1",
+        run,
+      };
+      const start = vi
+        .fn()
+        .mockImplementationOnce(failure)
+        .mockImplementationOnce(() => Response.json(valid));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+          expect(url).toBe("http://desk/api/af/start");
+          return start();
+        }),
+      );
+      renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
 
-    fireEvent.click(screen.getByTestId("af-action-new-task"));
-    fireEvent.change(screen.getByTestId("af-task-title-input"), { target: { value: "New task" } });
-    fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Run it" } });
-    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
-    await waitFor(() =>
-      expect(error).toHaveBeenCalledWith("조작 실패", { description: missingReceipt }),
-    );
-    expect(success).not.toHaveBeenCalled();
-    expect(screen.getByTestId("af-start-dialog")).toBeTruthy();
-    expect((screen.getByTestId("af-task-title-input") as HTMLInputElement).value).toBe("New task");
+      fireEvent.click(screen.getByTestId("af-action-new-task"));
+      fireEvent.change(screen.getByTestId("af-task-title-input"), {
+        target: { value: "New task" },
+      });
+      fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Run it" } });
+      fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith("조작 실패", { description: expectedMessage }),
+      );
+      expect(success).not.toHaveBeenCalled();
+      expect(screen.getByTestId("af-start-dialog")).toBeTruthy();
+      expect((screen.getByTestId("af-task-title-input") as HTMLInputElement).value).toBe(
+        "New task",
+      );
 
-    fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
-    await waitFor(() => expect(screen.queryByTestId("af-start-dialog")).toBeNull());
-    expect(start).toHaveBeenCalledTimes(2);
-    expect(success).toHaveBeenCalledExactlyOnceWith("작업을 시작했습니다.");
-  });
+      fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+      await waitFor(() => expect(screen.queryByTestId("af-start-dialog")).toBeNull());
+      expect(start).toHaveBeenCalledTimes(2);
+      expect(success).toHaveBeenCalledExactlyOnceWith("작업을 시작했습니다.");
+    },
+  );
 
   it("refreshes and shows pending feedback when hold is recorded with exit 4", async () => {
     const before = await snapshotResponse(projectState);

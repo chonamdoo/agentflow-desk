@@ -592,7 +592,7 @@ export class SessionService {
 
   // ---------------------------------------------------------------- internals
 
-  private isAfSession(session: Session): boolean {
+  isAfSession(session: Session): boolean {
     return Boolean(
       this.deps.legacyGuard?.sessionRun(session) ?? session.af_run ?? session.afScope?.run,
     );

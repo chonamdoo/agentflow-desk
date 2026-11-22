@@ -1101,13 +1101,57 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       composition: "core-stage1",
       task: "Should return 2",
     });
-    expect(earlyFail.status).toBe(200);
+    expect(earlyFail.status).toBe(502);
     expect(earlyFail.json).toEqual({
+      error: {
+        code: "af_start_failed",
+        message: "af start failed (exit 2): af: on_hold: repo is held",
+      },
       code: 2,
       stdout: "",
       stderr: "af: on_hold: repo is held\n",
       timedOut: false,
     });
+
+    h.calls.length = 0;
+    h.setResponder(() => ({
+      code: 124,
+      stdout: "",
+      stderr: "timed out",
+      timedOut: true,
+    }));
+    const timedOutStart = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-timeout",
+      title: "Timed out",
+      provider: "claude",
+      composition: "core-stage1",
+      task: "Should timeout",
+    });
+    expect(timedOutStart.status).toBe(504);
+    expect(timedOutStart.json).toEqual({
+      error: {
+        code: "af_start_timeout",
+        message: "af start timed out",
+      },
+      code: 124,
+      stdout: "",
+      stderr: "timed out",
+      timedOut: true,
+    });
+
+    const staleFallbackHarness = createHarness({
+      projects: [{ id: "af-b", path: "/tmp/af-repos/old-path" }],
+      resolveProjectPath: async (projectId) =>
+        projectId === "af-a" ? "/tmp/af-repos/old-path" : undefined,
+    });
+    const staleHold = await postOp(staleFallbackHarness.app, "hold", {
+      project: "af-a",
+      mode: "pause",
+    });
+    expect(staleHold.status).toBe(404);
+    expect(staleHold.json).toMatchObject({ error: { code: "project_not_found" } });
+    expect(staleFallbackHarness.calls).toHaveLength(0);
   });
 
   it("client disconnect and mid-flight promise error handling avoid compensating calls and unhandled rejections (real SIGKILL X10 awaits C9)", async () => {

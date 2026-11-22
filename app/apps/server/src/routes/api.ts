@@ -105,7 +105,8 @@ export function createApi(ctx: ApiContext) {
       getRun: async (project, run) => getProjectionDb()?.getRun(project, run) ?? null,
     },
     resolveProjectPath: async (idOrPath: string) => {
-      return projectView().get(idOrPath)?.path;
+      const view = projectView();
+      return view.active ? view.projected(idOrPath)?.path : view.get(idOrPath)?.path;
     },
     hostId: ctx.hostId ?? "",
     homeDir: s.paths.home,

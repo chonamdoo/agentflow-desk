@@ -54,7 +54,12 @@ export function projectRoutes(
     .post("/", jsonBody(CreateProjectRequest), async (c) => {
       const created = await s.projects.create(c.req.valid("json"));
       view().saveLinks();
-      return c.json(created, 201);
+      const current = view();
+      const project =
+        current.active && current.projected(created.project.path)
+          ? (current.get(created.project.path) ?? created.project)
+          : created.project;
+      return c.json({ ...created, project }, 201);
     })
     .put("/order", jsonBody(ReorderProjectsRequest), (c) =>
       c.json({ projects: s.projects.reorder(c.req.valid("json").projectIds) }),

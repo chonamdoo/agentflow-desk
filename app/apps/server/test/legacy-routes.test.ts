@@ -1315,6 +1315,7 @@ describe("M1 C7 legacy CodeDen route guards", () => {
     try {
       const run = {
         run: "run-in-progress",
+        worktree: join(dir, "wt", "run-in-progress"),
         desired: "live" as const,
         intent_pending: false,
         origin: null,

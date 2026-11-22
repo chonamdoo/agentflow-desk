@@ -11,7 +11,7 @@ import {
   canonicalPath,
   createAfLegacyRouteGuard,
 } from "./legacy-guard";
-import type { ProjectionDb } from "./projection-db";
+import { isValidWorktreePath, type ProjectionDb, runRequiresWorktree } from "./projection-db";
 import type { AfInvokeFn } from "./routes-table";
 
 export function createLiveAfLegacyGuard(
@@ -58,8 +58,18 @@ export function createLiveAfLegacyGuard(
 
   const registeredWorktrees = (): readonly string[] | null => {
     if (!worktreesReady() || !projectionDb.isInitialized()) return null;
-    const list = projectionDb.getRuns().flatMap(({ row }) => (row.worktree ? [row.worktree] : []));
-    return projectionDb.isInitialized() ? list : null;
+    const runs = projectionDb.getRuns();
+    if (!projectionDb.isInitialized()) return null;
+    const list: string[] = [];
+    for (const { row } of runs) {
+      if (row.worktree != null) {
+        if (!isValidWorktreePath(row.worktree)) return null;
+        list.push(row.worktree);
+      } else if (runRequiresWorktree(row)) {
+        return null;
+      }
+    }
+    return list;
   };
 
   const isAfProject = (projectId: string, projectPath?: string | null): boolean => {

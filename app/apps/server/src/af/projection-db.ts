@@ -274,6 +274,34 @@ function isNullableString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
 }
 
+export function isValidWorktreePath(value: unknown): value is string {
+  return (
+    typeof value === "string" && value.length > 0 && isAbsolute(value) && !value.includes("\0")
+  );
+}
+
+export function runRequiresWorktree(run: { readonly card_state: string }): boolean {
+  return run.card_state === "WORKING";
+}
+
+export function hasCompleteWorktreeProjection(snapshot: AfBoardAllSnapshot): boolean {
+  if (!Array.isArray(snapshot.projects)) return false;
+  for (const entry of snapshot.projects) {
+    if (!isRecord(entry) || !isRecord(entry.board) || !Array.isArray(entry.board.runs)) {
+      return false;
+    }
+    for (const run of entry.board.runs) {
+      if (!isRecord(run) || typeof run.card_state !== "string") return false;
+      if (run.worktree != null) {
+        if (!isValidWorktreePath(run.worktree)) return false;
+      } else if (runRequiresWorktree(run as { card_state: string })) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function validateRunActions(actions: unknown, projectId: string, runIndex: number): void {
   if (actions === undefined || actions === null) return;
   if (!Array.isArray(actions)) {
@@ -339,13 +367,12 @@ function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntr
     if (seenRunIds.has(runItem.run)) {
       throw new Error(`Duplicate run id ${runItem.run} at index ${j} for ${entry.id}`);
     }
-    if (
-      runItem.worktree != null &&
-      (typeof runItem.worktree !== "string" ||
-        !isAbsolute(runItem.worktree) ||
-        runItem.worktree.includes("\0"))
-    ) {
-      throw new Error(`Invalid worktree for run ${runItem.run} in ${entry.id}`);
+    if (runItem.worktree != null) {
+      if (!isValidWorktreePath(runItem.worktree)) {
+        throw new Error(`Invalid worktree for run ${runItem.run} in ${entry.id}`);
+      }
+    } else if (runRequiresWorktree(runItem as { card_state: string })) {
+      throw new Error(`Missing worktree for WORKING run ${runItem.run} in ${entry.id}`);
     }
     seenRunIds.add(runItem.run);
     validateRunActions(runItem.actions, entry.id, j);
@@ -578,6 +605,8 @@ export class ProjectionDb {
       }
     }
 
+    const wasInitialized = this.isInitialized();
+
     const { committedEntries, writeErrors } = this.withRecovery(() => {
       const attemptCommitted: AfBoardProjectEntry[] = [];
       const attemptErrors: string[] = [];
@@ -610,7 +639,13 @@ export class ProjectionDb {
         }
 
         const upsertMeta = this.client.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)");
-        upsertMeta.run("board_schema", snapshot.schema);
+        if (
+          wasInitialized ||
+          attemptCommitted.length > 0 ||
+          (validationErrors.length === 0 && attemptErrors.length === 0)
+        ) {
+          upsertMeta.run("board_schema", snapshot.schema);
+        }
         upsertMeta.run("state_root", snapshot.state_root ?? "");
         upsertMeta.run("global_json", JSON.stringify(snapshot.global ?? null));
         upsertMeta.run("self_json", JSON.stringify(snapshot.self ?? null));

@@ -61,7 +61,11 @@ export class QueueService {
     // Taken out before anything is awaited: delivery can no longer pick it up.
     this.deps.outbox.remove(message, "sent");
     try {
-      await this.deps.sessions.steer(sessionId, message.input, { queued: true });
+      const isAf =
+        this.deps.sessions.isAfSession?.(session) ?? Boolean(session.af_run || session.afScope);
+      await (isAf
+        ? this.deps.sessions.steer(sessionId, message.input, { queued: true })
+        : this.deps.sessions.steer(sessionId, message.input));
       return { status: "steered" };
     } catch (error) {
       this.deps.outbox.restore(message);

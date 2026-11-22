@@ -14,6 +14,7 @@ import {
 import { currentTurn } from "../src/mcp/transcript";
 import { RESTART_CONTINUE_MESSAGE } from "../src/services/sessions/recovery";
 import { FakeFactoryGithub } from "./support/fake-factory-github";
+import { createEmptyAfInvoker, waitForAfProjectionReady } from "./support/harness";
 import { removeTree } from "./support/remove-tree";
 
 const TOKEN = "e".repeat(64);
@@ -32,11 +33,13 @@ const options = (): StartServerOptions => ({
   userHome: home,
   github: { sync: false },
   factory: { autoTick: false, github },
+  afInvoker: createEmptyAfInvoker(join(home, "af-state")),
 });
 
 beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), "codeden-recover-"));
   server = await startServer(options());
+  await waitForAfProjectionReady(server);
 });
 
 afterAll(async () => {
@@ -184,6 +187,7 @@ it("keeps a PM turn the user started through a server-only restart (#137)", asyn
   // Only the server restarts: the runner keeps the PM's turn going.
   await server.close();
   server = await startServer(options());
+  await waitForAfProjectionReady(server);
   await until(() => server.runner?.status.state === "connected");
   const after = server.services.sessionRepo.get(pmId);
   expect(after.status).toBe("waiting");

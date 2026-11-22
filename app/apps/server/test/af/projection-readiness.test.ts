@@ -231,3 +231,121 @@ it("reports a project state-root mismatch after the startup probe recovers", asy
   expect(snapshot.status).toBe(200);
   expect(await snapshot.json()).toMatchObject({ af: state });
 });
+
+it("fails closed on WORKING runs missing a valid absolute worktree and blocks only that worktree when present", async () => {
+  const worktree = join(home, "wt", "run-1");
+  const outsidePath = join(home, "outside");
+  const snapshotWithWorktree = (wt: unknown): AfBoardAllSnapshot => ({
+    schema: "af-board/1",
+    state_root: join(home, "machine"),
+    projects: [
+      {
+        id: "project-1",
+        path: join(home, "repo"),
+        board: {
+          cards: [],
+          runs: [
+            {
+              run: "run-1",
+              desired: "live",
+              card_state: "WORKING",
+              intent_pending: false,
+              origin: null,
+              request_id: null,
+              attempt: null,
+              waiting_on: "none",
+              lock: { held: false },
+              scope: { frozen: false, leaves: [] },
+              cleanup: { pending: [], recovery: [] },
+              ...(wt === undefined ? {} : { worktree: wt as string }),
+            },
+          ],
+        },
+      },
+    ],
+  });
+
+  let currentBoard = snapshotWithWorktree(undefined);
+  const { app, wiring, services } = mount(async (call) =>
+    call.argv.includes("--board") ? boardResult(currentBoard) : new Promise(() => {}),
+  );
+  app.notFound((c) => c.body(null, 204));
+  const start = vi.spyOn(services.sessions, "start").mockResolvedValue({ status: "skipped" });
+
+  const createInPath = (targetPath: string) =>
+    app.request("/api/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId: null, workspace: { path: targetPath } }),
+    });
+  const attachInPath = (targetPath: string) =>
+    app.request(`/ws/pty?ptyId=pty-test&cwd=${encodeURIComponent(targetPath)}`);
+
+  wiring.start();
+  await wiring.projector?.refresh();
+  for (const invalidWorktree of [undefined, null, "relative/worktree"]) {
+    currentBoard = snapshotWithWorktree(invalidWorktree);
+    await wiring.projector?.refresh();
+    expect(wiring.projector?.isWorktreeProjectionReady()).toBe(false);
+    for (const targetPath of [worktree, outsidePath]) {
+      for (const response of [await createInPath(targetPath), await attachInPath(targetPath)]) {
+        expect(response.status).toBe(503);
+        expect(await response.json()).toMatchObject({ error: { code: "projection_unavailable" } });
+      }
+    }
+    expect(start).not.toHaveBeenCalled();
+  }
+
+  currentBoard = snapshotWithWorktree(worktree);
+  await wiring.projector?.refresh();
+  expect(wiring.projector?.isWorktreeProjectionReady()).toBe(true);
+  for (const response of [await createInPath(worktree), await attachInPath(worktree)]) {
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: "af_worktree_forbidden" } });
+  }
+  expect(start).not.toHaveBeenCalled();
+  expect((await attachInPath(outsidePath)).status).toBe(204);
+  const createdOutside = await createInPath(outsidePath);
+  expect(createdOutside.status).toBe(200);
+  expect(await createdOutside.json()).toEqual({ status: "skipped" });
+  expect(start).toHaveBeenCalledTimes(1);
+
+  const directDb = new ProjectionDb(":memory:");
+  try {
+    directDb.applySnapshot(snapshotWithWorktree(worktree));
+    directDb.getProjects().forEach((p) => {
+      expect(p.id).toBe("project-1");
+    });
+    const rawRun = directDb.getRun("project-1", "run-1");
+    expect(rawRun).not.toBeNull();
+    const client = (
+      directDb as unknown as {
+        client: { prepare: (s: string) => { run: (...a: unknown[]) => void } };
+      }
+    ).client;
+    client
+      .prepare("UPDATE runs SET row_json = ? WHERE project = ? AND run = ?")
+      .run(JSON.stringify({ ...rawRun?.row, worktree: null }), "project-1", "run-1");
+    const directGuard = wiring.afGuard;
+    expect(directGuard).toBeDefined();
+    const { createLiveAfLegacyGuard } = await import("../../src/af/live-legacy-guard");
+    const sqliteGuard = createLiveAfLegacyGuard(
+      directDb,
+      async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+      home,
+    );
+    expect(() =>
+      sqliteGuard.assertCreateSessionAllowed(
+        { projectId: null, input: { text: "hi" }, workspace: { path: outsidePath } } as Parameters<
+          typeof sqliteGuard.assertCreateSessionAllowed
+        >[0],
+        null,
+      ),
+    ).toThrow("af worktree projection is unavailable");
+    expect(() => sqliteGuard.assertTerminalOpenAllowed(outsidePath)).toThrow(
+      "af worktree projection is unavailable",
+    );
+  } finally {
+    directDb.close();
+  }
+});

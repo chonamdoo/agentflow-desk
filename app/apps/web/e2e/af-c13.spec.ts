@@ -411,7 +411,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
   test("INBOX 화면에서 계산된 AF 항목 렌더링 및 해소 버튼 동작", async ({ page }) => {
     const repo = server.repo;
     const decisionWorktree = join(repo, "wt", "decision");
-    const approveArgv = ["approve", "--run", "run-app", "--token", "approval-e2e"];
+    const approveArgv = ["continue", "--run", "run-app", "--approve", "approval-e2e"];
     const choiceArgv = ["decision", "answer", "--worktree", decisionWorktree, "safe"];
 
     seedE2eSnapshot({
