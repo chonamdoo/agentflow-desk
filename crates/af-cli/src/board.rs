@@ -571,7 +571,10 @@ fn analyze_run_records(
         "live"
     };
     let intent_pending = has_intent && !has_aborted && !has_done && !has_aborted_marker;
-    let pause_request = run_dir.join("pause.request").exists();
+    let pause_request = scope::read_pause_request_in_dir(run_dir)
+        .ok()
+        .flatten()
+        .is_some();
 
     let attempt = records.and_then(af_core::next::session_reserved).map_or(
         Value::Null,
@@ -700,6 +703,31 @@ fn run_cleanup_ro(
             }
             if run_has_stale_files(run_dir, timer_cap) {
                 pending.push("stale_files".to_owned());
+            }
+        }
+        "paused" => {
+            if scope_view.frozen {
+                pending.push("thaw".to_owned());
+            }
+            for leaf in &scope_view.leaves {
+                pending.push(format!("leaf:{}", leaf.name));
+            }
+            if run_receipts_exist(common, run_id) {
+                pending.push("receipt".to_owned());
+            }
+            if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref()) {
+                pending.push("verify_dir".to_owned());
+            }
+            if run_index_lock_exists(common, records) {
+                pending.push("index_lock".to_owned());
+            }
+            if let Ok(Some(preq)) = scope::read_pause_request(common, run_id) {
+                let cur_boot = scope::current_boot_id();
+                if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id)
+                    || preq.boot_id != cur_boot
+                {
+                    pending.push("pause.request".to_owned());
+                }
             }
         }
         "done" => {

@@ -217,6 +217,18 @@ def test_pause_converges(tmp_path: Path) -> None:
         data = _wait_worker_report(report, sup)
         pids = list(data["all_pids"])
 
+        git_dir = started.ws_path / ".git"
+        if git_dir.is_file():
+            text = git_dir.read_text(encoding="utf-8").strip()
+            if text.startswith("gitdir:"):
+                raw_gd = Path(text.split("gitdir:", 1)[1].strip())
+                git_dir = raw_gd if raw_gd.is_absolute() else (started.ws_path / raw_gd).resolve()
+        elif not git_dir.is_dir():
+            git_dir = ctx.common
+        lock_file = git_dir / "index.lock"
+        lock_file.write_text("locked", encoding="utf-8")
+        assert lock_file.is_file(), "index.lock must be created"
+
         res = harness.run_af_env(
             ["pause", "--run", run_id],
             cwd=ctx.path,
@@ -238,10 +250,7 @@ def test_pause_converges(tmp_path: Path) -> None:
         claim_file = ctx.path / ".agent-flow" / "runs" / run_id / "active"
         assert claim_file.is_file(), f"claim file must remain for paused run: {claim_file}"
 
-        git_dir = started.ws_path / ".git"
-        if not git_dir.is_dir():
-            git_dir = ctx.common
-        assert not (git_dir / "index.lock").exists(), "index.lock must be removed"
+        assert not lock_file.exists(), "index.lock must be removed"
 
         records = harness.ledger_records(ctx.common, run_id)
         assert records, "ledger must not be empty"
@@ -388,6 +397,7 @@ def test_pause_from_inside_leaf(tmp_path: Path) -> None:
     assert run_id and started.ws_path
     report = tmp_path / "inleaf_report.json"
     worker_status = tmp_path / "worker.status"
+    req_file = ctx.common / "agent-flow" / "runs" / run_id / "pause.request"
     sup = None
     try:
         sup = _spawn_worker(
@@ -402,6 +412,8 @@ def test_pause_from_inside_leaf(tmp_path: Path) -> None:
                 str(af_bin),
                 "--call",
                 f"{af_bin} pause --run {run_id}",
+                "--check-req-exists",
+                str(req_file),
                 "--report",
                 str(report),
             ],
@@ -426,6 +438,16 @@ def test_pause_from_inside_leaf(tmp_path: Path) -> None:
         harness.wait_until(_call_finished, timeout_s=15.0, interval_s=0.02)
         final_data = json.loads(report.read_text(encoding="utf-8"))
         assert final_data["call_exit_code"] == 4, final_data
+        stdout_raw = final_data.get("call_stdout", "").strip()
+        stdout_json = json.loads(stdout_raw)
+        assert stdout_json.get("accepted") is True, f"out={stdout_raw}"
+        assert stdout_json.get("pause_request") is True, f"out={stdout_raw}"
+        assert stdout_json.get("run") == run_id, f"out={stdout_raw}"
+        assert stdout_json.get("leaf"), f"out={stdout_raw}"
+
+        assert final_data.get("req_file_existed") is True or req_file.exists(), (
+            "pause.request must exist before supervisor cleans it"
+        )
 
         deadline = time.monotonic() + 30.0
 
@@ -506,16 +528,7 @@ def test_stale_pause_request_is_dropped(tmp_path: Path) -> None:
             pass
         sup.wait(timeout=5.0)
 
-        rec_res = harness.run_af_env(
-            ["reconcile", "--run", run_id],
-            cwd=ctx.path,
-            binary=af_bin,
-            home=ctx.home,
-            state_root=ctx.state_root,
-            env=_merged_test_env(),
-            timeout=10.0,
-        )
-        assert not req_file.exists(), f"reconcile must drop stale pause.request: out={rec_res.stdout}"
+        assert req_file.is_file(), "stale pause.request must remain on disk before supervisor 2"
 
         report2 = tmp_path / "worker2.json"
         wstatus2 = tmp_path / "worker2.status"
@@ -528,9 +541,23 @@ def test_stale_pause_request_is_dropped(tmp_path: Path) -> None:
             attempt=1,
         )
         _wait_worker_report(report2, sup2, timeout_s=15.0)
+        time.sleep(1.0)
 
         records = harness.ledger_records(ctx.common, run_id)
-        assert not any(r["type"] == "run.paused" for r in records), "run must not be paused"
+        assert not any(r["type"] == "run.paused" for r in records), (
+            "stale pause.request must not pause the run under supervisor 2"
+        )
+
+        rec_res = harness.run_af_env(
+            ["reconcile", "--run", run_id],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(),
+            timeout=10.0,
+        )
+        assert not req_file.exists(), f"reconcile must drop stale pause.request: out={rec_res.stdout}"
     finally:
         _kill_proc(sup2)
         _kill_proc(sup)
@@ -876,6 +903,11 @@ def test_stale_thaw_after_second_pause(tmp_path: Path) -> None:
         count_after = len(fork_log2.read_text().splitlines())
         assert count_after == count_before, f"scope must not thaw: before={count_before} after={count_after}"
 
+        scope_dir = sroot / f"run-{run_id}"
+        events_text = (scope_dir / "cgroup.events").read_text(encoding="utf-8")
+        assert "frozen 1" in events_text, f"events must show frozen 1: {events_text}"
+        assert (scope_dir / "cgroup.freeze").read_text().strip() == "1", "cgroup.freeze must be 1"
+
         pause2_st = _proc_start_time(pause2_pid)
         _safe_kill_pid(pause2_pid, pause2_st, signal.SIGCONT)
         pause2_proc.wait(timeout=10.0)
@@ -949,6 +981,27 @@ def test_pause_crash_points(tmp_path: Path) -> None:
             timeout=15.0,
         )
         assert res2.returncode != 0
+
+        scope_dir2 = sroot2 / f"run-{run_id2}"
+        events2 = (scope_dir2 / "cgroup.events").read_text(encoding="utf-8")
+        assert "frozen 1" in events2, f"events must show frozen 1: {events2}"
+        assert (scope_dir2 / "cgroup.freeze").read_text().strip() == "1"
+
+        rec_res2 = harness.run_af_env(
+            ["reconcile", "--run", run_id2],
+            cwd=ctx2.path,
+            binary=af_bin,
+            home=ctx2.home,
+            state_root=ctx2.state_root,
+            env=_merged_test_env(),
+            timeout=10.0,
+        )
+        assert rec_res2.returncode == 0
+        harness.wait_until(
+            lambda: ("frozen 0" in (scope_dir2 / "cgroup.events").read_text(), "wait thawed cgroup"),
+            timeout_s=10.0,
+            interval_s=0.05,
+        )
 
         harness.wait_until(lambda: (all(_pid_alive(p) for p in pids2), "wait thawed worker"), timeout_s=15.0, interval_s=0.1)
 
@@ -1138,6 +1191,16 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
         )
         assert p_res.returncode == 0, f"pause rc={p_res.returncode}"
 
+        old_replay = harness.run_af_env(
+            ["replay", "--export", "--run", run_id],
+            cwd=ctx.path,
+            binary=old_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            timeout=15.0,
+        )
+        assert old_replay.returncode != 0, f"old replay must fail on paused ledger without relay: {old_replay.stdout}{old_replay.stderr}"
+
         old_res = harness.run_af_env(
             ["continue", "--run", run_id],
             cwd=ctx.path,
@@ -1153,7 +1216,7 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
         harness.cleanup_scope_root(sroot)
 
     ctx_old, sroot_old, started_old, _ = _setup_scoped_run(
-        tmp_path, subdir="new_read_old", binary=af_bin
+        tmp_path, subdir="new_read_old", binary=old_bin
     )
     run_id_old = started_old.run_id
     assert run_id_old

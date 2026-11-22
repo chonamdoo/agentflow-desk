@@ -1018,8 +1018,22 @@ pub fn desired_state_checked(
     Ok(DesiredState::Live)
 }
 
-pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<PauseRequest>> {
-    let run_fd = open_run_dirfd(common, run)?;
+pub fn read_pause_request_in_dir(run_dir: &Path) -> io::Result<Option<PauseRequest>> {
+    let run = run_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .strip_prefix("run-")
+        .unwrap_or("");
+    let run_fd = match rustix::fs::open(
+        run_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io::Error::from(e)),
+    };
     let fd = match openat(
         &run_fd,
         "pause.request",
@@ -1046,13 +1060,18 @@ pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<PauseRe
             format!("invalid pause.request: {e}"),
         )
     })?;
-    if req.schema != 1 || req.run != run {
+    if req.schema != 1 || (!run.is_empty() && req.run != run) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "pause.request schema or run mismatch",
         ));
     }
     Ok(Some(req))
+}
+
+pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<PauseRequest>> {
+    let run_dir = common.join("agent-flow").join("runs").join(run);
+    read_pause_request_in_dir(&run_dir)
 }
 
 pub fn publish_pause_request(
@@ -1063,8 +1082,16 @@ pub fn publish_pause_request(
     boot_id: &str,
 ) -> io::Result<()> {
     let run_fd = open_run_dirfd(common, run)?;
-    if let Ok(Some(_)) = read_pause_request(common, run) {
-        return Ok(());
+    if let Ok(Some(existing)) = read_pause_request(common, run) {
+        if existing.leaf == leaf && existing.supervisor == supervisor && existing.boot_id == boot_id
+        {
+            return Ok(());
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "pause.request already exists for another owner",
+            ));
+        }
     }
     let req = PauseRequest {
         schema: 1,
@@ -1114,7 +1141,17 @@ pub fn publish_pause_request(
         Err(e) if io::Error::from(e).kind() == io::ErrorKind::AlreadyExists => {
             let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
             match read_pause_request(common, run) {
-                Ok(Some(_)) => Ok(()),
+                Ok(Some(existing))
+                    if existing.leaf == leaf
+                        && existing.supervisor == supervisor
+                        && existing.boot_id == boot_id =>
+                {
+                    Ok(())
+                }
+                Ok(Some(_)) => Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "pause.request belongs to another owner",
+                )),
                 _ => Err(io::Error::from(e)),
             }
         }
@@ -1140,7 +1177,8 @@ pub fn remove_pause_request(common: &Path, run: &str) -> io::Result<()> {
 pub fn find_inleaf_worker_identity(common: &Path, run: &str) -> io::Result<(String, LeafReceipt)> {
     let run_dir = common.join("agent-flow").join("runs").join(run);
     if let Ok(Some(root)) = af_sandbox::cgroup::Root::from_run(&run_dir)
-        && let Ok(Some((_, leaf))) = af_sandbox::cgroup::self_leaf(&root)
+        && let Ok(Some((caller_run, leaf))) = af_sandbox::cgroup::self_leaf(&root)
+        && caller_run == run
         && let Ok(Some(rc)) = read_receipt_checked(common, run, &leaf)
     {
         return Ok((leaf, rc));
@@ -1148,7 +1186,6 @@ pub fn find_inleaf_worker_identity(common: &Path, run: &str) -> io::Result<(Stri
     let scope_dir = run_dir.join("scope");
     if let Ok(entries) = std::fs::read_dir(&scope_dir) {
         let my_pid = std::process::id();
-        let mut candidates = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(leaf) = name.strip_suffix(".json") {
@@ -1156,14 +1193,8 @@ pub fn find_inleaf_worker_identity(common: &Path, run: &str) -> io::Result<(Stri
                     if rc.child.as_ref().is_some_and(|c| c.pid == my_pid) {
                         return Ok((leaf.to_owned(), rc));
                     }
-                    if rc.role == "worker" {
-                        candidates.push((leaf.to_owned(), rc));
-                    }
                 }
             }
-        }
-        if candidates.len() == 1 {
-            return Ok(candidates.remove(0));
         }
     }
     Err(io::Error::other("cannot resolve caller leaf identity"))
@@ -2888,8 +2919,11 @@ fn execute_gated(
                 }
                 if wa.load(Ordering::Acquire) {
                     if let Ok(Some(preq)) = read_pause_request(&common_c, &run_c) {
+                        let cur_boot = current_boot_id();
                         let owner_match = seams::disabled("req_owner_check")
-                            || (preq.supervisor == sup_stamp && preq.leaf == leaf_name_c);
+                            || (preq.supervisor == sup_stamp
+                                && preq.leaf == leaf_name_c
+                                && preq.boot_id == cur_boot);
                         if owner_match {
                             let live = watch_dir
                                 .as_ref()
@@ -2906,6 +2940,7 @@ fn execute_gated(
                                     &common_c,
                                     &run_c,
                                     "request",
+                                    Some(&preq),
                                     Instant::now() + Duration::from_secs(10),
                                 );
                                 stopped = lock.lock().unwrap_or_else(|e| e.into_inner());

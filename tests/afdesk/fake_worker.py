@@ -93,6 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-children-on-exit", action="store_true")
     parser.add_argument("--run", default=None)
     parser.add_argument("--af-bin", default=None)
+    parser.add_argument("--check-req-exists", default=None)
     args = parser.parse_args(argv)
 
     start_mono = time.monotonic()
@@ -153,9 +154,27 @@ def main(argv: list[str] | None = None) -> int:
         if args.run and "AF_RUN" not in call_env:
             call_env["AF_RUN"] = args.run
         for cmd in args.call:
-            res = subprocess.run(cmd, shell=True, env=call_env, check=False)
-            report["calls"].append({"cmd": cmd, "exit_code": res.returncode})
+            res = subprocess.run(
+                cmd,
+                shell=True,
+                env=call_env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            report["calls"].append({
+                "cmd": cmd,
+                "exit_code": res.returncode,
+                "stdout": res.stdout,
+                "stderr": res.stderr,
+            })
             report["call_exit_code"] = res.returncode
+            report["call_stdout"] = res.stdout
+            report["call_stderr"] = res.stderr
+            _write_report(report_path, report)
+
+        if args.check_req_exists:
+            report["req_file_existed"] = Path(args.check_req_exists).is_file()
             _write_report(report_path, report)
 
         if args.drive is not None:

@@ -99,6 +99,13 @@ pub(crate) fn classify_scope_detail(
     (cls, detail)
 }
 
+pub(crate) fn classify_scope_with_owner(
+    common: Option<&Path>,
+    run: Option<&str>,
+) -> (ScopeClass, CallerScope, Option<String>) {
+    inspect_scope_detailed(common, run, false)
+}
+
 /// Classify caller execution scope for `af scope init` recovery: ignores corrupt template
 /// `<state>/scope.json` when `/proc/self/cgroup` is readable and genuinely outside AF scopes,
 /// allowing outside-scope `af scope init --root <dir>` to overwrite/recover a damaged template.

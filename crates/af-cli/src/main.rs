@@ -115,6 +115,8 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af continue --inspect-action approve|takeover | af continue --command-schema \
                      | af cost (--run <uuidv7> | --since <UTC timestamp>) [--by kind|attempt|task|node|path|stage|model|composition|strata|run] \
                      | af abort [--run <uuidv7>] \
+                     | af pause [--run <uuidv7>] [--cause user|hold|request] \
+                     | af resume [--run <uuidv7>] \
                      | af verify-done [--run <uuidv7> | --worktree int-<run>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
                      | af gc [--apply] | af doctor [--refresh] \
@@ -361,6 +363,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["help", "sandbox", ..] => Some(Command::Help(sandbox_cmd::USAGE)),
         ["help", "install", ..] => Some(Command::Help(inst::USAGE)),
         ["help", "uninstall", ..] => Some(Command::Help(af_install::uninstall::USAGE)),
+        ["help", "pause", ..] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
+        ["help", "resume", ..] => Some(Command::Help(lifecycle::RESUME_USAGE)),
         ["help", ..] => Some(Command::Help(USAGE)),
         ["kit", "assets", "--list"] => Some(Command::KitAssetsList),
         ["composition", "list", "--routing"] => Some(Command::RoutingTable),

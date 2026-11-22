@@ -3350,7 +3350,7 @@ fn finish_aborted_post_lock_with_guard(
     }
 }
 
-fn reconcile_paused(
+pub(crate) fn reconcile_paused(
     leader: &Path,
     common: &Path,
     rid: &str,
@@ -3393,15 +3393,8 @@ fn reconcile_paused(
             push_pending_item(pending_out, "ledger_unreadable", "corrupt_under_lock");
             return;
         }
-        let mut paused = false;
-        for r in &read.ledger.records {
-            if matches!(r.payload, Payload::RunPaused(_)) {
-                paused = true;
-            } else if matches!(r.payload, Payload::RunResumed(_)) {
-                paused = false;
-            }
-        }
-        if !paused {
+        let desired = scope::desired_state_checked(&dir, &read);
+        if !matches!(desired, Ok(scope::DesiredState::Paused)) {
             drop(lock);
             return;
         }
@@ -3410,15 +3403,10 @@ fn reconcile_paused(
 
     if !seams::disabled("req_owner_check") {
         if let Ok(Some(preq)) = scope::read_pause_request(common, rid) {
-            if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id) {
-                let _ = scope::remove_pause_request(common, rid);
-            }
-        }
-    }
-
-    if !seams::disabled("req_owner_check") {
-        if let Ok(Some(preq)) = scope::read_pause_request(common, rid) {
-            if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id) {
+            let cur_boot = scope::current_boot_id();
+            if !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id)
+                || preq.boot_id != cur_boot
+            {
                 let _ = scope::remove_pause_request(common, rid);
             }
         }
@@ -3426,10 +3414,18 @@ fn reconcile_paused(
 
     let scope_lookup = scope::lookup_run_scope(common, rid);
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
+    let mut scope_empty = true;
     if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
         match scope::kill_scope(sc, common, rid, dl) {
-            Ok(_) => {}
-            Err(e) => push_pending_item(pending_out, "kill_scope", format!("{e}")),
+            Ok(true) => {}
+            Ok(false) => {
+                scope_empty = false;
+                push_pending_item(pending_out, "kill_scope", "members_remain");
+            }
+            Err(e) => {
+                scope_empty = false;
+                push_pending_item(pending_out, "kill_scope", format!("{e}"));
+            }
         }
         if let Ok(leaves) = sc.leaves() {
             for leaf in leaves {
@@ -3438,8 +3434,11 @@ fn reconcile_paused(
         }
     }
 
-    let _ = scope::remove_run_verify_and_caches(common, rid, pinned_sr.as_deref(), &records);
-    let _ = cleanup_index_lock_3cond(common, rid, &records, true, done_out, pending_out);
+    if let Err(e) = scope::remove_run_verify_and_caches(common, rid, pinned_sr.as_deref(), &records)
+    {
+        push_pending_item(pending_out, "verify_dir", format!("{e}"));
+    }
+    let _ = cleanup_index_lock_3cond(common, rid, &records, scope_empty, done_out, pending_out);
 
     drop(lock);
 
@@ -3471,15 +3470,25 @@ fn reconcile_paused(
             push_pending_item(pending_out, "ledger_unreadable", "corrupt_under_lock");
             return;
         }
-        let mut paused = false;
-        for r in &read.ledger.records {
-            if matches!(r.payload, Payload::RunPaused(_)) {
-                paused = true;
-            } else if matches!(r.payload, Payload::RunResumed(_)) {
-                paused = false;
-            }
+        let desired = scope::desired_state_checked(&dir, &read);
+        if !matches!(desired, Ok(scope::DesiredState::Paused)) {
+            drop(lock2);
+            return;
         }
-        if !paused {
+    }
+
+    if dir.has_checked("abort.intent").unwrap_or(false)
+        || dir.has_checked("aborted.json").unwrap_or(false)
+        || dir.has_checked("corrupt.aborted").unwrap_or(false)
+    {
+        drop(lock2);
+        return;
+    }
+
+    if let Ok(Some(_gate)) = dir.lock_commit_gate(Duration::from_millis(500)) {
+        if dir.has_checked("abort.intent").unwrap_or(false)
+            || dir.has_checked("aborted.json").unwrap_or(false)
+        {
             drop(lock2);
             return;
         }
@@ -3493,16 +3502,20 @@ fn reconcile_paused(
         }
         if let Ok(leaves) = sc.leaves() {
             for leaf in leaves {
-                let _ = leaf.remove();
+                if let Err(e) = leaf.remove() {
+                    push_pending_item(pending_out, "leaf", format!("{e}"));
+                }
             }
         }
-        let _ = scope::remove_all_receipts_checked(common, rid);
+        if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
+            push_pending_item(pending_out, "receipts", format!("{e}"));
+        }
         match sc.thaw() {
             Ok(()) => push_done_once(done_out, "thaw"),
             Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
         }
-    } else {
-        let _ = scope::remove_all_receipts_checked(common, rid);
+    } else if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
+        push_pending_item(pending_out, "receipts", format!("{e}"));
     }
 
     drop(lock2);
