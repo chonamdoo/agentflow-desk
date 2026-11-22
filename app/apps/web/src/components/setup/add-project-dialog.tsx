@@ -47,16 +47,21 @@ export function ProjectSourcePicker({
           kit?: { action?: string };
           project?: { id?: string; path?: string };
         };
+        if (afRes.timedOut || (typeof afRes.code === "number" && afRes.code !== 0)) {
+          throw new Error(afRes.stderr || `af project-add failed with code ${afRes.code}`);
+        }
         const stdoutTrimmed = (afRes?.stdout || "").trim();
         let action = afRes?.kit?.action;
         let afProjId = afRes?.project?.id;
         if (stdoutTrimmed.startsWith("{")) {
-          const parsed = JSON.parse(stdoutTrimmed) as {
-            project?: { id?: string; path?: string };
-            kit?: { action?: string };
-          };
-          if (!afProjId) afProjId = parsed.project?.id;
-          if (!action) action = parsed.kit?.action;
+          try {
+            const parsed = JSON.parse(stdoutTrimmed) as {
+              project?: { id?: string; path?: string };
+              kit?: { action?: string };
+            };
+            if (!afProjId) afProjId = parsed.project?.id;
+            if (!action) action = parsed.kit?.action;
+          } catch {}
         }
         if (action === "blocked") {
           throw new Error("Kit upgrade is blocked: unresolved runs exist");
@@ -67,8 +72,13 @@ export function ProjectSourcePicker({
         let createdRes: Awaited<ReturnType<typeof client.createProject>> | undefined;
         try {
           createdRes = await client.createProject(input);
-        } catch {
-          createdRes = undefined;
+        } catch (err: unknown) {
+          const code = (err as { code?: string })?.code;
+          if (code === "project_exists") {
+            createdRes = undefined;
+          } else {
+            throw err;
+          }
         }
         const norm = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
         let project: Project | undefined = createdRes?.project;
@@ -105,19 +115,31 @@ export function ProjectSourcePicker({
         };
       }
       const created = await client.createProject(input);
-      try {
-        const afRes = (await client.afOp("project-add", { path: created.project.path })) as {
-          code?: number;
-          timedOut?: boolean;
-          kit?: { action?: string };
-        };
-        if (afRes?.kit?.action) {
-          toast.info(`Kit: ${afRes.kit.action}`);
-        }
-      } catch (err) {
-        toast.error("Failed to register cloned project with agentflow", {
-          description: err instanceof Error ? err.message : String(err),
-        });
+      const afRes = (await client.afOp("project-add", { path: created.project.path })) as {
+        code?: number;
+        stdout?: string;
+        stderr?: string;
+        timedOut?: boolean;
+        kit?: { action?: string };
+      };
+      if (afRes.timedOut || (typeof afRes.code === "number" && afRes.code !== 0)) {
+        throw new Error(afRes.stderr || `af project-add failed with code ${afRes.code}`);
+      }
+      const stdoutTrimmed = (afRes?.stdout || "").trim();
+      let action = afRes?.kit?.action;
+      if (stdoutTrimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(stdoutTrimmed) as {
+            kit?: { action?: string };
+          };
+          if (!action) action = parsed.kit?.action;
+        } catch {}
+      }
+      if (action === "blocked") {
+        throw new Error("Kit upgrade is blocked: unresolved runs exist");
+      }
+      if (action) {
+        toast.info(`Kit: ${action}`);
       }
       return { ...created, afMode: false };
     },

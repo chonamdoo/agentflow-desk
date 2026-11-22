@@ -54,6 +54,7 @@ export function mergeProjectsWithAf(
       consumedStoredIds.add(existing.id);
       merged.push({
         ...existing,
+        id: afProj.id,
         path: afProj.path,
       });
     } else {
@@ -77,12 +78,6 @@ export function mergeProjectsWithAf(
           updatedAt: now,
         }),
       );
-    }
-  }
-
-  for (const p of storedProjects) {
-    if (!consumedStoredIds.has(p.id)) {
-      merged.push(p);
     }
   }
 

@@ -237,6 +237,27 @@ export function afRoutes(deps: AfRouteDeps) {
         throw badRequest(z.prettifyError(parsed.error));
       }
       const inputRecord = parsed.data as Record<string, unknown>;
+      if (typeof inputRecord.project === "string") {
+        const afProjects = await deps.projection.getProjects();
+        const found =
+          afProjects.find((p) => p.id === inputRecord.project) ??
+          afProjects.find(
+            (p) => canonicalPath(p.path) === canonicalPath(inputRecord.project as string),
+          );
+        if (found) {
+          inputRecord.project = found.id;
+        } else if (deps.resolveProjectPath) {
+          const fallbackPath = await deps.resolveProjectPath(inputRecord.project as string);
+          if (fallbackPath) {
+            const foundByFallback = afProjects.find(
+              (p) => canonicalPath(p.path) === canonicalPath(fallbackPath),
+            );
+            if (foundByFallback) {
+              inputRecord.project = foundByFallback.id;
+            }
+          }
+        }
+      }
       const cwd = await resolveCwd(entry.cwdScope, inputRecord, deps);
       let expectedRequestId: string | undefined;
       const ctx: AfBuildContext = {

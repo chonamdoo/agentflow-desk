@@ -12,9 +12,22 @@ export const snapshotKey = ["snapshot"] as const;
 /** The app snapshot (projects, sessions, inbox, automations, settings), kept live by realtime. */
 export function useSnapshot() {
   const client = useClient();
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: snapshotKey,
-    queryFn: () => client.getSnapshot(),
+    queryFn: async () => {
+      const snap = await client.getSnapshot();
+      const current = queryClient.getQueryData<Snapshot>(snapshotKey);
+      if (current && current.seq > snap.seq) {
+        return {
+          ...current,
+          af: snap.af,
+          projects: snap.projects,
+          inbox: snap.inbox,
+        };
+      }
+      return snap;
+    },
     staleTime: Infinity,
   });
 }

@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import {
   ArchiveSessionRequest,
   type CompactSessionResponse,
@@ -7,6 +8,7 @@ import {
   HandoffSessionRequest,
   type HandoffSessionResponse,
   ListSessionsQuery,
+  Project,
   type QueuedMessageList,
   RespondRequest,
   ReviewSessionRequest,
@@ -19,15 +21,19 @@ import {
   type ToolOutputResponse,
   UpdateSessionRequest,
 } from "@codeden/contracts";
+import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   type AfLegacyRouteGuard,
+  canonicalPath,
   DEFAULT_AF_LEGACY_GUARD,
   isPureSlashCommand,
   isSessionTurnActive,
 } from "../af/legacy-guard";
+import { projects } from "../db/schema";
 import type { AppServices } from "../services/container";
 import { badRequest, conflict, notFound } from "../services/errors";
+import { slugify } from "../services/projects/project-service";
 import { clientItemRecord } from "../services/sessions/client-items";
 import { exportSessionTranscript } from "../services/sessions/transcript-export";
 import { jsonBody, queryOf } from "./validate";
@@ -41,7 +47,43 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   return (
     new Hono()
-      .get("/", queryOf(ListSessionsQuery), (c) => c.json(s.sessionRepo.list(c.req.valid("query"))))
+      .get("/", queryOf(ListSessionsQuery), (c) => {
+        const query = c.req.valid("query");
+        let list = s.sessionRepo.list(query);
+        const pdb = typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb;
+        if (pdb) {
+          const afProjects = pdb.getProjects();
+          const sqliteProjects = s.db.select().from(projects).all();
+          const sqliteToAf = new Map<string, string>();
+          for (const af of afProjects) {
+            const canonAf = canonicalPath(af.path);
+            const foundSqlite = sqliteProjects.find((p) =>
+              Boolean(p.path && canonicalPath(p.path) === canonAf),
+            );
+            if (foundSqlite) {
+              sqliteToAf.set(foundSqlite.id, af.id);
+            }
+          }
+          if (query.projectId && list.length === 0) {
+            for (const [sqId, afId] of sqliteToAf.entries()) {
+              if (afId === query.projectId || sqId === query.projectId) {
+                list = s.sessionRepo.list({ ...query, projectId: sqId });
+                break;
+              }
+            }
+          }
+          list = list.map((sess) => {
+            if (sess.projectId) {
+              const mappedId = sqliteToAf.get(sess.projectId);
+              if (mappedId) {
+                return { ...sess, projectId: mappedId };
+              }
+            }
+            return sess;
+          });
+        }
+        return c.json(list);
+      })
       .post("/", jsonBody(StartSessionRequest), async (c) => {
         const req = c.req.valid("json");
         let projectPath: string | null = null;
@@ -50,6 +92,72 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
             projectPath = s.projects.get(req.projectId).path;
           } catch {
             projectPath = null;
+          }
+          const pdb = typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb;
+          if (pdb) {
+            const row = s.db.select().from(projects).where(eq(projects.id, req.projectId)).get();
+            if (!row) {
+              const sqliteProjects = s.db.select().from(projects).all();
+              const targetPath = projectPath;
+              const existingRowByPath = targetPath
+                ? sqliteProjects.find((r) =>
+                    Boolean(r.path && canonicalPath(r.path) === canonicalPath(targetPath)),
+                  )
+                : null;
+              if (existingRowByPath) {
+                req.projectId = existingRowByPath.id;
+              } else {
+                const afProj = pdb
+                  .getProjects()
+                  .find(
+                    (p) =>
+                      p.id === req.projectId ||
+                      (targetPath && canonicalPath(p.path) === canonicalPath(targetPath)),
+                  );
+                if (afProj) {
+                  const name = basename(afProj.path) || afProj.id;
+                  const now = new Date().toISOString();
+                  const existingSlugs = new Set(
+                    s.db
+                      .select({ slug: projects.slug })
+                      .from(projects)
+                      .all()
+                      .map((r) => r.slug),
+                  );
+                  let slug = slugify(name);
+                  if (existingSlugs.has(slug)) {
+                    for (let n = 2; ; n++) {
+                      const candidate = `${slug.slice(0, 36)}-${n}`;
+                      if (!existingSlugs.has(candidate)) {
+                        slug = candidate;
+                        break;
+                      }
+                    }
+                  }
+                  const p = Project.parse({
+                    kind: "local",
+                    id: afProj.id,
+                    name,
+                    slug,
+                    path: afProj.path,
+                    isGitRepo: true,
+                    defaultBranch: "main",
+                    defaultProvider: null,
+                    defaultModel: null,
+                    defaultEffort: null,
+                    autonomy: null,
+                    timezone: null,
+                    archivedAt: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  });
+                  s.store.append([
+                    { type: "project.created", sessionId: null, payload: { project: p } },
+                  ]);
+                  req.projectId = afProj.id;
+                }
+              }
+            }
           }
         }
         afGuard.assertCreateSessionAllowed(req, projectPath);

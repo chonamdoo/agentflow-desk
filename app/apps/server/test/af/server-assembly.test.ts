@@ -369,7 +369,7 @@ describe("server af assembly and integration", () => {
       expect(state.hold).toBeNull();
       const pGlobal = state.projects.find((p) => p.id === "p-global-held");
       const pRepo = state.projects.find((p) => p.id === "p-repo-held");
-      expect(pGlobal?.hold).toBeNull();
+      expect(pGlobal?.hold).toEqual({ gen: 1, mode: "pause", scope: "global" });
       expect(pRepo?.hold).toEqual({ gen: 2, mode: "pause", scope: "repo" });
     } finally {
       await s.close();
@@ -400,6 +400,16 @@ describe("server af assembly and integration", () => {
                 card_state: "WORKING",
               },
               {
+                key: "run:run-control-pid",
+                origin: null,
+                title: "Run Control PID",
+                provider: "codex",
+                host: "host-1",
+                request_id: null,
+                run: "run-control-pid",
+                card_state: "WORKING",
+              },
+              {
                 key: "run:run-with-worker",
                 origin: null,
                 title: "Run With Worker",
@@ -423,6 +433,22 @@ describe("server af assembly and integration", () => {
                 scope: {
                   frozen: false,
                   leaves: [{ leaf: "control", members: 1, supervisor_alive: true }],
+                },
+                cleanup: { pending: [], recovery: [] },
+                lock: { held: false },
+              },
+              {
+                run: "run-control-pid",
+                desired: "live",
+                intent_pending: false,
+                origin: null,
+                request_id: null,
+                attempt: null,
+                waiting_on: "none",
+                card_state: "WORKING",
+                scope: {
+                  frozen: false,
+                  leaves: [{ leaf: "control-4321", members: 1, supervisor_alive: true }],
                 },
                 cleanup: { pending: [], recovery: [] },
                 lock: { held: false },
@@ -461,6 +487,9 @@ describe("server af assembly and integration", () => {
       );
       const controlStatus = guard.runStatus("run-control-only");
       expect(controlStatus?.hasLiveWorker).toBe(false);
+
+      const controlPidStatus = guard.runStatus("run-control-pid");
+      expect(controlPidStatus?.hasLiveWorker).toBe(false);
 
       const workerStatus = guard.runStatus("run-with-worker");
       expect(workerStatus?.hasLiveWorker).toBe(true);

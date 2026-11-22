@@ -228,8 +228,7 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
   let anyProjectMismatch = false;
   const projects = dump.projects.map((p) => {
     const boardMeta = projectionDb.getBoardMeta(p.id);
-    const rawHold = boardMeta?.control?.hold ?? null;
-    const hold = rawHold?.scope === "global" ? null : rawHold;
+    const hold = boardMeta?.control?.hold ?? null;
     const scope = boardMeta?.scope
       ? {
           grade: boardMeta.scope.grade,
@@ -250,7 +249,7 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
     const cards = dump.cards
       .filter((c) => c.project === p.id)
       .map((c) => {
-        const req = boardMeta?.requests?.find((r) => r.id === c.request_id);
+        const req = boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id);
         return {
           ...c,
           cleanup: req?.cleanup ?? undefined,
@@ -294,7 +293,7 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
 
   const allCards = dump.cards.map((c) => {
     const boardMeta = projectionDb.getBoardMeta(c.project);
-    const req = boardMeta?.requests?.find((r) => r.id === c.request_id);
+    const req = boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id);
     return {
       ...c,
       cleanup: req?.cleanup ?? undefined,
@@ -318,14 +317,47 @@ function buildSnapshot(ctx: ApiContext, projectionDb?: ProjectionDb | null): Sna
   const s = ctx.services;
   // Read the head first: anything appended later arrives through the WebSocket.
   const seq = s.store.headSeq();
+  const rawSessions = snapshotSessions(s.db);
+  const rawArchivedCounts = archivedSessionCounts(s.db);
+  let mappedSessions = rawSessions;
+  let mappedArchivedCounts = rawArchivedCounts;
+  if (projectionDb) {
+    const afProjects = projectionDb.getProjects();
+    const sqliteProjects = s.projects.list({ includeArchived: true });
+    const sqliteToAf = new Map<string, string>();
+    for (const af of afProjects) {
+      const canonAf = canonicalPath(af.path);
+      const found = sqliteProjects.find((p) => canonicalPath(p.path) === canonAf);
+      if (found && found.id !== af.id) {
+        sqliteToAf.set(found.id, af.id);
+      }
+    }
+    if (sqliteToAf.size > 0) {
+      mappedSessions = rawSessions.map((sess) => {
+        if (sess.projectId) {
+          const mappedId = sqliteToAf.get(sess.projectId);
+          if (mappedId) {
+            return { ...sess, projectId: mappedId };
+          }
+        }
+        return sess;
+      });
+      const counts: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawArchivedCounts)) {
+        const targetKey = sqliteToAf.get(k) ?? k;
+        counts[targetKey] = (counts[targetKey] ?? 0) + v;
+      }
+      mappedArchivedCounts = counts;
+    }
+  }
   return {
     seq,
     serverVersion: CODEDEN_VERSION,
     generatedAt: new Date().toISOString(),
     settings: s.settings.get(),
     projects: mergeProjectsWithAf(s.projects.list(), projectionDb),
-    sessions: snapshotSessions(s.db),
-    archivedSessionCounts: archivedSessionCounts(s.db),
+    sessions: mappedSessions,
+    archivedSessionCounts: mappedArchivedCounts,
     inbox: listMergedInbox(s, { status: "open" }, projectionDb ?? undefined),
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
       ? s.db.select().from(automations).all().map(rowToAutomation)

@@ -240,8 +240,14 @@ export function createLiveAfLegacyGuard(
               supervisor_alive?: boolean;
             }>)
           : [];
-        const hasLiveWorkerLeaf = leaves.some(
-          (l) => l.leaf !== "control" && (l.members ?? 0) > 0 && l.supervisor_alive === true,
+        const hasLiveWorkerLeaf = leaves.some((l) =>
+          Boolean(
+            l.leaf &&
+              l.leaf !== "control" &&
+              !l.leaf.startsWith("control-") &&
+              (l.members ?? 0) > 0 &&
+              l.supervisor_alive === true,
+          ),
         );
         const hasLiveWorker =
           hasLiveWorkerLeaf ||

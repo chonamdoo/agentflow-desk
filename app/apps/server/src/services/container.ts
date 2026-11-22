@@ -28,6 +28,7 @@ import { reportedCommands } from "./agent-config/slash-commands";
 import { ArtifactService } from "./artifacts";
 import { AutomationService, type AutomationServiceDeps } from "./automations/automation-service";
 import { BrowserService } from "./browser/browser-service";
+import { ServiceError } from "./errors";
 import { type Exec, runTool } from "./exec";
 import { type FactoryOptions, FactoryService } from "./factory/factory-service";
 import { type FactoryGithub, GithubFactoryPort } from "./factory/github-port";
@@ -256,6 +257,7 @@ export function createServices(opts: ServicesOptions): AppServices {
           try {
             return target.get(id);
           } catch (err) {
+            if (!(err instanceof ServiceError && err.status === 404)) throw err;
             const pdb =
               typeof opts.projectionDb === "function" ? opts.projectionDb() : opts.projectionDb;
             if (pdb) {
@@ -263,9 +265,16 @@ export function createServices(opts: ServicesOptions): AppServices {
                 .getProjects()
                 .find((p) => p.id === id || canonicalPath(p.path) === canonicalPath(id));
               if (afProj) {
+                const canonAfPath = canonicalPath(afProj.path);
+                const existing = target
+                  .list({ includeArchived: true })
+                  .find((p) => canonicalPath(p.path) === canonAfPath);
+                if (existing) {
+                  return { ...existing, id: afProj.id, path: afProj.path };
+                }
                 const name = basename(afProj.path) || afProj.id;
                 const now = new Date().toISOString();
-                const p = Project.parse({
+                return Project.parse({
                   kind: "local",
                   id: afProj.id,
                   name,
@@ -282,10 +291,6 @@ export function createServices(opts: ServicesOptions): AppServices {
                   createdAt: now,
                   updatedAt: now,
                 });
-                opts.store.append([
-                  { type: "project.created", sessionId: null, payload: { project: p } },
-                ]);
-                return p;
               }
             }
             throw err;

@@ -1,4 +1,9 @@
-import type { RunnerConnectionStatus, Snapshot, UiServerMessage } from "@codeden/contracts";
+import type {
+  Project,
+  RunnerConnectionStatus,
+  Snapshot,
+  UiServerMessage,
+} from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CodeDenClient } from "@/lib/api/client";
@@ -179,5 +184,140 @@ describe("realtime runner status", () => {
     expect(cached?.seq).toBe(nextSeq);
     expect(cached?.sessions.some((s) => s.id === "sess-late-race")).toBe(true);
     expect(useConnectionStore.getState().seq).toBe(nextSeq);
+  });
+
+  it("preserves projects and inbox updates when merging late snapshot", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    let resolveSnapshot: ((snap: Snapshot) => void) | undefined;
+    const origGetSnapshot = client.getSnapshot.bind(client);
+    let calls = 0;
+    client.getSnapshot = () => {
+      calls += 1;
+      if (calls === 1) return origGetSnapshot();
+      return new Promise<Snapshot>((resolve) => {
+        resolveSnapshot = resolve;
+      });
+    };
+
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    push({ type: "resync", reason: "projection_updated", seq: snapshot.seq });
+    await expect.poll(() => Boolean(resolveSnapshot)).toBe(true);
+
+    const nextSeq = snapshot.seq + 1;
+    push({
+      type: "events",
+      events: [
+        {
+          seq: nextSeq,
+          sessionId: null,
+          ts: new Date().toISOString(),
+          type: "session.created",
+          payload: {
+            session: {
+              ...(snapshot.sessions[0] ?? {
+                id: "sess-p-race",
+                projectId: snapshot.projects[0]?.id ?? "p-1",
+                role: "agent" as const,
+                parentSessionId: null,
+                title: "Race Session",
+                provider: "codex",
+                model: "gpt-6.1-sol",
+                effort: "high" as const,
+                autonomy: "autonomous" as const,
+                status: "running" as const,
+                cwd: "/repo",
+                worktreePath: null,
+                branch: null,
+                baseBranch: null,
+                issue: null,
+                pr: null,
+                resumeToken: null,
+                runnerId: null,
+                automationRunId: null,
+                rootThreadId: null,
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              }),
+              id: "sess-p-race",
+            },
+          },
+        },
+      ],
+    });
+
+    await expect.poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq).toBe(nextSeq);
+
+    const firstProj = snapshot.projects[0];
+    if (!firstProj) throw new Error("Missing first project in snapshot");
+    const newProj: Project = {
+      ...firstProj,
+      id: "p-new-added",
+      name: "Added Project",
+    };
+    const newInbox = [
+      {
+        id: "inbox-1",
+        title: "Test Inbox",
+        body: "Test Body",
+        type: "review" as const,
+        projectId: "p-new-added",
+        status: "open" as const,
+        createdAt: new Date().toISOString(),
+      },
+    ];
+
+    resolveSnapshot?.({
+      ...snapshot,
+      seq: snapshot.seq,
+      projects: [...snapshot.projects, newProj],
+      inbox: newInbox as never,
+    });
+
+    await expect
+      .poll(() =>
+        queryClient
+          .getQueryData<Snapshot>(snapshotKey)
+          ?.projects.some((p) => p.id === "p-new-added"),
+      )
+      .toBe(true);
+
+    const cached = queryClient.getQueryData<Snapshot>(snapshotKey);
+    expect(cached?.seq).toBe(nextSeq);
+    expect(cached?.inbox).toEqual(newInbox);
+    expect(cached?.sessions.some((s) => s.id === "sess-p-race")).toBe(true);
+  });
+
+  it("accepts lower seq on server_restarted resync reason", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    let currentSeq = snapshot.seq;
+    let subscribeSeq: number | undefined;
+
+    client.getSnapshot = async () => ({
+      ...snapshot,
+      seq: currentSeq,
+    });
+    const origSubscribe = client.subscribe.bind(client);
+    client.subscribe = (fromSeq, onMessage) => {
+      subscribeSeq = fromSeq;
+      return origSubscribe(fromSeq, onMessage);
+    };
+
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+    expect(useConnectionStore.getState().seq).toBe(snapshot.seq);
+
+    currentSeq = 1;
+    push({ type: "resync", reason: "server_restarted", seq: 1 });
+
+    await expect.poll(() => useConnectionStore.getState().seq).toBe(1);
+    expect(subscribeSeq).toBe(1);
   });
 });

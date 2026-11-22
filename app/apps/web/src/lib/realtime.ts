@@ -86,30 +86,32 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let inFlight: Promise<Snapshot> | null = null;
   let queued = false;
 
-  const doFetch = async (): Promise<Snapshot> => {
+  const doFetch = async (restarted?: boolean): Promise<Snapshot> => {
     const snap = await client.getSnapshot();
     const current = queryClient.getQueryData<Snapshot>(snapshotKey);
     let resolved = snap;
-    if (current && current.seq > snap.seq) {
+    if (!restarted && current && current.seq > snap.seq) {
       resolved = {
         ...current,
         af: snap.af,
+        projects: snap.projects,
+        inbox: snap.inbox,
       };
     }
     queryClient.setQueryData(snapshotKey, resolved);
     return resolved;
   };
 
-  const load = async (): Promise<Snapshot> => {
+  const load = async (restarted?: boolean): Promise<Snapshot> => {
     if (inFlight) {
       queued = true;
       return inFlight;
     }
-    inFlight = doFetch().finally(() => {
+    inFlight = doFetch(restarted).finally(() => {
       inFlight = null;
       if (queued && !stopped) {
         queued = false;
-        void load();
+        void load().catch(() => {});
       }
     });
     return inFlight;
@@ -134,15 +136,20 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           break;
         case "resync":
           // The server can't replay the gap: reload everything and resubscribe.
-          void load().then((snap) => {
-            if (stopped) return;
-            const effectiveSeq = Math.max(snap.seq, conn().seq);
-            conn().setSeq(effectiveSeq);
-            void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
-            if (msg.reason !== "projection_updated") {
-              connect(effectiveSeq);
-            }
-          });
+          void load(msg.reason === "server_restarted")
+            .then((snap) => {
+              if (stopped) return;
+              const effectiveSeq =
+                msg.reason === "server_restarted" ? snap.seq : Math.max(snap.seq, conn().seq);
+              conn().setSeq(effectiveSeq);
+              void queryClient.invalidateQueries({
+                predicate: (q) => q.queryKey[0] !== "snapshot",
+              });
+              if (msg.reason !== "projection_updated") {
+                connect(effectiveSeq);
+              }
+            })
+            .catch(() => {});
           break;
         default:
           break;
