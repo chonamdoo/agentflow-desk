@@ -1065,31 +1065,6 @@ pub fn read_pause_request_fd(
     Ok(Some(req))
 }
 
-#[allow(dead_code)]
-pub fn read_pause_request_in_dir(run_dir: &Path) -> io::Result<Option<PauseRequest>> {
-    let name = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let expected_run = if let Some(stripped) = name.strip_prefix("run-") {
-        stripped
-    } else {
-        name
-    };
-    let parent = run_dir
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "run_dir has no parent"))?;
-    let runs_fd =
-        rustix::fs::open(parent, dir_nofollow_flags(), Mode::empty()).map_err(io::Error::from)?;
-    let run_fd =
-        openat(&runs_fd, name, dir_nofollow_flags(), Mode::empty()).map_err(io::Error::from)?;
-    read_pause_request_fd(
-        &run_fd,
-        if expected_run.is_empty() {
-            None
-        } else {
-            Some(expected_run)
-        },
-    )
-}
-
 pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<PauseRequest>> {
     let run_fd = open_run_dirfd(common, run)?;
     read_pause_request_fd(&run_fd, Some(run))
@@ -1214,7 +1189,7 @@ pub fn remove_pause_request_if_matching(
     }
     match unlinkat(&run_fd, "pause.request", AtFlags::empty()) {
         Ok(()) => {
-            let _ = fsync(&run_fd);
+            fsync(&run_fd).map_err(io::Error::from)?;
             Ok(true)
         }
         Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => Ok(false),
