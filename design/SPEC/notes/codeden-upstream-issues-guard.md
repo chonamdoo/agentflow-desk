@@ -286,7 +286,7 @@
 
 - **예방 가드 체크리스트 (`M1 C14`, `M2 K27 / C17`)**:
   - [x] **`commandExecution` + `permissions` 양쪽 모두 `dir` 적용**: `packages/providers/src/codex/approvals.ts`의 `item/commandExecution/requestApproval`(`commandRisk`) **및** `item/permissions/requestApproval`(`permissionsRisk`) 모두에 검증된 `dir`을 전달하되, `ac.risk.cwd`(세션 워크트리 루트)는 절대 변경하지 않는다.
-  - [x] **`p.cwd` 정규화·절대경로·경계 검증 (`hook.ts:24` 정합)**: `p.cwd`가 있을 때 (1) 절대 경로인지(`path.isAbsolute` / `path.win32.isAbsolute`) 확인하고(상대 경로면 `ac.risk.cwd` 기준으로만 해석), (2) `p.cwd`가 워크트리/허용 루트(`isInWorkspace(p.cwd, ac.risk)` 및 `realpath` 대조) 밖이거나 `$CODEDEN_HOME`·자격 증명 경로 아래면 `dir` 신뢰로 통과시키지 않고 `outside_worktree` / `codeden` 승인을 요구한다.
+  - [x] **`p.cwd` 정규화·절대경로·경계 검증 (`hook.ts:24` 정합)**: `p.cwd`가 있을 때 (1) 절대 경로인지(`path.isAbsolute` / `path.win32.isAbsolute`) 확인하고(상대 경로면 `outside_worktree`로 즉시 승인 요청 분류), (2) `p.cwd`가 워크트리/허용 루트(`isInWorkspace(p.cwd, ac.risk)` 및 `realpath` 대조) 밖이거나 `$CODEDEN_HOME`·자격 증명 경로 아래면 `dir` 신뢰로 통과시키지 않고 `outside_worktree` / `codeden` 승인을 요구한다.
   - [x] **상대 탈출(`..`) 및 심볼릭 링크 방어**: `<worktree>/frontend`에서 `../../outside`처럼 워크트리를 벗어나는 상대 경로와 `$CODEDEN_HOME`/자격 증명 파일로 향하는 경로는 `dir` 적용 후에도 반드시 `risky: true`(`asksAtEveryLevel` 포함)로 판정한다.
   - [x] **기존 `commandActions` 병행 평가 유지**: `approvals.ts:41-44`의 `[p.command ?? "", ...(p.commandActions ?? []).map((a) => a.command)]` 전수 `mostSevere` 평가를 유지한다.
 
@@ -386,7 +386,7 @@
   - `#592`는 `apps/desktop/src/main/server-process.ts`에서 `macLoginPath()`를 실행하여 로그인 셸(`$SHELL -i -l -c "command printf '\0%s\0' \"$PATH\""`)의 `PATH`를 추출한 후 자식 서버 프로세스 fork 옵션의 `env.PATH`로 주입한다.
 - **AgentFlow Desk 격리 및 불변식 준수**:
   - `process.env.PATH`를 프로세스 내에서 직접 변조하지 않고 오직 자식 프로세스 `fork` 옵션의 `env`에만 주입한다 (`expect(process.env.PATH).toBe(systemPath)` 불변식 검증).
-  - `af` 카드 워커의 실행 `PATH`는 `E-6` 규약에 따라 `<state_root>/tools.lock.json`에 핀된 `path_env`를 엄격히 사용하므로 본 상속은 데스크톱 서버 기동 보조에 국한된다. `apps/desktop/test/server-process.test.ts` 통과 (`5 passed`).
+  - `af` 카드 워커의 실행 `PATH`는 `E-6` 규약에 따라 `<state_root>/tools.lock.json`에 핀된 `path_env`를 엄격히 사용하므로 본 상속은 데스크톱 서버 기동 보조에 국한된다. `apps/desktop/test/server-process.test.ts` 통과 (초기 5개 테스트 + 신규 PATH/취소 회귀 테스트 포함 12개 테스트 전수 통과).
 
 ---
 

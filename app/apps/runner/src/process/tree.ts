@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
 
 const isWindows = process.platform === "win32";
 
@@ -7,7 +8,12 @@ function exec(file: string, args: string[], timeoutMs = 15_000): Promise<string>
     execFile(
       file,
       args,
-      { windowsHide: true, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 },
+      {
+        windowsHide: true,
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+        env: { ...process.env, LC_ALL: "C" },
+      },
       (error, stdout) => (error ? reject(error) : resolve(stdout)),
     );
   });
@@ -20,6 +26,43 @@ export function isAlive(pid: number): boolean {
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export async function getProcessStartTime(pid: number): Promise<number | null> {
+  if (process.platform === "linux") {
+    try {
+      const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      const ticks = Number(fields[19]);
+      if (!Number.isFinite(ticks)) return null;
+      const procStat = await readFile("/proc/stat", "utf8");
+      const bootSeconds = Number(/^btime (\d+)$/m.exec(procStat)?.[1] ?? Number.NaN);
+      return Number.isFinite(bootSeconds + ticks) ? (bootSeconds + ticks / 100) * 1000 : null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "win32") {
+    try {
+      const out = await exec("powershell.exe", [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" | ForEach-Object { if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } }`,
+      ]);
+      const ms = Number(out.trim());
+      return Number.isFinite(ms) ? ms : null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const out = await exec("ps", ["-p", String(pid), "-o", "lstart="]);
+    const ms = Date.parse(out.trim());
+    return Number.isFinite(ms) ? ms : null;
+  } catch {
+    return null;
   }
 }
 
@@ -38,19 +81,26 @@ export async function waitForExit(pid: number, timeoutMs: number): Promise<boole
  * - POSIX: signal the process group (children are spawned as group leaders), then the pid.
  *   `SIGTERM` first; `SIGKILL` after `graceMs` if anything is still alive.
  */
-export async function killTree(pid: number, graceMs = 2_000): Promise<void> {
+export async function killTree(
+  pid: number,
+  graceMs = 2_000,
+  verify?: () => boolean | Promise<boolean>,
+): Promise<void> {
   if (!isAlive(pid)) return;
+  if (verify && !(await verify())) return;
   if (isWindows) {
     await exec("taskkill", ["/T", "/F", "/PID", String(pid)]).catch(() => undefined);
     return;
   }
   const descendants = await listDescendants(pid).catch(() => [] as number[]);
+  if (verify && !(await verify())) return;
   signalPosix(pid, descendants, "SIGTERM");
   const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
     if (![pid, ...descendants].some(isAlive)) return;
     await new Promise((r) => setTimeout(r, 50));
   }
+  if (verify && !(await verify())) return;
   signalPosix(pid, descendants, "SIGKILL");
 }
 

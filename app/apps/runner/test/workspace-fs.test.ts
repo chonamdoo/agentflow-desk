@@ -132,6 +132,40 @@ describe("transfer.*", () => {
     expect(readdirSync(root)).toEqual(["kept.txt"]);
   });
 
+  it("rejects transfer.open when shutting down", () => {
+    const { root, files } = setup();
+    files.closeAll();
+    expect(() =>
+      files.execute({ name: "transfer.open", root, path: "a.txt", mode: "write" }),
+    ).toThrow(expect.objectContaining({ code: "fs_failed" }));
+  });
+
+  it("propagates closeSync error on commit and aborts without renaming", async () => {
+    const fsMod = await import("node:fs");
+    const { root, files } = setup();
+    const { transferId } = files.execute({
+      name: "transfer.open",
+      root,
+      path: "fail.txt",
+      mode: "write",
+    });
+    files.execute({
+      name: "transfer.write",
+      transferId,
+      data: Buffer.from("data").toString("base64"),
+    });
+    const transfer = (files as unknown as { transfers: Map<string, { fd: number }> }).transfers.get(
+      transferId,
+    );
+    expect(transfer).toBeDefined();
+    if (transfer) fsMod.closeSync(transfer.fd);
+    expect(() => files.execute({ name: "transfer.close", transferId, commit: true })).toThrow(
+      /EBADF/,
+    );
+    expect(existsSync(join(root, "fail.txt"))).toBe(false);
+    expect(readdirSync(root)).toEqual([]);
+  });
+
   it("closes a transfer that stays idle, discarding its write", () => {
     vi.useFakeTimers();
     const { root, files } = setup();

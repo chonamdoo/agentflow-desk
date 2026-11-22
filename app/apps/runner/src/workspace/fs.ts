@@ -191,9 +191,22 @@ export class WorkspaceFsHost {
     }
     this.transfers.delete(id);
     clearTimeout(t.timer);
-    try {
-      closeSync(t.fd);
-    } catch {}
+    if (commit) {
+      try {
+        closeSync(t.fd);
+      } catch (error) {
+        if (t.mode === "write") {
+          try {
+            rmSync(t.temp, { force: true });
+          } catch {}
+        }
+        throw error;
+      }
+    } else {
+      try {
+        closeSync(t.fd);
+      } catch {}
+    }
     if (t.mode === "read") return false;
     if (!commit) {
       try {

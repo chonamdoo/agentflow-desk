@@ -153,11 +153,48 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
     }
   });
 
-  it("disconnect clears unresponsive state and timers and rejects in-flight requests", async () => {
+  it("disconnect clears active heartbeat timers and rejects in-flight requests", async () => {
+    const { client, database } = setupClient({
+      pingIntervalMs: 80,
+      pongTimeoutMs: 3_000,
+    });
+    try {
+      await client.start();
+      autoPong = false;
+      await vi.waitUntil(
+        () => (client as unknown as { activePingId?: unknown }).activePingId !== undefined,
+        { timeout: 3_000, interval: 20 },
+      );
+      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeDefined();
+      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeDefined();
+      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeDefined();
+
+      const pingsBefore = pingsReceived.length;
+      const inFlight = client.request({ name: "runner.shutdown" }, 5_000).catch((err) => err);
+      server.close();
+      activeSocket?.terminate();
+      await vi.waitUntil(() => client.status.state === "disconnected", {
+        timeout: 3_000,
+        interval: 20,
+      });
+      expect(client.status.state).toBe("disconnected");
+      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeUndefined();
+      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeUndefined();
+      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeUndefined();
+      const err = await inFlight;
+      expect(err).toBeInstanceOf(Error);
+      expect(pingsReceived.length).toBe(pingsBefore);
+    } finally {
+      await client.stop();
+      database.close();
+    }
+  });
+
+  it("disconnect clears unresponsive state when already unresponsive", async () => {
     const changes: boolean[] = [];
     const { client, database } = setupClient({
-      pingIntervalMs: 120,
-      pongTimeoutMs: 300,
+      pingIntervalMs: 80,
+      pongTimeoutMs: 200,
       onResponsivenessChange: (val) => changes.push(val),
     });
     try {
@@ -165,22 +202,12 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       autoPong = false;
       await vi.waitUntil(() => client.isUnresponsive() === true, { timeout: 3_000, interval: 20 });
       expect(changes).toEqual([true]);
-
-      const pingsBefore = pingsReceived.length;
-      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeDefined();
-      const inFlight = client.request({ name: "runner.shutdown" }, 5_000).catch((err) => err);
       server.close();
       activeSocket?.terminate();
       await vi.waitUntil(() => client.isUnresponsive() === false, { timeout: 3_000, interval: 20 });
       expect(client.status.state).toBe("disconnected");
       expect(client.status.lastError).not.toBe("Runner is unresponsive to heartbeat");
       expect(changes).toEqual([true, false]);
-      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeUndefined();
-      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeUndefined();
-      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeUndefined();
-      const err = await inFlight;
-      expect(err).toBeInstanceOf(Error);
-      expect(pingsReceived.length).toBe(pingsBefore);
     } finally {
       await client.stop();
       database.close();

@@ -61,7 +61,7 @@ describe("ServerProcess.start", () => {
       ]);
       expect(process.env.PATH).toBe(systemPath);
     } finally {
-      await server.stop({ stopRunner: false });
+      await server.stop({ stopRunner: false, timeoutMs: 100, graceMs: 100 });
     }
   });
 
@@ -82,7 +82,7 @@ describe("ServerProcess.start", () => {
       expect(path).toBe(systemPath);
       expect(path).not.toContain("homebrew/bin");
     } finally {
-      await server.stop({ stopRunner: false });
+      await server.stop({ stopRunner: false, timeoutMs: 100, graceMs: 100 });
     }
   });
 
@@ -107,7 +107,7 @@ describe("ServerProcess.start", () => {
       ]);
       expect(process.env.PATH).toBe(systemPath);
     } finally {
-      await server.stop({ stopRunner: false });
+      await server.stop({ stopRunner: false, timeoutMs: 100, graceMs: 100 });
     }
   });
 });
@@ -140,16 +140,20 @@ describe("ServerProcess.stop", () => {
   );
 
   it("aborts cleanly when stop is called before start finishes", async () => {
+    process.env.STUCK_SERVER_MODE = "delayed-ready";
     const home = mkdtempSync(join(tmpdir(), "codeden-server-abort-"));
+    dirs.push(home);
     const server = stuckServer([], home);
     const startPromise = server.start();
-    await server.stop({ stopRunner: false });
+    await vi.waitUntil(() => server.pid !== undefined, { timeout: 3_000, interval: 20 });
+    await server.stop({ stopRunner: false, timeoutMs: 100, graceMs: 100 });
     await expect(startPromise).rejects.toThrow("Server start cancelled");
     expect(server.pid).toBeUndefined();
   });
 
   it("aborts cleanly when signal is aborted before fork", async () => {
     const home = mkdtempSync(join(tmpdir(), "codeden-server-pre-fork-abort-"));
+    dirs.push(home);
     const server = stuckServer([], home);
     const controller = new AbortController();
     controller.abort();
@@ -158,7 +162,9 @@ describe("ServerProcess.stop", () => {
   });
 
   it("aborts cleanly and kills child when signal is aborted while waiting for ready", async () => {
+    process.env.STUCK_SERVER_MODE = "delayed-ready";
     const home = mkdtempSync(join(tmpdir(), "codeden-server-in-flight-abort-"));
+    dirs.push(home);
     const server = stuckServer([], home);
     const controller = new AbortController();
     const startPromise = server.start(controller.signal);

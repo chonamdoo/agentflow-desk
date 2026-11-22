@@ -9,14 +9,26 @@ if (recordPath) {
   const home = process.argv[process.argv.indexOf("--home") + 1];
   writeFileSync(join(home, "server-path"), process.env.PATH ?? "");
 }
-process.send({
-  type: "ready",
-  url: "http://127.0.0.1:1",
-  port: 1,
-  launchUrl: "http://127.0.0.1:1/",
-  version: "0.0.0",
-});
+const delayedReady = process.env.STUCK_SERVER_MODE === "delayed-ready";
+if (!delayedReady) {
+  process.send({
+    type: "ready",
+    url: "http://127.0.0.1:1",
+    port: 1,
+    launchUrl: "http://127.0.0.1:1/",
+    version: "0.0.0",
+  });
+}
 process.on("message", (message) => {
+  if (delayedReady && message.type === "emit-ready") {
+    process.send({
+      type: "ready",
+      url: "http://127.0.0.1:1",
+      port: 1,
+      launchUrl: "http://127.0.0.1:1/",
+      version: "0.0.0",
+    });
+  }
   if (recordPath && message.type === "shutdown") process.exit(0);
 });
 if (process.env.STUCK_SERVER_MODE === "ignore-term") process.on("SIGTERM", () => {});

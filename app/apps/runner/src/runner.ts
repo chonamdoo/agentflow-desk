@@ -1,5 +1,5 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import {
@@ -74,6 +74,7 @@ export interface StartRunnerOptions {
   deltaBatching?: DeltaBatcherOptions;
   lockCheckMs?: number;
   closeGraceMs?: number;
+  journalPersistMs?: number;
   log?: (message: string) => void;
 }
 
@@ -84,6 +85,7 @@ export interface RunningRunner {
   /** Agent-facing MCP proxy URL. */
   mcpUrl: string;
   close(): Promise<void>;
+  journal?: Journal;
 }
 
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
@@ -118,13 +120,60 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   const lockFile = join(dir, "runner.json");
   await assertSingleInstance(lockFile, opts.home, log);
 
+  const wss = new WebSocketServer({ noServer: true });
+  let app: Hono;
+  const server = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {
+    const s = serve(
+      {
+        fetch: (req: Request, ...rest: unknown[]) =>
+          (
+            app as unknown as {
+              fetch: (r: Request, ...args: unknown[]) => Response | Promise<Response>;
+            }
+          ).fetch(req, ...rest),
+        port: opts.port ?? 0,
+        hostname: "127.0.0.1",
+        websocket: { server: wss },
+      },
+      () => resolve(s),
+    );
+    s.once("error", reject);
+  });
+  const port = (server.address() as AddressInfo).port;
+
+  const stateFile = join(dir, "state.json");
+  let runnerId: string;
+  try {
+    const raw = JSON.parse(readFileSync(stateFile, "utf8")) as { runnerId?: string };
+    runnerId = typeof raw.runnerId === "string" ? raw.runnerId : randomUUID();
+  } catch {
+    runnerId = randomUUID();
+  }
+
   let superseded = false;
   const token = randomBytes(32).toString("hex");
+  const startedAt = new Date().toISOString();
+  const lock: RunnerLock = {
+    pid: process.pid,
+    port,
+    token,
+    version,
+    protocolVersion: RUNNER_PROTOCOL_VERSION,
+    runnerId,
+    startedAt,
+    providers: opts.adapters?.map((a) => a.id) ?? [],
+  };
+  const tmp = `${lockFile}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, lockFile);
+
   const journal = new Journal(dir, {
+    runnerId,
+    persistMs: opts.journalPersistMs,
     isLockHeld: () => {
       if (superseded) return false;
       const current = readLock(lockFile);
-      return !current || current.token === token;
+      return Boolean(current && current.token === token && current.pid === process.pid);
     },
   });
   // Claude Code support is installed on demand into `<home>/deps` in the published package.
@@ -150,6 +199,13 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     );
   });
 
+  const updatedProviders = registry.list().map((a) => a.id);
+  if (updatedProviders.length > lock.providers.length) {
+    lock.providers = updatedProviders;
+    writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, lockFile);
+  }
+
   const connections = new Set<ServerConnection>();
   let attached: ServerConnection | undefined;
   let draining = false;
@@ -160,7 +216,6 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     : undefined;
   // MCP over the server connection, for a runner that can't reach the server's loopback (§11).
   const mcpLink = new LinkMcpUpstream({ channel: () => attached });
-  let port = 0;
 
   let stopped = false;
   const journalEvent = (event: RunnerEvent) => {
@@ -211,7 +266,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     browser,
     files,
     checks: new CheckRunner(supervisor),
-    startedAt: new Date().toISOString(),
+    startedAt,
     emit,
     log,
     isDraining: () => draining,
@@ -235,7 +290,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     },
   };
 
-  const app = new Hono();
+  app = new Hono();
   app.use("*", async (c, next) => {
     if (!LOOPBACK.test(c.req.header("host") ?? "")) return c.text("Forbidden host", 403);
     // Only the server and agents' MCP clients call the runner; a browser page never may.
@@ -279,29 +334,6 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     ),
   );
 
-  const wss = new WebSocketServer({ noServer: true });
-  const server = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {
-    const s = serve(
-      { fetch: app.fetch, port: opts.port ?? 0, hostname: "127.0.0.1", websocket: { server: wss } },
-      () => resolve(s),
-    );
-    s.once("error", reject);
-  });
-  port = (server.address() as AddressInfo).port;
-
-  const lock: RunnerLock = {
-    pid: process.pid,
-    port,
-    token,
-    version,
-    protocolVersion: RUNNER_PROTOCOL_VERSION,
-    runnerId: journal.runnerId,
-    startedAt: core.startedAt,
-    providers: registry.list().map((a) => a.id),
-  };
-  const tmp = `${lockFile}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmp, lockFile);
   log(`runner ${journal.runnerId} listening on 127.0.0.1:${port}`);
   // Ask providers for their models now, so pickers are right before the first session.
   // Spawns provider CLIs, so it runs in the background; it never throws.
@@ -309,7 +341,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   // Finish deleting worktrees a previous run moved to the trash; it never throws.
   void emptyTrash(opts.home, { log });
 
-  const removeLock = () => removeOwnLock(lockFile);
+  const removeLock = () => removeOwnLock(lockFile, token);
   process.once("exit", removeLock);
   const lockWatch = setInterval(() => {
     const current = readLock(lockFile);
@@ -377,5 +409,5 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     return closing;
   }
 
-  return { port, token, lockFile, mcpUrl: `http://127.0.0.1:${port}/mcp`, close };
+  return { port, token, lockFile, mcpUrl: `http://127.0.0.1:${port}/mcp`, close, journal };
 }

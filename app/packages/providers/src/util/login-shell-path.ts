@@ -44,8 +44,7 @@ export function readLoginShellPath(
   opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<string | null> {
   const env = opts.env ?? process.env;
-  if (env.CODEDEN_LOGIN_SHELL === "0" || env.CODEDEN_LOGIN_SHELL_APPLIED === "1")
-    return Promise.resolve(null);
+  if (env.CODEDEN_LOGIN_SHELL === "0") return Promise.resolve(null);
   const shell = env.SHELL?.startsWith("/") ? env.SHELL : "/bin/sh";
   const mark = `_CODEDEN_PATH_${randomBytes(8).toString("hex")}_`;
   // `echo`, `;` and an absolute `printenv` work the same in sh, bash, zsh and fish.
@@ -165,6 +164,8 @@ export async function applyLoginShellPath(opts: LoginShellPathOptions = {}): Pro
   if ((opts.env ?? process.env).CODEDEN_LOGIN_SHELL === "0") return [];
   if ((opts.env ?? process.env).CODEDEN_LOGIN_SHELL_APPLIED === "1") {
     enabled = true;
+    if (opts.env) delete opts.env.CODEDEN_LOGIN_SHELL_APPLIED;
+    else delete process.env.CODEDEN_LOGIN_SHELL_APPLIED;
     return [];
   }
   enabled = true;

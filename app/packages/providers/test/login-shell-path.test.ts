@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -113,20 +113,28 @@ describe.runIf(process.platform !== "win32")("readLoginShellPath", () => {
     expect(recordedCwd).toBe(homedir());
   });
 
-  it("skips spawning a shell when CODEDEN_LOGIN_SHELL_APPLIED is 1", async () => {
-    const shell = fakeShell("exit 1");
-    const read = vi.fn(async () => "/from/shell/bin");
-    const value = await readLoginShellPath({
-      env: { SHELL: shell, PATH: MINIMAL, CODEDEN_LOGIN_SHELL_APPLIED: "1" },
-    });
-    expect(value).toBeNull();
-    const added = await applyLoginShellPath({
+  it("skips spawning a shell on startup when CODEDEN_LOGIN_SHELL_APPLIED is 1 and allows subsequent refresh", async () => {
+    const counterFile = join(mkdtempSync(join(tmpdir(), "codeden-counter-")), "counter.txt");
+    const shell = fakeShell(
+      `echo "call" >> "${counterFile}"\nPATH=/from/shell/bin:/usr/bin:/bin\nexport PATH\neval "$4"`,
+    );
+    const env: NodeJS.ProcessEnv = {
+      SHELL: shell,
+      PATH: MINIMAL,
+      CODEDEN_LOGIN_SHELL_APPLIED: "1",
+    };
+    const addedOnStartup = await applyLoginShellPath({
       platform: "darwin",
-      env: { PATH: MINIMAL, CODEDEN_LOGIN_SHELL_APPLIED: "1" },
-      read,
+      env,
     });
-    expect(added).toEqual([]);
-    expect(read).not.toHaveBeenCalled();
+    expect(addedOnStartup).toEqual([]);
+    expect(existsSync(counterFile)).toBe(false);
+    expect(env.CODEDEN_LOGIN_SHELL_APPLIED).toBeUndefined();
+
+    const directPath = await readLoginShellPath({ env });
+    expect(directPath).toBe("/from/shell/bin:/usr/bin:/bin");
+    expect(existsSync(counterFile)).toBe(true);
+    expect(readFileSync(counterFile, "utf8").trim().split("\n").length).toBe(1);
   });
 
   it("gives up on a shell that hangs, and on one that prints no PATH", async () => {

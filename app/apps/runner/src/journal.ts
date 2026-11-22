@@ -33,6 +33,7 @@ export interface JournalOptions {
   /** While acks flow, persist (state, then compaction when due) at most this often. Default 250 ms. */
   persistMs?: number;
   isLockHeld?: () => boolean;
+  runnerId?: string;
 }
 
 /**
@@ -163,6 +164,10 @@ export class Journal {
     this.disable();
   }
 
+  isPersistScheduled(): boolean {
+    return this.persistTimer !== undefined;
+  }
+
   private advanceHead(ackedSeq: number): void {
     for (;;) {
       const entry = this.entries[this.head];
@@ -256,8 +261,10 @@ export class Journal {
     } catch {
       // first run
     }
-    const fresh = { runnerId: randomUUID(), lastSeq: 0, ackedSeq: 0 };
-    this.writeState(fresh);
+    const fresh = { runnerId: this.opts.runnerId ?? randomUUID(), lastSeq: 0, ackedSeq: 0 };
+    if (this.opts.isLockHeld ? this.opts.isLockHeld() : true) {
+      this.writeState(fresh);
+    }
     return fresh;
   }
 

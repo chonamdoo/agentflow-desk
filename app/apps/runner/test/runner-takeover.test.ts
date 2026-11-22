@@ -251,6 +251,42 @@ describe("isLockOwner (#588)", () => {
       ),
     ).toBe(false);
     expect(
+      isLockOwner(row({ commandLine: "node main.js --home /var/my home" }), lock, "/var/my home"),
+    ).toBe(false);
+    expect(
+      isLockOwner(row({ commandLine: "cat runner.js --home /var/my home" }), lock, "/var/my home"),
+    ).toBe(false);
+    expect(
+      isLockOwner(row({ commandLine: "python main.js --home /var/my home" }), lock, "/var/my home"),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({ commandLine: 'echo "do not match --home /var/my home"' }),
+        lock,
+        "/var/my home",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: null,
+          argv: ["/usr/bin/node", "main.js", "--home", "/var/my home"],
+        }),
+        lock,
+        "/var/my home",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: null,
+          argv: ["/usr/bin/node", "runner.js", "--home", "/var/my home-sibling"],
+        }),
+        lock,
+        "/var/my home",
+      ),
+    ).toBe(false);
+    expect(
       isLockOwner(
         row({ commandLine: "codeden-runner --home /home/me/.codeden" }),
         lock,
@@ -303,7 +339,8 @@ describe("a runner replaced by another (#588)", () => {
     runner = await startRunner({
       home,
       enableFakeProvider: true,
-      lockCheckMs: 20,
+      journalPersistMs: 30,
+      lockCheckMs: 250,
       onShutdown: () => {
         shutdown = true;
       },
@@ -328,17 +365,22 @@ describe("a runner replaced by another (#588)", () => {
     expect(lastEvent).toBeDefined();
     server.send({ type: "ack", seq: lastEvent?.seq ?? 1 });
 
+    await waitUntil(() => runner?.journal?.isPersistScheduled() === true, 1_000);
+    expect(runner?.journal?.isPersistScheduled()).toBe(true);
+
     const takeover = lockOf({ pid: process.pid + 1 });
     const stateFile = join(home, "runner", "state.json");
     const state = `${JSON.stringify({ runnerId: "kept", lastSeq: 42, ackedSeq: 40 })}\n`;
     writeFileSync(stateFile, state);
     writeFileSync(runner.lockFile, JSON.stringify(takeover));
 
-    await waitUntil(() => shutdown);
-    await waitUntil(() => server.closeCode !== undefined);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(readFileSync(stateFile, "utf8")).toBe(state);
+
+    await waitUntil(() => shutdown, 2_000);
+    await waitUntil(() => server.closeCode !== undefined, 2_000);
     expect(server.closeCode).toBe(4001);
     expect(server.closeReason).toBe("superseded");
-    await new Promise((r) => setTimeout(r, 350));
     expect(readFileSync(stateFile, "utf8")).toBe(state);
     expect(readLock(runner.lockFile)?.token).toBe(takeover.token);
     await server.close();

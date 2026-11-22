@@ -124,6 +124,10 @@ export class ServerProcess {
         if (!parsed.success) return;
         const message = parsed.data;
         if (message.type === "ready" && !settled) {
+          if (this.stopping || signal?.aborted) {
+            onAbort();
+            return;
+          }
           settled = true;
           signal?.removeEventListener("abort", onAbort);
           resolve(message);
