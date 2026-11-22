@@ -1109,23 +1109,36 @@ pub fn build_board_for_repo(
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
             continue;
         };
-        if probe_genesis_ro(common, &req.run) != GenesisProbe::Absent {
-            continue;
-        }
+        let has_genesis = probe_genesis_ro(common, &req.run) != GenesisProbe::Absent;
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = control::pending_for_request(common, req, cancelled, true);
+        let pending = if has_genesis {
+            Vec::new()
+        } else {
+            control::pending_for_request(common, req, cancelled, true)
+        };
         let mut recovery = Vec::new();
         if !pending.is_empty() && guard_ok {
             recovery.push("guard");
         }
-        let state = card_state(&CardStateInput {
-            req_tombstoned: cancelled,
-            has_genesis: false,
-            ..CardStateInput::default()
-        });
+        let state = if has_genesis {
+            run_card_states.get(&req.run).copied().unwrap_or("IDLE")
+        } else {
+            card_state(&CardStateInput {
+                req_tombstoned: cancelled,
+                has_genesis: false,
+                ..CardStateInput::default()
+            })
+        };
         let refusal = ctl_state.cancelled_by_id.get(req_id).and_then(|c| {
             c.cause.strip_prefix("refused:").map(|s| s.to_owned())
         });
+        let req_state = if cancelled {
+            "cancelled"
+        } else if has_genesis {
+            "started"
+        } else {
+            "queued"
+        };
         requests_json.push(json!({
             "request_id": req.request_id,
             "origin": req.origin,
@@ -1134,7 +1147,7 @@ pub fn build_board_for_repo(
             "provider": req.provider,
             "host": req.host,
             "start_args": req.start_args.clone().unwrap_or_default(),
-            "state": if cancelled { "cancelled" } else { "queued" },
+            "state": req_state,
             "refused": refusal,
             "card_state": state,
             "cleanup": {"pending": pending, "recovery": recovery},

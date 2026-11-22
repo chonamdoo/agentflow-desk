@@ -4680,25 +4680,25 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             }
         }
         let decls = declarations(ctx).map_err(decl_refusal)?;
-        let route = match (&opts.route, &opts.flow, &opts.reason) {
-            (Some(path), _, _) => Some(read_route(ctx, path)?),
-            (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
-            _ => None,
-        };
-        if let Some(route) = &route {
-            if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
-                && af_core::secret::secret_shaped(reason_str).is_some()
-            {
-                return Err(refuse(
-                    "secret_shaped",
-                    "route.recorded.payload.reason is secret-shaped — nothing was recorded",
-                ));
-            }
-            if opts.composition.is_none() {
-                return Err(route_refusal(crate::routing::without_composition(route)));
-            }
-        }
         if opts.request_id.is_none() {
+            let route = match (&opts.route, &opts.flow, &opts.reason) {
+                (Some(path), _, _) => Some(read_route(ctx, path)?),
+                (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
+                _ => None,
+            };
+            if let Some(route) = &route {
+                if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
+                    && af_core::secret::secret_shaped(reason_str).is_some()
+                {
+                    return Err(refuse(
+                        "secret_shaped",
+                        "route.recorded.payload.reason is secret-shaped — nothing was recorded",
+                    ));
+                }
+                if opts.composition.is_none() {
+                    return Err(route_refusal(crate::routing::without_composition(route)));
+                }
+            }
             let comp = composition(opts, &decls)?;
             if route.is_none()
                 && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
