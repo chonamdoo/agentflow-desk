@@ -119,7 +119,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           break;
         case "resync":
           // The server can't replay the gap: reload everything and resubscribe.
-          if (!resyncing) void resync();
+          if (!resyncing) void resync(msg.reason === "server_restarted");
           break;
         default:
           break;
@@ -128,7 +128,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     previousSubscription?.();
   };
 
-  const resync = async () => {
+  const resync = async (resetSequence: boolean) => {
     resyncing = true;
     const seqBefore = getWsInboxSeq(queryClient);
     try {
@@ -139,12 +139,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         gcTime: 0,
       });
       if (stopped) return;
-      queryClient.setQueryData<Snapshot>(snapshotKey, (prev) =>
-        mergeGuardedSnapshot(prev, snap, queryClient, seqBefore),
+      const next = mergeGuardedSnapshot(
+        queryClient.getQueryData<Snapshot>(snapshotKey),
+        snap,
+        queryClient,
+        seqBefore,
+        resetSequence,
       );
-      conn().setSeq(snap.seq);
+      queryClient.setQueryData(snapshotKey, next);
+      conn().setSeq(next.seq);
       void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
-      connect(snap.seq);
+      connect(next.seq);
     } finally {
       resyncing = false;
     }

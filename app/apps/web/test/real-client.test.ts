@@ -75,6 +75,10 @@ describe("RealtimeSocket", () => {
     expect(global).toHaveLength(1);
     expect(watched).toHaveLength(1);
 
+    const resync = { type: "resync", reason: "gap", seq: 14 };
+    ws.push(resync);
+    expect(global.at(-1)).toEqual(resync);
+
     ws.drop();
     vi.advanceTimersByTime(600);
     const again = FakeSocket.instances[1];

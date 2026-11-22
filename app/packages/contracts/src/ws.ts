@@ -137,6 +137,7 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
   }),
   /** Update check or self-update progress changed (ephemeral; not in the event log, §16). */
   z.object({ type: z.literal("update"), update: UpdateStatus }),
+  /** `items`는 열린 INBOX 항목 전체이며, 모두 해제되면 빈 배열(`[]`)이다. */
   z.object({ type: z.literal("inbox"), items: z.array(InboxItem) }),
   z.object({ type: z.literal("pong"), id: z.string() }),
   z.object({ type: z.literal("error"), error: ErrorInfo }),

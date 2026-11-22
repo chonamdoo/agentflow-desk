@@ -6,10 +6,18 @@ export const snapshotKey = ["snapshot"] as const;
 
 const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
 
-export function mergeInbox(items: InboxItem[], previous: InboxItem[]): InboxItem[] {
+function isAfItem(item: InboxItem): boolean {
+  return item.id.startsWith("af:");
+}
+
+function replaceAfInbox(items: InboxItem[], liveItems: InboxItem[]): InboxItem[] {
+  return [...items.filter((item) => !isAfItem(item)), ...liveItems.filter(isAfItem)];
+}
+
+function mergeInbox(items: InboxItem[], previous: InboxItem[]): InboxItem[] {
   const incomingIds = new Set(items.map((item) => item.id));
   const preservedResolved = previous.filter(
-    (item) => item.status !== "open" && !item.id.startsWith("af:") && !incomingIds.has(item.id),
+    (item) => item.status !== "open" && !isAfItem(item) && !incomingIds.has(item.id),
   );
   return [...items, ...preservedResolved];
 }
@@ -22,7 +30,7 @@ export function applyLiveInbox(queryClient: QueryClient, items: InboxItem[]): vo
   queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
     if (!s) return s;
     wsInboxSeqByClient.set(queryClient, getWsInboxSeq(queryClient) + 1);
-    return { ...s, inbox: mergeInbox(items, s.inbox) };
+    return { ...s, inbox: replaceAfInbox(s.inbox, items) };
   });
 }
 
@@ -31,13 +39,13 @@ export function mergeGuardedSnapshot(
   snap: Snapshot,
   queryClient: QueryClient,
   seqBefore: number,
+  resetSequence = false,
 ): Snapshot {
   if (!prev) return snap;
+  if (!resetSequence && prev.seq > snap.seq) return prev;
   const receivedLiveInbox = getWsInboxSeq(queryClient) !== seqBefore;
-  const inbox = receivedLiveInbox
-    ? mergeInbox(prev.inbox, snap.inbox)
-    : mergeInbox(snap.inbox, prev.inbox);
-  return { ...snap, inbox };
+  const inbox = receivedLiveInbox ? replaceAfInbox(snap.inbox, prev.inbox) : snap.inbox;
+  return { ...snap, inbox: mergeInbox(inbox, prev.inbox) };
 }
 
 export async function fetchGuardedSnapshot(
