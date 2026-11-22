@@ -102,7 +102,7 @@ use store::RunDir;
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
-                     | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> | af replay --export <file> \
+                     | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> [--control] | af replay --export <file> \
                      | af export --run <uuidv7> --out <file> [--redact-free-text] [--support] \
                      | af start (--composition <id> [--route <file>] | --flow <id>@<v> --reason <text>) [--managed] [options] \
                      | af composition list --routing [--brief] \
@@ -242,6 +242,7 @@ enum Command {
     BoundaryDumpConstants,
     LauncherAsBare(String),
     Replay(String),
+    ReplayWithControl(String),
     ReplayExport(String),
     Export(export::ExportOpts),
     Cost(cost::Opts),
@@ -369,6 +370,9 @@ fn parse(args: &[String]) -> Option<Command> {
             Some(Command::LauncherAsBare((*word).to_owned()))
         }
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
+        ["replay", "--run", id, "--control"] if is_uuidv7(id) => {
+            Some(Command::ReplayWithControl((*id).to_owned()))
+        }
         ["replay", "--export", file] if !file.is_empty() => {
             Some(Command::ReplayExport((*file).to_owned()))
         }
@@ -790,7 +794,7 @@ pub(crate) fn line(value: &impl serde::Serialize) -> String {
     text
 }
 
-fn replay(run: &str) -> Outcome {
+fn replay(run: &str, include_control: bool) -> Outcome {
     let dir = open_run(run)?;
     let bytes = dir
         .read_ledger()
@@ -804,6 +808,20 @@ fn replay(run: &str) -> Outcome {
     // §32.x feat/1b-export: the digest an export's manifest carries.
     let mut value = serde_json::to_value(&report).map_err(|e| (format!("report: {e}"), 1))?;
     value["decisions_sha256"] = json!(af_core::decisions_digest(&report));
+    if include_control {
+        let control = control::read(dir.common())
+            .map_err(|e| (format!("cannot read control ledger: {e}"), 1))?
+            .unwrap_or_default();
+        let pr_merged: Vec<_> = control
+            .records
+            .iter()
+            .filter_map(|record| match &record.payload {
+                control::ControlPayload::PrMerged(pr) if pr.run == run => Some(pr),
+                _ => None,
+            })
+            .collect();
+        value["control"] = json!({ "pr_merged": pr_merged });
+    }
     Ok((line(&value), code))
 }
 
@@ -861,7 +879,8 @@ fn run(command: &Command) -> Outcome {
         reconcile::sweep_current_repo();
     }
     match command {
-        Command::Replay(run) => replay(run),
+        Command::Replay(run) => replay(run, false),
+        Command::ReplayWithControl(run) => replay(run, true),
         Command::ReplayExport(file) => export::replay_export(file),
         Command::Export(opts) => export::run(opts),
         Command::Cost(opts) => cost::run(opts),
@@ -1147,6 +1166,10 @@ mod tests {
         assert!(matches!(
             parse(&words(&["replay", "--run", ID])),
             Some(Command::Replay(_))
+        ));
+        assert!(matches!(
+            parse(&words(&["replay", "--run", ID, "--control"])),
+            Some(Command::ReplayWithControl(run)) if run == ID
         ));
         assert!(matches!(
             parse(&words(&["continue", "--run", ID])),

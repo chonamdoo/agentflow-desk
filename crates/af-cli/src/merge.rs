@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -76,6 +76,11 @@ pub fn run(opts: &MergeOpts) -> Outcome {
         crate::principal::derive_scoped(Some(&w.common), Some(&opts.run))
     })?;
     let done_sha = load_done_sha(&w.common, opts)?;
+    let _merge_lock = if opts.observed {
+        None
+    } else {
+        Some(lock_merge(&w.common, &opts.run)?)
+    };
     let missing_pr = || {
         (
             format!("merge: no pr.opened record for run {}", opts.run),
@@ -87,8 +92,9 @@ pub fn run(opts: &MergeOpts) -> Outcome {
     if pr.sha != done_sha {
         return Err((
             format!(
-                "sha_mismatch: merge: recorded PR sha {} does not match run.done sha {done_sha}",
-                pr.sha
+                "sha_mismatch: merge: recorded PR sha {} does not match run.done sha {}",
+                sanitize_stderr(pr.sha.as_bytes()),
+                sanitize_stderr(done_sha.as_bytes()),
             ),
             2,
         ));
@@ -101,9 +107,9 @@ pub fn run(opts: &MergeOpts) -> Outcome {
         return handle_already_merged(&w.common, &lock, &merged, &done_sha);
     }
 
-    validate_origin_remote(&w.leader, &w.common)?;
-
-    if let Confirmation::Pending(why) = merge_and_confirm_pr(&w.leader, opts, &pr.url, &done_sha)? {
+    if let Confirmation::Pending(why) =
+        merge_and_confirm_pr(&w.leader, &w.common, opts, pr, find_gh_executable)?
+    {
         return pending_merge(
             opts,
             &done_sha,
@@ -206,7 +212,9 @@ fn load_done_sha(common: &Path, opts: &MergeOpts) -> Result<String, MergeError> 
     {
         return Err((
             format!(
-                "sha_mismatch: merge: expected sha {expected} does not match run.done sha {done_sha}"
+                "sha_mismatch: merge: expected sha {} does not match run.done sha {}",
+                sanitize_stderr(expected.as_bytes()),
+                sanitize_stderr(done_sha.as_bytes()),
             ),
             2,
         ));
@@ -228,6 +236,21 @@ fn map_control_lock_error(err: LockError) -> MergeError {
 
 fn lock_control(common: &Path) -> Result<TimedLock, MergeError> {
     lock_control_with_timeout(common, MERGE_LOCK_TIMEOUT)
+}
+
+fn lock_merge(common: &Path, run: &str) -> Result<TimedLock, MergeError> {
+    TimedLock::try_acquire(
+        &common
+            .join("agent-flow")
+            .join("runs")
+            .join(run)
+            .join("merge.lock"),
+        "merge",
+    )
+    .map_err(|err| match err {
+        LockError::Busy(msg) => (format!("busy: merge: {msg}"), 3),
+        LockError::Io(ioe) => (format!("merge: run merge lock failed: {ioe}"), 1),
+    })
 }
 
 fn lock_control_with_timeout(common: &Path, timeout: Duration) -> Result<TimedLock, MergeError> {
@@ -265,8 +288,9 @@ fn handle_already_merged(
     if merged.sha != done_sha {
         return Err((
             format!(
-                "sha_mismatch: merge: recorded merged sha {} does not match run.done sha {done_sha}",
-                merged.sha
+                "sha_mismatch: merge: recorded merged sha {} does not match run.done sha {}",
+                sanitize_stderr(merged.sha.as_bytes()),
+                sanitize_stderr(done_sha.as_bytes()),
             ),
             2,
         ));
@@ -295,18 +319,22 @@ enum MergeRequest {
 
 fn merge_and_confirm_pr(
     leader: &Path,
+    common: &Path,
     opts: &MergeOpts,
-    pr_url: &str,
-    done_sha: &str,
+    pr: &PrOpened,
+    find_gh: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<Confirmation, MergeError> {
-    let gh_bin = find_gh_executable()
-        .ok_or_else(|| ("merge: `gh` executable not found in PATH".to_owned(), 1))?;
+    if !opts.observed {
+        validate_origin_remote(leader, common)?;
+    }
+    let gh_bin =
+        find_gh().ok_or_else(|| ("merge: `gh` executable not found in PATH".to_owned(), 1))?;
     if !opts.observed
         && let MergeRequest::Uncertain(why) = request_pr_merge_with_timeout(
             Command::new(&gh_bin),
             leader,
-            pr_url,
-            done_sha,
+            &pr.url,
+            &pr.sha,
             NETWORK_CMD_TIMEOUT,
         )?
     {
@@ -315,8 +343,8 @@ fn merge_and_confirm_pr(
     match confirm_pr_with_timeout(
         Command::new(&gh_bin),
         leader,
-        pr_url,
-        done_sha,
+        &pr.url,
+        &pr.sha,
         NETWORK_CMD_TIMEOUT,
     ) {
         Ok(()) => Ok(Confirmation::Confirmed),
@@ -327,19 +355,47 @@ fn merge_and_confirm_pr(
     }
 }
 
-fn is_ambiguous_merge_stderr(raw: &[u8]) -> bool {
-    let lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
-    [
-        "timed out",
-        "i/o timeout",
-        "client.timeout",
-        "context deadline exceeded",
-        "gateway timeout",
-        "http 504",
-        "504 gateway",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+fn merge_refusal_code(raw: &[u8]) -> Option<&'static str> {
+    let stderr = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    let stderr = stderr.trim();
+    let graphql = stderr
+        .lines()
+        .last()?
+        .strip_prefix("graphql: ")
+        .map(|msg| msg.strip_suffix(" (mergepullrequest)").unwrap_or(msg));
+    if stderr == "head commit does not match"
+        || matches!(
+            graphql,
+            Some(
+                "head branch was modified. review and try the merge again."
+                    | "head sha was modified. review and try the merge again."
+            )
+        )
+    {
+        return Some("sha_mismatch");
+    }
+    let first_line = stderr.lines().next()?;
+    let unmergeable = first_line
+        .split_once("pull request ")
+        .is_some_and(|(prefix, msg)| {
+            matches!(prefix.trim(), "" | "x" | "✗" | "×") && msg.contains(" is not mergeable: ")
+        })
+        || matches!(
+            graphql,
+            Some("pull request is not mergeable" | "pull request is still a draft")
+        );
+    let permission_denied = graphql.is_some_and(|msg| {
+        matches!(
+            msg,
+            "resource not accessible by integration"
+                | "resource not accessible by personal access token"
+        )
+    }) || matches!(
+        stderr,
+        "you are not authorized to merge this pull request"
+            | "you do not have permission to merge this pull request"
+    );
+    (unmergeable || permission_denied).then_some("conflict_state")
 }
 
 fn request_pr_merge_with_timeout(
@@ -361,26 +417,27 @@ fn request_pr_merge_with_timeout(
     match run_cmd_bounded(gh, timeout) {
         Err(CmdRunError::Spawn(e)) => Err((format!("merge: failed to invoke gh pr merge: {e}"), 1)),
         Err(CmdRunError::Wait(e)) => Ok(MergeRequest::Uncertain(format!(
-            "merge: gh pr merge wait failed after launch ({e}); remote merge status is uncertain"
+            "merge: gh pr merge failed after launch ({e}); remote merge status is uncertain"
         ))),
         Ok(out) if out.timed_out => Ok(MergeRequest::Uncertain(format!(
             "merge: gh pr merge timed out after {}s; remote merge status is uncertain",
             timeout.as_secs()
         ))),
-        Ok(out) if !out.success && is_ambiguous_merge_stderr(&out.stderr) => {
-            Ok(MergeRequest::Uncertain(format!(
-                "merge: gh pr merge ended with ambiguous timeout error; remote merge status is uncertain: {}",
-                sanitize_stderr(&out.stderr)
-            )))
-        }
-        Ok(out) if !out.success => Err((
-            format!(
-                "sha_mismatch: merge: gh pr merge rejected (head moved or merge failed): {}",
-                sanitize_stderr(&out.stderr)
-            ),
-            2,
+        Ok(out) if out.exit_code.is_none() => Ok(MergeRequest::Uncertain(
+            "merge: gh pr merge terminated by a signal; remote merge status is uncertain"
+                .to_owned(),
         )),
-        Ok(_) => Ok(MergeRequest::Merged),
+        Ok(out) if out.success() => Ok(MergeRequest::Merged),
+        Ok(out) => {
+            let detail = sanitize_stderr(&out.stderr);
+            if let Some(code) = merge_refusal_code(&out.stderr) {
+                Err((format!("{code}: merge: gh pr merge rejected: {detail}"), 2))
+            } else {
+                Ok(MergeRequest::Uncertain(format!(
+                    "merge: gh pr merge ended with an ambiguous error; remote merge status is uncertain: {detail}"
+                )))
+            }
+        }
     }
 }
 
@@ -398,7 +455,7 @@ fn confirm_pr_with_timeout(
     if out.timed_out {
         return Err(("gh pr view timed out".to_owned(), 1));
     }
-    if !out.success {
+    if !out.success() {
         return Err((
             format!("gh pr view failed: {}", sanitize_stderr(&out.stderr)),
             1,
@@ -411,10 +468,18 @@ fn confirm_pr_with_timeout(
         return Err(("invalid JSON from gh pr view: missing state".to_owned(), 1));
     };
     if state != "MERGED" {
+        let state = sanitize_stderr(state.as_bytes());
         return Err((format!("PR is not merged (state is {state:?})"), 2));
     }
-    let head = view["headRefOid"].as_str();
-    if head != Some(done_sha) {
+    let head = view["headRefOid"].as_str().ok_or_else(|| {
+        (
+            "invalid JSON from gh pr view: expected a string headRefOid".to_owned(),
+            1,
+        )
+    })?;
+    if head != done_sha {
+        let head = sanitize_stderr(head.as_bytes());
+        let done_sha = sanitize_stderr(done_sha.as_bytes());
         return Err((
             format!("sha_mismatch: merged head {head:?} does not match run.done sha {done_sha}"),
             2,
@@ -559,6 +624,20 @@ mod tests {
         assert_eq!(code_io, 1);
         assert!(why_io.contains("control lock failed"), "{why_io}");
         let _ = std::fs::remove_dir_all(&bad_common);
+    }
+
+    #[test]
+    fn lock_merge_refuses_parallel_active_merge_for_same_run() {
+        let common = temp_test_dir("af-merge-lock-run");
+        let first = lock_merge(&common, ID).unwrap();
+        let (why, code) = lock_merge(&common, ID).err().unwrap();
+        assert_eq!(code, 3);
+        assert!(why.starts_with("busy:"));
+        let another = "0192f3a4-5b6c-7000-8000-000000000002";
+        assert!(lock_merge(&common, another).is_ok());
+        drop(first);
+        assert!(lock_merge(&common, ID).is_ok());
+        let _ = std::fs::remove_dir_all(&common);
     }
 
     #[test]
@@ -732,6 +811,174 @@ mod tests {
     }
 
     #[test]
+    fn request_pr_merge_treats_post_launch_failures_as_uncertain() {
+        let dir = temp_test_dir("af-merge-uncertain");
+        for (script, message) in [
+            (
+                "echo 'head commit does not match' >&2; kill -KILL $$",
+                "signal",
+            ),
+            (
+                "echo 'Post https://api.github.com/graphql: unexpected EOF' >&2; exit 1",
+                "unexpected EOF",
+            ),
+            ("sleep 2 & exit 0", "pipe"),
+        ] {
+            let mut gh = Command::new("sh");
+            gh.args(["-c", script]);
+            let result = request_pr_merge_with_timeout(
+                gh,
+                &dir,
+                "https://github.com/example/repo/pull/42",
+                SHA,
+                Duration::from_secs(5),
+            );
+            assert!(
+                matches!(&result, Ok(MergeRequest::Uncertain(why)) if why.contains(message)),
+                "{result:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_pr_merge_distinguishes_clear_refusal_reasons() {
+        let dir = temp_test_dir("af-merge-refusal");
+        for (stderr, reason) in [
+            (
+                "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)",
+                "sha_mismatch:",
+            ),
+            (
+                "Warning: merge queue enabled\nGraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)",
+                "sha_mismatch:",
+            ),
+            (
+                "GraphQL: Head sha was modified. Review and try the merge again. (mergePullRequest)",
+                "sha_mismatch:",
+            ),
+            (
+                "X Pull request example/repo#42 is not mergeable: the base branch policy prohibits the merge.",
+                "conflict_state:",
+            ),
+            (
+                "GraphQL: Resource not accessible by integration (mergePullRequest)",
+                "conflict_state:",
+            ),
+        ] {
+            let mut gh = Command::new("sh");
+            gh.args(["-c", "printf '%s\n' \"$1\" >&2; exit 1", "gh", stderr]);
+            let (why, code) = request_pr_merge_with_timeout(
+                gh,
+                &dir,
+                "https://github.com/example/repo/pull/42",
+                SHA,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert_eq!(code, 2);
+            assert!(why.starts_with(reason), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_pr_rejects_merged_response_without_string_head() {
+        let dir = temp_test_dir("af-merge-view-malformed");
+        for response in [
+            r#"{"state":"MERGED"}"#,
+            r#"{"state":"MERGED","headRefOid":42}"#,
+        ] {
+            let mut gh = Command::new("sh");
+            gh.args(["-c", "printf '%s' \"$1\"", "gh", response]);
+            let (why, code) = confirm_pr_with_timeout(
+                gh,
+                &dir,
+                "https://github.com/example/repo/pull/42",
+                SHA,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert_eq!(code, 1);
+            assert!(why.contains("headRefOid"), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_pr_redacts_credentials_in_unexpected_fields() {
+        let dir = temp_test_dir("af-merge-view-redact");
+        for response in [
+            r#"{"state":"https://user:secret_tok@github.com","headRefOid":"irrelevant"}"#,
+            r#"{"state":"MERGED","headRefOid":"http://user:secret_tok@github.com"}"#,
+        ] {
+            let mut gh = Command::new("sh");
+            gh.args(["-c", "printf '%s' \"$1\"", "gh", response]);
+            let (why, code) = confirm_pr_with_timeout(
+                gh,
+                &dir,
+                "https://github.com/example/repo/pull/42",
+                SHA,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert_eq!(code, 2);
+            assert!(why.contains("<redacted>"));
+            assert!(!why.contains("secret_tok"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observed_merge_uses_recorded_url_after_origin_is_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_test_dir("af-merge-observed-origin");
+        let common = dir.join(".git");
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/repo.git",
+            ][..],
+            &["remote", "remove", "origin"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let pr = PrOpened {
+            run: ID.to_owned(),
+            sha: SHA.to_owned(),
+            url: "https://github.com/example/repo/pull/42".to_owned(),
+            number: 42,
+        };
+        let gh = dir.join("gh");
+        std::fs::write(&gh, format!(
+            "#!/bin/sh\n[ \"$*\" = 'pr view {} --json state,headRefOid' ] || exit 1\nprintf '%s' '{{\"state\":\"MERGED\",\"headRefOid\":\"{SHA}\"}}'\n",
+            pr.url
+        )).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = MergeOpts {
+            run: ID.to_owned(),
+            expect: None,
+            observed: true,
+        };
+        assert!(matches!(
+            merge_and_confirm_pr(&dir, &common, &opts, &pr, || Some(gh)),
+            Ok(Confirmation::Confirmed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pending_merge_returns_exit_4_with_recovery_json() {
         let opts = MergeOpts {
             run: ID.to_owned(),
@@ -809,6 +1056,25 @@ mod tests {
             "{why_multi}"
         );
 
+        git(&[
+            "config",
+            "--replace-all",
+            "remote.origin.pushurl",
+            "https://github.com/example/repo.git",
+        ]);
+        git(&[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            "https://github.com/example/repo.git",
+        ]);
+        let (why_duplicate, code_duplicate) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_duplicate, 1);
+        assert!(
+            why_duplicate.contains("duplicate push URLs"),
+            "{why_duplicate}"
+        );
+
         git(&["remote", "remove", "origin"]);
         git(&[
             "remote",
@@ -824,10 +1090,33 @@ mod tests {
         );
 
         let local_bare = dir.join("bare.git");
-        std::fs::create_dir_all(&local_bare).unwrap();
         git(&["remote", "remove", "origin"]);
         git(&["remote", "add", "origin", local_bare.to_str().unwrap()]);
+        let (why_path, code_path) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_path, 1);
+        assert!(why_path.contains("origin"), "{why_path}");
+        std::fs::create_dir_all(&local_bare).unwrap();
         validate_origin_remote(&leader, &common).unwrap();
+        git(&["init", "--bare", "-q", local_bare.to_str().unwrap()]);
+        let local_url = format!("file://localhost{}/%62are.git", dir.display());
+        git(&["remote", "set-url", "origin", &local_url]);
+        validate_origin_remote(&leader, &common).unwrap();
+
+        for scheme in ["http", "https"] {
+            git(&[
+                "remote",
+                "set-url",
+                "origin",
+                &format!("{scheme}://user:secret_tok@github.com/example/repo.git"),
+            ]);
+            let (why_secret, code_secret) = validate_origin_remote(&leader, &common).unwrap_err();
+            assert_eq!(code_secret, 1);
+            assert!(
+                why_secret.contains("cannot parse GitHub owner/repo"),
+                "{why_secret}"
+            );
+            assert!(!why_secret.contains("secret_tok"));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

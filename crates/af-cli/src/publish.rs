@@ -1,7 +1,7 @@
 //! `af publish --run <id> [--base <branch>] [--draft]` — K20 PR publisher
 //! (CONTRACTS.md §3.8, §2.2 `pr.opened`, Design Change #62).
 
-use std::io::Read as _;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -78,10 +78,16 @@ pub(crate) fn resolve_git_bin(leader: &Path, common: &Path) -> PathBuf {
 }
 
 pub(crate) struct CmdOutput {
-    pub(crate) success: bool,
+    pub(crate) exit_code: Option<i32>,
     pub(crate) timed_out: bool,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
+}
+
+impl CmdOutput {
+    pub(crate) fn success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
 }
 
 #[derive(Debug)]
@@ -96,6 +102,36 @@ impl std::fmt::Display for CmdRunError {
             CmdRunError::Spawn(msg) | CmdRunError::Wait(msg) => f.write_str(msg),
         }
     }
+}
+
+fn capture_cmd_pipe(
+    pipe: impl Read + Send + 'static,
+) -> std::io::Result<mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let max_output = 2 * 1024 * 1024;
+        let mut buf = Vec::new();
+        let result = pipe
+            .take(max_output + 1)
+            .read_to_end(&mut buf)
+            .and_then(|n| {
+                if n as u64 > max_output {
+                    Err(std::io::Error::other("output limit exceeded"))
+                } else {
+                    Ok(buf)
+                }
+            });
+        let _ = tx.send(result);
+    })?;
+    Ok(rx)
+}
+
+fn receive_cmd_pipe(
+    pipe: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+) -> Result<Vec<u8>, CmdRunError> {
+    pipe.recv_timeout(PIPE_DRAIN_GRACE)
+        .map_err(|e| CmdRunError::Wait(format!("command output pipe: {e}")))?
+        .map_err(|e| CmdRunError::Wait(format!("command output pipe: {e}")))
 }
 
 /// Run an external git/gh command non-interactively in its own process group (`process_group(0)`).
@@ -119,37 +155,34 @@ pub(crate) fn run_cmd_bounded(
 
     let mut child = cmd.spawn().map_err(|e| CmdRunError::Spawn(e.to_string()))?;
     let child_pid = child.id();
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-
-    let (out_tx, out_rx) = mpsc::channel();
-    let (err_tx, err_rx) = mpsc::channel();
-
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe {
-            let _ = p.take(2 * 1024 * 1024).read_to_end(&mut buf);
-        }
-        let _ = out_tx.send(buf);
+    let pipes = capture_cmd_pipe(child.stdout.take().expect("piped stdout")).and_then(|stdout| {
+        capture_cmd_pipe(child.stderr.take().expect("piped stderr")).map(|stderr| (stdout, stderr))
     });
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = err_pipe {
-            let _ = p.take(2 * 1024 * 1024).read_to_end(&mut buf);
+    let (out_rx, err_rx) = match pipes {
+        Ok(pipes) => pipes,
+        Err(e) => {
+            af_sandbox::supervise::kill_pgrp(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CmdRunError::Wait(format!("command output pipe: {e}")));
         }
-        let _ = err_tx.send(buf);
-    });
+    };
 
     let deadline = Instant::now() + timeout;
-    let (success, timed_out) = loop {
+    let exit_code = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break (status.success(), false),
+            Ok(Some(status)) => break status.code(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     af_sandbox::supervise::kill_pgrp(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    break (false, true);
+                    return Ok(CmdOutput {
+                        exit_code: None,
+                        timed_out: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -162,13 +195,11 @@ pub(crate) fn run_cmd_bounded(
         }
     };
 
-    let stdout = out_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
-    let stderr = err_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
     Ok(CmdOutput {
-        success,
-        timed_out,
-        stdout,
-        stderr,
+        exit_code,
+        timed_out: false,
+        stdout: receive_cmd_pipe(out_rx)?,
+        stderr: receive_cmd_pipe(err_rx)?,
     })
 }
 
@@ -203,7 +234,7 @@ fn default_base_branch(git_bin: &Path, leader: &Path) -> String {
     cmd.args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         .current_dir(leader);
     if let Ok(out) = run_cmd_bounded(cmd, Duration::from_secs(10))
-        && out.success
+        && out.success()
     {
         let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if let Some(stripped) = raw.strip_prefix("origin/")
@@ -216,7 +247,7 @@ fn default_base_branch(git_bin: &Path, leader: &Path) -> String {
     cmd.args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(leader);
     if let Ok(out) = run_cmd_bounded(cmd, Duration::from_secs(10))
-        && out.success
+        && out.success()
     {
         let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         if !raw.is_empty() && raw != "HEAD" {
@@ -267,7 +298,7 @@ pub(crate) fn resolve_origin_push_slug(
         .current_dir(leader);
     let out = run_cmd_bounded(cmd, Duration::from_secs(10))
         .map_err(|e| (format!("publish: cannot inspect origin push URL: {e}"), 1))?;
-    if !out.success {
+    if !out.success() {
         return Err((
             format!(
                 "publish: origin remote is not configured: {}",
@@ -279,28 +310,51 @@ pub(crate) fn resolve_origin_push_slug(
     let urls: Vec<&str> = std::str::from_utf8(&out.stdout)
         .unwrap_or("")
         .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
         .collect();
-    if urls.is_empty() {
+    let Some(first) = urls.first().copied() else {
         return Err(("publish: origin remote has no push URL".to_owned(), 1));
-    }
-    let first = urls[0];
-    if urls.iter().any(|u| *u != first) {
+    };
+    if urls.len() > 1 {
+        let reason = if urls.iter().any(|url| *url != first) {
+            "multiple distinct push URLs"
+        } else {
+            "duplicate push URLs"
+        };
         return Err((
-            "publish: origin has multiple distinct push URLs (ambiguous PR target)".to_owned(),
+            format!("publish: origin has {reason} (ambiguous PR target)"),
             1,
         ));
     }
-    if let Some(slug) = parse_github_repo_slug(first) {
+    if first.trim().is_empty() {
+        Err(("publish: origin remote has no push URL".to_owned(), 1))
+    } else if let Some(slug) = parse_github_repo_slug(first) {
         Ok(Some(slug))
+    } else if first.starts_with("file://") {
+        let mut check = Command::new(git_bin);
+        check
+            .args(["ls-remote", "--quiet", "--", first, "HEAD"])
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .current_dir(leader);
+        if run_cmd_bounded(check, Duration::from_secs(10)).is_ok_and(|out| out.success()) {
+            Ok(None)
+        } else {
+            Err((
+                "publish: origin file URL is not a local Git repository".to_owned(),
+                1,
+            ))
+        }
     } else if looks_like_remote_url(first) {
         Err((
-            format!("publish: cannot parse GitHub owner/repo from origin push URL: {first}"),
+            "publish: cannot parse GitHub owner/repo from origin push URL".to_owned(),
             1,
         ))
-    } else {
+    } else if leader.join(first).is_dir() {
         Ok(None)
+    } else {
+        Err((
+            "publish: origin push path is not an existing directory".to_owned(),
+            1,
+        ))
     }
 }
 
@@ -356,7 +410,12 @@ fn parse_pr_number_strict(url: &str) -> Option<u64> {
 /// stderr BEFORE truncating so secrets beyond byte 240 cannot leak or bypass redaction (#157 m2).
 pub(crate) fn sanitize_stderr(raw: &[u8]) -> String {
     let full = String::from_utf8_lossy(raw);
-    if af_core::secret::secret_shaped(&full).is_some() {
+    let has_url_userinfo = full.split("://").skip(1).any(|tail| {
+        tail.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    });
+    if has_url_userinfo || af_core::secret::secret_shaped(&full).is_some() {
         return "<redacted>".to_owned();
     }
     let collapsed = full.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -401,7 +460,7 @@ fn lookup_existing_pr(
         cmd.args(["--repo", slug]);
     }
     let out = run_cmd_bounded(cmd, GH_PREFLIGHT_TIMEOUT).ok()?;
-    if !out.success {
+    if !out.success() {
         return None;
     }
     let expected_owner = repo_slug.and_then(|s| s.split('/').next());
@@ -543,7 +602,7 @@ pub fn run(opts: &PublishOpts) -> Outcome {
     if auth_out.timed_out {
         return Err(("publish: gh auth status timed out".to_owned(), 1));
     }
-    if !auth_out.success {
+    if !auth_out.success() {
         return Err((
             format!(
                 "publish: gh auth status failed: {}",
@@ -563,7 +622,7 @@ pub fn run(opts: &PublishOpts) -> Outcome {
     if push.timed_out {
         return Err(("publish: git push timed out".to_owned(), 1));
     }
-    if !push.success {
+    if !push.success() {
         return Err((
             format!(
                 "publish: git push failed: {}",
@@ -604,7 +663,7 @@ pub fn run(opts: &PublishOpts) -> Outcome {
     if gh_out.timed_out {
         return Err(("publish: gh pr create timed out".to_owned(), 1));
     }
-    let (url, number) = if gh_out.success {
+    let (url, number) = if gh_out.success() {
         let stdout_text = String::from_utf8_lossy(&gh_out.stdout);
         extract_pr_url_and_number(&stdout_text, repo_slug.as_deref()).ok_or_else(|| {
             (
@@ -750,5 +809,15 @@ mod tests {
         let prefix = "x".repeat(300);
         let with_late_secret = format!("{prefix} ghp_1234567890abcdefghijklmnopqrstuvwxyz1234");
         assert_eq!(sanitize_stderr(with_late_secret.as_bytes()), "<redacted>");
+    }
+
+    #[test]
+    fn sanitize_stderr_redacts_url_userinfo() {
+        for scheme in ["http", "https"] {
+            let stderr = format!(
+                "fatal: failed to access '{scheme}://user:secret_tok@github.com/example/repo.git'"
+            );
+            assert_eq!(sanitize_stderr(stderr.as_bytes()), "<redacted>");
+        }
     }
 }

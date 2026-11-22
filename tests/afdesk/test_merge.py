@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,18 @@ def _board(repo, run_id: str, af: Path, state: Path, home: Path) -> dict:
     return json.loads(res.stdout)
 
 
+def _pr_merge_records(repo, run_id: str, af: Path, state: Path, home: Path) -> list[dict]:
+    replay = harness.run_af_env(
+        ["replay", "--run", run_id, "--control"],
+        cwd=repo.path,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert replay.returncode == 0, replay.stdout + replay.stderr
+    return json.loads(replay.stdout)["control"]["pr_merged"]
+
+
 def _assert_pr_state(
     repo,
     run_id: str,
@@ -44,6 +57,7 @@ def _assert_pr_state(
     home: Path,
     *,
     merged: bool,
+    observed: bool = False,
 ) -> dict:
     board = _board(repo, run_id, af, state, home)
     assert board["prs"] == [
@@ -57,6 +71,10 @@ def _assert_pr_state(
     ]
     expected_card_state = "MERGED" if merged else "PR_OPEN"
     assert board["runs"][0]["card_state"] == expected_card_state
+    records = _pr_merge_records(repo, run_id, af, state, home)
+    assert len(records) == int(merged)
+    if merged:
+        assert records[0] == {"run": run_id, "sha": done_sha, "observed": observed}
     return board
 
 
@@ -260,6 +278,7 @@ def _create_fake_gh(bin_dir: Path, head: str) -> Path:
         """import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -280,8 +299,17 @@ if args[:2] == ["pr", "merge"]:
         sys.exit("PR is already merged")
     pr["state"] = "MERGED"
     path.write_text(json.dumps(pr), encoding="utf-8")
-    if os.environ.get("GH_MERGE_MODE") == "timeout":
+    mode = os.environ.get("GH_MERGE_MODE")
+    if mode == "timeout":
         time.sleep(30)
+    if mode == "signal":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if mode == "eof":
+        sys.exit("Post https://api.github.com/graphql: unexpected EOF")
+    if mode == "slow":
+        path.with_suffix(".sent").touch()
+        while not path.with_suffix(".release").exists():
+            time.sleep(0.05)
 elif args[:2] == ["pr", "view"]:
     mode = os.environ.get("GH_VIEW_MODE")
     if mode == "timeout":
@@ -369,6 +397,7 @@ def test_merge_requires_recorded_pr(tmp_path: Path):
     board = _board(repo, run.run_id, af, state, home)
     assert board["prs"] == []
     assert board["runs"][0]["card_state"] == "READY_TO_MERGE"
+    assert _pr_merge_records(repo, run.run_id, af, state, home) == []
 
 
 def test_merge_requires_expected_sha(tmp_path: Path):
@@ -441,19 +470,59 @@ def test_merge_passes_match_head_commit(tmp_path: Path):
         "already_merged": True,
     }
     assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call()]
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
 
 
-@pytest.mark.parametrize("broken_origin", ["missing", "multi_push", "invalid_url"])
+def test_parallel_active_merge_sends_one_request(tmp_path: Path):
+    repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
+    _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
+    gh_dir = tmp_path / "gh-bin"
+    pr = _create_fake_gh(gh_dir, done_sha)
+
+    def merge():
+        return harness.run_af_env(
+            ["merge", "--run", run.run_id, "--expect", done_sha],
+            env={
+                "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "AF_HUMAN_SURFACE": "1",
+                "GH_MERGE_MODE": "slow",
+            },
+            cwd=repo.path,
+            binary=af,
+            state_root=state,
+            home=home,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(merge)
+        harness.wait_until(lambda: (pr.with_suffix(".sent").exists(), "merge request not sent"))
+        try:
+            second_result = workers.submit(merge).result(timeout=10)
+        finally:
+            pr.with_suffix(".release").touch()
+        first_result = first.result()
+
+    assert first_result.returncode == 0, first_result.stdout + first_result.stderr
+    assert second_result.returncode == 3, second_result.stdout + second_result.stderr
+    assert second_result.stderr.startswith("af: busy:")
+    assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call()]
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
+
+
+@pytest.mark.parametrize(
+    "broken_origin", ["missing", "multi_push", "duplicate_push", "missing_path", "invalid_url"]
+)
 def test_merge_fails_fast_on_invalid_origin(tmp_path: Path, broken_origin: str):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     if broken_origin == "missing":
         git = harness.run_git(repo.path, "remote", "remove", "origin")
         assert git.returncode == 0, git.stdout + git.stderr
-    elif broken_origin == "multi_push":
+    elif broken_origin in ("multi_push", "duplicate_push"):
+        second_owner = "example" if broken_origin == "duplicate_push" else "other"
         for cmd in [
             ("remote", "set-url", "--push", "origin", "https://github.com/example/repo.git"),
-            ("remote", "set-url", "--add", "--push", "origin", "https://github.com/other/repo.git"),
+            ("remote", "set-url", "--add", "--push", "origin", f"https://github.com/{second_owner}/repo.git"),
         ]:
             git = harness.run_git(repo.path, *cmd)
             assert git.returncode == 0, git.stdout + git.stderr
@@ -464,27 +533,25 @@ def test_merge_fails_fast_on_invalid_origin(tmp_path: Path, broken_origin: str):
             "set-url",
             "--push",
             "origin",
-            "https://gitlab.example.com/org/repo.git",
+            str(tmp_path / "missing.git")
+            if broken_origin == "missing_path"
+            else "https://gitlab.example.com/org/repo.git",
         )
         assert git.returncode == 0, git.stdout + git.stderr
 
     gh_dir = tmp_path / "gh-bin"
     pr = _create_fake_gh(gh_dir, done_sha)
     path_env = f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
-    for args, extra in [
-        (["merge", "--run", run.run_id, "--expect", done_sha], {"AF_HUMAN_SURFACE": "1"}),
-        (["merge", "--run", run.run_id, "--observed"], {}),
-    ]:
-        res = harness.run_af_env(
-            args,
-            env={"PATH": path_env, **extra},
-            cwd=repo.path,
-            binary=af,
-            state_root=state,
-            home=home,
-        )
-        assert res.returncode == 1, res.stdout + res.stderr
-        assert "origin" in res.stderr
+    res = harness.run_af_env(
+        ["merge", "--run", run.run_id, "--expect", done_sha],
+        env={"PATH": path_env, "AF_HUMAN_SURFACE": "1"},
+        cwd=repo.path,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "origin" in res.stderr
     assert _read_pr(pr)["calls"] == []
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
 
@@ -545,7 +612,12 @@ def test_merge_refuses_sha_not_done(tmp_path: Path):
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
 
 
-def test_merge_timeout_returns_exit_4_and_recovers_via_observed(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("mode", "message"), [("timeout", "timed out"), ("signal", "signal"), ("eof", "unexpected EOF")]
+)
+def test_merge_timeout_returns_exit_4_and_recovers_via_observed(
+    tmp_path: Path, mode: str, message: str
+):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
@@ -556,7 +628,7 @@ def test_merge_timeout_returns_exit_4_and_recovers_via_observed(tmp_path: Path):
         env={
             "PATH": path_env,
             "AF_HUMAN_SURFACE": "1",
-            "GH_MERGE_MODE": "timeout",
+            "GH_MERGE_MODE": mode,
         },
         cwd=repo.path,
         binary=af,
@@ -566,7 +638,7 @@ def test_merge_timeout_returns_exit_4_and_recovers_via_observed(tmp_path: Path):
     )
     assert res.returncode == 4, res.stdout + res.stderr
     assert "sha_mismatch" not in res.stderr
-    assert "timed out" in res.stderr
+    assert message in res.stderr
     assert json.loads(res.stdout) == {
         "run": run.run_id,
         "sha": done_sha,
@@ -578,6 +650,8 @@ def test_merge_timeout_returns_exit_4_and_recovers_via_observed(tmp_path: Path):
     assert _read_pr(pr)["state"] == "MERGED"
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
 
+    git = harness.run_git(repo.path, "remote", "remove", "origin")
+    assert git.returncode == 0, git.stdout + git.stderr
     res_obs = harness.run_af_env(
         ["merge", "--run", run.run_id, "--observed"],
         env={"PATH": path_env},
@@ -593,7 +667,7 @@ def test_merge_timeout_returns_exit_4_and_recovers_via_observed(tmp_path: Path):
         "observed": True,
     }
     assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call()]
-    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True, observed=True)
 
 
 @pytest.mark.parametrize("mode", ["fail", "mismatch", "not_merged", "invalid", "timeout"])
@@ -647,7 +721,7 @@ def test_merge_records_only_after_confirmed(tmp_path: Path, mode: str):
         "observed": True,
     }
     assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call(), _view_call()]
-    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True, observed=True)
 
 
 def test_observed_records_only_matching_sha(tmp_path: Path):
@@ -709,7 +783,7 @@ def test_observed_records_only_matching_sha(tmp_path: Path):
         "observed": True,
     }
     assert _read_pr(pr)["calls"] == [_view_call()] * 3
-    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True, observed=True)
 
 
 def test_card_state_merged(tmp_path: Path):
