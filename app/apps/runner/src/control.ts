@@ -1,4 +1,3 @@
-import { rmSync } from "node:fs";
 import {
   CODEDEN_VERSION,
   RUNNER_PROTOCOL_VERSION,
@@ -6,8 +5,8 @@ import {
   RunnerToServerMessage,
 } from "@codeden/contracts";
 import WebSocket from "ws";
-import { readLock } from "./lock";
-import { isAlive, killTree, waitForExit } from "./process/tree";
+import { isCurrentLock, readLock, removeLockGeneration } from "./lock";
+import { getProcessStartTime, isAlive, killTree, waitForExit } from "./process/tree";
 
 /**
  * Ask a runner to shut down over its protocol (`hello` + `runner.shutdown`), so it closes
@@ -64,10 +63,17 @@ export async function stopRunner(
 ): Promise<number | undefined> {
   const lock = readLock(lockFile);
   if (!lock || !isAlive(lock.pid)) return undefined;
+  const startedAt = await getProcessStartTime(lock.pid);
+  if (!isCurrentLock(lockFile, lock)) return undefined;
   if ((await requestShutdown(lock)) && (await waitForExit(lock.pid, timeoutMs))) return lock.pid;
-  await killTree(lock.pid);
-  await waitForExit(lock.pid, 5_000);
+  if (startedAt === null || startedAt > Date.parse(lock.startedAt)) return undefined;
+  await killTree(lock.pid, 2_000, (rootAlive, currentStart) => {
+    if (!isCurrentLock(lockFile, lock)) return false;
+    return !rootAlive || currentStart === startedAt;
+  });
+  const exited = await waitForExit(lock.pid, 5_000);
   // A killed runner cannot remove its own lock file.
-  if (readLock(lockFile)?.pid === lock.pid) rmSync(lockFile, { force: true });
+  if (!exited) return undefined;
+  removeLockGeneration(lockFile, lock);
   return lock.pid;
 }

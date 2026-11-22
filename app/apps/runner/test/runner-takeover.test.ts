@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { RUNNER_PROTOCOL_VERSION, type RunnerLock, type SessionOptions } from "@codeden/contracts";
@@ -8,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isAlive, type RunningRunner, readLock, startRunner } from "../src";
 import { assertSingleInstance, isLockOwner } from "../src/lock";
 import type { ProcessRow } from "../src/process/inside";
+import * as table from "../src/process/table";
 import * as tree from "../src/process/tree";
 import { removeDir, TestServer, tempDir, waitUntil } from "./helpers";
 
@@ -50,6 +52,14 @@ function writeLockFile(lock: RunnerLock): void {
   writeFileSync(join(home, "runner", "runner.json"), JSON.stringify(lock));
 }
 
+function scriptPath(directory: string, filename: string): string {
+  const dir = join(home, directory);
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, filename);
+  writeFileSync(path, "");
+  return path;
+}
+
 function idleProcess(args: string[]): ChildProcess {
   const dummyDir = mkdtempSync(join(home, "dummy-"));
   const dummy = join(dummyDir, "runner.js");
@@ -77,7 +87,59 @@ describe("isLockOwner (#588)", () => {
     expect(isLockOwner(row({}), lock, "/home/me/.codeden")).toBe(true);
   });
 
+  it.each([
+    ["server.js", "-r", "runner.js"],
+    ["server.js", "-r", "preload.js", "runner.js"],
+    ["-r", "runner.js", "server.js"],
+    ["-e", "runner.js"],
+  ])("rejects a runner mention outside the entrypoint in %j", (...args) => {
+    const argv = ["node", ...args, "--home", "/var/my home"];
+    expect(isLockOwner(row({ argv }), lock, "/var/my home")).toBe(false);
+    expect(isLockOwner(row({ commandLine: argv.join(" ") }), lock, "/var/my home")).toBe(false);
+  });
+
+  it("recognizes a flattened absolute runner script and loader path containing spaces", () => {
+    const loader = scriptPath("First Second Third", "preload.js");
+    const entry = scriptPath("Code Den App", "runner.js");
+    const commandLine = `node -r ${loader} ${entry} --home /var/home`;
+    expect(isLockOwner(row({ commandLine }), lock, "/var/home")).toBe(true);
+  });
+
+  it("does not merge an extensionless Node entrypoint with a later runner argument", () => {
+    scriptPath("bin", "server");
+    const entry = scriptPath("bin/server app", "runner.js");
+    const commandLine = `node ${entry} --home /var/home`;
+    expect(isLockOwner(row({ commandLine }), lock, "/var/home")).toBe(false);
+  });
+
+  it("does not match a bundle executable mentioned after another entrypoint", () => {
+    const bundle = scriptPath("CodeDen.app/Contents/MacOS", "CodeDen");
+    const commandLine = `node server.js ${bundle} runner --home /var/home`;
+    expect(isLockOwner(row({ commandLine }), lock, "/var/home")).toBe(false);
+  });
+
+  it("keeps whitespace and flag-like suffixes in flattened homes", () => {
+    const homeArg = "/var/my  home -old --fake-old ";
+    const flat = row({ commandLine: `node runner.js --home ${homeArg} --fake` });
+    expect(isLockOwner(flat, lock, homeArg)).toBe(true);
+    expect(isLockOwner(flat, lock, "/var/my  home -old")).toBe(false);
+  });
+
+  it.each([["--home", "/var/my home"], ["--home=/var/my home"]])(
+    "rejects --home after the runner's argument terminator in %j",
+    (...args) => {
+      const argv = ["node", "runner.js", "--", ...args];
+      expect(isLockOwner(row({ argv }), lock, "/var/my home")).toBe(false);
+      expect(isLockOwner(row({ commandLine: argv.join(" ") }), lock, "/var/my home")).toBe(false);
+    },
+  );
+
   it("is never a process that reused the pid later, one for another home or an unknown one", () => {
+    const spacedEntry = scriptPath("Code Den", "runner.js");
+    const bundle = scriptPath("AgentFlow Desk.app/Contents/MacOS", "AgentFlow Desk").replaceAll(
+      "\\",
+      "/",
+    );
     const later = row({ startedAt: Date.parse("2026-11-21T11:00:00.000Z") });
     expect(isLockOwner(later, lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({}), lock, "/home/other/.codeden")).toBe(false);
@@ -162,7 +224,7 @@ describe("isLockOwner (#588)", () => {
     expect(
       isLockOwner(
         row({
-          commandLine: "node /opt/Code Den/runner.js --home /var/my home",
+          commandLine: `node ${spacedEntry} --home /var/my home`,
         }),
         lock,
         "/var/my home",
@@ -171,7 +233,7 @@ describe("isLockOwner (#588)", () => {
     expect(
       isLockOwner(
         row({
-          commandLine: "node /opt/Code Den/runner.js --home /var/my home-sibling",
+          commandLine: `node ${spacedEntry} --home /var/my home-sibling`,
         }),
         lock,
         "/var/my home",
@@ -351,8 +413,7 @@ describe("isLockOwner (#588)", () => {
     expect(
       isLockOwner(
         row({
-          commandLine:
-            "/Applications/AgentFlow Desk.app/Contents/MacOS/AgentFlow Desk runner --home /var/my home",
+          commandLine: `${bundle} runner --home /var/my home`,
         }),
         lock,
         "/var/my home",
@@ -361,8 +422,7 @@ describe("isLockOwner (#588)", () => {
     expect(
       isLockOwner(
         row({
-          commandLine:
-            "/Applications/AgentFlow Desk.app/Contents/MacOS/AgentFlow Desk runner.js --home /var/my home",
+          commandLine: `${bundle} runner.js --home /var/my home`,
         }),
         lock,
         "/var/my home",
@@ -440,15 +500,13 @@ describe("a runner replaced by another (#588)", () => {
   });
 
   it("superseded runner never overwrites newer runner state on late ack or delayed persist", async () => {
-    let shutdown = false;
+    const shutdown = Promise.withResolvers<void>();
     runner = await startRunner({
       home,
       enableFakeProvider: true,
       journalPersistMs: 30,
-      lockCheckMs: 2_000,
-      onShutdown: () => {
-        shutdown = true;
-      },
+      lockCheckMs: 20,
+      onShutdown: () => shutdown.resolve(),
     });
     const server = await TestServer.attach(runner);
     await server.request({
@@ -465,39 +523,78 @@ describe("a runner replaced by another (#588)", () => {
         planMode: false,
       },
     });
-    await server.waitFor((m) => m.type === "event");
+    await server.waitFor((message) => message.type === "event");
     const lastEvent = server.events().at(-1);
-    expect(lastEvent).toBeDefined();
-    server.send({ type: "ack", seq: lastEvent?.seq ?? 1 });
-
-    await waitUntil(() => runner?.journal?.isPersistScheduled() === true, 1_000);
-    expect(runner?.journal?.isPersistScheduled()).toBe(true);
-
-    const writeStateSpy = vi.spyOn(
-      runner?.journal as unknown as { writeState: () => void },
-      "writeState",
-    );
-
+    if (!lastEvent) throw new Error("Missing runner event");
+    const journal = runner.journal;
+    if (!journal) throw new Error("Missing runner journal");
+    const internals = journal as unknown as { persist(all: boolean): void; writeState(): void };
+    const ack = journal.ack.bind(journal);
+    const acked = Promise.withResolvers<void>();
+    const ackSpy = vi.spyOn(journal, "ack").mockImplementationOnce((seq) => {
+      ack(seq);
+      acked.resolve();
+    });
+    const persistSpy = vi.spyOn(internals, "persist");
+    const writeStateSpy = vi.spyOn(internals, "writeState");
     const takeover = lockOf({ pid: process.pid + 1 });
     const stateFile = join(home, "runner", "state.json");
     const state = `${JSON.stringify({ runnerId: "kept", lastSeq: 42, ackedSeq: 40 })}\n`;
-    writeFileSync(stateFile, state);
-    writeFileSync(runner.lockFile, JSON.stringify(takeover));
 
-    await waitUntil(() => runner?.journal?.isPersistScheduled() === false, 500);
-    expect(writeStateSpy).not.toHaveBeenCalled();
-    expect(runner?.journal?.isDisabled()).toBe(true);
-    expect(existsSync(`${stateFile}.tmp`)).toBe(false);
-    expect(readFileSync(stateFile, "utf8")).toBe(state);
-    expect(server.closeCode).toBeUndefined();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      server.send({ type: "ack", seq: lastEvent.seq });
+      await acked.promise;
+      expect(journal.isPersistScheduled()).toBe(true);
+      writeFileSync(stateFile, state);
+      writeFileSync(runner.lockFile, JSON.stringify(takeover));
 
-    await waitUntil(() => shutdown, 3_000);
-    await waitUntil(() => server.closeCode !== undefined, 3_000);
+      vi.advanceTimersByTime(30);
+      expect(persistSpy).toHaveBeenCalledExactlyOnceWith(false);
+      expect(writeStateSpy).not.toHaveBeenCalled();
+      journal.ack(42);
+      expect(journal.isPersistScheduled()).toBe(false);
+      expect(journal.isDisabled()).toBe(true);
+      expect(existsSync(`${stateFile}.tmp`)).toBe(false);
+      expect(readFileSync(stateFile, "utf8")).toBe(state);
+      expect(server.closeCode).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      ackSpy.mockRestore();
+      persistSpy.mockRestore();
+      writeStateSpy.mockRestore();
+    }
+
+    await shutdown.promise;
+    await waitUntil(() => server.closeCode !== undefined);
     expect(server.closeCode).toBe(4001);
     expect(server.closeReason).toBe("superseded");
     expect(readFileSync(stateFile, "utf8")).toBe(state);
     expect(readLock(runner.lockFile)?.token).toBe(takeover.token);
     await server.close();
+  });
+
+  it("passes delayed acknowledgement disk errors to the runner shutdown callback", async () => {
+    const shutdown = Promise.withResolvers<Error | undefined>();
+    runner = await startRunner({ home, journalPersistMs: 30, onShutdown: shutdown.resolve });
+    const journal = runner.journal;
+    if (!journal) throw new Error("Missing runner journal");
+    const error = Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    const writeState = vi.spyOn(journal as unknown as { writeState(): void }, "writeState");
+    writeState.mockImplementationOnce(() => {
+      throw error;
+    });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      journal.ack(journal.append({ kind: "runner.draining", reason: "persist" }).seq);
+      vi.advanceTimersByTime(30);
+      expect(writeState).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      writeState.mockRestore();
+    }
+    expect(await shutdown.promise).toBe(error);
   });
 
   it("ends sessions whose provider never finishes closing", async () => {
@@ -551,11 +648,107 @@ describe("starting beside a runner that does not answer (#588)", () => {
   it("leaves a process alone that only reused the lock's pid", async () => {
     const other = idleProcess(["--home", join(home, "elsewhere")]);
     await waitUntil(() => other.pid !== undefined && isAlive(other.pid));
-    const lock = lockOf({ pid: other.pid, port: await closedPort() });
+    const lock = lockOf({
+      pid: other.pid,
+      port: await closedPort(),
+      startedAt: new Date(0).toISOString(),
+    });
     writeLockFile(lock);
 
     runner = await startRunner({ home, enableFakeProvider: true });
     expect(isAlive(other.pid ?? 0)).toBe(true);
+  });
+
+  it("keeps the published lock when a live previous process cannot be identified", async () => {
+    const child = idleProcess(["--home", home]);
+    const lock = lockOf({ pid: child.pid });
+    writeLockFile(lock);
+    const processTable = vi.spyOn(table, "processTable").mockResolvedValueOnce([]);
+    const lockFile = join(home, "runner", "runner.json");
+    try {
+      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "Could not verify previous runner process",
+      );
+      expect(readLock(lockFile)).toEqual(lock);
+      expect(existsSync(`${lockFile}.claim`)).toBe(false);
+    } finally {
+      processTable.mockRestore();
+    }
+  });
+
+  it("aborts when the lock generation changes as the previous process exits", async () => {
+    const hung = idleProcess(["--home", home]);
+    const exited = once(hung, "exit");
+    writeLockFile(lockOf({ pid: hung.pid }));
+    const processTable = vi.spyOn(table, "processTable").mockResolvedValueOnce([
+      {
+        pid: hung.pid ?? 0,
+        ppid: process.pid,
+        argv: [process.execPath, "runner.js", "--home", home],
+        exe: process.execPath,
+        commandLine: null,
+        cwd: home,
+        startedAt: Date.now() - 1_000,
+      },
+    ]);
+    const replacement = lockOf({ pid: process.pid, token: "replacement".repeat(4) });
+    const kill = vi.spyOn(tree, "killTree").mockImplementationOnce(async (_pid, _grace, verify) => {
+      writeLockFile(replacement);
+      hung.kill("SIGKILL");
+      await exited;
+      verify?.(false, null);
+    });
+    const lockFile = join(home, "runner", "runner.json");
+    try {
+      await expect(startRunner({ home })).rejects.toThrow("Lock generation changed");
+      expect(kill).toHaveBeenCalledOnce();
+      expect(readLock(lockFile)).toEqual(replacement);
+      expect(existsSync(`${lockFile}.claim`)).toBe(false);
+    } finally {
+      processTable.mockRestore();
+      kill.mockRestore();
+    }
+  });
+
+  it("waits for a live claim regardless of its age", async () => {
+    const lockFile = join(home, "runner", "runner.json");
+    mkdirSync(join(home, "runner"), { recursive: true });
+    const claimFile = `${lockFile}.claim`;
+    const claim = JSON.stringify({ pid: process.pid, time: Date.now() - 20_000 });
+    writeFileSync(claimFile, claim);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const rejected = expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "Failed to acquire runner lock claim within timeout",
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      await rejected;
+      expect(readFileSync(claimFile, "utf8")).toBe(claim);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reclaims an empty claim whose creator exited", async () => {
+    const creator = idleProcess(["--home", home]);
+    const exited = once(creator, "exit");
+    const lockFile = join(home, "runner", "runner.json");
+    mkdirSync(join(home, "runner"), { recursive: true });
+    const claimFile = `${lockFile}.claim`;
+    const ownerFile = `${claimFile}.${creator.pid}.e4a4909e-fea1-4821-bd6c-ab9f0bd40830`;
+    writeFileSync(ownerFile, "");
+    linkSync(ownerFile, claimFile);
+    creator.kill("SIGKILL");
+    await exited;
+
+    const ownership = await assertSingleInstance(lockFile, home);
+    try {
+      expect(JSON.parse(readFileSync(claimFile, "utf8"))).toMatchObject({ pid: process.pid });
+      expect(existsSync(ownerFile)).toBe(false);
+    } finally {
+      ownership.release();
+    }
+    expect(existsSync(claimFile)).toBe(false);
   });
 
   it("refuses to start when stopping previous runner times out or fails", async () => {

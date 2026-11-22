@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { linuxProcessIdentities, parsePsTable } from "./table";
 
 const isWindows = process.platform === "win32";
 
@@ -51,7 +52,7 @@ export async function getProcessStartTime(pid: number): Promise<number | null> {
         "-Command",
         `Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" | ForEach-Object { if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } }`,
       ]);
-      const ms = Number(out.trim());
+      const ms = out.trim() ? Number(out.trim()) : Number.NaN;
       return Number.isFinite(ms) ? ms : null;
     } catch {
       return null;
@@ -75,12 +76,6 @@ export async function waitForExit(pid: number, timeoutMs: number): Promise<boole
   return !isAlive(pid);
 }
 
-/**
- * Kill a process and everything it started.
- * - Windows: `taskkill /T /F /PID <pid>` (walks the parent-pid tree).
- * - POSIX: signal the process group (children are spawned as group leaders), then the pid.
- *   `SIGTERM` first; `SIGKILL` after `graceMs` if anything is still alive.
- */
 function isGroupAlive(pgid: number): boolean {
   if (isWindows || pgid <= 1) return false;
   try {
@@ -91,46 +86,59 @@ function isGroupAlive(pgid: number): boolean {
   }
 }
 
+/**
+ * Kill a process and everything it started.
+ * - Windows: `taskkill /T /F /PID <pid>` (walks the parent-pid tree).
+ * - POSIX: signal the process group (children are spawned as group leaders), then the pid.
+ *   `SIGTERM` first; `SIGKILL` after `graceMs` if anything is still alive.
+ */
 export async function killTree(
   pid: number,
   graceMs = 2_000,
-  verify?: () => boolean | Promise<boolean>,
+  verify?: (rootAlive: boolean, startedAt: number | null) => boolean,
 ): Promise<void> {
   if (!isAlive(pid)) return;
-  if (verify && !(await verify())) return;
   if (isWindows) {
+    if (verify && !verify(isAlive(pid), await getProcessStartTime(pid))) return;
     await exec("taskkill", ["/T", "/F", "/PID", String(pid)]).catch(() => undefined);
     return;
   }
-  const descendants = await listDescendants(pid).catch(() => [] as number[]);
-  if (verify && !(await verify())) return;
+
+  const rows = await posixProcessIdentities().catch(() => [] as ProcessEntry[]);
+  const starts = new Map(rows.map((row) => [row.pid, row.startedAt]));
+  const descendants = treeIn(rows, pid, { checkStarts: false });
+  if (!isAlive(pid) || (verify && !verify(true, starts.get(pid) ?? null))) return;
   signalPosix(pid, descendants, "SIGTERM");
+
   const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
     if (![pid, ...descendants].some(isAlive) && !isGroupAlive(pid)) return;
     await new Promise((r) => setTimeout(r, 50));
   }
-  const groupAlive = isGroupAlive(pid);
-  const stillAliveDescendants = descendants.filter(isAlive);
+
+  const currentRows = await posixProcessIdentities().catch(() => [] as ProcessEntry[]);
+  const currentStarts = new Map(currentRows.map((row) => [row.pid, row.startedAt]));
   const rootAlive = isAlive(pid);
-  if (!rootAlive && stillAliveDescendants.length === 0 && !groupAlive) return;
-  if (rootAlive) {
-    if (verify && !(await verify())) return;
-    signalPosix(pid, descendants, "SIGKILL");
-  } else {
-    if (groupAlive) {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {}
-    }
-    for (const child of stillAliveDescendants) {
-      if (isAlive(child)) {
-        try {
-          process.kill(child, "SIGKILL");
-        } catch {}
-      }
-    }
+  if (verify && !verify(rootAlive, currentStarts.get(pid) ?? null)) return;
+  if (rootAlive && !sameStart(pid, starts, currentStarts)) return;
+  const children = descendants.filter((child) => sameStart(child, starts, currentStarts));
+  if (rootAlive || isGroupAlive(pid) || children.length > 0) {
+    signalPosix(pid, children, "SIGKILL", rootAlive);
   }
+}
+
+function sameStart(
+  pid: number,
+  before: Map<number, number | null>,
+  after: Map<number, number | null>,
+): boolean {
+  const start = before.get(pid);
+  return start != null && start === after.get(pid);
+}
+
+function posixProcessIdentities(): Promise<ProcessEntry[]> {
+  if (process.platform === "linux") return linuxProcessIdentities();
+  return exec("ps", ["-A", "-ww", "-o", "pid=,ppid=,lstart="]).then(parsePsTable);
 }
 
 /**
@@ -219,8 +227,14 @@ export function killProcess(pid: number): void {
   }
 }
 
-function signalPosix(pid: number, descendants: number[], signal: NodeJS.Signals): void {
-  for (const target of [-pid, pid, ...descendants]) {
+function signalPosix(
+  pid: number,
+  descendants: number[],
+  signal: NodeJS.Signals,
+  rootAlive = true,
+): void {
+  const targets = rootAlive ? [-pid, pid, ...descendants] : [-pid, ...descendants];
+  for (const target of targets) {
     try {
       process.kill(target, signal);
     } catch {

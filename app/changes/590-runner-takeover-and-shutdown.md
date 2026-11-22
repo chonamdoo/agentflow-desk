@@ -2,4 +2,4 @@
 section: fixed
 ---
 
-- **Background runner takeover and teardown are hardened.** When a runner starts for a home whose previous runner is unresponsive, the previous runner is stopped after probe failure or timeout and identity verification. Superseded runners disable journal persistence, reject late persist writes, and bound session teardown with a timeout.
+- **Background runner takeover and teardown are hardened.** On probe failure or timeout, a replacement runner checks the previous runner's entrypoint, exact home and process identity before stopping it. A change in lock generation cancels startup. Lock replacement is serialized with journal appends, rollback and state writes, so a superseded runner cannot overwrite the replacement's data. Session teardown has a timeout.

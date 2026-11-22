@@ -6,21 +6,22 @@
 import { parseArgs } from "node:util";
 import { RunnerBackendId } from "@codeden/contracts";
 import { applyLoginShellPath } from "@codeden/providers";
+import { runnerArgOptions } from "./lock";
 import { startRunner } from "./runner";
 
 const { values } = parseArgs({
   options: {
-    home: { type: "string" },
-    fake: { type: "boolean", default: false },
+    home: runnerArgOptions.home,
+    fake: runnerArgOptions.fake,
     /** Skip the real Claude Code / Codex adapters (tests that only use Fake or Replay). */
-    "no-builtin": { type: "boolean", default: false },
+    "no-builtin": runnerArgOptions["no-builtin"],
     /** Serve a recorded fixture as the `replay` provider (repeatable). */
-    replay: { type: "string", multiple: true },
-    "mcp-upstream": { type: "string" },
+    replay: runnerArgOptions.replay,
+    "mcp-upstream": runnerArgOptions["mcp-upstream"],
     /** Run OpenCode from this executable (an install outside PATH, or the fake in tests). */
-    opencode: { type: "string" },
+    opencode: runnerArgOptions.opencode,
     /** Where this runner runs (a sandbox backend starts it with its own id). Default `local`. */
-    backend: { type: "string" },
+    backend: runnerArgOptions.backend,
   },
   allowPositionals: false,
 });
@@ -53,11 +54,14 @@ try {
     mcpUpstreamUrl: values["mcp-upstream"],
     sweepDescendants: true,
     log,
-    onShutdown: () => process.exit(0),
+    onShutdown: (error) => process.exit(error ? 1 : 0),
   });
   const stop = () => {
     setTimeout(() => process.exit(1), 60_000).unref();
-    void runner.close().then(() => process.exit(0));
+    void runner.close().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    );
   };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] as const) {
     process.on(signal, stop);

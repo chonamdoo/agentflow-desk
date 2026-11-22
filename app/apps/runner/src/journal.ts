@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import {
-  appendFileSync,
+  closeSync,
   existsSync,
+  fstatSync,
+  ftruncateSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
-  rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { join } from "node:path";
 import { type RunnerEvent, RunnerEventMessage } from "@codeden/contracts";
@@ -42,6 +45,7 @@ export interface JournalOptions {
   onAppend?: (message: RunnerEventMessage) => void;
   onAppendError?: (error: Error) => void;
   isLockHeld?: () => boolean;
+  withLock?: (write: () => void) => boolean;
   onPersistError?: (err: unknown) => void;
   runnerId?: string;
 }
@@ -198,24 +202,40 @@ export class Journal {
     return { msg, line, bytes: Buffer.byteLength(line) };
   }
 
+  private withOwnership(write: () => void): boolean {
+    if (this.disabled) return false;
+    if (this.opts.withLock) {
+      if (this.opts.withLock(write)) return true;
+    } else if (!this.opts.isLockHeld || this.opts.isLockHeld()) {
+      write();
+      return true;
+    }
+    this.disable();
+    return false;
+  }
+
   private write(batch: PendingEntry[]): void {
-    this.ensureWritable();
     const startedAt = performance.now();
     try {
-      appendFileSync(this.file, batch.map((entry) => entry.line).join(""));
+      const written = this.withOwnership(() => {
+        const data = Buffer.from(batch.map((entry) => entry.line).join(""));
+        appendBatch(this.file, data);
+        this.appendCount += 1;
+        this.appendMaxMs = Math.max(this.appendMaxMs, performance.now() - startedAt);
+        for (const { msg, bytes } of batch) {
+          this.entries.push({ msg, bytes });
+          this.fileBytes += bytes;
+          this.state.lastSeq = msg.seq;
+        }
+        this.queuedBytesPeak = Math.max(this.queuedBytesPeak, this.queuedBytes);
+      });
+      if (!written) throw new Error("Journal is disabled or lock lost");
     } catch (error) {
+      if (this.disabled) throw error;
       this.appendError = error instanceof Error ? error : new Error(String(error));
       this.opts.onAppendError?.(this.appendError);
       throw this.appendError;
     }
-    this.appendCount += 1;
-    this.appendMaxMs = Math.max(this.appendMaxMs, performance.now() - startedAt);
-    for (const { msg, bytes } of batch) {
-      this.entries.push({ msg, bytes });
-      this.fileBytes += bytes;
-      this.state.lastSeq = msg.seq;
-    }
-    this.queuedBytesPeak = Math.max(this.queuedBytesPeak, this.queuedBytes);
     for (const { msg } of batch) this.opts.onAppend?.(msg);
   }
 
@@ -318,31 +338,17 @@ export class Journal {
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = undefined;
     if (this.appendError) throw this.appendError;
-    if (this.disabled) return;
-    if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
-      this.disable();
-      return;
-    }
-    this.writeState(this.state);
-    if (all ? this.head > 0 : this.compactDue()) this.compact();
+    this.withOwnership(() => {
+      this.writeState(this.state);
+      if (all ? this.head > 0 : this.compactDue()) this.compact();
+    });
   }
 
   /** Rewrite the file without its acked events. Callers write the state first. */
   private compact(): void {
-    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
-      this.disable();
-      return;
-    }
     const live = this.entries.slice(this.head);
     const tmp = `${this.file}.tmp`;
     writeFileSync(tmp, live.map((e) => `${JSON.stringify(e.msg)}\n`).join(""));
-    if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
-      this.disable();
-      try {
-        rmSync(tmp, { force: true });
-      } catch {}
-      return;
-    }
     renameSync(tmp, this.file);
     this.entries = live;
     this.head = 0;
@@ -351,19 +357,8 @@ export class Journal {
   }
 
   private writeState(state: JournalState): void {
-    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
-      this.disable();
-      return;
-    }
     const tmp = `${this.stateFile}.tmp`;
     writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-    if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
-      this.disable();
-      try {
-        rmSync(tmp, { force: true });
-      } catch {}
-      return;
-    }
     renameSync(tmp, this.stateFile);
   }
 
@@ -395,6 +390,35 @@ export class Journal {
       else torn = true; // a line cut short by a crash is skipped
     }
     return { entries: entries.sort((a, b) => a.msg.seq - b.msg.seq), torn };
+  }
+}
+
+function appendBatch(file: string, data: Buffer): void {
+  const fd = openSync(file, "a");
+  try {
+    const previousSize = fstatSync(fd).size;
+    try {
+      let written = 0;
+      while (written < data.length) {
+        const bytes = writeSync(fd, data, written, data.length - written, null);
+        if (bytes <= 0) throw new Error("Short write to runner journal");
+        written += bytes;
+      }
+    } catch (writeError) {
+      try {
+        const appended = fstatSync(fd).size - previousSize;
+        const complete = data.subarray(0, appended).lastIndexOf(10) + 1;
+        if (complete < appended) ftruncateSync(fd, previousSize + complete);
+      } catch (rollbackError) {
+        throw new AggregateError(
+          [writeError, rollbackError],
+          `Runner journal append failed (${String(writeError)}); rollback failed (${String(rollbackError)})`,
+        );
+      }
+      throw writeError;
+    }
+  } finally {
+    closeSync(fd);
   }
 }
 

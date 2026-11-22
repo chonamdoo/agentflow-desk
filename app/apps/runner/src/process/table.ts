@@ -145,15 +145,15 @@ async function windowsTable(): Promise<ProcessRow[]> {
   return rows.map((r) => ({ ...r, cwd: cwds.get(r.pid) ?? null }));
 }
 
-/** Linux: everything from /proc (entries of other users' processes may be unreadable). */
-async function linuxTable(): Promise<ProcessRow[]> {
+type ProcessIdentity = Pick<ProcessRow, "pid" | "ppid" | "startedAt">;
+
+export async function linuxProcessIdentities(): Promise<ProcessIdentity[]> {
   const stat = await readFile("/proc/stat", "utf8").catch(() => "");
   const bootSeconds = Number(/^btime (\d+)$/m.exec(stat)?.[1] ?? Number.NaN);
   const pids = (await readdir("/proc")).filter((name) => /^\d+$/.test(name));
   const rows = await Promise.all(
-    pids.map(async (name): Promise<ProcessRow | null> => {
-      const dir = `/proc/${name}`;
-      const line = await readFile(`${dir}/stat`, "utf8").catch(() => "");
+    pids.map(async (name): Promise<ProcessIdentity | null> => {
+      const line = await readFile(`/proc/${name}/stat`, "utf8").catch(() => "");
       // `pid (comm) state ppid ... starttime ...`; comm may contain spaces and parentheses.
       const fields = line.slice(line.lastIndexOf(")") + 2).split(" ");
       const ppid = Number(fields[1]);
@@ -163,21 +163,30 @@ async function linuxTable(): Promise<ProcessRow[]> {
       const startedAt = Number.isFinite(bootSeconds + ticks)
         ? (bootSeconds + ticks / 100) * 1000
         : null;
+      return { pid: Number(name), ppid, startedAt };
+    }),
+  );
+  return rows.filter((row): row is ProcessIdentity => row !== null);
+}
+
+/** Linux: everything from /proc (entries of other users' processes may be unreadable). */
+async function linuxTable(): Promise<ProcessRow[]> {
+  const rows = await linuxProcessIdentities();
+  return Promise.all(
+    rows.map(async (row) => {
+      const dir = `/proc/${row.pid}`;
       const cmdline = await readFile(`${dir}/cmdline`, "utf8").catch(() => "");
-      const trimmed = cmdline.replace(/\0+$/, "");
-      const argv = trimmed ? trimmed.split("\0") : null;
+      const trimmed = cmdline.replace(/\0$/, "");
+      const argv = cmdline ? trimmed.split("\0") : null;
       return {
-        pid: Number(name),
-        ppid,
+        ...row,
         exe: await readlink(`${dir}/exe`).catch(() => null),
         commandLine: argv ? argv.join(" ") : null,
         cwd: await readlink(`${dir}/cwd`).catch(() => null),
-        startedAt,
         argv,
       };
     }),
   );
-  return rows.filter((r): r is ProcessRow => r !== null);
 }
 
 /** Parse `ps -A -ww -o pid=,ppid=,lstart=,command=` output (`lstart`: `Tue Nov 10 17:00:00 2026`). */

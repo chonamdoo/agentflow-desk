@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -31,7 +31,7 @@ import type { RunnerCore } from "./commands";
 import { connectionHandlers, type ServerConnection } from "./connection";
 import { DeltaBatcher, type DeltaBatcherOptions } from "./delta-batcher";
 import { Journal } from "./journal";
-import { assertSingleInstance, readLock, releaseLockClaim, removeOwnLock } from "./lock";
+import { assertSingleInstance, readLock } from "./lock";
 import { LinkMcpUpstream } from "./mcp/link-upstream";
 import { HttpMcpUpstream, handleMcpRequest, type McpUpstream } from "./mcp/proxy";
 import { ProcessSupervisor } from "./process/supervisor";
@@ -70,7 +70,7 @@ export interface StartRunnerOptions {
   /** Replace the browser engine (tests); by default one `BrowserManager` per runner. */
   browser?: BrowserManager;
   /** Called after `runner.shutdown` or a drain-and-exit closed everything (the CLI exits). */
-  onShutdown?: () => void;
+  onShutdown?: (error?: Error) => void;
   /** How streamed deltas are batched before they are journaled (tests lengthen the window). */
   deltaBatching?: DeltaBatcherOptions;
   lockCheckMs?: number;
@@ -100,6 +100,10 @@ const CLOSE_GRACE_MS = 10_000;
  */
 export const MODEL_LIST_MAX_AGE_MS = 10 * 60_000;
 
+function asError(failure: unknown): Error {
+  return failure instanceof Error ? failure : new Error(String(failure));
+}
+
 /** An `opencode` given by path: a JavaScript file runs with Node.js (a test stand-in). */
 function openCodeCommand(file: string): ResolvedCommand | undefined {
   if (/\.[cm]?js$/i.test(file)) {
@@ -119,12 +123,11 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   const dir = join(opts.home, "runner");
   mkdirSync(dir, { recursive: true });
   const lockFile = join(dir, "runner.json");
-  await assertSingleInstance(lockFile, opts.home, log);
+  const claim = await assertSingleInstance(lockFile, opts.home, log);
 
   const wss = new WebSocketServer({ noServer: true });
   let app: Hono;
   let server: ReturnType<typeof serve> | undefined;
-  let token: string | undefined;
   let diagnostics: ReturnType<typeof setInterval> | undefined;
   let loopDelay: ReturnType<typeof monitorEventLoopDelay> | undefined;
 
@@ -160,56 +163,13 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     let attached: ServerConnection | undefined;
     let stopped = false;
     let closing: Promise<void> | undefined;
-    const finish = () => void close().then(() => opts.onShutdown?.());
-    token = randomBytes(32).toString("hex");
+    const finish = (error?: Error) =>
+      void close().then(
+        () => opts.onShutdown?.(error),
+        (failure: unknown) => opts.onShutdown?.(error ?? asError(failure)),
+      );
+    const token = randomBytes(32).toString("hex");
     const startedAt = new Date().toISOString();
-    const lock: RunnerLock = {
-      pid: process.pid,
-      port,
-      token,
-      version,
-      protocolVersion: RUNNER_PROTOCOL_VERSION,
-      runnerId,
-      startedAt,
-      providers: opts.adapters?.map((a) => a.id) ?? [],
-    };
-    const tmp = `${lockFile}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, lockFile);
-    releaseLockClaim(lockFile);
-
-    const journal = new Journal(dir, {
-      runnerId,
-      persistMs: opts.journalPersistMs,
-      isLockHeld: () => {
-        if (superseded) return false;
-        const current = readLock(lockFile);
-        return Boolean(current && current.token === token && current.pid === process.pid);
-      },
-      onAppend: (message) => {
-        if (!superseded && !stopped) attached?.deliver(message);
-      },
-      onAppendError: (error) => {
-        if (superseded || stopped) return;
-        stopped = true;
-        log(`journal: append failed, stopping runner for recovery: ${error.message}`);
-        setImmediate(finish);
-      },
-      onPersistError: (error) => {
-        if (superseded || stopped) return;
-        if (readLock(lockFile)?.token !== token) {
-          superseded = true;
-          journal.disable();
-          stopped = true;
-          setImmediate(finish);
-          return;
-        }
-        const message = error instanceof Error ? error.message : String(error);
-        log(`journal: persist failed, stopping runner for recovery: ${message}`);
-        stopped = true;
-        setImmediate(finish);
-      },
-    });
     // Claude Code support is installed on demand into `<home>/deps` in the published package.
     configureClaudeSdk({
       depsDir: join(opts.home, "deps"),
@@ -233,15 +193,39 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       );
     });
 
-    const updatedProviders = registry.list().map((a) => a.id);
-    if (updatedProviders.length > lock.providers.length && !superseded) {
-      const current = readLock(lockFile);
-      if (current && current.token === token && current.pid === process.pid) {
-        lock.providers = updatedProviders;
-        writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
-        renameSync(tmp, lockFile);
-      }
-    }
+    const ownLock: RunnerLock = {
+      pid: process.pid,
+      port,
+      token,
+      version,
+      protocolVersion: RUNNER_PROTOCOL_VERSION,
+      runnerId,
+      startedAt,
+      providers: registry.list().map((adapter) => adapter.id),
+    };
+    const stopOnJournalError = (operation: string, failure: unknown) => {
+      if (superseded || stopped) return;
+      const error = asError(failure);
+      log(`journal: ${operation} failed, stopping runner for recovery: ${error.message}`);
+      stopped = true;
+      journal.disable();
+      setImmediate(finish, error);
+    };
+    const journal = claim.publish(
+      ownLock,
+      () =>
+        new Journal(dir, {
+          runnerId,
+          persistMs: opts.journalPersistMs,
+          isLockHeld: () => !superseded && readLock(lockFile)?.token === token,
+          withLock: (write) => !superseded && claim.withOwner(write),
+          onAppend: (message) => {
+            if (!superseded && !stopped) attached?.deliver(message);
+          },
+          onAppendError: (error) => stopOnJournalError("append", error),
+          onPersistError: (error) => stopOnJournalError("persist", error),
+        }),
+    );
 
     const connections = new Set<ServerConnection>();
     let draining = false;
@@ -258,7 +242,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         if (event.kind === "agent" && event.event.type === "item.delta") journal.queueDelta(event);
         else journal.append(event);
       } catch (error) {
-        if (superseded || stopped) return;
+        if (superseded || stopped || journal.isDisabled()) return;
         throw error;
       }
     };
@@ -314,7 +298,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
           emit({ kind: "runner.draining", reason });
         }
         if (exitWhenDrained && !drainExit) {
-          drainExit = host.drain(timeoutMs ?? DEFAULT_DRAIN_TIMEOUT).then(finish);
+          drainExit = host.drain(timeoutMs ?? DEFAULT_DRAIN_TIMEOUT).then(() => finish());
         }
       },
       configureMcp: ({ url, link }) => {
@@ -339,7 +323,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     app.use("*", async (c, next) => {
       const auth = c.req.header("authorization") ?? "";
       const given = Buffer.from(auth.replace(/^Bearer\s+/i, ""));
-      const expected = Buffer.from(token ?? "");
+      const expected = Buffer.from(token);
       if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
         return c.text("Unauthorized", 401);
       }
@@ -398,7 +382,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     // Finish deleting worktrees a previous run moved to the trash; it never throws.
     void emptyTrash(opts.home, { log });
 
-    const removeLock = () => removeOwnLock(lockFile, token);
+    const removeLock = () => claim.release();
     process.once("exit", removeLock);
     const lockWatch = setInterval(() => {
       const current = readLock(lockFile);
@@ -464,9 +448,11 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         } catch (error) {
           stopped = true;
           log(`journal: ${String(error)}`);
+          throw error;
+        } finally {
+          process.off("exit", removeLock);
+          removeLock();
         }
-        if (!superseded) removeLock();
-        process.off("exit", removeLock);
         log("runner stopped");
       })();
       return closing;
@@ -476,12 +462,14 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   } catch (error) {
     if (diagnostics) clearInterval(diagnostics);
     loopDelay?.disable();
-    releaseLockClaim(lockFile);
-    removeOwnLock(lockFile, token);
-    wss.close();
-    server?.close();
-    if (server && "closeAllConnections" in server)
-      (server as { closeAllConnections?: () => void }).closeAllConnections?.();
+    try {
+      claim.release();
+    } finally {
+      wss.close();
+      server?.close();
+      if (server && "closeAllConnections" in server)
+        (server as { closeAllConnections?: () => void }).closeAllConnections?.();
+    }
     throw error;
   }
 }

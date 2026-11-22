@@ -1,7 +1,13 @@
+import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import type { AgentEvent, RunnerEvent, RunnerToServerMessage } from "@codeden/contracts";
+import {
+  type AgentEvent,
+  RUNNER_PROTOCOL_VERSION,
+  type RunnerEvent,
+  type RunnerToServerMessage,
+} from "@codeden/contracts";
 import {
   FakeProvider,
   type ProviderAdapter,
@@ -13,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type RunnerCore, ServerConnection } from "../src/connection";
 import { DeltaBatcher } from "../src/delta-batcher";
 import { Journal } from "../src/journal";
+import { assertSingleInstance } from "../src/lock";
 import { SessionHost } from "../src/session-host";
 
 /**
@@ -23,6 +30,9 @@ const io = vi.hoisted(() => ({
   bytes: 0,
   appendSizes: [] as number[],
   tearNextAppend: false,
+  shortNextAppend: false,
+  failRollback: false,
+  onRollback: undefined as (() => void) | undefined,
   renames: [] as { file: string; at: number }[],
 }));
 
@@ -36,24 +46,27 @@ vi.mock("node:fs", async (importOriginal) => {
         : 0;
   return {
     ...fs,
-    appendFileSync: ((file, data, options) => {
-      io.bytes += size(data);
-      io.appendSizes.push(size(data));
-      if (io.tearNextAppend && typeof data === "string") {
-        io.tearNextAppend = false;
-        fs.appendFileSync(file, data.slice(0, data.indexOf("\n") + 8), options);
-        throw new Error("simulated torn append");
-      }
-      return fs.appendFileSync(file, data, options);
-    }) as typeof fs.appendFileSync,
     writeFileSync: ((file, data, options) => {
       io.bytes += size(data);
       return fs.writeFileSync(file, data, options);
     }) as typeof fs.writeFileSync,
-    writeSync: ((fd: number, data: unknown, ...rest: unknown[]) => {
-      io.bytes += size(data);
-      return (fs.writeSync as (...args: unknown[]) => number)(fd, data, ...rest);
+    writeSync: ((fd: number, data: Buffer, offset: number, length: number, position: null) => {
+      const tear = io.tearNextAppend;
+      const short = io.shortNextAppend;
+      io.tearNextAppend = false;
+      io.shortNextAppend = false;
+      const count = tear ? data.indexOf(10) + 8 : short ? 9 : length;
+      const written = fs.writeSync(fd, data, offset, count, position);
+      io.bytes += written;
+      io.appendSizes.push(written);
+      if (tear) throw new Error("simulated torn append");
+      return written;
     }) as typeof fs.writeSync,
+    ftruncateSync: ((fd, length) => {
+      io.onRollback?.();
+      if (io.failRollback) throw new Error("simulated rollback failure");
+      fs.ftruncateSync(fd, length);
+    }) as typeof fs.ftruncateSync,
     renameSync: ((from, to) => {
       io.renames.push({ file: basename(String(to)), at: Date.now() });
       return fs.renameSync(from, to);
@@ -75,6 +88,9 @@ function resetIo(): void {
   io.bytes = 0;
   io.appendSizes = [];
   io.tearNextAppend = false;
+  io.shortNextAppend = false;
+  io.failRollback = false;
+  io.onRollback = undefined;
   io.renames = [];
 }
 
@@ -120,6 +136,111 @@ it("refuses further writes after a torn batch and recovers its complete prefix o
   expect(reopened.after(0).map((event) => event.seq)).toEqual([1]);
   expect(reopened.append(draining("recovered")).seq).toBe(2);
   reopened.close();
+});
+
+it("completes short writes before assigning the next sequence", () => {
+  const dir = join(home, "short-write");
+  const journal = new Journal(dir);
+  io.shortNextAppend = true;
+  journal.queueDelta(textDelta("one"));
+  journal.queueDelta(textDelta("한글"));
+  expect(journal.append(draining("three")).seq).toBe(3);
+  expect(io.appendSizes).toHaveLength(3);
+  expect(new Journal(dir).after(0).map(({ seq }) => seq)).toEqual([1, 2, 3]);
+  journal.close();
+});
+
+it("reports both the append error and a failed journal rollback", () => {
+  const journal = new Journal(join(home, "failed-rollback"));
+  journal.queueDelta(textDelta("one"));
+  journal.queueDelta(textDelta("two"));
+  io.tearNextAppend = true;
+  io.failRollback = true;
+  let failure: unknown;
+  try {
+    journal.flushDeltas();
+  } catch (error) {
+    failure = error;
+  }
+  expect(failure).toBeInstanceOf(AggregateError);
+  expect((failure as AggregateError).errors.map((error: Error) => error.message)).toEqual([
+    "simulated torn append",
+    "simulated rollback failure",
+  ]);
+  expect(() => journal.append(draining("stop"))).toThrow("rollback failed");
+});
+
+it("keeps the ownership guard locked through rollback before the next runner appends", async () => {
+  const lockFile = join(home, "runner.json");
+  const claim = await assertSingleInstance(lockFile, home);
+  const generation = {
+    pid: process.pid,
+    port: 1,
+    token: "first".repeat(16),
+    runnerId: "runner",
+    protocolVersion: RUNNER_PROTOCOL_VERSION,
+    version: "test",
+    startedAt: new Date().toISOString(),
+    providers: [],
+  };
+  const tryGuard = () =>
+    spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `
+    const { DatabaseSync } = require("node:sqlite");
+    const guard = new DatabaseSync(process.argv[1], { timeout: 0 });
+    try {
+      guard.exec("BEGIN IMMEDIATE; ROLLBACK");
+    } catch (error) {
+      if (error.errcode !== 5) throw error;
+      process.exitCode = 5;
+    } finally {
+      guard.close();
+    }
+  `,
+        `${lockFile}.claim.sqlite`,
+      ],
+      { timeout: 5_000 },
+    ).status;
+
+  try {
+    const old = claim.publish(
+      generation,
+      () =>
+        new Journal(home, {
+          withLock: (write) => claim.withOwner(write),
+        }),
+    );
+    expect(tryGuard()).toBe(0);
+    const contender = vi.fn(tryGuard);
+    io.onRollback = contender;
+    old.queueDelta(textDelta("one"));
+    old.queueDelta(textDelta("torn"));
+    io.tearNextAppend = true;
+    expect(() => old.flushDeltas()).toThrow("simulated torn append");
+    expect(contender).toHaveBeenCalledOnce();
+    expect(contender.mock.results[0]?.value).toBe(5);
+  } finally {
+    claim.release();
+  }
+
+  const next = await assertSingleInstance(lockFile, home);
+  try {
+    const journal = next.publish(
+      { ...generation, token: "next".repeat(16) },
+      () =>
+        new Journal(home, {
+          withLock: (write) => next.withOwner(write),
+        }),
+    );
+    expect(journal.append(draining("two")).seq).toBe(2);
+    expect(journal.after(0).map(({ seq }) => seq)).toEqual([1, 2]);
+    journal.close();
+  } finally {
+    next.release();
+  }
 });
 
 it("replays persisted records first and sends pending deltas once the runner attaches", async () => {
@@ -293,7 +414,15 @@ describe("Journal acks", () => {
     journal.ack(1);
     journal.ack(3);
     journal.ack(4);
-    expect(io).toEqual({ bytes: 0, appendSizes: [], tearNextAppend: false, renames: [] });
+    expect(io).toEqual({
+      bytes: 0,
+      appendSizes: [],
+      tearNextAppend: false,
+      shortNextAppend: false,
+      failRollback: false,
+      onRollback: undefined,
+      renames: [],
+    });
     expect(lines(dir)).toHaveLength(6);
     // At the next persist: four acked events, and rewriting the two left costs less.
     vi.advanceTimersByTime(250);
