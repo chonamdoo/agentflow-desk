@@ -1,12 +1,17 @@
 import { randomUUID } from "node:crypto";
 import {
-  appendFileSync,
+  closeSync,
   existsSync,
+  fstatSync,
+  fsyncSync,
+  ftruncateSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { join } from "node:path";
 import { type RunnerEvent, RunnerEventMessage } from "@codeden/contracts";
@@ -33,6 +38,7 @@ export interface JournalOptions {
   /** While acks flow, persist (state, then compaction when due) at most this often. Default 250 ms. */
   persistMs?: number;
   isLockHeld?: () => boolean;
+  onPersistError?: (err: unknown) => void;
   runnerId?: string;
 }
 
@@ -113,16 +119,39 @@ export class Journal {
       event,
     };
     const line = `${JSON.stringify(msg)}\n`;
-    appendFileSync(this.file, line);
-    if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
-      this.disable();
-      throw new Error("Journal is disabled or lock lost");
+    const fd = openSync(this.file, "a");
+    try {
+      if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
+        this.disable();
+        throw new Error("Journal is disabled or lock lost");
+      }
+      const prevSize = fstatSync(fd).size;
+      try {
+        writeSync(fd, line);
+        fsyncSync(fd);
+      } catch (writeErr) {
+        try {
+          ftruncateSync(fd, prevSize);
+          fsyncSync(fd);
+        } catch {}
+        throw writeErr;
+      }
+      if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
+        try {
+          ftruncateSync(fd, prevSize);
+          fsyncSync(fd);
+        } catch {}
+        this.disable();
+        throw new Error("Journal is disabled or lock lost");
+      }
+      this.state.lastSeq = nextSeq;
+      const bytes = Buffer.byteLength(line);
+      this.entries.push({ msg, bytes });
+      this.fileBytes += bytes;
+      return msg;
+    } finally {
+      closeSync(fd);
     }
-    this.state.lastSeq = nextSeq;
-    const bytes = Buffer.byteLength(line);
-    this.entries.push({ msg, bytes });
-    this.fileBytes += bytes;
-    return msg;
   }
 
   /** Acknowledge everything with `seq <= seq` (cumulative ack). */
@@ -198,8 +227,11 @@ export class Journal {
       this.persistTimer = undefined;
       try {
         if (!this.disabled) this.persist(false);
-      } catch {
-        // Only the acked position is late on disk; the next ack or `close` tries again.
+      } catch (err: unknown) {
+        if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
+          this.disable();
+        }
+        this.opts.onPersistError?.(err);
       }
     }, this.persistMs);
     this.persistTimer.unref();

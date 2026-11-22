@@ -386,7 +386,7 @@
   - `#592`는 `apps/desktop/src/main/server-process.ts`에서 `macLoginPath()`를 실행하여 로그인 셸(`$SHELL -i -l -c "command printf '\0%s\0' \"$PATH\""`)의 `PATH`를 추출한 후 자식 서버 프로세스 fork 옵션의 `env.PATH`로 주입한다.
 - **AgentFlow Desk 격리 및 불변식 준수**:
   - `process.env.PATH`를 프로세스 내에서 직접 변조하지 않고 오직 자식 프로세스 `fork` 옵션의 `env`에만 주입한다 (`expect(process.env.PATH).toBe(systemPath)` 불변식 검증).
-  - `af` 카드 워커의 실행 `PATH`는 `E-6` 규약에 따라 run의 `scope.json`에 핀된 `path_env`(`CONTRACTS.md §7 L429`)를 엄격히 사용하므로 본 상속은 데스크톱 서버 기동 보조에 국한된다. `apps/desktop/test/server-process.test.ts` 통과 (초기 5개 테스트 + 신규 PATH/취소 회귀 테스트 포함 12개 테스트 전수 통과).
+  - `af` 카드 워커의 실행 `PATH`는 `E-6` 규약에 따라 run의 `scope.json`에 핀된 `path_env`(`CONTRACTS.md §5.4 L429`)를 엄격히 사용하므로 본 상속은 데스크톱 서버 기동 보조에 국한된다. `apps/desktop/test/server-process.test.ts` 통과 (초기 5개 테스트 + 신규 PATH/취소 회귀 테스트 포함 12개 테스트 전수 통과).
 
 ---
 

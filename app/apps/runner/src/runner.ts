@@ -122,27 +122,28 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
 
   const wss = new WebSocketServer({ noServer: true });
   let app: Hono;
-  const server = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {
-    const s = serve(
-      {
-        fetch: (req: Request, ...rest: unknown[]) =>
-          (
-            app as unknown as {
-              fetch: (r: Request, ...args: unknown[]) => Response | Promise<Response>;
-            }
-          ).fetch(req, ...rest),
-        port: opts.port ?? 0,
-        hostname: "127.0.0.1",
-        websocket: { server: wss },
-      },
-      () => resolve(s),
-    );
-    s.once("error", reject);
-  });
-  const port = (server.address() as AddressInfo).port;
+  let server: ReturnType<typeof serve> | undefined;
   let token: string | undefined;
 
   try {
+    server = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {
+      const s = serve(
+        {
+          fetch: (req: Request, ...rest: unknown[]) =>
+            (
+              app as unknown as {
+                fetch: (r: Request, ...args: unknown[]) => Response | Promise<Response>;
+              }
+            ).fetch(req, ...rest),
+          port: opts.port ?? 0,
+          hostname: "127.0.0.1",
+          websocket: { server: wss },
+        },
+        () => resolve(s),
+      );
+      s.once("error", reject);
+    });
+    const port = (server.address() as AddressInfo).port;
     const stateFile = join(dir, "state.json");
     let runnerId: string;
     try {
@@ -400,10 +401,13 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         await supervisor.killAll(opts.sweepDescendants ?? false);
         for (const conn of connections) conn.close("runner stopping");
         wss.close();
-        await new Promise<void>((resolve) => {
-          server.close(() => resolve());
-          if ("closeAllConnections" in server) server.closeAllConnections();
-        });
+        if (server) {
+          const runningServer = server;
+          await new Promise<void>((resolve) => {
+            runningServer.close(() => resolve());
+            if ("closeAllConnections" in runningServer) runningServer.closeAllConnections();
+          });
+        }
         deltas.flush();
         stopped = true;
         try {
@@ -424,8 +428,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     releaseLockClaim(lockFile);
     removeOwnLock(lockFile, token);
     wss.close();
-    server.close();
-    if ("closeAllConnections" in server)
+    server?.close();
+    if (server && "closeAllConnections" in server)
       (server as { closeAllConnections?: () => void }).closeAllConnections?.();
     throw error;
   }

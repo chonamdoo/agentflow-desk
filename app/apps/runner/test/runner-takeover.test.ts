@@ -368,6 +368,43 @@ describe("isLockOwner (#588)", () => {
         "/var/my home",
       ),
     ).toBe(true);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: "node server.js runner.js --home /home/me/.codeden",
+        }),
+        lock,
+        "/home/me/.codeden",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: "node runner.js --home /path/to/my home -old",
+        }),
+        lock,
+        "/path/to/my home -old",
+      ),
+    ).toBe(true);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: "node runner.js --home /path/to/my home -old",
+        }),
+        lock,
+        "/path/to/my home",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: null,
+          argv: ["node", "runner.js", '--home="/quoted/path"'],
+        }),
+        lock,
+        '"/quoted/path"',
+      ),
+    ).toBe(true);
     expect(isLockOwner(row({ commandLine: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ startedAt: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ pid: 43 }), lock, "/home/me/.codeden")).toBe(false);
@@ -436,6 +473,11 @@ describe("a runner replaced by another (#588)", () => {
     await waitUntil(() => runner?.journal?.isPersistScheduled() === true, 1_000);
     expect(runner?.journal?.isPersistScheduled()).toBe(true);
 
+    const writeStateSpy = vi.spyOn(
+      runner?.journal as unknown as { writeState: () => void },
+      "writeState",
+    );
+
     const takeover = lockOf({ pid: process.pid + 1 });
     const stateFile = join(home, "runner", "state.json");
     const state = `${JSON.stringify({ runnerId: "kept", lastSeq: 42, ackedSeq: 40 })}\n`;
@@ -443,6 +485,7 @@ describe("a runner replaced by another (#588)", () => {
     writeFileSync(runner.lockFile, JSON.stringify(takeover));
 
     await waitUntil(() => runner?.journal?.isPersistScheduled() === false, 500);
+    expect(writeStateSpy).not.toHaveBeenCalled();
     expect(runner?.journal?.isDisabled()).toBe(true);
     expect(existsSync(`${stateFile}.tmp`)).toBe(false);
     expect(readFileSync(stateFile, "utf8")).toBe(state);

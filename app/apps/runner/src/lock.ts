@@ -33,8 +33,6 @@ export async function probeRunner(lock: RunnerLock, timeoutMs = 3_000): Promise<
   }
 }
 
-const START_SLACK_MS = 2_000;
-
 function isRunnerScript(scriptPath: string | undefined): boolean {
   if (!scriptPath) return false;
   const normalized = scriptPath.replace(/\\/g, "/");
@@ -139,14 +137,7 @@ function passesHome(row: ProcessRow, home: string): boolean {
           i++;
         }
       } else if (t.startsWith("--home=")) {
-        let val = t.slice("--home=".length);
-        if (
-          (val.startsWith('"') && val.endsWith('"')) ||
-          (val.startsWith("'") && val.endsWith("'"))
-        ) {
-          val = val.slice(1, -1);
-        }
-        lastHome = val;
+        lastHome = t.slice("--home=".length);
       }
     }
     return lastHome === home;
@@ -171,7 +162,10 @@ function passesHome(row: ProcessRow, home: string): boolean {
     if (closeIdx === -1) return false;
     extractedHome = afterHome.slice(1, closeIdx);
   } else {
-    const nextFlagMatch = /\s+-[a-zA-Z0-9_-]/.exec(afterHome);
+    const nextFlagMatch =
+      /\s+--(?:fake|no-builtin|replay|mcp-upstream|opencode|backend|inspect|inspect-brk|home)\b/.exec(
+        afterHome,
+      );
     if (nextFlagMatch) {
       extractedHome = afterHome.slice(0, nextFlagMatch.index).trim();
     } else {
@@ -261,14 +255,21 @@ function passesHome(row: ProcessRow, home: string): boolean {
     const firstFlagIdx = scriptPart.search(/(?:^|\s)-/);
     const scriptTarget =
       firstFlagIdx !== -1 ? scriptPart.slice(0, firstFlagIdx).trim() : scriptPart;
-    let cleanScript = scriptTarget;
-    if (
-      (cleanScript.startsWith('"') && cleanScript.endsWith('"')) ||
-      (cleanScript.startsWith("'") && cleanScript.endsWith("'"))
-    ) {
-      cleanScript = cleanScript.slice(1, -1);
+    let unwrapped = "";
+    if (scriptTarget.startsWith('"') || scriptTarget.startsWith("'")) {
+      const q = scriptTarget[0] ?? "";
+      const endQ = q ? scriptTarget.indexOf(q, 1) : -1;
+      unwrapped = endQ !== -1 ? scriptTarget.slice(1, endQ) : scriptTarget.slice(1);
+    } else {
+      const scriptMatch = /^(\S.*?\.(?:[cm]?[jt]sx?))(?:\s|$)/i.exec(scriptTarget);
+      if (scriptMatch?.[1]) {
+        unwrapped = scriptMatch[1].trim();
+      } else {
+        const firstSpaceIdx = scriptTarget.search(/\s/);
+        unwrapped = firstSpaceIdx !== -1 ? scriptTarget.slice(0, firstSpaceIdx) : scriptTarget;
+      }
     }
-    if (!isRunnerScript(cleanScript)) return false;
+    if (!isRunnerScript(unwrapped)) return false;
   }
 
   return true;
@@ -283,7 +284,7 @@ export function isLockOwner(row: ProcessRow | undefined, lock: RunnerLock, home:
     return false;
   }
   const written = Date.parse(lock.startedAt);
-  return row.startedAt <= written + START_SLACK_MS && passesHome(row, home);
+  return row.startedAt <= written && passesHome(row, home);
 }
 
 function claimLockFile(lockFile: string): string {
@@ -313,27 +314,34 @@ export async function assertSingleInstance(
 
   const claim = claimLockFile(lockFile);
   const deadline = Date.now() + 5_000;
+  let acquired = false;
   while (Date.now() < deadline) {
     try {
       writeFileSync(claim, JSON.stringify({ pid: process.pid, time: Date.now() }), {
         flag: "wx",
         mode: 0o600,
       });
+      acquired = true;
       break;
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") {
         try {
-          const raw = JSON.parse(readFileSync(claim, "utf8")) as { pid?: number; time?: number };
-          if (raw.pid && !isAlive(raw.pid)) {
+          const raw = readFileSync(claim, "utf8");
+          if (raw.length === 0) {
+            await new Promise((r) => setTimeout(r, 50));
+            continue;
+          }
+          const parsed = JSON.parse(raw) as { pid?: number; time?: number };
+          if (parsed.pid && !isAlive(parsed.pid)) {
             rmSync(claim, { force: true });
             continue;
           }
-          if (raw.time && Date.now() - raw.time > 10_000) {
+          if (parsed.time && Date.now() - parsed.time > 10_000) {
             rmSync(claim, { force: true });
             continue;
           }
         } catch {
-          rmSync(claim, { force: true });
+          await new Promise((r) => setTimeout(r, 50));
           continue;
         }
         await new Promise((r) => setTimeout(r, 50));
@@ -341,6 +349,9 @@ export async function assertSingleInstance(
         throw err;
       }
     }
+  }
+  if (!acquired) {
+    throw new Error("Failed to acquire runner lock claim within timeout");
   }
 
   const lock = readLock(lockFile);
@@ -391,15 +402,9 @@ export async function assertSingleInstance(
             `Failed to stop previous runner (pid ${lock.pid}); refusing to start duplicate runner`,
           );
         }
-        const postLock = readLock(lockFile);
-        if (
-          postLock &&
-          postLock.pid === lock.pid &&
-          postLock.startedAt === lock.startedAt &&
-          postLock.token === lock.token
-        ) {
-          rmSync(lockFile, { force: true });
-        }
+      } else {
+        releaseLockClaim(lockFile);
+        throw new Error("Lock generation changed or owned by another runner");
       }
     }
   } else if (lock && lock.pid !== process.pid && !isAlive(lock.pid)) {

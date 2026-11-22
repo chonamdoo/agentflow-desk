@@ -81,6 +81,16 @@ export async function waitForExit(pid: number, timeoutMs: number): Promise<boole
  * - POSIX: signal the process group (children are spawned as group leaders), then the pid.
  *   `SIGTERM` first; `SIGKILL` after `graceMs` if anything is still alive.
  */
+function isGroupAlive(pgid: number): boolean {
+  if (isWindows || pgid <= 1) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 export async function killTree(
   pid: number,
   graceMs = 2_000,
@@ -97,23 +107,28 @@ export async function killTree(
   signalPosix(pid, descendants, "SIGTERM");
   const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
-    if (![pid, ...descendants].some(isAlive)) return;
+    if (![pid, ...descendants].some(isAlive) && !isGroupAlive(pid)) return;
     await new Promise((r) => setTimeout(r, 50));
   }
+  const groupAlive = isGroupAlive(pid);
   const stillAliveDescendants = descendants.filter(isAlive);
   const rootAlive = isAlive(pid);
-  if (!rootAlive && stillAliveDescendants.length === 0) return;
+  if (!rootAlive && stillAliveDescendants.length === 0 && !groupAlive) return;
   if (rootAlive) {
     if (verify && !(await verify())) return;
     signalPosix(pid, descendants, "SIGKILL");
-  } else if (stillAliveDescendants.length > 0) {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {}
-    for (const child of stillAliveDescendants) {
+  } else {
+    if (groupAlive) {
       try {
-        process.kill(child, "SIGKILL");
+        process.kill(-pid, "SIGKILL");
       } catch {}
+    }
+    for (const child of stillAliveDescendants) {
+      if (isAlive(child)) {
+        try {
+          process.kill(child, "SIGKILL");
+        } catch {}
+      }
     }
   }
 }
