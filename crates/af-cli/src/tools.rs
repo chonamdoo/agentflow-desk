@@ -475,6 +475,7 @@ fn run_resolve(opts: &ResolveOpts) -> Outcome {
         None => Value::Null,
     };
 
+    let path_env = std::env::var("PATH").unwrap_or_default();
     let doc = json!({
         "schema": TOOLS_LOCK_SCHEMA,
         "af": af_val,
@@ -482,6 +483,7 @@ fn run_resolve(opts: &ResolveOpts) -> Outcome {
             "claude": claude_val,
             "codex": codex_val,
         },
+        "path_env": path_env,
     });
     let mut encoded = serde_json::to_vec_pretty(&doc)
         .map_err(|e| (format!("tools resolve: serialize: {e}"), 1))?;

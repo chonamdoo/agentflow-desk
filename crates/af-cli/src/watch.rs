@@ -182,6 +182,71 @@ pub fn run(sel: &Select, opts: &WatchOpts) -> Result<(String, u8), Fail> {
     }
 }
 
+pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
+    let env = af_install::state_root::Env::from_process();
+    let sr = af_install::state_root::state_root(&env)
+        .map_err(|e| (format!("state root: {e}"), 78))?;
+    let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
+    let mut emitted: u64 = 0;
+    let mut seen_records: std::collections::BTreeMap<(String, String), u64> = std::collections::BTreeMap::new();
+    let mut known_projects = crate::registry::active_projects(&sr)?;
+
+    loop {
+        if let Ok(current_projects) = crate::registry::active_projects(&sr)
+            && (current_projects.len() != known_projects.len()
+                || current_projects.keys().ne(known_projects.keys()))
+        {
+            known_projects = current_projects;
+        }
+
+        for (proj_id, proj) in &known_projects {
+            if let Ok(common) = af_git::common_dir(&proj.path) {
+                let runs_dir = common.join("agent-flow").join("runs");
+                if let Ok(entries) = std::fs::read_dir(&runs_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if runsel::is_uuidv7(&name)
+                            && let Ok(dir) = RunDir::open(&common, &name)
+                            && let Ok(bytes) = dir.read_ledger()
+                        {
+                            let read = af_core::read(&bytes, &name);
+                                    let key = (proj_id.clone(), name.clone());
+                                    let last_seq = seen_records.get(&key).copied().unwrap_or(0);
+                                    let records = read.ledger.records;
+                                    let tail_seq = records.last().map_or(0, |r| r.seq);
+                                    if tail_seq > last_seq {
+                                        if opts.events {
+                                            for mut event in events::derive(&name, &records) {
+                                                let seq = event["attributes"]["agent_flow.seq"].as_u64().unwrap_or(0);
+                                                if seq <= last_seq {
+                                                    continue;
+                                                }
+                                                if let Some(obj) = event.as_object_mut() {
+                                                    obj.insert("project".to_string(), json!(proj_id));
+                                                }
+                                                emit(&event)?;
+                                                emitted += 1;
+                                                if emitted >= opts.max_events {
+                                                    return Ok((String::new(), 0));
+                                                }
+                                            }
+                                        }
+                                        seen_records.insert(key, tail_seq);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok((String::new(), 0));
+        }
+        thread::sleep(Duration::from_millis(100).min(deadline - now));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

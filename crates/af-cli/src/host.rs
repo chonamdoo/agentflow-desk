@@ -15,6 +15,9 @@ use af_host::Host;
 use af_host::collect::ProcessEnd;
 use af_host::input::{MAX_PAYLOAD_BYTES, MAX_TRANSCRIPT_BYTES};
 use af_host::usage::{TranscriptView, Window};
+use serde_json::json;
+
+use crate::control;
 
 pub enum HostCommand {
     Normalize(Host),
@@ -25,6 +28,11 @@ pub enum HostCommand {
         window: Window,
     },
     Capabilities(Host),
+    Id,
+    Claim {
+        origin: String,
+        host: Option<String>,
+    },
 }
 
 /// A known host with an adapter (all five since 1b PR 6); unknown names are
@@ -70,6 +78,17 @@ pub fn parse(words: &[&str]) -> Option<HostCommand> {
             window: Window::parse(since, until)?,
         },
         ["capabilities", "--host", h] => HostCommand::Capabilities(adapter(h)?),
+        ["id"] => HostCommand::Id,
+        ["claim", "--origin", o] => HostCommand::Claim {
+            origin: (*o).to_owned(),
+            host: None,
+        },
+        ["claim", "--origin", o, "--host", h] | ["claim", "--host", h, "--origin", o] => {
+            HostCommand::Claim {
+                origin: (*o).to_owned(),
+                host: Some((*h).to_owned()),
+            }
+        }
         _ => return None,
     })
 }
@@ -114,6 +133,26 @@ pub(crate) fn pricing() -> Result<af_host::usage::Pricing, (String, u8)> {
     af_host::usage::parse_pricing(bytes).map_err(|e| (format!("embedded pricing.json: {e}"), 1))
 }
 
+pub fn resolve_host_id() -> Result<String, (String, u8)> {
+    let env = af_install::state_root::Env::from_process();
+    let sr = af_install::state_root::state_root(&env)
+        .map_err(|e| (format!("state root: {e}"), 78))?;
+    let path = sr.join("host-id");
+    if path.exists()
+        && let Ok(id) = std::fs::read_to_string(&path)
+    {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let new_id = crate::start::uuidv7().map_err(|e| (format!("uuid: {e}"), 1))?;
+    let _ = std::fs::create_dir_all(&sr);
+    std::fs::write(&path, format!("{new_id}\n"))
+        .map_err(|e| (format!("cannot write host-id: {e}"), 1))?;
+    Ok(new_id)
+}
+
 pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
     let text = match command {
         HostCommand::Normalize(host) => {
@@ -150,6 +189,49 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
         }
         HostCommand::Capabilities(host) => {
             json_line(&af_host::caps::capabilities(*host).expect("an adapter"))
+        }
+        HostCommand::Id => {
+            let id = resolve_host_id()?;
+            return Ok((format!("{id}\n"), 0));
+        }
+        HostCommand::Claim { origin, host } => {
+            let target_host = match host {
+                Some(h) => h.clone(),
+                None => resolve_host_id()?,
+            };
+            let cwd = std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
+            let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
+            let lock_path = control::control_lock_path(&common);
+            let lock = control::TimedLock::acquire(
+                &lock_path,
+                "host-claim",
+                std::time::Duration::from_secs(control::DEFAULT_LOCK_SECS),
+                control::HolderKillPolicy::AfterOwnerAge,
+            )
+            .map_err(|e| (format!("cannot acquire control.lock: {e}"), 3))?;
+
+            let principal = crate::principal::derive();
+            control::append_under_lock(
+                &common,
+                &lock,
+                "host.claimed",
+                json!({
+                    "origin": origin,
+                    "host": target_host,
+                    "by": principal.kind(),
+                }),
+            )
+            .map_err(|e| (format!("append host.claimed: {e}"), 1))?;
+            drop(lock);
+
+            let receipt = json!({
+                "schema": 1,
+                "verb": "host.claim",
+                "origin": origin,
+                "host": target_host,
+                "exit": 0,
+            });
+            return Ok((crate::line(&receipt), 0));
         }
     };
     Ok((text, 0))

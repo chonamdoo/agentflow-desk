@@ -52,6 +52,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "start.scope_joined",
     "start.final_checked",
     "reconcile.emptied",
+    "project.added",
 ];
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).
@@ -87,6 +88,8 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "relay_capability",
     "pin_verb_guard",
     "apply_human_only",
+    "state_root_pin",
+    "auto_register",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -647,14 +650,17 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 40);
-        assert_eq!(devices.len(), 30);
+        assert_eq!(points.len(), 41);
+        assert_eq!(devices.len(), 32);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
+        assert!(points.contains("project.added"));
         assert!(devices.contains("origin_single_run"));
         assert!(devices.contains("start_scope_unique"));
         assert!(devices.contains("pin_verb_guard"));
         assert!(devices.contains("apply_human_only"));
+        assert!(devices.contains("state_root_pin"));
+        assert!(devices.contains("auto_register"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

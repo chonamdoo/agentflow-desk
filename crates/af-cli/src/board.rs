@@ -917,6 +917,9 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             2,
         ));
     }
+    if opts.all {
+        return status_all_board_cmd(opts);
+    }
     let cwd = crate::cwd()?;
     let common = af_git::common_dir(&cwd)
         .map_err(|_| ("status --board: not inside a git repository".to_owned(), 2))?;
@@ -926,10 +929,6 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             2,
         )
     })?;
-    let ctl_state = match control::read(&common) {
-        Ok(s) => s.unwrap_or_default(),
-        Err(e) => return Err((format!("status --board: {e}"), 1)),
-    };
 
     let selected_run = if let Some(ref wt) = opts.select.worktree {
         let views = runsel::all(&leader, &common);
@@ -946,14 +945,66 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         opts.select.run.clone()
     };
 
-    let all_run_ids = collect_all_run_ids(&common);
+    let body = build_board_for_repo(&common, &leader, selected_run)?;
+    Ok((crate::line(&body), 0))
+}
+
+pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
+    let env = af_install::state_root::Env::from_process();
+    let sr = af_install::state_root::state_root(&env)
+        .map_err(|e| (format!("state root: {e}"), 78))?;
+    let projects = crate::registry::active_projects(&sr)?;
+
+    let mut projects_json = Vec::new();
+    for proj in projects.values() {
+        if let Ok(common) = af_git::common_dir(&proj.path) {
+            let leader = af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+            if let Ok(inner_board) = build_board_for_repo(&common, &leader, None) {
+                projects_json.push(json!({
+                    "id": proj.id,
+                    "path": proj.path.display().to_string(),
+                    "kit": {
+                        "version": crate::VERSION,
+                        "capabilities": ["afdesk/1"],
+                        "differs_from_machine": false,
+                    },
+                    "board": inner_board,
+                }));
+            }
+        }
+    }
+
+    let self_info = control::self_info_json();
+    let body = json!({
+        "schema": BOARD_SCHEMA,
+        "projects": projects_json,
+        "global": {
+            "hold": null,
+            "roles": [],
+        },
+        "state_root": sr.display().to_string(),
+        "self": self_info,
+    });
+    Ok((crate::line(&body), 0))
+}
+
+pub fn build_board_for_repo(
+    common: &std::path::Path,
+    leader: &std::path::Path,
+    selected_run: Option<String>,
+) -> Result<Value, (String, u8)> {
+    let ctl_state = match control::read(common) {
+        Ok(s) => s.unwrap_or_default(),
+        Err(e) => return Err((format!("status --board: {e}"), 1)),
+    };
+    let all_run_ids = collect_all_run_ids(common);
     if let Some(ref target) = selected_run
         && !all_run_ids.iter().any(|id| id == target)
     {
         return Err((format!("no such run: {target}"), 2));
     }
 
-    let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all_quiet(&leader, &common)
+    let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
         .into_iter()
         .filter_map(|v| Some((v.run, v.records?)))
         .collect();
@@ -964,10 +1015,10 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
     let mut run_card_states: BTreeMap<String, &'static str> = BTreeMap::new();
 
     for run_id in &all_run_ids {
-        let Some(run_dir) = run_dir_is_real_dir(&common, run_id) else {
+        let Some(run_dir) = run_dir_is_real_dir(common, run_id) else {
             continue;
         };
-        let probe = probe_genesis_ro(&common, run_id);
+        let probe = probe_genesis_ro(common, run_id);
         let has_genesis = probe != GenesisProbe::Absent;
         let recs = if probe == GenesisProbe::Present {
             views_by_run.get(run_id).map(Vec::as_slice)
@@ -986,13 +1037,13 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             fallback_origin,
             fallback_request,
         );
-        let scope_view = inspect_run_scope_ro(&common, &run_dir, run_id);
+        let scope_view = inspect_run_scope_ro(common, &run_dir, run_id);
         // Canonical run lock is `ledger.lock` (`store::LOCK_NAME`, CONTRACTS.md §1, §3.7, §6.5).
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
         let lock_held = lock["held"].as_bool() == Some(true);
         let (pending, recovery) = run_cleanup_ro(
-            &leader,
-            &common,
+            leader,
+            common,
             run_id,
             &analysis,
             &scope_view,
@@ -1052,17 +1103,17 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         }
     }
 
-    let guard_ok = control::request_guard_is_valid(&common);
+    let guard_ok = control::request_guard_is_valid(common);
     let mut requests_json = Vec::new();
     for req_id in &ctl_state.request_order {
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
             continue;
         };
-        if probe_genesis_ro(&common, &req.run) != GenesisProbe::Absent {
+        if probe_genesis_ro(common, &req.run) != GenesisProbe::Absent {
             continue;
         }
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = control::pending_for_request(&common, req, cancelled, true);
+        let pending = control::pending_for_request(common, req, cancelled, true);
         let mut recovery = Vec::new();
         if !pending.is_empty() && guard_ok {
             recovery.push("guard");
@@ -1072,13 +1123,19 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             has_genesis: false,
             ..CardStateInput::default()
         });
+        let refusal = ctl_state.cancelled_by_id.get(req_id).and_then(|c| {
+            c.cause.strip_prefix("refused:").map(|s| s.to_owned())
+        });
         requests_json.push(json!({
             "request_id": req.request_id,
             "origin": req.origin,
             "run": req.run,
             "title": req.title,
             "provider": req.provider,
+            "host": req.host,
+            "start_args": req.start_args.clone().unwrap_or_default(),
             "state": if cancelled { "cancelled" } else { "queued" },
+            "refused": refusal,
             "card_state": state,
             "cleanup": {"pending": pending, "recovery": recovery},
         }));
@@ -1093,7 +1150,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         if req.origin.is_empty() {
             continue;
         }
-        let has_genesis = probe_genesis_ro(&common, &req.run) != GenesisProbe::Absent;
+        let has_genesis = probe_genesis_ro(common, &req.run) != GenesisProbe::Absent;
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
         let cs = if has_genesis {
             run_card_states.get(&req.run).copied().unwrap_or("IDLE")
@@ -1104,6 +1161,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
                 ..CardStateInput::default()
             })
         };
+        let host = ctl_state.host_claims_by_origin.get(&req.origin).cloned().or_else(|| req.host.clone());
         cards_by_origin.insert(
             req.origin.clone(),
             json!({
@@ -1111,6 +1169,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
                 "request_id": req.request_id,
                 "run": if has_genesis { Some(&req.run) } else { None },
                 "card_state": cs,
+                "host": host,
             }),
         );
     }
@@ -1119,6 +1178,23 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
     let scope_top = template_scope_ro();
     let self_info = control::self_info_json();
 
+    let repo_id = crate::registry::project_id(common).unwrap_or_default();
+    let abs_repo = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
+    let pj = crate::registry::read_project_json(common);
+    let is_registered = pj.is_some();
+    let remembered_sr = pj.map(|p| p.state_root.display().to_string()).unwrap_or_else(|| {
+        let env = af_install::state_root::Env::from_process();
+        af_install::state_root::state_root(&env)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    });
+    let proj_val = json!({
+        "id": repo_id,
+        "path": abs_repo.display().to_string(),
+        "registered": is_registered,
+        "state_root": remembered_sr,
+    });
+
     let body = json!({
         "schema": BOARD_SCHEMA,
         "runs": runs_json,
@@ -1126,9 +1202,10 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         "cards": cards,
         "prs": prs,
         "scope": scope_top,
+        "project": proj_val,
         "self": self_info,
     });
-    Ok((crate::line(&body), 0))
+    Ok(body)
 }
 
 #[cfg(test)]

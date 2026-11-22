@@ -4751,6 +4751,39 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         return run_internal_rearm_timer(rid, opts.internal_guard_spawner, opts.already_detached);
     }
 
+    if opts.all {
+        let mut all_done: Vec<String> = Vec::new();
+        let mut all_pending: Vec<Value> = Vec::new();
+        let mut unconverged_runs: Vec<String> = Vec::new();
+
+        let env = af_install::state_root::Env::from_process();
+        let sr = af_install::state_root::state_root(&env)
+            .map_err(|e| (format!("state root: {e}"), 78))?;
+        let projects = crate::registry::active_projects(&sr)?;
+
+        for proj in projects.values() {
+            if let Ok(common) = af_git::common_dir(&proj.path) {
+                let leader = af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+                reconcile_repo_internal(&leader, &common, &opts, dl, &mut all_done, &mut all_pending, &mut unconverged_runs);
+            }
+        }
+        if projects.is_empty()
+            && let Ok(w) = lifecycle::here()
+        {
+            reconcile_repo_internal(&w.leader, &w.common, &opts, dl, &mut all_done, &mut all_pending, &mut unconverged_runs);
+        }
+
+        let converged = all_pending.is_empty();
+        let body = json!({
+            "run": "all",
+            "desired": "all",
+            "done": all_done,
+            "pending": all_pending,
+            "converged": converged,
+        });
+        return Ok((line(&body), if converged { 0 } else { 4 }));
+    }
+
     let w = lifecycle::here()?;
     caller_is_in_scope_fail_closed(&w.common, opts.run.as_deref())?;
 
@@ -4881,13 +4914,42 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         return Ok((line(&body), if converged { 0 } else { 4 }));
     }
 
-    // `--all`: reconcile tombstoned requests (continuing to independent runs even if control ledger is corrupt, #184 M13).
-    match pending_request_cleanups(&w.common) {
+    reconcile_repo_internal(
+        &w.leader,
+        &w.common,
+        &opts,
+        dl,
+        &mut all_done,
+        &mut all_pending,
+        &mut unconverged_runs,
+    );
+
+    let converged = all_pending.is_empty();
+    let body = json!({
+        "run": "all",
+        "desired": "all",
+        "done": all_done,
+        "pending": all_pending,
+        "converged": converged,
+    });
+    Ok((line(&body), if converged { 0 } else { 4 }))
+}
+
+fn reconcile_repo_internal(
+    leader: &Path,
+    common: &Path,
+    opts: &ReconcileArgs,
+    dl: Instant,
+    all_done: &mut Vec<String>,
+    all_pending: &mut Vec<Value>,
+    unconverged_runs: &mut Vec<String>,
+) {
+    match pending_request_cleanups(common) {
         Ok(initial_reqs) if !initial_reqs.is_empty() => {
-            sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
-            match pending_request_cleanups(&w.common) {
+            sweep_tombstoned_requests_until(leader, common, dl, None);
+            match pending_request_cleanups(common) {
                 Ok(remaining_reqs) if remaining_reqs.is_empty() => {
-                    push_done_once(&mut all_done, "start_scope");
+                    push_done_once(all_done, "start_scope");
                 }
                 Ok(remaining_reqs) => {
                     for item in remaining_reqs {
@@ -4900,7 +4962,7 @@ pub fn run_cmd(args: &[String]) -> Outcome {
                             for w_item in arr {
                                 let what = w_item.as_str().unwrap_or("start_scope");
                                 push_pending_for_run(
-                                    &mut all_pending,
+                                    all_pending,
                                     run_opt,
                                     what,
                                     format!("request:{req_id}"),
@@ -4908,7 +4970,7 @@ pub fn run_cmd(args: &[String]) -> Outcome {
                             }
                         } else {
                             push_pending_for_run(
-                                &mut all_pending,
+                                all_pending,
                                 run_opt,
                                 "start_scope",
                                 format!("request:{req_id}"),
@@ -4918,7 +4980,7 @@ pub fn run_cmd(args: &[String]) -> Outcome {
                 }
                 Err(e) => {
                     push_pending_for_run(
-                        &mut all_pending,
+                        all_pending,
                         None,
                         "ledger_unreadable",
                         format!("control_ledger:{e}"),
@@ -4929,7 +4991,7 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         Ok(_) => {}
         Err(e) => {
             push_pending_for_run(
-                &mut all_pending,
+                all_pending,
                 None,
                 "ledger_unreadable",
                 format!("control_ledger:{e}"),
@@ -4937,7 +4999,7 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         }
     }
 
-    let runs_dir = w.common.join("agent-flow").join("runs");
+    let runs_dir = common.join("agent-flow").join("runs");
     let mut run_ids: Vec<String> = Vec::new();
     match fs::read_dir(&runs_dir) {
         Ok(entries) => {
@@ -4952,7 +5014,7 @@ pub fn run_cmd(args: &[String]) -> Outcome {
                     }
                     Err(e) => {
                         push_pending_for_run(
-                            &mut all_pending,
+                            all_pending,
                             None,
                             "ledger_unreadable",
                             format!("runs_readdir:{e}"),
@@ -4964,7 +5026,7 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => {
             push_pending_for_run(
-                &mut all_pending,
+                all_pending,
                 None,
                 "ledger_unreadable",
                 format!("runs_opendir:{e}"),
@@ -4975,18 +5037,18 @@ pub fn run_cmd(args: &[String]) -> Outcome {
 
     for rid in &run_ids {
         if Instant::now() >= dl {
-            push_pending_for_run(&mut all_pending, Some(rid), "lock_holder", "timeout");
+            push_pending_for_run(all_pending, Some(rid), "lock_holder", "timeout");
             unconverged_runs.push(rid.clone());
             continue;
         }
         if opts.rearm {
-            let _ = evict_invalid_guard_if_present(&w.common, rid, dl);
+            evict_invalid_guard_if_present(common, rid, dl);
         }
         let mut r_done = Vec::new();
         let mut r_pending = Vec::new();
-        let _ = reconcile_one_run(
-            &w.leader,
-            &w.common,
+        reconcile_one_run(
+            leader,
+            common,
             rid,
             opts.end_workers,
             dl,
@@ -4995,10 +5057,18 @@ pub fn run_cmd(args: &[String]) -> Outcome {
             &mut r_pending,
         );
         for d in r_done {
-            push_done_once(&mut all_done, d);
+            push_done_once(all_done, d);
         }
         if r_pending.is_empty() {
-            let _ = bump_rearm_counter_until(&w.common, rid, true, dl);
+            if let Err(e) = bump_rearm_counter_until(common, rid, true, dl) {
+                push_pending_for_run(
+                    all_pending,
+                    Some(rid),
+                    "ledger_unreadable",
+                    format!("bump_rearm:{e}"),
+                );
+                unconverged_runs.push(rid.clone());
+            }
         } else {
             unconverged_runs.push(rid.clone());
             for p in r_pending {
@@ -5012,32 +5082,22 @@ pub fn run_cmd(args: &[String]) -> Outcome {
                     .and_then(Value::as_str)
                     .unwrap_or("pending")
                     .to_owned();
-                push_pending_for_run(&mut all_pending, Some(rid), what, why);
+                push_pending_for_run(all_pending, Some(rid), what, why);
             }
         }
     }
 
     if opts.rearm && !unconverged_runs.is_empty() {
-        for rid in &unconverged_runs {
+        for rid in &*unconverged_runs {
             if Instant::now() >= dl {
                 break;
             }
-            let _ = ensure_run_guard(&w.leader, &w.common, rid, dl, false);
+            ensure_run_guard(leader, common, rid, dl, false);
             if Instant::now() < dl {
-                let _ = arm_os_timer_with_deadline(&w.leader, &w.common, rid, dl, true);
+                arm_os_timer_with_deadline(leader, common, rid, dl, true);
             }
         }
     }
-
-    let converged = all_pending.is_empty();
-    let body = json!({
-        "run": "all",
-        "desired": "all",
-        "done": all_done,
-        "pending": all_pending,
-        "converged": converged,
-    });
-    Ok((line(&body), if converged { 0 } else { 4 }))
 }
 
 #[cfg(test)]

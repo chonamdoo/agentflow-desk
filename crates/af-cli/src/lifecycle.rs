@@ -2496,7 +2496,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
 /// `--events`; `--summary` never with `--watch`.
 pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut s = Select::default();
-    let (mut watch, mut events, mut summary, mut board) = (false, false, false, false);
+    let (mut watch, mut events, mut summary, mut board, mut all) = (false, false, false, false, false);
     let (mut after, mut max, mut timeout) = (None, None, None);
     let number = |v: Option<&&str>, lo: u64, hi: u64| -> Option<u64> {
         let v = v?;
@@ -2508,6 +2508,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut i = 0;
     while i < args.len() {
         match args[i] {
+            "--all" if !all => all = true,
             "--run" if s.run.is_none() => {
                 let id = args.get(i + 1)?;
                 if !runsel::is_uuidv7(id) {
@@ -2540,6 +2541,12 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         }
         i += 1;
     }
+    if all && (s.run.is_some() || s.worktree.is_some() || summary) {
+        return None;
+    }
+    if all && !board && (!watch || !events) {
+        return None;
+    }
     if (summary && watch) || (board && (summary || watch || s.worktree.is_some())) {
         return None;
     }
@@ -2553,6 +2560,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         select: s,
         summary,
         board,
+        all,
         watch: watch.then(|| crate::watch::WatchOpts {
             events,
             after_seq: after.unwrap_or(0),
@@ -2571,6 +2579,7 @@ pub struct StatusOpts {
     pub summary: bool,
     /// `--board`: machine-readable `af-board/1` snapshot (CONTRACTS.md §3.7).
     pub board: bool,
+    pub all: bool,
 }
 
 /// `af status --summary` (§6, freeze sheet P4): the done-evidence card of
@@ -3051,6 +3060,9 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
 
 pub fn status_cmd(opts: &StatusOpts) -> Outcome {
     if let Some(watch) = &opts.watch {
+        if opts.all {
+            return crate::watch::run_all(watch);
+        }
         return crate::watch::run(&opts.select, watch);
     }
     let sel = &opts.select;

@@ -100,6 +100,12 @@ pub struct StartRequested {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_args: Option<Vec<String>>,
     pub by: String,
 }
 
@@ -108,6 +114,15 @@ pub struct StartRequested {
 pub struct StartCancelled {
     pub request_id: String,
     pub cause: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostClaimed {
+    pub origin: String,
+    pub host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }
@@ -135,6 +150,7 @@ pub enum ControlPayload {
     ControlCreated(ControlCreated),
     StartRequested(StartRequested),
     StartCancelled(StartCancelled),
+    HostClaimed(HostClaimed),
     PrOpened(PrOpened),
     PrMerged(PrMerged),
 }
@@ -156,6 +172,7 @@ pub struct ControlState {
     pub requests_by_id: BTreeMap<String, StartRequested>,
     pub request_order: Vec<String>,
     pub cancelled_by_id: BTreeMap<String, StartCancelled>,
+    pub host_claims_by_origin: BTreeMap<String, String>,
     pub prs_by_run: BTreeMap<String, PrOpened>,
     pub merged_prs_by_run: BTreeMap<String, PrMerged>,
 }
@@ -392,7 +409,7 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     )));
                 };
                 p.request_id = canon_req;
-                if !matches!(p.cause.as_str(), "user" | "hold") {
+                if !matches!(p.cause.as_str(), "user" | "hold") && !p.cause.starts_with("refused:") {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid cancellation cause {:?}",
                         p.cause
@@ -403,6 +420,17 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     .entry(p.request_id.clone())
                     .or_insert_with(|| p.clone());
                 ControlPayload::StartCancelled(p)
+            }
+            "host.claimed" => {
+                let p: HostClaimed = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if p.origin.is_empty() || p.host.is_empty() {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid host.claimed origin/host"
+                    )));
+                }
+                state.host_claims_by_origin.insert(p.origin.clone(), p.host.clone());
+                ControlPayload::HostClaimed(p)
             }
             "pr.opened" => {
                 let p: PrOpened = serde_json::from_value(payload_val.clone())

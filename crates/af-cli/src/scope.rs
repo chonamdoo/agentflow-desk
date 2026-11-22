@@ -586,7 +586,14 @@ pub fn pin_run_scope(common: &Path, run: &str, lock: &RunLock) -> io::Result<()>
     if dir.has("scope.json") {
         return Ok(());
     }
-    sj.state_root = Some(state);
+    sj.state_root = Some(state.clone());
+    let tools_lock = state.join("tools.lock.json");
+    if let Ok(content) = fs::read(&tools_lock)
+        && let Ok(val) = serde_json::from_slice::<Value>(&content)
+        && let Some(pe) = val.get("path_env").and_then(Value::as_str)
+    {
+        sj.path_env = Some(pe.to_owned());
+    }
     let mut bytes = serde_json::to_vec(&sj).map_err(io::Error::other)?;
     bytes.push(b'\n');
     dir.write_sidecar(lock, "scope.json", &bytes)

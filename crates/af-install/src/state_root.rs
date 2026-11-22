@@ -65,9 +65,16 @@ pub fn state_root_with(
     env: &Env,
     passwd: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<PathBuf, String> {
+    state_root_and_source_with(env, passwd).map(|(p, _)| p)
+}
+
+pub fn state_root_and_source_with(
+    env: &Env,
+    passwd: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(PathBuf, &'static str), String> {
     if let Some(value) = env.state_root.as_deref().filter(|v| !v.is_empty()) {
         return if Path::new(value).is_absolute() {
-            Ok(PathBuf::from(value))
+            Ok((PathBuf::from(value), "env"))
         } else {
             Err(STATE_ROOT_RELATIVE.to_owned())
         };
@@ -77,13 +84,17 @@ pub fn state_root_with(
         .as_deref()
         .filter(|v| Path::new(v).is_absolute())
     {
-        return Ok(Path::new(value).join("agent-flow"));
+        return Ok((Path::new(value).join("agent-flow"), "xdg"));
     }
-    Ok(home_with(env, passwd)?.join(".local/state/agent-flow"))
+    Ok((home_with(env, passwd)?.join(".local/state/agent-flow"), "home"))
 }
 
 pub fn state_root(env: &Env) -> Result<PathBuf, String> {
     state_root_with(env, process_passwd_home)
+}
+
+pub fn state_root_and_source(env: &Env) -> Result<(PathBuf, &'static str), String> {
+    state_root_and_source_with(env, process_passwd_home)
 }
 
 #[cfg(test)]
@@ -133,6 +144,23 @@ mod tests {
             Err(STATE_ROOT_RELATIVE.into())
         );
         assert_eq!(root(env(None, None, Some("/s")), none), Ok("/s".into()));
+    }
+
+    #[test]
+    fn state_root_and_source_cases() {
+        let pw = || Some(PathBuf::from("/pw"));
+        assert_eq!(
+            state_root_and_source_with(&env(Some("/h"), None, Some("/explicit")), pw),
+            Ok((PathBuf::from("/explicit"), "env"))
+        );
+        assert_eq!(
+            state_root_and_source_with(&env(Some("/h"), Some("/xdg"), None), pw),
+            Ok((PathBuf::from("/xdg/agent-flow"), "xdg"))
+        );
+        assert_eq!(
+            state_root_and_source_with(&env(Some("/h"), None, None), pw),
+            Ok((PathBuf::from("/h/.local/state/agent-flow"), "home"))
+        );
     }
 
     #[test]

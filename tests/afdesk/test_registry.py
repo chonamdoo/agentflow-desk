@@ -1,0 +1,746 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+from afdesk import harness
+
+
+def _req_id() -> str:
+    return str(uuid.uuid4())
+
+
+def _repo_id(common: Path) -> str:
+    canonical = str(common.resolve())
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def _spec_file(base: Path) -> Path:
+    p = base / "spec.md"
+    if not p.exists():
+        p.write_text(harness.DEFAULT_SPEC, encoding="utf-8")
+    return p
+
+
+def _read_project_json(common: Path) -> dict:
+    pj = common / "agent-flow" / "project.json"
+    assert pj.is_file(), f"project.json missing at {pj}"
+    return json.loads(pj.read_text(encoding="utf-8"))
+
+
+def test_project_add_list_remove(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home, install=False)
+    expected_id = _repo_id(repo.common)
+
+    res_add = harness.run_af_env(
+        ["project", "add"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_add.returncode == 0, res_add.stderr
+    data_add = json.loads(res_add.stdout)
+    assert data_add["project"]["id"] == expected_id
+    assert data_add["project"]["path"] == str(repo.path.resolve())
+    assert data_add["added"] is True
+    assert "kit" in data_add
+
+    pj = _read_project_json(repo.common)
+    assert pj["schema"] == 1
+    assert pj["id"] == expected_id
+    assert pj["state_root"] == str(state.resolve())
+
+    res_list = harness.run_af_env(
+        ["project", "list"],
+        cwd=home,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_list.returncode == 0, res_list.stderr
+    data_list = json.loads(res_list.stdout)
+    assert any(p["id"] == expected_id for p in data_list["projects"])
+
+    res_rm = harness.run_af_env(
+        ["project", "remove", expected_id],
+        cwd=home,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_rm.returncode == 0, res_rm.stderr
+    assert not (repo.common / "agent-flow" / "project.json").exists()
+
+    res_list2 = harness.run_af_env(
+        ["project", "list"],
+        cwd=home,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_list2.returncode == 0, res_list2.stderr
+    data_list2 = json.loads(res_list2.stdout)
+    assert not any(p["id"] == expected_id for p in data_list2["projects"])
+
+    res_add2 = harness.run_af_env(
+        ["project", "add"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_add2.returncode == 0, res_add2.stderr
+    data_add2 = json.loads(res_add2.stdout)
+    assert data_add2["project"]["id"] == expected_id
+
+
+def test_project_remove_refuses_busy(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+    expected_id = _repo_id(repo.common)
+
+    harness.run_af_env(["project", "add"], cwd=repo.path, state_root=state, home=home, binary=af)
+
+    req_id = _req_id()
+    r = harness.start_run(repo, request_id=req_id, origin="card:busy", binary=af, state_root=state, home=home)
+    assert r.run_id is not None
+
+    res_rm = harness.run_af_env(
+        ["project", "remove", expected_id],
+        cwd=home,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_rm.returncode == 2, res_rm.stdout
+    assert "project_busy" in res_rm.stderr
+
+    res_abort = harness.run_af_env(
+        ["abort", "--run", r.run_id],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_abort.returncode == 0, res_abort.stderr
+
+    res_rm2 = harness.run_af_env(
+        ["project", "remove", expected_id],
+        cwd=home,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_rm2.returncode == 0, res_rm2.stderr
+
+
+def test_auto_register_on_first_start(tmp_path: Path):
+    af = harness.seam_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+
+    repo1 = harness.new_repo(tmp_path / "repo1", binary=af, state_root=state, home=home)
+    id1 = _repo_id(repo1.common)
+    assert not (repo1.common / "agent-flow" / "project.json").exists()
+
+    harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home)
+    assert (repo1.common / "agent-flow" / "project.json").exists()
+    pj1 = _read_project_json(repo1.common)
+    assert pj1["id"] == id1
+
+    list1 = harness.run_af_env(["project", "list"], cwd=home, state_root=state, home=home, binary=af)
+    assert list1.returncode == 0
+    assert any(p["id"] == id1 for p in json.loads(list1.stdout)["projects"])
+
+    repo2 = harness.new_repo(tmp_path / "repo2", binary=af, state_root=state, home=home)
+    id2 = _repo_id(repo2.common)
+    harness.start_run(repo2, request_id=_req_id(), origin="card:r2", composition="core-stage1", binary=af, state_root=state, home=home)
+    assert (repo2.common / "agent-flow" / "project.json").exists()
+
+    repo_scope = harness.new_repo(tmp_path / "repo_scope", binary=af, state_root=state, home=home, install=False)
+    id_scope = _repo_id(repo_scope.common)
+    harness.run_af_env(["scope", "init", "--root", str(tmp_path / "cgroup-root")], cwd=repo_scope.path, state_root=state, home=home, binary=af)
+    assert not (repo_scope.common / "agent-flow" / "project.json").exists()
+    list_after_scope = harness.run_af_env(["project", "list"], cwd=home, state_root=state, home=home, binary=af)
+    assert not any(p["id"] == id_scope for p in json.loads(list_after_scope.stdout)["projects"])
+
+    repo_disabled = harness.new_repo(tmp_path / "repo_disabled", binary=af, state_root=state, home=home)
+    id_disabled = _repo_id(repo_disabled.common)
+    harness.start_run(
+        repo_disabled,
+        composition="core-stage1",
+        binary=af,
+        state_root=state,
+        home=home,
+        env={"AF_TEST_DISABLE": "auto_register"},
+    )
+    assert not (repo_disabled.common / "agent-flow" / "project.json").exists()
+
+
+def test_status_all_groups_by_project(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+
+    repo1 = harness.new_repo(tmp_path / "repo1", binary=af, state_root=state, home=home)
+    repo2 = harness.new_repo(tmp_path / "repo2", binary=af, state_root=state, home=home)
+    id1 = _repo_id(repo1.common)
+    id2 = _repo_id(repo2.common)
+
+    harness.run_af_env(["project", "add"], cwd=repo1.path, state_root=state, home=home, binary=af)
+    harness.run_af_env(["project", "add"], cwd=repo2.path, state_root=state, home=home, binary=af)
+
+    r1 = harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home)
+    r2 = harness.start_run(repo2, composition="core-stage1", binary=af, state_root=state, home=home)
+
+    res = harness.run_af_env(["status", "--all", "--board"], cwd=home, state_root=state, home=home, binary=af)
+    assert res.returncode == 0, res.stderr
+    board = json.loads(res.stdout)
+    assert board["schema"] == "af-board/1"
+    projects = {p["id"]: p for p in board["projects"]}
+    assert id1 in projects
+    assert id2 in projects
+
+    runs1 = [x["run"] for x in projects[id1]["board"]["runs"]]
+    runs2 = [x["run"] for x in projects[id2]["board"]["runs"]]
+    assert r1.run_id in runs1
+    assert r2.run_id in runs2
+
+
+def test_status_all_same_from_anywhere(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+
+    repo1 = harness.new_repo(tmp_path / "repo1", binary=af, state_root=state, home=home)
+    repo2 = harness.new_repo(tmp_path / "repo2", binary=af, state_root=state, home=home)
+    harness.run_af_env(["project", "add"], cwd=repo1.path, state_root=state, home=home, binary=af)
+    harness.run_af_env(["project", "add"], cwd=repo2.path, state_root=state, home=home, binary=af)
+
+    harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home)
+    harness.start_run(repo2, composition="core-stage1", binary=af, state_root=state, home=home)
+
+    res_a = harness.run_af_env(["status", "--all", "--board"], cwd=repo1.path, state_root=state, home=home, binary=af)
+    res_b = harness.run_af_env(["status", "--all", "--board"], cwd=repo2.path, state_root=state, home=home, binary=af)
+    res_h = harness.run_af_env(["status", "--all", "--board"], cwd=home, state_root=state, home=home, binary=af)
+
+    assert res_a.returncode == 0
+    assert res_b.returncode == 0
+    assert res_h.returncode == 0
+
+    json_a = json.loads(res_a.stdout)
+    json_b = json.loads(res_b.stdout)
+    json_h = json.loads(res_h.stdout)
+
+    json_a.pop("self", None)
+    json_b.pop("self", None)
+    json_h.pop("self", None)
+
+    bytes_a = json.dumps(json_a, sort_keys=True)
+    bytes_b = json.dumps(json_b, sort_keys=True)
+    bytes_h = json.dumps(json_h, sort_keys=True)
+
+    assert bytes_a == bytes_b == bytes_h
+
+
+def test_project_flag_same_bytes_from_other_dir(tmp_path: Path):
+    af = harness.seam_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+
+    repo_dir = tmp_path / "repo"
+    repo = harness.new_repo(repo_dir, binary=af, state_root=state, home=home)
+    pid = _repo_id(repo.common)
+    harness.run_af_env(["project", "add"], cwd=repo.path, state_root=state, home=home, binary=af)
+
+    clock_file = tmp_path / "clock"
+    clock_file.write_text("1000\n", encoding="utf-8")
+    seed_file = tmp_path / "seed"
+    seed_file.write_text("constant_seed_for_k12_test\n", encoding="utf-8")
+
+    det_env = {
+        "AF_TEST_IDENTITY": "path",
+        "AF_TEST_ID_SEED": str(seed_file),
+        "AF_TEST_CLOCK": str(clock_file),
+    }
+
+    req_id = "0192f3a4-5b6c-7000-8000-000000000001"
+    res_start1 = harness.run_af_env(
+        ["start", "--request-id", req_id, "--origin", "card:s1", "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+        env=det_env,
+    )
+    assert res_start1.returncode == 0, res_start1.stderr
+    res_abort1 = harness.run_af_env(
+        ["abort", "--request", req_id],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+        env=det_env,
+    )
+    assert res_abort1.returncode == 0, res_abort1.stderr
+
+    control_bytes_1 = (repo.common / "agent-flow" / "control.jsonl").read_bytes()
+
+    repo2_dir = tmp_path / "repo2"
+    repo2 = harness.new_repo(repo2_dir, binary=af, state_root=state, home=home)
+    pid2 = _repo_id(repo2.common)
+    harness.run_af_env(["project", "add"], cwd=repo2.path, state_root=state, home=home, binary=af)
+
+    clock_file.write_text("1000\n", encoding="utf-8")
+    seed_file.write_text("constant_seed_for_k12_test\n", encoding="utf-8")
+
+    res_start2 = harness.run_af_env(
+        ["--project", pid2, "start", "--request-id", req_id, "--origin", "card:s1", "--composition", "core-stage1"],
+        cwd=home,
+        state_root=state,
+        home=home,
+        binary=af,
+        env=det_env,
+    )
+    assert res_start2.returncode == 0, res_start2.stderr
+    res_abort2 = harness.run_af_env(
+        ["--project", pid2, "abort", "--request", req_id],
+        cwd=home,
+        state_root=state,
+        home=home,
+        binary=af,
+        env=det_env,
+    )
+    assert res_abort2.returncode == 0, res_abort2.stderr
+
+    control_bytes_2 = (repo2.common / "agent-flow" / "control.jsonl").read_bytes()
+    assert control_bytes_1 == control_bytes_2
+
+
+def test_reconcile_all_covers_registered(tmp_path: Path):
+    af = harness.seam_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+
+    repo1 = harness.new_repo(tmp_path / "repo1", binary=af, state_root=state, home=home)
+    repo2 = harness.new_repo(tmp_path / "repo2", binary=af, state_root=state, home=home)
+    harness.run_af_env(["project", "add"], cwd=repo1.path, state_root=state, home=home, binary=af)
+    harness.run_af_env(["project", "add"], cwd=repo2.path, state_root=state, home=home, binary=af)
+
+    req1 = _req_id()
+    req2 = _req_id()
+    harness.start_run(repo1, request_id=req1, origin="card:c1", composition="core-stage1", binary=af, state_root=state, home=home)
+    harness.start_run(repo2, request_id=req2, origin="card:c2", composition="core-stage1", binary=af, state_root=state, home=home)
+
+    harness.run_af_env(["abort", "--request", req1], cwd=repo1.path, state_root=state, home=home, binary=af, env={"AF_TEST_DISABLE": "guard,sup_watch,timer,sweep"})
+    harness.run_af_env(["abort", "--request", req2], cwd=repo2.path, state_root=state, home=home, binary=af, env={"AF_TEST_DISABLE": "guard,sup_watch,timer,sweep"})
+
+    res_rec = harness.run_af_env(["reconcile", "--all"], cwd=home, state_root=state, home=home, binary=af)
+    assert res_rec.returncode == 0, res_rec.stderr
+
+    res_doc = harness.run_af_env(["doctor", "--all"], cwd=home, state_root=state, home=home, binary=af)
+    assert res_doc.returncode == 0, res_doc.stderr
+    doc = json.loads(res_doc.stdout)
+    for p in doc.get("projects", []):
+        assert p.get("pending_cleanup", []) == []
+
+
+def test_state_root_pin(tmp_path: Path):
+    af = harness.seam_af_bin()
+    s1 = tmp_path / "state1"
+    s2 = tmp_path / "state2"
+    home = tmp_path / "home"
+
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=s1, home=home)
+    harness.run_af_env(["project", "add"], cwd=repo.path, state_root=s1, home=home, binary=af)
+
+    res_start_s2 = harness.run_af_env(
+        ["start", "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=s2,
+        home=home,
+        binary=af,
+    )
+    assert res_start_s2.returncode == 78, res_start_s2.stdout + res_start_s2.stderr
+    assert "state_root_mismatch" in res_start_s2.stderr
+
+    res_cont_s2 = harness.run_af_env(
+        ["continue"],
+        cwd=repo.path,
+        state_root=s2,
+        home=home,
+        binary=af,
+    )
+    assert res_cont_s2.returncode == 78, res_cont_s2.stdout + res_cont_s2.stderr
+    assert "state_root_mismatch" in res_cont_s2.stderr
+
+    res_abort_s2 = harness.run_af_env(
+        ["abort"],
+        cwd=repo.path,
+        state_root=s2,
+        home=home,
+        binary=af,
+    )
+    assert res_abort_s2.returncode in (0, 2), res_abort_s2.stderr
+    assert "state_root_mismatch" not in res_abort_s2.stderr
+
+    res_status_s2 = harness.run_af_env(
+        ["status", "--board"],
+        cwd=repo.path,
+        state_root=s2,
+        home=home,
+        binary=af,
+    )
+    assert res_status_s2.returncode == 0, res_status_s2.stderr
+    board_s2 = json.loads(res_status_s2.stdout)
+    assert board_s2["project"]["state_root"] == str(s1.resolve())
+
+    res_disabled = harness.run_af_env(
+        ["start", "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=s2,
+        home=home,
+        binary=af,
+        env={"AF_TEST_DISABLE": "state_root_pin"},
+    )
+    assert res_disabled.returncode != 78 or "state_root_mismatch" not in res_disabled.stderr
+
+
+def test_state_root_verb(tmp_path: Path):
+    af = harness.default_af_bin()
+    s1 = tmp_path / "explicit_state"
+    s1.mkdir(parents=True, exist_ok=True)
+    home = tmp_path / "home"
+
+    res_env = harness.run_af_env(
+        ["state-root"],
+        cwd=tmp_path,
+        state_root=s1,
+        home=home,
+        binary=af,
+    )
+    assert res_env.returncode == 0, res_env.stderr
+    out_env = json.loads(res_env.stdout)
+    assert out_env["source"] == "env"
+    assert out_env["resolved"] == str(s1.resolve())
+
+    xdg_state = tmp_path / "xdg_state"
+    xdg_state.mkdir(parents=True, exist_ok=True)
+    res_xdg = harness.run_af_env(
+        ["state-root"],
+        cwd=tmp_path,
+        env={"AGENT_FLOW_STATE_ROOT": None, "XDG_STATE_HOME": str(xdg_state)},
+        home=home,
+        binary=af,
+    )
+    assert res_xdg.returncode == 0, res_xdg.stderr
+    out_xdg = json.loads(res_xdg.stdout)
+    assert out_xdg["source"] == "xdg"
+    assert out_xdg["resolved"] == str((xdg_state / "agent-flow").resolve())
+
+    res_home = harness.run_af_env(
+        ["state-root"],
+        cwd=tmp_path,
+        env={"AGENT_FLOW_STATE_ROOT": None, "XDG_STATE_HOME": None},
+        home=home,
+        binary=af,
+    )
+    assert res_home.returncode == 0, res_home.stderr
+    out_home = json.loads(res_home.stdout)
+    assert out_home["source"] == "home"
+    assert out_home["resolved"] == str((home / ".local/state/agent-flow").resolve())
+
+
+def test_cards_latest_request_wins(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+
+    req1 = _req_id()
+    req2 = _req_id()
+
+    harness.run_af_env(
+        ["start", "--request-id", req1, "--origin", "card:demo", "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    harness.run_af_env(
+        ["abort", "--request", req1],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+
+    harness.run_af_env(
+        ["start", "--request-id", req2, "--origin", "card:demo", "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+
+    res_board = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=af)
+    assert res_board.returncode == 0, res_board.stderr
+    cards = json.loads(res_board.stdout)["cards"]
+    demo_cards = [c for c in cards if c.get("origin") == "card:demo"]
+    assert len(demo_cards) == 1
+    assert demo_cards[0]["request_id"] == req2
+
+
+def test_watch_all_emits_for_each_repo(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+
+    repo1 = harness.new_repo(tmp_path / "repo1", binary=af, state_root=state, home=home)
+    repo2 = harness.new_repo(tmp_path / "repo2", binary=af, state_root=state, home=home)
+    id1 = _repo_id(repo1.common)
+    id2 = _repo_id(repo2.common)
+
+    harness.run_af_env(["project", "add"], cwd=repo1.path, state_root=state, home=home, binary=af)
+    harness.run_af_env(["project", "add"], cwd=repo2.path, state_root=state, home=home, binary=af)
+
+    proc = harness.popen_af_env(
+        ["status", "--all", "--watch", "--events", "--timeout", "10"],
+        cwd=home,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+
+    try:
+        harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home)
+        harness.start_run(repo2, composition="core-stage1", binary=af, state_root=state, home=home)
+
+        repo3 = harness.new_repo(tmp_path / "repo3", binary=af, state_root=state, home=home)
+        id3 = _repo_id(repo3.common)
+        harness.run_af_env(["project", "add"], cwd=repo3.path, state_root=state, home=home, binary=af)
+
+        lines: list[str] = []
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], 0.5)
+            if ready:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                lines.append(line.strip())
+            if any(id1 in l for l in lines) and any(id2 in l for l in lines):
+                break
+
+        assert any(id1 in l for l in lines), f"missing project {id1} in watch lines: {lines}"
+        assert any(id2 in l for l in lines), f"missing project {id2} in watch lines: {lines}"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_start_args_roundtrip(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+
+    req_id = _req_id()
+    orig = "card:roundtrip"
+    res1 = harness.run_af_env(
+        ["start", "--request-id", req_id, "--origin", orig, "--composition", "core-stage1", "--reason", "initial"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res1.returncode == 0, res1.stderr
+
+    res_board = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=af)
+    assert res_board.returncode == 0
+    requests = json.loads(res_board.stdout)["requests"]
+    matching_req = next(r for r in requests if r["request_id"] == req_id)
+    saved_args = matching_req["start_args"]
+    assert "--composition" in saved_args
+    assert "--reason" in saved_args
+
+    res2 = harness.run_af_env(
+        ["start", "--request-id", req_id, "--origin", orig, *saved_args],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert json.loads(res1.stdout)["run"] == json.loads(res2.stdout)["run"]
+
+
+def test_start_args_too_large(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+
+    huge_reason = "x" * 70000
+    res = harness.run_af_env(
+        ["start", "--request-id", _req_id(), "--composition", "core-stage1", "--reason", huge_reason],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res.returncode == 2, res.stdout
+
+
+def test_refused_request_is_tombstoned(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+
+    req_id = _req_id()
+    orig = "card:refused"
+    res = harness.run_af_env(
+        ["start", "--request-id", req_id, "--origin", orig, "--flow", "nonexistent_flow@999", "--reason", "test"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res.returncode == 2, res.stdout
+
+    res_board = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=af)
+    assert res_board.returncode == 0
+    board = json.loads(res_board.stdout)
+    matching_req = next(r for r in board["requests"] if r["request_id"] == req_id)
+    assert matching_req["state"] == "cancelled"
+    assert matching_req["refused"] is not None
+
+    matching_card = next(c for c in board["cards"] if c["request_id"] == req_id)
+    assert matching_card["card_state"] == "CANCELLED"
+
+    res_retry = harness.run_af_env(
+        ["start", "--request-id", req_id, "--origin", orig, "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_retry.returncode == 2, res_retry.stdout
+    assert "start_cancelled" in res_retry.stderr
+
+
+def test_host_claim_changes_card_host(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+
+    orig = "card:hostclaim"
+    harness.run_af_env(
+        ["start", "--request-id", _req_id(), "--origin", orig, "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+
+    res_claim = harness.run_af_env(
+        ["host", "claim", "--origin", orig, "--host", "desktop-worker-1"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_claim.returncode == 0, res_claim.stderr
+
+    res_board = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=af)
+    assert res_board.returncode == 0
+    cards = json.loads(res_board.stdout)["cards"]
+    card = next(c for c in cards if c["origin"] == orig)
+    assert card["host"] == "desktop-worker-1"
+
+
+def test_no_host_means_no_auto_attach(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+
+    orig = "card:nohost"
+    harness.run_af_env(
+        ["start", "--request-id", _req_id(), "--origin", orig, "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+
+    res_board = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=af)
+    assert res_board.returncode == 0
+    cards = json.loads(res_board.stdout)["cards"]
+    card = next(c for c in cards if c["origin"] == orig)
+    assert card["host"] is None
+
+
+def test_path_env_pinned_to_run(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+
+    p1 = str((tmp_path / "toolchain-p1").resolve())
+    p2 = str((tmp_path / "toolchain-p2").resolve())
+
+    res_res1 = harness.run_af_env(
+        ["tools", "resolve", "--af", str(af)],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+        env={"PATH": p1},
+    )
+    assert res_res1.returncode in (0, 2), res_res1.stderr
+
+    req1 = _req_id()
+    r1 = harness.start_run(repo, request_id=req1, composition="core-stage1", binary=af, state_root=state, home=home)
+    assert r1.run_id is not None
+
+    run1_scope = repo.common / "agent-flow" / "runs" / r1.run_id / "scope.json"
+    assert run1_scope.is_file()
+    assert json.loads(run1_scope.read_text(encoding="utf-8"))["path_env"] == p1
+
+    res_res2 = harness.run_af_env(
+        ["tools", "resolve", "--af", str(af)],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+        env={"PATH": p2},
+    )
+    assert res_res2.returncode in (0, 2), res_res2.stderr
+
+    req2 = _req_id()
+    r2 = harness.start_run(repo, request_id=req2, composition="core-stage1", binary=af, state_root=state, home=home)
+    assert r2.run_id is not None
+
+    run2_scope = repo.common / "agent-flow" / "runs" / r2.run_id / "scope.json"
+    assert run2_scope.is_file()
+    assert json.loads(run2_scope.read_text(encoding="utf-8"))["path_env"] == p2

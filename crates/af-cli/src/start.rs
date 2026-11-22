@@ -80,6 +80,7 @@ pub struct Options {
     origin: Option<String>,
     title: Option<String>,
     provider: Option<String>,
+    host: Option<String>,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -115,6 +116,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--origin" if o.origin.is_none() => o.origin = Some(value(arg)?),
             "--title" if o.title.is_none() => o.title = Some(value(arg)?),
             "--provider" if o.provider.is_none() => o.provider = Some(value(arg)?),
+            "--host" if o.host.is_none() => o.host = Some(value(arg)?),
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
@@ -4599,6 +4601,15 @@ fn seam_fault(point: &str) -> R<()> {
 /// Step 0 (CONTRACTS.md §3.4): validate ALL text, request, route, model, spec, and policy
 /// arguments BEFORE sweep and BEFORE touching `control.jsonl` (#83 #10, #85 #3, Design Change #62).
 fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
+    if let Err((msg, code)) = crate::registry::check_state_root_pin(&ctx.common, "start") {
+        return Err(Refusal {
+            rc: code,
+            code: "state_root_mismatch",
+            message: msg,
+            extra: Map::new(),
+        });
+    }
+    let _ = crate::registry::auto_register(&ctx.common);
     if let Some(req_id) = opts.request_id.take() {
         let Some(canon) = crate::control::canonicalize_uuid(&req_id) else {
             return Err(refuse(
@@ -4810,7 +4821,12 @@ enum PreparedRequest {
 }
 
 /// Steps 1-5 and 5a (CONTRACTS.md §3.4, §4.6).
-fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<PreparedRequest> {
+fn prepare_request(
+    opts: &mut Options,
+    ctx: &Ctx,
+    caller_in_scope: bool,
+    start_args: &[String],
+) -> R<PreparedRequest> {
     let state = state_root()?;
     if let Some(why) = unsafe_dir(&state) {
         return Err(refuse("state_root", why));
@@ -4967,6 +4983,12 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
             }
             if let Some(provider) = &opts.provider {
                 payload["provider"] = json!(provider);
+            }
+            if let Some(host) = &opts.host {
+                payload["host"] = json!(host);
+            }
+            if !start_args.is_empty() {
+                payload["start_args"] = json!(start_args);
             }
             if let Some(sr) = &template_scope_root {
                 payload["scope_root"] = json!(sr);
@@ -5507,6 +5529,26 @@ fn write_journaled(
 }
 
 pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
+    let mut start_args = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--request-id" || a == "--origin" || a == "--host" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--request-id=") || a.starts_with("--origin=") || a.starts_with("--host=") {
+            i += 1;
+            continue;
+        }
+        start_args.push(a.clone());
+        i += 1;
+    }
+    let total_bytes: usize = start_args.iter().map(|s| s.len()).sum();
+    if total_bytes > 65536 {
+        return Err(("start_args: arguments exceed 64 KiB cap".to_string(), 2));
+    }
+
     let has_k7_flag = args.iter().any(|a| {
         a == "--request-id"
             || a.starts_with("--request-id=")
@@ -5523,9 +5565,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
     let outcome = (|| -> R<(String, u8)> {
         let ctx = context(&opts)?;
-        // Step 0: validate ALL args (and canonicalize request_id) before sweep and control.jsonl.
         validate_step0(&mut opts, &ctx)?;
-        // Capture caller scope ONCE before joining our own `start-<request_id>` (#113 #5, #114 #7, #125 B2).
         let state = state_root()?;
         if let Some(why) = unsafe_dir(&state) {
             return Err(refuse("state_root", why));
@@ -5537,7 +5577,6 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 message: format!("scope check failed: {e}"),
                 extra: Map::new(),
             })?;
-        // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
         crate::reconcile::sweep_repo_until_with_request(
             &ctx.leader,
             &ctx.common,
@@ -5545,37 +5584,37 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             opts.request_id.as_deref(),
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
-        // Steps 1-5 & 5a: request registration, origin conflict check, start scope.
-        let (pre_run, scope_root) = match prepare_request(&mut opts, &ctx, caller_in_scope)? {
+        let (pre_run, scope_root) = match prepare_request(&mut opts, &ctx, caller_in_scope, &start_args)? {
             PreparedRequest::AlreadyCommitted(run_id) => {
                 return existing_run_report(&ctx, &run_id);
             }
             PreparedRequest::Proceed { run_id, scope_root } => (run_id, scope_root),
         };
-        let create_policy = if caller_in_scope {
-            crate::control::HolderKillPolicy::Never
-        } else {
-            crate::control::HolderKillPolicy::AfterOwnerAge
-        };
-        let acquire_create_lock = || {
-            crate::control::TimedLock::acquire(
-                &journal::lock_path(&ctx.common),
-                "start",
-                std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
-                create_policy,
-            )
-            .map_err(|e| match e {
-                crate::control::LockError::Busy(m) => Refusal {
-                    rc: 3,
-                    code: "busy",
-                    message: m,
-                    extra: Map::new(),
-                },
-                crate::control::LockError::Io(ioe) => {
-                    fail("io", format!("worktree-create.lock: {ioe}"))
-                }
-            })
-        };
+        let post_step5 = (|| -> R<(String, u8)> {
+            let create_policy = if caller_in_scope {
+                crate::control::HolderKillPolicy::Never
+            } else {
+                crate::control::HolderKillPolicy::AfterOwnerAge
+            };
+            let acquire_create_lock = || {
+                crate::control::TimedLock::acquire(
+                    &journal::lock_path(&ctx.common),
+                    "start",
+                    std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+                    create_policy,
+                )
+                .map_err(|e| match e {
+                    crate::control::LockError::Busy(m) => Refusal {
+                        rc: 3,
+                        code: "busy",
+                        message: m,
+                        extra: Map::new(),
+                    },
+                    crate::control::LockError::Io(ioe) => {
+                        fail("io", format!("worktree-create.lock: {ioe}"))
+                    }
+                })
+            };
 
         // Pre-plan fast check for retried requests: avoid planning if already committed/cancelled,
         // and clean any leftover journal from a dead starter before planning. Do NOT hold
@@ -5838,6 +5877,35 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
         let mut out = crate::line(&report);
         out.push_str(&project::v1_lines(&status));
         Ok((out, crate::exit_code(&decision)))
+    })();
+    let res = post_step5;
+    if let Err(ref refusal) = res
+        && let Some(ref req_id) = opts.request_id
+        && let Some(ref rid) = pre_run
+        && refusal.rc == 2
+        && refusal.code != "at_capacity"
+        && refusal.code != "on_hold"
+        && refusal.code != "busy"
+        && let Ok(ctl_lock) = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(&ctx.common),
+            "start-refusal-tombstone",
+            std::time::Duration::from_secs(5),
+            crate::control::HolderKillPolicy::Never,
+        )
+    {
+        let _ = crate::control::append_under_lock(
+            &ctx.common,
+            &ctl_lock,
+            "start.cancelled",
+            json!({
+                "request_id": req_id,
+                "run": rid,
+                "cause": format!("refused:{}", refusal.code),
+                "by": ctx.principal.kind(),
+            }),
+        );
+    }
+    res
     })();
     match outcome {
         Ok(out) => Ok(out),

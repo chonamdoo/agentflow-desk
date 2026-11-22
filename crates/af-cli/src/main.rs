@@ -59,6 +59,7 @@ mod project;
 mod publish;
 mod reconcile;
 mod recorder;
+mod registry;
 mod render_cmd;
 mod review;
 mod review_excerpt;
@@ -142,7 +143,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 43] = [
+const KNOWN: [&str; 45] = [
     "abort",
     "boundary",
     "cancel",
@@ -164,6 +165,7 @@ const KNOWN: [&str; 43] = [
     "next",
     "plan",
     "policy",
+    "project",
     "render",
     "replay",
     "review",
@@ -175,6 +177,7 @@ const KNOWN: [&str; 43] = [
     "spec",
     "stack",
     "start",
+    "state-root",
     "status",
     "supervise",
     "uninstall",
@@ -191,7 +194,7 @@ const KNOWN: [&str; 43] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 12] = [
+const SELF_HANDLED: [&str; 14] = [
     "--version",
     "install",
     "uninstall",
@@ -204,6 +207,8 @@ const SELF_HANDLED: [&str; 12] = [
     "abort",
     "reconcile",
     "tools",
+    "project",
+    "state-root",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -267,6 +272,14 @@ enum Command {
     Recorder(recorder::Recorder),
     Gc(bool),
     Doctor(bool),
+    DoctorAll,
+    ProjectAdd {
+        path: Option<String>,
+        rebind: bool,
+    },
+    ProjectRemove(String),
+    ProjectList,
+    StateRoot,
     #[cfg(feature = "test-seams")]
     DoctorSeamSelftest,
 }
@@ -409,8 +422,26 @@ fn parse(args: &[String]) -> Option<Command> {
         ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
         ["doctor"] => Some(Command::Doctor(false)),
         ["doctor", "--refresh"] => Some(Command::Doctor(true)),
+        ["doctor", "--all"] => Some(Command::DoctorAll),
         #[cfg(feature = "test-seams")]
         ["doctor", "--seam-selftest"] => Some(Command::DoctorSeamSelftest),
+        ["project", "add", rest @ ..] => {
+            let mut rebind = false;
+            let mut path = None;
+            for arg in rest {
+                if *arg == "--rebind" {
+                    rebind = true;
+                } else if path.is_none() {
+                    path = Some((*arg).to_owned());
+                } else {
+                    return None;
+                }
+            }
+            Some(Command::ProjectAdd { path, rebind })
+        }
+        ["project", "remove", target] => Some(Command::ProjectRemove((*target).to_owned())),
+        ["project", "list"] => Some(Command::ProjectList),
+        ["state-root"] => Some(Command::StateRoot),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
         ["skill", ..] => Some(Command::Skill(args[1..].to_vec())),
         _ => None,
@@ -911,6 +942,25 @@ fn run(command: &Command) -> Outcome {
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
         Command::Doctor(refresh) => doctor::run(*refresh),
+        Command::DoctorAll => doctor::doctor_all(),
+        Command::ProjectAdd { path, rebind } => {
+            registry::project_add(path.as_deref(), *rebind)
+        }
+        Command::ProjectRemove(target) => registry::project_remove(target),
+        Command::ProjectList => registry::project_list(),
+        Command::StateRoot => {
+            let env = af_install::state_root::Env::from_process();
+            match af_install::state_root::state_root_and_source(&env) {
+                Ok((sr, source)) => {
+                    let out = json!({
+                        "resolved": sr.display().to_string(),
+                        "source": source,
+                    });
+                    Ok((line(&out), 0))
+                }
+                Err(e) => Err((format!("state-root: {e}"), 1)),
+            }
+        }
         #[cfg(feature = "test-seams")]
         Command::DoctorSeamSelftest => seams::selftest(),
         Command::RoutingTable => routing::table_bytes()
@@ -937,13 +987,72 @@ fn write_all(stdout: &str, stderr: &str, code: u8) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let raw: Vec<OsString> = std::env::args_os().collect();
-    let argv0 = raw.first().cloned().unwrap_or_else(|| OsString::from("af"));
-    let args: Vec<String> = raw
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    let argv0 = raw_args.first().cloned().unwrap_or_else(|| OsString::from("af"));
+    let raw_words: Vec<String> = raw_args
         .iter()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+
+    let mut project_target = None;
+    let mut args = Vec::new();
+    let mut raw = Vec::new();
+    raw.push(argv0.clone());
+    let mut i = 0;
+    while i < raw_words.len() {
+        if raw_words[i] == "--" {
+            while i < raw_words.len() {
+                args.push(raw_words[i].clone());
+                raw.push(raw_args[i + 1].clone());
+                i += 1;
+            }
+            break;
+        }
+        if raw_words[i] == "--project" {
+            if i + 1 < raw_words.len() {
+                project_target = Some(raw_words[i + 1].clone());
+                i += 2;
+                continue;
+            } else {
+                return write_all("", "af: missing argument for --project\n", 2);
+            }
+        } else if let Some(stripped) = raw_words[i].strip_prefix("--project=") {
+            project_target = Some(stripped.to_owned());
+            i += 1;
+            continue;
+        }
+        args.push(raw_words[i].clone());
+        raw.push(raw_args[i + 1].clone());
+        i += 1;
+    }
+
+    if let Some(ref target_str) = project_target {
+        let target = match registry::resolve_project_target(target_str) {
+            Ok(p) => p,
+            Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
+        };
+        if let Err(e) = std::env::set_current_dir(&target) {
+            return write_all(
+                "",
+                &format!("af: cannot change directory to {}: {e}\n", target.display()),
+                2,
+            );
+        }
+    }
+
+    let verb = args.first().map(String::as_str).unwrap_or("");
+    if verb != "project"
+        && verb != "state-root"
+        && verb != "install"
+        && verb != "uninstall"
+        && !is_help_request(&args)
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(common) = af_git::common_dir(&cwd)
+        && let Err((msg, code)) = registry::check_state_root_pin(&common, verb)
+    {
+        return write_all("", &format!("af: {msg}\n"), code);
+    }
     // A managed checkout is mutable worker data, including its private Git.
     // Refuse before self-handled mutations and before either relay shortcut.
     // This external, read-only lookup never trusts task-local kit metadata.

@@ -980,6 +980,36 @@ fn source_checks(layout: &Layout, record: &KitRecord, refresh: bool, out: &mut V
     }
 }
 
+pub fn doctor_all() -> Outcome {
+    let env = af_install::state_root::Env::from_process();
+    let sr = af_install::state_root::state_root(&env)
+        .map_err(|e| (format!("state root: {e}"), 78))?;
+    let projects = crate::registry::active_projects(&sr)?;
+
+    let mut projects_json = Vec::new();
+    for proj in projects.values() {
+        let mut pending = Vec::new();
+        if let Ok(common) = af_git::common_dir(&proj.path) {
+            let leader = af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+            let items = crate::board::pending_run_cleanups_ro(&leader, &common);
+            for item in items {
+                if let Some(run) = item.get("run").and_then(Value::as_str) {
+                    pending.push(run.to_owned());
+                }
+            }
+        }
+        projects_json.push(json!({
+            "id": proj.id,
+            "path": proj.path.display().to_string(),
+            "pending_cleanup": pending,
+        }));
+    }
+    let body = json!({
+        "projects": projects_json,
+    });
+    Ok((crate::line(&body), 0))
+}
+
 pub fn run(refresh: bool) -> Outcome {
     let cwd = crate::cwd()?;
     let common = af_git::common_dir(&cwd)
