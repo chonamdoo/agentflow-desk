@@ -11,7 +11,7 @@ import {
   type RunnerWelcome,
   type ServerToRunnerMessage,
 } from "@codeden/contracts";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type WebSocket, WebSocketServer } from "ws";
 import { openDatabase } from "../src/db/client";
 import { EventStore } from "../src/events/store";
@@ -114,11 +114,10 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
   }
 
   it("timely pongs keep runner responsive and healthy", async () => {
-    const { client, database } = setupClient({ pingIntervalMs: 40, pongTimeoutMs: 20 });
+    const { client, database } = setupClient({ pingIntervalMs: 100, pongTimeoutMs: 60 });
     try {
       await client.start();
-      await new Promise((r) => setTimeout(r, 120));
-      expect(pingsReceived.length).toBeGreaterThanOrEqual(2);
+      await vi.waitUntil(() => pingsReceived.length >= 2, { timeout: 2_000, interval: 20 });
       expect(client.isUnresponsive()).toBe(false);
       expect(client.status.lastError).toBeNull();
     } finally {
@@ -130,24 +129,22 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
   it("missed pongs surface degraded state and subsequent pongs restore health", async () => {
     const changes: boolean[] = [];
     const { client, database } = setupClient({
-      pingIntervalMs: 40,
-      pongTimeoutMs: 20,
+      pingIntervalMs: 100,
+      pongTimeoutMs: 60,
       onResponsivenessChange: (val) => changes.push(val),
     });
     try {
       await client.start();
-      await new Promise((r) => setTimeout(r, 60));
+      await vi.waitUntil(() => pingsReceived.length >= 1, { timeout: 2_000, interval: 20 });
       expect(client.isUnresponsive()).toBe(false);
 
       autoPong = false;
-      await new Promise((r) => setTimeout(r, 90));
-      expect(client.isUnresponsive()).toBe(true);
+      await vi.waitUntil(() => client.isUnresponsive() === true, { timeout: 2_000, interval: 20 });
       expect(client.status.lastError).toBe("Runner is unresponsive to heartbeat");
       expect(changes).toEqual([true]);
 
       autoPong = true;
-      await new Promise((r) => setTimeout(r, 90));
-      expect(client.isUnresponsive()).toBe(false);
+      await vi.waitUntil(() => client.isUnresponsive() === false, { timeout: 2_000, interval: 20 });
       expect(client.status.lastError).toBeNull();
       expect(changes).toEqual([true, false]);
     } finally {
@@ -156,26 +153,30 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
     }
   });
 
-  it("disconnect clears unresponsive state and timers", async () => {
+  it("disconnect clears unresponsive state and timers and rejects in-flight requests", async () => {
     const changes: boolean[] = [];
     const { client, database } = setupClient({
-      pingIntervalMs: 30,
-      pongTimeoutMs: 15,
+      pingIntervalMs: 100,
+      pongTimeoutMs: 60,
       onResponsivenessChange: (val) => changes.push(val),
     });
     try {
       await client.start();
       autoPong = false;
-      await new Promise((r) => setTimeout(r, 60));
-      expect(client.isUnresponsive()).toBe(true);
+      await vi.waitUntil(() => client.isUnresponsive() === true, { timeout: 2_000, interval: 20 });
       expect(changes).toEqual([true]);
 
       const pingsBefore = pingsReceived.length;
+      const inFlight = client.request({ name: "runner.shutdown" }, 5_000).catch((err) => err);
       server.close();
       activeSocket?.terminate();
-      await new Promise((r) => setTimeout(r, 60));
-      expect(client.isUnresponsive()).toBe(false);
+      await vi.waitUntil(() => client.isUnresponsive() === false, { timeout: 2_000, interval: 20 });
+      expect(client.status.state).toBe("disconnected");
+      expect(client.status.lastError).not.toBe("Runner is unresponsive to heartbeat");
       expect(changes).toEqual([true, false]);
+      const err = await inFlight;
+      expect(err).toBeInstanceOf(Error);
+      await new Promise((r) => setTimeout(r, 150));
       expect(pingsReceived.length).toBe(pingsBefore);
     } finally {
       await client.stop();
@@ -183,21 +184,28 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
     }
   });
 
-  it("stop while ping in flight clears timers without late responsiveness callback", async () => {
+  it("stop while ping in flight clears timers without late responsiveness callback and rejects in-flight requests", async () => {
     const changes: boolean[] = [];
     const { client, database } = setupClient({
-      pingIntervalMs: 30,
-      pongTimeoutMs: 20,
+      pingIntervalMs: 100,
+      pongTimeoutMs: 60,
       onResponsivenessChange: (val) => changes.push(val),
     });
     try {
       await client.start();
       autoPong = false;
-      await new Promise((r) => setTimeout(r, 35));
+      await vi.waitUntil(() => pingsReceived.length >= 1, { timeout: 2_000, interval: 20 });
       const pingsBefore = pingsReceived.length;
+      expect(pingsBefore).toBeGreaterThanOrEqual(1);
+      expect(client.isUnresponsive()).toBe(false);
+      const inFlight = client.request({ name: "runner.shutdown" }, 5_000).catch((err) => err);
       await client.stop();
       expect(client.isUnresponsive()).toBe(false);
-      await new Promise((r) => setTimeout(r, 60));
+      expect(client.status.state).toBe("disconnected");
+      expect(client.status.lastError).not.toBe("Runner is unresponsive to heartbeat");
+      const err = await inFlight;
+      expect(err).toBeInstanceOf(Error);
+      await new Promise((r) => setTimeout(r, 150));
       expect(client.isUnresponsive()).toBe(false);
       expect(changes.includes(true)).toBe(false);
       expect(pingsReceived.length).toBe(pingsBefore);

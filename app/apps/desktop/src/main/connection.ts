@@ -18,6 +18,7 @@ export interface ConnectOptions {
   args: LaunchArgs;
   /** `dist/server.js`. */
   serverEntry: string;
+  onServerCreated?: (server: ServerProcess) => void;
   onUpdateCommand: (id: string, command: DesktopUpdateCommand) => void;
   onUnexpectedExit: (code: number | null) => void;
   log: (message: string) => void;
@@ -53,6 +54,7 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
       onUnexpectedExit: opts.onUnexpectedExit,
       log,
     });
+    opts.onServerCreated?.(server);
     try {
       const ready: ServerReady = await server.start();
       const started = readToken(args.home);

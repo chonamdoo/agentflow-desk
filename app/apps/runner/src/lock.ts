@@ -37,10 +37,11 @@ const START_SLACK_MS = 2_000;
 
 function passesHome(line: string, home: string): boolean {
   if (!home) return false;
+  if (!/(?:runner(?:\.js)?|main\.ts|codeden-runner)\b/i.test(line)) return false;
   for (let at = line.indexOf(home); at !== -1; at = line.indexOf(home, at + 1)) {
-    const before = line[at - 1] ?? " ";
+    const before = line.slice(0, at);
     const after = line[at + home.length] ?? " ";
-    if (/[\s"'=]/.test(before) && /[\s"']/.test(after)) return true;
+    if (/[\s"']/.test(after) && /(?:--home(?:=|\s+)["']?$)/.test(before)) return true;
   }
   return false;
 }
@@ -73,7 +74,12 @@ export async function assertSingleInstance(
     ) {
       log(`runner pid ${lock.pid} holds the lock but does not answer; stopping it`);
       await killTree(lock.pid, 5_000);
-      await waitForExit(lock.pid, 5_000);
+      const exited = await waitForExit(lock.pid, 5_000);
+      if (!exited) {
+        throw new Error(
+          `Failed to stop previous runner (pid ${lock.pid}); refusing to start duplicate runner`,
+        );
+      }
     }
   }
   activeLocks.add(lockFile);

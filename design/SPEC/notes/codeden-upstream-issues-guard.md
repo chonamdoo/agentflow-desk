@@ -285,10 +285,10 @@
     - 만약 `p.cwd`가 **상대 경로**이거나, **워크트리 외부 경로**(예: `/etc`, `$CODEDEN_HOME`, `~/.codex`)이거나, 워크트리 내부 심볼릭 링크를 통해 외부로 이어질 경우, `cd` 없는 상대 파일 인자(`.env`, `foo.txt`, `.`)가 워크트리 내부로 오인되거나 `p.cwd` 자체가 차단되지 않을 위험이 있다.
 
 - **예방 가드 체크리스트 (`M1 C14`, `M2 K27 / C17`)**:
-  - [ ] **`commandExecution` + `permissions` 양쪽 모두 `dir` 적용**: `packages/providers/src/codex/approvals.ts`의 `item/commandExecution/requestApproval`(`commandRisk`) **및** `item/permissions/requestApproval`(`permissionsRisk`) 모두에 검증된 `dir`을 전달하되, `ac.risk.cwd`(세션 워크트리 루트)는 절대 변경하지 않는다.
-  - [ ] **`p.cwd` 정규화·절대경로·경계 검증 (`hook.ts:24` 정합)**: `p.cwd`가 있을 때 (1) 절대 경로인지(`path.isAbsolute` / `path.win32.isAbsolute`) 확인하고(상대 경로면 `ac.risk.cwd` 기준으로만 해석), (2) `p.cwd`가 워크트리/허용 루트(`isInWorkspace(p.cwd, ac.risk)` 및 `realpath` 대조) 밖이거나 `$CODEDEN_HOME`·자격 증명 경로 아래면 `dir` 신뢰로 통과시키지 않고 `outside_worktree` / `codeden` 승인을 요구한다.
-  - [ ] **상대 탈출(`..`) 및 심볼릭 링크 방어**: `<worktree>/frontend`에서 `../../outside`처럼 워크트리를 벗어나는 상대 경로와 `$CODEDEN_HOME`/자격 증명 파일로 향하는 경로는 `dir` 적용 후에도 반드시 `risky: true`(`asksAtEveryLevel` 포함)로 판정한다.
-  - [ ] **기존 `commandActions` 병행 평가 유지**: `approvals.ts:41-44`의 `[p.command ?? "", ...(p.commandActions ?? []).map((a) => a.command)]` 전수 `mostSevere` 평가를 유지한다.
+  - [x] **`commandExecution` + `permissions` 양쪽 모두 `dir` 적용**: `packages/providers/src/codex/approvals.ts`의 `item/commandExecution/requestApproval`(`commandRisk`) **및** `item/permissions/requestApproval`(`permissionsRisk`) 모두에 검증된 `dir`을 전달하되, `ac.risk.cwd`(세션 워크트리 루트)는 절대 변경하지 않는다.
+  - [x] **`p.cwd` 정규화·절대경로·경계 검증 (`hook.ts:24` 정합)**: `p.cwd`가 있을 때 (1) 절대 경로인지(`path.isAbsolute` / `path.win32.isAbsolute`) 확인하고(상대 경로면 `ac.risk.cwd` 기준으로만 해석), (2) `p.cwd`가 워크트리/허용 루트(`isInWorkspace(p.cwd, ac.risk)` 및 `realpath` 대조) 밖이거나 `$CODEDEN_HOME`·자격 증명 경로 아래면 `dir` 신뢰로 통과시키지 않고 `outside_worktree` / `codeden` 승인을 요구한다.
+  - [x] **상대 탈출(`..`) 및 심볼릭 링크 방어**: `<worktree>/frontend`에서 `../../outside`처럼 워크트리를 벗어나는 상대 경로와 `$CODEDEN_HOME`/자격 증명 파일로 향하는 경로는 `dir` 적용 후에도 반드시 `risky: true`(`asksAtEveryLevel` 포함)로 판정한다.
+  - [x] **기존 `commandActions` 병행 평가 유지**: `approvals.ts:41-44`의 `[p.command ?? "", ...(p.commandActions ?? []).map((a) => a.command)]` 전수 `mostSevere` 평가를 유지한다.
 
 - **필수 회귀 시험 (`M1 C14`, `packages/providers/test/codex-approvals.test.ts` 신규 또는 확장)**:
   1. `codex commandExecution resolves relative path against request cwd inside worktree`: `session cwd = <home>/worktrees/s1`, `p.cwd = <home>/worktrees/s1/frontend`, 명령 `echo ok > ../.trioharness-direct/proof.log`를 `auto`·`full`에서 실행 시 `codeden: false`이고 정책 승인(`decision: "accept"`)됨을 단언한다.
@@ -316,8 +316,8 @@
 ### 2.10 PR `#576` & PR `#578` — macOS 내장 터미널 로그인 셸(`-l`) 및 `runner-link` 타임아웃 수정 (`M1 C1 / C6`, `M4 K18`, `M5 C24`)
 
 - **PR `#576` (`ef08d7b842560baf509bb434e02de958079f8307`) 확인 및 `C6` 정합 (Track D 반영 완료)** `[PR diff 확인]`, `[원본 코드 확인(gh api @ 9115511)]`:
-  - `packages/providers/src/util/shell-command.ts`에 `defaultShellArgs(shell, platform)`을 추가해 macOS(`darwin`)에서 기본 셸(`zsh/bash/sh/ksh/dash/fish/tcsh/csh`)이 인자 없이 열릴 때 `["-l"]`을 넘긴다(`apps/runner/src/pty/terminal-host.ts:112`). Linux/Windows 및 사용자 지정 인자(`cmd.args` 또는 `cmd.shell`)는 변경 없음.
-  - **보강/가드**: `M1 C6`는 `apps/runner/src/pty/terminal-host.ts`에 **"af run 워크트리(`int-<run>`)를 `cwd`로 여는 PTY 요청을 409로 거절"** 하는 가드를 넣는다(`terminal-host.ts:105-118` 부근). `#576` 병합 시 줄 번호가 4줄 밀리므로 반드시 **`int-<run>` 거절 검사가 `defaultShellArgs` + `ptyModule.spawn` 앞에 위치**하도록 유지한다. 셸 설정 파일(`~/.zprofile` 등)은 수정하지 않으므로 `M5 C24` 규칙(`first run does not edit shell rc`)과 충돌하지 않는다.
+  - `packages/providers/src/util/shell-command.ts`에 `defaultShellArgs(shell, platform)`을 추가해 macOS(`darwin`)에서 기본 셸(`zsh/bash/sh/ksh/dash/fish/tcsh/csh`)이 인자 없이 열릴 때 `["-l"]`을 넘긴다(`apps/runner/src/pty/terminal-host.ts:121`). Linux/Windows 및 사용자 지정 인자(`cmd.args` 또는 `cmd.shell`)는 변경 없음.
+  - **보강/가드**: `M1 C6`는 `apps/runner/src/pty/terminal-host.ts`에 **"af run 워크트리(`int-<run>`)를 `cwd`로 여는 PTY 요청을 409로 거절"** 하는 가드를 넣는다(`terminal-host.ts:114-119` 부근). `#576` 병합 시 줄 번호가 4줄 밀리므로 반드시 **`int-<run>` 거절 검사가 `defaultShellArgs` + `ptyModule.spawn` 앞에 위치**하도록 유지한다. 셸 설정 파일(`~/.zprofile` 등)은 수정하지 않으므로 `M5 C24` 규칙(`first run does not edit shell rc`)과 충돌하지 않는다.
 - **PR `#578` (`b46192e5fed24ed0131fef8a78fc8f5e962d17f5`) 확인** `[PR diff 확인]`:
   - `apps/runner/test/runner-link.test.ts:150`의 stall 테스트 서버가 upgrade 요청을 읽지 않아 macOS에서 소켓 버퍼가 비워지지 않고 `close`가 안 떠 40초 타임아웃이 나던 문제를 `socket.resume()` 한 줄로 해결했다. 단언(upgrade 무응답 중 abort 시 링크가 소켓을 끊음)은 약화되지 않으므로 **`M1 C1`에서 채택**해 macOS 로컬 `pnpm test` 신뢰성을 확보한다(`IMPLEMENTER-GUIDE.md §3.3` 준수).
 
@@ -408,7 +408,7 @@
   - 무응답 시 `setUnresponsive(true)`를 호출하여 `status.lastError`에 `"Runner is unresponsive to heartbeat"` 표기 및 `onResponsivenessChange` 콜백으로 UI에 성능 저하(degraded) 상태 즉시 노출.
   - pong 재수신 시 자동으로 `setUnresponsive(false)` 복구.
   - 리소스 누수 방지: 모든 interval/timeout 타이머에 `.unref?.()` 호출, `stop()`, `onClosed()`, `connect()` 실패, `reject` 처리 시 `stopHeartbeat()`로 모든 타이머 즉시 해제.
-  - `apps/server/test/runner-heartbeat.test.ts` 전수 통과 (3 passed in 427ms).
+  - `apps/server/test/runner-heartbeat.test.ts` 전수 통과 (4 passed in 1.19s).
 - **M4/M5 후속 점검 체크리스트**:
   - [ ] `apps/runner/src/connection.ts` 및 `journal.ts`에서 이벤트 루프 지연(event-loop lag), 저널 append/replay 시간 및 대기 큐 바이트 계측 추가 검토.
   - [ ] 대용량 스트림 델타 배치 및 deep-link 응답 상한선 적용 검토.

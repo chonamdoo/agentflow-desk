@@ -268,6 +268,13 @@ export class RunnerClient {
     await transport?.close("server stopping");
     await this.attempt;
     this.failPending("client stopped");
+    if (this.current.state !== "incompatible") {
+      const lastError =
+        this.current.lastError === "Runner is unresponsive to heartbeat"
+          ? null
+          : this.current.lastError;
+      this.setStatus({ ...this.current, state: "disconnected", lastError });
+    }
   }
 
   /** Ask the runner process to exit, then disconnect. */
@@ -439,7 +446,11 @@ export class RunnerClient {
     }
     this.failPending("connection closed");
     if (this.current.state !== "incompatible") {
-      this.setStatus({ ...this.current, state: "disconnected" });
+      const lastError =
+        this.current.lastError === "Runner is unresponsive to heartbeat"
+          ? null
+          : this.current.lastError;
+      this.setStatus({ ...this.current, state: "disconnected", lastError });
     }
     if (!this.stopped && wasConnected) void this.connectLoop();
   }

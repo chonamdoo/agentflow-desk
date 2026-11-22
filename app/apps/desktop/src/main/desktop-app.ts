@@ -17,6 +17,7 @@ import { armQuitWatchdog, forceExit } from "./exit";
 import { registerBridge } from "./ipc";
 import { appMenuTemplate } from "./menu";
 import { homeFiles } from "./server-plan";
+import type { ServerProcess } from "./server-process";
 import {
   applyLaunchAtLogin,
   fileLogger,
@@ -54,6 +55,7 @@ export class DesktopApp {
   private browser!: NativeBrowserFeature;
   private monitor: ActivityMonitor | undefined;
   private conn: Connection | undefined;
+  private startingServer: ServerProcess | null = null;
   private status: ServerStatus = { connected: false, activity: null, settings: null };
   private pendingPath: string | null = null;
   private loaded = false;
@@ -139,10 +141,14 @@ export class DesktopApp {
       this.conn = await connect({
         args: this.args,
         serverEntry: join(this.dist, "server.js"),
+        onServerCreated: (server) => {
+          this.startingServer = server;
+        },
         onUpdateCommand: (id, command) => void this.onServerCommand(id, command),
         onUnexpectedExit: (code) => void this.onServerExit(code),
         log: this.log,
       });
+      this.startingServer = null;
     } catch (error) {
       this.log(`app: no server: ${String(error)}`);
       await dialog.showMessageBox({
@@ -230,7 +236,8 @@ export class DesktopApp {
           await this.updates.installOnQuit();
           return;
         }
-        await this.conn?.server?.stop({ stopRunner: false });
+        await (this.conn?.server ?? this.startingServer)?.stop({ stopRunner: false });
+        this.startingServer = null;
         this.tray?.destroy();
       } catch (error) {
         // A failed step must not leave the app unable to quit.

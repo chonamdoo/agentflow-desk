@@ -67,6 +67,24 @@ describe("ServerProcess.start", () => {
       }
     },
   );
+
+  it.skipIf(process.platform !== "darwin")(
+    "skips reading the login shell PATH when CODEDEN_LOGIN_SHELL is 0",
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), "codeden-shell-path-off-"));
+      const server = stuckServer([], home);
+      vi.stubEnv("CODEDEN_LOGIN_SHELL", "0");
+      vi.stubEnv("SHELL", "/bin/zsh");
+      vi.stubEnv("STUCK_SERVER_MODE", "record-path");
+      try {
+        await server.start();
+        const path = readFileSync(join(home, "server-path"), "utf8");
+        expect(path).toBe(process.env.PATH);
+      } finally {
+        await server.stop({ stopRunner: false });
+      }
+    },
+  );
 });
 
 describe("ServerProcess.stop", () => {
@@ -95,6 +113,15 @@ describe("ServerProcess.stop", () => {
       expect(log).toContain("server: still running; killing it");
     },
   );
+
+  it("aborts cleanly when stop is called before start finishes", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-server-abort-"));
+    const server = stuckServer([], home);
+    const startPromise = server.start();
+    await server.stop({ stopRunner: false });
+    await expect(startPromise).rejects.toThrow("Server start cancelled");
+    expect(server.pid).toBeUndefined();
+  });
 });
 
 describe("the server log", () => {

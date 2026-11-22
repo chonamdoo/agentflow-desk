@@ -50,9 +50,13 @@ function writeLockFile(lock: RunnerLock): void {
 }
 
 function idleProcess(args: string[]): ChildProcess {
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", ...args], {
-    stdio: "ignore",
-  });
+  const child = spawn(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000)", "runner.js", "--", ...args],
+    {
+      stdio: "ignore",
+    },
+  );
   children.push(child);
   return child;
 }
@@ -82,6 +86,34 @@ describe("isLockOwner (#588)", () => {
     expect(isLockOwner(sibling, lock, "/home/me/.codeden")).toBe(false);
     const quoted = row({ commandLine: 'node runner.js --home "C:\\Users\\Me Too\\.codeden"' });
     expect(isLockOwner(quoted, lock, "C:\\Users\\Me Too\\.codeden")).toBe(true);
+    expect(
+      isLockOwner(
+        row({ commandLine: "node runner.js --home=/home/me/.codeden" }),
+        lock,
+        "/home/me/.codeden",
+      ),
+    ).toBe(true);
+    expect(
+      isLockOwner(
+        row({ commandLine: "node server.js --home /home/me/.codeden" }),
+        lock,
+        "/home/me/.codeden",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({ commandLine: "node runner.js /home/me/.codeden" }),
+        lock,
+        "/home/me/.codeden",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({ commandLine: "node runner.js --dir /home/me/.codeden" }),
+        lock,
+        "/home/me/.codeden",
+      ),
+    ).toBe(false);
     expect(isLockOwner(row({ commandLine: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ startedAt: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ pid: 43 }), lock, "/home/me/.codeden")).toBe(false);

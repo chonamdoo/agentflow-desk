@@ -26,6 +26,7 @@ import {
 
 async function macLoginPath(): Promise<string | undefined> {
   if (process.platform !== "darwin") return undefined;
+  if (process.env.CODEDEN_LOGIN_SHELL === "0") return undefined;
 
   return new Promise((resolve) => {
     const shell = process.env.SHELL || "/bin/zsh";
