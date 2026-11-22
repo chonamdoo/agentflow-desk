@@ -336,22 +336,121 @@ export async function killTreeAndOrphans(
     }
     return;
   }
-  const rows = await ops.table().catch(() => [] as ProcessEntry[]);
-  const descendants = treeIn(rows, pid, { checkStarts: false });
-  await ops.killTree(pid, graceMs);
-  await Promise.all(descendants.map((child) => ops.killTree(child, graceMs)));
-  ops.killGroup(pid);
+  const beforeRows = await ops.table().catch(() => null);
+  const from = life.startedAt - CLOCK_SLACK_MS;
+  if (!beforeRows) {
+    if (life.endedAt === undefined && ops.isAlive(pid)) {
+      await ops.killTree(
+        pid,
+        graceMs,
+        (rootAlive, startedAt) => !rootAlive || (startedAt !== null && startedAt >= from),
+      );
+    }
+    return;
+  }
+  const beforeStarts = new Map(beforeRows.map((row) => [row.pid, row.startedAt]));
+  const rootRow = beforeRows.find((row) => row.pid === pid);
+  const rootIsOurs =
+    life.endedAt === undefined &&
+    rootRow !== undefined &&
+    rootRow.startedAt !== null &&
+    rootRow.startedAt >= from;
+  const rootIsGroupLeader = rootIsOurs && rootRow.pgid === pid;
+  const rootSession = rootIsGroupLeader ? (rootRow.sessionId ?? null) : null;
+  const reusedLeader = rootRow !== undefined && !rootIsOurs && rootRow.pgid === pid;
+  const descendants = rootIsOurs
+    ? treeIn(beforeRows, pid, {
+        checkStarts: true,
+        root: { startedAt: rootRow.startedAt as number, endedAt: Infinity },
+        slackMs: 0,
+      })
+    : [];
+  const originalGroupMembers = new Set<number>();
+  if (!reusedLeader) {
+    if (rootIsGroupLeader) {
+      for (const row of beforeRows) {
+        if (
+          row.pgid === pid &&
+          (row.sessionId ?? null) === rootSession &&
+          row.startedAt !== null &&
+          row.startedAt >= (rootRow.startedAt as number)
+        ) {
+          originalGroupMembers.add(row.pid);
+        }
+      }
+    } else if (!rootIsOurs) {
+      const orphanUntil = life.endedAt ?? ops.now();
+      for (const row of beforeRows) {
+        if (
+          row.pid !== pid &&
+          row.pgid === pid &&
+          row.startedAt !== null &&
+          row.startedAt >= from &&
+          row.startedAt <= orphanUntil
+        ) {
+          originalGroupMembers.add(row.pid);
+        }
+      }
+    }
+  }
+  const memberTargets = new Set<number>(descendants);
+  for (const memberPid of originalGroupMembers) {
+    if (memberPid === pid) continue;
+    memberTargets.add(memberPid);
+    for (const child of treeIn(beforeRows, memberPid, { checkStarts: true, slackMs: 0 })) {
+      memberTargets.add(child);
+    }
+  }
+  memberTargets.delete(pid);
+  if (rootIsOurs) {
+    await ops.killTree(
+      pid,
+      graceMs,
+      (rootAlive, startedAt) => !rootAlive || startedAt === rootRow.startedAt,
+    );
+  }
+  await Promise.all(
+    [...memberTargets].map((memberPid) => {
+      const memberStart = beforeStarts.get(memberPid) ?? null;
+      return ops.killTree(
+        memberPid,
+        graceMs,
+        (alive, startedAt) => !alive || (memberStart !== null && startedAt === memberStart),
+      );
+    }),
+  );
+  if (!rootIsGroupLeader) return;
+  const afterRows = await ops.table().catch(() => null);
+  if (!afterRows) return;
+  const afterStarts = new Map(afterRows.map((row) => [row.pid, row.startedAt]));
+  const currentRoot = afterRows.find((row) => row.pid === pid);
+  const currentGroup = afterRows.filter((row) => row.pgid === pid);
+  if (currentGroup.length === 0) return;
+  const sameGroup = currentRoot
+    ? currentRoot.pgid === pid &&
+      currentRoot.startedAt === rootRow.startedAt &&
+      (currentRoot.sessionId ?? null) === rootSession
+    : rootSession !== null &&
+      currentGroup.every((row) => (row.sessionId ?? null) === rootSession) &&
+      currentGroup.some(
+        (row) => originalGroupMembers.has(row.pid) && sameStart(row.pid, beforeStarts, afterStarts),
+      );
+  if (sameGroup) ops.killGroup(pid);
 }
 
 /** What `killTreeAndOrphans` does to processes; tests pass fakes. */
 export interface TreeOps {
   platform: NodeJS.Platform;
   /** The system's process table. */
-  table: () => Promise<ProcessEntry[]>;
+  table: () => Promise<PosixProcessEntry[]>;
   isAlive: (pid: number) => boolean;
   now: () => number;
   /** POSIX: `killTree`. */
-  killTree: (pid: number, graceMs: number) => Promise<void>;
+  killTree: (
+    pid: number,
+    graceMs: number,
+    verify?: (rootAlive: boolean, startedAt: number | null) => boolean,
+  ) => Promise<void>;
   /** End this one process (Windows). */
   killProcess: (pid: number) => void;
   /** `SIGKILL` the process group led by `pid`, if it still exists. */
@@ -360,10 +459,10 @@ export interface TreeOps {
 
 const systemTreeOps: TreeOps = {
   platform: process.platform,
-  table: () => processRows(),
+  table: () => (isWindows ? processRows() : posixProcessIdentities()),
   isAlive,
   now: () => Date.now(),
-  killTree: (pid, graceMs) => killTree(pid, graceMs),
+  killTree: (pid, graceMs, verify) => killTree(pid, graceMs, verify),
   killProcess,
   killGroup: (pid) => {
     try {

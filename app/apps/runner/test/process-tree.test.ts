@@ -342,3 +342,105 @@ describe("killTree on POSIX", () => {
     expect(signaled.filter((entry) => entry.signal === "SIGKILL")).toEqual([]);
   });
 });
+
+describe("killTreeAndOrphans on POSIX", () => {
+  it.each([
+    [
+      "new leader still alive",
+      [
+        { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 24_000 },
+        { pid: 500, ppid: 100, pgid: 100, sessionId: "100", startedAt: 25_000 },
+      ],
+    ],
+    [
+      "new leader already exited",
+      [{ pid: 500, ppid: 1, pgid: 100, sessionId: "100", startedAt: 25_000 }],
+    ],
+  ])(
+    "never calls kill(-100, SIGKILL) when leader 100 exited and a new group reused PGID 100 (%s)",
+    async (_label, tableRows) => {
+      const signaled: Array<[number, NodeJS.Signals]> = [];
+      const treeKilled: number[] = [];
+      const ops: TreeOps = {
+        platform: "linux",
+        table: async () => tableRows,
+        isAlive: (pid) => tableRows.some((row) => row.pid === pid),
+        now: () => 26_000,
+        killTree: async (pid) => {
+          treeKilled.push(pid);
+        },
+        killProcess: () => {},
+        killGroup: (pgid) => {
+          signaled.push([-pgid, "SIGKILL"]);
+        },
+      };
+      await killTreeAndOrphans(100, { startedAt: 10_000, endedAt: 20_000 }, { ops });
+      expect(signaled).not.toContainEqual([-100, "SIGKILL"]);
+      expect(signaled).toEqual([]);
+      expect(treeKilled).toEqual([]);
+    },
+  );
+
+  it("kills verified orphans individually without calling killGroup when leader 100 already exited", async () => {
+    const signaled: Array<[number, NodeJS.Signals]> = [];
+    const verifiedKills: Array<{ pid: number; rejectLater: boolean; acceptMatch: boolean }> = [];
+    const tableRows: PosixProcessEntry[] = [
+      { pid: 300, ppid: 1, pgid: 100, sessionId: "100", startedAt: 12_000 },
+      { pid: 301, ppid: 300, pgid: 100, sessionId: "100", startedAt: 22_000 },
+      { pid: 400, ppid: 1, pgid: 100, sessionId: "100", startedAt: 25_000 },
+    ];
+    const ops: TreeOps = {
+      platform: "darwin",
+      table: async () => tableRows,
+      isAlive: (pid) => pid === 300 || pid === 301 || pid === 400,
+      now: () => 26_000,
+      killTree: async (pid, _graceMs, verify) => {
+        const expectedStart = tableRows.find((r) => r.pid === pid)?.startedAt ?? null;
+        verifiedKills.push({
+          pid,
+          rejectLater: verify ? verify(true, (expectedStart ?? 0) + 5_000) : true,
+          acceptMatch: verify ? verify(true, expectedStart) : false,
+        });
+      },
+      killProcess: () => {},
+      killGroup: (pgid) => {
+        signaled.push([-pgid, "SIGKILL"]);
+      },
+    };
+    await killTreeAndOrphans(100, { startedAt: 10_000, endedAt: 20_000 }, { ops });
+    expect(signaled).not.toContainEqual([-100, "SIGKILL"]);
+    expect(verifiedKills).toEqual([
+      { pid: 300, rejectLater: false, acceptMatch: true },
+      { pid: 301, rejectLater: false, acceptMatch: true },
+    ]);
+  });
+
+  it("does not call killGroup when PGID 100 is taken over by a new group between table reads", async () => {
+    const signaled: Array<[number, NodeJS.Signals]> = [];
+    const beforeRows: PosixProcessEntry[] = [
+      { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 10_000 },
+      { pid: 300, ppid: 100, pgid: 100, sessionId: "100", startedAt: 12_000 },
+    ];
+    const afterRows: PosixProcessEntry[] = [
+      { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 25_000 },
+      { pid: 500, ppid: 100, pgid: 100, sessionId: "100", startedAt: 25_500 },
+    ];
+    let reads = 0;
+    const ops: TreeOps = {
+      platform: "linux",
+      table: async () => {
+        reads += 1;
+        return reads === 1 ? beforeRows : afterRows;
+      },
+      isAlive: () => true,
+      now: () => 26_000,
+      killTree: async () => {},
+      killProcess: () => {},
+      killGroup: (pgid) => {
+        signaled.push([-pgid, "SIGKILL"]);
+      },
+    };
+    await killTreeAndOrphans(100, { startedAt: 10_000 }, { ops });
+    expect(signaled).toEqual([]);
+  });
+});

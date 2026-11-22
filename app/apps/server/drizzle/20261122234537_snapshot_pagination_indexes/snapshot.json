@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "976ea706-5017-477c-921d-099603b04154",
+  "id": "03acc68d-e6ce-4426-a7d0-4bef6f292fef",
   "prevIds": [
     "da1cd9b3-8c17-4163-a553-8cea4638cc7f"
   ],
@@ -3485,6 +3485,28 @@
       "entityType": "indexes"
     },
     {
+      "table": "items",
+      "name": "items_thread_kind",
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "thread_id",
+          "isExpression": false
+        },
+        {
+          "value": "kind",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
       "table": "mcp_tokens",
       "name": "mcp_tokens_hash",
       "columns": [
@@ -3582,6 +3604,24 @@
         },
         {
           "value": "work_key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "threads",
+      "name": "threads_parent_item",
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "parent_item_id",
           "isExpression": false
         }
       ],

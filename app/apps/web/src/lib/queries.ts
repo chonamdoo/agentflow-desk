@@ -203,12 +203,19 @@ function touchesFocused(page: NonNullable<SessionSnapshot["focused"]>, msg: Tran
   const turns = new Set(page.turns.map((turn) => turn.id));
   const children = new Set(page.threads.filter((t) => t.parentThreadId).map((thread) => thread.id));
   const items = new Set(page.items.map((entry) => entry.item.id));
+  const cardThreads = new Set(
+    page.items.flatMap((entry) =>
+      entry.item.kind === "subagent" ? [entry.item.childThreadId] : [],
+    ),
+  );
   return (
     msg.turns.some((turn) => turns.has(turn.id) || children.has(turn.threadId)) ||
     msg.items.some((item) => turns.has(item.turnId) || children.has(item.threadId)) ||
     msg.threads.some(
       (thread) =>
-        children.has(thread.id) || (thread.parentItemId && items.has(thread.parentItemId)),
+        children.has(thread.id) ||
+        cardThreads.has(thread.id) ||
+        (thread.parentItemId && items.has(thread.parentItemId)),
     )
   );
 }

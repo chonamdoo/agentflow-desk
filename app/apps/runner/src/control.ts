@@ -56,6 +56,29 @@ export function requestShutdown(lock: RunnerLock, timeoutMs = 5_000): Promise<bo
   });
 }
 
+async function waitForGracefulExit(
+  lockFile: string,
+  lock: RunnerLock,
+  timeoutMs: number,
+  healthPollMs = 1_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  const pollMs = Math.max(50, healthPollMs);
+  let nextProbeAt = Date.now() + pollMs;
+  while (Date.now() < deadline) {
+    if (!isAlive(lock.pid)) return true;
+    if (Date.now() >= nextProbeAt && isCurrentLock(lockFile, lock)) {
+      const probeTimeout = Math.min(10_000, Math.max(100, deadline - Date.now()));
+      const health = await probeRunner(lock, probeTimeout);
+      if (!isAlive(lock.pid)) return true;
+      if (health !== "shuttingDown" && isCurrentLock(lockFile, lock)) return false;
+      nextProbeAt = Date.now() + pollMs;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return !isAlive(lock.pid);
+}
+
 /**
  * Stop the runner for a home (`codeden stop`): graceful shutdown request first, then a
  * process-tree kill if it is still alive. Returns the stopped pid, or undefined when no
@@ -71,7 +94,7 @@ export async function stopRunner(
   if (!isCurrentLock(lockFile, lock)) return undefined;
   if (
     ((await requestShutdown(lock)) || (await probeRunner(lock)) === "shuttingDown") &&
-    (await waitForExit(lock.pid, timeoutMs))
+    (await waitForGracefulExit(lockFile, lock, timeoutMs))
   )
     return lock.pid;
   if (!isAlive(lock.pid) || !isCurrentLock(lockFile, lock)) return undefined;

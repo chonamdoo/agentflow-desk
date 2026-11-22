@@ -4,6 +4,10 @@ import { join } from "node:path";
 import { agentEventToNewEvent, type NewEvent, SessionSnapshot } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type RunningServer, startServer } from "../src";
+import { openDatabase } from "../src/db/client";
+import { EventStore } from "../src/events/store";
+import { ArtifactService } from "../src/services/artifacts";
+import { sessionSnapshot } from "../src/services/sessions/snapshot";
 import { sampleSessionEvent } from "./helpers";
 import { removeTree } from "./support/remove-tree";
 
@@ -221,6 +225,163 @@ describe("session snapshot by root turns", () => {
     expect(parse((await snapshot("?turns=3&item=nope")).body).focused).toBeUndefined();
   });
 
+  it("resolves focused turns for older card-linked child items when ThreadInfo omits parentItemId", async () => {
+    const mem = openDatabase(":memory:");
+    try {
+      const memStore = new EventStore(mem.db);
+      const memArtifacts = new ArtifactService(mem.db, memStore, home);
+      const deps = { db: mem.db, store: memStore, artifacts: memArtifacts };
+      const [created, rootThread] = sampleSessionEvent();
+      const emit = (e: Parameters<typeof agentEventToNewEvent>[1]) => agentEventToNewEvent("s1", e);
+      const emitAll = (events: NewEvent[]) => {
+        memStore.append(events);
+        server.store.append(events);
+      };
+      emitAll([created as NewEvent, rootThread as NewEvent]);
+      emitAll([
+        emit({ type: "turn.started", threadId: "t1", turnId: "u1" }),
+        emit({
+          type: "thread.started",
+          thread: { id: "c1", parentThreadId: "t1", agentType: "reviewer" },
+        }),
+        emit({
+          type: "item.completed",
+          threadId: "t1",
+          turnId: "u1",
+          item: {
+            id: "card-1",
+            kind: "subagent",
+            status: "completed",
+            childThreadId: "c1",
+            agentType: "reviewer",
+          },
+        }),
+        emit({ type: "turn.started", threadId: "c1", turnId: "c1-turn" }),
+        emit({
+          type: "item.completed",
+          threadId: "c1",
+          turnId: "c1-turn",
+          item: {
+            id: "c1-msg",
+            kind: "assistant_message",
+            status: "completed",
+            text: "Card-linked child message",
+          },
+        }),
+        emit({
+          type: "thread.started",
+          thread: { id: "c2", parentThreadId: "c1", agentType: "explorer" },
+        }),
+        emit({
+          type: "item.completed",
+          threadId: "c1",
+          turnId: "c1-turn",
+          item: {
+            id: "card-2",
+            kind: "subagent",
+            status: "completed",
+            childThreadId: "c2",
+            agentType: "explorer",
+          },
+        }),
+        emit({ type: "turn.started", threadId: "c2", turnId: "c2-turn" }),
+        emit({
+          type: "item.completed",
+          threadId: "c2",
+          turnId: "c2-turn",
+          item: {
+            id: "c2-msg",
+            kind: "assistant_message",
+            status: "completed",
+            text: "Nested card-linked child message",
+          },
+        }),
+        emit({ type: "turn.completed", threadId: "c2", turnId: "c2-turn" }),
+        emit({ type: "turn.completed", threadId: "c1", turnId: "c1-turn" }),
+        emit({ type: "turn.completed", threadId: "t1", turnId: "u1" }),
+      ]);
+      for (const n of [2, 3, 4]) {
+        const turnId = `u${n}`;
+        emitAll([
+          emit({ type: "turn.started", threadId: "t1", turnId }),
+          emit({
+            type: "item.completed",
+            threadId: "t1",
+            turnId,
+            item: {
+              id: `out-${n}`,
+              kind: "assistant_message",
+              status: "completed",
+              text: `Reply ${n}`,
+            },
+          }),
+          emit({ type: "turn.completed", threadId: "t1", turnId }),
+        ]);
+      }
+
+      const directChild = SessionSnapshot.parse(
+        sessionSnapshot(deps, "s1", { turns: 2, countEarlier: false, item: "c1-msg" }),
+      );
+      expect(directChild.focused?.turns.map((t) => t.id).sort()).toEqual([
+        "c1-turn",
+        "c2-turn",
+        "u1",
+      ]);
+      expect(directChild.focused?.threads.map((t) => t.id).sort()).toEqual(["c1", "c2", "t1"]);
+      expect(directChild.focused?.items.map((entry) => entry.item.id)).toContain("c1-msg");
+
+      const nestedChild = SessionSnapshot.parse(
+        sessionSnapshot(deps, "s1", { turns: 2, countEarlier: false, item: "c2-msg" }),
+      );
+      expect(nestedChild.focused?.turns.map((t) => t.id).sort()).toEqual([
+        "c1-turn",
+        "c2-turn",
+        "u1",
+      ]);
+      expect(nestedChild.focused?.threads.map((t) => t.id).sort()).toEqual(["c1", "c2", "t1"]);
+      expect(nestedChild.focused?.items.map((entry) => entry.item.id)).toContain("c2-msg");
+
+      const httpSnap = parse((await snapshot("?turns=2&countEarlier=false&item=c2-msg")).body);
+      expect(httpSnap.focused?.turns.map((t) => t.id).sort()).toEqual(["c1-turn", "c2-turn", "u1"]);
+      expect(httpSnap.focused?.items.map((entry) => entry.item.id)).toContain("c2-msg");
+    } finally {
+      mem.close();
+    }
+  });
+
+  it("seeks tied-timestamp pages with bounded index range and no count(*) when countEarlier=false", async () => {
+    seedSession();
+    const total = 2_000;
+    const insertTurn = server.database.client.prepare(
+      "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?, ?, ?, ?, ?)",
+    );
+    server.database.client.exec("BEGIN");
+    try {
+      for (let i = 1; i <= total; i++) {
+        insertTurn.run("s1", `u${i}`, "t1", "completed", "2026-11-21T12:00:00.000Z");
+      }
+      server.database.client.exec("COMMIT");
+    } catch (error) {
+      server.database.client.exec("ROLLBACK");
+      throw error;
+    }
+
+    const prepare = vi.spyOn(server.database.client, "prepare");
+    try {
+      const page = parse((await snapshot("?turns=20&countEarlier=false&before=u30")).body);
+      expect(page.turns.map((t) => t.id)).toEqual(
+        Array.from({ length: 20 }, (_, i) => `u${i + 10}`),
+      );
+      expect(page.hasMoreTurns).toBe(true);
+      expect(page.earlierTurns).toBe(0);
+      expect(prepare.mock.calls.some(([sql]) => /count\(\*\).*from "turns"/i.test(sql))).toBe(
+        false,
+      );
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
   it("rejects a query it can't answer", async () => {
     seedSession();
     rootTurn(0);
@@ -247,24 +408,63 @@ describe("session snapshot by root turns", () => {
     expect(latestPlan.some((d) => d.includes("turns_thread_started"))).toBe(true);
     expect(latestPlan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
 
-    const beforePlan = explain(
-      "SELECT * FROM turns WHERE session_id = ? AND thread_id = ? AND (started_at, rowid) < (?, ?) ORDER BY started_at DESC, rowid DESC LIMIT 20",
+    const sameTimeBeforePlan = explain(
+      "SELECT * FROM turns WHERE session_id = ? AND thread_id = ? AND started_at = ? AND rowid < ? ORDER BY rowid DESC LIMIT 20",
       "s1",
       "t1",
       "2026-11-21T12:00:00.000Z",
       10,
     );
-    expect(beforePlan.some((d) => d.includes("turns_thread_started"))).toBe(true);
-    expect(beforePlan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
+    expect(
+      sameTimeBeforePlan.some((d) =>
+        d.includes(
+          "turns_thread_started (session_id=? AND thread_id=? AND started_at=? AND rowid<?)",
+        ),
+      ),
+    ).toBe(true);
+    expect(sameTimeBeforePlan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
 
-    const countPlan = explain(
-      "SELECT count(*) FROM turns WHERE session_id = ? AND thread_id = ? AND (started_at, rowid) < (?, ?)",
+    const earlierBeforePlan = explain(
+      "SELECT * FROM turns WHERE session_id = ? AND thread_id = ? AND started_at < ? ORDER BY started_at DESC, rowid DESC LIMIT 20",
+      "s1",
+      "t1",
+      "2026-11-21T12:00:00.000Z",
+    );
+    expect(
+      earlierBeforePlan.some((d) =>
+        d.includes("turns_thread_started (session_id=? AND thread_id=? AND started_at<?)"),
+      ),
+    ).toBe(true);
+    expect(earlierBeforePlan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
+
+    const countSameTimePlan = explain(
+      "SELECT count(*) FROM turns WHERE session_id = ? AND thread_id = ? AND started_at = ? AND rowid < ?",
       "s1",
       "t1",
       "2026-11-21T12:00:00.000Z",
       10,
     );
-    expect(countPlan.some((d) => d.includes("COVERING INDEX turns_thread_started"))).toBe(true);
+    expect(
+      countSameTimePlan.some((d) =>
+        d.includes(
+          "COVERING INDEX turns_thread_started (session_id=? AND thread_id=? AND started_at=? AND rowid<?)",
+        ),
+      ),
+    ).toBe(true);
+
+    const countOlderPlan = explain(
+      "SELECT count(*) FROM turns WHERE session_id = ? AND thread_id = ? AND started_at < ?",
+      "s1",
+      "t1",
+      "2026-11-21T12:00:00.000Z",
+    );
+    expect(
+      countOlderPlan.some((d) =>
+        d.includes(
+          "COVERING INDEX turns_thread_started (session_id=? AND thread_id=? AND started_at<?)",
+        ),
+      ),
+    ).toBe(true);
 
     const itemsPlan = explain(
       "SELECT * FROM items WHERE session_id = ? AND thread_id = ? AND turn_id IN (?, ?)",
@@ -274,5 +474,30 @@ describe("session snapshot by root turns", () => {
       "u2",
     );
     expect(itemsPlan.some((d) => d.includes("items_turn"))).toBe(true);
+
+    const threadsParentItemPlan = explain(
+      "SELECT * FROM threads WHERE session_id = ? AND parent_item_id IN (?, ?)",
+      "s1",
+      "i1",
+      "i2",
+    );
+    expect(
+      threadsParentItemPlan.some((d) =>
+        d.includes("threads_parent_item (session_id=? AND parent_item_id=?)"),
+      ),
+    ).toBe(true);
+
+    const subagentCardPlan = explain(
+      "SELECT thread_id, turn_id FROM items WHERE session_id = ? AND thread_id = ? AND kind = ? AND json_extract(data, '$.childThreadId') = ? LIMIT 1",
+      "s1",
+      "t1",
+      "subagent",
+      "c1",
+    );
+    expect(
+      subagentCardPlan.some((d) =>
+        d.includes("items_thread_kind (session_id=? AND thread_id=? AND kind=?)"),
+      ),
+    ).toBe(true);
   });
 });

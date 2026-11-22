@@ -423,8 +423,9 @@ describe("stopping a stdio server", () => {
 
   it("kills descendants listed before the tree, then the process group on POSIX", async () => {
     const rows = [
-      { pid: 11, ppid: 10, startedAt: 2_000 },
-      { pid: 12, ppid: 11, startedAt: 2_100 },
+      { pid: 10, ppid: 1, pgid: 10, sessionId: "10", startedAt: 1_600 },
+      { pid: 11, ppid: 10, pgid: 10, sessionId: "10", startedAt: 2_000 },
+      { pid: 12, ppid: 11, pgid: 10, sessionId: "10", startedAt: 2_100 },
     ];
     const run = async (platform: NodeJS.Platform, table: () => Promise<typeof rows>) => {
       const calls: string[] = [];
@@ -456,6 +457,7 @@ describe("stopping a stdio server", () => {
       "kill 10",
       "kill 11",
       "kill 12",
+      "list",
       "group 10",
     ]);
     // Windows has no process groups: the process is ended first, then each one found by
@@ -465,7 +467,6 @@ describe("stopping a stdio server", () => {
     expect(await run("darwin", () => Promise.reject(new Error("ps failed")))).toEqual([
       "list",
       "kill 10",
-      "group 10",
     ]);
   });
 });

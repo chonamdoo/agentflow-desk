@@ -75,6 +75,7 @@ export interface StartRunnerOptions {
   deltaBatching?: DeltaBatcherOptions;
   lockCheckMs?: number;
   closeGraceMs?: number;
+  killAllGraceMs?: number;
   journalPersistMs?: number;
   log?: (message: string) => void;
 }
@@ -93,6 +94,7 @@ const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 const DEFAULT_DRAIN_TIMEOUT = 5 * 60_000;
 const LOCK_CHECK_MS = 5_000;
 const CLOSE_GRACE_MS = 10_000;
+const KILL_ALL_GRACE_MS = 35_000;
 /**
  * A server attaching refreshes provider model lists confirmed longer ago than this (or by an
  * executable that has changed since). Each refresh starts a provider CLI, so not on every
@@ -455,7 +457,24 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
           log(`sessions did not close within ${graceMs} ms; ending their processes`);
           files.closeAll();
         }
-        await supervisor.killAll(opts.sweepDescendants ?? false);
+        const killGraceMs = opts.killAllGraceMs ?? KILL_ALL_GRACE_MS;
+        let killTimer: NodeJS.Timeout | undefined;
+        const killLate = await Promise.race([
+          supervisor.killAll(opts.sweepDescendants ?? false).then(
+            () => false,
+            (error: unknown) => {
+              log(`stopping processes: ${String(error)}`);
+              return false;
+            },
+          ),
+          new Promise<boolean>((resolve) => {
+            killTimer = setTimeout(() => resolve(true), killGraceMs);
+          }),
+        ]);
+        clearTimeout(killTimer);
+        if (killLate) {
+          log(`processes did not stop within ${killGraceMs} ms; continuing shutdown`);
+        }
         for (const conn of connections) conn.close("runner stopping");
         wss.close();
         try {

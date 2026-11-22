@@ -159,7 +159,10 @@ export const threads = sqliteTable(
     agentType: text("agent_type"),
     createdAt: text("created_at").notNull(),
   },
-  (t) => [primaryKey({ columns: [t.sessionId, t.id] })],
+  (t) => [
+    primaryKey({ columns: [t.sessionId, t.id] }),
+    index("threads_parent_item").on(t.sessionId, t.parentItemId),
+  ],
 );
 
 export const turns = sqliteTable(
@@ -203,6 +206,7 @@ export const items = sqliteTable(
     primaryKey({ columns: [t.sessionId, t.id] }),
     index("items_thread").on(t.sessionId, t.threadId, t.position),
     index("items_turn").on(t.sessionId, t.threadId, t.turnId),
+    index("items_thread_kind").on(t.sessionId, t.threadId, t.kind),
   ],
 );
 

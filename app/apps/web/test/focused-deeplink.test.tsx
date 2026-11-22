@@ -258,6 +258,198 @@ describe("older item deep-links under live events", () => {
     expect(screen.getByText("First older child message")).toBeTruthy();
   });
 
+  it("opens and preserves a card-linked subagent panel from ?item= when childThread.parentItemId is null", async () => {
+    const base = createMockClient();
+    const baseSnapshot = await base.getSnapshot();
+    const baseSession = baseSnapshot.sessions[0];
+    if (!baseSession) throw new Error("missing fixture session");
+    const session = {
+      ...baseSession,
+      id: "s-card-deep",
+      role: "agent" as const,
+      rootThreadId: "t-root",
+    };
+    const rootThread = {
+      id: "t-root",
+      sessionId: "s-card-deep",
+      parentThreadId: null,
+      parentItemId: null,
+      title: null,
+      agentType: null,
+      createdAt: "2026-11-21T00:00:00.000Z",
+    };
+    const childThread = {
+      id: "c-old",
+      sessionId: "s-card-deep",
+      parentThreadId: "t-root",
+      parentItemId: null,
+      title: "Card-linked subagent",
+      agentType: "reviewer",
+      createdAt: "2026-11-21T00:01:00.000Z",
+    };
+    const cardLinkedSnapshot: SessionSnapshot = {
+      seq: 10,
+      session,
+      threads: [rootThread],
+      turns: [
+        {
+          id: "u20",
+          sessionId: "s-card-deep",
+          threadId: "t-root",
+          status: "running",
+          startedAt: "2026-11-21T00:05:00.000Z",
+          rowId: 20,
+          completedAt: null,
+          error: null,
+        },
+      ],
+      items: [],
+      earlierTurns: 19,
+      focused: {
+        threads: [rootThread, childThread],
+        turns: [
+          {
+            id: "u2",
+            sessionId: "s-card-deep",
+            threadId: "t-root",
+            status: "completed",
+            startedAt: "2026-11-21T00:02:00.000Z",
+            rowId: 2,
+            completedAt: "2026-11-21T00:02:30.000Z",
+            error: null,
+          },
+          {
+            id: "c-old-turn",
+            sessionId: "s-card-deep",
+            threadId: "c-old",
+            status: "completed",
+            startedAt: "2026-11-21T00:02:05.000Z",
+            completedAt: "2026-11-21T00:02:25.000Z",
+            error: null,
+          },
+        ],
+        items: [
+          {
+            sessionId: "s-card-deep",
+            threadId: "t-root",
+            turnId: "u2",
+            position: 4,
+            item: {
+              id: "sub-2",
+              kind: "subagent",
+              status: "completed",
+              childThreadId: "c-old",
+              agentType: "reviewer",
+              prompt: "Inspect older turn",
+            },
+            createdAt: "2026-11-21T00:02:01.000Z",
+            updatedAt: "2026-11-21T00:02:25.000Z",
+          },
+          {
+            sessionId: "s-card-deep",
+            threadId: "c-old",
+            turnId: "c-old-turn",
+            position: 0,
+            item: {
+              id: "c2-msg-1",
+              kind: "assistant_message",
+              status: "completed",
+              text: "First older child message",
+            },
+            createdAt: "2026-11-21T00:02:06.000Z",
+            updatedAt: "2026-11-21T00:02:06.000Z",
+          },
+          {
+            sessionId: "s-card-deep",
+            threadId: "c-old",
+            turnId: "c-old-turn",
+            position: 1,
+            item: {
+              id: "c2-msg-2",
+              kind: "assistant_message",
+              status: "completed",
+              text: "Focused older child message",
+            },
+            createdAt: "2026-11-21T00:02:10.000Z",
+            updatedAt: "2026-11-21T00:02:10.000Z",
+          },
+        ],
+      },
+    };
+    const watchListeners: Array<(msg: TranscriptMessage) => void> = [];
+    const client = Object.assign(base, {
+      getSnapshot: vi.fn(async () => ({ ...baseSnapshot, sessions: [session] })),
+      getSessionSnapshot: vi.fn(async () => cardLinkedSnapshot),
+      watchSession: vi.fn((_sessionId, _seq, onMessage) => {
+        watchListeners.push(onMessage);
+        return () => {};
+      }),
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createAppRouter(
+      createMemoryHistory({ initialEntries: ["/sessions/s-card-deep?item=c2-msg-2"] }),
+    );
+
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await screen.findByText("Earlier turn");
+    expect(await screen.findByText("First older child message")).toBeTruthy();
+    expect(screen.getByText("Focused older child message")).toBeTruthy();
+    expect(useLayoutStore.getState().childThread).toEqual({
+      sessionId: "s-card-deep",
+      threadId: "c-old",
+      focusItemId: "c2-msg-2",
+    });
+
+    await act(async () => {
+      const focused = cardLinkedSnapshot.focused;
+      const parentItem = focused?.items[0];
+      if (!focused || !parentItem) throw new Error("missing focused turn fixture");
+      for (const listener of watchListeners) {
+        listener({
+          type: "transcript",
+          sessionId: "s-card-deep",
+          seq: 11,
+          threads: [childThread],
+          turns: focused.turns,
+          items: [
+            parentItem,
+            {
+              sessionId: "s-card-deep",
+              threadId: "c-old",
+              turnId: "c-old-turn",
+              position: 1,
+              item: {
+                id: "c2-msg-2",
+                kind: "assistant_message",
+                status: "completed",
+                text: "Focused older child message updated",
+              },
+              createdAt: "2026-11-21T00:02:10.000Z",
+              updatedAt: "2026-11-21T00:20:05.000Z",
+            },
+          ],
+        });
+      }
+    });
+
+    expect(screen.getByText("Earlier turn")).toBeTruthy();
+    expect(screen.getByText("First older child message")).toBeTruthy();
+    expect(useLayoutStore.getState().childThread).toEqual({
+      sessionId: "s-card-deep",
+      threadId: "c-old",
+      focusItemId: "c2-msg-2",
+    });
+  });
+
   it("preserves INBOX plan context when the unloaded plan turn shares the loaded turn's timestamp", async () => {
     const base = createMockClient();
     const baseSnapshot = await base.getSnapshot();

@@ -1,5 +1,5 @@
 import type { SessionSnapshot, SessionSnapshotQuery, Thread } from "@codeden/contracts";
-import { and, asc, count, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { rowToItemRecord, rowToSession, rowToThread, rowToTurn } from "../../db/rows";
 import { items, sessions, threads, turns } from "../../db/schema";
 import {
@@ -91,25 +91,11 @@ export function sessionSnapshot(
   if (q.before && !before) {
     throw notFound("No such turn in this session's thread", "turn_not_found");
   }
-  const where = before
-    ? and(
-        rootTurns,
-        sql`(${turns.startedAt}, ${turnRowId}) < (${before.startedAt}, ${before.rowId})`,
-      )
-    : rootTurns;
-  const fetched = s.db
-    .select(transcriptTurnColumns)
-    .from(turns)
-    .where(where)
-    .orderBy(...turnsNewestFirst)
-    .limit(q.turns + 1)
-    .all();
+  const fetched = fetchRootTurnPage(s, rootTurns, q.turns + 1, before);
   const hasMore = fetched.length > q.turns;
   const page = (hasMore ? fetched.slice(0, q.turns) : fetched).reverse();
   const earlierTurns =
-    hasMore && q.countEarlier !== false
-      ? (s.db.select({ total: count() }).from(turns).where(where).get()?.total ?? 0) - page.length
-      : 0;
+    hasMore && q.countEarlier !== false ? countEarlierTurns(s, rootTurns, before) - page.length : 0;
   const live = readPage(s, sessionId, rootId, root, page);
   const focusedTurnId = q.item && rootTurnOf(s, sessionId, q.item, rootId);
   const focused =
@@ -222,6 +208,64 @@ const byStart = (a: { startedAt: string }, b: { startedAt: string }) =>
 const byThreadPosition = (a: ItemRow, b: ItemRow) =>
   a.threadId === b.threadId ? a.position - b.position : a.threadId < b.threadId ? -1 : 1;
 
+type RootTurnsFilter = ReturnType<typeof and>;
+
+function fetchRootTurnPage(
+  s: Deps,
+  rootTurns: RootTurnsFilter,
+  limit: number,
+  before: { startedAt: string; rowId: number } | undefined,
+): (typeof turns.$inferSelect & { rowId: number })[] {
+  if (!before) {
+    return s.db
+      .select(transcriptTurnColumns)
+      .from(turns)
+      .where(rootTurns)
+      .orderBy(...turnsNewestFirst)
+      .limit(limit)
+      .all();
+  }
+  const sameStartedAt = s.db
+    .select(transcriptTurnColumns)
+    .from(turns)
+    .where(and(rootTurns, eq(turns.startedAt, before.startedAt), lt(turnRowId, before.rowId)))
+    .orderBy(desc(turnRowId))
+    .limit(limit)
+    .all();
+  if (sameStartedAt.length >= limit) return sameStartedAt;
+  const older = s.db
+    .select(transcriptTurnColumns)
+    .from(turns)
+    .where(and(rootTurns, lt(turns.startedAt, before.startedAt)))
+    .orderBy(...turnsNewestFirst)
+    .limit(limit - sameStartedAt.length)
+    .all();
+  return [...sameStartedAt, ...older];
+}
+
+function countEarlierTurns(
+  s: Deps,
+  rootTurns: RootTurnsFilter,
+  before: { startedAt: string; rowId: number } | undefined,
+): number {
+  if (!before) {
+    return s.db.select({ total: count() }).from(turns).where(rootTurns).get()?.total ?? 0;
+  }
+  const sameStartedAt =
+    s.db
+      .select({ total: count() })
+      .from(turns)
+      .where(and(rootTurns, eq(turns.startedAt, before.startedAt), lt(turnRowId, before.rowId)))
+      .get()?.total ?? 0;
+  const older =
+    s.db
+      .select({ total: count() })
+      .from(turns)
+      .where(and(rootTurns, lt(turns.startedAt, before.startedAt)))
+      .get()?.total ?? 0;
+  return sameStartedAt + older;
+}
+
 /**
  * The root turn an item belongs to: its own turn in the root thread, or the turn of the subagent
  * card that started its thread (walking up nested subagents). Null when there is none.
@@ -233,15 +277,36 @@ function rootTurnOf(s: Deps, sessionId: string, itemId: string, rootId: string):
       .from(items)
       .where(and(eq(items.sessionId, sessionId), eq(items.id, id)))
       .get();
+  const findSubagentCard = (childThreadId: string, parentThreadId: string) =>
+    s.db
+      .select({ threadId: items.threadId, turnId: items.turnId })
+      .from(items)
+      .where(
+        and(
+          eq(items.sessionId, sessionId),
+          eq(items.threadId, parentThreadId),
+          eq(items.kind, "subagent"),
+          sql`json_extract(${items.data}, '$.childThreadId') = ${childThreadId}`,
+        ),
+      )
+      .limit(1)
+      .get();
+  const seenThreads = new Set<string>();
   let at = find(itemId);
   for (let depth = 0; at && depth < 16; depth++) {
     if (at.threadId === rootId) return at.turnId;
-    const parentItemId = s.db
-      .select({ parentItemId: threads.parentItemId })
+    if (seenThreads.has(at.threadId)) return null;
+    seenThreads.add(at.threadId);
+    const thread = s.db
+      .select({ parentThreadId: threads.parentThreadId, parentItemId: threads.parentItemId })
       .from(threads)
       .where(and(eq(threads.sessionId, sessionId), eq(threads.id, at.threadId)))
-      .get()?.parentItemId;
-    at = parentItemId ? find(parentItemId) : undefined;
+      .get();
+    if (!thread) return null;
+    const parentById = thread.parentItemId ? find(thread.parentItemId) : undefined;
+    at =
+      parentById ??
+      (thread.parentThreadId ? findSubagentCard(at.threadId, thread.parentThreadId) : undefined);
   }
   return null;
 }

@@ -498,11 +498,33 @@ class RunnerOwnership {
   }
 }
 
+async function waitForShutdownRelease(
+  lockFile: string,
+  lock: RunnerLock,
+  deadline: number,
+  healthPollMs: number,
+): Promise<"released" | "unreachable" | "ready" | "timedOut"> {
+  const pollMs = Math.max(50, healthPollMs);
+  let nextProbeAt = Date.now() + pollMs;
+  while (Date.now() < deadline && isCurrentLock(lockFile, lock) && isAlive(lock.pid)) {
+    if (Date.now() >= nextProbeAt) {
+      const probeTimeout = Math.min(10_000, Math.max(100, deadline - Date.now()));
+      const health = await probeRunner(lock, probeTimeout);
+      if (!isCurrentLock(lockFile, lock) || !isAlive(lock.pid)) return "released";
+      if (health !== "shuttingDown") return health;
+      nextProbeAt = Date.now() + pollMs;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return !isCurrentLock(lockFile, lock) || !isAlive(lock.pid) ? "released" : "timedOut";
+}
+
 /** Throw when another live runner owns this home; claim the lock for this process. */
 export async function assertSingleInstance(
   lockFile: string,
   home: string,
   log: (message: string) => void = () => {},
+  opts?: { shutdownGraceMs?: number; healthPollMs?: number },
 ): Promise<RunnerOwnership> {
   const guard = new LockGuard(lockFile);
   if (activeLocks.has(guard.lockFile)) {
@@ -512,10 +534,13 @@ export async function assertSingleInstance(
   activeLocks.add(guard.lockFile);
   const claim = new RunnerOwnership(guard);
   try {
+    const shutdownGraceMs = opts?.shutdownGraceMs ?? RUNNER_SHUTDOWN_GRACE_MS;
+    const healthPollMs = opts?.healthPollMs ?? 1_000;
     let deadline = Date.now() + 5_000;
     let selfStartedAt: number | null | undefined;
     let staleClaim: FileIdentity | undefined;
-    let waitedFor: string | undefined;
+    let shutdownToken: string | undefined;
+    let shutdownDeadline = 0;
     let lock: RunnerLock | undefined;
     for (;;) {
       const attempt = claim.tryAcquire(selfStartedAt, staleClaim);
@@ -527,17 +552,14 @@ export async function assertSingleInstance(
         if (health === "ready") {
           throw new Error(`Another runner (pid ${lock.pid}) is already running for this home`);
         }
-        if (health !== "shuttingDown" || waitedFor === lock.token) break;
-        claim.yieldClaim();
-        waitedFor = lock.token;
-        const shutdownDeadline = Date.now() + RUNNER_SHUTDOWN_GRACE_MS;
-        while (
-          Date.now() < shutdownDeadline &&
-          isCurrentLock(lockFile, lock) &&
-          isAlive(lock.pid)
-        ) {
-          await new Promise((resolve) => setTimeout(resolve, 50));
+        if (health !== "shuttingDown") break;
+        if (shutdownToken !== lock.token) {
+          shutdownToken = lock.token;
+          shutdownDeadline = Date.now() + shutdownGraceMs;
         }
+        if (Date.now() >= shutdownDeadline) break;
+        claim.yieldClaim();
+        await waitForShutdownRelease(lockFile, lock, shutdownDeadline, healthPollMs);
         deadline = Date.now() + 5_000;
         continue;
       }
