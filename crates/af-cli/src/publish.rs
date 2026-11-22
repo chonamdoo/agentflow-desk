@@ -84,11 +84,28 @@ pub(crate) struct CmdOutput {
     pub(crate) stderr: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub(crate) enum CmdRunError {
+    Spawn(String),
+    Wait(String),
+}
+
+impl std::fmt::Display for CmdRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CmdRunError::Spawn(msg) | CmdRunError::Wait(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Run an external git/gh command non-interactively in its own process group (`process_group(0)`).
 /// On timeout, terminates the entire process group via `killpg`, reaps the direct child, and
 /// waits at most `PIPE_DRAIN_GRACE` for pipe readers so grandchildren holding pipes can never
 /// hang `publish` or `publish.lock` (#168 M2, #167 M8).
-pub(crate) fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<CmdOutput, String> {
+pub(crate) fn run_cmd_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<CmdOutput, CmdRunError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -100,7 +117,7 @@ pub(crate) fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<Cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.spawn().map_err(|e| CmdRunError::Spawn(e.to_string()))?;
     let child_pid = child.id();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
@@ -140,7 +157,7 @@ pub(crate) fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<Cmd
                 af_sandbox::supervise::kill_pgrp(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e.to_string());
+                return Err(CmdRunError::Wait(e.to_string()));
             }
         }
     };

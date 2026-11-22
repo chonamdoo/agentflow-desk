@@ -7,15 +7,18 @@ use af_core::record::Payload;
 use serde_json::{Value, json};
 
 use crate::Outcome;
-use crate::control::{self, ControlState, PrMerged, PrOpened, TimedLock};
+use crate::control::{self, ControlState, LockError, PrMerged, PrOpened, TimedLock};
 use crate::principal::{Principal, ScopeClass};
-use crate::publish::{find_gh_executable, run_cmd_bounded, sanitize_stderr};
+use crate::publish::{
+    CmdRunError, find_gh_executable, resolve_git_bin, resolve_origin_push_slug, run_cmd_bounded,
+    sanitize_stderr,
+};
 use crate::store::RunDir;
 
 pub const USAGE: &str =
     "usage: af merge --run <run> --expect <sha>\n       af merge --run <run> --observed";
 
-const MERGE_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
+const MERGE_LOCK_TIMEOUT: Duration = Duration::from_secs(control::DEFAULT_LOCK_SECS);
 const NETWORK_CMD_TIMEOUT: Duration = Duration::from_secs(20);
 
 type MergeError = (String, u8);
@@ -98,12 +101,14 @@ pub fn run(opts: &MergeOpts) -> Outcome {
         return handle_already_merged(&w.common, &lock, &merged, &done_sha);
     }
 
+    validate_origin_remote(&w.leader, &w.common)?;
+
     if let Confirmation::Pending(why) = merge_and_confirm_pr(&w.leader, opts, &pr.url, &done_sha)? {
         return pending_merge(
             opts,
             &done_sha,
             &["confirm_pr_merged", "record_pr_merged"],
-            &format!("merge: post-merge confirmation failed: {why}"),
+            &why,
         );
     }
     match record_pr_merged(&w.common, opts, pr, &done_sha) {
@@ -112,6 +117,18 @@ pub fn run(opts: &MergeOpts) -> Outcome {
         }
         result => result,
     }
+}
+
+fn validate_origin_remote(leader: &Path, common: &Path) -> Result<(), MergeError> {
+    let git_bin = resolve_git_bin(leader, common);
+    resolve_origin_push_slug(&git_bin, leader)
+        .map(|_| ())
+        .map_err(|(msg, code)| {
+            (
+                format!("merge: {}", msg.strip_prefix("publish: ").unwrap_or(&msg)),
+                code,
+            )
+        })
 }
 
 fn enforce_merge_caller(
@@ -202,14 +219,25 @@ fn read_control(common: &Path) -> Result<Option<ControlState>, MergeError> {
     control::read(common).map_err(|e| (format!("merge: cannot read control ledger: {e}"), 1))
 }
 
+fn map_control_lock_error(err: LockError) -> MergeError {
+    match err {
+        LockError::Busy(msg) => (format!("busy: merge: control lock: {msg}"), 3),
+        LockError::Io(ioe) => (format!("merge: control lock failed: {ioe}"), 1),
+    }
+}
+
 fn lock_control(common: &Path) -> Result<TimedLock, MergeError> {
+    lock_control_with_timeout(common, MERGE_LOCK_TIMEOUT)
+}
+
+fn lock_control_with_timeout(common: &Path, timeout: Duration) -> Result<TimedLock, MergeError> {
     TimedLock::acquire(
         &control::control_lock_path(common),
         "merge",
-        MERGE_LOCK_TIMEOUT,
+        timeout,
         control::HolderKillPolicy::AfterOwnerAge,
     )
-    .map_err(|e| (format!("merge: control lock failed: {e}"), 3))
+    .map_err(map_control_lock_error)
 }
 
 fn recheck_pr(
@@ -259,6 +287,12 @@ enum Confirmation {
     Pending(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MergeRequest {
+    Merged,
+    Uncertain(String),
+}
+
 fn merge_and_confirm_pr(
     leader: &Path,
     opts: &MergeOpts,
@@ -267,22 +301,54 @@ fn merge_and_confirm_pr(
 ) -> Result<Confirmation, MergeError> {
     let gh_bin = find_gh_executable()
         .ok_or_else(|| ("merge: `gh` executable not found in PATH".to_owned(), 1))?;
-    if !opts.observed {
-        request_pr_merge(Command::new(&gh_bin), leader, pr_url, done_sha)?;
+    if !opts.observed
+        && let MergeRequest::Uncertain(why) = request_pr_merge_with_timeout(
+            Command::new(&gh_bin),
+            leader,
+            pr_url,
+            done_sha,
+            NETWORK_CMD_TIMEOUT,
+        )?
+    {
+        return Ok(Confirmation::Pending(why));
     }
-    match confirm_pr(Command::new(&gh_bin), leader, pr_url, done_sha) {
+    match confirm_pr_with_timeout(
+        Command::new(&gh_bin),
+        leader,
+        pr_url,
+        done_sha,
+        NETWORK_CMD_TIMEOUT,
+    ) {
         Ok(()) => Ok(Confirmation::Confirmed),
-        Err((why, _)) if !opts.observed => Ok(Confirmation::Pending(why)),
+        Err((why, _)) if !opts.observed => Ok(Confirmation::Pending(format!(
+            "merge: post-merge confirmation failed: {why}"
+        ))),
         Err(err) => Err(err),
     }
 }
 
-fn request_pr_merge(
+fn is_ambiguous_merge_stderr(raw: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    [
+        "timed out",
+        "i/o timeout",
+        "client.timeout",
+        "context deadline exceeded",
+        "gateway timeout",
+        "http 504",
+        "504 gateway",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn request_pr_merge_with_timeout(
     mut gh: Command,
     leader: &Path,
     pr_url: &str,
     done_sha: &str,
-) -> Result<(), MergeError> {
+    timeout: Duration,
+) -> Result<MergeRequest, MergeError> {
     gh.args([
         "pr",
         "merge",
@@ -292,29 +358,42 @@ fn request_pr_merge(
         done_sha,
     ])
     .current_dir(leader);
-    let out = run_cmd_bounded(gh, NETWORK_CMD_TIMEOUT)
-        .map_err(|e| (format!("merge: failed to invoke gh pr merge: {e}"), 1))?;
-    if out.timed_out || !out.success {
-        return Err((
+    match run_cmd_bounded(gh, timeout) {
+        Err(CmdRunError::Spawn(e)) => Err((format!("merge: failed to invoke gh pr merge: {e}"), 1)),
+        Err(CmdRunError::Wait(e)) => Ok(MergeRequest::Uncertain(format!(
+            "merge: gh pr merge wait failed after launch ({e}); remote merge status is uncertain"
+        ))),
+        Ok(out) if out.timed_out => Ok(MergeRequest::Uncertain(format!(
+            "merge: gh pr merge timed out after {}s; remote merge status is uncertain",
+            timeout.as_secs()
+        ))),
+        Ok(out) if !out.success && is_ambiguous_merge_stderr(&out.stderr) => {
+            Ok(MergeRequest::Uncertain(format!(
+                "merge: gh pr merge ended with ambiguous timeout error; remote merge status is uncertain: {}",
+                sanitize_stderr(&out.stderr)
+            )))
+        }
+        Ok(out) if !out.success => Err((
             format!(
                 "sha_mismatch: merge: gh pr merge rejected (head moved or merge failed): {}",
                 sanitize_stderr(&out.stderr)
             ),
             2,
-        ));
+        )),
+        Ok(_) => Ok(MergeRequest::Merged),
     }
-    Ok(())
 }
 
-fn confirm_pr(
+fn confirm_pr_with_timeout(
     mut gh: Command,
     leader: &Path,
     pr_url: &str,
     done_sha: &str,
+    timeout: Duration,
 ) -> Result<(), MergeError> {
     gh.args(["pr", "view", pr_url, "--json", "state,headRefOid"])
         .current_dir(leader);
-    let out = run_cmd_bounded(gh, NETWORK_CMD_TIMEOUT)
+    let out = run_cmd_bounded(gh, timeout)
         .map_err(|e| (format!("failed to invoke gh pr view: {e}"), 1))?;
     if out.timed_out {
         return Err(("gh pr view timed out".to_owned(), 1));
@@ -328,9 +407,11 @@ fn confirm_pr(
 
     let view: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| (format!("invalid JSON from gh pr view: {e}"), 1))?;
-    let state = view["state"].as_str();
-    if state != Some("MERGED") {
-        return Err((format!("PR is not merged (state is {state:?})"), 1));
+    let Some(state) = view["state"].as_str() else {
+        return Err(("invalid JSON from gh pr view: missing state".to_owned(), 1));
+    };
+    if state != "MERGED" {
+        return Err((format!("PR is not merged (state is {state:?})"), 2));
     }
     let head = view["headRefOid"].as_str();
     if head != Some(done_sha) {
@@ -373,9 +454,21 @@ fn pending_merge(opts: &MergeOpts, done_sha: &str, pending: &[&str], why: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const ID: &str = "0192f3a4-5b6c-7000-8000-000000000001";
     const SHA: &str = "1383c43534ff222bf50c273a1b904d6844ada828";
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn parse_merge_flags() {
@@ -427,5 +520,315 @@ mod tests {
             assert_eq!(code, 2);
             assert!(why.starts_with("forbidden_role:"));
         }
+    }
+
+    #[test]
+    fn control_lock_deadline_is_60s() {
+        assert_eq!(MERGE_LOCK_TIMEOUT, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn control_lock_error_maps_busy_to_3_and_io_to_1() {
+        let (busy_why, busy_code) = map_control_lock_error(LockError::Busy("held".to_owned()));
+        assert_eq!(busy_code, 3);
+        assert!(busy_why.starts_with("busy:"));
+
+        let (io_why, io_code) = map_control_lock_error(LockError::Io(io::Error::other("disk")));
+        assert_eq!(io_code, 1);
+        assert!(io_why.contains("control lock failed"));
+    }
+
+    #[test]
+    fn lock_control_distinguishes_held_timeout_from_io_error() {
+        let held_common = temp_test_dir("af-merge-lock-held");
+        let _held = lock_control(&held_common).unwrap();
+        let (why_busy, code_busy) =
+            lock_control_with_timeout(&held_common, Duration::from_millis(100))
+                .err()
+                .unwrap();
+        assert_eq!(code_busy, 3);
+        assert!(why_busy.starts_with("busy:"), "{why_busy}");
+        drop(_held);
+        let _ = std::fs::remove_dir_all(&held_common);
+
+        let bad_common = temp_test_dir("af-merge-lock-io");
+        std::fs::write(bad_common.join("agent-flow"), b"not-a-dir").unwrap();
+        let (why_io, code_io) = lock_control_with_timeout(&bad_common, Duration::from_millis(100))
+            .err()
+            .unwrap();
+        assert_eq!(code_io, 1);
+        assert!(why_io.contains("control lock failed"), "{why_io}");
+        let _ = std::fs::remove_dir_all(&bad_common);
+    }
+
+    #[test]
+    fn request_pr_merge_distinguishes_refusal_timeout_ambiguity_and_spawn() {
+        let dir = temp_test_dir("af-merge-req");
+
+        let mut refuse_cmd = Command::new("sh");
+        refuse_cmd.args(["-c", "echo 'head commit does not match' >&2; exit 1"]);
+        let (why_refuse, code_refuse) = request_pr_merge_with_timeout(
+            refuse_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(code_refuse, 2);
+        assert!(why_refuse.starts_with("sha_mismatch:"), "{why_refuse}");
+
+        let mut timeout_cmd = Command::new("sh");
+        timeout_cmd.args(["-c", "sleep 2"]);
+        let timeout_res = request_pr_merge_with_timeout(
+            timeout_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        match timeout_res {
+            MergeRequest::Uncertain(why) => assert!(why.contains("timed out"), "{why}"),
+            MergeRequest::Merged => panic!("expected uncertain merge outcome on timeout"),
+        }
+
+        let mut ambig_cmd = Command::new("sh");
+        ambig_cmd.args([
+            "-c",
+            "echo 'Post https://api.github.com: context deadline exceeded' >&2; exit 1",
+        ]);
+        let ambig_res = request_pr_merge_with_timeout(
+            ambig_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        match ambig_res {
+            MergeRequest::Uncertain(why) => assert!(why.contains("ambiguous"), "{why}"),
+            MergeRequest::Merged => panic!("expected uncertain merge outcome on ambiguous stderr"),
+        }
+
+        let missing_cmd = Command::new("/nonexistent/af-merge-missing-gh");
+        let (why_spawn, code_spawn) = request_pr_merge_with_timeout(
+            missing_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(code_spawn, 1);
+        assert!(
+            why_spawn.contains("failed to invoke gh pr merge"),
+            "{why_spawn}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_pr_distinguishes_open_refusal_sha_mismatch_and_io_errors() {
+        let dir = temp_test_dir("af-merge-view");
+
+        let mut open_cmd = Command::new("sh");
+        open_cmd.args([
+            "-c",
+            &format!("printf '{{\"state\":\"OPEN\",\"headRefOid\":\"{SHA}\"}}'"),
+        ]);
+        let (why_open, code_open) = confirm_pr_with_timeout(
+            open_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(code_open, 2);
+        assert!(why_open.contains("PR is not merged"), "{why_open}");
+
+        let mut mismatch_cmd = Command::new("sh");
+        mismatch_cmd.args([
+            "-c",
+            "printf '{\"state\":\"MERGED\",\"headRefOid\":\"0000000000000000000000000000000000000000\"}'",
+        ]);
+        let (why_mismatch, code_mismatch) = confirm_pr_with_timeout(
+            mismatch_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(code_mismatch, 2);
+        assert!(why_mismatch.starts_with("sha_mismatch:"), "{why_mismatch}");
+
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args([
+            "-c",
+            &format!("printf '{{\"state\":\"MERGED\",\"headRefOid\":\"{SHA}\"}}'"),
+        ]);
+        confirm_pr_with_timeout(
+            ok_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let mut missing_state_cmd = Command::new("sh");
+        missing_state_cmd.args(["-c", &format!("printf '{{\"headRefOid\":\"{SHA}\"}}'")]);
+        let (_, code_missing_state) = confirm_pr_with_timeout(
+            missing_state_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(code_missing_state, 1);
+
+        let mut invalid_cmd = Command::new("sh");
+        invalid_cmd.args(["-c", "printf 'not-json'"]);
+        let (_, code_invalid) = confirm_pr_with_timeout(
+            invalid_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(code_invalid, 1);
+
+        let mut timeout_cmd = Command::new("sh");
+        timeout_cmd.args(["-c", "sleep 2"]);
+        let (why_timeout, code_timeout) = confirm_pr_with_timeout(
+            timeout_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(code_timeout, 1);
+        assert!(why_timeout.contains("timed out"), "{why_timeout}");
+
+        let mut fail_cmd = Command::new("sh");
+        fail_cmd.args(["-c", "echo 'network error' >&2; exit 1"]);
+        let (_, code_fail) = confirm_pr_with_timeout(
+            fail_cmd,
+            &dir,
+            "https://github.com/example/repo/pull/42",
+            SHA,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(code_fail, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_merge_returns_exit_4_with_recovery_json() {
+        let opts = MergeOpts {
+            run: ID.to_owned(),
+            expect: Some(SHA.to_owned()),
+            observed: false,
+        };
+        let (out, code) = pending_merge(
+            &opts,
+            SHA,
+            &["confirm_pr_merged", "record_pr_merged"],
+            "merge: gh pr merge timed out after 20s",
+        )
+        .unwrap();
+        assert_eq!(code, 4);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "run": ID,
+                "sha": SHA,
+                "confirmed": false,
+                "pending": ["confirm_pr_merged", "record_pr_merged"],
+                "recovery": [format!("af merge --run {ID} --observed")],
+            })
+        );
+    }
+
+    #[test]
+    fn validate_origin_remote_rejects_missing_multi_and_invalid_urls() {
+        let dir = temp_test_dir("af-merge-origin");
+        let leader = dir.join("repo");
+        let common = leader.join(".git");
+        std::fs::create_dir_all(&leader).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&leader)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?} -> {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+
+        let (why_missing, code_missing) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_missing, 1);
+        assert!(why_missing.starts_with("merge: "), "{why_missing}");
+
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ]);
+        validate_origin_remote(&leader, &common).unwrap();
+
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://github.com/example/repo.git",
+        ]);
+        git(&[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "https://github.com/other/repo.git",
+        ]);
+        let (why_multi, code_multi) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_multi, 1);
+        assert!(
+            why_multi.contains("multiple distinct push URLs"),
+            "{why_multi}"
+        );
+
+        git(&["remote", "remove", "origin"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.example.com/org/repo.git",
+        ]);
+        let (why_invalid, code_invalid) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_invalid, 1);
+        assert!(
+            why_invalid.contains("cannot parse GitHub owner/repo"),
+            "{why_invalid}"
+        );
+
+        let local_bare = dir.join("bare.git");
+        std::fs::create_dir_all(&local_bare).unwrap();
+        git(&["remote", "remove", "origin"]);
+        git(&["remote", "add", "origin", local_bare.to_str().unwrap()]);
+        validate_origin_remote(&leader, &common).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
