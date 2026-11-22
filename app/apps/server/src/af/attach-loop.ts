@@ -1,46 +1,36 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { InboxItem, ListInboxQuery, Session } from "@codeden/contracts";
+import type { InboxItem, RunnerEvent, Session } from "@codeden/contracts";
 import { readScopeStatus } from "@codeden/providers";
 import type { McpTokenStore } from "../mcp/tokens";
-import type { ProjectService } from "../services/projects/project-service";
+import { errorMessage } from "../services/errors";
 import { type RunnerPort, runnerErrorCode } from "../services/runner-port";
 import type { SessionLauncher } from "../services/sessions/launcher";
-import type { SessionRepo, StoredStartMeta } from "../services/sessions/repo";
-import type { SessionService } from "../services/sessions/session-service";
+import type { SessionRepo } from "../services/sessions/repo";
 import type { AfInvoker } from "./invoke";
-import type { ProjectionDb } from "./projection-db";
+import type { ProjectionCardRecord, ProjectionDb } from "./projection-db";
 import { resolveLockedAfPath } from "./tools";
 
 export interface AfAttachLoopDeps {
-  readonly db: ProjectionDb;
   readonly invoker: AfInvoker;
-  readonly repo: SessionRepo;
-  readonly launcher: SessionLauncher;
-  readonly runner?: RunnerPort;
-  readonly tokens?: McpTokenStore;
-  readonly sessions?: SessionService;
-  readonly projects?: ProjectService;
+  readonly db: ProjectionDb;
+  readonly runner: RunnerPort;
+  readonly tokens: McpTokenStore;
+  readonly launcher: Pick<SessionLauncher, "sessionOptions">;
+  readonly repo?: SessionRepo;
   readonly stateRoot?: string;
-  readonly log?: (msg: string) => void;
+  readonly log?: (message: string) => void;
 }
 
 export interface AfAttachLoopOptions {
-  readonly localHostId?: string;
   readonly pollIntervalMs?: number;
   readonly fastExitThresholdMs?: number;
   readonly maxFastExits?: number;
   readonly backoffMs?: number;
-  readonly statusDir?: string;
   readonly lockedAfPath?: string;
-  readonly cwd?: string;
-  readonly now?: () => number;
-  readonly disableControlLedgerLookupForTest?: boolean;
-  readonly disableLiveWorkerCheckForTest?: boolean;
-  readonly disableBackoffCheckForTest?: boolean;
-  readonly disableCardStateCheckForTest?: boolean;
+  readonly statusDir?: string;
 }
 
 export interface WorkerExitInfo {
@@ -51,8 +41,10 @@ export interface WorkerExitInfo {
 }
 
 export interface CardBackoffState {
-  readonly cardKey: string;
+  readonly compositeKey: string;
   readonly project: string;
+  readonly cardKey: string;
+  readonly run?: string;
   readonly consecutiveFastExits: number;
   readonly lastExitCode?: number | null;
   readonly lastStderrTail?: string;
@@ -68,154 +60,41 @@ export interface AttachTickResult {
   readonly backedOffCardKeys: string[];
 }
 
+interface CardIdentity {
+  readonly project: string;
+  readonly cardKey: string;
+  readonly run?: string;
+}
+
 export class AfAttachLoop {
   private timer: NodeJS.Timeout | undefined;
   private cachedHostId: string | null = null;
+  private tickInFlight = false;
   private readonly backoffStates = new Map<string, CardBackoffState>();
   private readonly inFlightLaunches = new Set<string>();
   private readonly sessionToCardMap = new Map<string, string>();
   private readonly cardToSessionMap = new Map<string, string>();
-  private readonly activeSessionStarts = new Map<string, number>();
+  private readonly sessionStartTimes = new Map<string, number>();
+  private readonly sessionStatusFiles = new Map<string, string>();
+  private readonly sessionTokens = new Map<string, string>();
+  private readonly processedExitsForSession = new Set<string>();
+  private readonly cardDetails = new Map<string, CardIdentity>();
   private readonly statusDir: string;
 
   constructor(
     readonly deps: AfAttachLoopDeps,
     readonly options: AfAttachLoopOptions = {},
   ) {
-    this.statusDir =
-      options.statusDir ??
-      (process.env.CODEDEN_HOME
-        ? join(process.env.CODEDEN_HOME, "scope-status")
-        : join(tmpdir(), "af-scope-status"));
-    try {
-      mkdirSync(this.statusDir, { recursive: true });
-    } catch {
-      void 0;
-    }
-  }
-
-  private getNow(): number {
-    return this.options.now ? this.options.now() : Date.now();
-  }
-
-  async resolveLocalHostId(): Promise<string | null> {
-    if (this.cachedHostId) {
-      return this.cachedHostId;
-    }
-    if (this.options.localHostId) {
-      this.cachedHostId = this.options.localHostId;
-      return this.cachedHostId;
-    }
-    try {
-      const res = await this.deps.invoker.af({
-        argv: ["host", "id"],
-        kind: "read",
-        cwd: this.options.cwd ?? process.cwd(),
-      });
-      if (res.code === 0 && res.stdout.trim().length > 0) {
-        this.cachedHostId = res.stdout.trim();
-        return this.cachedHostId;
-      }
-    } catch (err) {
-      this.deps.log?.(`Failed to resolve local host id: ${String(err)}`);
-    }
-    return null;
-  }
-
-  private resolveAfPath(): string | undefined {
-    if (this.options.lockedAfPath) {
-      return this.options.lockedAfPath;
-    }
-    const stateRoot = this.deps.stateRoot ?? process.env.AGENT_FLOW_STATE_ROOT;
-    if (!stateRoot) {
-      return undefined;
-    }
-    try {
-      return resolveLockedAfPath(stateRoot);
-    } catch {
-      return undefined;
-    }
-  }
-
-  private getEffectiveRunner(): RunnerPort | undefined {
-    if (this.deps.runner) {
-      return this.deps.runner;
-    }
-    const launcherAny = this.deps.launcher as unknown as { deps?: { runner?: RunnerPort } };
-    return launcherAny.deps?.runner;
-  }
-
-  private async getHostedSessionIds(): Promise<Set<string>> {
-    const runner = this.getEffectiveRunner();
-    if (!runner) {
-      return new Set();
-    }
-    try {
-      const status = await runner.request({ name: "runner.status" }, 5_000);
-      const sessionList = (status as { sessions?: Array<{ sessionId: string }> }).sessions ?? [];
-      return new Set(sessionList.map((s) => s.sessionId));
-    } catch (err) {
-      this.deps.log?.(`Failed to query runner status: ${String(err)}`);
-      return new Set();
-    }
-  }
-
-  private isLiveWorkerPresent(
-    cardKey: string,
-    runId: string,
-    hostedSessionIds: Set<string>,
-  ): boolean {
-    if (this.options.disableLiveWorkerCheckForTest) {
-      return false;
-    }
-    if (this.inFlightLaunches.has(cardKey)) {
-      return true;
-    }
-
-    const trackedSessionId = this.cardToSessionMap.get(cardKey);
-    if (trackedSessionId) {
-      if (hostedSessionIds.has(trackedSessionId)) {
-        return true;
-      }
-      if (this.deps.sessions?.launching.has(trackedSessionId)) {
-        return true;
-      }
-      const existing = this.deps.repo.find(trackedSessionId)?.session;
-      if (existing && (existing.status === "running" || existing.status === "starting")) {
-        return true;
-      }
-    }
-
-    const allSessions = this.deps.repo.list();
-    for (const session of allSessions) {
-      if (session.af_run === runId) {
-        if (hostedSessionIds.has(session.id)) {
-          this.cardToSessionMap.set(cardKey, session.id);
-          this.sessionToCardMap.set(session.id, cardKey);
-          return true;
-        }
-        if (this.deps.sessions?.launching.has(session.id)) {
-          return true;
-        }
-        if (session.status === "running" || session.status === "starting") {
-          return true;
-        }
-      }
-    }
-
-    return false;
+    this.statusDir = options.statusDir ?? join(tmpdir(), `af-attach-${randomUUID().slice(0, 8)}`);
+    mkdirSync(this.statusDir, { recursive: true, mode: 0o700 });
   }
 
   start(): void {
-    if (this.timer) {
-      return;
-    }
-    const interval = this.options.pollIntervalMs ?? 1000;
+    if (this.timer) return;
     this.timer = setInterval(() => {
-      void this.tick().catch((err) => {
-        this.deps.log?.(`attach loop tick error: ${String(err)}`);
-      });
-    }, interval);
+      void this.tick().catch(() => undefined);
+    }, this.options.pollIntervalMs ?? 5_000);
+    this.timer.unref?.();
   }
 
   stop(): void {
@@ -225,357 +104,494 @@ export class AfAttachLoop {
     }
   }
 
+  isBackedOff(compositeKey: string, now = Date.now()): boolean {
+    const state = this.backoffStates.get(compositeKey);
+    if (!state?.backoffUntil) return false;
+    return now < state.backoffUntil;
+  }
+
+  resetBackoff(project: string, cardKey: string): void {
+    const compositeKey = `${project}:${cardKey}`;
+    this.backoffStates.delete(compositeKey);
+  }
+
+  getBackoffStates(): CardBackoffState[] {
+    return Array.from(this.backoffStates.values());
+  }
+
   async tick(): Promise<AttachTickResult> {
-    const localHostId = await this.resolveLocalHostId();
-    if (!localHostId) {
+    if (this.tickInFlight) {
       return { attachedCardKeys: [], skippedCardKeys: [], backedOffCardKeys: [] };
     }
+    this.tickInFlight = true;
+    try {
+      return await this.doTick();
+    } finally {
+      this.tickInFlight = false;
+    }
+  }
 
+  private async doTick(): Promise<AttachTickResult> {
     const attachedCardKeys: string[] = [];
     const skippedCardKeys: string[] = [];
     const backedOffCardKeys: string[] = [];
 
-    if (this.options.disableControlLedgerLookupForTest) {
-      const serverSessions = this.deps.repo.list();
-      if (serverSessions.length === 0) {
-        return { attachedCardKeys: [], skippedCardKeys: [], backedOffCardKeys: [] };
+    if (!this.cachedHostId) {
+      const res = await this.deps.invoker.af({
+        argv: ["host", "id"],
+        kind: "read",
+        cwd: tmpdir(),
+      });
+      this.cachedHostId = res.stdout.trim();
+    }
+    const localHostId = this.cachedHostId;
+
+    const hostedSessions = await this.getHostedSessionIds();
+    if (!hostedSessions) {
+      return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
+    }
+
+    for (const [key, state] of this.backoffStates.entries()) {
+      const card = this.deps.db.getCard(state.project, state.cardKey);
+      if (card?.card_state !== "IDLE" || card.host !== localHostId) {
+        this.backoffStates.delete(key);
       }
     }
 
-    const cards = this.deps.db.getCards();
-    const hostedSessionIds = await this.getHostedSessionIds();
-    const now = this.getNow();
+    const allCards = this.deps.db.getCards();
+    const idleLocalCards = allCards.filter(
+      (c) => c.card_state === "IDLE" && c.host === localHostId,
+    );
 
-    for (const card of cards) {
-      const cardKey = `${card.project}:${card.key}`;
+    const lockedAfPath = await this.resolveAfPath();
+    if (!lockedAfPath) {
+      return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
+    }
 
-      const cardStateMatches =
-        this.options.disableCardStateCheckForTest || card.card_state === "IDLE";
-      if (!cardStateMatches) {
-        skippedCardKeys.push(cardKey);
+    const now = Date.now();
+
+    for (const card of idleLocalCards) {
+      const compositeKey = `${card.project}:${card.key}`;
+      this.cardDetails.set(compositeKey, {
+        project: card.project,
+        cardKey: card.key,
+        run: card.run ?? undefined,
+      });
+
+      if (this.inFlightLaunches.has(compositeKey)) {
+        skippedCardKeys.push(compositeKey);
         continue;
       }
 
-      if (!card.host || card.host !== localHostId) {
-        skippedCardKeys.push(cardKey);
+      if (this.isBackedOff(compositeKey, now)) {
+        backedOffCardKeys.push(compositeKey);
         continue;
       }
 
-      if (!card.run) {
-        skippedCardKeys.push(cardKey);
+      if (this.isWorkerLive(card, compositeKey, hostedSessions)) {
+        skippedCardKeys.push(compositeKey);
         continue;
       }
 
-      const runRecord = this.deps.db.getRun(card.project, card.run);
-      if (!runRecord) {
-        skippedCardKeys.push(cardKey);
+      const runRecord = card.run ? this.deps.db.getRun(card.project, card.run) : null;
+      const worktree = runRecord?.row?.worktree;
+      if (!worktree || typeof worktree !== "string" || !existsSync(worktree)) {
+        skippedCardKeys.push(compositeKey);
         continue;
       }
 
-      const backoff = this.backoffStates.get(cardKey);
-      if (
-        !this.options.disableBackoffCheckForTest &&
-        backoff?.backoffUntil &&
-        now < backoff.backoffUntil
-      ) {
-        backedOffCardKeys.push(cardKey);
-        skippedCardKeys.push(cardKey);
-        continue;
-      }
-
-      if (this.isLiveWorkerPresent(cardKey, card.run, hostedSessionIds)) {
-        skippedCardKeys.push(cardKey);
-        continue;
-      }
-
-      this.inFlightLaunches.add(cardKey);
-      const sessionId = randomUUID();
-      const statusFile = join(
-        this.statusDir,
-        `status-${card.project}-${card.run}-${now}-${sessionId.slice(0, 8)}.json`,
-      );
-      const afPath = this.resolveAfPath();
-      const attempt = runRecord.row.attempt?.n ?? 1;
-      const task = runRecord.row.attempt?.task ?? "";
-      const worktree = runRecord.row.worktree ?? null;
-      if (worktree) {
-        try {
-          mkdirSync(worktree, { recursive: true });
-        } catch {
-          void 0;
-        }
-      }
-      const rawProvider =
-        typeof card.provider === "string" && card.provider.length > 0
-          ? card.provider
-          : typeof runRecord.row.provider === "string" && runRecord.row.provider.length > 0
-            ? runRecord.row.provider
-            : "claude";
-      const provider = rawProvider;
-
-      const session: Session = {
-        id: sessionId,
-        projectId: card.project,
-        role: "agent",
-        parentSessionId: null,
-        startedBy: { kind: "user" },
-        purpose: "work",
-        workKey: `card:${card.key}`,
-        scope: { projectId: card.project },
-        progress: null,
-        title: card.title ?? card.key,
-        provider,
-        model: null,
-        effort: null,
-        autonomy: "supervised",
-        planMode: false,
-        checks: null,
-        status: "starting",
-        cwd: worktree ?? ".",
-        worktreePath: worktree,
-        branch: null,
-        baseBranch: null,
-        issue: null,
-        pr: null,
-        resumeToken: null,
-        runnerId: null,
-        automationRunId: null,
-        rootThreadId: null,
-        createdAt: new Date(now).toISOString(),
-        updatedAt: new Date(now).toISOString(),
-        endedAt: null,
-        af_run: card.run,
-        afScope: {
-          run: card.run,
-          task,
-          role: "worker",
-          attempt,
-          statusFile,
-          ...(afPath ? { afPath } : {}),
-        },
-      };
-
-      const startMeta: StoredStartMeta = {
-        workspaceMode: worktree ? "existing" : "worktree",
-        workspaceFallback: null,
-        forced: null,
-        queuedBehind: [],
-        af_run: card.run,
-        afScope: session.afScope,
-      };
-
-      this.deps.repo.create(session, startMeta);
-
-      this.sessionToCardMap.set(sessionId, cardKey);
-      this.cardToSessionMap.set(cardKey, sessionId);
-      this.activeSessionStarts.set(sessionId, now);
-
+      this.inFlightLaunches.add(compositeKey);
       try {
-        const launchPromise = this.deps.launcher.launch(sessionId, {
-          workspace: worktree ? { mode: "existing", path: worktree } : { mode: "worktree" },
-          input: undefined,
-        });
-
-        if (this.deps.sessions) {
-          this.deps.sessions.launching.set(sessionId, launchPromise);
-        }
-
-        await launchPromise;
-
-        const updatedSession = this.deps.repo.find(sessionId)?.session;
-        const scopeStatus = readScopeStatus(statusFile);
-        const isRefused = updatedSession?.status === "stopped" || scopeStatus?.scope === "refused";
-        if (isRefused) {
-          this.deps.log?.(`attach refused for ${cardKey}: scope gate refused`);
-          this.cardToSessionMap.delete(cardKey);
-          this.sessionToCardMap.delete(sessionId);
-          this.activeSessionStarts.delete(sessionId);
-          skippedCardKeys.push(cardKey);
+        const attached = await this.launchWorkerForCard(
+          card,
+          compositeKey,
+          worktree,
+          runRecord,
+          lockedAfPath,
+        );
+        if (attached) {
+          attachedCardKeys.push(compositeKey);
         } else {
-          attachedCardKeys.push(cardKey);
-        }
-      } catch (err) {
-        const code = runnerErrorCode(err);
-        const scopeStatus = readScopeStatus(statusFile);
-        if (code === "scope_refused" || scopeStatus?.scope === "refused") {
-          this.deps.log?.(`attach refused for ${cardKey}: scope_refused`);
-          this.cardToSessionMap.delete(cardKey);
-          this.sessionToCardMap.delete(sessionId);
-          this.activeSessionStarts.delete(sessionId);
-          skippedCardKeys.push(cardKey);
-        } else {
-          this.recordWorkerExit(cardKey, {
-            exitCode: 1,
-            stderrTail: err instanceof Error ? err.message : String(err),
-            durationMs: 0,
-            exitedAt: this.getNow(),
-          });
-          skippedCardKeys.push(cardKey);
+          skippedCardKeys.push(compositeKey);
         }
       } finally {
-        this.inFlightLaunches.delete(cardKey);
-        if (this.deps.sessions) {
-          this.deps.sessions.launching.delete(sessionId);
-        }
+        this.inFlightLaunches.delete(compositeKey);
       }
     }
 
     return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
   }
 
-  recordWorkerExit(cardKey: string, info: WorkerExitInfo = {}): void {
-    const threshold = this.options.fastExitThresholdMs ?? 10_000;
-    const maxFastExits = this.options.maxFastExits ?? 3;
-    const backoffMs = this.options.backoffMs ?? 300_000;
-    const now = this.getNow();
-
-    const duration = info.durationMs ?? 0;
-    const isFast = duration < threshold;
-    const existing = this.backoffStates.get(cardKey);
-
-    if (isFast) {
-      const nextCount = (existing?.consecutiveFastExits ?? 0) + 1;
-      const shouldBackoff = nextCount >= maxFastExits;
-      const backoffUntil = shouldBackoff ? now + backoffMs : undefined;
-      const firstFailedAt = existing?.firstFailedAt ?? now;
-      const project = existing?.project ?? cardKey.split(":")[0] ?? "";
-
-      this.backoffStates.set(cardKey, {
-        cardKey,
-        project,
-        consecutiveFastExits: nextCount,
-        lastExitCode: info.exitCode ?? null,
-        lastStderrTail: info.stderrTail,
-        backoffUntil,
-        lastStartedAt: existing?.lastStartedAt,
-        firstFailedAt,
-        lastFailedAt: now,
-      });
-    } else {
-      this.resetFastExit(cardKey);
+  private isWorkerLive(
+    card: ProjectionCardRecord,
+    compositeKey: string,
+    hostedSessions: Set<string>,
+  ): boolean {
+    const currentSessionId = this.cardToSessionMap.get(compositeKey);
+    if (currentSessionId) {
+      if (hostedSessions.has(currentSessionId)) {
+        return true;
+      }
+      if (this.deps.repo) {
+        const s = this.deps.repo.find(currentSessionId)?.session;
+        if (s && (s.status === "running" || s.status === "starting" || s.status === "idle")) {
+          return true;
+        }
+      }
     }
+
+    if (this.deps.repo) {
+      const allSessions = this.deps.repo.list();
+      const match = allSessions.find(
+        (s) =>
+          s.workKey === card.key &&
+          (s.status === "running" ||
+            s.status === "starting" ||
+            s.status === "idle" ||
+            hostedSessions.has(s.id)),
+      );
+      if (match) return true;
+    }
+
+    return false;
   }
 
-  resetFastExit(cardKey: string): void {
-    this.backoffStates.delete(cardKey);
-  }
+  private async launchWorkerForCard(
+    card: ProjectionCardRecord,
+    compositeKey: string,
+    worktree: string,
+    runRecord: { row: Record<string, unknown> } | null,
+    lockedAfPath: string,
+  ): Promise<boolean> {
+    const sessionId = randomUUID();
+    const runId = card.run ?? undefined;
+    const statusFile = join(
+      this.statusDir,
+      `scope-${this.sanitize(card.project)}-${this.sanitize(runId ?? card.key)}-${sessionId}.json`,
+    );
 
-  getBackoffState(cardKey: string): CardBackoffState | undefined {
-    return this.backoffStates.get(cardKey);
-  }
-
-  handleProcessEvent(event: {
-    kind: string;
-    sessionId: string;
-    state?: string;
-    exitCode?: number | null;
-    error?: { message?: string; detail?: string };
-  }): void {
-    if (event.kind !== "session.process") {
-      return;
+    const rawAttempt = runRecord?.row?.attempt;
+    let attemptNum = 1;
+    if (typeof rawAttempt === "number") {
+      attemptNum = rawAttempt;
+    } else if (rawAttempt && typeof rawAttempt === "object" && "n" in rawAttempt) {
+      const nVal = Number((rawAttempt as { n: unknown }).n);
+      if (!Number.isNaN(nVal) && nVal >= 1) attemptNum = nVal;
+    } else if (typeof rawAttempt === "string") {
+      const parsed = Number(rawAttempt);
+      if (!Number.isNaN(parsed) && parsed >= 1) attemptNum = parsed;
     }
-    if (event.state !== "exited" && event.state !== "crashed") {
-      return;
+
+    let taskStr = card.key;
+    if (typeof runRecord?.row?.task === "string") {
+      taskStr = runRecord.row.task;
+    } else if (
+      rawAttempt &&
+      typeof rawAttempt === "object" &&
+      "task" in rawAttempt &&
+      typeof (rawAttempt as { task: unknown }).task === "string"
+    ) {
+      taskStr = (rawAttempt as { task: string }).task;
     }
 
-    const cardKey = this.sessionToCardMap.get(event.sessionId);
-    if (!cardKey) {
-      return;
-    }
+    const afScope = {
+      run: (runId ?? card.key) as string,
+      task: taskStr,
+      attempt: attemptNum,
+      statusFile,
+      afPath: lockedAfPath,
+    };
 
-    const startedAt = this.activeSessionStarts.get(event.sessionId);
-    const now = this.getNow();
-    const durationMs = startedAt !== undefined ? Math.max(0, now - startedAt) : 0;
-    const stderrTail = event.error?.detail ?? event.error?.message;
+    const rawProvider = runRecord?.row?.provider ?? card.provider;
+    const providerId = typeof rawProvider === "string" && rawProvider ? rawProvider : "claude";
+    const nowIso = new Date().toISOString();
 
-    this.recordWorkerExit(cardKey, {
-      exitCode: event.exitCode,
-      stderrTail,
-      durationMs,
-      exitedAt: now,
+    const session: Session = {
+      id: sessionId,
+      role: "agent",
+      startedBy: { kind: "user" },
+      purpose: card.title ?? card.key,
+      workKey: card.key,
+      scope: { projectId: card.project },
+      progress: null,
+      parentSessionId: null,
+      issue: null,
+      pr: null,
+      automationRunId: null,
+      endedAt: null,
+      status: "starting",
+      cwd: worktree,
+      worktreePath: worktree,
+      branch: null,
+      baseBranch: null,
+      projectId: card.project,
+      provider: providerId,
+      model: typeof runRecord?.row?.model === "string" ? runRecord.row.model : null,
+      effort: null,
+      autonomy: "full",
+      planMode: false,
+      resumeToken: null,
+      runnerId: this.deps.runner.runnerId() ?? null,
+      rootThreadId: sessionId,
+      title: card.title ?? card.key,
+      af_run: afScope.run,
+      afScope,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const token = this.deps.tokens.mint({
+      role: session.role,
+      sessionId: session.id,
+      projectId: session.projectId,
     });
 
-    this.activeSessionStarts.delete(event.sessionId);
-    this.sessionToCardMap.delete(event.sessionId);
-    this.cardToSessionMap.delete(cardKey);
+    this.sessionToCardMap.set(sessionId, compositeKey);
+    this.cardToSessionMap.set(compositeKey, sessionId);
+    this.sessionStartTimes.set(sessionId, Date.now());
+    this.sessionStatusFiles.set(sessionId, statusFile);
+    this.sessionTokens.set(sessionId, token);
+
+    const options = this.deps.launcher.sessionOptions(session, token);
+
+    try {
+      await this.deps.runner.request(
+        {
+          name: "session.start",
+          sessionId: session.id,
+          providerId: session.provider,
+          options,
+          input: undefined,
+        },
+        60_000,
+      );
+      return true;
+    } catch (error) {
+      const code = runnerErrorCode(error);
+      const scopeStatus = existsSync(statusFile) ? readScopeStatus(statusFile) : null;
+      const isRefused = code === "scope_refused" || scopeStatus?.scope === "refused";
+
+      if (isRefused) {
+        this.cleanupSession(sessionId, compositeKey, token, statusFile);
+        return false;
+      }
+
+      const isTransient =
+        code === "runner_unavailable" ||
+        code === "request_timeout" ||
+        code === "runner_disconnected" ||
+        code === "session_exists";
+      if (isTransient) {
+        if (code === "session_exists") {
+          this.deps.tokens.revoke(token);
+        } else {
+          this.cleanupSession(sessionId, compositeKey, token, statusFile);
+        }
+        return false;
+      }
+
+      this.cleanupSession(sessionId, compositeKey, token, statusFile);
+      if (!this.processedExitsForSession.has(sessionId)) {
+        this.processedExitsForSession.add(sessionId);
+        const errObj = error as { exitCode?: number; stderr?: string } | undefined;
+        const exitCode = typeof errObj?.exitCode === "number" ? errObj.exitCode : 1;
+        const stderrTail = typeof errObj?.stderr === "string" ? errObj.stderr : errorMessage(error);
+        this.recordWorkerExit(compositeKey, sessionId, {
+          exitCode,
+          stderrTail,
+          durationMs: 0,
+          exitedAt: Date.now(),
+        });
+      }
+      return false;
+    }
   }
 
-  getAttachFailedInboxItems(query?: ListInboxQuery): InboxItem[] {
-    if (query?.status !== undefined && query.status !== "open") {
-      return [];
+  handleProcessEvent(event: RunnerEvent): void {
+    if (event.kind !== "session.process") return;
+    if (event.state !== "exited" && event.state !== "crashed") return;
+
+    const compositeKey = this.sessionToCardMap.get(event.sessionId);
+    if (!compositeKey) return;
+
+    const statusFile = this.sessionStatusFiles.get(event.sessionId);
+    const scopeStatus = statusFile && existsSync(statusFile) ? readScopeStatus(statusFile) : null;
+    const isRefused = scopeStatus?.scope === "refused";
+    const isStoppedOrRunnerExit = event.reason === "stopped" || event.reason === "runner_exit";
+
+    if (
+      !isRefused &&
+      !isStoppedOrRunnerExit &&
+      !this.processedExitsForSession.has(event.sessionId)
+    ) {
+      this.processedExitsForSession.add(event.sessionId);
+      const startTime = this.sessionStartTimes.get(event.sessionId);
+      const durationMs = startTime ? Math.max(0, Date.now() - startTime) : 0;
+      if (durationMs <= (this.options.fastExitThresholdMs ?? 10_000)) {
+        this.recordWorkerExit(compositeKey, event.sessionId, {
+          exitCode: event.exitCode ?? (event.state === "crashed" ? 1 : 0),
+          stderrTail: event.error?.message ?? "",
+          durationMs,
+          exitedAt: Date.now(),
+        });
+      } else {
+        this.backoffStates.delete(compositeKey);
+      }
     }
-    if (query?.sessionId) {
-      return [];
+
+    if (this.cardToSessionMap.get(compositeKey) === event.sessionId) {
+      this.cardToSessionMap.delete(compositeKey);
     }
-    const now = this.getNow();
+    this.sessionToCardMap.delete(event.sessionId);
+    this.sessionStartTimes.delete(event.sessionId);
+    this.sessionStatusFiles.delete(event.sessionId);
+    const token = this.sessionTokens.get(event.sessionId);
+    if (token) {
+      this.deps.tokens.revoke(token);
+      this.sessionTokens.delete(event.sessionId);
+    }
+    if (statusFile && existsSync(statusFile)) {
+      try {
+        unlinkSync(statusFile);
+      } catch {}
+    }
+  }
+
+  private recordWorkerExit(compositeKey: string, _sessionId: string, info: WorkerExitInfo): void {
+    const existing = this.backoffStates.get(compositeKey);
+    const consecutiveFastExits = (existing?.consecutiveFastExits ?? 0) + 1;
     const maxFastExits = this.options.maxFastExits ?? 3;
-    const items: InboxItem[] = [];
+    const backoffMs = this.options.backoffMs ?? 300_000;
+    const now = Date.now();
+    const shouldBackoff = consecutiveFastExits >= maxFastExits;
+    const backoffUntil = shouldBackoff ? now + backoffMs : undefined;
 
-    for (const [cardKey, state] of this.backoffStates) {
-      if (query?.projectId && state.project !== query.projectId) {
-        continue;
-      }
-      if (state.consecutiveFastExits < maxFastExits) {
-        continue;
-      }
-      if (!state.backoffUntil || now > state.backoffUntil) {
-        continue;
-      }
+    const cardInfo = this.cardDetails.get(compositeKey);
+    const project = cardInfo?.project ?? existing?.project ?? "";
+    const cardKey = cardInfo?.cardKey ?? existing?.cardKey ?? "";
+    const run = cardInfo?.run ?? existing?.run;
 
-      const [project, key] = cardKey.split(":", 2);
-      const card = this.deps.db.getCard(project ?? state.project, key ?? cardKey);
-      const title = card?.title
-        ? `Attach failed: ${card.title}`
-        : `Attach failed: ${key ?? cardKey}`;
-      const exitDetail =
-        state.lastExitCode !== undefined && state.lastExitCode !== null
-          ? `exit code ${state.lastExitCode}`
-          : "process exited";
-      const stderrMsg = state.lastStderrTail ? `\n${state.lastStderrTail}` : "";
-      const body = `Worker exited ${state.consecutiveFastExits} consecutive times within ${Math.round((this.options.fastExitThresholdMs ?? 10_000) / 1000)}s (${exitDetail}). Attaching paused for ${Math.round((this.options.backoffMs ?? 300_000) / 60_000)} minutes.${stderrMsg}`;
+    const newState: CardBackoffState = {
+      compositeKey,
+      project,
+      cardKey,
+      run,
+      consecutiveFastExits,
+      lastExitCode: info.exitCode ?? 1,
+      lastStderrTail: info.stderrTail ?? "",
+      backoffUntil,
+      lastStartedAt: existing?.lastStartedAt ?? now,
+      firstFailedAt: existing?.firstFailedAt ?? now,
+      lastFailedAt: now,
+    };
+    this.backoffStates.set(compositeKey, newState);
+  }
 
-      const id = `af:${state.project}:${key ?? cardKey}:attach_failed`;
-      const createdAt = new Date(state.firstFailedAt ?? now).toISOString();
-      const updatedAt = new Date(state.lastFailedAt ?? now).toISOString();
-
-      items.push({
-        id,
-        kind: "attach_failed",
-        status: "open",
-        priority: "high",
-        notify: "failure",
-        title,
-        body,
-        projectId: state.project,
-        sessionId: null,
-        threadId: null,
-        itemId: null,
-        requestId: card?.request_id ?? null,
-        issue: null,
-        pr: null,
-        automationRunId: null,
-        attempts: state.consecutiveFastExits,
-        createdAt,
-        updatedAt,
-        resolvedAt: null,
-        resolution: {
-          af: {
-            op: "retry_attach",
-            endpoint: "/api/af/act",
-            project: state.project,
-            cardKey: key ?? cardKey,
-            ...(card?.run ? { run: card.run } : {}),
-            lastExitCode: state.lastExitCode ?? null,
-            lastStderrTail: state.lastStderrTail ?? null,
-          },
-        },
-      });
+  private cleanupSession(
+    sessionId: string,
+    compositeKey: string,
+    token?: string,
+    statusFile?: string,
+  ): void {
+    if (this.cardToSessionMap.get(compositeKey) === sessionId) {
+      this.cardToSessionMap.delete(compositeKey);
     }
+    this.sessionToCardMap.delete(sessionId);
+    this.sessionStartTimes.delete(sessionId);
+    this.sessionStatusFiles.delete(sessionId);
+    if (token) {
+      this.deps.tokens.revoke(token);
+      this.sessionTokens.delete(sessionId);
+    }
+    if (statusFile && existsSync(statusFile)) {
+      try {
+        unlinkSync(statusFile);
+      } catch {}
+    }
+  }
 
-    return items;
+  private async getHostedSessionIds(): Promise<Set<string> | null> {
+    try {
+      const status = await this.deps.runner.request({ name: "runner.status" }, 10_000);
+      return new Set(status.sessions.map((s) => s.sessionId));
+    } catch (error) {
+      this.deps.log?.(`attach loop: runner status failed: ${errorMessage(error)}`);
+      return null;
+    }
+  }
+
+  private async resolveAfPath(): Promise<string | null> {
+    if (this.options.lockedAfPath) return this.options.lockedAfPath;
+    try {
+      const stateRoot = this.deps.stateRoot ?? (await this.deps.invoker.resolveStateRoot());
+      if (!stateRoot) return null;
+      return resolveLockedAfPath(stateRoot, {
+        isLoginShellApplied: () => true,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  private sanitize(segment: string): string {
+    return segment.replace(/[^a-zA-Z0-9_-]/g, "_");
   }
 }
 
-export function getAttachFailedInboxItems(loop: AfAttachLoop, query?: ListInboxQuery): InboxItem[] {
-  return loop.getAttachFailedInboxItems(query);
+export function getAttachFailedInboxItems(
+  loop: AfAttachLoop,
+  db: ProjectionDb,
+  localHostId?: string,
+  now = Date.now(),
+): InboxItem[] {
+  const items: InboxItem[] = [];
+  for (const state of loop.getBackoffStates()) {
+    if (!state.backoffUntil || now >= state.backoffUntil) {
+      continue;
+    }
+    const card = db.getCard(state.project, state.cardKey);
+    if (card?.card_state !== "IDLE") {
+      continue;
+    }
+    if (localHostId && card.host !== localHostId) {
+      continue;
+    }
+    const id = `af:${state.project}:${state.cardKey}:attach_failed`;
+    const title = `Attach failed for ${card.title ?? state.cardKey}`;
+    const stderrText = state.lastStderrTail ? ` Stderr: ${state.lastStderrTail}` : "";
+    const body =
+      `Card ${state.cardKey} failed to attach ${state.consecutiveFastExits} consecutive times: exit code ${state.lastExitCode ?? "unknown"}.${stderrText}`.trim();
+    items.push({
+      id,
+      kind: "attach_failed",
+      status: "open",
+      priority: "high",
+      notify: "failure",
+      title,
+      body,
+      projectId: state.project,
+      sessionId: null,
+      threadId: null,
+      itemId: null,
+      requestId: null,
+      issue: null,
+      pr: null,
+      automationRunId: null,
+      attempts: state.consecutiveFastExits,
+      createdAt: new Date(state.firstFailedAt ?? now).toISOString(),
+      updatedAt: new Date(state.lastFailedAt ?? now).toISOString(),
+      resolvedAt: null,
+      resolution: {
+        af: {
+          project: state.project,
+          cardKey: state.cardKey,
+          ...(state.run ? { run: state.run } : {}),
+          exitCode: state.lastExitCode ?? null,
+          stderrTail: state.lastStderrTail ?? "",
+          backoffUntil: state.backoffUntil,
+        },
+      },
+    });
+  }
+  return items;
 }
