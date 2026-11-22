@@ -333,16 +333,16 @@ function createLiveAfLegacyGuard(
 }
 
 async function resolveHostId(
-  explicitHostId: string | (() => string | Promise<string>) | undefined,
+  explicitHostId: string | (() => string | Promise<string | null>) | undefined,
   homeDir: string,
   invoke: AfInvokeFn,
-): Promise<string> {
+): Promise<string | null> {
   if (explicitHostId) {
     return typeof explicitHostId === "function" ? explicitHostId() : explicitHostId;
   }
   const res = await invoke({ argv: ["host", "id"], cwd: homeDir, kind: "read", timeoutMs: 5000 });
   if (res.timedOut || res.code !== 0) {
-    return "default-host";
+    return null;
   }
   const trimmed = res.stdout.trim();
   if (
@@ -351,7 +351,7 @@ async function resolveHostId(
     trimmed.startsWith("{") ||
     /[\s\0\p{Cc}]/u.test(trimmed)
   ) {
-    return "default-host";
+    return null;
   }
   return trimmed;
 }
@@ -466,16 +466,16 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       ? createLiveAfLegacyGuard(projectionDb, afInvokeFn, paths.home)
       : DEFAULT_AF_LEGACY_GUARD);
 
-  let instanceResolvedHostId: string | undefined;
+  let instanceResolvedHostId: string | null | undefined;
   const hostId =
     opts.hostId ??
     (async () => {
       if (instanceResolvedHostId) return instanceResolvedHostId;
       const resolved = await resolveHostId(undefined, paths.home, afInvokeFn);
-      if (resolved !== "default-host") {
+      if (resolved) {
         instanceResolvedHostId = resolved;
       }
-      return resolved;
+      return resolved ?? "";
     });
   const testMode = opts.testMode ?? process.env.AFDESK_TEST === "1";
 

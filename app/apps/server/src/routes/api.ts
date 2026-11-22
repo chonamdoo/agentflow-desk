@@ -96,7 +96,7 @@ export function createApi(ctx: ApiContext) {
       getProjects: async () => getProjectionDb()?.getProjects() ?? [],
       getRun: async (project, run) => getProjectionDb()?.getRun(project, run) ?? null,
     },
-    hostId: ctx.hostId ?? "default-host",
+    hostId: ctx.hostId ?? "",
     homeDir: s.paths.home,
     testMode: ctx.testMode ?? process.env.AFDESK_TEST === "1",
     onAfterOp: ctx.onAfterOp,

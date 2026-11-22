@@ -1,6 +1,5 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ProjectionDb, projectionDbPath } from "@codeden/server";
 import { expect, type Page, test } from "@playwright/test";
 
 const launchUrl = () => {
@@ -46,13 +45,7 @@ const readAfCalls = (): AfInvokerCallRecord[] => {
     .map((line) => JSON.parse(line));
 };
 
-const applyE2eSnapshot = (home: string, snapshot: Parameters<ProjectionDb["applySnapshot"]>[0]) => {
-  const db = new ProjectionDb(projectionDbPath(home));
-  try {
-    db.applySnapshot(snapshot);
-  } finally {
-    db.close();
-  }
+const applyE2eSnapshot = (_home: string, snapshot: Record<string, unknown>) => {
   writeFileSync(join(e2eAfState(), "board.json"), JSON.stringify(snapshot));
   appendFileSync(
     join(e2eAfState(), "events.log"),
@@ -122,7 +115,10 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 request_id: null,
                 attempt: { task: "term-task", n: 1 },
                 waiting_on: "none",
-                scope: { frozen: false, leaves: [] },
+                scope: {
+                  frozen: false,
+                  leaves: [{ leaf: "leaf-term", members: 1, supervisor_alive: true }],
+                },
                 cleanup: { pending: ["stale-dir"], recovery: [] },
                 lock: { held: true, pid: 9999, verb: "terminal" },
                 card_state: "WORKING",

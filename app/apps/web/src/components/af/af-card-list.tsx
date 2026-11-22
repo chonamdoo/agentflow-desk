@@ -573,32 +573,38 @@ export function AfCardList({
                           <span className="text-2xs font-medium text-foreground">{question}</span>
                         )}
                         <div className="flex flex-wrap items-center gap-1">
-                          {choices.map((c) => (
-                            <Button
-                              key={`${actionKey}-${c.label}`}
-                              size="sm"
-                              variant="outline"
-                              disabled={Boolean(busyAction)}
-                              data-testid={`af-action-decide-${index}-${c.label}`}
-                              onClick={() =>
-                                void executeAf(
-                                  `act-${card.run}-${index}-${c.label}`,
-                                  "act",
-                                  {
-                                    project: projectId,
-                                    run: card.run,
-                                    op: "decide",
-                                    index,
-                                    choice: c.label,
-                                  },
-                                  `${c.label} 결정이 전달되었습니다.`,
-                                )
-                              }
-                            >
-                              <HelpCircle className="mr-1 size-3" />
-                              {c.label}
-                            </Button>
-                          ))}
+                          {choices
+                            .map((c, cIdx) => ({
+                              key: `${actionKey}-${cIdx}-${c.label}`,
+                              label: c.label,
+                              choiceIndex: cIdx,
+                            }))
+                            .map((c) => (
+                              <Button
+                                key={c.key}
+                                size="sm"
+                                variant="outline"
+                                disabled={Boolean(busyAction)}
+                                data-testid={`af-action-decide-${index}-${c.label}`}
+                                onClick={() =>
+                                  void executeAf(
+                                    `act-${card.run}-${index}-${c.choiceIndex}-${c.label}`,
+                                    "act",
+                                    {
+                                      project: projectId,
+                                      run: card.run,
+                                      op: "decide",
+                                      index,
+                                      choice: c.label,
+                                    },
+                                    `${c.label} 결정이 전달되었습니다.`,
+                                  )
+                                }
+                              >
+                                <HelpCircle className="mr-1 size-3" />
+                                {c.label}
+                              </Button>
+                            ))}
                         </div>
                       </div>
                     );

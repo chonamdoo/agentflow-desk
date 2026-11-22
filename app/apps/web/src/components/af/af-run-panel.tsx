@@ -87,13 +87,17 @@ export function AfRunPanel({
                 대기 중인 정리 작업: {cleanup.pending.length}건
               </div>
               <ul className="list-disc list-inside space-y-0.5 text-2xs font-mono text-muted-foreground">
-                {cleanup.pending.map((p) => {
-                  const text =
-                    typeof p === "object" && p !== null
-                      ? `${(p as { what?: string }).what || "작업"}${(p as { why?: string }).why ? ` (${(p as { why?: string }).why})` : ""}`
-                      : String(p);
-                  return <li key={`cleanup-${text}`}>{text}</li>;
-                })}
+                {cleanup.pending
+                  .map((p, i) => {
+                    const text =
+                      typeof p === "object" && p !== null
+                        ? `${(p as { what?: string }).what || "작업"}${(p as { why?: string }).why ? ` (${(p as { why?: string }).why})` : ""}`
+                        : String(p);
+                    return { key: `cleanup-${i}-${text}`, text };
+                  })
+                  .map((item) => (
+                    <li key={item.key}>{item.text}</li>
+                  ))}
               </ul>
             </div>
           )}

@@ -29,12 +29,12 @@ export function AfHoldBanner({ projectId }: { projectId?: string }) {
   const title = projectHold ? `저장소 보류 중 (${modeLabel})` : `전체 보류 중 (${modeLabel})`;
 
   const onClear = async () => {
-    if (!projectId) return;
+    if (!projectId || !projectHold) return;
     setBusy(true);
     try {
       await client.afOp("hold", { project: projectId, mode: "clear" });
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success(projectHold ? "저장소 보류가 해제되었습니다." : "보류가 해제되었습니다.");
+      toast.success("저장소 보류가 해제되었습니다.");
     } catch (err) {
       toast.error("보류 해제 실패", {
         description: err instanceof Error ? err.message : String(err),
@@ -53,7 +53,7 @@ export function AfHoldBanner({ projectId }: { projectId?: string }) {
         <ShieldAlert className="size-4 shrink-0" />
         <span>{title}</span>
       </div>
-      {projectId && (
+      {Boolean(projectId && projectHold) && (
         <Button
           size="sm"
           variant="outline"
@@ -81,7 +81,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
   const hold = projectHold ?? afState?.hold ?? null;
 
   const applyHold = async (mode: "pause" | "cancel" | "clear") => {
-    if (!projectId) return;
+    if (!projectId || (mode === "clear" && !projectHold)) return;
     setBusy(true);
     try {
       await client.afOp("hold", { project: projectId, mode });
@@ -101,6 +101,17 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
   };
 
   if (hold) {
+    if (!projectHold) {
+      return (
+        <div
+          data-testid="af-global-hold-badge"
+          className="flex items-center gap-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-500"
+        >
+          <ShieldAlert className="size-3.5" />
+          <span>전체 보류 중</span>
+        </div>
+      );
+    }
     return (
       <Button
         size="sm"

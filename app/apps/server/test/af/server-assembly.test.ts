@@ -30,6 +30,14 @@ describe("server af assembly and integration", () => {
         timedOut: false,
       };
     }
+    if (call.argv[0] === "host" && call.argv[1] === "id") {
+      return {
+        code: 0,
+        stdout: "host-1\n",
+        stderr: "",
+        timedOut: false,
+      };
+    }
     if (call.argv[0] === "project" && call.argv[1] === "add") {
       return {
         code: 0,
@@ -118,7 +126,10 @@ describe("server af assembly and integration", () => {
                 request_id: null,
                 attempt: null,
                 waiting_on: "none",
-                scope: { frozen: false, leaves: [] },
+                scope: {
+                  frozen: false,
+                  leaves: [{ leaf: "leaf-1", members: 1, supervisor_alive: true }],
+                },
                 cleanup: { pending: [], recovery: [] },
                 lock: { held: false },
                 card_state: "WORKING",

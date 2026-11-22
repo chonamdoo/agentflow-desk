@@ -92,7 +92,9 @@ node -e '
   try {
     fs.mkdirSync(stateRoot, { recursive: true });
     fs.appendFileSync(path.join(stateRoot, "af-calls.jsonl"), JSON.stringify({ cmd, args }) + "\\n");
-  } catch {}
+  } catch (err) {
+    console.error(err);
+  }
 ' "${afStateDir}" "$cmd" "$@"
 
 if [ "$cmd" = "state-root" ]; then
@@ -141,7 +143,9 @@ if [ "$cmd" = "start" ]; then
 fi
 
 if [ "$cmd" = "project" ] && [ "$1" = "add" ]; then
-  printf '{"ok":true,"kit":{"action":"installed","version":"0.2.0"}}\\n'
+  proj_path="$2"
+  [ -z "$proj_path" ] && proj_path="/repo"
+  printf '{"ok":true,"project":{"id":"proj-c13","path":"%s"},"kit":{"action":"installed","version":"0.2.0"}}\\n' "$proj_path"
   exit 0
 fi
 
