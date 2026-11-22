@@ -250,7 +250,9 @@ export function AfCardList({
         const isSelected = Boolean(card.run && card.run === selectedRunId);
         const grade = matchingRun?.scope?.grade ?? projectScope?.grade;
         const containment = matchingRun?.scope?.containment ?? projectScope?.containment;
-        const cleanupPending = matchingRun?.cleanup?.pending ?? [];
+        const cleanupPending = matchingRun?.cleanup?.pending?.length
+          ? matchingRun.cleanup.pending
+          : ((card as { cleanup?: { pending?: unknown[] } }).cleanup?.pending ?? []);
         const actions = matchingRun?.actions ?? [];
 
         return (
@@ -298,7 +300,10 @@ export function AfCardList({
                     data-testid="af-cleanup-pending"
                     className="inline-flex items-center rounded border border-amber-500/30 px-1.5 py-0.5 text-3xs font-medium text-amber-500"
                   >
-                    정리 대기: {cleanupPending.length}
+                    정리 대기:{" "}
+                    {cleanupPending
+                      .map((p) => (typeof p === "string" ? p : JSON.stringify(p)))
+                      .join(", ")}
                   </span>
                 )}
               </div>
@@ -327,18 +332,20 @@ export function AfCardList({
             </div>
 
             <div className="mt-3 flex flex-wrap items-center gap-1.5 pt-2 border-t border-border/40">
-              {card.card_state === "QUEUED" && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={Boolean(busyAction)}
-                  data-testid="af-action-start"
-                  onClick={() => openStartDialog(card)}
-                >
-                  <Play className="mr-1 size-3" />
-                  시작
-                </Button>
-              )}
+              {!card.run &&
+                (card.card_state === "IDLE" ||
+                  (card.card_state === "QUEUED" && !card.request_id)) && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={Boolean(busyAction)}
+                    data-testid="af-action-start"
+                    onClick={() => openStartDialog(card)}
+                  >
+                    <Play className="mr-1 size-3" />
+                    시작
+                  </Button>
+                )}
 
               {(card.card_state === "CANCELLED" || card.card_state === "MERGED") && (
                 <Button
@@ -376,7 +383,7 @@ export function AfCardList({
                   </Button>
                 )}
 
-              {card.run && card.card_state === "PAUSED" && (
+              {card.run && card.card_state === "PAUSED" && matchingRun?.desired !== "held" && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -517,7 +524,7 @@ export function AfCardList({
                 actions.map((act, index) => {
                   const actOp = act.op as string;
                   const actLabel = (act.label as string) || actOp;
-                  const actionKey = `${card.run}-${actOp}-${actLabel}-${(act.argv as string[] | undefined)?.join("_") || act.question || act.delta || ""}`;
+                  const actionKey = `${card.run}-${index}-${actOp}-${actLabel}-${(act.argv as string[] | undefined)?.join("_") || act.question || act.delta || ""}`;
                   if (actOp === "approve") {
                     return (
                       <Button

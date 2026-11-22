@@ -219,7 +219,7 @@ export interface RunningServer {
   close(opts?: { stopRunner?: boolean }): Promise<void>;
 }
 
-function createLiveAfLegacyGuard(
+export function createLiveAfLegacyGuard(
   projectionDb: ProjectionDb,
   afInvoker: AfInvokeFn,
   homeDir: string,
@@ -233,8 +233,18 @@ function createLiveAfLegacyGuard(
     for (const proj of projectionDb.getProjects()) {
       const run = projectionDb.getRun(proj.id, runId);
       if (run) {
+        const leaves = Array.isArray(run.row?.scope?.leaves)
+          ? (run.row.scope.leaves as Array<{
+              leaf?: string;
+              members?: number;
+              supervisor_alive?: boolean;
+            }>)
+          : [];
+        const hasLiveWorkerLeaf = leaves.some(
+          (l) => l.leaf !== "control" && (l.members ?? 0) > 0 && l.supervisor_alive === true,
+        );
         const hasLiveWorker =
-          run.card_state === "WORKING" ||
+          hasLiveWorkerLeaf ||
           (run.card_state !== "IDLE" &&
             session !== undefined &&
             (session.status === "running" || session.status === "waiting"));

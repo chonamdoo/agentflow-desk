@@ -64,10 +64,14 @@ export function ProjectSourcePicker({
         if (action) {
           toast.info(`Kit: ${action}`);
         }
-        if (!afProjId) {
-          throw new Error("Failed to register project: missing project ID from agentflow");
+        let createdRes: Awaited<ReturnType<typeof client.createProject>> | undefined;
+        try {
+          createdRes = await client.createProject(input);
+        } catch {
+          createdRes = undefined;
         }
-        let project: Project | undefined;
+        const norm = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+        let project: Project | undefined = createdRes?.project;
         const deadline = Date.now() + 5000;
         while (Date.now() < deadline) {
           const snap = await queryClient.fetchQuery({
@@ -75,7 +79,12 @@ export function ProjectSourcePicker({
             queryFn: () => client.getSnapshot(),
             staleTime: 0,
           });
-          const found = snap.projects.find((p) => p.id === afProjId);
+          const found = snap.projects.find(
+            (p) =>
+              (afProjId && p.id === afProjId) ||
+              (createdRes && p.id === createdRes.project.id) ||
+              norm(p.path) === norm(input.source.path),
+          );
           if (found) {
             project = found;
             break;
@@ -83,11 +92,11 @@ export function ProjectSourcePicker({
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
         if (!project) {
-          throw new Error(`Project ${afProjId} was registered but not found in server snapshot`);
+          throw new Error(`Project was registered but not found in server snapshot`);
         }
         return {
           project,
-          detected: {
+          detected: createdRes?.detected ?? {
             github: null,
             packageManager: null,
             suggestedSetupCommands: [],
@@ -95,7 +104,22 @@ export function ProjectSourcePicker({
           afMode: true,
         };
       }
-      return { ...(await client.createProject(input)), afMode: false };
+      const created = await client.createProject(input);
+      try {
+        const afRes = (await client.afOp("project-add", { path: created.project.path })) as {
+          code?: number;
+          timedOut?: boolean;
+          kit?: { action?: string };
+        };
+        if (afRes?.kit?.action) {
+          toast.info(`Kit: ${afRes.kit.action}`);
+        }
+      } catch (err) {
+        toast.error("Failed to register cloned project with agentflow", {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return { ...created, afMode: false };
     },
     onSuccess: async ({ project, detected, afMode }) => {
       if (!afMode) {

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WSContext } from "hono/ws";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type RunningServer, startServer } from "../../src";
+import { createLiveAfLegacyGuard, type RunningServer, startServer } from "../../src";
 import { ProjectionDb, projectionDbPath } from "../../src/af/projection-db";
 import type { AfCall, AfResult } from "../../src/af/routes-table";
 import type { Db } from "../../src/db/client";
@@ -366,13 +366,105 @@ describe("server af assembly and integration", () => {
         hold: { scope: string; gen: number; mode: string } | null;
         projects: Array<{ id: string; hold: { scope: string; gen: number; mode: string } | null }>;
       };
-      expect(state.hold).toEqual({ gen: 1, mode: "pause", scope: "global" });
+      expect(state.hold).toBeNull();
       const pGlobal = state.projects.find((p) => p.id === "p-global-held");
       const pRepo = state.projects.find((p) => p.id === "p-repo-held");
       expect(pGlobal?.hold).toBeNull();
       expect(pRepo?.hold).toEqual({ gen: 2, mode: "pause", scope: "repo" });
     } finally {
       await s.close();
+      customDb.close();
+    }
+  });
+
+  it("verifies createLiveAfLegacyGuard checks worker leaves not control leaves", () => {
+    const customDb = new ProjectionDb(join(home, "guard-test.db"));
+    customDb.applySnapshot({
+      schema: "af-board/1",
+      state_root: "/var/af/state",
+      projects: [
+        {
+          id: "p-guard",
+          path: "/work/p-guard",
+          kit: { version: "0.2.0", digest: "test", capabilities: [], differs_from_machine: false },
+          board: {
+            cards: [
+              {
+                key: "run:run-control-only",
+                origin: null,
+                title: "Run Control Only",
+                provider: "codex",
+                host: "host-1",
+                request_id: null,
+                run: "run-control-only",
+                card_state: "WORKING",
+              },
+              {
+                key: "run:run-with-worker",
+                origin: null,
+                title: "Run With Worker",
+                provider: "codex",
+                host: "host-1",
+                request_id: null,
+                run: "run-with-worker",
+                card_state: "WORKING",
+              },
+            ],
+            runs: [
+              {
+                run: "run-control-only",
+                desired: "live",
+                intent_pending: false,
+                origin: null,
+                request_id: null,
+                attempt: null,
+                waiting_on: "none",
+                card_state: "WORKING",
+                scope: {
+                  frozen: false,
+                  leaves: [{ leaf: "control", members: 1, supervisor_alive: true }],
+                },
+                cleanup: { pending: [], recovery: [] },
+                lock: { held: false },
+              },
+              {
+                run: "run-with-worker",
+                desired: "live",
+                intent_pending: false,
+                origin: null,
+                request_id: null,
+                attempt: null,
+                waiting_on: "none",
+                card_state: "WORKING",
+                scope: {
+                  frozen: false,
+                  leaves: [
+                    { leaf: "control", members: 1, supervisor_alive: true },
+                    { leaf: "worker-1", members: 1, supervisor_alive: true },
+                  ],
+                },
+                cleanup: { pending: [], recovery: [] },
+                lock: { held: false },
+              },
+            ],
+          },
+        },
+      ],
+      global: { hold: null },
+    });
+
+    try {
+      const guard = createLiveAfLegacyGuard(
+        customDb,
+        async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+        home,
+      );
+      const controlStatus = guard.runStatus("run-control-only");
+      expect(controlStatus?.hasLiveWorker).toBe(false);
+
+      const workerStatus = guard.runStatus("run-with-worker");
+      expect(workerStatus?.hasLiveWorker).toBe(true);
+    } finally {
       customDb.close();
     }
   });

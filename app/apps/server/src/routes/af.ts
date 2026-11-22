@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { z } from "zod";
+import { canonicalPath } from "../af/legacy-guard";
 import { UuidSchema } from "../af/routes-schemas";
 import {
   AF_ROUTES,
@@ -89,10 +90,18 @@ async function resolveCwd(
     throw badRequest("Missing project");
   }
   const projects = await deps.projection.getProjects();
-  const matched = projects.find((item) => item.id === project);
+  const matched = projects.find(
+    (item) => item.id === project || canonicalPath(item.path) === canonicalPath(project),
+  );
   if (matched) return matched.path;
   const fallback = deps.resolveProjectPath ? await deps.resolveProjectPath(project) : undefined;
-  if (fallback) return fallback;
+  if (fallback) {
+    const matchedFallback = projects.find(
+      (item) => canonicalPath(item.path) === canonicalPath(fallback),
+    );
+    if (matchedFallback) return matchedFallback.path;
+    return fallback;
+  }
   throw notFound(`Unknown project: ${project}`, "project_not_found");
 }
 

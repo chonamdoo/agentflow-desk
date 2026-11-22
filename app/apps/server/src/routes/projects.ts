@@ -54,7 +54,6 @@ export function mergeProjectsWithAf(
       consumedStoredIds.add(existing.id);
       merged.push({
         ...existing,
-        id: afProj.id,
         path: afProj.path,
       });
     } else {
@@ -119,7 +118,13 @@ export function projectRoutes(
     .get("/:id", (c) => {
       const id = c.req.param("id");
       const list = mergeProjectsWithAf(s.projects.list({ includeArchived: true }), projectionDb);
-      const found = list.find((p) => p.id === id);
+      const found =
+        list.find((p) => p.id === id) ??
+        list.find((p) => {
+          const pdb = typeof projectionDb === "function" ? projectionDb() : projectionDb;
+          const afProj = pdb?.getProjects().find((af) => af.id === id);
+          return Boolean(afProj && canonicalPath(p.path) === canonicalPath(afProj.path));
+        });
       if (found) return c.json(found);
       return c.json(s.projects.get(id));
     })

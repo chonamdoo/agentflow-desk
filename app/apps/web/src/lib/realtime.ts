@@ -83,12 +83,37 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     for (const l of listeners) l(env);
   };
 
-  const load = () =>
-    queryClient.fetchQuery({
-      queryKey: snapshotKey,
-      queryFn: () => client.getSnapshot(),
-      staleTime: 0,
+  let inFlight: Promise<Snapshot> | null = null;
+  let queued = false;
+
+  const doFetch = async (): Promise<Snapshot> => {
+    const snap = await client.getSnapshot();
+    const current = queryClient.getQueryData<Snapshot>(snapshotKey);
+    let resolved = snap;
+    if (current && current.seq > snap.seq) {
+      resolved = {
+        ...current,
+        af: snap.af,
+      };
+    }
+    queryClient.setQueryData(snapshotKey, resolved);
+    return resolved;
+  };
+
+  const load = async (): Promise<Snapshot> => {
+    if (inFlight) {
+      queued = true;
+      return inFlight;
+    }
+    inFlight = doFetch().finally(() => {
+      inFlight = null;
+      if (queued && !stopped) {
+        queued = false;
+        void load();
+      }
     });
+    return inFlight;
+  };
 
   const connect = (fromSeq: number) => {
     unsubscribe?.();
@@ -111,10 +136,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           // The server can't replay the gap: reload everything and resubscribe.
           void load().then((snap) => {
             if (stopped) return;
-            conn().setSeq(snap.seq);
+            const effectiveSeq = Math.max(snap.seq, conn().seq);
+            conn().setSeq(effectiveSeq);
             void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
             if (msg.reason !== "projection_updated") {
-              connect(snap.seq);
+              connect(effectiveSeq);
             }
           });
           break;

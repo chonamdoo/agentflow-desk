@@ -65,6 +65,12 @@ describe("realtime runner status", () => {
     const { snapshot, client, push } = await liveClient();
     const queryClient = new QueryClient();
     let subscribeCount = 0;
+    let getSnapshotCount = 0;
+    const origGetSnapshot = client.getSnapshot.bind(client);
+    client.getSnapshot = async () => {
+      getSnapshotCount += 1;
+      return origGetSnapshot();
+    };
     const origSubscribe = client.subscribe.bind(client);
     client.subscribe = (fromSeq, onMessage) => {
       subscribeCount += 1;
@@ -77,13 +83,101 @@ describe("realtime runner status", () => {
       .toBe(snapshot.seq);
 
     expect(subscribeCount).toBe(1);
+    expect(getSnapshotCount).toBe(1);
 
     push({ type: "resync", reason: "projection_updated", seq: snapshot.seq });
 
-    await new Promise((r) => setTimeout(r, 50));
+    await expect.poll(() => getSnapshotCount).toBe(2);
     expect(subscribeCount).toBe(1);
 
     push({ type: "resync", reason: "gap", seq: snapshot.seq });
     await expect.poll(() => subscribeCount).toBe(2);
+  });
+
+  it("preserves newer live domain events when late snapshot arrives on projection_updated", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    let resolveSnapshot: ((snap: Snapshot) => void) | undefined;
+    const origGetSnapshot = client.getSnapshot.bind(client);
+    let calls = 0;
+    client.getSnapshot = () => {
+      calls += 1;
+      if (calls === 1) return origGetSnapshot();
+      return new Promise<Snapshot>((resolve) => {
+        resolveSnapshot = resolve;
+      });
+    };
+
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    push({ type: "resync", reason: "projection_updated", seq: snapshot.seq });
+    await expect.poll(() => Boolean(resolveSnapshot)).toBe(true);
+
+    const nextSeq = snapshot.seq + 1;
+    const session = {
+      ...(snapshot.sessions[0] ?? {
+        id: "sess-late-race",
+        projectId: snapshot.projects[0]?.id ?? "p-1",
+        role: "agent" as const,
+        parentSessionId: null,
+        title: "Late Session",
+        provider: "codex",
+        model: "gpt-6.1-sol",
+        effort: "high" as const,
+        autonomy: "autonomous" as const,
+        status: "running" as const,
+        cwd: "/repo",
+        worktreePath: null,
+        branch: null,
+        baseBranch: null,
+        issue: null,
+        pr: null,
+        resumeToken: null,
+        runnerId: null,
+        automationRunId: null,
+        rootThreadId: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }),
+      id: "sess-late-race",
+      title: "Late Session",
+    };
+    push({
+      type: "events",
+      events: [
+        {
+          seq: nextSeq,
+          sessionId: null,
+          ts: new Date().toISOString(),
+          type: "session.created",
+          payload: { session },
+        },
+      ],
+    });
+
+    await expect.poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq).toBe(nextSeq);
+
+    resolveSnapshot?.({
+      ...snapshot,
+      seq: snapshot.seq,
+      af: {
+        projects: [],
+        cards: [],
+        runs: [],
+        state_root_warning: null,
+      },
+    });
+
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.af?.projects)
+      .toEqual([]);
+
+    const cached = queryClient.getQueryData<Snapshot>(snapshotKey);
+    expect(cached?.seq).toBe(nextSeq);
+    expect(cached?.sessions.some((s) => s.id === "sess-late-race")).toBe(true);
+    expect(useConnectionStore.getState().seq).toBe(nextSeq);
   });
 });

@@ -68,7 +68,13 @@ export function ProjectPage({
   useEffect(() => {
     if (showArchived) sessionsRef.current?.scrollIntoView({ block: "start" });
   }, [showArchived]);
-  const project = data?.projects.find((p) => p.id === projectId);
+  const normPath = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const project =
+    data?.projects.find((p) => p.id === projectId) ??
+    data?.projects.find((p) => {
+      const afProj = data.af?.projects?.find((af) => af.id === projectId);
+      return Boolean(afProj && normPath(p.path) === normPath(afProj.path));
+    });
   if (!data || !project) return null;
   const counts = sessionCounts(data, projectId);
   const active = activeSessions(data.sessions, projectId);
@@ -81,9 +87,16 @@ export function ProjectPage({
     ...(showArchived ? { archived: true } : {}),
   };
 
-  const afProject = data.af?.projects?.find((p) => p.id === projectId);
+  const afProject = data.af?.projects?.find(
+    (p) =>
+      p.id === projectId || Boolean(project?.path && normPath(p.path) === normPath(project.path)),
+  );
+  const effectiveAfProjId = afProject?.id ?? projectId;
   const kit = afProject?.kit;
-  const runs = afProject?.runs ?? data.af?.runs?.filter((r) => r.project === projectId) ?? [];
+  const runs =
+    afProject?.runs ??
+    data.af?.runs?.filter((r) => r.project === effectiveAfProjId || r.project === projectId) ??
+    [];
   const selectedRun = selectedRunId ? runs.find((r) => r.run === selectedRunId) : null;
 
   const handleKitInstall = async () => {
@@ -162,7 +175,7 @@ export function ProjectPage({
         }
         actions={
           <>
-            <AfHoldButton projectId={projectId} />
+            <AfHoldButton projectId={effectiveAfProjId} />
             {factory && <OpenFactoryViewButton projectId={projectId} />}
             <Button size="sm" variant="ghost" asChild>
               <Link to="/projects/$projectId/vision" params={{ projectId }}>
@@ -204,7 +217,7 @@ export function ProjectPage({
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
         <div className="mx-auto w-full max-w-6xl space-y-8 px-6 py-6">
-          <AfHoldBanner projectId={projectId} />
+          <AfHoldBanner projectId={effectiveAfProjId} />
           {tab === "github" ? (
             <ProjectGithub project={project} />
           ) : tab === "settings" ? (
@@ -220,7 +233,7 @@ export function ProjectPage({
                   <SectionLabel>AgentFlow 작업 (Cards)</SectionLabel>
                 </div>
                 <AfCardList
-                  projectId={projectId}
+                  projectId={effectiveAfProjId}
                   selectedRunId={selectedRunId}
                   onSelectRun={setSelectedRunId}
                 />

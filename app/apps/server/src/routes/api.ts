@@ -96,6 +96,12 @@ export function createApi(ctx: ApiContext) {
       getProjects: async () => getProjectionDb()?.getProjects() ?? [],
       getRun: async (project, run) => getProjectionDb()?.getRun(project, run) ?? null,
     },
+    resolveProjectPath: async (idOrPath: string) => {
+      const p = s.projects
+        .list({ includeArchived: true })
+        .find((x) => x.id === idOrPath || canonicalPath(x.path) === canonicalPath(idOrPath));
+      return p?.path;
+    },
     hostId: ctx.hostId ?? "",
     homeDir: s.paths.home,
     testMode: ctx.testMode ?? process.env.AFDESK_TEST === "1",
@@ -223,9 +229,6 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
   const projects = dump.projects.map((p) => {
     const boardMeta = projectionDb.getBoardMeta(p.id);
     const rawHold = boardMeta?.control?.hold ?? null;
-    if (!globalHold && rawHold?.scope === "global") {
-      globalHold = rawHold;
-    }
     const hold = rawHold?.scope === "global" ? null : rawHold;
     const scope = boardMeta?.scope
       ? {
@@ -244,7 +247,15 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
     if (projectMismatch) {
       anyProjectMismatch = true;
     }
-    const cards = dump.cards.filter((c) => c.project === p.id);
+    const cards = dump.cards
+      .filter((c) => c.project === p.id)
+      .map((c) => {
+        const req = boardMeta?.requests?.find((r) => r.id === c.request_id);
+        return {
+          ...c,
+          cleanup: req?.cleanup ?? undefined,
+        };
+      });
     const runs = dump.runs.filter((r) => r.project === p.id).map((r) => r.row);
     return {
       id: p.id,
@@ -259,15 +270,36 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
     };
   });
 
+  let mismatchedPath: string | null = null;
   const globalMismatch = Boolean(
     canonMachineRoot && stateRootFromMeta && canonicalPath(stateRootFromMeta) !== canonMachineRoot,
   );
+  if (globalMismatch) {
+    mismatchedPath = stateRootFromMeta;
+  } else if (anyProjectMismatch) {
+    const projMismatch = dump.projects.find((p) => {
+      const bm = projectionDb.getBoardMeta(p.id);
+      const sr = bm?.project?.state_root;
+      return canonMachineRoot && sr && canonicalPath(sr) !== canonMachineRoot;
+    });
+    if (projMismatch) {
+      const bm = projectionDb.getBoardMeta(projMismatch.id);
+      mismatchedPath = bm?.project?.state_root ?? stateRootFromMeta;
+    }
+  }
   const stateRootMismatch = globalMismatch || anyProjectMismatch;
   const stateRootWarning = stateRootMismatch
-    ? `Host state root (${machineStateRoot}) differs from af state root (${stateRootFromMeta})`
+    ? `Host state root (${machineStateRoot}) differs from af state root (${mismatchedPath ?? stateRootFromMeta}). Run \`af doctor\` to resolve.`
     : null;
 
-  const allCards = dump.cards.map((c) => ({ ...c }));
+  const allCards = dump.cards.map((c) => {
+    const boardMeta = projectionDb.getBoardMeta(c.project);
+    const req = boardMeta?.requests?.find((r) => r.id === c.request_id);
+    return {
+      ...c,
+      cleanup: req?.cleanup ?? undefined,
+    };
+  });
   const allRuns = dump.runs.map((r) => ({ ...r.row, project: r.project }));
 
   return {

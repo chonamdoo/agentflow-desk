@@ -66,6 +66,7 @@ export const AfCardSchema = z.object({
   run: z.string().nullable().optional(),
   card_state: z.string(),
   project: z.string().optional(),
+  cleanup: z.object({ pending: z.array(z.unknown()).default([]) }).optional(),
 });
 export type AfCard = z.infer<typeof AfCardSchema>;
 
