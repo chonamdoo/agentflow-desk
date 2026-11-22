@@ -3,15 +3,23 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import uuid
+
+import pytest
 
 TESTS_ROOT = Path(__file__).resolve().parent.parent
 if str(TESTS_ROOT) not in sys.path:
     sys.path.insert(0, str(TESTS_ROOT))
 
 from afdesk import harness, session_driver
+
+
+PR_URL = "https://github.com/example/repo/pull/42"
+MOVED_SHA = "0123456789abcdef0123456789abcdef01234567"
+RUN_ID = "0192f3a4-5b6c-7000-8000-000000000001"
 
 
 def _control_records(common: Path) -> list[dict]:
@@ -26,7 +34,7 @@ def _control_records(common: Path) -> list[dict]:
 
 
 def _setup_repo_and_run(tmp_path: Path):
-    af = Path(os.environ.get("AF_BIN", "/tmp/af-m46-cargo-target/debug/af"))
+    af = harness.default_af_bin()
     state = tmp_path / "state"
     home = tmp_path / "home"
     repo_dir = tmp_path / "repo"
@@ -82,22 +90,21 @@ def _setup_repo_and_run(tmp_path: Path):
     return repo, run, done_sha, af, state, home
 
 
-def _publish_pr(
-    repo, run, done_sha, af, state, home, tmp_path, pr_number: int = 42
-):
-    bare = tmp_path / f"bare-{pr_number}.git"
+def _publish_pr(repo, run, done_sha, af, state, home, tmp_path):
+    bare = tmp_path / "remote.git"
     subprocess.run(
         ["git", "init", "--bare", str(bare)], check=True, capture_output=True
     )
-    harness.run_git(repo.path, "remote", "add", "origin", str(bare))
-    harness.run_git(repo.path, "push", "origin", "main")
-    gh_bin = tmp_path / f"pub-gh-bin-{pr_number}"
+    for args in [("remote", "add", "origin", str(bare)), ("push", "origin", "main")]:
+        git = harness.run_git(repo.path, *args)
+        assert git.returncode == 0, git.stdout + git.stderr
+    gh_bin = tmp_path / "pub-gh-bin"
     gh_bin.mkdir()
     fake_gh = gh_bin / "gh"
     fake_gh.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi\n'
-        f'echo "https://github.com/example/repo/pull/{pr_number}"\n'
+        f'echo "{PR_URL}"\n'
         "exit 0\n",
         encoding="utf-8",
     )
@@ -112,53 +119,131 @@ def _publish_pr(
         home=home,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout)["url"] == PR_URL
+    opened = [r["payload"] for r in _control_records(repo.common) if r["type"] == "pr.opened"]
+    assert opened == [{"run": run.run_id, "sha": done_sha, "url": PR_URL, "number": 42}]
 
 
-def _create_fake_gh(bin_dir: Path) -> Path:
+def _create_fake_gh(bin_dir: Path, head: str) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     fake_gh = bin_dir / "gh"
+    state = bin_dir / "pr.json"
+    state.write_text(json.dumps({"state": "OPEN", "headRefOid": head, "calls": []}), encoding="utf-8")
     fake_gh.write_text(
         "#!/bin/sh\n"
-        'if [ -n "$GH_LOG" ]; then\n'
-        '    echo "$*" >> "$GH_LOG"\n'
-        "fi\n"
-        'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then\n'
-        "    exit 0\n"
-        "fi\n"
-        'if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then\n'
-        '    if [ "$GH_MERGE_MODE" = "fail" ]; then\n'
-        '        echo "head commit does not match" >&2\n'
-        "        exit 1\n"
-        "    fi\n"
-        "    exit 0\n"
-        "fi\n"
-        'if [ "$1" = "pr" ] && [ "$2" = "view" ]; then\n'
-        '    if [ "$GH_VIEW_MODE" = "fail" ]; then\n'
-        '        echo "view failed" >&2\n'
-        "        exit 1\n"
-        '    elif [ "$GH_VIEW_MODE" = "not_merged" ]; then\n'
-        '        echo \'{"state":"OPEN","headRefOid":"\'"$GH_VIEW_SHA"\'"}\'\n'
-        "        exit 0\n"
-        '    elif [ "$GH_VIEW_MODE" = "mismatch" ]; then\n'
-        '        echo \'{"state":"MERGED","headRefOid":"0000000000000000000000000000000000000000"}\'\n'
-        "        exit 0\n"
-        "    else\n"
-        '        echo \'{"state":"MERGED","headRefOid":"\'"$GH_VIEW_SHA"\'"}\'\n'
-        "        exit 0\n"
-        "    fi\n"
-        "fi\n"
-        "exit 0\n",
+        f"exec {shlex.quote(sys.executable)} - {shlex.quote(str(state))} \"$@\" <<'PY'\n"
+        """import json
+import os
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+args = sys.argv[2:]
+pr = json.loads(path.read_text(encoding="utf-8"))
+pr["calls"].append(args)
+path.write_text(json.dumps(pr), encoding="utf-8")
+
+if args[:2] == ["pr", "merge"]:
+    if args[3:5] != ["--merge", "--match-head-commit"] or len(args) != 6:
+        sys.exit("expected --merge --match-head-commit <sha>")
+    pr["headRefOid"] = os.environ.get("GH_HEAD_AT_MERGE", pr["headRefOid"])
+    path.write_text(json.dumps(pr), encoding="utf-8")
+    if args[5] != pr["headRefOid"]:
+        sys.exit("head commit does not match")
+    if pr["state"] != "OPEN":
+        sys.exit("PR is already merged")
+    pr["state"] = "MERGED"
+    path.write_text(json.dumps(pr), encoding="utf-8")
+elif args[:2] == ["pr", "view"]:
+    mode = os.environ.get("GH_VIEW_MODE")
+    if mode == "fail":
+        sys.exit("view failed")
+    if mode == "invalid":
+        print("invalid JSON")
+        sys.exit(0)
+    print(json.dumps({
+        "state": "OPEN" if mode == "not_merged" else pr["state"],
+        "headRefOid": "0" * 40 if mode == "mismatch" else pr["headRefOid"],
+    }))
+else:
+    sys.exit(f"unexpected gh invocation: {args}")
+PY
+""",
         encoding="utf-8",
     )
     fake_gh.chmod(0o755)
-    return fake_gh
+    return state
+
+
+def _read_pr(state: Path) -> dict:
+    return json.loads(state.read_text(encoding="utf-8"))
+
+
+def _merge_call(sha: str) -> list[str]:
+    return ["pr", "merge", PR_URL, "--merge", "--match-head-commit", sha]
+
+
+def _view_call() -> list[str]:
+    return ["pr", "view", PR_URL, "--json", "state,headRefOid"]
+
+
+def test_merge_help(tmp_path: Path):
+    for args in (["merge", "--help"], ["help", "merge"]):
+        res = harness.run_af_env(
+            args,
+            cwd=tmp_path,
+            binary=harness.default_af_bin(),
+            home=tmp_path / "home",
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "af merge --run <run> --expect <sha>" in res.stdout
+        assert "af merge --run <run> --observed" in res.stdout
+
+
+@pytest.mark.parametrize(("installed", "missing"), [(["afdesk/1"], "afdesk/3"), (["afdesk/3"], "afdesk/1")])
+def test_merge_rejects_old_kit(tmp_path: Path, installed: list[str], missing: str):
+    af = harness.default_af_bin()
+    repo = harness.new_repo(tmp_path / "repo", binary=af)
+    manifest = repo.common / "agent-flow" / "kit" / "kit.json"
+    kit = json.loads(manifest.read_text(encoding="utf-8"))
+    assert set(kit["kit"]["capabilities"]) >= {"afdesk/1", "afdesk/3"}
+    kit["kit"]["capabilities"] = installed
+    manifest.write_text(json.dumps(kit), encoding="utf-8")
+    res = harness.run_af_env(
+        ["merge", "--run", RUN_ID, "--observed"],
+        cwd=repo.path,
+        binary=af,
+        state_root=repo.state_root,
+        home=repo.home,
+    )
+    assert res.returncode == 78, res.stdout + res.stderr
+    assert res.stderr.startswith("af: kit_too_old:")
+    assert f'capability "{missing}"' in res.stderr
+
+
+def test_merge_requires_recorded_pr(tmp_path: Path):
+    repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
+    gh_dir = tmp_path / "gh-bin"
+    pr = _create_fake_gh(gh_dir, done_sha)
+    res = harness.run_af_env(
+        ["merge", "--run", run.run_id, "--observed"],
+        env={"PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+        cwd=repo.path,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "pr.opened" in res.stderr
+    assert _read_pr(pr)["calls"] == []
+    assert not any(r["type"] == "pr.merged" for r in _control_records(repo.common))
 
 
 def test_merge_requires_expected_sha(tmp_path: Path):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
-    _create_fake_gh(gh_dir)
+    pr = _create_fake_gh(gh_dir, done_sha)
     env = {
         "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "AF_HUMAN_SURFACE": "1",
@@ -173,6 +258,7 @@ def test_merge_requires_expected_sha(tmp_path: Path):
     )
     assert res.returncode == 2, res.stdout + res.stderr
     assert "active merge requires --expect" in res.stderr
+    assert _read_pr(pr)["calls"] == []
     recs = [
         r for r in _control_records(repo.common) if r["type"] == "pr.merged"
     ]
@@ -182,14 +268,13 @@ def test_merge_requires_expected_sha(tmp_path: Path):
 def test_merge_passes_match_head_commit(tmp_path: Path):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
+    git = harness.run_git(repo.path, "remote", "set-url", "--push", "origin", "https://github.com/other/repo.git")
+    assert git.returncode == 0, git.stdout + git.stderr
     gh_dir = tmp_path / "gh-bin"
-    _create_fake_gh(gh_dir)
-    gh_log = tmp_path / "gh.log"
+    pr = _create_fake_gh(gh_dir, done_sha)
     env = {
         "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "AF_HUMAN_SURFACE": "1",
-        "GH_LOG": str(gh_log),
-        "GH_VIEW_SHA": done_sha,
     }
     res = harness.run_af_env(
         ["merge", "--run", run.run_id, "--expect", done_sha],
@@ -200,11 +285,27 @@ def test_merge_passes_match_head_commit(tmp_path: Path):
         home=home,
     )
     assert res.returncode == 0, res.stdout + res.stderr
-    log_lines = gh_log.read_text(encoding="utf-8").splitlines()
-    merge_lines = [line for line in log_lines if "pr merge" in line]
-    assert len(merge_lines) == 1
-    assert "--match-head-commit" in merge_lines[0]
-    assert done_sha in merge_lines[0]
+    assert _read_pr(pr) == {
+        "state": "MERGED",
+        "headRefOid": done_sha,
+        "calls": [_merge_call(done_sha), _view_call()],
+    }
+    again = harness.run_af_env(
+        ["merge", "--run", run.run_id, "--observed"],
+        env=env,
+        cwd=repo.path,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert json.loads(again.stdout) == {
+        "run": run.run_id,
+        "sha": done_sha,
+        "observed": False,
+        "already_merged": True,
+    }
+    assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call()]
     recs = [
         r for r in _control_records(repo.common) if r["type"] == "pr.merged"
     ]
@@ -220,14 +321,15 @@ def test_merge_refuses_head_moved_between_query_and_merge(tmp_path: Path):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
-    _create_fake_gh(gh_dir)
-    gh_log = tmp_path / "gh.log"
+    pr = _create_fake_gh(gh_dir, done_sha)
+    before = subprocess.run(
+        [str(gh_dir / "gh"), *_view_call()], check=True, capture_output=True, text=True
+    )
+    assert json.loads(before.stdout) == {"state": "OPEN", "headRefOid": done_sha}
     env = {
         "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "AF_HUMAN_SURFACE": "1",
-        "GH_LOG": str(gh_log),
-        "GH_MERGE_MODE": "fail",
-        "GH_VIEW_SHA": done_sha,
+        "GH_HEAD_AT_MERGE": MOVED_SHA,
     }
     res = harness.run_af_env(
         ["merge", "--run", run.run_id, "--expect", done_sha],
@@ -239,6 +341,12 @@ def test_merge_refuses_head_moved_between_query_and_merge(tmp_path: Path):
     )
     assert res.returncode == 2, res.stdout + res.stderr
     assert "sha_mismatch" in res.stderr
+    assert "head commit does not match" in res.stderr
+    assert _read_pr(pr) == {
+        "state": "OPEN",
+        "headRefOid": MOVED_SHA,
+        "calls": [_view_call(), _merge_call(done_sha)],
+    }
     recs = [
         r for r in _control_records(repo.common) if r["type"] == "pr.merged"
     ]
@@ -249,17 +357,13 @@ def test_merge_refuses_sha_not_done(tmp_path: Path):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
-    _create_fake_gh(gh_dir)
-    gh_log = tmp_path / "gh.log"
-    bad_sha = "0123456789abcdef0123456789abcdef01234567"
+    pr = _create_fake_gh(gh_dir, done_sha)
     env = {
         "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "AF_HUMAN_SURFACE": "1",
-        "GH_LOG": str(gh_log),
-        "GH_VIEW_SHA": done_sha,
     }
     res = harness.run_af_env(
-        ["merge", "--run", run.run_id, "--expect", bad_sha],
+        ["merge", "--run", run.run_id, "--expect", MOVED_SHA],
         env=env,
         cwd=repo.path,
         binary=af,
@@ -268,24 +372,23 @@ def test_merge_refuses_sha_not_done(tmp_path: Path):
     )
     assert res.returncode == 2, res.stdout + res.stderr
     assert "sha_mismatch" in res.stderr
-    if gh_log.exists():
-        assert len(gh_log.read_text(encoding="utf-8").splitlines()) == 0
+    assert _read_pr(pr)["calls"] == []
     recs = [
         r for r in _control_records(repo.common) if r["type"] == "pr.merged"
     ]
     assert len(recs) == 0
 
 
-def test_merge_records_only_after_confirmed(tmp_path: Path):
+@pytest.mark.parametrize("mode", ["fail", "mismatch", "not_merged", "invalid"])
+def test_merge_records_only_after_confirmed(tmp_path: Path, mode: str):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
-    _create_fake_gh(gh_dir)
+    pr = _create_fake_gh(gh_dir, done_sha)
     env_fail = {
         "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "AF_HUMAN_SURFACE": "1",
-        "GH_VIEW_MODE": "fail",
-        "GH_VIEW_SHA": done_sha,
+        "GH_VIEW_MODE": mode,
     }
     res_fail = harness.run_af_env(
         ["merge", "--run", run.run_id, "--expect", done_sha],
@@ -297,6 +400,15 @@ def test_merge_records_only_after_confirmed(tmp_path: Path):
     )
     assert res_fail.returncode == 4, res_fail.stdout + res_fail.stderr
     assert "post-merge confirmation failed" in res_fail.stderr
+    assert json.loads(res_fail.stdout) == {
+        "run": run.run_id,
+        "sha": done_sha,
+        "confirmed": False,
+        "pending": ["confirm_pr_merged", "record_pr_merged"],
+        "recovery": [f"af merge --run {run.run_id} --observed"],
+    }
+    assert _read_pr(pr)["state"] == "MERGED"
+    assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call()]
     recs = [
         r for r in _control_records(repo.common) if r["type"] == "pr.merged"
     ]
@@ -304,8 +416,6 @@ def test_merge_records_only_after_confirmed(tmp_path: Path):
 
     env_obs = {
         "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-        "GH_VIEW_MODE": "ok",
-        "GH_VIEW_SHA": done_sha,
     }
     res_obs = harness.run_af_env(
         ["merge", "--run", run.run_id, "--observed"],
@@ -316,6 +426,7 @@ def test_merge_records_only_after_confirmed(tmp_path: Path):
         home=home,
     )
     assert res_obs.returncode == 0, res_obs.stdout + res_obs.stderr
+    assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call(), _view_call()]
     recs = [
         r for r in _control_records(repo.common) if r["type"] == "pr.merged"
     ]
@@ -331,15 +442,31 @@ def test_observed_records_only_matching_sha(tmp_path: Path):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
-    _create_fake_gh(gh_dir)
-
-    env_mismatch = {
+    pr = _create_fake_gh(gh_dir, done_sha)
+    env = {
         "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-        "GH_VIEW_MODE": "mismatch",
     }
+    res_open = harness.run_af_env(
+        ["merge", "--run", run.run_id, "--observed"],
+        env=env,
+        cwd=repo.path,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert res_open.returncode == 1, res_open.stdout + res_open.stderr
+    assert "PR is not merged" in res_open.stderr
+    assert _read_pr(pr)["state"] == "OPEN"
+    assert _read_pr(pr)["headRefOid"] == done_sha
+    assert _read_pr(pr)["calls"] == [_view_call()]
+    assert not any(r["type"] == "pr.merged" for r in _control_records(repo.common))
+
+    merged = _read_pr(pr)
+    merged.update(state="MERGED", headRefOid=MOVED_SHA)
+    pr.write_text(json.dumps(merged), encoding="utf-8")
     res_mismatch = harness.run_af_env(
         ["merge", "--run", run.run_id, "--observed"],
-        env=env_mismatch,
+        env=env,
         cwd=repo.path,
         binary=af,
         state_root=state,
@@ -349,25 +476,25 @@ def test_observed_records_only_matching_sha(tmp_path: Path):
         res_mismatch.stdout + res_mismatch.stderr
     )
     assert "sha_mismatch" in res_mismatch.stderr
+    assert _read_pr(pr)["calls"] == [_view_call()] * 2
     recs = [
         r for r in _control_records(repo.common) if r["type"] == "pr.merged"
     ]
     assert len(recs) == 0
 
-    env_ok = {
-        "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-        "GH_VIEW_MODE": "ok",
-        "GH_VIEW_SHA": done_sha,
-    }
+    merged = _read_pr(pr)
+    merged["headRefOid"] = done_sha
+    pr.write_text(json.dumps(merged), encoding="utf-8")
     res_ok = harness.run_af_env(
         ["merge", "--run", run.run_id, "--observed"],
-        env=env_ok,
+        env=env,
         cwd=repo.path,
         binary=af,
         state_root=state,
         home=home,
     )
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert _read_pr(pr)["calls"] == [_view_call()] * 3
     recs = [
         r for r in _control_records(repo.common) if r["type"] == "pr.merged"
     ]
@@ -383,11 +510,10 @@ def test_card_state_merged(tmp_path: Path):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
-    _create_fake_gh(gh_dir)
+    _create_fake_gh(gh_dir, done_sha)
     env = {
         "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "AF_HUMAN_SURFACE": "1",
-        "GH_VIEW_SHA": done_sha,
     }
     res_m = harness.run_af_env(
         ["merge", "--run", run.run_id, "--expect", done_sha],
@@ -419,7 +545,7 @@ def test_merge_requires_human(tmp_path: Path):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
-    _create_fake_gh(gh_dir)
+    pr = _create_fake_gh(gh_dir, done_sha)
 
     res_ci = harness.run_af_env(
         ["merge", "--run", run.run_id, "--expect", done_sha],
@@ -435,54 +561,47 @@ def test_merge_requires_human(tmp_path: Path):
     )
     assert res_ci.returncode == 2, res_ci.stdout + res_ci.stderr
     assert "human principal" in res_ci.stderr
+    assert _read_pr(pr)["calls"] == []
 
-    try:
-        with harness.scope_root_ctx(
-            binary=af, state_root=state, home=home, repo=repo
-        ):
-            live_run = harness.start_run(
-                repo,
-                profile="fixture",
-                request_id=str(uuid.uuid4()),
-                origin="card:merge-leaf-test",
-                spec=tmp_path / "spec.md",
-                binary=af,
-                state_root=state,
-                home=home,
-            )
-            res_leaf = harness.run_af_env(
-                [
-                    "scope",
-                    "exec",
-                    "--run",
-                    live_run.run_id,
-                    "--role",
-                    "worker",
-                    "--task",
-                    "t1",
-                    "--attempt",
-                    "1",
-                    "--stdio",
-                    "pipe",
-                    "--",
-                    str(af),
-                    "merge",
-                    "--run",
-                    run.run_id,
-                    "--expect",
-                    done_sha,
-                ],
-                cwd=repo.path,
-                binary=af,
-                state_root=state,
-                home=home,
-                env={"AF_HUMAN_SURFACE": "1"},
-            )
-            assert res_leaf.returncode == 2, res_leaf.stdout + res_leaf.stderr
-            assert "forbidden_in_leaf" in res_leaf.stderr
-    except AssertionError as exc:
-        if "no joinable delegated cgroup" not in str(exc):
-            raise
-    except RuntimeError as exc:
-        if "no joinable delegated cgroup" not in str(exc):
-            raise
+    with harness.scope_root_ctx(binary=af, state_root=state, home=home, repo=repo):
+        live_run = harness.start_run(
+            repo,
+            profile="fixture",
+            request_id=str(uuid.uuid4()),
+            origin="card:merge-leaf-test",
+            spec=tmp_path / "spec.md",
+            binary=af,
+            state_root=state,
+            home=home,
+        )
+        res_leaf = harness.run_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                live_run.run_id,
+                "--role",
+                "worker",
+                "--task",
+                "t1",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                str(af),
+                "merge",
+                "--run",
+                run.run_id,
+                "--expect",
+                done_sha,
+            ],
+            cwd=repo.path,
+            binary=af,
+            state_root=state,
+            home=home,
+            env={"AF_HUMAN_SURFACE": "1", "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+        )
+        assert res_leaf.returncode == 2, res_leaf.stdout + res_leaf.stderr
+        assert "forbidden_in_leaf" in res_leaf.stderr
+    assert _read_pr(pr)["calls"] == []
