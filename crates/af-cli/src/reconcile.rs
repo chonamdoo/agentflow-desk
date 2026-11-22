@@ -56,7 +56,7 @@ use crate::principal;
 use crate::runsel;
 use crate::scope::{self, RunScopeLookup};
 use crate::seams;
-use crate::store::RunDir;
+use crate::store::{RunDir, RunLockEviction};
 use af_core::ledger::Record;
 use af_core::record::Payload;
 
@@ -3382,8 +3382,11 @@ pub(crate) fn reconcile_paused(
     let lock_wait = dl
         .saturating_duration_since(Instant::now())
         .min(STEP_LOCK_WAIT);
-    let lock = match dir.lock_timeout_or_kill_holder(lock_wait, dl) {
-        Ok(l) => l,
+    let lock = match dir.lock_timeout_while(lock_wait, dl, RunLockEviction::StaleOrFrozen, || {
+        Ok(read_paused_records(&dir, rid, pending_out).is_some())
+    }) {
+        Ok(Some(l)) => l,
+        Ok(None) => return,
         Err(e) => {
             if e.kind() == io::ErrorKind::TimedOut {
                 push_pending_item(pending_out, "lock_holder", "busy: lock held");
@@ -3452,8 +3455,27 @@ pub(crate) fn reconcile_paused(
     let lock_wait2 = dl
         .saturating_duration_since(Instant::now())
         .min(STEP_LOCK_WAIT);
-    let lock2 = match dir.lock_timeout_or_kill_holder(lock_wait2, dl) {
-        Ok(l) => l,
+    let lock2 = match dir.lock_timeout_while(lock_wait2, dl, RunLockEviction::StaleOrFrozen, || {
+        if read_paused_records(&dir, rid, pending_out).is_none() {
+            return Ok(false);
+        }
+        if !seams::disabled("recheck_empty") {
+            match scope::lookup_run_scope(common, rid) {
+                RunScopeLookup::Active { scope: sc, .. } if sc.populated()? => {
+                    push_pending_item(pending_out, "rmdir", "scope_not_empty");
+                    return Ok(false);
+                }
+                RunScopeLookup::Error(e) => {
+                    push_pending_item(pending_out, "scope_lookup", e);
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    }) {
+        Ok(Some(l)) => l,
+        Ok(None) => return,
         Err(e) => {
             if e.kind() == io::ErrorKind::TimedOut {
                 push_pending_item(pending_out, "lock_holder", "busy: lock held");
@@ -3542,7 +3564,7 @@ pub(crate) fn reconcile_paused(
     }
 
     let scope_lookup = scope::lookup_run_scope(common, rid);
-    match &scope_lookup {
+    let clean_receipts = match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
             if !seams::disabled("recheck_empty") {
                 match sc.populated() {
@@ -3579,23 +3601,23 @@ pub(crate) fn reconcile_paused(
                     push_pending_item(pending_out, "leaf", format!("{e}"));
                 }
             }
-            if leaves_clean && let Err(e) = scope::remove_all_receipts_checked(common, rid) {
-                push_pending_item(pending_out, "receipts", format!("{e}"));
-            }
             match sc.thaw() {
                 Ok(()) => push_done_once(done_out, "thaw"),
                 Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
             }
+            leaves_clean
         }
-        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {
-            if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
-                push_pending_item(pending_out, "receipts", format!("{e}"));
-            }
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => true,
+        RunScopeLookup::Error(e) => {
+            push_pending_item(pending_out, "scope_lookup", e);
+            false
         }
-        RunScopeLookup::Error(e) => push_pending_item(pending_out, "scope_lookup", e),
-    }
+    };
 
     drop(gate);
+    if clean_receipts && let Err(e) = scope::remove_all_receipts_checked(common, rid) {
+        push_pending_item(pending_out, "receipts", format!("{e}"));
+    }
     drop(lock2);
     if let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
         push_pending_item(pending_out, "pause.request", e.to_string());

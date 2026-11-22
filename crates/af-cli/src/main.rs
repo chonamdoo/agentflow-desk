@@ -853,7 +853,7 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
     if decision.is_blocked() { 2 } else { 0 }
 }
 
-fn run(command: &Command) -> Outcome {
+fn run(command: &Command, pause_request_lock: &mut Option<scope::PauseRequestLock>) -> Outcome {
     // Out-of-scope tombstoned-request sweep before all lock-taking commands (CONTRACTS.md §6.6).
     // `Start` invokes sweep after Step 0 argument validation (#83 #10), and `Abort` accounts
     // sweep inside its single `--budget` deadline (#83 #7).
@@ -905,7 +905,7 @@ fn run(command: &Command) -> Outcome {
                 )
             }
         }
-        Command::Pause(opts) => lifecycle::pause_cmd(opts),
+        Command::Pause(opts) => lifecycle::pause_cmd(opts, pause_request_lock),
         Command::Resume(opts) => lifecycle::resume_cmd(opts),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
@@ -1089,22 +1089,29 @@ fn main() -> ExitCode {
         let _ = writeln!(stderr, "{USAGE}");
         return ExitCode::from(2);
     };
-    match run(&command) {
+    let mut pause_request_lock = None;
+    match run(&command, &mut pause_request_lock) {
         Ok((text, code)) => {
-            let mut stdout = io::stdout().lock();
-            match stdout
-                .write_all(text.as_bytes())
-                .and_then(|()| stdout.flush())
-            {
-                Ok(()) => ExitCode::from(code),
+            let written = {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(text.as_bytes())
+                    .and_then(|()| stdout.flush())
+            };
+            let exit_code = match written {
+                Ok(()) => code,
                 Err(_) => {
                     if matches!(command, Command::Abort(_)) && (code == 0 || code == 4) {
-                        ExitCode::from(code)
+                        code
                     } else {
-                        ExitCode::from(1)
+                        1
                     }
                 }
+            };
+            if pause_request_lock.is_some() {
+                std::process::exit(i32::from(exit_code));
             }
+            ExitCode::from(exit_code)
         }
         Err((message, code)) => {
             if !message.is_empty() {
@@ -1494,7 +1501,7 @@ mod tests {
             (&["stack", "detect", "--help"][..], stack_staging::USAGE),
         ] {
             let cmd = parse(&words(argv)).expect("help command must parse");
-            let (out, code) = run(&cmd).expect("help command must succeed");
+            let (out, code) = run(&cmd, &mut None).expect("help command must succeed");
             assert_eq!(code, 0, "{argv:?}");
             assert_eq!(out, format!("{expected}\n"), "{argv:?}");
         }

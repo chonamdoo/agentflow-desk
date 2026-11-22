@@ -53,10 +53,12 @@ pub const FAULT_POINTS: &[&str] = &[
     "start.final_checked",
     "reconcile.emptied",
     "pause.locked",
+    "pause.request_dir_sync",
     "pause.request_published",
     "pause.request_observed",
     "pause.frozen",
     "pause.recorded",
+    "resume.reconciled",
 ];
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).

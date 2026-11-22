@@ -334,8 +334,6 @@ pub struct PauseRequest {
     pub leaf: String,
     pub supervisor: ProcessStamp,
     pub boot_id: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    requesters: Vec<ProcessStamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1027,10 +1025,13 @@ pub struct SupervisedPause<'a> {
 
 impl SupervisedPause<'_> {
     pub fn still_owns_leaf(&self, common: &Path, run: &str) -> io::Result<bool> {
-        Ok(
-            read_receipt_checked(common, run, self.leaf.name())?.as_ref() == Some(self.receipt)
-                && self.leaf.populated()?,
-        )
+        let request = &self.request.request;
+        Ok(request.leaf == self.leaf.name()
+            && request.supervisor == self.receipt.supervisor
+            && request.boot_id == self.receipt.boot_id
+            && request.boot_id == current_boot_id()
+            && read_receipt_checked(common, run, self.leaf.name())?.as_ref() == Some(self.receipt)
+            && self.leaf.populated()?)
     }
 }
 
@@ -1042,13 +1043,6 @@ impl ObservedPauseRequest {
         let observed = fstat(&self.file)?;
         let current = fstat(&other.file)?;
         Ok(observed.st_dev == current.st_dev && observed.st_ino == current.st_ino)
-    }
-
-    pub fn requesters_exited(&self) -> bool {
-        self.request
-            .requesters
-            .iter()
-            .all(|stamp| !process_stamp_alive(*stamp, true))
     }
 }
 
@@ -1119,6 +1113,10 @@ impl PauseRequestLock {
         if !expected.matches(&actual)? {
             return Ok(false);
         }
+        unlink_pause_request(&self.run_fd)
+    }
+
+    pub fn remove(&self) -> io::Result<bool> {
         unlink_pause_request(&self.run_fd)
     }
 }
@@ -1256,56 +1254,35 @@ pub fn publish_pause_request(
     leaf: &str,
     supervisor: ProcessStamp,
     boot_id: &str,
-) -> io::Result<()> {
-    let run_fd = open_run_dirfd(common, run)?;
-    let _lock = lock_pause_request(&run_fd, Instant::now() + PAUSE_REQUEST_LOCK_WAIT)?;
-    let requester = self_process_stamp()?;
-    let mut request = PauseRequest {
+) -> io::Result<(PauseRequestLock, bool)> {
+    let lock = PauseRequestLock::acquire(common, run, Instant::now() + PAUSE_REQUEST_LOCK_WAIT)?;
+    let run_fd = &lock.run_fd;
+    let request = PauseRequest {
         schema: 1,
         run: run.to_owned(),
         leaf: leaf.to_owned(),
         supervisor,
         boot_id: boot_id.to_owned(),
-        requesters: vec![requester],
     };
-    let existing = read_pause_request_fd(&run_fd, run)?;
-    if let Some(existing) = &existing {
-        if existing.request.leaf != request.leaf
-            || existing.request.supervisor != request.supervisor
-            || existing.request.boot_id != request.boot_id
-        {
+    if let Some(existing) = lock.read(run)? {
+        if existing.request != request {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "pause.request already exists for another owner",
             ));
         }
-        if existing.request.requesters.contains(&requester) {
-            return Ok(());
-        }
-        request.requesters.extend(
-            existing
-                .request
-                .requesters
-                .iter()
-                .copied()
-                .filter(|stamp| process_stamp_alive(*stamp, true)),
-        );
+        let durable = fsync(run_fd).is_ok();
+        return Ok((lock, durable));
     }
     let mut bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
     bytes.push(b'\n');
-    if bytes.len() as u64 > MAX_SMALL_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "too many pending pause callers",
-        ));
-    }
     let tmp_name = format!(
         "{PAUSE_REQUEST_TMP_PREFIX}{}.{}",
         std::process::id(),
         next_tmp_seq()
     );
     let tmp_fd = openat(
-        &run_fd,
+        run_fd,
         &tmp_name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o644),
@@ -1314,23 +1291,13 @@ pub fn publish_pause_request(
         let mut file = File::from(tmp_fd);
         file.write_all(&bytes)?;
         file.sync_all()?;
-        if existing.is_some() {
-            renameat(&run_fd, &tmp_name, &run_fd, "pause.request")?;
-        } else {
-            linkat(
-                &run_fd,
-                &tmp_name,
-                &run_fd,
-                "pause.request",
-                AtFlags::empty(),
-            )?;
-        }
+        linkat(run_fd, &tmp_name, run_fd, "pause.request", AtFlags::empty())?;
         Ok(())
     })();
-    let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+    let _ = unlinkat(run_fd, &tmp_name, AtFlags::empty());
     publish?;
-    fsync(&run_fd)?;
-    Ok(())
+    let durable = seams::fault("pause.request_dir_sync").is_ok() && fsync(run_fd).is_ok();
+    Ok((lock, durable))
 }
 
 pub fn remove_pause_request_if_matching(
@@ -3091,14 +3058,19 @@ fn execute_gated(
                     }
                 }
                 if wa.load(Ordering::Acquire)
-                    && let Ok(Some(preq)) = read_pause_request(&common_c, &run_c)
+                    && watch_dir
+                        .as_ref()
+                        .is_some_and(|d| d.has_checked("pause.request").unwrap_or(false))
+                    && let Ok(Some(preq)) =
+                        PauseRequestLock::acquire(&common_c, &run_c, Instant::now())
+                            .and_then(|request_lock| request_lock.read(&run_c))
                 {
                     let cur_boot = current_boot_id();
                     let owner_match = seams::disabled("req_owner_check")
                         || (preq.request.supervisor == sup_stamp
                             && preq.request.leaf == leaf_name_c
                             && preq.request.boot_id == cur_boot);
-                    if owner_match && preq.requesters_exited() {
+                    if owner_match {
                         let desired = watch_dir.as_ref().and_then(|dir| {
                             let bytes = dir.read_ledger_quiet().ok()?;
                             let read = af_core::read(&bytes, &run_c);
@@ -5335,12 +5307,22 @@ mod tests {
             remove_pause_request_if_matching(&tmp, SAMPLE_RUN, request, Instant::now())
         };
 
-        publish().unwrap();
+        let (publisher, durable) = publish().unwrap();
+        assert!(durable);
         let old = read_pause_request(&tmp, SAMPLE_RUN).unwrap().unwrap();
+        assert_eq!(remove(&old).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(publisher);
+        let (duplicate, durable) = publish().unwrap();
+        assert!(durable);
+        assert!(
+            old.matches(&duplicate.read(SAMPLE_RUN).unwrap().unwrap())
+                .unwrap()
+        );
+        drop(duplicate);
         let run_fd = open_run_dirfd(&tmp, SAMPLE_RUN).unwrap();
         let held = lock_pause_request(&run_fd, Instant::now()).unwrap();
         assert_eq!(remove(&old).unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert_eq!(publish().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(publish().err().unwrap().kind(), io::ErrorKind::TimedOut);
         let temp = tmp
             .join("agent-flow")
             .join("runs")
