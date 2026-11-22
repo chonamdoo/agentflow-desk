@@ -18,6 +18,13 @@ def _req_id() -> str:
     return str(uuid.uuid4())
 
 
+def _with_outer_disable(env: dict | None = None) -> dict:
+    out = dict(env or {})
+    if "AF_TEST_DISABLE" not in out and os.environ.get("AF_TEST_DISABLE"):
+        out["AF_TEST_DISABLE"] = os.environ["AF_TEST_DISABLE"]
+    return out
+
+
 def _repo_id(common: Path) -> str:
     canonical = str(common.resolve())
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
@@ -157,7 +164,7 @@ def test_auto_register_on_first_start(tmp_path: Path):
     id1 = _repo_id(repo1.common)
     assert not (repo1.common / "agent-flow" / "project.json").exists()
 
-    harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home)
+    harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home, env=_with_outer_disable())
     assert (repo1.common / "agent-flow" / "project.json").exists()
     pj1 = _read_project_json(repo1.common)
     assert pj1["id"] == id1
@@ -231,7 +238,7 @@ def test_status_all_same_from_anywhere(tmp_path: Path):
     harness.run_af_env(["project", "add"], cwd=repo1.path, state_root=state, home=home, binary=af)
     harness.run_af_env(["project", "add"], cwd=repo2.path, state_root=state, home=home, binary=af)
 
-    harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home)
+    harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home, env=_with_outer_disable())
     harness.start_run(repo2, composition="core-stage1", binary=af, state_root=state, home=home)
 
     res_a = harness.run_af_env(["status", "--all", "--board"], cwd=repo1.path, state_root=state, home=home, binary=af)
@@ -375,6 +382,7 @@ def test_state_root_pin(tmp_path: Path):
         state_root=s2,
         home=home,
         binary=af,
+        env=_with_outer_disable(),
     )
     assert res_start_s2.returncode == 78, res_start_s2.stdout + res_start_s2.stderr
     assert "state_root_mismatch" in res_start_s2.stderr
@@ -528,7 +536,7 @@ def test_watch_all_emits_for_each_repo(tmp_path: Path):
     )
 
     try:
-        harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home)
+        harness.start_run(repo1, composition="core-stage1", binary=af, state_root=state, home=home, env=_with_outer_disable())
         harness.start_run(repo2, composition="core-stage1", binary=af, state_root=state, home=home)
 
         repo3 = harness.new_repo(tmp_path / "repo3", binary=af, state_root=state, home=home)
