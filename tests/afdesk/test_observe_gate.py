@@ -507,7 +507,6 @@ def test_observe_gate_killed_by_cancel(tmp_path: Path):
     af = harness.default_af_bin()
     base = tmp_path / "t10"
     base.mkdir(parents=True, exist_ok=True)
-    marker = base / "hang_gate_started.pid"
     ctx = harness.new_repo(
         base / "repo",
         binary=af,
@@ -521,12 +520,7 @@ def test_observe_gate_killed_by_cancel(tmp_path: Path):
     ]
     gate_files = {
         "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
-        "hang_gate.py": (
-            "import os, time\n"
-            f"with open({str(marker)!r}, 'w') as f:\n"
-            "    f.write(str(os.getpid()))\n"
-            "time.sleep(60)\n"
-        ),
+        "hang_gate.py": "import time\ntime.sleep(60)\n",
     }
     with harness.scope_root_ctx(
         binary=af, state_root=ctx.state_root, home=ctx.home, repo=ctx
@@ -545,12 +539,31 @@ def test_observe_gate_killed_by_cancel(tmp_path: Path):
             )
         )
         t.start()
-        harness.wait_until(
-            lambda: (marker.is_file() and bool(marker.read_text().strip()), "hang_gate not started"),
-            timeout_s=20.0,
-            interval_s=0.05,
-        )
-        hang_pid = int(marker.read_text().strip())
+        hang_pids: list[int] = []
+
+        def _hang_gate_live() -> tuple[bool, str]:
+            run_cg = scope_root / f"run-{started.run_id}"
+            if not run_cg.is_dir():
+                return False, "run cgroup missing"
+            for leaf in sorted(run_cg.glob("verify-*")):
+                procs_file = leaf / "cgroup.procs"
+                if not procs_file.is_file():
+                    continue
+                for raw_pid in procs_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    raw_pid = raw_pid.strip()
+                    if not raw_pid.isdigit():
+                        continue
+                    pid = int(raw_pid)
+                    try:
+                        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if "hang_gate.py" in cmd:
+                        hang_pids[:] = [pid]
+                        return True, "ok"
+            return False, "hang_gate.py not live in verify-* leaf"
+
+        harness.wait_until(_hang_gate_live, timeout_s=20.0, interval_s=0.05)
         ab = harness.run_af_env(
             ["abort", "--run", started.run_id],
             cwd=ctx.path,
@@ -561,7 +574,7 @@ def test_observe_gate_killed_by_cancel(tmp_path: Path):
         assert ab.returncode == 0, ab.stdout + ab.stderr
         t.join(timeout=10.0)
         assert not t.is_alive()
-        p1a_ok, p1a_why = harness.p1a_members_dead([hang_pid], scope_root / f"run-{started.run_id}")
+        p1a_ok, p1a_why = harness.p1a_members_dead(hang_pids, scope_root / f"run-{started.run_id}")
         assert p1a_ok, f"P1a: {p1a_why}"
         p3_ok, p3_why = harness.p3_ledger_aborted(
             af, ctx.path, ctx.common, started.run_id, state_root=ctx.state_root, home=ctx.home
