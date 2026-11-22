@@ -3,6 +3,7 @@ package com.example.android
 import android.app.Activity
 import android.os.Bundle
 import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 
 class MainActivity : Activity() {
@@ -19,12 +20,13 @@ class MainActivity : Activity() {
             this.text = "Count: 0"
         }
         button.setOnClickListener {
-            counter += 1
+            counter = calculateCount(counter, 1)
             text.text = "Count: $counter"
         }
-    }
-
-    fun calculateCount(delta: Int): Int {
-        return counter + delta
+        val content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.addView(button)
+        content.addView(text)
+        setContentView(content)
     }
 }

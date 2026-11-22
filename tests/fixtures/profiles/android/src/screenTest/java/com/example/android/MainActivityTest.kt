@@ -12,11 +12,12 @@ import org.robolectric.RobolectricTestRunner
 class MainActivityTest {
     @Test
     fun testButtonClickUpdatesText() {
-        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
-        val activity = controller.get()
-        val button = activity.findViewById<Button>(1001)
-        val text = activity.findViewById<TextView>(1002)
-        button.performClick()
-        assertEquals("Count: 1", text.text.toString())
+        Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val button = activity.findViewById<Button>(1001)
+            val text = activity.findViewById<TextView>(1002)
+            button.performClick()
+            assertEquals("Count: 1", text.text.toString())
+        }
     }
 }

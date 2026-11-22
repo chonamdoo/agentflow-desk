@@ -6,15 +6,19 @@ mkdir -p "$target"
 target="$(cd "$target" && pwd)"
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 
-if [ ! -d "$target/.git" ]; then
-    git init -q "$target"
+entries="$(ls -Aq "$target")"
+if [ -n "$entries" ]; then
+    printf 'Fixture target must be empty: %s\n' "$target" >&2
+    exit 1
 fi
 
+git init -q --template= -b main "$target"
 cd "$target"
 git config user.name "afdesk-test"
 git config user.email "afdesk-test@example.com"
 
 cp "$script_dir/package.json" "$target/package.json"
+cp "$script_dir/package-lock.json" "$target/package-lock.json"
 cp "$script_dir/tsconfig.json" "$target/tsconfig.json"
 cp "$script_dir/vite.config.ts" "$target/vite.config.ts"
 cp "$script_dir/playwright.config.ts" "$target/playwright.config.ts"
@@ -28,17 +32,21 @@ cp "$script_dir/e2e/app.spec.ts" "$target/e2e/app.spec.ts"
 
 git add -A
 git commit -q -m "good"
-git tag -f good
+git tag good
 
-sed -i.bak 's/setItems(\[...items, input.trim()\])/setItems([])/' "$target/src/App.tsx"
-rm -f "$target/src/App.tsx.bak"
+sed 's/setItems(\[...items, input.trim()\])/setItems([])/' "$script_dir/src/App.tsx" > "$target/src/App.tsx"
 git add -A
 git commit -q -m "broken"
-git tag -f broken
+git tag broken
 
-cp "$script_dir/src/App.tsx" "$target/src/App.tsx"
-sed -i.bak 's/onClick={handleAdd}/onClick={handleAdd} style={{ display: "none" }}/' "$target/src/App.tsx"
-rm -f "$target/src/App.tsx.bak"
+sed 's/aria-label="Add Item" onClick/aria-label="Add Item" style={{ display: "none" }} onClick/' "$script_dir/src/App.tsx" > "$target/src/App.tsx"
 git add -A
 git commit -q -m "e2e-only"
-git tag -f e2e-only
+git tag e2e-only
+
+test "$(git rev-list --all --count)" -eq 3
+test "$(git tag --list --sort=refname)" = "$(printf 'broken\ne2e-only\ngood')"
+test "$(git rev-parse good)" = "$(git rev-parse HEAD~2)"
+test "$(git rev-parse broken)" = "$(git rev-parse HEAD~1)"
+test "$(git rev-parse e2e-only)" = "$(git rev-parse HEAD)"
+test -z "$(git status --porcelain --ignored)"

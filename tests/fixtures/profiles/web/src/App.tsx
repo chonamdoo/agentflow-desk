@@ -1,4 +1,4 @@
-import React, { useState } from "react"
+import { useState } from "react"
 
 export function App() {
   const [items, setItems] = useState<string[]>(["Initial Item"])
@@ -19,7 +19,7 @@ export function App() {
         value={input}
         onChange={(e) => setInput(e.target.value)}
       />
-      <button aria-label="add-button" onClick={handleAdd}>
+      <button aria-label="Add Item" onClick={handleAdd}>
         Add Item
       </button>
       <ul aria-label="items-list">

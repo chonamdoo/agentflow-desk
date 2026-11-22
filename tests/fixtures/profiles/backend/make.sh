@@ -6,10 +6,13 @@ mkdir -p "$target"
 target="$(cd "$target" && pwd)"
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 
-if [ ! -d "$target/.git" ]; then
-    git init -q "$target"
+entries="$(ls -Aq "$target")"
+if [ -n "$entries" ]; then
+    printf 'Fixture target must be empty: %s\n' "$target" >&2
+    exit 1
 fi
 
+git init -q --template= -b main "$target"
 cd "$target"
 git config user.name "afdesk-test"
 git config user.email "afdesk-test@example.com"
@@ -18,6 +21,8 @@ cp "$script_dir/settings.gradle" "$target/settings.gradle"
 cp "$script_dir/build.gradle" "$target/build.gradle"
 cp "$script_dir/gradlew" "$target/gradlew"
 chmod +x "$target/gradlew"
+mkdir -p "$target/gradle/wrapper"
+cp "$script_dir/gradle/wrapper/gradle-wrapper.jar" "$script_dir/gradle/wrapper/gradle-wrapper.properties" "$target/gradle/wrapper/"
 
 mkdir -p "$target/src/main/java/com/example/backend"
 mkdir -p "$target/src/test/java/com/example/backend"
@@ -33,17 +38,22 @@ cp "$script_dir/src/e2eTest/java/com/example/backend/ItemE2ETest.java" "$target/
 
 git add -A
 git commit -q -m "good"
-git tag -f good
+git tag good
 
-sed -i.bak 's/return itemRepository.findAll();/return null;/' "$target/src/main/java/com/example/backend/ItemService.java"
-rm -f "$target/src/main/java/com/example/backend/ItemService.java.bak"
+sed 's/return itemRepository.findAll();/return null;/' "$script_dir/src/main/java/com/example/backend/ItemService.java" > "$target/src/main/java/com/example/backend/ItemService.java"
 git add -A
 git commit -q -m "broken"
-git tag -f broken
+git tag broken
 
 cp "$script_dir/src/main/java/com/example/backend/ItemService.java" "$target/src/main/java/com/example/backend/ItemService.java"
-sed -i.bak 's/@RequestMapping("\/items")/@RequestMapping("\/other-items")/' "$target/src/main/java/com/example/backend/ItemController.java"
-rm -f "$target/src/main/java/com/example/backend/ItemController.java.bak"
+sed 's/@RequestMapping("\/items")/@RequestMapping("\/other-items")/' "$script_dir/src/main/java/com/example/backend/ItemController.java" > "$target/src/main/java/com/example/backend/ItemController.java"
 git add -A
 git commit -q -m "e2e-only"
-git tag -f e2e-only
+git tag e2e-only
+
+test "$(git rev-list --all --count)" -eq 3
+test "$(git tag --list --sort=refname)" = "$(printf 'broken\ne2e-only\ngood')"
+test "$(git rev-parse good)" = "$(git rev-parse HEAD~2)"
+test "$(git rev-parse broken)" = "$(git rev-parse HEAD~1)"
+test "$(git rev-parse e2e-only)" = "$(git rev-parse HEAD)"
+test -z "$(git status --porcelain --ignored)"

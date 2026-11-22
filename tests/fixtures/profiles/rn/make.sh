@@ -6,16 +6,21 @@ mkdir -p "$target"
 target="$(cd "$target" && pwd)"
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 
-if [ ! -d "$target/.git" ]; then
-    git init -q "$target"
+entries="$(ls -Aq "$target")"
+if [ -n "$entries" ]; then
+    printf 'Fixture target must be empty: %s\n' "$target" >&2
+    exit 1
 fi
 
+git init -q --template= -b main "$target"
 cd "$target"
 git config user.name "afdesk-test"
 git config user.email "afdesk-test@example.com"
 
 cp "$script_dir/package.json" "$target/package.json"
+cp "$script_dir/package-lock.json" "$target/package-lock.json"
 cp "$script_dir/jest.config.js" "$target/jest.config.js"
+cp "$script_dir/babel.config.js" "$target/babel.config.js"
 
 mkdir -p "$target/src"
 mkdir -p "$target/src/__tests__"
@@ -28,17 +33,22 @@ cp "$script_dir/src/screens/__tests__/AppScreen.test.tsx" "$target/src/screens/_
 
 git add -A
 git commit -q -m "good"
-git tag -f good
+git tag good
 
-sed -i.bak 's/return count + 1/return count/' "$target/src/Counter.ts"
-rm -f "$target/src/Counter.ts.bak"
+sed 's/return count + 1/return count - 999/' "$script_dir/src/Counter.ts" > "$target/src/Counter.ts"
 git add -A
 git commit -q -m "broken"
-git tag -f broken
+git tag broken
 
 cp "$script_dir/src/Counter.ts" "$target/src/Counter.ts"
-sed -i.bak 's/onPress={handlePress}//' "$target/src/App.tsx"
-rm -f "$target/src/App.tsx.bak"
+sed 's/onPress={handlePress}//' "$script_dir/src/App.tsx" > "$target/src/App.tsx"
 git add -A
 git commit -q -m "e2e-only"
-git tag -f e2e-only
+git tag e2e-only
+
+test "$(git rev-list --all --count)" -eq 3
+test "$(git tag --list --sort=refname)" = "$(printf 'broken\ne2e-only\ngood')"
+test "$(git rev-parse good)" = "$(git rev-parse HEAD~2)"
+test "$(git rev-parse broken)" = "$(git rev-parse HEAD~1)"
+test "$(git rev-parse e2e-only)" = "$(git rev-parse HEAD)"
+test -z "$(git status --porcelain --ignored)"

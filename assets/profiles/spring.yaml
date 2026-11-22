@@ -19,6 +19,7 @@ gates:
     phase: pre-push
 #  - id: e2e
 #    command: ["./gradlew", e2eTest]
+#    mode: observe
 #    timeout_s: 900
 test_paths:
   - "**/src/test/**"

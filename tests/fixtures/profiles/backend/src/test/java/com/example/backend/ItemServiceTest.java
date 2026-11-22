@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.Mockito.when;
 
 public class ItemServiceTest {
@@ -22,6 +23,7 @@ public class ItemServiceTest {
         Item item = new Item(1L, "Widget");
         when(itemRepository.findAll()).thenReturn(List.of(item));
         List<Item> items = itemService.getAllItems();
+        assertNotNull(items);
         assertEquals(1, items.size());
         assertEquals("Widget", items.get(0).getName());
     }
