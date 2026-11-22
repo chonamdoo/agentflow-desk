@@ -147,6 +147,7 @@ class MatrixCell:
     seam_bin: Path
     default_bin: Path
     done_capable: bool = False
+    delegate_env: dict[str, str] = field(default_factory=dict)
     _procs: list[subprocess.Popen] = field(default_factory=list)
 
     def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -159,6 +160,7 @@ class MatrixCell:
             "LANG": "C",
             "GIT_TERMINAL_PROMPT": "0",
         }
+        out.update(self.delegate_env)
         if extra:
             out.update(extra)
         if not extra or "AGENT_FLOW_STATE_ROOT" not in extra:
@@ -568,23 +570,37 @@ def open_cell(
     spec_file = base_dir / "spec.md"
     spec_file.write_text(harness.DEFAULT_SPEC, encoding="utf-8")
 
-    parent = harness.default_cgroup_parent()
-    if deterministic_scope_name:
-        cg_root = parent / deterministic_scope_name
-        harness.cleanup_scope_root(cg_root)
+    delegated_root = os.environ.get("AF_MATRIX_DELEGATED_ROOT")
+    delegate_env = {}
+    if delegated_root:
+        assert not deterministic_scope_name
+        cg_root = Path(delegated_root)
+        delegate_env = {
+            key: os.environ[key]
+            for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+            if key in os.environ
+        }
+        scope_args = ["--delegate"]
     else:
-        cg_root = parent / f"afdesk-m0-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        parent = harness.default_cgroup_parent()
+        if deterministic_scope_name:
+            cg_root = parent / deterministic_scope_name
+            harness.cleanup_scope_root(cg_root)
+        else:
+            cg_root = parent / f"afdesk-m0-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        scope_args = ["--root", str(cg_root)]
     init_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
         "XDG_STATE_HOME": str(xdg_state),
         "LC_ALL": "C",
         "LANG": "C",
+        **delegate_env,
     }
     if init_env_extra:
         init_env.update(init_env_extra)
     init_res = subprocess.run(
-        [str(init_bin), "scope", "init", "--root", str(cg_root)],
+        [str(init_bin), "scope", "init", *scope_args],
         cwd=str(repo.path),
         env=init_env,
         capture_output=True,
@@ -592,6 +608,8 @@ def open_cell(
         timeout=30,
     )
     assert init_res.returncode == 0, f"af scope init failed: {init_res.stdout}{init_res.stderr}"
+    if delegated_root:
+        assert Path(json.loads(init_res.stdout)["root"]) == cg_root
 
     cell = MatrixCell(
         root_dir=base_dir,
@@ -603,6 +621,7 @@ def open_cell(
         seam_bin=seam_bin,
         default_bin=default_bin,
         done_capable=done_capable,
+        delegate_env=delegate_env,
     )
     try:
         yield cell
@@ -619,7 +638,8 @@ def open_cell(
                     home=home,
                 )
             finally:
-                harness.cleanup_scope_root(cg_root)
+                if not delegated_root:
+                    harness.cleanup_scope_root(cg_root)
                 os.umask(old_umask)
 
 

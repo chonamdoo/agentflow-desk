@@ -1479,6 +1479,10 @@ mod linux {
         Ok(())
     }
 
+    pub fn proc_locks_readable() -> bool {
+        check_proc_locks_readable(Path::new("/proc/locks")).is_ok()
+    }
+
     fn check_landlock_ruleset() -> Result<(), InitError> {
         use ::landlock::{ABI, AccessFs, CompatLevel, Compatible as _, Ruleset, RulesetAttr as _};
         let created = Ruleset::default()
@@ -1704,6 +1708,16 @@ mod linux {
             else {
                 return Ok(None);
             };
+            if is_systemd_delegated_root(&cfg.root)
+                && !cfg.root.parent().is_some_and(|service| {
+                    fs::read_to_string(service.join("keeper/cgroup.events"))
+                        .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
+                })
+            {
+                return Err(InitError::NoScope(
+                    "delegated scope keeper is not ready".to_owned(),
+                ));
+            }
             check_grade_a_non_mutating(Path::new("/proc/locks"), crate::probe(), true)?;
             match open_verified_cgroup2_root(&cfg.root) {
                 Ok((fd, actual_path, mnt_id)) => {
@@ -2257,7 +2271,32 @@ mod linux {
         let Some(rel) = parse_self_cgroup_v2(&cg) else {
             return false;
         };
-        rel.contains("user@")
+        Path::new(&rel).starts_with(systemd_user_manager_path())
+    }
+
+    pub fn systemd_user_manager_path() -> PathBuf {
+        let uid = rustix::process::geteuid().as_raw();
+        PathBuf::from(format!("/user.slice/user-{uid}.slice/user@{uid}.service"))
+    }
+
+    pub fn is_systemd_delegated_root(root: &Path) -> bool {
+        let Ok(mount) = cgroup2_mount_point() else {
+            return false;
+        };
+        let manager = systemd_user_manager_path();
+        let hierarchy = mount.join(manager.strip_prefix("/").unwrap_or(&manager));
+        root.starts_with(hierarchy)
+            && root
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|unit| unit == "afdesk-root.service")
+            && root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name == "afdesk"
+                        || (cfg!(feature = "test-seams") && name.starts_with("afdesk-unfixed-"))
+                })
     }
 
     pub fn pid_cgroup_rel(pid: u32) -> io::Result<String> {
@@ -3032,9 +3071,9 @@ mod stub {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path,
-    is_under_systemd_user_manager, join_self_hint, pid_cgroup_rel, pid_in_frozen_scope, self_leaf,
-    self_scope_rel,
+    Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path, is_systemd_delegated_root,
+    is_under_systemd_user_manager, join_self_hint, pid_cgroup_rel, pid_in_frozen_scope,
+    proc_locks_readable, self_leaf, self_scope_rel, systemd_user_manager_path,
 };
 #[cfg(not(target_os = "linux"))]
 pub use stub::{

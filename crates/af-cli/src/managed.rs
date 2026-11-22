@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use af_core::ledger::{Record, sha256_hex};
@@ -474,7 +475,12 @@ fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result
     Ok(())
 }
 
-fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
+fn launch(
+    cx: &Context,
+    provider: &str,
+    branch: Option<&str>,
+    resolved: Option<&crate::scope::ResolvedScope>,
+) -> Outcome {
     let backend = af_sandbox::probe();
     if !matches!(backend, af_sandbox::Backend::Landlock { abi } if abi >= 6) {
         return Err(fail(
@@ -846,78 +852,161 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     }
     let mut argv: Vec<OsString> = vec![provider_path.clone().into()];
     argv.extend(args.iter().map(OsString::from));
-    drop(lock);
+    let leaf_name = format!("task-{task}-{n}");
+    let runtime = if resolved.is_some() {
+        crate::scope::WorkerRuntimeDir::create(&paths.scratch).map_err(io_fail)?
+    } else {
+        None
+    };
+    if let Some(runtime) = &runtime {
+        profile.env.push((
+            "XDG_RUNTIME_DIR".into(),
+            runtime.0.to_string_lossy().into_owned(),
+        ));
+    }
+    if let Some(resolved) = resolved {
+        profile.env.push(("AF_RUN".into(), cx.run.clone()));
+        profile
+            .env
+            .push(("AF_SCOPE_LEAF".into(), leaf_name.clone()));
+        if let Some(state_root) = &resolved.json.state_root {
+            profile.env.push((
+                "AGENT_FLOW_STATE_ROOT".into(),
+                state_root.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    let leaf = if let Some(resolved) = resolved {
+        let leaf = resolved
+            .root
+            .scope(&cx.run)
+            .and_then(|scope| scope.leaf(&leaf_name))
+            .map_err(io_fail)?;
+        if leaf.populated().map_err(io_fail)? {
+            return Err(fail(format!("already_running: {leaf_name} is populated")));
+        }
+        Some(leaf)
+    } else {
+        None
+    };
+    let mut admission_lock = Mutex::new(if leaf.is_some() {
+        Some(lock)
+    } else {
+        drop(lock);
+        None
+    });
     supervise::interrupt_handlers(true);
-    let outcome = af_sandbox::execute_admitted(
-        backend,
-        &profile,
-        &[],
-        &argv,
-        supervise::Limits {
-            timeout: Duration::from_secs(limit_from(
-                seam_value(|key| std::env::var(key).ok()).as_deref(),
-            )),
-            grace: Duration::from_secs(1),
-            output_limit: 1024 * 1024,
-        },
-        &mut |id| {
-            let lock = cx
+    let limits = supervise::Limits {
+        timeout: Duration::from_secs(limit_from(
+            seam_value(|key| std::env::var(key).ok()).as_deref(),
+        )),
+        grace: Duration::from_secs(1),
+        output_limit: 1024 * 1024,
+    };
+    let mut admit = |id: supervise::ProcessIdentity| {
+        let scoped = admission_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let legacy;
+        let lock = if let Some(lock) = scoped.as_ref() {
+            crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, lock)
+                .map_err(|e| io::Error::other(e.0))?;
+            if cx.dir.has_checked("aborted.json")? {
+                return Err(io::Error::other("run is already aborted"));
+            }
+            lock
+        } else {
+            legacy = cx
                 .dir
                 .lock_timeout_with_stale_or_frozen(crate::seams::lock_deadline(
                     Duration::from_secs(60),
                 ))
                 .map_err(|e| io::Error::new(e.kind(), format!("busy: run {} lock: {e}", cx.run)))?;
-            let records = cx.read().map_err(|e| io::Error::other(e.0))?;
-            check_current(&records, &task, &a).map_err(|e| io::Error::other(e.0))?;
-            let me = std::process::id();
-            let start = supervise::start_time_of(me)
-                .ok_or_else(|| io::Error::other("supervisor start time unavailable"))?;
-            let owner = LaunchOwner {
-                boot_epoch: id.boot_epoch.to_string(),
-                attempt: n,
-                invocation: inv.clone(),
-                supervisor: Process {
-                    pid: me,
-                    start_time: start,
-                    pgid: rustix::process::getpgrp()
-                        .as_raw_nonzero()
-                        .get()
-                        .try_into()
-                        .map_err(io::Error::other)?,
-                },
-                child: Process {
-                    pid: id.pid,
-                    start_time: id.start_time,
-                    pgid: id.pgid,
-                },
-            };
-            if journal
-                .claim_launch(&intent, &allocation, owner)
-                .map_err(io::Error::other)?
-                != LaunchClaim::Granted
-            {
-                return Err(io::Error::other("generation already launched"));
-            }
-            let started = json!({"generation": generation, "invocation": inv, "attempt": n, "provider": provider, "model_requested": model, "provider_path": provider_path, "provider_version": provider_version, "provider_digest": provider_digest, "argv_digest": argv_digest, "boot_epoch": id.boot_epoch.to_string(), "namespace_dev": ns.0, "namespace_ino": ns.1, "supervisor_pid": me, "supervisor_start": start});
-            let mut facts = vec![
-                rec("managed.started", started, &task, n),
-                rec(
-                    "worker.started",
-                    json!({"kind": "spawned", "pid": id.pid, "start_time": id.start_time, "pgid": id.pgid}),
-                    &task,
-                    n,
-                ),
-            ];
-            if spawn.is_none() {
-                facts.push(rec("cost.call", call.clone(), &task, n));
-            }
-            verify::append_held(&cx.dir, &lock, &cx.run, facts, &[])
-                .map_err(|e| io::Error::other(e.0))?;
-            cx.dir.confirm_durable(&lock)?;
-            Ok(())
-        },
-    );
+            &legacy
+        };
+        let records = cx.read().map_err(|e| io::Error::other(e.0))?;
+        check_current(&records, &task, &a).map_err(|e| io::Error::other(e.0))?;
+        let me = std::process::id();
+        let start = supervise::start_time_of(me)
+            .ok_or_else(|| io::Error::other("supervisor start time unavailable"))?;
+        let owner = LaunchOwner {
+            boot_epoch: id.boot_epoch.to_string(),
+            attempt: n,
+            invocation: inv.clone(),
+            supervisor: Process {
+                pid: me,
+                start_time: start,
+                pgid: rustix::process::getpgrp()
+                    .as_raw_nonzero()
+                    .get()
+                    .try_into()
+                    .map_err(io::Error::other)?,
+            },
+            child: Process {
+                pid: id.pid,
+                start_time: id.start_time,
+                pgid: id.pgid,
+            },
+        };
+        if journal
+            .claim_launch(&intent, &allocation, owner)
+            .map_err(io::Error::other)?
+            != LaunchClaim::Granted
+        {
+            return Err(io::Error::other("generation already launched"));
+        }
+        let started = json!({"generation": generation, "invocation": inv, "attempt": n, "provider": provider, "model_requested": model, "provider_path": provider_path, "provider_version": provider_version, "provider_digest": provider_digest, "argv_digest": argv_digest, "boot_epoch": id.boot_epoch.to_string(), "namespace_dev": ns.0, "namespace_ino": ns.1, "supervisor_pid": me, "supervisor_start": start});
+        let mut facts = vec![
+            rec("managed.started", started, &task, n),
+            rec(
+                "worker.started",
+                json!({"kind": "spawned", "pid": id.pid, "start_time": id.start_time, "pgid": id.pgid}),
+                &task,
+                n,
+            ),
+        ];
+        if spawn.is_none() {
+            facts.push(rec("cost.call", call.clone(), &task, n));
+        }
+        verify::append_held(&cx.dir, lock, &cx.run, facts, &[])
+            .map_err(|e| io::Error::other(e.0))?;
+        cx.dir.confirm_durable(lock)?;
+        Ok(())
+    };
+    let mut after_admit = || {
+        let _ = admission_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    };
+    let outcome = match &leaf {
+        Some(leaf) => af_sandbox::execute_admitted_in_leaf(
+            backend,
+            &profile,
+            &[],
+            &argv,
+            limits,
+            supervise::LeafAdmission::new(
+                leaf,
+                supervise::StdioMode::Pipe,
+                true,
+                Duration::from_secs(5),
+            )
+            .with_after_admit_byte(&mut after_admit),
+            &mut admit,
+        ),
+        None => af_sandbox::execute_admitted(backend, &profile, &[], &argv, limits, &mut admit),
+    };
     supervise::interrupt_handlers(false);
+    if let Some(leaf) = leaf
+        && admission_lock
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    {
+        let _ = leaf.remove();
+    }
+    drop(admission_lock);
     drop(journal);
     let outcome = outcome.map_err(|_| unknown())?;
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
@@ -2842,11 +2931,38 @@ pub fn run(opts: &Options) -> Outcome {
     match opts {
         Options::Cancel { task, .. } => cancel(&cx, task.as_deref()),
         Options::Launch { provider, task, .. } => {
+            crate::scope::reexec_for_run(&cx.w.common, run)?;
             lifecycle::observe_for_managed(run)?;
+            let lock = crate::scope::lock_run_bounded(&cx.dir, run)?;
+            let scope = match crate::principal::classify_scope(Some(&cx.w.common), Some(run)) {
+                crate::principal::ScopeClass::WorkerLeaf
+                | crate::principal::ScopeClass::RoleScope
+                | crate::principal::ScopeClass::StartScope => {
+                    return Err((
+                        "forbidden_in_leaf: run afx run-tasks outside the worker leaf".to_owned(),
+                        2,
+                    ));
+                }
+                _ => crate::scope::enter_control_scope_locked(
+                    &cx.dir,
+                    &cx.w.leader,
+                    &cx.w.common,
+                    run,
+                    &lock,
+                    false,
+                )?,
+            };
+            drop(lock);
             if task.is_none() && parallel(&cx.read()?) {
                 return schedule(&cx, provider);
             }
-            launch(&cx, provider, task.as_deref())
+            let resolved = match &scope {
+                crate::scope::WorkScopeContext::OutsideScoped { resolved, .. } => {
+                    Some(resolved.as_ref())
+                }
+                _ => None,
+            };
+            launch(&cx, provider, task.as_deref(), resolved)
         }
         Options::Collect { task, .. } => {
             lifecycle::observe_for_managed(run)?;

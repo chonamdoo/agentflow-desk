@@ -5020,6 +5020,34 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
         });
     };
 
+    let request_root = match &existing {
+        Some(req) => req.scope_root.as_deref(),
+        None => template_scope_root.as_deref(),
+    };
+    if !caller_in_scope
+        && !crate::seams::disabled("start_scope")
+        && let Some(root) = request_root
+        && crate::scope::needs_systemd_reexec(Path::new(root))
+    {
+        let no_scope = |message| Refusal {
+            rc: 78,
+            code: "no_scope",
+            message,
+            extra: Map::new(),
+        };
+        crate::control::open_root_for_scope_checked(Some(&state), Some(root))
+            .map_err(|e| no_scope(e.to_string()))?
+            .ok_or_else(|| no_scope(format!("start scope root {root:?} unavailable")))?;
+        drop(ctl_lock);
+        let (message, rc) = crate::scope::reexec_via_systemd();
+        return Err(Refusal {
+            rc,
+            code: "io",
+            message,
+            extra: Map::new(),
+        });
+    }
+
     // Step 5: allocate or reuse run_id, append `start.requested`, release control.lock, flush requested line.
     // On retry, preserve the originally recorded `scope_root` exactly (never adopt a new root, #83 #11).
     let (run_id, scope_root, origin_str) = match existing {

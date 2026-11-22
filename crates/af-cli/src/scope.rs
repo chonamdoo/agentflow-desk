@@ -1987,6 +1987,65 @@ fn systemd_user_config_dir() -> Option<PathBuf> {
         })
 }
 
+#[cfg(target_os = "linux")]
+fn systemd_exec_path(path: &Path) -> String {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut quoted = String::from("\"");
+    for &byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'%' => quoted.push_str("%%"),
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            _ => {
+                let _ = write!(quoted, "\\x{byte:02x}");
+            }
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(target_os = "linux")]
+fn ready_delegate_cgroup(mount: &Path) -> Option<PathBuf> {
+    let out = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "afdesk-root.service",
+            "-p",
+            "ControlGroup",
+            "-p",
+            "MainPID",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let properties = std::str::from_utf8(&out.stdout).ok()?;
+    let group = properties
+        .lines()
+        .find_map(|line| line.strip_prefix("ControlGroup="))?;
+    let group = Path::new(group);
+    if !group.starts_with(af_sandbox::cgroup::systemd_user_manager_path())
+        || group.file_name()? != "afdesk-root.service"
+    {
+        return None;
+    }
+    let pid: u32 = properties
+        .lines()
+        .find_map(|line| line.strip_prefix("MainPID="))?
+        .parse()
+        .ok()?;
+    let keeper = af_sandbox::cgroup::pid_cgroup_rel(pid).ok()?;
+    let service = mount.join(group.strip_prefix("/").ok()?);
+    (Path::new(&keeper) == group.join("keeper") && service.join("afdesk").is_dir())
+        .then_some(service)
+}
+
 fn run_init_delegate(state: &Path) -> Outcome {
     let _ = state;
     let (cls, detail) = principal::classify_scope_for_init();
@@ -2024,17 +2083,18 @@ fn run_init_delegate(state: &Path) -> Outcome {
         })?;
         let unit_path = unit_dir.join("afdesk-root.service");
 
-        let default_template = "[Unit]\nDescription=AgentFlow Desk Root Delegate Service\n\n[Service]\nType=simple\nDelegate=yes\nRestart=always\nExecStart=<af> scope keeper\n\n[Install]\nWantedBy=default.target\n";
+        let default_template = "[Unit]\nDescription=AgentFlow Desk Root Delegate Service\n\n[Service]\nType=simple\nDelegate=yes\nKillMode=control-group\nRestart=always\nExecStart=:<af> scope keeper\n\n[Install]\nWantedBy=default.target\n";
         let raw_template = match af_install::ASSETS.get_file("systemd/afdesk-root.service") {
             Some(f) => f.contents_utf8().unwrap_or(default_template),
             None => default_template,
         };
-        let current_exe = std::env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "af".to_owned());
-        let content = raw_template
-            .replace("<af>", &current_exe)
-            .replace("ExecStart=af ", &format!("ExecStart={current_exe} "));
+        let current_exe = std::env::current_exe().map_err(|e| {
+            (
+                format!("scope init --delegate: cannot resolve executable: {e}"),
+                1,
+            )
+        })?;
+        let content = raw_template.replace("<af>", &systemd_exec_path(&current_exe));
         fs::write(&unit_path, content.as_bytes()).map_err(|e| {
             (
                 format!(
@@ -2045,9 +2105,21 @@ fn run_init_delegate(state: &Path) -> Outcome {
             )
         })?;
 
-        let _ = Command::new("systemctl")
+        let reloaded = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
-            .status();
+            .status()
+            .map_err(|e| {
+                (
+                    format!("scope init --delegate: systemctl daemon-reload: {e}"),
+                    1,
+                )
+            })?;
+        if !reloaded.success() {
+            return Err((
+                "scope init --delegate: systemctl --user daemon-reload failed".to_owned(),
+                1,
+            ));
+        }
 
         let status = Command::new("systemctl")
             .args(["--user", "enable", "--now", "afdesk-root.service"])
@@ -2066,59 +2138,22 @@ fn run_init_delegate(state: &Path) -> Outcome {
             ));
         }
 
-        let mut cg_rel = String::new();
-        for _ in 0..60 {
-            if let Ok(out) = Command::new("systemctl")
-                .args([
-                    "--user",
-                    "show",
-                    "afdesk-root.service",
-                    "-p",
-                    "ControlGroup",
-                    "--value",
-                ])
-                .output()
-            {
-                let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !val.is_empty() && val != "/" {
-                    cg_rel = val;
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if cg_rel.is_empty() {
-            if let Ok(out) = Command::new("systemctl")
-                .args([
-                    "--user",
-                    "show",
-                    "afdesk-root.service",
-                    "-p",
-                    "MainPID",
-                    "--value",
-                ])
-                .output()
-            {
-                let pid_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if let Ok(pid) = pid_str.parse::<u32>()
-                    && pid > 0
-                {
-                    if let Ok(cg) = af_sandbox::cgroup::pid_cgroup_rel(pid) {
-                        cg_rel = cg;
-                    }
-                }
-            }
-        }
-        if cg_rel.is_empty() {
-            return Err((
-                "scope init --delegate: cannot determine service cgroup".to_owned(),
-                1,
-            ));
-        }
-
         let mount = af_sandbox::cgroup::cgroup2_mount_point()
             .map_err(|e| (format!("scope init --delegate: {e}"), 78))?;
-        let service_cgroup = mount.join(cg_rel.trim_start_matches('/'));
+        let service_cgroup = (0..60)
+            .find_map(|_| {
+                let service = ready_delegate_cgroup(&mount);
+                if service.is_none() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                service
+            })
+            .ok_or_else(|| {
+                (
+                    "scope init --delegate: keeper did not become ready".to_owned(),
+                    1,
+                )
+            })?;
         let target_root = if seams::disabled("fixed_root") {
             service_cgroup.join(format!("afdesk-unfixed-{}", std::process::id()))
         } else {
@@ -2190,7 +2225,8 @@ fn run_keeper() -> Outcome {
     }
 
     let afdesk_dir = service_cg.join("afdesk");
-    let _ = fs::create_dir_all(&afdesk_dir);
+    fs::create_dir_all(&afdesk_dir)
+        .map_err(|e| (format!("scope keeper: failed to create scope root: {e}"), 1))?;
     if let Ok(controllers) = fs::read_to_string(afdesk_dir.join("cgroup.controllers")) {
         let mut enable = String::new();
         for c in controllers.split_whitespace() {
@@ -2347,63 +2383,97 @@ fn map_lock_err(status: Option<&StatusTarget>, run: &str, err: io::Error) -> (St
     }
 }
 
-fn needs_systemd_reexec() -> bool {
+pub(crate) fn needs_systemd_reexec(root: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        if seams::disabled("reexec") {
-            return false;
-        }
-        if std::env::var_os("AF_SCOPE_REEXEC").is_some() {
-            return false;
-        }
-        if rustix::process::getuid().as_raw() == 0 {
-            return false;
-        }
-        if af_sandbox::cgroup::is_under_systemd_user_manager() {
-            return false;
-        }
-        Command::new("systemd-run")
-            .arg("--version")
-            .output()
-            .is_ok_and(|out| out.status.success())
+        !seams::disabled("reexec")
+            && std::env::var_os("AF_SCOPE_REEXEC").as_deref() != Some(std::ffi::OsStr::new("1"))
+            && rustix::process::geteuid().as_raw() != 0
+            && af_sandbox::cgroup::is_systemd_delegated_root(root)
+            && !af_sandbox::cgroup::is_under_systemd_user_manager()
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = root;
         false
     }
 }
 
-fn maybe_reexec_via_systemd() -> Result<(), (String, u8)> {
-    if !needs_systemd_reexec() {
-        return Ok(());
-    }
+pub(crate) fn reexec_via_systemd() -> (String, u8) {
     seams::log_fault_point("reexec");
+    systemd_exec().unwrap_err()
+}
+
+fn systemd_exec() -> Result<std::convert::Infallible, (String, u8)> {
     #[cfg(target_os = "linux")]
     {
-        let exe = match std::env::current_exe() {
-            Ok(e) => e,
-            Err(e) => {
-                return Err((
-                    format!("systemd-run re-exec: cannot resolve current exe: {e}"),
+        use std::os::unix::process::CommandExt;
+
+        let exe = std::env::current_exe().map_err(|e| {
+            (
+                format!("systemd-run re-exec: cannot resolve current exe: {e}"),
+                1,
+            )
+        })?;
+        let version = Command::new("systemd-run")
+            .arg("--version")
+            .output()
+            .map_err(|e| {
+                (
+                    format!("systemd-run re-exec: cannot determine version: {e}"),
                     1,
-                ));
-            }
-        };
+                )
+            })?;
+        let major = std::str::from_utf8(&version.stdout)
+            .ok()
+            .and_then(|text| text.split_whitespace().nth(1))
+            .and_then(|number| number.parse::<u32>().ok())
+            .filter(|_| version.status.success())
+            .ok_or_else(|| ("systemd-run re-exec: unrecognized version".to_owned(), 1))?;
         let mut cmd = Command::new("systemd-run");
-        cmd.args(["--user", "--scope", "--quiet", "--collect", "--"]);
+        cmd.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--description=agent-flow scope",
+        ]);
+        if major >= 254 {
+            cmd.arg("--expand-environment=no");
+        }
+        cmd.arg("--");
         cmd.arg(&exe);
         cmd.args(std::env::args_os().skip(1));
         cmd.env("AF_SCOPE_REEXEC", "1");
-        use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        return Err((format!("systemd-run re-exec failed: {err}"), 1));
+        Err((format!("systemd-run re-exec failed: {err}"), 1))
     }
     #[cfg(not(target_os = "linux"))]
+    Err((
+        "systemd-run re-exec is only supported on Linux".to_owned(),
+        1,
+    ))
+}
+
+pub(crate) fn reexec_for_run(common: &Path, run: &str) -> Result<(), (String, u8)> {
+    let dir = common.join("agent-flow").join("runs").join(run);
+    if let Ok(Some(config)) = read_scope_json(&dir)
+        && config.grade == GRADE_A
+        && needs_systemd_reexec(&config.root)
+    {
+        match resolve_run_scope(common, run) {
+            Ok(Some(resolved)) if needs_systemd_reexec(resolved.root.path()) => {
+                return Err(reexec_via_systemd());
+            }
+            Ok(_) => {}
+            Err(InitError::NoScope(why)) => return Err((format!("no_scope: {why}"), 78)),
+            Err(InitError::Io(e)) => return Err((format!("scope: {e}"), 1)),
+        }
+    }
     Ok(())
 }
 
 fn run_exec(opts: &ScopeExecOpts) -> Outcome {
-    maybe_reexec_via_systemd()?;
     let expected_ppid = current_ppid();
     let repo = locate_repo()?;
 
@@ -2437,6 +2507,10 @@ fn run_exec(opts: &ScopeExecOpts) -> Outcome {
             return Err((format!("scope exec: {e}"), 1));
         }
     };
+
+    if needs_systemd_reexec(resolved.root.path()) {
+        return Err(reexec_via_systemd());
+    }
 
     let dir = RunDir::open(&repo.common, &opts.run).map_err(|e| {
         let code = if e.kind() == io::ErrorKind::NotFound {
@@ -2479,7 +2553,6 @@ fn run_exec(opts: &ScopeExecOpts) -> Outcome {
 }
 
 pub fn run_work(opts: &WorkOpts) -> Outcome {
-    maybe_reexec_via_systemd()?;
     let expected_ppid = current_ppid();
     let repo = locate_repo()?;
 
@@ -2528,6 +2601,10 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
         Err(InitError::NoScope(why)) => return Err((format!("no_scope: {why}"), 78)),
         Err(InitError::Io(e)) => return Err((format!("work: {e}"), 1)),
     };
+
+    if needs_systemd_reexec(resolved.root.path()) {
+        return Err(reexec_via_systemd());
+    }
 
     let (argv, verified_exec) = if opts.argv.is_empty() {
         let provider =
@@ -2893,6 +2970,9 @@ fn execute_gated(
         }
     };
 
+    let runtime = WorkerRuntimeDir::create(&std::env::temp_dir())
+        .map_err(|e| (format!("scope exec: worker runtime directory: {e}"), 1))?;
+
     // Step 5: ONLY NOW create `run-<id>` scope and `worker-<attempt>` leaf, write `preparing` receipt.
     let scope = resolved
         .root
@@ -2984,7 +3064,7 @@ fn execute_gated(
         verified.reverify()?;
     }
 
-    let cmd = build_worker_command(
+    let mut cmd = build_worker_command(
         req.argv,
         req.verified_exec.as_ref(),
         req.child_cwd.as_deref(),
@@ -2992,6 +3072,10 @@ fn execute_gated(
         &leaf_name,
         &resolved.json,
     );
+    if let Some(runtime) = &runtime {
+        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        cmd.env("XDG_RUNTIME_DIR", &runtime.0);
+    }
 
     // Prepare watcher thread (activated strictly inside `after_admit_byte`, 0.5s interval per §4.5,
     // Condvar-notified on exit so normal teardown never stalls waiting for the 500ms sleep).
@@ -3367,6 +3451,31 @@ fn execute_gated(
     }
 }
 
+pub(crate) struct WorkerRuntimeDir(pub(crate) PathBuf);
+
+impl WorkerRuntimeDir {
+    pub(crate) fn create(parent: &Path) -> io::Result<Option<Self>> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        if seams::disabled("worker_env") {
+            return Ok(None);
+        }
+
+        let dir =
+            fs::canonicalize(parent)?.join(format!("af-worker-runtime-{}", crate::start::nonce()?));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let runtime = Self(dir);
+        fs::set_permissions(&runtime.0, fs::Permissions::from_mode(0o700))?;
+        Ok(Some(runtime))
+    }
+}
+
+impl Drop for WorkerRuntimeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Build the child `Command` with CONTRACTS.md §5.4 environment rules.
 fn build_worker_command(
     argv: &[String],
@@ -3425,23 +3534,6 @@ fn build_worker_command(
 
     cmd.env("AF_RUN", run);
     cmd.env("AF_SCOPE_LEAF", leaf_name);
-    if !seams::disabled("worker_env") {
-        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
-        let runtime_dir = std::env::temp_dir().join(format!("af-worker-runtime-{run}-{leaf_name}"));
-        if runtime_dir.is_dir() {
-            let _ = fs::remove_dir_all(&runtime_dir);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            let _ = builder.create(&runtime_dir);
-        }
-        #[cfg(not(unix))]
-        let _ = fs::create_dir_all(&runtime_dir);
-        cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
-    }
 
     // Non-test-seams builds strip all `AF_TEST_*` variables (CONTRACTS.md §5.4).
     #[cfg(not(feature = "test-seams"))]
@@ -3462,7 +3554,10 @@ fn build_worker_command(
 
 /// Build the `scope` object for `af doctor` (strictly read-only, deterministic).
 pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
-    let lock_evidence = Path::new("/proc/locks").is_file();
+    #[cfg(target_os = "linux")]
+    let lock_evidence = af_sandbox::cgroup::proc_locks_readable();
+    #[cfg(not(target_os = "linux"))]
+    let lock_evidence = false;
     #[cfg(target_os = "linux")]
     let landlock_ok = matches!(
         af_sandbox::landlock::probe(),
@@ -3507,14 +3602,37 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
 
     match sj {
         Some(sj) => {
-            let can_freeze = sj.root.join("cgroup.freeze").exists();
-            let can_kill = sj.root.join("cgroup.kill").exists();
-            let grade =
-                if sj.grade == GRADE_A && can_freeze && can_kill && lock_evidence && landlock_ok {
-                    GRADE_A
-                } else {
-                    "none"
-                };
+            let writable = |control: &str| {
+                OpenOptions::new()
+                    .write(true)
+                    .open(sj.root.join(control))
+                    .is_ok()
+            };
+            let can_freeze = writable("cgroup.freeze");
+            let can_kill = writable("cgroup.kill");
+            let root_writable = Root::open_existing_path(&sj.root).is_ok_and(|root| root.is_some())
+                && rustix::fs::accessat(
+                    rustix::fs::CWD,
+                    &sj.root,
+                    rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+                    AtFlags::EACCESS,
+                )
+                .is_ok();
+            let grade = if sj.grade == GRADE_A
+                && root_writable
+                && can_freeze
+                && can_kill
+                && writable("cgroup.procs")
+                && File::open(sj.root.join("cgroup.events"))
+                    .and_then(|mut file| file.read(&mut [0]))
+                    .is_ok()
+                && lock_evidence
+                && landlock_ok
+            {
+                GRADE_A
+            } else {
+                "none"
+            };
             json!({
                 "grade": grade,
                 "root": sj.root,
@@ -4200,6 +4318,8 @@ pub struct ControlLeafGuard {
     leaf: Option<Leaf>,
     #[cfg(target_os = "linux")]
     orig_cgroup_procs: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    keeper_cgroup_procs: Option<PathBuf>,
     receipt_written: bool,
     takeover_on_drop: Arc<AtomicBool>,
 }
@@ -4213,7 +4333,11 @@ impl ControlLeafGuard {
         let migrated = self
             .orig_cgroup_procs
             .as_deref()
-            .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok());
+            .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok())
+            || self
+                .keeper_cgroup_procs
+                .as_deref()
+                .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok());
         #[cfg(not(target_os = "linux"))]
         let migrated = true;
 
@@ -4428,6 +4552,13 @@ fn enter_control_scope_locked_for_caller(
 
             #[cfg(target_os = "linux")]
             let orig_cgroup_procs = current_cgroup_procs_path(resolved.root.path());
+            #[cfg(target_os = "linux")]
+            let keeper_cgroup_procs = resolved
+                .root
+                .path()
+                .parent()
+                .filter(|_| af_sandbox::cgroup::is_systemd_delegated_root(resolved.root.path()))
+                .map(|service| service.join("keeper/cgroup.procs"));
 
             let my_pid = std::process::id();
             let my_start = start_time_of(my_pid).unwrap_or(0);
@@ -4461,6 +4592,8 @@ fn enter_control_scope_locked_for_caller(
                 leaf: Some(leaf),
                 #[cfg(target_os = "linux")]
                 orig_cgroup_procs,
+                #[cfg(target_os = "linux")]
+                keeper_cgroup_procs,
                 receipt_written: false,
                 takeover_on_drop: Arc::clone(&takeover_on_drop),
             };

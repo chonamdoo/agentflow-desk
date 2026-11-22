@@ -1436,6 +1436,9 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     }
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(&w, &views, &run)?;
+    if !opts.observe_only {
+        crate::scope::reexec_for_run(&w.common, &run)?;
+    }
     let dir = open_run(&w.common, &run)?;
     let root = w.common.join("agent-flow").join("runs").join(&run);
     let mut read = read_records(&dir)?;
