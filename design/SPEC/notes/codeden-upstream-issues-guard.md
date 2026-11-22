@@ -17,7 +17,7 @@
 
 1. **Upstream 기준선 유지 (`911551159b`)**: `leonvanzyl/codeden` `main`은 여전히 `911551159b30ae44367c1cea5f2ba3fa9f755346`이며, `#548` 이후 병합된 PR이 없다(`[이슈 확인]` `gh api repos/leonvanzyl/codeden/git/ref/heads/main`). `#552`–`#600`의 모든 PR은 현재 `OPEN`(`mergeCommit: null`) 상태다.
 2. **2026-11-21 대거 추가된 수정 PR과 `af` 단일 코어 충돌 점검 결과**:
-   - **그대로 채택 적합 (`M1`/`M5`)**: `#559`(macOS 로그인 셸 `PATH`·`knownLocations`·Cursor 가드), `#560`(`electronDist`, M5 `C24`), `#578`(`runner-link.test.ts` macOS 타임아웃 수정), `#580`(비-Latin-1/한글/macOS `U+202F` 아티팩트 파일명 `Content-Disposition` UTF-8 서빙). `#576`(macOS 내장 터미널 `-l`)은 upstream 병합 시 채택하되 `M1 C6`의 워크트리 PTY 409 거절 가드 순서를 유지해야 한다.
+   - **그대로 채택 적합 (`M1`/`M5`)**: `#559`(macOS 로그인 셸 `PATH`·`knownLocations`·Cursor 가드), `#560`(`electronDist`, M5 `C24`), `#578`(`runner-link.test.ts` macOS 타임아웃 수정), `#580`(비-Latin-1/한글/macOS `U+202F` 아티팩트 파일명 `Content-Disposition` UTF-8 서빙). `#576`(macOS 내장 터미널 `-l`)은 `M1 C6`의 워크트리 PTY 409 거절 가드 선행 순서를 유지하며 Track D에서 채택 완료.
    - **채택 + 필수 보강 (`af` 단일 코어 / 보안 / 수명주기 경계)**:
      - `#590`(`#588` 수정): 교체·무응답 runner 강제 회수로 중복 세션/Codex 스레드 락을 막아 `M1 C6`/`C11`에 매우 유익하나, `C11` attach loop의 runner 재기동 과도기 `fast exit backs off` 오발동 차단과 `af scope exec` 부모 사망 정리·공백 경로(`M5 S32`) 검증이 필요하다.
      - `#584`(`#561` 수정): `findExecutable({ minVersion })`과 `< *_MIN_VERSION` 인증 프로브 차단을 구현했으나, `apps/runner` 냉시작 프로세스에서 `quickLocate()`가 프로세스 내 `passedOver` 집합을 공유받지 못하는 틈이 있다. AgentFlow Desk에서는 `M1 C3`에서 `applyLoginShellPath()` + `findExecutable({ minVersion })` 결과를 `af tools resolve --claude … --codex …`로 `tools.lock.json`에 명시 고정해 구조적으로 봉쇄한다.
@@ -66,7 +66,7 @@
 | `#573` | 열린 이슈 | — | `[이슈 확인]` Giga-Factory (다중 프로젝트 Factory 관리/뷰) 요청 | M1 `C1` (Factory 끔) / M3 `C21`–`C22` 대체 | **거부/범위 밖** |
 | `#574` | 열린 이슈 | — | `[이슈 확인]` 프로젝트 목록에서 닫기/아카이브 UI 없음 (`#577`/`#587` 개설) | M1 `C7`/`C13`/`K12` | **채택+보강 필요** (§2.12: `af project remove`로만 구현) |
 | `#575` | 열린 PR | `93b98696afee66e83b22773aa41bb9588294fa20` | `[PR diff 확인]` `.github/ISSUE_TEMPLATE/{bug_report,config,feature_request}.yml`, `docs/troubleshooting.md` | M1 `C1` (`.github/` 정리 대상) | **거부/범위 밖** |
-| `#576` | 열린 PR | `55d4c021cff44eebc143b210612dceb8e0779a47` | `[PR diff 확인]` `packages/providers/src/util/shell-command.ts` (`defaultShellArgs`), `apps/runner/src/pty/terminal-host.ts`, `test/shell-command.test.ts` (6개 파일) — macOS 기본 PTY 로그인 셸(`-l`) | M1 `C6`, M4 `K18`, M5 `C24` | **병합 대기** (병합 시 `채택` + `C6` worktree 409 가드 정합) |
+| `#576` | 열린 PR | `ef08d7b842560baf509bb434e02de958079f8307` | `[PR diff 확인]` `packages/providers/src/util/shell-command.ts` (`defaultShellArgs`), `apps/runner/src/pty/terminal-host.ts`, `test/shell-command.test.ts` (6개 파일) — macOS 기본 PTY 로그인 셸(`-l`) | M1 Track D / `C6`, M4 `K18`, M5 `C24` | **채택(M1)** (`C6` worktree 409 가드 선행 순서 유지하며 반영 완료) |
 | `#577` | 열린 PR (`#574`) | `246b69fedab9905c0a723ab3f98f4ec2ad68cc1a` | `[PR diff 확인]` `apps/web/src/components/shell/sidebar/{archive-project-dialog.tsx,project-group.tsx,project-menu.tsx}`, `lib/api/*`, `lib/project-{actions,pages}.ts` (13개 파일, `#587`과 동일 커밋) | M1 `C7`/`C13`/`K12` | **채택+보강 필요** (`#587`과 동일; UI 패턴만 `af project remove`에 활용) |
 | `#578` | 열린 PR | `b46192e5fed24ed0131fef8a78fc8f5e962d17f5` | `[PR diff 확인]` `apps/runner/test/runner-link.test.ts` (`socket.resume()`, 4줄 추가) — macOS 업그레이드 중단 테스트 타임아웃 수정 | M1 `C1` / macOS `pnpm test` | **채택(M1)** (`C1` 유입 권장) |
 | `#579` | 열린 PR (`#571`) | `49cd2eed91b6bf8994ec88435d0ab9967999e8a7` | `[PR diff 확인]` `apps/server/src/services/factory/{policy.ts,test-files.ts}`, `test/factory-test-files.test.ts` (4개 파일) — Factory 테스트 파일 패턴 확장 | M1 `C1` (`T9` Factory 끔) | **거부/범위 밖** |
@@ -79,7 +79,7 @@
 | `#586` | 열린 PR (`#585`) | `85a93d144c67e11cd53f400e745f3e535cda3484` | `[PR diff 확인]` `packages/providers/src/opencode/{adapter,config,errors}.ts`, `test/opencode-*.test.ts` (7개 파일) | M1–M6 범위 외 (`M2 C17` 교훈만 참고) | **거부/범위 밖** |
 | `#587` | 열린 PR (`#574`) | `246b69fedab9905c0a723ab3f98f4ec2ad68cc1a` | `[PR diff 확인]` `#577`과 동일 커밋 `246b69fe` + Playwright mock 검증 기록 (13개 파일) | M1 `C7`/`C13`/`K12` | **채택+보강 필요** (§2.12: `DELETE /api/projects/:id` 거부, `af project remove` 연결) |
 | `#588` | 열린 이슈 | — | `[이슈 확인]` 앱 재기동 후 구 Runner 프로세스 잔존·중복 세션 기동·Codex 스레드 락 충돌 (`#590` 개설) | M1 `C6`/`C11`, M4 `K18`, M5 `C24` | **채택+보강 필요** (§2.7) |
-| `#589` | 열린 이슈 (`bug`, `security`) | — (**PR 없음**) | `[이슈 확인]` Codex 승인 분류기가 상대 경로를 명령 `cwd`(`p.cwd`) 대신 세션 워크트리 루트 기준으로 해석 (`approvals.ts`, `session.ts`) | M1 `C14`, M2 `K27`/`C17` (`DESIGN.md` §9.2 `G2`) | **가드/회귀시험 추가** (§2.8: Codex `auto`/`full` 착수 전 필수 수정) |
+| `#589` | 열린 이슈 (`bug`, `security`) | PR `#591` @ `2864b02a` | `[이슈 확인]` Codex 승인 분류기가 상대 경로를 명령 `cwd`(`p.cwd`) 대신 세션 워크트리 루트 기준으로 해석 (`approvals.ts`, `session.ts`) | M1 Track D / `C14`, M2 `K27`/`C17` (`DESIGN.md` §9.2 `G2`) | **채택(M1)** (§2.8/§2.13, PR `#591` 및 C14 하드닝으로 해결 완료) |
 | `#590` | 열린 PR (`#588`) | `97593f948711e810021a3ed2b5a65031c941c2da` | `[PR diff 확인]` `apps/runner/src/{lock,runner,main,control,process/tree}.ts`, `test/runner-takeover.test.ts`, `docs/DESIGN.md`, `changes/` (8개 파일) — 락 교체 감지 자진 종료, 무응답 락 소유자 tree kill, `close()` 10s·signal 60s 마감 | M1 `C6`/`C11`, M4 `K18`, M5 `C24` | **채택+보강 필요** (§2.7) |
 | `#591` | 열린 PR (`#589`) | `2864b02a78cacd608f0249d17afde2ceac4c6c4d` | `[PR diff 확인]` `packages/providers/src/codex/approvals.ts`, `test/codex-policy.test.ts` — 명령 `cwd` 기준 상대 경로 해석 및 워크트리 상위 이탈 차단 | M1 Track D / `C14` (`G2`) | **채택(M1)** (§2.13, 반영 완료) |
 | `#592` | 열린 PR | `0c7d11b20ab908379bc92e4b32e58bdbdecdc486` | `[PR diff 확인]` `apps/desktop/src/main/server-process.ts`, `test/server-process.test.ts` — macOS 로그인 셸 `PATH` 비파괴적 상속 | M1 Track D / `C6` (`E-6`) | **채택(M1)** (§2.14, 반영 완료) |
@@ -272,7 +272,7 @@
 
 ### 2.8 `#589` — Codex 승인 분류기가 상대 경로를 명령 `cwd` 대신 세션 루트 기준으로 해석 (`M1 C14`, `M2 K27 / C17`, `DESIGN.md` §9.2 `G2`)
 
-- **원인 및 코드 근거 (현재 upstream PR 없음)** `[이슈 확인]`, `[원본 코드 확인(gh api @ 9115511)]`:
+- **원인 및 코드 근거 (PR `#591` @ `2864b02a`로 해결 및 Track D 반영)** `[이슈 확인]`, `[PR diff 확인]`, `[원본 코드 확인(gh api @ 9115511)]`:
   1. `packages/providers/src/codex/session.ts:342-355`가 `handleServerRequest`에 넘기는 `ac.risk`는 `cwd: this.opts.cwd`(세션 워크트리 루트)만 설정하고 `dir`을 비워 둔다.
   2. `packages/providers/src/codex/approvals.ts:41-54`(`item/commandExecution/requestApproval`)는 `p.cwd`(Codex 요청의 실제 작업 디렉터리)를 `ApprovalItem.cwd` 표시용으로만 쓰고 `commandRisk([...], ac.risk)`에는 넘기지 않는다. **`approvals.ts:111,120`(`item/permissions/requestApproval`) 역시 `p.cwd`가 있음에도 `permissionsRisk(p.permissions, ac.risk)`에 `dir`을 넘기지 않는다.**
   3. `packages/providers/src/policy/paths.ts:139-144`(`resolveAgainst`)는 `const base = ctx.dir ?? ctx.cwd`를 사용하므로, 명령 `p.cwd`가 `<worktree>/frontend`일 때 `> ../.trioharness-direct/...` 같은 상대 경로가 `<worktree>` 기준 한 단계 위(`$CODEDEN_HOME/worktrees/...`)로 해석되어 `codeden: true` 오탐("Writes CodeDen's own home")이 `Full` 수준까지 모든 명령을 막는다.
@@ -315,7 +315,7 @@
 
 ### 2.10 PR `#576` & PR `#578` — macOS 내장 터미널 로그인 셸(`-l`) 및 `runner-link` 타임아웃 수정 (`M1 C1 / C6`, `M4 K18`, `M5 C24`)
 
-- **PR `#576` (`55d4c021cff44eebc143b210612dceb8e0779a47`) 확인 및 `C6` 정합** `[PR diff 확인]`, `[원본 코드 확인(gh api @ 9115511)]`:
+- **PR `#576` (`ef08d7b842560baf509bb434e02de958079f8307`) 확인 및 `C6` 정합 (Track D 반영 완료)** `[PR diff 확인]`, `[원본 코드 확인(gh api @ 9115511)]`:
   - `packages/providers/src/util/shell-command.ts`에 `defaultShellArgs(shell, platform)`을 추가해 macOS(`darwin`)에서 기본 셸(`zsh/bash/sh/ksh/dash/fish/tcsh/csh`)이 인자 없이 열릴 때 `["-l"]`을 넘긴다(`apps/runner/src/pty/terminal-host.ts:112`). Linux/Windows 및 사용자 지정 인자(`cmd.args` 또는 `cmd.shell`)는 변경 없음.
   - **보강/가드**: `M1 C6`는 `apps/runner/src/pty/terminal-host.ts`에 **"af run 워크트리(`int-<run>`)를 `cwd`로 여는 PTY 요청을 409로 거절"** 하는 가드를 넣는다(`terminal-host.ts:105-118` 부근). `#576` 병합 시 줄 번호가 4줄 밀리므로 반드시 **`int-<run>` 거절 검사가 `defaultShellArgs` + `ptyModule.spawn` 앞에 위치**하도록 유지한다. 셸 설정 파일(`~/.zprofile` 등)은 수정하지 않으므로 `M5 C24` 규칙(`first run does not edit shell rc`)과 충돌하지 않는다.
 - **PR `#578` (`b46192e5fed24ed0131fef8a78fc8f5e962d17f5`) 확인** `[PR diff 확인]`:

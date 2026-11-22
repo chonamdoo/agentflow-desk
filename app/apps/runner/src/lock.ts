@@ -36,6 +36,7 @@ export async function probeRunner(lock: RunnerLock, timeoutMs = 3_000): Promise<
 const START_SLACK_MS = 2_000;
 
 function passesHome(line: string, home: string): boolean {
+  if (!home) return false;
   for (let at = line.indexOf(home); at !== -1; at = line.indexOf(home, at + 1)) {
     const before = line[at - 1] ?? " ";
     const after = line[at + home.length] ?? " ";

@@ -669,6 +669,7 @@ export class RunnerClient {
 
   private startHeartbeat(): void {
     this.stopHeartbeat();
+    if (this.stopped) return;
     const interval = this.opts.pingIntervalMs ?? 15_000;
     if (interval <= 0) return;
     this.pingTimer = setInterval(() => {
@@ -694,7 +695,7 @@ export class RunnerClient {
   }
 
   private sendPing(): void {
-    if (this.current.state !== "connected" || !this.transport) return;
+    if (this.stopped || this.current.state !== "connected" || !this.transport) return;
     if (this.activePingId !== undefined) return;
     const id = randomUUID();
     const timeoutMs = this.opts.pongTimeoutMs ?? 5_000;

@@ -90,7 +90,9 @@ export class ServerProcess {
   }
 
   async start(): Promise<ServerReady> {
+    this.stopping = false;
     const loginPath = await macLoginPath();
+    if (this.stopping) throw new ServerStartError("Server start cancelled", null);
     mkdirSync(dirname(this.opts.logFile), { recursive: true });
     rotateLog(this.opts.logFile);
     const out = openSync(this.opts.logFile, "a");
@@ -147,9 +149,9 @@ export class ServerProcess {
    * SIGTERM (which ends a stuck close), then SIGKILL, so quitting the app never hangs on it.
    */
   async stop(opts: { stopRunner: boolean; timeoutMs?: number; graceMs?: number }): Promise<void> {
+    this.stopping = true;
     const child = this.child;
     if (!child) return;
-    this.stopping = true;
     const grace = opts.graceMs ?? KILL_GRACE_MS;
     const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
     this.send({ type: "shutdown", stopRunner: opts.stopRunner });

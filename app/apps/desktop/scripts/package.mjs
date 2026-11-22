@@ -117,6 +117,7 @@ const artifacts = await build({
     ...config,
     electronVersion,
     // The installed Electron for host builds; electron-builder downloads other architectures.
+    // (The electron package downloads its binary on first `require`.)
     ...(hostOnly ? { electronDist: electronDist() } : {}),
   },
 });
