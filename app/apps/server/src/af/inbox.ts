@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import type { InboxCounts, InboxItem, JsonValue, ListInboxQuery } from "@codeden/contracts";
 import type { AppServices } from "../services/container";
+import { type AfPrObserver, getPrUnreachableInboxItems } from "./pr-observer";
 import {
   type AfBoardAction,
   type ProjectionCardRecord,
@@ -72,6 +73,7 @@ export interface AfInboxComputeOptions {
   readonly state?: AfInboxState;
   readonly now?: number | (() => number);
   readonly abortThresholdSec?: number;
+  readonly prObserver?: AfPrObserver;
 }
 
 export function isAfInboxId(id: string): boolean {
@@ -461,6 +463,16 @@ export function computeAfInboxItems(
     }
   }
 
+  if (options?.prObserver) {
+    const unreachableItems = getPrUnreachableInboxItems(
+      options.prObserver,
+      db,
+      options.now === undefined ? undefined : nowMs,
+      query,
+    );
+    items.push(...unreachableItems);
+  }
+
   return items;
 }
 
@@ -476,6 +488,7 @@ export function withProjectionDb<T>(
   if (projectionDb) {
     return fn(projectionDb);
   }
+  if (s.projectionDb) return fn(s.projectionDb);
   const home = s.paths?.home;
   if (!home) {
     return fn(null);
@@ -492,6 +505,17 @@ export function withProjectionDb<T>(
   }
 }
 
+function computeMergedAfInbox(
+  s: AppServices,
+  query: ListInboxQuery,
+  projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined),
+  options?: AfInboxComputeOptions,
+): InboxItem[] {
+  return withProjectionDb(s, projectionDb, (db) =>
+    computeAfInboxItems(db, query, { prObserver: s.prObserver, ...options }),
+  );
+}
+
 export function listMergedInbox(
   s: AppServices,
   query: ListInboxQuery = {},
@@ -499,18 +523,16 @@ export function listMergedInbox(
   options?: AfInboxComputeOptions,
 ): InboxItem[] {
   const cdItems = s.inbox.list(query);
-  return withProjectionDb(s, projectionDb, (db) => {
-    const afItems = computeAfInboxItems(db, query, options);
-    if (afItems.length === 0) return cdItems;
+  const afItems = computeMergedAfInbox(s, query, projectionDb, options);
+  if (afItems.length === 0) return cdItems;
 
-    const combined = [...cdItems, ...afItems];
-    combined.sort((a, b) => {
-      const timeDiff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-      if (timeDiff !== 0) return timeDiff;
-      return a.id.localeCompare(b.id);
-    });
-    return combined;
+  const combined = [...cdItems, ...afItems];
+  combined.sort((a, b) => {
+    const timeDiff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    if (timeDiff !== 0) return timeDiff;
+    return a.id.localeCompare(b.id);
   });
+  return combined;
 }
 
 export function getMergedInboxCounts(
@@ -519,25 +541,18 @@ export function getMergedInboxCounts(
   options?: AfInboxComputeOptions,
 ): InboxCounts {
   const base = s.inbox.counts();
-  return withProjectionDb(s, projectionDb, (db) => {
-    const afItems = computeAfInboxItems(db, { status: "open" }, options);
-    if (afItems.length === 0) {
-      return base;
-    }
-    const byProject: Record<string, number> = { ...base.byProject };
-    const byKind: InboxCounts["byKind"] = { ...base.byKind };
-    let open = base.open;
+  const afItems = computeMergedAfInbox(s, { status: "open" }, projectionDb, options);
+  if (afItems.length === 0) return base;
 
-    for (const item of afItems) {
-      open += 1;
-      if (item.projectId) {
-        byProject[item.projectId] = (byProject[item.projectId] ?? 0) + 1;
-      }
-      byKind[item.kind] = (byKind[item.kind] ?? 0) + 1;
+  const byProject: Record<string, number> = { ...base.byProject };
+  const byKind: InboxCounts["byKind"] = { ...base.byKind };
+  for (const item of afItems) {
+    if (item.projectId) {
+      byProject[item.projectId] = (byProject[item.projectId] ?? 0) + 1;
     }
-
-    return { open, byProject, byKind };
-  });
+    byKind[item.kind] = (byKind[item.kind] ?? 0) + 1;
+  }
+  return { open: base.open + afItems.length, byProject, byKind };
 }
 
 export function getMergedInboxItem(
@@ -547,10 +562,8 @@ export function getMergedInboxItem(
   options?: AfInboxComputeOptions,
 ): InboxItem | undefined {
   if (isAfInboxId(id)) {
-    return withProjectionDb(s, projectionDb, (db) => {
-      const afItems = computeAfInboxItems(db, { status: "open" }, options);
-      return afItems.find((item) => item.id === id);
-    });
+    const afItems = computeMergedAfInbox(s, { status: "open" }, projectionDb, options);
+    return afItems.find((item) => item.id === id);
   }
   return s.inbox.find(id);
 }

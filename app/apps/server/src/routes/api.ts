@@ -2,22 +2,23 @@ import {
   type ActivitySummary,
   CODEDEN_VERSION,
   type HealthResponse,
-  type InboxItem,
   type Session,
   SessionSnapshotQuery,
   type SettingsPatch,
   type Snapshot,
   summarizeActivity,
 } from "@codeden/contracts";
-import { eq, inArray } from "drizzle-orm";
+import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
+import { getMergedInboxCounts, listMergedInbox } from "../af/inbox";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import { rowToAutomation } from "../db/rows";
-import { automations, inboxItems, sessions } from "../db/schema";
+import { automations, sessions } from "../db/schema";
 import type { AppServices } from "../services/container";
 import { badRequest } from "../services/errors";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
+import { afRoutes } from "./af";
 import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
@@ -78,6 +79,17 @@ export function createApi(ctx: ApiContext) {
         c.json(sessionSnapshot(s, c.req.param("id"), c.req.valid("query"))),
       )
       .route("/projects", projectRoutes(s))
+      .route(
+        "/",
+        afRoutes({
+          af: s.invoker,
+          projection: s.projectionDb,
+          enabledOps: new Set(["merge"]),
+          homeDir: s.paths.home,
+          resolveProjectPath: async (id) => (await s.projects.get(id))?.path,
+          log: ctx.log,
+        }),
+      )
       .route("/execution", executionRoutes(s))
       .route("/projects", projectGithubRoutes(s))
       .route("/projects", projectFactoryRoutes(s))
@@ -150,7 +162,7 @@ function buildSnapshot(ctx: ApiContext): Snapshot {
     projects: s.projects.list(),
     sessions: snapshotSessions(s.db),
     archivedSessionCounts: archivedSessionCounts(s.db),
-    inbox: s.inbox.list({ status: "open" }),
+    inbox: listMergedInbox(s, { status: "open" }),
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
       ? s.db.select().from(automations).all().map(rowToAutomation)
       : [],
@@ -169,10 +181,5 @@ function buildActivity(s: AppServices): ActivitySummary {
     .from(sessions)
     .where(inArray(sessions.status, ["starting", "running", "waiting"]))
     .all() as Array<{ status: Session["status"] }>;
-  const open = s.db
-    .select({ status: inboxItems.status })
-    .from(inboxItems)
-    .where(eq(inboxItems.status, "open"))
-    .all() as Array<{ status: InboxItem["status"] }>;
-  return summarizeActivity(active, open);
+  return { ...summarizeActivity(active, []), inbox: getMergedInboxCounts(s).open };
 }

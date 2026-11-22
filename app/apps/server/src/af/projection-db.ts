@@ -274,6 +274,26 @@ function isNullableString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
 }
 
+function validatePrRows(prs: unknown, projectId: string): asserts prs is AfBoardPrRow[] {
+  if (!Array.isArray(prs)) {
+    throw new Error(`Invalid snapshot board.prs for ${projectId}`);
+  }
+  for (const [index, pr] of prs.entries()) {
+    if (
+      !isRecord(pr) ||
+      typeof pr.run !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(pr.run) ||
+      typeof pr.sha !== "string" ||
+      !pr.sha.trim() ||
+      typeof pr.url !== "string" ||
+      !pr.url.trim() ||
+      typeof pr.merged !== "boolean"
+    ) {
+      throw new Error(`Invalid snapshot PR row at index ${index} for ${projectId}`);
+    }
+  }
+}
+
 function validateRunActions(actions: unknown, projectId: string, runIndex: number): void {
   if (actions === undefined || actions === null) return;
   if (!Array.isArray(actions)) {
@@ -345,6 +365,7 @@ function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntr
   if (!Array.isArray(entry.board.cards)) {
     throw new Error(`Invalid snapshot board.cards for ${entry.id}`);
   }
+  if (entry.board.prs !== undefined) validatePrRows(entry.board.prs, entry.id);
   const seenCardKeys = new Set<string>();
   for (let j = 0; j < entry.board.cards.length; j += 1) {
     const cardItem = entry.board.cards[j];
@@ -681,7 +702,9 @@ export class ProjectionDb {
         .prepare("SELECT v FROM meta WHERE k = ?")
         .get(`project_board:${projectId}`) as { v: string } | undefined;
       if (!row) return null;
-      return JSON.parse(row.v) as ProjectionProjectBoardMeta;
+      const meta = JSON.parse(row.v) as ProjectionProjectBoardMeta;
+      validatePrRows(meta.prs, projectId);
+      return meta;
     });
   }
 

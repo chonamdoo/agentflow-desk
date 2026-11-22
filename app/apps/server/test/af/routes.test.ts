@@ -851,6 +851,9 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       },
       { op: "project-add", body: { path: "--rebind" } },
       { op: "project-remove", body: { id: "--all" } },
+      { op: "merge", body: { project: "proj-1", run: "run-1" } },
+      { op: "merge", body: { project: "proj-1", run: "run-1", expect: "--flag" } },
+      { op: "merge", body: { project: "proj-1", run: "run-1", expect: "abc", extra: true } },
     ];
 
     for (const bad of invalidBodies) {

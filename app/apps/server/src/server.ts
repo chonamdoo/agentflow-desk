@@ -164,6 +164,8 @@ export interface StartServerOptions {
   networkInterfaces?: () => InterfaceMap;
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
+  invoker?: ServicesOptions["invoker"];
+  projectionDb?: ServicesOptions["projectionDb"];
   prObserver?: AfPrObserver;
   log?: (message: string) => void;
 }
@@ -280,6 +282,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     gitBroker: opts.gitBroker,
     afdeskFlags: opts.afdeskFlags,
     afLegacyGuard: opts.afLegacyGuard,
+    invoker: opts.invoker,
+    projectionDb: opts.projectionDb,
     prObserver: opts.prObserver,
     log,
   });
@@ -291,7 +295,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // A folder may have gained a git checkout or a GitHub remote while CodeDen was away.
   services.redetector.start();
   services.usage.start();
-  services.prObserver?.start();
+  services.prObserver.start();
   if (isAfdeskFeatureEnabled(flags, "automations")) services.automations.start();
   if (isAfdeskFeatureEnabled(flags, "factory")) services.factory.start();
   services.worktreeCleanup.start();
@@ -486,7 +490,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       services.autoRetry.stop();
       services.checksLoop.stop();
       services.inboxSettler.stop();
-      services.prObserver?.stop();
+      const prObserverStopped = services.prObserver.stop();
       services.updates.stop();
       await searchBackfill.stop();
       await services.localStt.stop();
@@ -498,6 +502,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       wss.close();
       await listener.close();
       if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
+      await prObserverStopped;
+      services.projectionDb.close();
       database.close();
       rmSync(paths.serverLock, { force: true });
     })();

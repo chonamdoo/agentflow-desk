@@ -22,7 +22,8 @@ export type AfLogger = ((message: string) => void) | { readonly error: (message:
 export interface AfRouteDeps {
   af: AfInvokerLike;
   projection: ProjectionReader;
-  hostId: string | (() => string | Promise<string>);
+  hostId?: string | (() => string | Promise<string>);
+  enabledOps?: ReadonlySet<AfOp>;
   homeDir: string;
   resolveProjectPath?: (projectId: string) => string | undefined | Promise<string | undefined>;
   testMode?: boolean;
@@ -214,7 +215,7 @@ export function afRoutes(deps: AfRouteDeps) {
     .onError((error, c) => errorResponse(error, c, logFn))
     .post("/af/:op", async (c) => {
       const op = c.req.param("op");
-      if (!Object.hasOwn(AF_ROUTES, op)) {
+      if (!Object.hasOwn(AF_ROUTES, op) || (deps.enabledOps && !deps.enabledOps.has(op as AfOp))) {
         throw notFound(`Unknown af operation: ${op}`, "unknown_af_op");
       }
       const entry = AF_ROUTES[op as AfOp];
@@ -231,7 +232,8 @@ export function afRoutes(deps: AfRouteDeps) {
       let expectedRequestId: string | undefined;
       const ctx: AfBuildContext = {
         cwd,
-        getHostId: async () => (typeof deps.hostId === "function" ? deps.hostId() : deps.hostId),
+        getHostId: async () =>
+          typeof deps.hostId === "function" ? deps.hostId() : (deps.hostId ?? ""),
         resolveRequestId: (candidate) => {
           let resolved: string;
           if (deps.testMode === true && candidate !== undefined) {

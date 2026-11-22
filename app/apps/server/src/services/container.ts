@@ -2,8 +2,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
+import { createAfInvoker } from "../af/invoke";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
-import type { AfPrObserver } from "../af/pr-observer";
+import { AfPrObserver } from "../af/pr-observer";
+import { ProjectionDb } from "../af/projection-db";
+import { Projector } from "../af/projector";
+import type { AfInvokerLike } from "../af/routes-table";
 import {
   type AfdeskFlagOverrides,
   type AfdeskFlags,
@@ -140,6 +144,8 @@ export interface ServicesOptions {
   autoRetry?: Pick<AutoRetryDeps, "delaysMs" | "usageMarginMs">;
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
+  invoker?: AfInvokerLike;
+  projectionDb?: ProjectionDb;
   prObserver?: AfPrObserver;
   log?: (message: string) => void;
 }
@@ -218,7 +224,9 @@ export interface AppServices {
   checksLoop: ChecksLoop;
   /** Hides CodeDen's conversations from providers' own apps (Settings → Providers). */
   providerHistory: ProviderHistoryService;
-  prObserver?: AfPrObserver;
+  invoker: AfInvokerLike;
+  projectionDb: ProjectionDb;
+  prObserver: AfPrObserver;
   userHome: string;
   /** A session's files, on the server's disk or its runner's (`docs/remote-runners.md` §10). */
   workspaceFs(session: Session): WorkspaceFs;
@@ -458,6 +466,25 @@ export function createServices(opts: ServicesOptions): AppServices {
     ...opts.unwatchedApprovals,
     log: opts.log,
   });
+  const invoker = opts.invoker ?? createAfInvoker({ home: opts.paths.home });
+  const projectionDb = opts.projectionDb ?? ProjectionDb.forHome(opts.paths.home);
+  const projector = new Projector({
+    db: projectionDb,
+    invoke: (call) => (typeof invoker === "function" ? invoker(call) : invoker.af(call)),
+    cwd: opts.paths.home,
+    onError: (error) => opts.log?.(`AF board refresh failed: ${String(error)}`),
+  });
+  const prObserver =
+    opts.prObserver ??
+    new AfPrObserver({
+      invoker,
+      db: projectionDb,
+      refreshBoard: (signal) => projector.refresh(undefined, signal),
+      fetch: opts.github?.fetch,
+      githubToken: () => github.auth.token().then((t) => t?.value),
+      invalidateGithubToken: (value) => github.auth.invalidate({ value }),
+      log: opts.log,
+    });
   const services: AppServices = {
     db: opts.db,
     store: opts.store,
@@ -465,6 +492,9 @@ export function createServices(opts: ServicesOptions): AppServices {
     paths: opts.paths,
     flags,
     afLegacyGuard: opts.afLegacyGuard,
+    invoker,
+    projectionDb,
+    prObserver,
     runner: opts.runner,
     runners,
     sandboxes,
@@ -476,7 +506,6 @@ export function createServices(opts: ServicesOptions): AppServices {
     sessions,
     queue,
     lifecycle,
-    prObserver: opts.prObserver,
     recovery: new SessionRecovery({
       repo: sessionRepo,
       sessions,
