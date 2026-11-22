@@ -55,7 +55,10 @@ try {
     log,
     onShutdown: () => process.exit(0),
   });
-  const stop = () => void runner.close().then(() => process.exit(0));
+  const stop = () => {
+    setTimeout(() => process.exit(1), 60_000).unref();
+    void runner.close().then(() => process.exit(0));
+  };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] as const) {
     process.on(signal, stop);
   }

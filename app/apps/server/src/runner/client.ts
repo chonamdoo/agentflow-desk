@@ -95,6 +95,9 @@ export interface RunnerClientOptions {
    * e.g. to resume sessions interrupted by a runner restart.
    */
   onReady?: (runnerId: string) => void;
+  pingIntervalMs?: number;
+  pongTimeoutMs?: number;
+  onResponsivenessChange?: (unresponsive: boolean) => void;
 }
 
 /** Where a runner runs, as its `welcome` reported it (each part absent from older runners). */
@@ -160,6 +163,11 @@ export class RunnerClient {
   private proxyUrl: string | null = null;
   private runnerPid: number | undefined;
   private where: RunnerHostInfo | null = null;
+  private pingTimer: NodeJS.Timeout | undefined;
+  private pongTimer: NodeJS.Timeout | undefined;
+  private activePingId: string | undefined;
+  private unresponsive = false;
+  private baseLastError: string | null = null;
   private current: RunnerConnectionStatus = {
     state: "starting",
     runnerId: null,
@@ -192,6 +200,10 @@ export class RunnerClient {
   /** The current exec link process's pid, when the link is a local child process. */
   get linkPid(): number | undefined {
     return this.transport?.linkPid;
+  }
+
+  isUnresponsive(): boolean {
+    return this.unresponsive;
   }
 
   /**
@@ -249,6 +261,7 @@ export class RunnerClient {
    */
   async stop(): Promise<void> {
     this.stopped = true;
+    this.stopHeartbeat();
     this.abort.abort();
     const transport = this.transport;
     this.transport = undefined;
@@ -369,6 +382,7 @@ export class RunnerClient {
       await handshake;
     } catch (error) {
       // Rejected, stopped, or the link ended before `welcome`: leave no socket or process behind.
+      this.stopHeartbeat();
       abandoned = true;
       if (this.transport === transport) this.transport = undefined;
       void transport.close("handshake failed");
@@ -407,6 +421,7 @@ export class RunnerClient {
   private onClosed(transport: RunnerTransport | undefined, detail: string | undefined): void {
     // A transport a newer one replaced changes nothing (`stop` clears it before closing).
     if (this.transport !== undefined && this.transport !== transport) return;
+    this.stopHeartbeat();
     const wasConnected = this.current.state === "connected";
     this.transport = undefined;
     if (wasConnected && this.runnerId) {
@@ -436,6 +451,7 @@ export class RunnerClient {
         settle();
         return;
       case "reject":
+        this.stopHeartbeat();
         this.setStatus({ ...this.current, state: "incompatible", lastError: msg.message });
         settle(new Error(`Runner rejected the connection: ${msg.message}`));
         return;
@@ -464,6 +480,14 @@ export class RunnerClient {
         this.send({ type: "pong", id: msg.id });
         return;
       case "pong":
+        if (this.activePingId && msg.id === this.activePingId) {
+          if (this.pongTimer) {
+            clearTimeout(this.pongTimer);
+            this.pongTimer = undefined;
+          }
+          this.activePingId = undefined;
+          this.setUnresponsive(false);
+        }
         return;
     }
   }
@@ -503,6 +527,7 @@ export class RunnerClient {
         },
       },
     ]);
+    this.baseLastError = versionNote;
     this.setStatus({
       state: "connected",
       runnerId: msg.runnerId,
@@ -511,6 +536,7 @@ export class RunnerClient {
       lastError: versionNote,
     });
     this.send({ type: "resume", lastAckedSeq: this.lastAckedSeq });
+    this.startHeartbeat();
     this.afterHandshake(msg);
     const waiters = this.connectedWaiters;
     this.connectedWaiters = [];
@@ -639,6 +665,59 @@ export class RunnerClient {
   private unavailable(what: string): RunnerCommandError {
     const name = this.opts.describe?.() ?? "Runner";
     return new RunnerCommandError("runner_unavailable", `${name} ${what}`);
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    const interval = this.opts.pingIntervalMs ?? 15_000;
+    if (interval <= 0) return;
+    this.pingTimer = setInterval(() => {
+      this.sendPing();
+    }, interval);
+    this.pingTimer.unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = undefined;
+    }
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = undefined;
+    }
+    this.activePingId = undefined;
+    if (this.unresponsive) {
+      this.unresponsive = false;
+      this.opts.onResponsivenessChange?.(false);
+    }
+  }
+
+  private sendPing(): void {
+    if (this.current.state !== "connected" || !this.transport) return;
+    if (this.activePingId !== undefined) return;
+    const id = randomUUID();
+    const timeoutMs = this.opts.pongTimeoutMs ?? 5_000;
+    this.activePingId = id;
+    this.pongTimer = setTimeout(() => {
+      if (this.activePingId === id) {
+        this.activePingId = undefined;
+        this.pongTimer = undefined;
+        this.setUnresponsive(true);
+      }
+    }, timeoutMs);
+    this.pongTimer.unref?.();
+    this.send({ type: "ping", id });
+  }
+
+  private setUnresponsive(val: boolean): void {
+    if (this.unresponsive === val) return;
+    this.unresponsive = val;
+    this.opts.onResponsivenessChange?.(val);
+    if (this.current.state === "connected") {
+      const lastError = val ? "Runner is unresponsive to heartbeat" : this.baseLastError;
+      this.setStatus({ ...this.current, lastError });
+    }
   }
 
   /** The record id for this runner's `runner.*` events (none for the home runner's default). */

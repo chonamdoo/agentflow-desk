@@ -1,0 +1,169 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  CODEDEN_VERSION,
+  RUNNER_PROTOCOL_VERSION,
+  type RunnerLock,
+  type RunnerToServerMessage,
+  type RunnerWelcome,
+  type ServerToRunnerMessage,
+} from "@codeden/contracts";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { type WebSocket, WebSocketServer } from "ws";
+import { openDatabase } from "../src/db/client";
+import { EventStore } from "../src/events/store";
+import { RunnerClient } from "../src/runner/client";
+import { removeTree } from "./support/remove-tree";
+
+describe("RunnerClient heartbeat watchdog (#599)", () => {
+  let dir: string;
+  let wss: WebSocketServer;
+  let server: ReturnType<typeof createServer>;
+  let port: number;
+  let autoPong = true;
+  let activeSocket: WebSocket | undefined;
+  const pingsReceived: string[] = [];
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), "codeden-heartbeat-"));
+    autoPong = true;
+    pingsReceived.length = 0;
+    server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    wss = new WebSocketServer({ server });
+    wss.on("connection", (ws) => {
+      activeSocket = ws;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as ServerToRunnerMessage;
+        if (msg.type === "hello") {
+          const welcome: RunnerWelcome = {
+            type: "welcome",
+            protocolVersion: RUNNER_PROTOCOL_VERSION,
+            runnerId: "r-test",
+            runnerVersion: CODEDEN_VERSION,
+            pid: process.pid,
+            startedAt: new Date().toISOString(),
+            capabilities: { pty: true, browser: false, git: true, mcpProxy: false },
+            providers: [],
+            sessions: [],
+            journal: { lastSeq: 0, unacked: 0 },
+            draining: false,
+          };
+          ws.send(JSON.stringify(welcome));
+        } else if (msg.type === "ping") {
+          pingsReceived.push(msg.id);
+          if (autoPong) {
+            const pong: RunnerToServerMessage = { type: "pong", id: msg.id };
+            ws.send(JSON.stringify(pong));
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    port = (server.address() as AddressInfo).port;
+  });
+
+  afterEach(async () => {
+    if (activeSocket) {
+      activeSocket.terminate();
+      activeSocket = undefined;
+    }
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await removeTree(dir);
+  });
+
+  function setupClient(opts: {
+    pingIntervalMs?: number;
+    pongTimeoutMs?: number;
+    onResponsivenessChange?: (unresponsive: boolean) => void;
+  }) {
+    const lock: RunnerLock = {
+      pid: process.pid,
+      port,
+      token: "test-token-heartbeat-watchdog",
+      version: CODEDEN_VERSION,
+      protocolVersion: RUNNER_PROTOCOL_VERSION,
+      runnerId: "r-test",
+      startedAt: new Date().toISOString(),
+      providers: [],
+    };
+    const lockDir = join(dir, "runner");
+    mkdirSync(lockDir, { recursive: true });
+    const lockFile = join(lockDir, "runner.json");
+    writeFileSync(lockFile, JSON.stringify(lock));
+
+    const database = openDatabase(join(dir, "codeden.db"));
+    const store = new EventStore(database.db);
+    const client = new RunnerClient({
+      db: database.db,
+      store,
+      home: dir,
+      lockFile,
+      launch: null,
+      pingIntervalMs: opts.pingIntervalMs,
+      pongTimeoutMs: opts.pongTimeoutMs,
+      onResponsivenessChange: opts.onResponsivenessChange,
+    });
+    return { client, database };
+  }
+
+  it("timely pongs keep runner responsive and healthy", async () => {
+    const { client, database } = setupClient({ pingIntervalMs: 40, pongTimeoutMs: 20 });
+    try {
+      await client.start();
+      await new Promise((r) => setTimeout(r, 120));
+      expect(pingsReceived.length).toBeGreaterThanOrEqual(2);
+      expect(client.isUnresponsive()).toBe(false);
+      expect(client.status.lastError).toBeNull();
+    } finally {
+      await client.stop();
+      database.close();
+    }
+  });
+
+  it("missed pongs surface degraded state and subsequent pongs restore health", async () => {
+    const changes: boolean[] = [];
+    const { client, database } = setupClient({
+      pingIntervalMs: 40,
+      pongTimeoutMs: 20,
+      onResponsivenessChange: (val) => changes.push(val),
+    });
+    try {
+      await client.start();
+      await new Promise((r) => setTimeout(r, 60));
+      expect(client.isUnresponsive()).toBe(false);
+
+      autoPong = false;
+      await new Promise((r) => setTimeout(r, 90));
+      expect(client.isUnresponsive()).toBe(true);
+      expect(client.status.lastError).toBe("Runner is unresponsive to heartbeat");
+      expect(changes).toEqual([true]);
+
+      autoPong = true;
+      await new Promise((r) => setTimeout(r, 90));
+      expect(client.isUnresponsive()).toBe(false);
+      expect(client.status.lastError).toBeNull();
+      expect(changes).toEqual([true, false]);
+    } finally {
+      await client.stop();
+      database.close();
+    }
+  });
+
+  it("disconnect or stop clears timers cleanly", async () => {
+    const { client, database } = setupClient({ pingIntervalMs: 30, pongTimeoutMs: 15 });
+    try {
+      await client.start();
+      await client.stop();
+      expect(client.isUnresponsive()).toBe(false);
+    } finally {
+      database.close();
+    }
+  });
+});

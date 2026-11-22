@@ -7,7 +7,7 @@ import type {
   RunnerEvent,
   RunnerStream,
 } from "@codeden/contracts";
-import { defaultShell, logSpawn } from "@codeden/providers";
+import { defaultShell, defaultShellArgs, logSpawn } from "@codeden/providers";
 import type * as NodePty from "node-pty";
 import { CommandError } from "../errors";
 import { cwdMissing } from "../git/exec";
@@ -118,7 +118,8 @@ export class TerminalHost {
       throw new CommandError("af_worktree_forbidden", "Cannot open terminal inside af worktree");
     }
     const shellExe = cmd.shell ?? defaultShell();
-    const pty = ptyModule.spawn(shellExe, cmd.args ?? [], {
+    const args = cmd.args ?? (cmd.shell ? [] : defaultShellArgs(shellExe));
+    const pty = ptyModule.spawn(shellExe, args, {
       name: "xterm-256color",
       cols: cmd.cols,
       rows: cmd.rows,

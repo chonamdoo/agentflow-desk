@@ -30,7 +30,7 @@ import type { RunnerCore } from "./commands";
 import { connectionHandlers, type ServerConnection } from "./connection";
 import { DeltaBatcher, type DeltaBatcherOptions } from "./delta-batcher";
 import { Journal } from "./journal";
-import { assertSingleInstance, removeOwnLock } from "./lock";
+import { assertSingleInstance, readLock, removeOwnLock } from "./lock";
 import { LinkMcpUpstream } from "./mcp/link-upstream";
 import { HttpMcpUpstream, handleMcpRequest, type McpUpstream } from "./mcp/proxy";
 import { ProcessSupervisor } from "./process/supervisor";
@@ -72,6 +72,8 @@ export interface StartRunnerOptions {
   onShutdown?: () => void;
   /** How streamed deltas are batched before they are journaled (tests lengthen the window). */
   deltaBatching?: DeltaBatcherOptions;
+  lockCheckMs?: number;
+  closeGraceMs?: number;
   log?: (message: string) => void;
 }
 
@@ -86,6 +88,8 @@ export interface RunningRunner {
 
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 const DEFAULT_DRAIN_TIMEOUT = 5 * 60_000;
+const LOCK_CHECK_MS = 5_000;
+const CLOSE_GRACE_MS = 10_000;
 /**
  * A server attaching refreshes provider model lists confirmed longer ago than this (or by an
  * executable that has changed since). Each refresh starts a provider CLI, so not on every
@@ -112,7 +116,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   const dir = join(opts.home, "runner");
   mkdirSync(dir, { recursive: true });
   const lockFile = join(dir, "runner.json");
-  await assertSingleInstance(lockFile);
+  await assertSingleInstance(lockFile, opts.home, log);
 
   const token = randomBytes(32).toString("hex");
   const journal = new Journal(dir);
@@ -152,6 +156,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   let port = 0;
 
   let stopped = false;
+  let superseded = false;
   const journalEvent = (event: RunnerEvent) => {
     if (stopped) return; // late callbacks after close (killed processes)
     const msg = journal.append(event);
@@ -298,16 +303,44 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
 
   const removeLock = () => removeOwnLock(lockFile);
   process.once("exit", removeLock);
+  const lockWatch = setInterval(() => {
+    const current = readLock(lockFile);
+    if (!current || current.token === token || closing) return;
+    log(`runner pid ${current.pid} took over this home; shutting down`);
+    superseded = true;
+    stopped = true;
+    finish();
+  }, opts.lockCheckMs ?? LOCK_CHECK_MS);
+  lockWatch.unref();
 
   async function close(): Promise<void> {
     closing ??= (async () => {
       // Stop advertising first so a new server spawns a fresh runner instead of reconnecting.
+      clearInterval(lockWatch);
       removeLock();
       stopProviderUpdates();
-      await host.closeAll();
-      await terminals.closeAll();
-      files.closeAll();
-      await browserManager.shutdown().catch((error: unknown) => log(`browser: ${String(error)}`));
+      const graceful = (async () => {
+        await host.closeAll();
+        await terminals.closeAll();
+        files.closeAll();
+        await browserManager.shutdown().catch((error: unknown) => log(`browser: ${String(error)}`));
+      })();
+      const graceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS;
+      let timer: NodeJS.Timeout | undefined;
+      const late = await Promise.race([
+        graceful.then(
+          () => false,
+          (error: unknown) => {
+            log(`closing sessions: ${String(error)}`);
+            return false;
+          },
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), graceMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (late) log(`sessions did not close within ${graceMs} ms; ending their processes`);
       await supervisor.killAll(opts.sweepDescendants ?? false);
       for (const conn of connections) conn.close("runner stopping");
       wss.close();
@@ -319,7 +352,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       deltas.flush();
       stopped = true;
       try {
-        journal.close();
+        if (!superseded) journal.close();
       } catch (error) {
         log(`journal: ${String(error)}`);
       }

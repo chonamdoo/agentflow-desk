@@ -1,6 +1,6 @@
-# CodeDen Upstream 이슈·PR(`#552`–`#590`) 전수 확인 및 예방 가드 명세
+# CodeDen Upstream 이슈·PR(`#552`–`#600`) 전수 확인 및 예방 가드 명세
 
-- **최종 갱신일**: 2026-11-21
+- **최종 갱신일**: 2026-11-22
 - **대상 저장소**: `agentflow-desk` (설계 7판 최종본 기준), `agentFlow` (`feat/afdesk-m0-integrated`), CodeDen 포크(`app/`, M1–M5)
 - **upstream 기준선**: `leonvanzyl/codeden` `main` @ `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`, *`Auto: Invoke-WebRequest … -OutFile <outside> and PowerShell's ${C:\path} file syntax read and write files outside the worktree without asking (#548)`*) `[이슈 확인]`
 - **표기 원칙 (추론 금지)**:
@@ -15,7 +15,7 @@
 
 ## 0. 핵심 결론 (Executive Summary)
 
-1. **Upstream 기준선 유지 (`911551159b`)**: `leonvanzyl/codeden` `main`은 여전히 `911551159b30ae44367c1cea5f2ba3fa9f755346`이며, `#548` 이후 병합된 PR이 없다(`[이슈 확인]` `gh api repos/leonvanzyl/codeden/git/ref/heads/main`). `#552`–`#590`의 모든 PR은 현재 `OPEN`(`mergeCommit: null`) 상태다.
+1. **Upstream 기준선 유지 (`911551159b`)**: `leonvanzyl/codeden` `main`은 여전히 `911551159b30ae44367c1cea5f2ba3fa9f755346`이며, `#548` 이후 병합된 PR이 없다(`[이슈 확인]` `gh api repos/leonvanzyl/codeden/git/ref/heads/main`). `#552`–`#600`의 모든 PR은 현재 `OPEN`(`mergeCommit: null`) 상태다.
 2. **2026-11-21 대거 추가된 수정 PR과 `af` 단일 코어 충돌 점검 결과**:
    - **그대로 채택 적합 (`M1`/`M5`)**: `#559`(macOS 로그인 셸 `PATH`·`knownLocations`·Cursor 가드), `#560`(`electronDist`, M5 `C24`), `#578`(`runner-link.test.ts` macOS 타임아웃 수정), `#580`(비-Latin-1/한글/macOS `U+202F` 아티팩트 파일명 `Content-Disposition` UTF-8 서빙). `#576`(macOS 내장 터미널 `-l`)은 upstream 병합 시 채택하되 `M1 C6`의 워크트리 PTY 409 거절 가드 순서를 유지해야 한다.
    - **채택 + 필수 보강 (`af` 단일 코어 / 보안 / 수명주기 경계)**:
@@ -23,13 +23,21 @@
      - `#584`(`#561` 수정): `findExecutable({ minVersion })`과 `< *_MIN_VERSION` 인증 프로브 차단을 구현했으나, `apps/runner` 냉시작 프로세스에서 `quickLocate()`가 프로세스 내 `passedOver` 집합을 공유받지 못하는 틈이 있다. AgentFlow Desk에서는 `M1 C3`에서 `applyLoginShellPath()` + `findExecutable({ minVersion })` 결과를 `af tools resolve --claude … --codex …`로 `tools.lock.json`에 명시 고정해 구조적으로 봉쇄한다.
      - `#572`(`@anthropic-ai/claude-agent-sdk` `0.3.330` & `CLAUDE_MIN_VERSION` `2.1.290`): API 400 오류 예방을 위해 `M1 S7`/`S15` 첫날 확인과 함께 Commit 1 SDK 상향을 검토하되, **Commit 2(`findOrStartRunner`의 `requiredSdkVersion`)는 `startRunnerProcess`가 살아 있는 구 runner를 끄지 않아 `#590`/`lock.ts`의 `probeRunner`와 충돌(`Another runner ... is already running`)하므로 그대로 쓰면 안 된다.** 또한 `claude/detect.ts`에서 `#584`와 충돌한다.
      - `#581`(`#570`), `#582`(`#569`), `#583`(`#568`), `#587`/`#577`(`#574`): 모두 CodeDen의 서버 DB/Factory/Orchestrator 전제로 쓰여 **`af` 단일 코어(`S-1`–`S-4`) 및 `M1`–`M3` 계약과 직접 충돌하는 부분**을 갖고 있다(`#581`은 동일 프로바이더 모델 변경·`af scope end --role` 누락, `#582`는 `enum` 생략·`FactoryService` 의존, `#583`은 `K27` 고정 `exec_args`·`update_project` 부재, `#587`/`#577`은 `DELETE /api/projects/:id` 서버 DB 아카이브 대신 `af project remove` 필수). 각각 UI/인프라 조각만 선별 채택하고 `af` 경계에 맞춰 재구현해야 한다.
-   - **신규 고위험 보안 가드 (PR 미개설)**:
-     - **`#589`**(`bug`, `security`, OPEN, **PR 없음**): Codex 승인 분류기가 `p.cwd`(명령 작업 디렉터리)를 `RiskContext.dir`로 넘기지 않아 하위 폴더 상대 경로(`../...`)를 세션 루트 기준으로 오판한다. `DESIGN.md §9.2 G2`가 `auto`/`full` 자율 수준을 **Codex에만 허용**하므로 `M1 C14`/`M2 K27`에서 반드시 `p.cwd` 전달 + **작업 트리 이탈/`..`/심볼릭 링크/`commandActions` 불일치 방어 가드** 및 회귀 시험을 추가해야 한다.
-   - **병합 대기 / 거부**: `#563`(및 대체된 `#553`)은 upstream 병합본 대기(`IMPLEMENTER-GUIDE.md §2.2`), `#552`/`#571`/`#573`/`#579`는 Factory 비활성(`T9`)으로 거부, `#567`(Claude in Chrome)은 보안 원칙상 기본 거부, `#575`(`.github/` 템플릿)는 `M1 C1` 정리 대상, `#585`/`#586`(OpenCode) 및 `#554`/`#562`/`#564`/`#566`은 M1–M6 범위 외다.
+   - **신규 고위험 보안 가드**:
+     - **`#589` / PR `#591`**(`2864b02a`): Codex 승인 분류기가 `p.cwd`(명령 작업 디렉터리)를 `RiskContext.dir`로 넘기지 않아 하위 폴더 상대 경로(`../...`)를 세션 루트 기준으로 오판하던 결함을 PR `#591`이 해결. `M1 Track D` 및 `C14`에서 채택 완료(`packages/providers/src/codex/approvals.ts`, `test/codex-policy.test.ts`).
+   - **병합 대기 / 거부**: `#563`(및 대체된 `#553`)은 upstream 병합본 대기(`IMPLEMENTER-GUIDE.md §2.2`), `#552`/`#571`/`#573`/`#579`는 Factory 비활성(`T9`)으로 거부, `#567`/`#600`(Claude in Chrome)은 보안 원칙상 기본 거부, `#575`(`.github/` 템플릿)는 `M1 C1` 정리 대상, `#585`/`#586`(OpenCode) 및 `#554`/`#562`/`#564`/`#566`은 M1–M6 범위 외다.
+3. **2026-11-22 신규 확인 (`#591`–`#600`) 및 Track D 동기화 결과**:
+   - **M1 Track D 채택 및 검증 완료**:
+     - `#591` (`#589` PR): `p.cwd` 기준 상대경로 해석 및 워크트리 상위 이탈 차단.
+     - `#592`: `apps/desktop/src/main/server-process.ts`에서 macOS 로그인 셸 `PATH` 비파괴적 상속(`process.env.PATH` 직접 변경 금지, `E-6` 워커 PATH 핀 유지).
+     - `#597`: `apps/desktop/scripts/package.mjs`에서 Electron `dist` 경로 정합.
+     - `#599`: `apps/server/src/runner/client.ts`에 러너 응답성 하트비트 감시견(`pingIntervalMs`, `pongTimeoutMs`, `onResponsivenessChange`, `.unref()`) 추가 및 무응답 degraded 상태 노출 (`test/runner-heartbeat.test.ts` 통과).
+   - **M2 `C16` / M3 `C21` 연계 채택 (`#595`, `#598`)**: PM/Orchestrator 쿼터 소진 시 모델 전환(`#595`) 및 대화 새로고침(`#598`)은 `af scope end --role <role>` 기반 재기동으로 워커 run 간섭 없이 충족.
+   - **거부 / 보류 (`#593`, `#594`, `#596`, `#600`)**: `#593`(Factory 비활성화 `T9`), `#594`(Tailscale Serve HTTPS, M1 범위 외), `#596`(프로젝트 그룹 공유 메모리, 프로젝트 상태 격리 원칙 위반), `#600`(Claude in Chrome, 자격 증명 분리 위반으로 기본 거부).
 
 ---
 
-## 1. `#552`–`#590` 통합 추적 표
+## 1. `#552`–`#600` 통합 추적 표
 
 | 번호 | 구분 / 상태 | 최신 `headRefOid` | 변경 파일 / 내용 요약 | AgentFlow Desk 대상 마일스톤/패키지 | 판정 |
 |---|---|---|---|---|---|
@@ -73,6 +81,16 @@
 | `#588` | 열린 이슈 | — | `[이슈 확인]` 앱 재기동 후 구 Runner 프로세스 잔존·중복 세션 기동·Codex 스레드 락 충돌 (`#590` 개설) | M1 `C6`/`C11`, M4 `K18`, M5 `C24` | **채택+보강 필요** (§2.7) |
 | `#589` | 열린 이슈 (`bug`, `security`) | — (**PR 없음**) | `[이슈 확인]` Codex 승인 분류기가 상대 경로를 명령 `cwd`(`p.cwd`) 대신 세션 워크트리 루트 기준으로 해석 (`approvals.ts`, `session.ts`) | M1 `C14`, M2 `K27`/`C17` (`DESIGN.md` §9.2 `G2`) | **가드/회귀시험 추가** (§2.8: Codex `auto`/`full` 착수 전 필수 수정) |
 | `#590` | 열린 PR (`#588`) | `97593f948711e810021a3ed2b5a65031c941c2da` | `[PR diff 확인]` `apps/runner/src/{lock,runner,main,control,process/tree}.ts`, `test/runner-takeover.test.ts`, `docs/DESIGN.md`, `changes/` (8개 파일) — 락 교체 감지 자진 종료, 무응답 락 소유자 tree kill, `close()` 10s·signal 60s 마감 | M1 `C6`/`C11`, M4 `K18`, M5 `C24` | **채택+보강 필요** (§2.7) |
+| `#591` | 열린 PR (`#589`) | `2864b02a78cacd608f0249d17afde2ceac4c6c4d` | `[PR diff 확인]` `packages/providers/src/codex/approvals.ts`, `test/codex-policy.test.ts` — 명령 `cwd` 기준 상대 경로 해석 및 워크트리 상위 이탈 차단 | M1 Track D / `C14` (`G2`) | **채택(M1)** (§2.13, 반영 완료) |
+| `#592` | 열린 PR | `0c7d11b20ab908379bc92e4b32e58bdbdecdc486` | `[PR diff 확인]` `apps/desktop/src/main/server-process.ts`, `test/server-process.test.ts` — macOS 로그인 셸 `PATH` 비파괴적 상속 | M1 Track D / `C6` (`E-6`) | **채택(M1)** (§2.14, 반영 완료) |
+| `#593` | 열린 이슈 | — | `[이슈 확인]` Factory PM hold 도구 및 stop 누적 auto-pause 차단 요청 | M1 `C1` (`T9` Factory 끔) | **거부/범위 밖** (§3) |
+| `#594` | 열린 PR | `fbf0c9b3df5916bf92d9c6768beaf513c38312b7` | `[PR diff 확인]` Tailscale Serve HTTPS 프록시 멀티 오리진 지원 | M1–M5 범위 외 | **보류/거부** (§3) |
+| `#595` | 열린 이슈 | — | `[이슈 확인]` 쿼터/비용 한도 도달 시 PM / Orchestrator 모델 전환 | M2 `C16` / M3 `C21` | **채택+보강 필요** (§2.17) |
+| `#596` | 열린 이슈 | — | `[이슈 확인]` 프로젝트 그룹 공유 스킬 및 공유 메모리 기능 요청 | M1–M4 범위 외 | **거부/범위 밖** (§3, 프로젝트 상태 격리 원칙 위반) |
+| `#597` | 열린 PR (`#558`) | `9aa5210719e7f3e91d1d5a4b58aad80a17e5ed01` | `[PR diff 확인]` `apps/desktop/scripts/package.mjs` — macOS `electronDist` 패키징 경로 수정 | M1 Track D / M5 `C24` | **채택(M1/M5)** (§2.15, 반영 완료) |
+| `#598` | 열린 이슈 | — | `[이슈 확인]` PM / Orchestrator 새 대화 시작 ("Start fresh") | M2 `C16` / M3 `C21` | **채택+보강 필요** (§2.17) |
+| `#599` | 열린 이슈 | — | `[이슈 확인]` 러너 단일 코어 점유 및 데스크톱 무응답 freeze (`client.ts` 하트비트 감시견 도입) | M1 Track D, M4/M5 | **채택(M1)** (§2.16, 반영 완료 + 후속 체크리스트) |
+| `#600` | 열린 이슈 | — | `[이슈 확인]` Claude in Chrome Browser Operator (`--chrome`) 세션 기동 요청 | 자격 증명 분리 위반 (`DESIGN.md` §9.3) | **거부/범위 밖** (**기본 거부**, §3) |
 
 ---
 
@@ -351,7 +369,64 @@
 
 ---
 
-## 3. 범위 외 / 병합 대기 / 거부 항목 (`#552`, `#553`, `#554`, `#562`, `#563`, `#564`, `#566`, `#567`, `#571`, `#573`, `#575`, `#579`, `#585`, `#586`)
+### 2.13 `#589` + PR `#591` — Codex 승인 경로 명령 `cwd` 해석 정합 (`M1 Track D & C14`, `DESIGN.md §9.2 G2`)
+
+- **원인 및 PR `#591` (`2864b02a78cacd608f0249d17afde2ceac4c6c4d`) 대조 감사** `[PR diff 확인]`:
+  - `#589`에서 제기된 결함: Codex 승인 요청(`approvals.ts`)에서 상대 경로를 명령 `cwd`(`p.cwd`)가 아닌 세션 워크트리 루트(`this.opts.cwd`) 기준으로 오판해 하위 폴더 상대경로(`../...`)가 워크트리 상위 탈출로 오진되거나 반대로 허위 승인될 수 있었다.
+  - PR `#591`은 `packages/providers/src/codex/approvals.ts`에서 명령 `p.cwd`를 안전하게 검증해 `RiskContext.dir`로 넘기고, 워크트리 상위 탈출(`../../x.log` 등)은 `auto`/`full`에서도 정확히 차단하며, 하위 디렉터리 내 상대경로(`../proof.log`)는 워크트리 내부로 정상 인정한다.
+- **AgentFlow Desk 적용 및 검증**:
+  - `packages/providers/src/codex/approvals.ts`의 C14 하드닝(`splitSegments`, `realRootPath`, `resolveRealPath`, `MAX_SYMLINK_HOPS`)을 온전히 보존하면서 `#591` 회귀 케이스를 `packages/providers/test/codex-policy.test.ts`에 추가해 검증 완료 (`9 passed`).
+
+---
+
+### 2.14 PR `#592` — macOS 데스크톱 로그인 셸 `PATH` 상속 (`M1 Track D`, `M1 C6 / E-6`)
+
+- **원인 및 PR `#592` (`0c7d11b20ab908379bc92e4b32e58bdbdecdc486`) 대조 감사** `[PR diff 확인]`:
+  - macOS GUI 앱(Dock/Finder)에서 띄운 Electron 데스크톱 앱은 `launchd` 최소 `PATH`만 상속받아 Homebrew, nvm, asdf 등 사용자 개발 도구 경로가 누락되는 문제가 있었다.
+  - `#592`는 `apps/desktop/src/main/server-process.ts`에서 `macLoginPath()`를 실행하여 로그인 셸(`$SHELL -i -l -c "command printf '\0%s\0' \"$PATH\""`)의 `PATH`를 추출한 후 자식 서버 프로세스 fork 옵션의 `env.PATH`로 주입한다.
+- **AgentFlow Desk 격리 및 불변식 준수**:
+  - `process.env.PATH`를 프로세스 내에서 직접 변조하지 않고 오직 자식 프로세스 `fork` 옵션의 `env`에만 주입한다 (`expect(process.env.PATH).toBe(systemPath)` 불변식 검증).
+  - `af` 카드 워커의 실행 `PATH`는 `E-6` 규약에 따라 `<state_root>/tools.lock.json`에 핀된 `path_env`를 엄격히 사용하므로 본 상속은 데스크톱 서버 기동 보조에 국한된다. `apps/desktop/test/server-process.test.ts` 통과 (`5 passed`).
+
+---
+
+### 2.15 PR `#597` — macOS Electron 패키징 `dist` 경로 정합 (`M1 Track D / M5 C24`)
+
+- **원인 및 PR `#597` (`9aa5210719e7f3e91d1d5a4b58aad80a17e5ed01`) 대조 감사** `[PR diff 확인]`:
+  - `#558`에서 보고된 macOS `pnpm desktop:build` 시 "corrupted Electron dist" 오류를 해결하기 위해 `apps/desktop/scripts/package.mjs`의 `electronDist` 계산 방식을 `join(dirname(require.resolve("electron/package.json")), "dist")`로 교정.
+- **AgentFlow Desk 검증**:
+  - `apps/desktop/scripts/package.mjs`에 반영 완료. `lint-no-comments.py` 통과 (불필요한 주석 누락/추가 없음).
+
+---
+
+### 2.16 `#599` — 러너 응답성 하트비트 감시견(Watchdog) 및 후속 점검 (`M1 Track D`, `M4/M5`)
+
+- **원인 및 증상** `[이슈 확인]`:
+  - macOS arm64 환경에서 동시 다중 세션 실행 중 러너 프로세스가 특정 Node 스트림 읽기 콜백에서 CPU 100%(단일 코어 완전 점유)를 지속하며 무응답 상태에 빠져 데스크톱 UI가 프리즈되는 현상 보고.
+- **M1 Track D 하트비트 감시견 구현 (`apps/server/src/runner/client.ts`)**:
+  - `RunnerClient`에 `pingIntervalMs`(기본 15s) 주기의 애플리케이션 레벨 `ping` 전송 및 `pongTimeoutMs`(기본 5s) 타임아웃 감시견 추가.
+  - 무응답 시 `setUnresponsive(true)`를 호출하여 `status.lastError`에 `"Runner is unresponsive to heartbeat"` 표기 및 `onResponsivenessChange` 콜백으로 UI에 성능 저하(degraded) 상태 즉시 노출.
+  - pong 재수신 시 자동으로 `setUnresponsive(false)` 복구.
+  - 리소스 누수 방지: 모든 interval/timeout 타이머에 `.unref?.()` 호출, `stop()`, `onClosed()`, `connect()` 실패, `reject` 처리 시 `stopHeartbeat()`로 모든 타이머 즉시 해제.
+  - `apps/server/test/runner-heartbeat.test.ts` 전수 통과 (3 passed in 427ms).
+- **M4/M5 후속 점검 체크리스트**:
+  - [ ] `apps/runner/src/connection.ts` 및 `journal.ts`에서 이벤트 루프 지연(event-loop lag), 저널 append/replay 시간 및 대기 큐 바이트 계측 추가 검토.
+  - [ ] 대용량 스트림 델타 배치 및 deep-link 응답 상한선 적용 검토.
+
+---
+
+### 2.17 `#595` & `#598` — PM / Orchestrator 모델 전환 및 대화 새로고침 (`M2 C16 / M3 C21`)
+
+- **이슈 분석** `[이슈 확인]`:
+  - `#595`: 쿼터 초과(429/spend limits) 시 PM/Orchestrator가 실패한 프로바이더에 묶여 모델을 변경하지 못함 (`#570`/`#581` 연관).
+  - `#598`: PM 및 Orchestrator 세션이 너무 길어지거나 고착되었을 때 내구성 있는 상태(노트, 일정, 인박스)를 유지하며 새 대화를 시작("Start fresh")할 수 있는 기능 요청.
+- **AgentFlow Desk 설계 연계 (`M2 C16`, `M3 C21`)**:
+  - AgentFlow Desk에서 PM과 Orchestrator는 `af scope exec --role pm` 및 `af scope exec --role orchestrator` cgroup 잎에서 실행된다.
+  - 모델 변경 또는 새 대화 시작 시 `invoke.ts`를 경유해 **`af scope end --role <role>`** 로 역할 cgroup 잎을 명시적으로 종료하고, `ProjectionDb` 및 원장의 진행 중 워커 run(`run-*/worker-*`)에 일절 영향을 주지 않으면서(`X32`, `X35`) 새 모델/새 세션으로 클린 재기동한다.
+
+---
+
+## 3. 범위 외 / 병합 대기 / 거부 항목 (`#552`, `#553`, `#554`, `#562`, `#563`, `#564`, `#566`, `#567`, `#571`, `#573`, `#575`, `#579`, `#585`, `#586`, `#593`, `#594`, `#596`, `#600`)
 
 | 번호 | 내용 | 판정 | 설계 근거 및 기록 사항 |
 |---|---|---|---|
@@ -363,6 +438,10 @@
 | **`#566`** | Google Antigravity CLI (`agy acp --process-per-session`) 내장 프로바이더 | **거부/범위 밖** (M1–M4 범위 외 백로그) | `[문서 확인]` `DESIGN.md` §6.5는 M0–M4 워커를 `claude`, `codex`로 고정한다. 향후 검토 시 유의점: (1) `initialize` 시 `mcpCapabilities` 활성화를 위해 `--process-per-session` 필수, Gemini CLI 전용 플래그(`--acp`, `--admin-policy`) 전달 금지 (2) 자체 read-only 모드가 없어 호스트 정책 + OS 샌드박스 강제 필수 (3) **`#566` 본문은 스킬 경로를 `~/.gemini/config/skills/<name>/`로 적었으나 로컬 Antigravity CLI 설치 경로는 `~/.gemini/antigravity-cli/skills/<name>/`이므로 구현 시 실측 재확인 필요.** |
 | **`#562`**, **`#554`** | Pi.dev 지원(`#562`), Gemini 로그인 기반 이미지 생성(`#554`) | **거부/범위 밖** (M1–M6 범위 외 백로그) | `[이슈 확인]` M0–M5 안정화 이후 추가 프로바이더 수요 시 `tools.lock.json` + `af scope exec` 계약에 맞춰 별도 검토. |
 | **`#564`** | 웹 UI 다국어 지원(`react-i18next`, `pt-BR` 우선) | **거부/범위 밖** (M1–M6 핵심 안정화 후) | `[이슈 확인]` 도입 시에도 `entry-chunk` 제한을 유지하고, **`af` CLI 출력·원장·제어 원장·서버 오류 코드는 결정성·바이트 동일성(`E-1`–`E-12`)을 위해 영문/고정 코드로 유지**하며 번역은 순수 웹 프레젠테이션 레이어에 국한한다. |
+| **`#593`** | Factory PM hold 도구 및 stop 누적 auto-pause 차단 요청 | **거부/범위 밖** | `[이슈 확인]` `DESIGN.md` §3.4 `T9` 및 `M1 C1`에서 Factory를 비활성화함. AgentFlow Desk는 `af` 원장과 카드 상태(`af start`, `card pause`, `card claim`)로 작업을 제어하므로 Factory auto-pause 메커니즘 자체가 불필요하다. |
+| **`#594`** | Tailscale Serve HTTPS 프록시 멀티 오리진 지원 | **보류/거부** | `[PR diff 확인]` AgentFlow Desk는 데스크톱 로컬 루프백(`127.0.0.1`) IPC 중심 아키텍처이며, 외부 원격 HTTPS 프록시 확장은 M1–M5 범위 외다. 향후 검토 시에도 단일 코어 `af` 경계와 인증 격리를 침해하지 않아야 한다. |
+| **`#596`** | 프로젝트 그룹 공유 스킬 및 공유 메모리 기능 요청 | **거부/범위 밖** | `[이슈 확인]` AgentFlow Desk의 프로젝트 간 상태 격리는 핵심 불변식이다(`K12` state root). 크로스 프로젝트 조율은 `M3 C21`의 Orchestrator를 통해서만 명시적으로 중계되며, 임의의 암묵적 공유 메모리는 허용되지 않는다. |
+| **`#600`** | Claude in Chrome Browser Operator (`--chrome`) 세션 기동 요청 | **거부/범위 밖** (**기본 거부**) | `[이슈 확인]` `IMPLEMENTER-GUIDE.md` §3.5 및 `DESIGN.md` §9.3 자격 증명 분리 위반 (`#567`과 동일). 사용자의 개인 Chrome 프로필·쿠키를 에이전트 세션에 직접 노출하는 것은 엄격히 금지된다. 웹 검증은 격리된 Playwright 브라우저 캐시로만 수행한다. |
 
 ---
 
@@ -372,15 +451,15 @@
 
 1. **`git merge-tree` 실제 병합 충돌 실측**: 현재 `agentflow-desk`에는 CodeDen 포크(`app/`)가 아직 반입되지 않았으므로(`M1 C1`에서 `911551159b` 반입 예정), `#559` + `#584` + `#572` + `#576` + `#578` + `#580` + `#590` + 선별 보강분(`#581`–`#583`, `#587`)을 동시에 얹었을 때의 정확한 파일별 병합 충돌 및 SPEC 줄 번호 이동량은 **M1 `C1` 착수 시점에 `git merge-tree`로 실측**해야 한다(`IMPLEMENTER-GUIDE.md` §2.2, §5의 11번).
 2. **`@anthropic-ai/claude-agent-sdk@0.3.330` (`#572`) 런타임 행위**: SDK npm 패키지 소스를 로컬에 내려받아 실행하지 않았으므로, `0.3.330`이 `pathToClaudeCodeExecutable` 셸 래퍼 및 `executable: "node"`를 그대로 통과시키는지(`S7`)와 내부 보조 프로세스를 새로 띄우는지(`S15`)는 미확인 상태다. M1 `C1`/`C6` 첫날 확인에서 반드시 실측한다.
-3. **`#589` upstream PR 동향**: 2026-11-21 조회 시점까지 `#589`에 연결된 PR이 아직 열리지 않았다. M1 `C14` 착수 전 `leonvanzyl/codeden`에 후속 PR이 올라왔는지 재조회해야 하며, 없으면 §2.8 체크리스트대로 포크에 직접 수정·시험을 넣는다.
-4. **macOS 실기기 재현 (`#590`, `#576`, `#578`, `#580`)**: `#590` PR 본문 자체도 실제 macOS 데스크톱 앱과 실 Claude/Codex 에이전트 조합은 미검증 상태임을 명시하고 있으며, 우리 쪽 M1/M4/M5 수락에서도 가짜 프로바이더·`AF_SEAM_BIN` 시험과 macOS 실기기(`K18`, `C26`) 확인을 분리해 검증해야 한다.
+3. **`#589` upstream PR 동향**: 2026-11-22 기준 `#589`에 대한 수정 PR `#591` (`2864b02a`)이 확인되어 `M1 Track D` 및 `C14`에 선제 반영·검증을 완료했다.
+4. **macOS 실기기 재현 (`#590`, `#576`, `#578`, `#580`, `#592`, `#597`, `#599`)**: `#590`, `#592`, `#599` PR/이슈 본문 자체도 실제 macOS 데스크톱 앱과 실 Claude/Codex 에이전트 조합은 미검증 상태임을 명시하고 있으며, 우리 쪽 M1/M4/M5 수락에서도 가짜 프로바이더·`AF_SEAM_BIN` 시험과 macOS 실기기(`K18`, `C26`) 확인을 분리해 검증해야 한다.
 5. **Track U 격리 범위 외 저장소 상태**: Track U 작업 격리 규칙에 따라 `agentFlow` 워킹 트리/브랜치, `/tmp/af-lint-phase1-wt`, `/var/tmp/afdesk`, `colima`, `cargo` 실행 결과는 조회·실행하지 않았다. (§2.2의 `agentFlow:crates/af-cli/src/tools.rs` 감사 내용은 기존 문서에서 이관해 유지한 것이다.)
 
 ---
 
 ## 5. 참고 자료 및 1차 출처
 
-- **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-21 조회)**:
+- **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 조회)**:
   - `main` HEAD: `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`)
   - Open PRs (`headRefOid`):
     - `#552` @ `9b3b77e872a74bf6662fea2759029513bbe3b741`
@@ -390,7 +469,7 @@
     - `#563` @ `48b99fc6556868c86df644f71bc7bfeeeaa7f13e`
     - `#572` @ `221c299b942cc01b53d6e21186a96a517cafc11e`
     - `#575` @ `93b98696afee66e83b22773aa41bb9588294fa20`
-    - `#576` @ `55d4c021cff44eebc143b210612dceb8e0779a47`
+    - `#576` @ `ef08d7b842560baf509bb434e02de958079f8307`
     - `#577` @ `246b69fedab9905c0a723ab3f98f4ec2ad68cc1a`
     - `#578` @ `b46192e5fed24ed0131fef8a78fc8f5e962d17f5`
     - `#579` @ `49cd2eed91b6bf8994ec88435d0ab9967999e8a7`
@@ -402,7 +481,11 @@
     - `#586` @ `85a93d144c67e11cd53f400e745f3e535cda3484`
     - `#587` @ `246b69fedab9905c0a723ab3f98f4ec2ad68cc1a`
     - `#590` @ `97593f948711e810021a3ed2b5a65031c941c2da`
-  - Open Issues: `#550`, `#551`, `#554`–`#558`, `#561`, `#562`, `#564`–`#571`, `#573`, `#574`, `#585`, `#588`, `#589`
+    - `#591` @ `2864b02a78cacd608f0249d17afde2ceac4c6c4d`
+    - `#592` @ `0c7d11b20ab908379bc92e4b32e58bdbdecdc486`
+    - `#594` @ `fbf0c9b3df5916bf92d9c6768beaf513c38312b7`
+    - `#597` @ `9aa5210719e7f3e91d1d5a4b58aad80a17e5ed01`
+  - Open Issues: `#550`, `#551`, `#554`–`#558`, `#561`, `#562`, `#564`–`#571`, `#573`, `#574`, `#585`, `#588`, `#589`, `#593`, `#595`, `#596`, `#598`, `#599`, `#600`
   - CodeDen `911551159b30ae44367c1cea5f2ba3fa9f755346` 직접 확인 파일(`gh api contents`):
     - `packages/providers/src/codex/{approvals,approval-context,policy,session}.ts`, `protocol/v2/{CommandExecutionRequestApprovalParams,FileChangeRequestApprovalParams,PermissionsRequestApprovalParams}.ts`
     - `packages/providers/src/claude/{adapter,detect,hook,options,permissions,session}.ts`, `sdk/install.ts`

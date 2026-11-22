@@ -65,6 +65,7 @@ export {
 export { currentSession, withSession } from "./util/session-context";
 export {
   defaultShell,
+  defaultShellArgs,
   quoteForShell,
   type ShellSyntax,
   shellCommandLine,
