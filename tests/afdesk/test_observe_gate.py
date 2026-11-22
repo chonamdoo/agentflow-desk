@@ -53,6 +53,18 @@ def _setup_run(
         home=base / "home",
         install_args=("--ci",),
     )
+    return _prepare_run(ctx, base, gates=gates, gate_files=gate_files, binary=binary, pid=pid)
+
+
+def _prepare_run(
+    ctx: harness.RepoContext,
+    base: Path,
+    *,
+    gates: list[dict],
+    gate_files: dict[str, str],
+    binary: Path,
+    pid: str = PROFILE_ID,
+) -> tuple[harness.RepoContext, harness.RunResult, Path]:
     prof_path = ctx.path / ".agent-flow" / "profiles" / f"{pid}.yaml"
     prof_path.parent.mkdir(parents=True, exist_ok=True)
     prof_path.write_text(_profile_yaml(gates, pid=pid), encoding="utf-8")
@@ -321,12 +333,24 @@ def test_timeout_s_applies_to_observe_gate(tmp_path: Path):
 
     valid_prof = tmp_path / "t4" / "valid.yaml"
     valid_prof.write_text("id: valid\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\ngates:\n  - id: g\n    command: [pytest]\n    mode: observe\n    timeout_s: 2\n")
-    check_ok = harness.run_af(["decl", "check", "profile", str(valid_prof)], cwd=ctx.path, binary=af)
+    check_ok = harness.run_af_env(
+        ["decl", "check", "profile", str(valid_prof)],
+        cwd=ctx.path,
+        binary=af,
+        state_root=ctx.state_root,
+        home=ctx.home,
+    )
     assert check_ok.returncode == 0, check_ok.stderr
 
     invalid_prof = tmp_path / "t4" / "invalid.yaml"
     invalid_prof.write_text("id: invalid\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\ngates:\n  - id: g\n    command: [pytest]\n    mode: observe\n    timeout: 2\n")
-    check_bad = harness.run_af(["decl", "check", "profile", str(invalid_prof)], cwd=ctx.path, binary=af)
+    check_bad = harness.run_af_env(
+        ["decl", "check", "profile", str(invalid_prof)],
+        cwd=ctx.path,
+        binary=af,
+        state_root=ctx.state_root,
+        home=ctx.home,
+    )
     assert check_bad.returncode == 2
     assert "unknown keys: timeout" in check_bad.stderr or "timeout" in check_bad.stderr
 
@@ -481,39 +505,79 @@ def test_enforce_is_default(tmp_path: Path):
 
 def test_observe_gate_killed_by_cancel(tmp_path: Path):
     af = harness.default_af_bin()
+    base = tmp_path / "t10"
+    base.mkdir(parents=True, exist_ok=True)
+    marker = base / "hang_gate_started.pid"
+    ctx = harness.new_repo(
+        base / "repo",
+        binary=af,
+        state_root=base / "state",
+        home=base / "home",
+        install_args=("--ci",),
+    )
     gates = [
         {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
         {"id": "observe-test", "command": ["python3", "hang_gate.py"], "mode": "observe"},
     ]
     gate_files = {
         "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
-        "hang_gate.py": "import time\ntime.sleep(60)\n",
+        "hang_gate.py": (
+            "import os, time\n"
+            f"with open({str(marker)!r}, 'w') as f:\n"
+            "    f.write(str(os.getpid()))\n"
+            "time.sleep(60)\n"
+        ),
     }
-    ctx, started, _ = _setup_run(tmp_path, gates=gates, gate_files=gate_files, binary=af, subdir="t10")
-    t = threading.Thread(
-        target=lambda: harness.run_af_env(
-            ["continue", "--run", started.run_id],
+    with harness.scope_root_ctx(
+        binary=af, state_root=ctx.state_root, home=ctx.home, repo=ctx
+    ) as scope_root:
+        ctx, started, _ = _prepare_run(
+            ctx, base, gates=gates, gate_files=gate_files, binary=af
+        )
+        t = threading.Thread(
+            target=lambda: harness.run_af_env(
+                ["continue", "--run", started.run_id],
+                cwd=ctx.path,
+                binary=af,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                timeout=30.0,
+            )
+        )
+        t.start()
+        harness.wait_until(
+            lambda: (marker.is_file() and bool(marker.read_text().strip()), "hang_gate not started"),
+            timeout_s=20.0,
+            interval_s=0.05,
+        )
+        hang_pid = int(marker.read_text().strip())
+        ab = harness.run_af_env(
+            ["abort", "--run", started.run_id],
             cwd=ctx.path,
             binary=af,
             home=ctx.home,
             state_root=ctx.state_root,
-            timeout=30.0,
         )
-    )
-    t.start()
-    time.sleep(2.0)
-    ab = harness.run_af_env(
-        ["abort", "--run", started.run_id],
-        cwd=ctx.path,
-        binary=af,
-        home=ctx.home,
-        state_root=ctx.state_root,
-    )
-    assert ab.returncode in (0, 4), ab.stderr
-    t.join(timeout=10.0)
-    board = harness.status_board(ctx, binary=af)
-    run_card = next(c for c in board["cards"] if c["run"] == started.run_id)
-    assert run_card["card_state"] in ("ABORTING", "ABORTED", "CANCELLED")
+        assert ab.returncode == 0, ab.stdout + ab.stderr
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+        p1a_ok, p1a_why = harness.p1a_members_dead([hang_pid], scope_root / f"run-{started.run_id}")
+        assert p1a_ok, f"P1a: {p1a_why}"
+        p3_ok, p3_why = harness.p3_ledger_aborted(
+            af, ctx.path, ctx.common, started.run_id, state_root=ctx.state_root, home=ctx.home
+        )
+        assert p3_ok, f"P3: {p3_why}"
+        board_res = harness.run_af_env(
+            ["status", "--board", "--run", started.run_id],
+            cwd=ctx.path,
+            binary=af,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
+        assert board_res.returncode == 0, board_res.stdout + board_res.stderr
+        board = json.loads(board_res.stdout)
+        run_card = next(c for c in board["cards"] if c["run"] == started.run_id)
+        assert run_card["card_state"] in ("ABORTING", "ABORTED", "CANCELLED")
 
 
 def test_decl_check_warns_on_observe_required(tmp_path: Path):
@@ -532,6 +596,12 @@ def test_decl_check_warns_on_observe_required(tmp_path: Path):
         "id: prof\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\ngates:\n  - id: obs\n    command: [pytest]\n    mode: observe\n    required: true\n",
         encoding="utf-8",
     )
-    r = harness.run_af(["decl", "check", "profile", str(prof)], cwd=ctx.path, binary=af)
+    r = harness.run_af_env(
+        ["decl", "check", "profile", str(prof)],
+        cwd=ctx.path,
+        binary=af,
+        state_root=ctx.state_root,
+        home=ctx.home,
+    )
     assert r.returncode == 0, r.stderr
     assert "warning" in r.stderr.lower() or "warnings" in json.loads(r.stdout)
