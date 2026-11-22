@@ -222,7 +222,11 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
   let anyProjectMismatch = false;
   const projects = dump.projects.map((p) => {
     const boardMeta = projectionDb.getBoardMeta(p.id);
-    const hold = boardMeta?.control?.hold ?? null;
+    const rawHold = boardMeta?.control?.hold ?? null;
+    if (!globalHold && rawHold?.scope === "global") {
+      globalHold = rawHold;
+    }
+    const hold = rawHold?.scope === "global" ? null : rawHold;
     const scope = boardMeta?.scope
       ? {
           grade: boardMeta.scope.grade,

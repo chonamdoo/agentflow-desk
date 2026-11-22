@@ -60,4 +60,30 @@ describe("realtime runner status", () => {
     expect(cached?.sessions).toBe(snapshot.sessions);
     expect(useConnectionStore.getState().runner).toEqual(runner);
   });
+
+  it("refreshes snapshot and invalidates queries on projection_updated without reconnecting WebSocket", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    let subscribeCount = 0;
+    const origSubscribe = client.subscribe.bind(client);
+    client.subscribe = (fromSeq, onMessage) => {
+      subscribeCount += 1;
+      return origSubscribe(fromSeq, onMessage);
+    };
+
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    expect(subscribeCount).toBe(1);
+
+    push({ type: "resync", reason: "projection_updated", seq: snapshot.seq });
+
+    await new Promise((r) => setTimeout(r, 50));
+    expect(subscribeCount).toBe(1);
+
+    push({ type: "resync", reason: "gap", seq: snapshot.seq });
+    await expect.poll(() => subscribeCount).toBe(2);
+  });
 });

@@ -305,4 +305,75 @@ describe("server af assembly and integration", () => {
     expect(sent2.some((msg) => msg.includes('"projection_updated"'))).toBe(true);
     hub.close();
   });
+
+  it("differentiates hold.scope === 'global' from per-project hold in /api/af/state", async () => {
+    const customDb = new ProjectionDb(join(home, "custom-projection.db"));
+    customDb.applySnapshot({
+      schema: "af-board/1",
+      state_root: "/var/af/state",
+      projects: [
+        {
+          id: "p-global-held",
+          path: "/work/p-global",
+          kit: {
+            version: "0.2.0",
+            digest: "sha256-test",
+            capabilities: [],
+            differs_from_machine: false,
+          },
+          board: {
+            cards: [],
+            runs: [],
+            scope: { grade: "A", containment: "landlock", root: "/work/p-global" },
+            control: { hold: { gen: 1, mode: "pause", scope: "global" } },
+          },
+        },
+        {
+          id: "p-repo-held",
+          path: "/work/p-repo",
+          kit: {
+            version: "0.2.0",
+            digest: "sha256-test",
+            capabilities: [],
+            differs_from_machine: false,
+          },
+          board: {
+            cards: [],
+            runs: [],
+            scope: { grade: "A", containment: "landlock", root: "/work/p-repo" },
+            control: { hold: { gen: 2, mode: "pause", scope: "repo" } },
+          },
+        },
+      ],
+      global: { hold: null },
+    });
+
+    const s = await startServer({
+      port: 0,
+      dataDir: mkdtempSync(join(tmpdir(), "afdesk-srv-hold-")),
+      token: TOKEN,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      projectionDb: customDb,
+      testMode: true,
+    });
+
+    try {
+      const res = await fetch(`${s.url}/api/af/state`, { headers: auth });
+      expect(res.status).toBe(200);
+      const state = (await res.json()) as {
+        hold: { scope: string; gen: number; mode: string } | null;
+        projects: Array<{ id: string; hold: { scope: string; gen: number; mode: string } | null }>;
+      };
+      expect(state.hold).toEqual({ gen: 1, mode: "pause", scope: "global" });
+      const pGlobal = state.projects.find((p) => p.id === "p-global-held");
+      const pRepo = state.projects.find((p) => p.id === "p-repo-held");
+      expect(pGlobal?.hold).toBeNull();
+      expect(pRepo?.hold).toEqual({ gen: 2, mode: "pause", scope: "repo" });
+    } finally {
+      await s.close();
+      customDb.close();
+    }
+  });
 });

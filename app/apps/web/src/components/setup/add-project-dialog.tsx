@@ -73,6 +73,7 @@ export function ProjectSourcePicker({
           const snap = await queryClient.fetchQuery({
             queryKey: snapshotKey,
             queryFn: () => client.getSnapshot(),
+            staleTime: 0,
           });
           const found = snap.projects.find((p) => p.id === afProjId);
           if (found) {

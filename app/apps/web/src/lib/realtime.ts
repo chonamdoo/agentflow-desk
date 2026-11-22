@@ -113,7 +113,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
             if (stopped) return;
             conn().setSeq(snap.seq);
             void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
-            connect(snap.seq);
+            if (msg.reason !== "projection_updated") {
+              connect(snap.seq);
+            }
           });
           break;
         default:

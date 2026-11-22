@@ -20,8 +20,11 @@ export function AfHoldBanner({ projectId }: { projectId?: string }) {
   const afState = useSnapshotData((s) => s.af, undefined);
   const [busy, setBusy] = useState(false);
 
-  const projectHold = projectId ? afState?.projects?.find((p) => p.id === projectId)?.hold : null;
-  const hold = projectHold ?? afState?.hold ?? null;
+  const rawProjectHold = projectId
+    ? afState?.projects?.find((p) => p.id === projectId)?.hold
+    : null;
+  const projectHold = rawProjectHold?.scope !== "global" ? rawProjectHold : null;
+  const hold = projectHold ?? afState?.hold ?? rawProjectHold ?? null;
 
   if (!hold) return null;
 
@@ -77,8 +80,11 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const projectHold = projectId ? afState?.projects?.find((p) => p.id === projectId)?.hold : null;
-  const hold = projectHold ?? afState?.hold ?? null;
+  const rawProjectHold = projectId
+    ? afState?.projects?.find((p) => p.id === projectId)?.hold
+    : null;
+  const projectHold = rawProjectHold?.scope !== "global" ? rawProjectHold : null;
+  const hold = projectHold ?? afState?.hold ?? rawProjectHold ?? null;
 
   const applyHold = async (mode: "pause" | "cancel" | "clear") => {
     if (!projectId || (mode === "clear" && !projectHold)) return;
