@@ -204,7 +204,7 @@ job_pytest() (
     for v in $versions; do
         echo "== pytest on Python $v"
         AF_BIN="$default" AF_SEAM_BIN="$seam" uv run --python "$v" --project tests --locked pytest -q -p no:cacheprovider \
-            --basetemp "$work/pytest-$v" || failed=1
+            --ignore=tests/afdesk/test_profile_fixtures.py --basetemp "$work/pytest-$v" || failed=1
         rm -rf "$work/pytest-$v"
     done
     echo "python versions: $versions"
@@ -259,10 +259,44 @@ job_install_smoke_npm() (
     sh tools/install-smoke-npm.sh "$work/npm" "$work/npm-smoke"
 )
 
+job_profile_fixtures() (
+    command -v uv > /dev/null 2>&1 || skip "uv not installed"
+    if [ -n "${AF_BIN:-}" ]; then
+        bin=$AF_BIN
+    elif [ "$os" = "Darwin" ]; then
+        bin="$root/target/$darwin/release/af"
+    else
+        bin=$(af_x64)
+    fi
+    [ -x "$bin" ] || skip "no $bin (run build-linux-x64 first)"
+    command -v node > /dev/null 2>&1 && command -v npm > /dev/null 2>&1 || skip "node/npm not installed"
+    node_major=$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1)
+    case "$node_major" in
+        ''|*[!0-9]*) skip "node >= 20 required (found: $(node -v 2>/dev/null || echo unknown))" ;;
+    esac
+    [ "$node_major" -ge 20 ] || skip "node >= 20 required (found: $(node -v))"
+    command -v java > /dev/null 2>&1 || skip "java not installed (run sh tools/dev-setup.sh --android)"
+    android_sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+    [ -n "$android_sdk" ] && [ -d "$android_sdk/platforms/android-36" ] \
+        || skip "ANDROID_HOME with platforms/android-36 not found (run sh tools/dev-setup.sh --android)"
+    if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ "${PLAYWRIGHT_BROWSERS_PATH}" != "0" ]; then
+        pw_cache=$PLAYWRIGHT_BROWSERS_PATH
+    elif [ "$os" = "Darwin" ]; then
+        pw_cache="$HOME/Library/Caches/ms-playwright"
+    else
+        pw_cache="${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright"
+    fi
+    [ -f "$pw_cache/chromium_headless_shell-1248/INSTALLATION_COMPLETE" ] \
+        || skip "Playwright 1.64.1 Chromium (rev 1248) not installed in $pw_cache (run npx --yes playwright@1.64.1 install chromium)"
+    set -e
+    AF_BIN="$bin" ANDROID_HOME="$android_sdk" uv run --project tests --locked pytest -q -p no:cacheprovider \
+        --basetemp "$work/pytest-profile-fixtures" tests/afdesk/test_profile_fixtures.py
+)
+
 if [ "$os" = "Darwin" ]; then
     all="lint-static rust cargo-deny build-darwin-arm64"
 else
-    all="lint-static rust cargo-deny build-linux-x64 build-linux-arm64 landlock pytest install-smoke v1-roundtrip install-smoke-npm"
+    all="lint-static rust cargo-deny build-linux-x64 build-linux-arm64 landlock pytest install-smoke v1-roundtrip install-smoke-npm profile-fixtures"
 fi
 jobs=${*:-$all}
 
@@ -280,6 +314,7 @@ for job in $jobs; do
         install-smoke) run_job "$job" job_install_smoke ;;
         v1-roundtrip) run_job "$job" job_v1_roundtrip ;;
         install-smoke-npm) run_job "$job" job_install_smoke_npm ;;
+        profile-fixtures) run_job "$job" job_profile_fixtures ;;
         *) record "$job" fail "unknown job" ;;
     esac
 done

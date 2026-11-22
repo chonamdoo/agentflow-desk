@@ -71,6 +71,19 @@ def _make_fixture(tmp_path: Path, name: str, unit_file: str, e2e_file: str) -> P
     assert stray.read_text(encoding="utf-8") == "keep"
     stray.unlink()
 
+    sibling = tmp_path / f"{name}_nl"
+    trailing_nl_target = tmp_path / f"{name}_nl\n"
+    sibling.mkdir()
+    trailing_nl_target.mkdir()
+    nl_stray = trailing_nl_target / "stray"
+    nl_stray.write_text("keep", encoding="utf-8")
+    _run(tmp_path, make_sh, str(trailing_nl_target), expected=1)
+    assert list(trailing_nl_target.iterdir()) == [nl_stray]
+    assert nl_stray.read_text(encoding="utf-8") == "keep"
+    assert list(sibling.iterdir()) == []
+    shutil.rmtree(trailing_nl_target)
+    sibling.rmdir()
+
     _run(tmp_path, make_sh, str(target))
     assert _run(target, "git", "rev-list", "--all", "--count").strip() == "3"
     commits = _run(target, "git", "log", "--reverse", "--format=%H %s").splitlines()

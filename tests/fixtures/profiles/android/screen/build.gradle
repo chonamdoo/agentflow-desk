@@ -21,8 +21,3 @@ android {
 dependencies {
     testImplementation 'org.robolectric:robolectric:4.17'
 }
-
-tasks.withType(Test).matching { it.name == 'testDebugUnitTest' }.configureEach {
-    reports.junitXml.outputLocation = layout.projectDirectory.dir('../build/test-results/screenTest')
-    reports.html.outputLocation = layout.projectDirectory.dir('../build/reports/tests/screenTest')
-}
