@@ -29,15 +29,12 @@ export function AfHoldBanner({ projectId }: { projectId?: string }) {
   const title = projectHold ? `저장소 보류 중 (${modeLabel})` : `전체 보류 중 (${modeLabel})`;
 
   const onClear = async () => {
+    if (!projectId) return;
     setBusy(true);
     try {
-      if (projectHold && projectId) {
-        await client.afOp("hold", { project: projectId, mode: "clear" });
-      } else {
-        await client.afOp("hold", { mode: "clear" });
-      }
+      await client.afOp("hold", { project: projectId, mode: "clear" });
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success(projectHold ? "저장소 보류가 해제되었습니다." : "전체 보류가 해제되었습니다.");
+      toast.success(projectHold ? "저장소 보류가 해제되었습니다." : "보류가 해제되었습니다.");
     } catch (err) {
       toast.error("보류 해제 실패", {
         description: err instanceof Error ? err.message : String(err),
@@ -56,17 +53,19 @@ export function AfHoldBanner({ projectId }: { projectId?: string }) {
         <ShieldAlert className="size-4 shrink-0" />
         <span>{title}</span>
       </div>
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={busy}
-        onClick={onClear}
-        data-testid="af-hold-clear"
-        className="border-amber-500/30 text-amber-500 hover:bg-amber-500/20"
-      >
-        <CheckCircle2 className="mr-1.5 size-3.5" />
-        보류 해제
-      </Button>
+      {projectId && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={onClear}
+          data-testid="af-hold-clear"
+          className="border-amber-500/30 text-amber-500 hover:bg-amber-500/20"
+        >
+          <CheckCircle2 className="mr-1.5 size-3.5" />
+          보류 해제
+        </Button>
+      )}
     </div>
   );
 }
@@ -82,23 +81,14 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
   const hold = projectHold ?? afState?.hold ?? null;
 
   const applyHold = async (mode: "pause" | "cancel" | "clear") => {
+    if (!projectId) return;
     setBusy(true);
     try {
-      if (mode === "clear") {
-        if (projectHold && projectId) {
-          await client.afOp("hold", { project: projectId, mode: "clear" });
-        } else {
-          await client.afOp("hold", { mode: "clear" });
-        }
-      } else {
-        await client.afOp("hold", projectId ? { project: projectId, mode } : { mode });
-      }
+      await client.afOp("hold", { project: projectId, mode });
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
       toast.success(
         mode === "clear"
-          ? projectHold
-            ? "저장소 보류가 해제되었습니다."
-            : "전체 보류가 해제되었습니다."
+          ? "저장소 보류가 해제되었습니다."
           : `저장소 보류가 설정되었습니다 (${mode === "pause" ? "일시정지" : "취소"}).`,
       );
     } catch (err) {

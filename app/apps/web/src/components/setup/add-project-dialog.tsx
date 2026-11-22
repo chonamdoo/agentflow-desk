@@ -44,17 +44,39 @@ export function ProjectSourcePicker({
           stderr?: string;
           timedOut?: boolean;
           kit?: { action?: string };
+          project?: { id?: string; path?: string };
         };
+        const stdoutTrimmed = (afRes?.stdout || "").trim();
         let action = afRes?.kit?.action;
-        if (!action && afRes?.stdout) {
-          try {
-            const parsed = JSON.parse(afRes.stdout);
-            action = parsed.kit?.action;
-          } catch {}
+        let afProjId = afRes?.project?.id;
+        if (stdoutTrimmed.startsWith("{")) {
+          const parsed = JSON.parse(stdoutTrimmed) as {
+            project?: { id?: string; path?: string };
+            kit?: { action?: string };
+          };
+          if (!afProjId) afProjId = parsed.project?.id;
+          if (!action) action = parsed.kit?.action;
+        }
+        if (action === "blocked") {
+          throw new Error("Kit upgrade is blocked: unresolved runs exist");
         }
         if (action) {
           toast.info(`Kit: ${action}`);
         }
+        await queryClient.invalidateQueries({ queryKey: snapshotKey });
+        const name = input.source.path.split(/[\\/]/).filter(Boolean).pop() || "project";
+        const projectId = afProjId || name;
+        return {
+          project: {
+            id: projectId,
+            name,
+          },
+          detected: {
+            github: null,
+            packageManager: null,
+            suggestedSetupCommands: [],
+          },
+        };
       }
       return client.createProject(input);
     },

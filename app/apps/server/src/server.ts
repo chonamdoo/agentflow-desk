@@ -219,8 +219,6 @@ export interface RunningServer {
   close(opts?: { stopRunner?: boolean }): Promise<void>;
 }
 
-let cachedResolvedHostId: string | undefined;
-
 function createLiveAfLegacyGuard(
   projectionDb: ProjectionDb,
   afInvoker: AfInvokeFn,
@@ -237,7 +235,9 @@ function createLiveAfLegacyGuard(
       if (run) {
         const hasLiveWorker =
           run.card_state === "WORKING" ||
-          (session !== undefined && (session.status === "running" || session.status === "waiting"));
+          (run.card_state !== "IDLE" &&
+            session !== undefined &&
+            (session.status === "running" || session.status === "waiting"));
         return {
           run: run.run,
           projectId: run.project,
@@ -340,22 +340,20 @@ async function resolveHostId(
   if (explicitHostId) {
     return typeof explicitHostId === "function" ? explicitHostId() : explicitHostId;
   }
-  if (cachedResolvedHostId) return cachedResolvedHostId;
-  try {
-    const res = await invoke({ argv: ["host", "id"], cwd: homeDir, kind: "read", timeoutMs: 5000 });
-    const trimmed = res.stdout.trim();
-    if (
-      res.code === 0 &&
-      trimmed.length > 0 &&
-      !trimmed.startsWith("-") &&
-      !/[\s\0\p{Cc}]/u.test(trimmed)
-    ) {
-      cachedResolvedHostId = trimmed;
-      return trimmed;
-    }
-  } catch {}
-  cachedResolvedHostId = "default-host";
-  return cachedResolvedHostId;
+  const res = await invoke({ argv: ["host", "id"], cwd: homeDir, kind: "read", timeoutMs: 5000 });
+  if (res.timedOut || res.code !== 0) {
+    return "default-host";
+  }
+  const trimmed = res.stdout.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("{") ||
+    /[\s\0\p{Cc}]/u.test(trimmed)
+  ) {
+    return "default-host";
+  }
+  return trimmed;
 }
 
 /**
@@ -435,19 +433,28 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     try {
       projectionDb = new ProjectionDb(projectionDbPath(paths.home));
       ownsProjectionDb = true;
-    } catch {
+    } catch (err) {
+      log(`Failed to open projection db: ${err instanceof Error ? err.message : String(err)}`);
       projectionDb = null;
     }
   }
 
   let projector: Projector | undefined;
   if (projectionDb) {
+    let lastSnapshotJson: string | undefined;
     projector = new Projector({
       db: projectionDb,
       invoke: (call) => afInvokeFn(call),
       cwd: paths.home,
-      onSnapshot: () => {
-        hub.broadcastResync("projection_updated");
+      onSnapshot: (snapshot) => {
+        const json = JSON.stringify(snapshot);
+        if (json !== lastSnapshotJson) {
+          lastSnapshotJson = json;
+          hub.broadcastResync("projection_updated");
+        }
+      },
+      onError: (err) => {
+        log(`Projector error: ${err instanceof Error ? err.message : String(err)}`);
       },
     });
     void projector.start();
@@ -459,8 +466,31 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       ? createLiveAfLegacyGuard(projectionDb, afInvokeFn, paths.home)
       : DEFAULT_AF_LEGACY_GUARD);
 
-  const hostId = opts.hostId ?? (() => resolveHostId(undefined, paths.home, afInvokeFn));
+  let instanceResolvedHostId: string | undefined;
+  const hostId =
+    opts.hostId ??
+    (async () => {
+      if (instanceResolvedHostId) return instanceResolvedHostId;
+      const resolved = await resolveHostId(undefined, paths.home, afInvokeFn);
+      if (resolved !== "default-host") {
+        instanceResolvedHostId = resolved;
+      }
+      return resolved;
+    });
   const testMode = opts.testMode ?? process.env.AFDESK_TEST === "1";
+
+  let resolvedMachineStateRoot: string | undefined =
+    process.env.AGENT_FLOW_STATE_ROOT?.trim() || undefined;
+  void scopedInvoker.resolveStateRoot().then(
+    (root) => {
+      resolvedMachineStateRoot = root;
+    },
+    (err) => {
+      log(
+        `Failed to resolve machine state root: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    },
+  );
 
   const services = createServices({
     db: database.db,
@@ -580,6 +610,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     projectionDb: projectionDb ?? undefined,
     afInvoker,
     hostId,
+    getMachineStateRoot: () =>
+      resolvedMachineStateRoot ?? process.env.AGENT_FLOW_STATE_ROOT ?? null,
+    onAfterOp: (_op) => {
+      void projector?.refresh();
+    },
     testMode,
   });
   app.route("/api", api);
@@ -733,14 +768,18 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     if (globalMetaRaw) {
       try {
         global = JSON.parse(globalMetaRaw);
-      } catch {}
+      } catch (err) {
+        log(`Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     const selfRaw = projectionDb.getMeta("self_json");
     let self: AfBoardAllSnapshot["self"];
     if (selfRaw) {
       try {
         self = JSON.parse(selfRaw);
-      } catch {}
+      } catch (err) {
+        log(`Failed to parse self_json: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     const projects: AfBoardProjectEntry[] = dump.projects.map((p) => {
       const boardMeta = projectionDb.getBoardMeta(p.id);

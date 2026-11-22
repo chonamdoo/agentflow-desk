@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectionDb, projectionDbPath } from "@codeden/server";
 import { expect, type Page, test } from "@playwright/test";
@@ -27,8 +27,17 @@ const e2eAfState = () => {
   return dir;
 };
 
-const readAfCalls = (): Array<{ cmd: string; args: string[] }> => {
-  const callsFile = join(e2eAfState(), "af-calls.jsonl");
+interface AfInvokerCallRecord {
+  seq: number;
+  kind: "read" | "write";
+  argv: string[];
+  exe: string;
+  code: number;
+  human: boolean;
+}
+
+const readAfCalls = (): AfInvokerCallRecord[] => {
+  const callsFile = join(e2eHome(), "af-calls.jsonl");
   if (!existsSync(callsFile)) return [];
   return readFileSync(callsFile, "utf-8")
     .trim()
@@ -45,6 +54,10 @@ const applyE2eSnapshot = (home: string, snapshot: Parameters<ProjectionDb["apply
     db.close();
   }
   writeFileSync(join(e2eAfState(), "board.json"), JSON.stringify(snapshot));
+  appendFileSync(
+    join(e2eAfState(), "events.log"),
+    `${JSON.stringify({ event: "snapshot", at: Date.now() })}\n`,
+  );
 };
 
 const openPage = async (page: Page, path: string) => {
@@ -116,7 +129,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 worktree: `${repo}/wt/orphan`,
               },
             ],
-            scope: { grade: "G1", containment: "container", root: repo },
+            scope: { grade: "A", containment: "landlock", root: repo },
             control: { hold: null },
           },
         },
@@ -135,14 +148,29 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const kitInstallBtn = page.getByTestId("af-kit-install");
     await expect(kitInstallBtn).toBeVisible();
-    await kitInstallBtn.click();
-    await expect.poll(() => readAfCalls().some((c) => c.cmd === "install")).toBe(true);
+    const [installRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/af/install") && res.status() === 200),
+      kitInstallBtn.click(),
+    ]);
+    expect(installRes.status()).toBe(200);
+
+    await expect
+      .poll(() => {
+        const installCall = readAfCalls().find((c) => c.argv[0] === "install");
+        return Boolean(
+          installCall?.argv.includes("--project") &&
+            installCall.argv.includes("proj-c13") &&
+            installCall.code === 0 &&
+            installCall.human,
+        );
+      })
+      .toBe(true);
 
     const orphanCard = page.getByTestId("af-card-run:orphan-term");
     await expect(orphanCard).toBeVisible();
     await expect(orphanCard.getByTestId("af-card-state")).toHaveText("WORKING");
-    await expect(orphanCard.getByTestId("af-scope-grade")).toHaveText("Grade: G1");
-    await expect(orphanCard.getByTestId("af-scope-containment")).toHaveText("container");
+    await expect(orphanCard.getByTestId("af-scope-grade")).toHaveText("Grade: A");
+    await expect(orphanCard.getByTestId("af-scope-containment")).toHaveText("landlock");
     await expect(orphanCard.getByTestId("af-action-claim")).toHaveCount(0);
 
     const selectOrphanRunBtn = orphanCard.getByTestId("af-card-select-run-orphan-term");
@@ -167,20 +195,27 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     const startDialog = page.getByTestId("af-start-dialog");
     await expect(startDialog).toBeVisible();
     await page.getByTestId("af-task-desc-input").fill("flow execution description");
-    await page.getByTestId("af-start-dialog-submit").click();
+
+    const [startRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/af/start") && res.status() === 200),
+      page.getByTestId("af-start-dialog-submit").click(),
+    ]);
+    expect(startRes.status()).toBe(200);
     await expect(startDialog).toBeHidden();
 
     await expect
       .poll(() => {
-        const startCall = readAfCalls().find((c) => c.cmd === "start");
+        const startCall = readAfCalls().find((c) => c.argv[0] === "start");
         if (!startCall) return false;
         return (
-          startCall.args.includes("--title") &&
-          startCall.args.includes("--provider") &&
-          startCall.args.includes("claude") &&
-          startCall.args.includes("--composition") &&
-          startCall.args.includes("single") &&
-          startCall.args.includes("flow execution description")
+          startCall.argv.includes("--title") &&
+          startCall.argv.includes("--provider") &&
+          startCall.argv.includes("claude") &&
+          startCall.argv.includes("--composition") &&
+          startCall.argv.includes("single") &&
+          startCall.argv.includes("flow execution description") &&
+          startCall.code === 0 &&
+          startCall.human
         );
       })
       .toBe(true);
@@ -227,26 +262,33 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 worktree: `${repo}/wt/flow`,
               },
             ],
-            scope: { grade: "G1", containment: "container", root: repo },
+            scope: { grade: "A", containment: "landlock", root: repo },
             control: { hold: null },
           },
         },
       ],
     });
 
-    await page.reload();
     const workingCard = page.getByTestId("af-card-card-flow");
     await expect(workingCard.getByTestId("af-card-state")).toHaveText("WORKING");
 
     const abortBtn = workingCard.getByTestId("af-action-abort");
     await expect(abortBtn).toBeVisible();
-    await abortBtn.click();
+
+    const [abortRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/af/abort") && res.status() === 200),
+      abortBtn.click(),
+    ]);
+    expect(abortRes.status()).toBe(200);
 
     await expect
       .poll(() => {
-        const abortCall = readAfCalls().find((c) => c.cmd === "abort");
+        const abortCall = readAfCalls().find((c) => c.argv[0] === "abort");
         return Boolean(
-          abortCall?.args.includes("--origin") && abortCall.args.includes("card:card-flow"),
+          abortCall?.argv.includes("--origin") &&
+            abortCall.argv.includes("card:card-flow") &&
+            abortCall.code === 0 &&
+            abortCall.human,
         );
       })
       .toBe(true);
@@ -292,14 +334,13 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 card_state: "CANCELLED",
               },
             ],
-            scope: { grade: "G1", containment: "container", root: repo },
+            scope: { grade: "A", containment: "landlock", root: repo },
             control: { hold: null },
           },
         },
       ],
     });
 
-    await page.reload();
     const cancelledCard = page.getByTestId("af-card-card-flow");
     await expect(cancelledCard.getByTestId("af-card-state")).toHaveText("CANCELLED");
     await expect(cancelledCard.getByTestId("af-action-restart")).toBeVisible();
@@ -357,12 +398,22 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const pauseBtn = card.getByTestId("af-action-pause");
     await expect(pauseBtn).toBeVisible();
-    await pauseBtn.click();
+
+    const [pauseRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/af/pause") && res.status() === 200),
+      pauseBtn.click(),
+    ]);
+    expect(pauseRes.status()).toBe(200);
 
     await expect
       .poll(() => {
-        const pauseCall = readAfCalls().find((c) => c.cmd === "pause");
-        return Boolean(pauseCall?.args.includes("--run") && pauseCall.args.includes("run-pr"));
+        const pauseCall = readAfCalls().find((c) => c.argv[0] === "pause");
+        return Boolean(
+          pauseCall?.argv.includes("--run") &&
+            pauseCall.argv.includes("run-pr") &&
+            pauseCall.code === 0 &&
+            pauseCall.human,
+        );
       })
       .toBe(true);
 
@@ -407,18 +458,27 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       ],
     });
 
-    await page.reload();
     const pausedCard = page.getByTestId("af-card-card-p-r");
     await expect(pausedCard.getByTestId("af-card-state")).toHaveText("PAUSED");
 
     const resumeBtn = pausedCard.getByTestId("af-action-resume");
     await expect(resumeBtn).toBeVisible();
-    await resumeBtn.click();
+
+    const [resumeRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/af/resume") && res.status() === 200),
+      resumeBtn.click(),
+    ]);
+    expect(resumeRes.status()).toBe(200);
 
     await expect
       .poll(() => {
-        const resumeCall = readAfCalls().find((c) => c.cmd === "resume");
-        return Boolean(resumeCall?.args.includes("--run") && resumeCall.args.includes("run-pr"));
+        const resumeCall = readAfCalls().find((c) => c.argv[0] === "resume");
+        return Boolean(
+          resumeCall?.argv.includes("--run") &&
+            resumeCall.argv.includes("run-pr") &&
+            resumeCall.code === 0 &&
+            resumeCall.human,
+        );
       })
       .toBe(true);
   });
@@ -455,12 +515,18 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(dialog.getByText("저장소 취소 보류 확인")).toBeVisible();
 
     const confirmBtn = page.getByTestId("af-cancel-hold-confirm");
-    await confirmBtn.click();
+    const [holdRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/af/hold") && res.status() === 200),
+      confirmBtn.click(),
+    ]);
+    expect(holdRes.status()).toBe(200);
 
     await expect
       .poll(() => {
-        const holdCall = readAfCalls().find((c) => c.cmd === "hold" && c.args.includes("--cancel"));
-        return Boolean(holdCall);
+        const holdCall = readAfCalls().find(
+          (c) => c.argv[0] === "hold" && c.argv.includes("--cancel"),
+        );
+        return Boolean(holdCall && holdCall.code === 0 && holdCall.human);
       })
       .toBe(true);
 
@@ -482,19 +548,25 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       ],
     });
 
-    await page.reload();
     const banner = page.getByTestId("af-hold-banner");
     await expect(banner).toBeVisible();
     await expect(banner.getByText("저장소 보류 중 (취소)")).toBeVisible();
 
     const clearBtn = page.getByTestId("af-hold-clear");
     await expect(clearBtn).toBeVisible();
-    await clearBtn.click();
+
+    const [clearRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/af/hold") && res.status() === 200),
+      clearBtn.click(),
+    ]);
+    expect(clearRes.status()).toBe(200);
 
     await expect
       .poll(() => {
-        const clearCall = readAfCalls().find((c) => c.cmd === "hold" && c.args.includes("--clear"));
-        return Boolean(clearCall);
+        const clearCall = readAfCalls().find(
+          (c) => c.argv[0] === "hold" && c.argv.includes("--clear"),
+        );
+        return Boolean(clearCall && clearCall.code === 0 && clearCall.human);
       })
       .toBe(true);
 
@@ -514,7 +586,6 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       ],
     });
 
-    await page.reload();
     await expect(page.getByTestId("af-hold-banner")).toHaveCount(0);
   });
 
@@ -597,12 +668,22 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     const approveBtn = inboxEntry.getByTestId("af-inbox-approve");
     await expect(approveBtn).toBeVisible();
     await expect(approveBtn).toHaveText("작업 승인하기");
-    await approveBtn.click();
+
+    const [actRes] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes("/api/af/act") && res.status() === 200),
+      approveBtn.click(),
+    ]);
+    expect(actRes.status()).toBe(200);
 
     await expect
       .poll(() => {
-        const approveCall = readAfCalls().find((c) => c.cmd === "approve");
-        return Boolean(approveCall?.args.includes("--run") && approveCall.args.includes("run-app"));
+        const approveCall = readAfCalls().find((c) => c.argv[0] === "approve");
+        return Boolean(
+          approveCall?.argv.includes("--run") &&
+            approveCall.argv.includes("run-app") &&
+            approveCall.code === 0 &&
+            approveCall.human,
+        );
       })
       .toBe(true);
   });

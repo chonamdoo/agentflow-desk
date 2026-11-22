@@ -64,6 +64,8 @@ export interface ApiContext {
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
+  getMachineStateRoot?: () => string | null;
+  onAfterOp?: (op: string) => void;
   testMode?: boolean;
   log?: (message: string) => void;
 }
@@ -97,6 +99,7 @@ export function createApi(ctx: ApiContext) {
     hostId: ctx.hostId ?? "default-host",
     homeDir: s.paths.home,
     testMode: ctx.testMode ?? process.env.AFDESK_TEST === "1",
+    onAfterOp: ctx.onAfterOp,
     log: ctx.log,
   };
 
@@ -204,19 +207,19 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
     try {
       const parsed = JSON.parse(globalMetaRaw);
       globalHold = parsed?.hold ?? null;
-    } catch {}
+    } catch (err) {
+      _ctx.log?.(
+        `Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
   const stateRootFromMeta = projectionDb.getMeta("state_root") || null;
-  const envStateRoot = process.env.AGENT_FLOW_STATE_ROOT ?? null;
-  const stateRootMismatch = Boolean(
-    envStateRoot &&
-      stateRootFromMeta &&
-      canonicalPath(envStateRoot) !== canonicalPath(stateRootFromMeta),
-  );
-  const stateRootWarning = stateRootMismatch
-    ? `Host state root (${envStateRoot}) differs from af state root (${stateRootFromMeta})`
-    : null;
+  const machineStateRoot =
+    (_ctx.getMachineStateRoot ? _ctx.getMachineStateRoot() : process.env.AGENT_FLOW_STATE_ROOT) ??
+    null;
+  const canonMachineRoot = machineStateRoot ? canonicalPath(machineStateRoot) : null;
 
+  let anyProjectMismatch = false;
   const projects = dump.projects.map((p) => {
     const boardMeta = projectionDb.getBoardMeta(p.id);
     const hold = boardMeta?.control?.hold ?? null;
@@ -231,6 +234,12 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
         }
       : null;
     const projectStateRoot = boardMeta?.project?.state_root;
+    const projectMismatch = Boolean(
+      canonMachineRoot && projectStateRoot && canonicalPath(projectStateRoot) !== canonMachineRoot,
+    );
+    if (projectMismatch) {
+      anyProjectMismatch = true;
+    }
     const cards = dump.cards.filter((c) => c.project === p.id);
     const runs = dump.runs.filter((r) => r.project === p.id).map((r) => r.row);
     return {
@@ -242,15 +251,24 @@ function buildAfState(projectionDb: ProjectionDb | null | undefined, _ctx: ApiCo
       hold,
       scope,
       state_root: projectStateRoot ?? stateRootFromMeta ?? undefined,
+      state_root_mismatch: projectMismatch,
     };
   });
+
+  const globalMismatch = Boolean(
+    canonMachineRoot && stateRootFromMeta && canonicalPath(stateRootFromMeta) !== canonMachineRoot,
+  );
+  const stateRootMismatch = globalMismatch || anyProjectMismatch;
+  const stateRootWarning = stateRootMismatch
+    ? `Host state root (${machineStateRoot}) differs from af state root (${stateRootFromMeta})`
+    : null;
 
   const allCards = dump.cards.map((c) => ({ ...c }));
   const allRuns = dump.runs.map((r) => ({ ...r.row, project: r.project }));
 
   return {
     state_root: stateRootFromMeta,
-    host_state_root: envStateRoot,
+    host_state_root: machineStateRoot,
     state_root_mismatch: stateRootMismatch,
     state_root_warning: stateRootWarning,
     hold: globalHold,

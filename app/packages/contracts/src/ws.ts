@@ -134,6 +134,7 @@ export const AfProjectStateSchema = z.object({
     .nullable()
     .optional(),
   state_root: z.string().optional(),
+  state_root_mismatch: z.boolean().optional(),
 });
 export type AfProjectState = z.infer<typeof AfProjectStateSchema>;
 

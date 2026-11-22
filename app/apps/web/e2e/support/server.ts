@@ -75,6 +75,7 @@ export async function startE2eServer(opts: E2eServerOptions = {}): Promise<E2eSe
   const afStateDir = join(base, "af-state");
   mkdirSync(afBinDir, { recursive: true });
   mkdirSync(afStateDir, { recursive: true });
+  writeFileSync(join(afStateDir, "events.log"), "");
   mkdirSync(home, { recursive: true });
   const afBin = process.env.AF_SEAM_BIN || join(afBinDir, "af");
   if (!process.env.AF_SEAM_BIN) {
@@ -106,6 +107,18 @@ fi
 
 if [ "$cmd" = "status" ]; then
   board_file="\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}/board.json"
+  events_file="\${AGENT_FLOW_STATE_ROOT:-${afStateDir}}/events.log"
+  is_watch=0
+  for a in "$@"; do
+    if [ "$a" = "--watch" ]; then
+      is_watch=1
+    fi
+  done
+  if [ "$is_watch" = "1" ]; then
+    printf '{"event":"ready"}\\n'
+    touch "$events_file"
+    exec tail -n 0 -F "$events_file" 2>/dev/null
+  fi
   if [ -f "$board_file" ]; then
     cat "$board_file"
     exit 0

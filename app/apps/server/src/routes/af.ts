@@ -265,9 +265,7 @@ export function afRoutes(deps: AfRouteDeps) {
         expectedRequestId,
         (error) => notifyBackgroundError(deps, op, error),
       );
-      try {
-        deps.onAfterOp?.(op);
-      } catch {}
+      deps.onAfterOp?.(op);
       return c.json(responseBody, 200);
     });
 }

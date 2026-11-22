@@ -126,10 +126,8 @@ export function AfCardList({
       toast.error("작업 내용을 입력해주세요.");
       return;
     }
-    const cardKey = startTargetCard
-      ? startTargetCard.origin?.startsWith("card:")
-        ? startTargetCard.origin.slice("card:".length)
-        : startTargetCard.key
+    const cardKey = startTargetCard?.origin?.startsWith("card:")
+      ? startTargetCard.origin.slice("card:".length)
       : undefined;
 
     await executeAf(
