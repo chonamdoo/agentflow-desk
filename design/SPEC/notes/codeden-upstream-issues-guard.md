@@ -408,7 +408,7 @@
   - 무응답 시 `setUnresponsive(true)`를 호출하여 `status.lastError`에 `"Runner is unresponsive to heartbeat"` 표기 및 `onResponsivenessChange` 콜백으로 UI에 성능 저하(degraded) 상태 즉시 노출.
   - pong 재수신 시 자동으로 `setUnresponsive(false)` 복구.
   - 리소스 누수 방지: 모든 interval/timeout 타이머에 `.unref?.()` 호출, `stop()`, `onClosed()`, `connect()` 실패, `reject` 처리 시 `stopHeartbeat()`로 모든 타이머 즉시 해제.
-  - `apps/server/test/runner-heartbeat.test.ts` 전수 통과 (4 passed in 2.42s).
+  - `apps/server/test/runner-heartbeat.test.ts` 전수 통과 (4 passed in 1.53s).
 - **M4/M5 후속 점검 체크리스트**:
   - [ ] `apps/runner/src/connection.ts` 및 `journal.ts`에서 이벤트 루프 지연(event-loop lag), 저널 append/replay 시간 및 대기 큐 바이트 계측 추가 검토.
   - [ ] 대용량 스트림 델타 배치 및 deep-link 응답 상한선 적용 검토.

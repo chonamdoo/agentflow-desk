@@ -22,6 +22,7 @@ export interface ConnectOptions {
   onUpdateCommand: (id: string, command: DesktopUpdateCommand) => void;
   onUnexpectedExit: (code: number | null) => void;
   log: (message: string) => void;
+  signal?: AbortSignal;
 }
 
 /**
@@ -44,6 +45,7 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
   const ports = args.port !== null ? [args.port] : [DEFAULT_PORT, 0];
   let lastError: unknown;
   for (const port of ports) {
+    if (opts.signal?.aborted) throw new ServerStartError("Server start cancelled", null);
     const server = new ServerProcess({
       entry: opts.serverEntry,
       home: args.home,
@@ -57,6 +59,10 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
     opts.onServerCreated?.(server);
     try {
       const ready: ServerReady = await server.start();
+      if (opts.signal?.aborted) {
+        await server.stop({ stopRunner: false });
+        throw new ServerStartError("Server start cancelled", null);
+      }
       const started = readToken(args.home);
       if (!started) throw new Error("The server started without an install token");
       return { url: ready.url, token: started, version: ready.version, server };
@@ -64,7 +70,7 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
       lastError = error;
       const inUse = error instanceof ServerStartError && error.code === "EADDRINUSE";
       log(`server: could not start on port ${port}: ${String(error)}`);
-      if (!inUse) break;
+      if (!inUse || opts.signal?.aborted) break;
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));

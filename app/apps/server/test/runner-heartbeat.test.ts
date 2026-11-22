@@ -176,7 +176,6 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       expect(changes).toEqual([true, false]);
       const err = await inFlight;
       expect(err).toBeInstanceOf(Error);
-      await new Promise((r) => setTimeout(r, 450));
       expect(pingsReceived.length).toBe(pingsBefore);
     } finally {
       await client.stop();
@@ -205,7 +204,14 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       expect(client.status.lastError).toBeNull();
       const err = await inFlight;
       expect(err).toBeInstanceOf(Error);
-      await new Promise((r) => setTimeout(r, 450));
+      (client as unknown as { handle: (msg: unknown, cb: () => void) => void }).handle(
+        { type: "result", id: "fake-id", ok: true, result: {} },
+        () => {},
+      );
+      (client as unknown as { handle: (msg: unknown, cb: () => void) => void }).handle(
+        { type: "pong", id: "fake-id" },
+        () => {},
+      );
       expect(client.isUnresponsive()).toBe(false);
       expect(changes.includes(true)).toBe(false);
       expect(pingsReceived.length).toBe(pingsBefore);

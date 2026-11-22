@@ -308,6 +308,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     if (!current || current.token === token || closing) return;
     log(`runner pid ${current.pid} took over this home; shutting down`);
     superseded = true;
+    journal.cancelScheduled();
     stopped = true;
     finish();
   }, opts.lockCheckMs ?? LOCK_CHECK_MS);
@@ -353,6 +354,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       stopped = true;
       try {
         if (!superseded) journal.close();
+        else journal.cancelScheduled();
       } catch (error) {
         log(`journal: ${String(error)}`);
       }

@@ -122,6 +122,25 @@ describe("isLockOwner (#588)", () => {
         "/tmp/runner-test/home",
       ),
     ).toBe(false);
+    expect(
+      isLockOwner(
+        row({
+          commandLine:
+            'node "C:\\Program Files\\CodeDen\\runner.js" --home "C:\\Users\\Me Too\\.codeden"',
+        }),
+        lock,
+        "C:\\Users\\Me Too\\.codeden",
+      ),
+    ).toBe(true);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: 'node server.js --config="runner.js" --home /home/me/.codeden',
+        }),
+        lock,
+        "/home/me/.codeden",
+      ),
+    ).toBe(false);
     expect(isLockOwner(row({ commandLine: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ startedAt: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ pid: 43 }), lock, "/home/me/.codeden")).toBe(false);

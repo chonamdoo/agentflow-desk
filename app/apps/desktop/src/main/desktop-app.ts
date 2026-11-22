@@ -56,6 +56,7 @@ export class DesktopApp {
   private monitor: ActivityMonitor | undefined;
   private conn: Connection | undefined;
   private startingServer: ServerProcess | null = null;
+  private connectAbort: AbortController | null = null;
   private status: ServerStatus = { connected: false, activity: null, settings: null };
   private pendingPath: string | null = null;
   private loaded = false;
@@ -138,9 +139,11 @@ export class DesktopApp {
   /** Connect to (or start) the server and load the UI. */
   private async open(): Promise<void> {
     try {
+      this.connectAbort = new AbortController();
       this.conn = await connect({
         args: this.args,
         serverEntry: join(this.dist, "server.js"),
+        signal: this.connectAbort.signal,
         onServerCreated: (server) => {
           this.startingServer = server;
         },
@@ -160,6 +163,7 @@ export class DesktopApp {
       return;
     } finally {
       this.startingServer = null;
+      this.connectAbort = null;
     }
     this.conn.server?.send({ type: "update.state", state: this.updates.state });
     this.browser.connect(this.conn);
@@ -237,6 +241,7 @@ export class DesktopApp {
           await this.updates.installOnQuit();
           return;
         }
+        this.connectAbort?.abort();
         const toStop = [this.conn?.server, this.startingServer].filter((s): s is ServerProcess =>
           Boolean(s),
         );

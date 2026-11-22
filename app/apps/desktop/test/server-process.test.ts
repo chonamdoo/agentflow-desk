@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { connect } from "../src/main/connection";
 import { rotateLog, ServerProcess } from "../src/main/server-process";
 import { serverLog } from "../src/server/log";
 
@@ -126,6 +127,23 @@ describe("ServerProcess.stop", () => {
     await server.stop({ stopRunner: false });
     await expect(startPromise).rejects.toThrow("Server start cancelled");
     expect(server.pid).toBeUndefined();
+  });
+
+  it("aborts connect when signal is aborted before retry", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-connect-abort-"));
+    dirs.push(home);
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      connect({
+        args: { home, port: 4317, hidden: false, fake: true, deepLink: null },
+        serverEntry: STUCK,
+        signal: controller.signal,
+        onUpdateCommand: () => {},
+        onUnexpectedExit: () => {},
+        log: () => {},
+      }),
+    ).rejects.toThrow("Server start cancelled");
   });
 });
 

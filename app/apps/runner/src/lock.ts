@@ -35,16 +35,56 @@ export async function probeRunner(lock: RunnerLock, timeoutMs = 3_000): Promise<
 
 const START_SLACK_MS = 2_000;
 
+function parseTokens(line: string): string[] {
+  const tokens: string[] = [];
+  const re = /(?:[^\s"']+|"[^"]*"|'[^']*')+/g;
+  let match = re.exec(line);
+  while (match !== null) {
+    let t = match[0];
+    if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+      t = t.slice(1, -1);
+    }
+    tokens.push(t);
+    match = re.exec(line);
+  }
+  return tokens;
+}
+
 function passesHome(line: string, home: string): boolean {
   if (!home) return false;
-  const homeArgMatch = /(?:^|\s)--home(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(line);
-  if (!homeArgMatch) return false;
-  const passedHome = homeArgMatch[1] ?? homeArgMatch[2] ?? homeArgMatch[3];
-  if (passedHome !== home) return false;
-  const leader = line.slice(0, homeArgMatch.index);
-  return /(?:^|[/\s"'])(?:codeden-runner|runner(?:\.(?:[cm]?[jt]s|exe))?|main\.[jt]s|codeden\s+runner)(?:[\s"']|$)/i.test(
-    leader,
-  );
+  const tokens = parseTokens(line);
+  let homeIdx = -1;
+  let passedHome: string | undefined;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (!t) continue;
+    if (t === "--home" && i + 1 < tokens.length) {
+      homeIdx = i;
+      passedHome = tokens[i + 1];
+      break;
+    }
+    if (t.startsWith("--home=")) {
+      homeIdx = i;
+      passedHome = t.slice("--home=".length).replace(/^["']|["']$/g, "");
+      break;
+    }
+  }
+  if (homeIdx === -1 || passedHome !== home) return false;
+  const leaderTokens = tokens.slice(0, homeIdx);
+  for (let i = 0; i < leaderTokens.length; i++) {
+    const token = leaderTokens[i];
+    if (!token) continue;
+    if (token === "codeden" && leaderTokens[i + 1] === "runner") return true;
+    if (token.startsWith("-")) continue;
+    const basename = token.split(/[\\/]/).pop();
+    if (
+      basename &&
+      /^(?:codeden-runner|runner(?:\.(?:[cm]?[jt]s|exe))?|main\.[jt]s)$/i.test(basename)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isLockOwner(row: ProcessRow | undefined, lock: RunnerLock, home: string): boolean {

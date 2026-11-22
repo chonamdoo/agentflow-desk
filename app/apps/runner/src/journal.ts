@@ -133,6 +133,13 @@ export class Journal {
     this.persist(true);
   }
 
+  cancelScheduled(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+  }
+
   private advanceHead(ackedSeq: number): void {
     for (;;) {
       const entry = this.entries[this.head];
