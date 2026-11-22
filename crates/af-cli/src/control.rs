@@ -409,7 +409,8 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     )));
                 };
                 p.request_id = canon_req;
-                if !matches!(p.cause.as_str(), "user" | "hold") && !p.cause.starts_with("refused:") {
+                if !matches!(p.cause.as_str(), "user" | "hold") && !p.cause.starts_with("refused:")
+                {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid cancellation cause {:?}",
                         p.cause
@@ -429,7 +430,9 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                         "line {lineno}: invalid host.claimed origin/host"
                     )));
                 }
-                state.host_claims_by_origin.insert(p.origin.clone(), p.host.clone());
+                state
+                    .host_claims_by_origin
+                    .insert(p.origin.clone(), p.host.clone());
                 ControlPayload::HostClaimed(p)
             }
             "pr.opened" => {

@@ -951,24 +951,34 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
 
 pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
     let env = af_install::state_root::Env::from_process();
-    let sr = af_install::state_root::state_root(&env)
-        .map_err(|e| (format!("state root: {e}"), 78))?;
+    let sr =
+        af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = crate::registry::active_projects(&sr)?;
 
     let mut projects_json = Vec::new();
     for proj in projects.values() {
-        if let Ok(common) = af_git::common_dir(&proj.path) {
-            let leader = af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
-            if let Ok(inner_board) = build_board_for_repo(&common, &leader, None) {
+        match af_git::common_dir(&proj.path) {
+            Ok(common) => {
+                let leader =
+                    af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+                if let Ok(inner_board) = build_board_for_repo(&common, &leader, None) {
+                    projects_json.push(json!({
+                        "id": proj.id,
+                        "path": proj.path.display().to_string(),
+                        "kit": {
+                            "version": crate::VERSION,
+                            "capabilities": ["afdesk/1"],
+                            "differs_from_machine": false,
+                        },
+                        "board": inner_board,
+                    }));
+                }
+            }
+            Err(e) => {
                 projects_json.push(json!({
                     "id": proj.id,
                     "path": proj.path.display().to_string(),
-                    "kit": {
-                        "version": crate::VERSION,
-                        "capabilities": ["afdesk/1"],
-                        "differs_from_machine": false,
-                    },
-                    "board": inner_board,
+                    "error": format!("cannot read git common dir: {e}"),
                 }));
             }
         }
@@ -1110,35 +1120,25 @@ pub fn build_board_for_repo(
             continue;
         };
         let has_genesis = probe_genesis_ro(common, &req.run) != GenesisProbe::Absent;
+        if has_genesis {
+            continue;
+        }
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = if has_genesis {
-            Vec::new()
-        } else {
-            control::pending_for_request(common, req, cancelled, true)
-        };
+        let pending = control::pending_for_request(common, req, cancelled, true);
         let mut recovery = Vec::new();
         if !pending.is_empty() && guard_ok {
             recovery.push("guard");
         }
-        let state = if has_genesis {
-            run_card_states.get(&req.run).copied().unwrap_or("IDLE")
-        } else {
-            card_state(&CardStateInput {
-                req_tombstoned: cancelled,
-                has_genesis: false,
-                ..CardStateInput::default()
-            })
-        };
-        let refusal = ctl_state.cancelled_by_id.get(req_id).and_then(|c| {
-            c.cause.strip_prefix("refused:").map(|s| s.to_owned())
+        let state = card_state(&CardStateInput {
+            req_tombstoned: cancelled,
+            has_genesis: false,
+            ..CardStateInput::default()
         });
-        let req_state = if cancelled {
-            "cancelled"
-        } else if has_genesis {
-            "started"
-        } else {
-            "queued"
-        };
+        let refusal = ctl_state
+            .cancelled_by_id
+            .get(req_id)
+            .and_then(|c| c.cause.strip_prefix("refused:").map(|s| s.to_owned()));
+        let req_state = if cancelled { "cancelled" } else { "queued" };
         requests_json.push(json!({
             "request_id": req.request_id,
             "origin": req.origin,
@@ -1174,7 +1174,11 @@ pub fn build_board_for_repo(
                 ..CardStateInput::default()
             })
         };
-        let host = ctl_state.host_claims_by_origin.get(&req.origin).cloned().or_else(|| req.host.clone());
+        let host = ctl_state
+            .host_claims_by_origin
+            .get(&req.origin)
+            .cloned()
+            .or_else(|| req.host.clone());
         cards_by_origin.insert(
             req.origin.clone(),
             json!({
@@ -1193,14 +1197,16 @@ pub fn build_board_for_repo(
 
     let repo_id = crate::registry::project_id(common).unwrap_or_default();
     let abs_repo = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
-    let pj = crate::registry::read_project_json(common);
+    let pj = crate::registry::read_project_json(common).ok().flatten();
     let is_registered = pj.is_some();
-    let remembered_sr = pj.map(|p| p.state_root.display().to_string()).unwrap_or_else(|| {
-        let env = af_install::state_root::Env::from_process();
-        af_install::state_root::state_root(&env)
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
-    });
+    let remembered_sr = pj
+        .map(|p| p.state_root.display().to_string())
+        .unwrap_or_else(|| {
+            let env = af_install::state_root::Env::from_process();
+            af_install::state_root::state_root(&env)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        });
     let proj_val = json!({
         "id": repo_id,
         "path": abs_repo.display().to_string(),

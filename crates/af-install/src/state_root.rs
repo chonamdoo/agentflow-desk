@@ -9,6 +9,12 @@ use std::path::{Path, PathBuf};
 pub const HOME_UNDETERMINED: &str = "home directory could not be determined";
 pub const STATE_ROOT_RELATIVE: &str = "AGENT_FLOW_STATE_ROOT must be an absolute path";
 
+static PINNED_STATE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn pin_process_state_root(path: PathBuf) {
+    let _ = PINNED_STATE_ROOT.set(path);
+}
+
 /// The environment inputs of the judgement (read once by the caller).
 #[derive(Clone, Debug, Default)]
 pub struct Env {
@@ -22,10 +28,11 @@ pub struct Env {
 impl Env {
     pub fn from_process() -> Env {
         let var = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+        let pinned = PINNED_STATE_ROOT.get().map(|p| p.display().to_string());
         Env {
             home: var("HOME"),
             xdg_state_home: var("XDG_STATE_HOME"),
-            state_root: var("AGENT_FLOW_STATE_ROOT"),
+            state_root: pinned.or_else(|| var("AGENT_FLOW_STATE_ROOT")),
             path: var("PATH"),
         }
     }
@@ -86,7 +93,10 @@ pub fn state_root_and_source_with(
     {
         return Ok((Path::new(value).join("agent-flow"), "xdg"));
     }
-    Ok((home_with(env, passwd)?.join(".local/state/agent-flow"), "home"))
+    Ok((
+        home_with(env, passwd)?.join(".local/state/agent-flow"),
+        "home",
+    ))
 }
 
 pub fn state_root(env: &Env) -> Result<PathBuf, String> {

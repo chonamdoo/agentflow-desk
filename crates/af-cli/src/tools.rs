@@ -168,6 +168,27 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn login_shell_path_env() -> Option<String> {
+    if let Ok(val) = std::env::var("AF_TEST_LOGIN_SHELL_PATH") {
+        return Some(val);
+    }
+    let shell = af_sandbox::current_user_login_shell()?;
+    let mut cmd = Command::new(shell);
+    cmd.args(["-lc", "printf %s \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = cmd.output().ok()?;
+    if output.status.success() {
+        let text = String::from_utf8(output.stdout).ok()?;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 fn find_in_login_shell(name: &str) -> Option<PathBuf> {
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
@@ -475,7 +496,8 @@ fn run_resolve(opts: &ResolveOpts) -> Outcome {
         None => Value::Null,
     };
 
-    let path_env = std::env::var("PATH").unwrap_or_default();
+    let path_env =
+        login_shell_path_env().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
     let doc = json!({
         "schema": TOOLS_LOCK_SCHEMA,
         "af": af_val,

@@ -12,8 +12,9 @@
 //! (#295).
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use af_core::ledger::Record;
 use af_core::record::Payload;
@@ -982,26 +983,48 @@ fn source_checks(layout: &Layout, record: &KitRecord, refresh: bool, out: &mut V
 
 pub fn doctor_all() -> Outcome {
     let env = af_install::state_root::Env::from_process();
-    let sr = af_install::state_root::state_root(&env)
+    let (sr, source) = af_install::state_root::state_root_and_source(&env)
         .map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = crate::registry::active_projects(&sr)?;
 
     let mut projects_json = Vec::new();
     for proj in projects.values() {
         let mut pending = Vec::new();
-        if let Ok(common) = af_git::common_dir(&proj.path) {
-            let leader = af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
-            let items = crate::board::pending_run_cleanups_ro(&leader, &common);
-            for item in items {
-                if let Some(run) = item.get("run").and_then(Value::as_str) {
-                    pending.push(run.to_owned());
+        let (pinned_str, mismatch) = match af_git::common_dir(&proj.path) {
+            Ok(common) => {
+                let leader =
+                    af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+                let items = crate::board::pending_run_cleanups_ro(&leader, &common);
+                for item in items {
+                    if let Some(run) = item.get("run").and_then(Value::as_str) {
+                        pending.push(run.to_owned());
+                    }
+                }
+                let pj = crate::registry::read_project_json(&common).ok().flatten();
+                if let Some(ref p) = pj {
+                    let active_canon = fs::canonicalize(&sr).unwrap_or(sr.clone());
+                    let pinned_canon =
+                        fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
+                    (
+                        Some(p.state_root.display().to_string()),
+                        active_canon != pinned_canon,
+                    )
+                } else {
+                    (None, false)
                 }
             }
-        }
+            Err(_) => (None, false),
+        };
         projects_json.push(json!({
             "id": proj.id,
             "path": proj.path.display().to_string(),
             "pending_cleanup": pending,
+            "state_root": {
+                "resolved": sr.display().to_string(),
+                "source": source,
+                "pinned": pinned_str,
+                "mismatch": mismatch,
+            }
         }));
     }
     let body = json!({
@@ -1179,6 +1202,32 @@ fn attach_scope_fields(
         "grade_c_d",
         "managed_task",
     ]);
+    let env = af_install::state_root::Env::from_process();
+    let (active_sr, source) = af_install::state_root::state_root_and_source(&env)
+        .unwrap_or_else(|_| (PathBuf::new(), "unknown"));
+    let pj = crate::registry::read_project_json(common).ok().flatten();
+    let (is_registered, pinned_sr, mismatch) = if let Some(ref p) = pj {
+        let active_canon = fs::canonicalize(&active_sr).unwrap_or(active_sr.clone());
+        let pinned_canon = fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
+        (
+            true,
+            Some(p.state_root.display().to_string()),
+            active_canon != pinned_canon,
+        )
+    } else {
+        (false, None, false)
+    };
+    let proj_id = crate::registry::project_id(common).unwrap_or_default();
+    let state_root_json = json!({
+        "resolved": active_sr.display().to_string(),
+        "source": source,
+        "pinned": pinned_sr,
+        "mismatch": mismatch,
+    });
+    let project_json = json!({
+        "id": proj_id,
+        "registered": is_registered,
+    });
     if let Some(doc) = body
         .as_object_mut()
         .and_then(|obj| obj.get_mut("doctor"))
@@ -1189,6 +1238,8 @@ fn attach_scope_fields(
         doc.insert("self".to_owned(), self_info);
         doc.insert("limits".to_owned(), limits);
         doc.insert("pending_cleanup".to_owned(), pending);
+        doc.insert("state_root".to_owned(), state_root_json);
+        doc.insert("project".to_owned(), project_json);
     }
 }
 

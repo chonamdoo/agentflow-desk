@@ -4752,6 +4752,9 @@ pub fn run_cmd(args: &[String]) -> Outcome {
     }
 
     if opts.all {
+        if let Ok(w) = lifecycle::here() {
+            caller_is_in_scope_fail_closed(&w.common, None)?;
+        }
         let mut all_done: Vec<String> = Vec::new();
         let mut all_pending: Vec<Value> = Vec::new();
         let mut unconverged_runs: Vec<String> = Vec::new();
@@ -4762,15 +4765,40 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         let projects = crate::registry::active_projects(&sr)?;
 
         for proj in projects.values() {
-            if let Ok(common) = af_git::common_dir(&proj.path) {
-                let leader = af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
-                reconcile_repo_internal(&leader, &common, &opts, dl, &mut all_done, &mut all_pending, &mut unconverged_runs);
+            match af_git::common_dir(&proj.path) {
+                Ok(common) => {
+                    let leader =
+                        af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+                    reconcile_repo_internal(
+                        &leader,
+                        &common,
+                        &opts,
+                        dl,
+                        &mut all_done,
+                        &mut all_pending,
+                        &mut unconverged_runs,
+                    );
+                }
+                Err(e) => {
+                    all_pending.push(json!({
+                        "project": proj.id,
+                        "error": format!("cannot read git common dir: {e}"),
+                    }));
+                }
             }
         }
         if projects.is_empty()
             && let Ok(w) = lifecycle::here()
         {
-            reconcile_repo_internal(&w.leader, &w.common, &opts, dl, &mut all_done, &mut all_pending, &mut unconverged_runs);
+            reconcile_repo_internal(
+                &w.leader,
+                &w.common,
+                &opts,
+                dl,
+                &mut all_done,
+                &mut all_pending,
+                &mut unconverged_runs,
+            );
         }
 
         let converged = all_pending.is_empty();

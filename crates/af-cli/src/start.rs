@@ -81,6 +81,7 @@ pub struct Options {
     title: Option<String>,
     provider: Option<String>,
     host: Option<String>,
+    start_args: Vec<String>,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -4601,7 +4602,7 @@ fn seam_fault(point: &str) -> R<()> {
 /// Step 0 (CONTRACTS.md §3.4): validate ALL text, request, route, model, spec, and policy
 /// arguments BEFORE sweep and BEFORE touching `control.jsonl` (#83 #10, #85 #3, Design Change #62).
 fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
-    if let Err((msg, code)) = crate::registry::check_state_root_pin(&ctx.common, "start") {
+    if let Err((msg, code)) = crate::registry::check_state_root_pin(&ctx.common, "start", &[]) {
         return Err(Refusal {
             rc: code,
             code: "state_root_mismatch",
@@ -4609,7 +4610,6 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             extra: Map::new(),
         });
     }
-    let _ = crate::registry::auto_register(&ctx.common);
     if let Some(req_id) = opts.request_id.take() {
         let Some(canon) = crate::control::canonicalize_uuid(&req_id) else {
             return Err(refuse(
@@ -4680,79 +4680,77 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             }
         }
         let decls = declarations(ctx).map_err(decl_refusal)?;
-        if opts.request_id.is_none() {
-            let route = match (&opts.route, &opts.flow, &opts.reason) {
-                (Some(path), _, _) => Some(read_route(ctx, path)?),
-                (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
-                _ => None,
-            };
-            if let Some(route) = &route {
-                if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
-                    && af_core::secret::secret_shaped(reason_str).is_some()
-                {
-                    return Err(refuse(
-                        "secret_shaped",
-                        "route.recorded.payload.reason is secret-shaped — nothing was recorded",
-                    ));
-                }
-                if opts.composition.is_none() {
-                    return Err(route_refusal(crate::routing::without_composition(route)));
-                }
-            }
-            let comp = composition(opts, &decls)?;
-            if route.is_none()
-                && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
+        let route = match (&opts.route, &opts.flow, &opts.reason) {
+            (Some(path), _, _) => Some(read_route(ctx, path)?),
+            (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
+            _ => None,
+        };
+        if let Some(route) = &route {
+            if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
+                && af_core::secret::secret_shaped(reason_str).is_some()
             {
-                let resolved = format!("{}@{}", comp.id, comp.version);
-                let pinned = crate::routing::pin_label(pin);
-                if pinned != resolved {
-                    let hint = if pin.get("id").is_some() {
-                        format!(" (start without --composition, or with --composition {pinned})")
-                    } else {
-                        " (af start does not run a path-pinned team graph yet: change or remove `composition` in                      .agent-flow/team.yaml to start a kit graph)"
-                            .to_owned()
-                    };
-                    let mut r = refuse(
-                        "composition_conflicts_team_pin",
-                        format!(
-                            "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins;                          --composition asked for {resolved}{hint} — nothing was written"
-                        ),
-                    );
-                    let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-                    r.extra
-                        .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
-                    return Err(r);
-                }
-            }
-            if opt_in(&comp.id, comp.version) && !opts.managed {
                 return Err(refuse(
-                    "managed_required",
-                    format!(
-                        "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
-                        comp.id, comp.version
-                    ),
+                    "secret_shaped",
+                    "route.recorded.payload.reason is secret-shaped — nothing was recorded",
                 ));
             }
-            if let Some(route) = &route {
-                let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
-                let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-                crate::routing::bind(
-                    route,
-                    opts.composition.as_deref(),
-                    &format!("{}@{}", comp.id, comp.version),
-                    team_pin,
-                    &ids,
-                )
-                .map_err(|r| {
-                    let mut refusal = route_refusal(r);
-                    pin_guidance(&mut refusal, opts);
-                    refusal
-                })?;
-                crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
-                    .map_err(route_refusal)?;
+            if opts.composition.is_none() {
+                return Err(route_refusal(crate::routing::without_composition(route)));
             }
-            let _ = providers(opts)?;
         }
+        let comp = composition(opts, &decls)?;
+        if route.is_none()
+            && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
+        {
+            let resolved = format!("{}@{}", comp.id, comp.version);
+            let pinned = crate::routing::pin_label(pin);
+            if pinned != resolved {
+                let hint = if pin.get("id").is_some() {
+                    format!(" (start without --composition, or with --composition {pinned})")
+                } else {
+                    " (af start does not run a path-pinned team graph yet: change or remove `composition` in                      .agent-flow/team.yaml to start a kit graph)"
+                        .to_owned()
+                };
+                let mut r = refuse(
+                    "composition_conflicts_team_pin",
+                    format!(
+                        "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins;                          --composition asked for {resolved}{hint} — nothing was written"
+                    ),
+                );
+                let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+                r.extra
+                    .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
+                return Err(r);
+            }
+        }
+        if opt_in(&comp.id, comp.version) && !opts.managed {
+            return Err(refuse(
+                "managed_required",
+                format!(
+                    "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
+                    comp.id, comp.version
+                ),
+            ));
+        }
+        if let Some(route) = &route {
+            let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
+            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+            crate::routing::bind(
+                route,
+                opts.composition.as_deref(),
+                &format!("{}@{}", comp.id, comp.version),
+                team_pin,
+                &ids,
+            )
+            .map_err(|r| {
+                let mut refusal = route_refusal(r);
+                pin_guidance(&mut refusal, opts);
+                refusal
+            })?;
+            crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
+                .map_err(route_refusal)?;
+        }
+        let _ = providers(opts)?;
         if let Some(spec_arg) = &opts.spec {
             let path = ctx.cwd.join(spec_arg);
             let bytes = fs::read(&path)
@@ -4811,6 +4809,9 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
         let _ = pin_controller_budget(opts, &mut limits)?;
     }
+    if let Err(e) = crate::registry::auto_register(&ctx.common) {
+        eprintln!("af: warning: cannot record project registration in global control ledger: {e}");
+    }
     Ok(())
 }
 
@@ -4823,12 +4824,7 @@ enum PreparedRequest {
 }
 
 /// Steps 1-5 and 5a (CONTRACTS.md §3.4, §4.6).
-fn prepare_request(
-    opts: &mut Options,
-    ctx: &Ctx,
-    caller_in_scope: bool,
-    start_args: &[String],
-) -> R<PreparedRequest> {
+fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<PreparedRequest> {
     let state = state_root()?;
     if let Some(why) = unsafe_dir(&state) {
         return Err(refuse("state_root", why));
@@ -4989,8 +4985,8 @@ fn prepare_request(
             if let Some(host) = &opts.host {
                 payload["host"] = json!(host);
             }
-            if !start_args.is_empty() {
-                payload["start_args"] = json!(start_args);
+            if !opts.start_args.is_empty() {
+                payload["start_args"] = json!(opts.start_args);
             }
             if let Some(sr) = &template_scope_root {
                 payload["scope_root"] = json!(sr);
@@ -5530,27 +5526,44 @@ fn write_journaled(
     Ok(WriteOutcome::Committed(setup, genesis))
 }
 
-pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
-    let mut start_args = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--request-id" || a == "--origin" || a == "--host" {
-            i += 2;
-            continue;
+pub(crate) fn tombstone_refused_request(
+    common: &Path,
+    principal_kind: &str,
+    req_id: &str,
+    code: &str,
+) {
+    let lock_res = crate::control::TimedLock::acquire(
+        &crate::control::control_lock_path(common),
+        "start-refusal-tombstone",
+        std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+        crate::control::HolderKillPolicy::AfterOwnerAge,
+    );
+    if let Ok(ctl_lock) = lock_res {
+        if let Ok(Some(ctl)) = crate::control::read(common) {
+            let is_queued = ctl.requests_by_id.contains_key(req_id)
+                && !ctl.cancelled_by_id.contains_key(req_id)
+                && ctl
+                    .requests_by_id
+                    .get(req_id)
+                    .map(|r| !crate::control::ledger_exists(common, &r.run))
+                    .unwrap_or(false);
+            if is_queued {
+                let _ = crate::control::append_under_lock(
+                    common,
+                    &ctl_lock,
+                    "start.cancelled",
+                    json!({
+                        "request_id": req_id,
+                        "cause": format!("refused:{code}"),
+                        "by": principal_kind,
+                    }),
+                );
+            }
         }
-        if a.starts_with("--request-id=") || a.starts_with("--origin=") || a.starts_with("--host=") {
-            i += 1;
-            continue;
-        }
-        start_args.push(a.clone());
-        i += 1;
     }
-    let total_bytes: usize = start_args.iter().map(|s| s.len()).sum();
-    if total_bytes > 65536 {
-        return Err(("start_args: arguments exceed 64 KiB cap".to_string(), 2));
-    }
+}
 
+pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let has_k7_flag = args.iter().any(|a| {
         a == "--request-id"
             || a.starts_with("--request-id=")
@@ -5564,6 +5577,26 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             (format!("start: {e}\n{USAGE}"), 2)
         }
     })?;
+    let mut start_args: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--request-id" || arg == "--origin" || arg == "--host" {
+            let _ = it.next();
+            continue;
+        }
+        if arg.starts_with("--request-id=")
+            || arg.starts_with("--origin=")
+            || arg.starts_with("--host=")
+        {
+            continue;
+        }
+        start_args.push(arg.clone());
+    }
+    let start_args_len: usize = start_args.iter().map(|s| s.len() + 1).sum();
+    if start_args_len > 64 * 1024 {
+        return Err(("start: start_args exceeds 64 KiB cap".to_owned(), 2));
+    }
+    opts.start_args = start_args;
     let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
     let outcome = (|| -> R<(String, u8)> {
         let ctx = context(&opts)?;
@@ -5579,6 +5612,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 message: format!("scope check failed: {e}"),
                 extra: Map::new(),
             })?;
+        // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
         crate::reconcile::sweep_repo_until_with_request(
             &ctx.leader,
             &ctx.common,
@@ -5586,37 +5620,37 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             opts.request_id.as_deref(),
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
-        let (pre_run, scope_root) = match prepare_request(&mut opts, &ctx, caller_in_scope, &start_args)? {
+        // Steps 1-5 & 5a: request registration, origin conflict check, start scope.
+        let (pre_run, scope_root) = match prepare_request(&mut opts, &ctx, caller_in_scope)? {
             PreparedRequest::AlreadyCommitted(run_id) => {
                 return existing_run_report(&ctx, &run_id);
             }
             PreparedRequest::Proceed { run_id, scope_root } => (run_id, scope_root),
         };
-        let post_step5 = (|| -> R<(String, u8)> {
-            let create_policy = if caller_in_scope {
-                crate::control::HolderKillPolicy::Never
-            } else {
-                crate::control::HolderKillPolicy::AfterOwnerAge
-            };
-            let acquire_create_lock = || {
-                crate::control::TimedLock::acquire(
-                    &journal::lock_path(&ctx.common),
-                    "start",
-                    std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
-                    create_policy,
-                )
-                .map_err(|e| match e {
-                    crate::control::LockError::Busy(m) => Refusal {
-                        rc: 3,
-                        code: "busy",
-                        message: m,
-                        extra: Map::new(),
-                    },
-                    crate::control::LockError::Io(ioe) => {
-                        fail("io", format!("worktree-create.lock: {ioe}"))
-                    }
-                })
-            };
+        let create_policy = if caller_in_scope {
+            crate::control::HolderKillPolicy::Never
+        } else {
+            crate::control::HolderKillPolicy::AfterOwnerAge
+        };
+        let acquire_create_lock = || {
+            crate::control::TimedLock::acquire(
+                &journal::lock_path(&ctx.common),
+                "start",
+                std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+                create_policy,
+            )
+            .map_err(|e| match e {
+                crate::control::LockError::Busy(m) => Refusal {
+                    rc: 3,
+                    code: "busy",
+                    message: m,
+                    extra: Map::new(),
+                },
+                crate::control::LockError::Io(ioe) => {
+                    fail("io", format!("worktree-create.lock: {ioe}"))
+                }
+            })
+        };
 
         // Pre-plan fast check for retried requests: avoid planning if already committed/cancelled,
         // and clean any leftover journal from a dead starter before planning. Do NOT hold
@@ -5746,14 +5780,29 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
 
         // Plan outside `worktree-create.lock` (avoids self-deadlock with `repoid::resolve`
         // and minimizes lock hold duration, #85 #13).
-        let plan = plan(&opts, &ctx, pre_run.clone(), scope_root)?;
+        let plan = match plan(&opts, &ctx, pre_run.clone(), scope_root) {
+            Ok(p) => p,
+            Err(refusal) => {
+                if let Some(ref req_id) = opts.request_id
+                    && pre_run.is_some()
+                    && refusal.rc == 2
+                    && refusal.code != "at_capacity"
+                    && refusal.code != "on_hold"
+                    && refusal.code != "busy"
+                {
+                    tombstone_refused_request(
+                        &ctx.common,
+                        ctx.principal.kind(),
+                        req_id,
+                        refusal.code,
+                    );
+                }
+                return Err(refusal);
+            }
+        };
 
-        // Step 6: acquire worktree-create.lock (60s + .owner + >60s holder kill per §6.5(c)),
-        // re-check tombstone/genesis, roll back any dead starter's journal, then write.
         let create_lock = acquire_create_lock()?;
         if let Some(ref req_id) = opts.request_id {
-            // S5 (#125 B1): hold `control.lock` under `worktree-create.lock` across tombstone check
-            // and any Step-6 `rollback_request()` so cancellation cannot interleave!
             let s6_ctl_lock = crate::control::TimedLock::acquire(
                 &crate::control::control_lock_path(&ctx.common),
                 "start-step6-check",
@@ -5851,7 +5900,27 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             }
             drop(s6_ctl_lock);
         }
-        let write_outcome = write_with_lock(&ctx, &plan, &create_lock, caller_in_scope)?;
+        let write_outcome = match write_with_lock(&ctx, &plan, &create_lock, caller_in_scope) {
+            Ok(w) => w,
+            Err(refusal) => {
+                drop(create_lock);
+                if let Some(ref req_id) = opts.request_id
+                    && pre_run.is_some()
+                    && refusal.rc == 2
+                    && refusal.code != "at_capacity"
+                    && refusal.code != "on_hold"
+                    && refusal.code != "busy"
+                {
+                    tombstone_refused_request(
+                        &ctx.common,
+                        ctx.principal.kind(),
+                        req_id,
+                        refusal.code,
+                    );
+                }
+                return Err(refusal);
+            }
+        };
         drop(create_lock);
         let (setup, genesis) = match write_outcome {
             WriteOutcome::AlreadyCommitted(run_id) => {
@@ -5879,34 +5948,6 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
         let mut out = crate::line(&report);
         out.push_str(&project::v1_lines(&status));
         Ok((out, crate::exit_code(&decision)))
-    })();
-    let res = post_step5;
-    if let Err(ref refusal) = res
-        && let Some(ref req_id) = opts.request_id
-        && pre_run.is_some()
-        && refusal.rc == 2
-        && refusal.code != "at_capacity"
-        && refusal.code != "on_hold"
-        && refusal.code != "busy"
-        && let Ok(ctl_lock) = crate::control::TimedLock::acquire(
-            &crate::control::control_lock_path(&ctx.common),
-            "start-refusal-tombstone",
-            std::time::Duration::from_secs(5),
-            crate::control::HolderKillPolicy::Never,
-        )
-    {
-        let _ = crate::control::append_under_lock(
-            &ctx.common,
-            &ctl_lock,
-            "start.cancelled",
-            json!({
-                "request_id": req_id,
-                "cause": format!("refused:{}", refusal.code),
-                "by": ctx.principal.kind(),
-            }),
-        );
-    }
-    res
     })();
     match outcome {
         Ok(out) => Ok(out),

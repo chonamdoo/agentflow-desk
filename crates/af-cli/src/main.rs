@@ -944,9 +944,7 @@ fn run(command: &Command) -> Outcome {
         Command::Gc(apply) => gc(*apply),
         Command::Doctor(refresh) => doctor::run(*refresh),
         Command::DoctorAll => doctor::doctor_all(),
-        Command::ProjectAdd { path, rebind } => {
-            registry::project_add(path.as_deref(), *rebind)
-        }
+        Command::ProjectAdd { path, rebind } => registry::project_add(path.as_deref(), *rebind),
         Command::ProjectRemove(target) => registry::project_remove(target),
         Command::ProjectList => registry::project_list(),
         Command::StateRoot => {
@@ -987,9 +985,61 @@ fn write_all(stdout: &str, stderr: &str, code: u8) -> ExitCode {
     }
 }
 
+pub(crate) fn flag_takes_val(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--title"
+            | "--reason"
+            | "--origin"
+            | "--request-id"
+            | "--request"
+            | "--run"
+            | "--host"
+            | "--provider"
+            | "--budget"
+            | "--task"
+            | "--worktree"
+            | "--expect"
+            | "--role"
+            | "--grade"
+            | "--root"
+            | "--timeout"
+            | "--max-events"
+            | "--max-live-runs"
+            | "--approve"
+            | "--decision"
+            | "--choice"
+            | "--cause"
+            | "--flow"
+            | "--composition"
+            | "--profile"
+            | "--spec"
+            | "--route"
+            | "--action"
+            | "--by"
+            | "--port"
+            | "--config"
+            | "--repo"
+            | "--output"
+            | "--format"
+            | "--gen"
+            | "--mode"
+            | "--target"
+            | "--project"
+            | "--exec-arg"
+            | "--author"
+            | "--message"
+            | "--tag"
+            | "--model"
+    )
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
-    let argv0 = raw_args.first().cloned().unwrap_or_else(|| OsString::from("af"));
+    let argv0 = raw_args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| OsString::from("af"));
     let raw_words: Vec<String> = raw_args
         .iter()
         .skip(1)
@@ -1012,20 +1062,35 @@ fn main() -> ExitCode {
         }
         if raw_words[i] == "--project" {
             if i + 1 < raw_words.len() {
-                project_target = Some(raw_words[i + 1].clone());
+                let target = raw_words[i + 1].clone();
+                if target.trim().is_empty() {
+                    return write_all("", "af: empty argument for --project\n", 2);
+                }
+                project_target = Some(target);
                 i += 2;
                 continue;
             } else {
                 return write_all("", "af: missing argument for --project\n", 2);
             }
         } else if let Some(stripped) = raw_words[i].strip_prefix("--project=") {
+            if stripped.trim().is_empty() {
+                return write_all("", "af: empty argument for --project\n", 2);
+            }
             project_target = Some(stripped.to_owned());
             i += 1;
             continue;
         }
-        args.push(raw_words[i].clone());
-        raw.push(raw_args[i + 1].clone());
+        let word = raw_words[i].clone();
+        let raw_item = raw_args[i + 1].clone();
+        args.push(word.clone());
+        raw.push(raw_item);
         i += 1;
+
+        if flag_takes_val(&word) && i < raw_words.len() {
+            args.push(raw_words[i].clone());
+            raw.push(raw_args[i + 1].clone());
+            i += 1;
+        }
     }
 
     if let Some(ref target_str) = project_target {
@@ -1050,9 +1115,14 @@ fn main() -> ExitCode {
         && !is_help_request(&args)
         && let Ok(cwd) = std::env::current_dir()
         && let Ok(common) = af_git::common_dir(&cwd)
-        && let Err((msg, code)) = registry::check_state_root_pin(&common, verb)
     {
-        return write_all("", &format!("af: {msg}\n"), code);
+        match registry::check_state_root_pin(&common, verb, &args) {
+            Ok(Some(pinned)) => {
+                af_install::state_root::pin_process_state_root(pinned);
+            }
+            Ok(None) => {}
+            Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
+        }
     }
     // A managed checkout is mutable worker data, including its private Git.
     // Refuse before self-handled mutations and before either relay shortcut.

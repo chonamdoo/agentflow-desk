@@ -145,6 +145,33 @@ def test_project_remove_refuses_busy(tmp_path: Path):
     )
     assert res_abort.returncode == 0, res_abort.stderr
 
+    harness.run_af_env(["hold", "--mode", "pause"], cwd=repo.path, state_root=state, home=home, binary=af)
+    req_queued = _req_id()
+    res_queued = harness.run_af_env(
+        ["start", "--request-id", req_queued, "--origin", "card:queued", "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_queued.returncode == 2, res_queued.stdout
+
+    res_rm_queued = harness.run_af_env(
+        ["project", "remove", expected_id],
+        cwd=home,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert res_rm_queued.returncode == 2, res_rm_queued.stdout
+    assert "project_busy" in res_rm_queued.stderr
+
+    harness.run_af_env(["abort", "--request", req_queued], cwd=repo.path, state_root=state, home=home, binary=af)
+    harness.run_af_env(["hold", "--clear"], cwd=repo.path, state_root=state, home=home, binary=af)
+
+    control_bytes_before = (repo.common / "agent-flow" / "control.jsonl").read_bytes()
+    run_bytes_before = (repo.common / "agent-flow" / "runs" / r.run_id / "ledger.jsonl").read_bytes()
+
     res_rm2 = harness.run_af_env(
         ["project", "remove", expected_id],
         cwd=home,
@@ -153,6 +180,9 @@ def test_project_remove_refuses_busy(tmp_path: Path):
         binary=af,
     )
     assert res_rm2.returncode == 0, res_rm2.stderr
+    assert not (repo.common / "agent-flow" / "project.json").exists()
+    assert (repo.common / "agent-flow" / "control.jsonl").read_bytes() == control_bytes_before
+    assert (repo.common / "agent-flow" / "runs" / r.run_id / "ledger.jsonl").read_bytes() == run_bytes_before
 
 
 def test_auto_register_on_first_start(tmp_path: Path):
@@ -376,6 +406,19 @@ def test_state_root_pin(tmp_path: Path):
     repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=s1, home=home)
     harness.run_af_env(["project", "add"], cwd=repo.path, state_root=s1, home=home, binary=af)
 
+    req_pin = _req_id()
+    r = harness.start_run(
+        repo,
+        request_id=req_pin,
+        origin="card:pin",
+        composition="core-stage1",
+        binary=af,
+        state_root=s1,
+        home=home,
+        env=_with_outer_disable(),
+    )
+    assert r.run_id is not None
+
     res_start_s2 = harness.run_af_env(
         ["start", "--composition", "core-stage1"],
         cwd=repo.path,
@@ -398,14 +441,28 @@ def test_state_root_pin(tmp_path: Path):
     assert "state_root_mismatch" in res_cont_s2.stderr
 
     res_abort_s2 = harness.run_af_env(
-        ["abort"],
+        ["abort", "--request", req_pin],
+        cwd=repo.path,
+        state_root=s2,
+        home=home,
+        binary=af,
+        env={"AF_TEST_DISABLE": "guard,sup_watch,timer,sweep"},
+    )
+    assert res_abort_s2.returncode == 0, res_abort_s2.stderr
+
+    res_doc_s2 = harness.run_af_env(
+        ["doctor"],
         cwd=repo.path,
         state_root=s2,
         home=home,
         binary=af,
     )
-    assert res_abort_s2.returncode in (0, 2), res_abort_s2.stderr
-    assert "state_root_mismatch" not in res_abort_s2.stderr
+    assert res_doc_s2.returncode == 0, res_doc_s2.stderr
+    doc_data = json.loads(res_doc_s2.stdout)
+    sr_info = doc_data["doctor"]["state_root"]
+    assert sr_info["mismatch"] is True
+    assert sr_info["resolved"] == str(s2.resolve())
+    assert sr_info["pinned"] == str(s1.resolve())
 
     res_status_s2 = harness.run_af_env(
         ["status", "--board"],
@@ -552,11 +609,12 @@ def test_watch_all_emits_for_each_repo(tmp_path: Path):
                 if not line:
                     break
                 lines.append(line.strip())
-            if any(id1 in l for l in lines) and any(id2 in l for l in lines):
+            if any(id1 in l for l in lines) and any(id2 in l for l in lines) and any(id3 in l and "project.added" in l for l in lines):
                 break
 
         assert any(id1 in l for l in lines), f"missing project {id1} in watch lines: {lines}"
         assert any(id2 in l for l in lines), f"missing project {id2} in watch lines: {lines}"
+        assert any(id3 in l and "project.added" in l for l in lines), f"missing project {id3} project.added in watch lines: {lines}"
     finally:
         proc.terminate()
         try:
@@ -725,7 +783,7 @@ def test_path_env_pinned_to_run(tmp_path: Path):
             state_root=state,
             home=home,
             binary=af,
-            env={"PATH": p1},
+            env={"PATH": p1, "AF_TEST_LOGIN_SHELL_PATH": p1},
         )
         assert res_res1.returncode in (0, 2), res_res1.stderr
 
@@ -743,7 +801,7 @@ def test_path_env_pinned_to_run(tmp_path: Path):
             state_root=state,
             home=home,
             binary=af,
-            env={"PATH": p2},
+            env={"PATH": p2, "AF_TEST_LOGIN_SHELL_PATH": p2},
         )
         assert res_res2.returncode in (0, 2), res_res2.stderr
 
@@ -754,4 +812,27 @@ def test_path_env_pinned_to_run(tmp_path: Path):
         run2_scope = repo.common / "agent-flow" / "runs" / r2.run_id / "scope.json"
         assert run2_scope.is_file()
         assert json.loads(run2_scope.read_text(encoding="utf-8"))["path_env"] == p2
-    assert json.loads(run2_scope.read_text(encoding="utf-8"))["path_env"] == p2
+
+        res_exec1 = harness.run_af_env(
+            ["scope", "exec", "--run", r1.run_id, "--role", "worker", "--attempt", "1", "--", "sh", "-c", "printf %s \"$PATH\""],
+            cwd=repo.path,
+            state_root=state,
+            home=home,
+            binary=af,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        assert res_exec1.returncode == 0, res_exec1.stderr
+        expected_p1 = f"{af.resolve().parent}:{p1}"
+        assert res_exec1.stdout == expected_p1, f"worker PATH was {res_exec1.stdout!r}, expected {expected_p1!r}"
+
+        res_exec2 = harness.run_af_env(
+            ["scope", "exec", "--run", r2.run_id, "--role", "worker", "--attempt", "1", "--", "sh", "-c", "printf %s \"$PATH\""],
+            cwd=repo.path,
+            state_root=state,
+            home=home,
+            binary=af,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        assert res_exec2.returncode == 0, res_exec2.stderr
+        expected_p2 = f"{af.resolve().parent}:{p2}"
+        assert res_exec2.stdout == expected_p2, f"worker PATH was {res_exec2.stdout!r}, expected {expected_p2!r}"

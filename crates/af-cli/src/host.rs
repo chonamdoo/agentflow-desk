@@ -135,22 +135,44 @@ pub(crate) fn pricing() -> Result<af_host::usage::Pricing, (String, u8)> {
 
 pub fn resolve_host_id() -> Result<String, (String, u8)> {
     let env = af_install::state_root::Env::from_process();
-    let sr = af_install::state_root::state_root(&env)
-        .map_err(|e| (format!("state root: {e}"), 78))?;
+    let sr =
+        af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     let path = sr.join("host-id");
-    if path.exists()
-        && let Ok(id) = std::fs::read_to_string(&path)
-    {
-        let trimmed = id.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_owned());
+    let _ = std::fs::create_dir_all(&sr);
+
+    for _ in 0..50 {
+        if path.exists() {
+            if let Ok(id) = std::fs::read_to_string(&path) {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed.to_owned());
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+
+        let new_id = crate::start::uuidv7().map_err(|e| (format!("uuid: {e}"), 1))?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(format!("{new_id}\n").as_bytes())
+                    .map_err(|e| (format!("write host-id: {e}"), 1))?;
+                file.sync_all()
+                    .map_err(|e| (format!("sync host-id: {e}"), 1))?;
+                return Ok(new_id);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                continue;
+            }
+            Err(e) => return Err((format!("cannot create host-id: {e}"), 1)),
         }
     }
-    let new_id = crate::start::uuidv7().map_err(|e| (format!("uuid: {e}"), 1))?;
-    let _ = std::fs::create_dir_all(&sr);
-    std::fs::write(&path, format!("{new_id}\n"))
-        .map_err(|e| (format!("cannot write host-id: {e}"), 1))?;
-    Ok(new_id)
+    Err(("cannot resolve or initialize host-id".to_owned(), 1))
 }
 
 pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
@@ -195,12 +217,36 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
             return Ok((format!("{id}\n"), 0));
         }
         HostCommand::Claim { origin, host } => {
+            if !crate::control::valid_origin(origin) {
+                return Err((
+                    format!("invalid origin {origin:?}: must match ^[a-z]+:[A-Za-z0-9_-]{{1,64}}$"),
+                    2,
+                ));
+            }
             let target_host = match host {
-                Some(h) => h.clone(),
+                Some(h) => {
+                    if af_core::secret::secret_shaped(h).is_some() {
+                        return Err(("host string is secret-shaped".to_string(), 2));
+                    }
+                    h.clone()
+                }
                 None => resolve_host_id()?,
             };
-            let cwd = std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
+            if af_core::secret::secret_shaped(&target_host).is_some() {
+                return Err(("host string is secret-shaped".to_string(), 2));
+            }
+            let cwd =
+                std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
             let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
+            let leader = af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+            let layout = af_install::kitjson::Layout::new(&leader, &common);
+            if let af_install::kitjson::Installed::Present(rec) = af_install::kitjson::read(&layout)
+            {
+                if !rec.has_capability("afdesk/1") {
+                    return Err(("kit_too_old: kit lacks required capability".to_string(), 78));
+                }
+            }
+
             let lock_path = control::control_lock_path(&common);
             let lock = control::TimedLock::acquire(
                 &lock_path,
