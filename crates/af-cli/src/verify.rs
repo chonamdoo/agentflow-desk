@@ -556,6 +556,7 @@ struct Gate {
     timeout_s: u64,
     /// `network: required` (§9 G-P8; omitted or `none` = false).
     network_required: bool,
+    mode: af_decl::profile::GateMode,
 }
 
 struct StackProfile {
@@ -674,14 +675,23 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
         .as_array()
         .map(|a| {
             a.iter()
-                .map(|g| Gate {
-                    id: g["id"].as_str().unwrap_or("").to_owned(),
-                    argv: strings(&g["command"]),
-                    required: g["required"].as_bool().unwrap_or(true),
-                    phase: g["phase"].as_str().unwrap_or("pre-commit").to_owned(),
-                    execution: g["execution"].as_str().unwrap_or("local").to_owned(),
-                    timeout_s: g["timeout_s"].as_u64().unwrap_or(DEFAULT_TIMEOUT_S),
-                    network_required: g["network"].as_str() == Some("required"),
+                .map(|g| {
+                    let mode = match g.get("mode").and_then(Value::as_str) {
+                        Some("observe") if !crate::seams::disabled("observe_mode") => {
+                            af_decl::profile::GateMode::Observe
+                        }
+                        _ => af_decl::profile::GateMode::Enforce,
+                    };
+                    Gate {
+                        id: g["id"].as_str().unwrap_or("").to_owned(),
+                        argv: strings(&g["command"]),
+                        required: g["required"].as_bool().unwrap_or(true),
+                        phase: g["phase"].as_str().unwrap_or("pre-commit").to_owned(),
+                        execution: g["execution"].as_str().unwrap_or("local").to_owned(),
+                        timeout_s: g["timeout_s"].as_u64().unwrap_or(DEFAULT_TIMEOUT_S),
+                        network_required: g["network"].as_str() == Some("required"),
+                        mode,
+                    }
                 })
                 .collect()
         })
@@ -2148,6 +2158,8 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     let cwd = checkout.join(&cx.stack.pin.root);
     let mut receipt = json!({
         "id": g.id, "argv": g.argv, "required": g.required, "phase": g.phase,
+        "mode": g.mode.as_str(),
+        "flaky": if g.mode == af_decl::profile::GateMode::Observe { Value::Null } else { json!(false) },
         "execution": g.execution, "cwd": rel_of(&cx.stack.pin.root), "junit_source": null,
         "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
         "stdout": "", "stderr": "",
@@ -2618,12 +2630,15 @@ fn run_stack(
         enforced: job.enforced,
         net_probe: net_probe.as_ref().map(Result::is_ok),
     };
-    let gates: Vec<GateRun> = stack
+    let (enforce_gates, observe_gates): (Vec<_>, Vec<_>) = stack
         .gates
         .iter()
         .enumerate()
-        .map(|(i, g)| run_gate(&cx, &mut prov, g, i))
-        .collect();
+        .partition(|(_, g)| g.mode == af_decl::profile::GateMode::Enforce);
+    let mut all_gates: Vec<(usize, GateRun)> = Vec::new();
+    for (i, g) in enforce_gates {
+        all_gates.push((i, run_gate(&cx, &mut prov, g, i)));
+    }
     if af_sandbox::interrupted() {
         return (
             StackRun {
@@ -2644,16 +2659,98 @@ fn run_stack(
         &format!("{tag}-{}-after", stack.pin.id),
     );
     let security_after = af_boundary::snapshot::security_digest(job.common);
-    let pairs: Vec<(bool, Outcome)> = gates.iter().map(|g| (g.required, g.outcome)).collect();
+    let pairs: Vec<(bool, Outcome)> = all_gates
+        .iter()
+        .map(|(_, g)| (g.required, g.outcome))
+        .collect();
     let (outcome, aggregate_reason) = gate::aggregate(&pairs);
-    let changed = after.is_none() || after != *baseline;
-    let (result, reason) = if security_before != security_after {
+    let mut changed = after.is_none() || after != *baseline;
+    let (mut result, mut reason) = if security_before != security_after {
         ("invalid", Some("metadata_changed".to_owned()))
     } else if changed {
         ("invalid", Some("checkout_changed".to_owned()))
     } else {
         (outcome.name(), aggregate_reason.map(str::to_owned))
     };
+    if result == "green" && !observe_gates.is_empty() && !af_sandbox::interrupted() {
+        if crate::seams::disabled("disposable_checkout") {
+            for (i, g) in observe_gates {
+                if af_sandbox::interrupted() {
+                    break;
+                }
+                all_gates.push((i, run_gate(&cx, &mut prov, g, i)));
+            }
+            let after_dirty = content_tree(
+                job.ctl,
+                job.common,
+                &layout,
+                job.sha,
+                &format!("{tag}-{}-after-dirty", stack.pin.id),
+            );
+            if after_dirty.is_none() || after_dirty != *baseline {
+                result = "invalid";
+                reason = Some("checkout_changed".to_owned());
+                changed = true;
+            }
+        } else {
+            let disp_base = layout.base.join(format!("{}-disp", stack.pin.id));
+            let disp_layout = Layout::new(disp_base.clone(), layout.cache.clone());
+            for dir in [&disp_layout.tmp, &disp_layout.junit, &disp_layout.cache] {
+                let _ = fs::create_dir_all(dir);
+            }
+            if materialize(job.ctl, job.common, &disp_layout, job.sha).is_ok() {
+                let venv_src = layout.checkout.join(".venv");
+                if venv_src.exists() {
+                    let _ =
+                        std::os::unix::fs::symlink(&venv_src, disp_layout.checkout.join(".venv"));
+                }
+                let nm_src = layout.checkout.join("node_modules");
+                if nm_src.exists() {
+                    let _ = std::os::unix::fs::symlink(
+                        &nm_src,
+                        disp_layout.checkout.join("node_modules"),
+                    );
+                }
+                let disp_sb = Sandbox {
+                    backend: group.backend,
+                    view: group.view.clone(),
+                    layout: &disp_layout,
+                    protect: group.protect.clone(),
+                    dir: group.dir,
+                    leader: group.leader,
+                    common: group.common,
+                    run: group.run,
+                    scope_ctx: group.scope_ctx,
+                    job_seq: group.job_seq,
+                    leaf_seq: group.leaf_seq,
+                    leaf_cleanup_failed: group.leaf_cleanup_failed,
+                    refused: group.refused,
+                };
+                let disp_cx = Ctx {
+                    sb: &disp_sb,
+                    stack,
+                    tools: job.tools,
+                    excluded: job.excluded,
+                    base_env: &base_env,
+                    inherited_path: job.inherited_path,
+                    read_dirs: cx.read_dirs.clone(),
+                    toolchain_unreadable: cx.toolchain_unreadable,
+                    gradle_build: cx.gradle_build.clone(),
+                    enforced: cx.enforced,
+                    net_probe: cx.net_probe,
+                };
+                for (i, g) in observe_gates {
+                    if af_sandbox::interrupted() {
+                        break;
+                    }
+                    all_gates.push((i, run_gate(&disp_cx, &mut prov, g, i)));
+                }
+            }
+            let _ = remove_tree(&disp_base);
+        }
+    }
+    all_gates.sort_by_key(|(i, _)| *i);
+    let gates: Vec<GateRun> = all_gates.into_iter().map(|(_, g)| g).collect();
     let env_keys = gates
         .iter()
         .find_map(|g| g.receipt.get("env_keys").cloned())

@@ -181,6 +181,13 @@ fn check(kind: &str, path: &str) -> Outcome {
     } else {
         out["value"] = value;
     }
+    let warnings = cx.warnings();
+    if !warnings.is_empty() {
+        for w in &warnings {
+            eprintln!("af: warning: {w}");
+        }
+        out["warnings"] = json!(warnings);
+    }
     Ok((line(&out), 0))
 }
 

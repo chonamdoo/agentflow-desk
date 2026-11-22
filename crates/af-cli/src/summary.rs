@@ -13,6 +13,8 @@ use af_core::ledger::Record;
 use af_core::record::{CostStatus, EdgeClass, Payload, VerifyResult};
 use serde_json::{Value, json};
 
+use crate::store::RunDir;
+
 /// The most changed paths listed by name (the digest covers all of them).
 const PATHS_SHOWN: usize = 50;
 
@@ -22,6 +24,13 @@ fn name<T: serde::Serialize>(v: &T) -> Value {
 
 /// The card, or `None` when the run has not ended.
 pub fn card(run: &str, records: &[Record]) -> Option<Value> {
+    let dir = crate::lifecycle::here()
+        .ok()
+        .and_then(|w| RunDir::open(&w.common, run).ok());
+    card_with_dir(run, records, dir.as_ref())
+}
+
+pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Option<Value> {
     let (outcome, done_sha) = records.iter().rev().find_map(|r| match &r.payload {
         Payload::RunDone(d) => Some(("done", Some(d.sha.clone()))),
         Payload::RunAborted(_) => Some(("aborted", None)),
@@ -39,6 +48,7 @@ pub fn card(run: &str, records: &[Record]) -> Option<Value> {
     let at = |s: &str| sha.as_deref() == Some(s);
 
     let mut verify: BTreeMap<String, Value> = BTreeMap::new();
+    let mut observed: Vec<Value> = Vec::new();
     let mut review: BTreeMap<String, Value> = BTreeMap::new();
     let mut integrity = Value::Null;
     let mut tree_hash = tree.and_then(|t| t.tree_hash.clone());
@@ -52,6 +62,23 @@ pub fn card(run: &str, records: &[Record]) -> Option<Value> {
                     json!({"stack": stack, "result": name(&v.result), "flaky": v.flaky,
                            "receipt": v.receipt.as_ref().map(|x| json!({"sha256": x.sha256, "bytes": x.bytes}))}),
                 );
+                if let Some(d) = dir {
+                    if let Ok(Some(bytes)) = d.read_in("verify", &format!("{}.json", r.seq)) {
+                        if let Ok(receipt) = serde_json::from_slice::<Value>(&bytes) {
+                            if let Some(gates) = receipt.get("gates").and_then(Value::as_array) {
+                                for g in gates {
+                                    if g.get("mode").and_then(Value::as_str) == Some("observe") {
+                                        observed.push(json!({
+                                            "gate": g.get("id").and_then(Value::as_str).unwrap_or(""),
+                                            "outcome": g.get("outcome").and_then(Value::as_str).unwrap_or(""),
+                                            "flaky": g.get("flaky").cloned().unwrap_or(Value::Null),
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Payload::EvidenceReview(v) if at(&v.sha) => {
                 review.insert(
@@ -133,6 +160,7 @@ pub fn card(run: &str, records: &[Record]) -> Option<Value> {
         "base_oid": tree.map(|t| t.diff.base_oid.clone()),
         "changed_paths": changed,
         "verify": verify.into_values().collect::<Vec<_>>(),
+        "observed": observed,
         "review": review.into_values().collect::<Vec<_>>(),
         "spec": spec,
         "integrity": integrity,

@@ -87,6 +87,8 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "relay_capability",
     "pin_verb_guard",
     "apply_human_only",
+    "observe_mode",
+    "disposable_checkout",
 ];
 
 #[cfg(feature = "test-seams")]

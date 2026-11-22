@@ -26,6 +26,22 @@ pub enum Outcome {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GateMode {
+    #[default]
+    Enforce,
+    Observe,
+}
+
+impl GateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GateMode::Enforce => "enforce",
+            GateMode::Observe => "observe",
+        }
+    }
+}
+
 impl Outcome {
     pub fn name(self) -> &'static str {
         match self {
@@ -137,6 +153,15 @@ pub fn aggregate(gates: &[(bool, Outcome)]) -> (Outcome, Option<&'static str>) {
         return (Outcome::Fail, None);
     }
     (Outcome::Green, None)
+}
+
+pub fn aggregate_with_mode(gates: &[(bool, Outcome, GateMode)]) -> (Outcome, Option<&'static str>) {
+    let enforceable: Vec<(bool, Outcome)> = gates
+        .iter()
+        .filter(|(_, _, mode)| *mode == GateMode::Enforce)
+        .map(|(req, out, _)| (*req, *out))
+        .collect();
+    aggregate(&enforceable)
 }
 
 #[cfg(test)]
@@ -270,5 +295,28 @@ mod tests {
         assert_eq!(aggregate(&[(true, Fail), (false, Error)]).0, Error);
         assert_eq!(aggregate(&[(true, Fail)]).0, Fail);
         assert_eq!(aggregate(&[]).0, Green);
+    }
+
+    #[test]
+    fn observe_gates_never_alter_stack_outcome() {
+        use Outcome::*;
+        assert_eq!(
+            aggregate_with_mode(&[
+                (true, Green, GateMode::Enforce),
+                (true, Fail, GateMode::Observe),
+                (true, Error, GateMode::Observe),
+                (true, Unavailable, GateMode::Observe),
+            ])
+            .0,
+            Green
+        );
+        assert_eq!(
+            aggregate_with_mode(&[
+                (true, Fail, GateMode::Enforce),
+                (true, Green, GateMode::Observe),
+            ])
+            .0,
+            Fail
+        );
     }
 }

@@ -34,7 +34,26 @@ pub const GATE_KEYS: &[&str] = &[
     "execution",
     "ci_check",
     "network",
+    "mode",
 ];
+
+pub const GATE_MODES: &[&str] = &["enforce", "observe"];
+pub const DEFAULT_GATE_MODE: &str = "enforce";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateMode {
+    Enforce,
+    Observe,
+}
+
+impl GateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GateMode::Enforce => "enforce",
+            GateMode::Observe => "observe",
+        }
+    }
+}
 
 /// `gates[].network` values (§9 G-P8); omitted = `none`.
 pub const NETWORK: &[&str] = &["none", "required"];
@@ -223,10 +242,20 @@ fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
     if command.is_empty() {
         return Err(cx.err(command_node, &o.at("command"), "must be a non-empty list"));
     }
+    let required_specified = o.get("required").is_some();
     let required = match o.get("required") {
         Some(n) => boolean(cx, n, &o.at("required"))?,
         None => true,
     };
+    let mode = match o.get("mode") {
+        Some(n) => one_of(cx, n, &o.at("mode"), GATE_MODES)?,
+        None => DEFAULT_GATE_MODE,
+    };
+    if mode == "observe" && required_specified {
+        cx.warn(format!(
+            "gate '{id}' has mode: observe but required is also set (required is ignored in observe mode)"
+        ));
+    }
     let phase = match o.get("phase") {
         None => DEFAULT_PHASE,
         Some(n) => match &n.value {
@@ -270,6 +299,7 @@ fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
     out.insert("required".into(), J::from(required));
     out.insert("phase".into(), J::from(phase));
     out.insert("execution".into(), J::from(execution));
+    out.insert("mode".into(), J::from(mode));
     Ok((id.to_owned(), J::Object(out)))
 }
 
@@ -914,8 +944,20 @@ mod tests {
         assert_eq!(
             v["gates"][0],
             serde_json::json!({"id": "t", "command": ["pytest"], "required": true,
-                               "phase": "pre-commit", "execution": "local"})
+                               "phase": "pre-commit", "execution": "local", "mode": "enforce"})
         );
+    }
+
+    #[test]
+    fn gate_mode_observe_and_warning_on_required() {
+        let mut cx = Cx::new();
+        let src = cx.add("p.yaml");
+        let text = "id: p\ngates:\n  - {id: t, command: [pytest], mode: observe, required: true}\n";
+        let node = yaml::load(text.as_bytes(), "p.yaml", src).unwrap();
+        let v = validate(&cx, &node, Some("p")).unwrap();
+        assert_eq!(v["gates"][0]["mode"], "observe");
+        assert_eq!(cx.warnings().len(), 1);
+        assert!(cx.warnings()[0].contains("has mode: observe but required is also set"));
     }
 
     #[test]
