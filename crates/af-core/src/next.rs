@@ -265,6 +265,7 @@ enum Step {
 pub struct State {
     records: Vec<Record>,
     terminal: Option<Terminal>,
+    paused: bool,
     /// `run.created.principal == ci` (`--no-approval`, D10): a pending
     /// spec delta has no one to confirm it (`approval_unavailable`).
     ci_principal: bool,
@@ -476,6 +477,8 @@ impl State {
             }
             Payload::RunDone(_) => self.terminal = Some(Terminal::Done),
             Payload::RunAborted(_) => self.terminal = Some(Terminal::Aborted),
+            Payload::RunPaused(_) => self.paused = true,
+            Payload::RunResumed(_) => self.paused = false,
             Payload::PolicyPinned(limits) => self.policy_pins.push(limits.clone()),
             Payload::BundlePinned(bundle) => self.bundle_pins.push(bundle.clone()),
             Payload::NodeEntered(entered) => {
@@ -621,6 +624,9 @@ impl State {
                 });
             }
             None => {}
+        }
+        if self.paused {
+            return Next::just(Decision::Pause);
         }
         let (Some(policy), Some(exp)) = (self.policy(), self.graph()) else {
             return Next::just(Decision::Blocked(Blocked::BundleInvalid));

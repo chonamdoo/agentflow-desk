@@ -142,7 +142,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 43] = [
+const KNOWN: [&str; 45] = [
     "abort",
     "boundary",
     "cancel",
@@ -162,10 +162,12 @@ const KNOWN: [&str; 43] = [
     "kit",
     "metrics",
     "next",
+    "pause",
     "plan",
     "policy",
     "render",
     "replay",
+    "resume",
     "review",
     "run",
     "run-tasks",
@@ -191,7 +193,7 @@ const KNOWN: [&str; 43] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 12] = [
+const SELF_HANDLED: [&str; 14] = [
     "--version",
     "install",
     "uninstall",
@@ -202,6 +204,8 @@ const SELF_HANDLED: [&str; 12] = [
     "scope",
     "work",
     "abort",
+    "pause",
+    "resume",
     "reconcile",
     "tools",
 ];
@@ -248,6 +252,8 @@ enum Command {
     Scope(scope::ScopeCommand),
     Work(scope::WorkOpts),
     Abort(lifecycle::AbortOpts),
+    Pause(lifecycle::PauseOpts),
+    Resume(lifecycle::ResumeOpts),
     VerifyDone(lifecycle::Select),
     Install(Vec<String>),
     Uninstall(Vec<String>),
@@ -378,6 +384,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["scope", rest @ ..] => scope::parse(rest).map(Command::Scope),
         ["work", rest @ ..] => scope::parse_work(rest).map(Command::Work),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
+        ["pause", rest @ ..] => lifecycle::parse_pause(rest).map(Command::Pause),
+        ["resume", rest @ ..] => lifecycle::parse_resume(rest).map(Command::Resume),
         ["verify-done", rest @ ..] => lifecycle::parse_verify_done(rest).map(Command::VerifyDone),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
@@ -887,6 +895,8 @@ fn run(command: &Command) -> Outcome {
                 )
             }
         }
+        Command::Pause(opts) => lifecycle::pause_cmd(&opts),
+        Command::Resume(opts) => lifecycle::resume_cmd(&opts),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
@@ -1186,7 +1196,11 @@ mod tests {
         assert!(!relayable(&words(&["scope", "init"])));
         assert!(!relayable(&words(&["work"])));
         assert!(!relayable(&words(&["abort"])));
+        assert!(!relayable(&words(&["pause"])));
+        assert!(!relayable(&words(&["resume"])));
         assert!(KNOWN.contains(&"work"));
+        assert!(KNOWN.contains(&"pause"));
+        assert!(KNOWN.contains(&"resume"));
         assert!(matches!(
             parse(&words(&["scope", "init"])),
             Some(Command::Scope(_))

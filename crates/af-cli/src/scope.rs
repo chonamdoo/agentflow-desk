@@ -323,7 +323,17 @@ pub enum DesiredState {
     Aborted,
     Done,
     Live,
+    Paused,
     Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseRequest {
+    pub schema: u32,
+    pub run: String,
+    pub leaf: String,
+    pub supervisor: ProcessStamp,
+    pub boot_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -875,6 +885,24 @@ pub fn receipt_supervisor_alive(receipt: &LeafReceipt) -> bool {
     receipt_supervisor_state(receipt, true)
 }
 
+pub fn supervisor_process_alive(sup: &ProcessStamp, boot_id: &str) -> bool {
+    let dummy = LeafReceipt {
+        schema: RECEIPT_SCHEMA,
+        state: String::new(),
+        run: String::new(),
+        leaf: String::new(),
+        role: String::new(),
+        task: String::new(),
+        attempt: 0,
+        supervisor: *sup,
+        boot_id: boot_id.to_owned(),
+        created: 0,
+        child: None,
+        argv0: None,
+    };
+    receipt_supervisor_alive(&dummy)
+}
+
 /// Whether ANY verified active (non-stopped, non-zombie) supervisor receipt currently exists for `run`
 /// (CONTRACTS.md §6.6: stopped supervisors do NOT count as active recovery).
 pub fn has_live_supervisor(common: &Path, run: &str) -> bool {
@@ -976,7 +1004,169 @@ pub fn desired_state_checked(
     if read.error.is_some() {
         return Ok(DesiredState::Unknown);
     }
+    let mut paused = false;
+    for r in &read.ledger.records {
+        if r.kind == "run.paused" {
+            paused = true;
+        } else if r.kind == "run.resumed" {
+            paused = false;
+        }
+    }
+    if paused {
+        return Ok(DesiredState::Paused);
+    }
     Ok(DesiredState::Live)
+}
+
+pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<PauseRequest>> {
+    let run_fd = open_run_dirfd(common, run)?;
+    let fd = match openat(
+        &run_fd,
+        "pause.request",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io::Error::from(e)),
+    };
+    let st = fstat(&fd).map_err(io::Error::from)?;
+    if !FileType::from_raw_mode(st.st_mode).is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pause.request is not a regular file",
+        ));
+    }
+    let file = File::from(fd);
+    let mut bytes = Vec::new();
+    file.take(MAX_SMALL_FILE_BYTES).read_to_end(&mut bytes)?;
+    let req: PauseRequest = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid pause.request: {e}"),
+        )
+    })?;
+    if req.schema != 1 || req.run != run {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pause.request schema or run mismatch",
+        ));
+    }
+    Ok(Some(req))
+}
+
+pub fn publish_pause_request(
+    common: &Path,
+    run: &str,
+    leaf: &str,
+    supervisor: ProcessStamp,
+    boot_id: &str,
+) -> io::Result<()> {
+    let run_fd = open_run_dirfd(common, run)?;
+    if let Ok(Some(_)) = read_pause_request(common, run) {
+        return Ok(());
+    }
+    let req = PauseRequest {
+        schema: 1,
+        run: run.to_owned(),
+        leaf: leaf.to_owned(),
+        supervisor,
+        boot_id: boot_id.to_owned(),
+    };
+    let mut bytes = serde_json::to_vec(&req).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    let tmp_name = format!(
+        "pause.request.tmp.{}.{}",
+        std::process::id(),
+        next_tmp_seq()
+    );
+    let tmp_fd = match openat(
+        &run_fd,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o644),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => return Err(io::Error::from(e)),
+    };
+    let write_res = (|| -> io::Result<()> {
+        let mut f = File::from(tmp_fd);
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+        return Err(e);
+    }
+    match linkat(
+        &run_fd,
+        &tmp_name,
+        &run_fd,
+        "pause.request",
+        AtFlags::empty(),
+    ) {
+        Ok(()) => {
+            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+            fsync(&run_fd).map_err(io::Error::from)?;
+            Ok(())
+        }
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::AlreadyExists => {
+            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+            match read_pause_request(common, run) {
+                Ok(Some(_)) => Ok(()),
+                _ => Err(io::Error::from(e)),
+            }
+        }
+        Err(e) => {
+            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+            Err(io::Error::from(e))
+        }
+    }
+}
+
+pub fn remove_pause_request(common: &Path, run: &str) -> io::Result<()> {
+    let run_fd = open_run_dirfd(common, run)?;
+    match unlinkat(&run_fd, "pause.request", AtFlags::empty()) {
+        Ok(()) => {
+            fsync(&run_fd).map_err(io::Error::from)?;
+            Ok(())
+        }
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io::Error::from(e)),
+    }
+}
+
+pub fn find_inleaf_worker_identity(common: &Path, run: &str) -> io::Result<(String, LeafReceipt)> {
+    let run_dir = common.join("agent-flow").join("runs").join(run);
+    if let Ok(Some(root)) = af_sandbox::cgroup::Root::from_run(&run_dir)
+        && let Ok(Some((_, leaf))) = af_sandbox::cgroup::self_leaf(&root)
+        && let Ok(Some(rc)) = read_receipt_checked(common, run, &leaf)
+    {
+        return Ok((leaf, rc));
+    }
+    let scope_dir = run_dir.join("scope");
+    if let Ok(entries) = std::fs::read_dir(&scope_dir) {
+        let my_pid = std::process::id();
+        let mut candidates = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(leaf) = name.strip_suffix(".json") {
+                if let Ok(Some(rc)) = read_receipt_checked(common, run, leaf) {
+                    if rc.child.as_ref().is_some_and(|c| c.pid == my_pid) {
+                        return Ok((leaf.to_owned(), rc));
+                    }
+                    if rc.role == "worker" {
+                        candidates.push((leaf.to_owned(), rc));
+                    }
+                }
+            }
+        }
+        if candidates.len() == 1 {
+            return Ok(candidates.remove(0));
+        }
+    }
+    Err(io::Error::other("cannot resolve caller leaf identity"))
 }
 
 /// Read and strictly validate `<run_dir>/abort.intent` via dirfd + `O_NOFOLLOW | O_NONBLOCK`
@@ -2329,7 +2519,7 @@ fn execute_gated(
                     .map_err(|e| (format!("scope exec: check desired state: {e}"), 1))?
                 {
                     DesiredState::Live => {}
-                    DesiredState::Aborted | DesiredState::Done => {
+                    DesiredState::Paused | DesiredState::Aborted | DesiredState::Done => {
                         drop(lock);
                         return refuse(
                             req.status,
@@ -2666,7 +2856,10 @@ fn execute_gated(
         let it = Arc::clone(&intent_triggered);
         let _ = &run_dir_path;
         let common_c = repo.common.clone();
+        let leader_c = repo.leader.clone();
         let run_c = req.run.to_owned();
+        let leaf_name_c = leaf_name.clone();
+        let sup_stamp = sup_stamp;
         let watch_dir = RunDir::open(&repo.common, req.run).ok();
         Some(std::thread::spawn(move || {
             let (lock, cv) = &*ws;
@@ -2691,6 +2884,38 @@ fn execute_gated(
                     stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if *stopped {
                         break;
+                    }
+                }
+                if wa.load(Ordering::Acquire) {
+                    if let Ok(Some(preq)) = read_pause_request(&common_c, &run_c) {
+                        let owner_match = seams::disabled("req_owner_check")
+                            || (preq.supervisor == sup_stamp && preq.leaf == leaf_name_c);
+                        if owner_match {
+                            let live = watch_dir
+                                .as_ref()
+                                .map(|d| {
+                                    let b = d.read_ledger_quiet().unwrap_or_default();
+                                    let rd = af_core::read(&b, &run_c);
+                                    matches!(desired_state_checked(d, &rd), Ok(DesiredState::Live))
+                                })
+                                .unwrap_or(false);
+                            if live {
+                                drop(stopped);
+                                let _ = crate::lifecycle::perform_pause_procedure(
+                                    &leader_c,
+                                    &common_c,
+                                    &run_c,
+                                    "request",
+                                    Instant::now() + Duration::from_secs(10),
+                                );
+                                stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if *stopped {
+                                    break;
+                                }
+                            } else {
+                                let _ = remove_pause_request(&common_c, &run_c);
+                            }
+                        }
                     }
                 }
                 let (guard, _) = cv

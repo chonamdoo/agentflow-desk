@@ -485,6 +485,7 @@ struct RunAnalysis {
     has_genesis: bool,
     desired: &'static str,
     intent_pending: bool,
+    pause_request: bool,
     has_intent: bool,
     ledger_unreadable: bool,
     origin: Option<String>,
@@ -548,12 +549,29 @@ fn analyze_run_records(
         "done"
     } else if has_intent {
         "aborted"
+    } else if let Some(recs) = records {
+        let mut paused = false;
+        for r in recs {
+            if matches!(r.payload, Payload::RunPaused(_)) {
+                paused = true;
+            } else if matches!(r.payload, Payload::RunResumed(_)) {
+                paused = false;
+            }
+        }
+        if paused {
+            "paused"
+        } else if ledger_unreadable {
+            "unknown"
+        } else {
+            "live"
+        }
     } else if ledger_unreadable {
         "unknown"
     } else {
         "live"
     };
     let intent_pending = has_intent && !has_aborted && !has_done && !has_aborted_marker;
+    let pause_request = run_dir.join("pause.request").exists();
 
     let attempt = records.and_then(af_core::next::session_reserved).map_or(
         Value::Null,
@@ -612,6 +630,7 @@ fn analyze_run_records(
         has_genesis,
         desired,
         intent_pending,
+        pause_request,
         has_intent,
         ledger_unreadable,
         origin,
@@ -1034,6 +1053,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
                 "run": run_id,
                 "desired": analysis.desired,
                 "intent_pending": analysis.intent_pending,
+                "pause_request": analysis.pause_request,
                 "origin": analysis.origin,
                 "request_id": analysis.request_id,
                 "attempt": analysis.attempt,
