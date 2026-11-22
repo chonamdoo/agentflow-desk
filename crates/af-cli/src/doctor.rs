@@ -982,7 +982,7 @@ fn source_checks(layout: &Layout, record: &KitRecord, refresh: bool, out: &mut V
 }
 
 pub fn doctor_all() -> Outcome {
-    let env = af_install::state_root::Env::from_process();
+    let env = af_install::state_root::Env::unpinned_from_process();
     let (sr, source) = af_install::state_root::state_root_and_source(&env)
         .map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = crate::registry::active_projects(&sr)?;
@@ -1202,7 +1202,7 @@ fn attach_scope_fields(
         "grade_c_d",
         "managed_task",
     ]);
-    let env = af_install::state_root::Env::from_process();
+    let env = af_install::state_root::Env::unpinned_from_process();
     let (active_sr, source) = af_install::state_root::state_root_and_source(&env)
         .unwrap_or_else(|_| (PathBuf::new(), "unknown"));
     let pj = crate::registry::read_project_json(common).ok().flatten();

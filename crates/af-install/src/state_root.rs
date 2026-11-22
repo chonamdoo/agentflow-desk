@@ -36,6 +36,16 @@ impl Env {
             path: var("PATH"),
         }
     }
+
+    pub fn unpinned_from_process() -> Env {
+        let var = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+        Env {
+            home: var("HOME"),
+            xdg_state_home: var("XDG_STATE_HOME"),
+            state_root: var("AGENT_FLOW_STATE_ROOT"),
+            path: var("PATH"),
+        }
+    }
 }
 
 /// The passwd home of `uid` from `passwd` text (`/etc/passwd` format).
