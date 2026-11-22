@@ -10,6 +10,7 @@ import { createAdaptorServer, upgradeWebSocket } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "./af/legacy-guard";
+import type { AfPrObserver } from "./af/pr-observer";
 import {
   type AfdeskFlagOverrides,
   isAfdeskFeatureEnabled,
@@ -163,6 +164,7 @@ export interface StartServerOptions {
   networkInterfaces?: () => InterfaceMap;
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
+  prObserver?: AfPrObserver;
   log?: (message: string) => void;
 }
 
@@ -278,6 +280,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     gitBroker: opts.gitBroker,
     afdeskFlags: opts.afdeskFlags,
     afLegacyGuard: opts.afLegacyGuard,
+    prObserver: opts.prObserver,
     log,
   });
   // Find out early whether `generate_image` can be offered to agents.
@@ -288,6 +291,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // A folder may have gained a git checkout or a GitHub remote while CodeDen was away.
   services.redetector.start();
   services.usage.start();
+  services.prObserver?.start();
   if (isAfdeskFeatureEnabled(flags, "automations")) services.automations.start();
   if (isAfdeskFeatureEnabled(flags, "factory")) services.factory.start();
   services.worktreeCleanup.start();
@@ -482,6 +486,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       services.autoRetry.stop();
       services.checksLoop.stop();
       services.inboxSettler.stop();
+      services.prObserver?.stop();
       services.updates.stop();
       await searchBackfill.stop();
       await services.localStt.stop();

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
+import type { AfPrObserver } from "../af/pr-observer";
 import {
   type AfdeskFlagOverrides,
   type AfdeskFlags,
@@ -139,6 +140,7 @@ export interface ServicesOptions {
   autoRetry?: Pick<AutoRetryDeps, "delaysMs" | "usageMarginMs">;
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
+  prObserver?: AfPrObserver;
   log?: (message: string) => void;
 }
 
@@ -216,6 +218,7 @@ export interface AppServices {
   checksLoop: ChecksLoop;
   /** Hides CodeDen's conversations from providers' own apps (Settings → Providers). */
   providerHistory: ProviderHistoryService;
+  prObserver?: AfPrObserver;
   userHome: string;
   /** A session's files, on the server's disk or its runner's (`docs/remote-runners.md` §10). */
   workspaceFs(session: Session): WorkspaceFs;
@@ -473,6 +476,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     sessions,
     queue,
     lifecycle,
+    prObserver: opts.prObserver,
     recovery: new SessionRecovery({
       repo: sessionRepo,
       sessions,

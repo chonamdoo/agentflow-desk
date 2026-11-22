@@ -36,6 +36,7 @@ const ALL_OPS = [
   "project-add",
   "project-remove",
   "install",
+  "merge",
 ] as const;
 
 interface Deferred<T> {
@@ -577,6 +578,13 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         expectedCwd: "/tmp/af-repos/proj-1",
         expectedTimeoutMs: 60_000,
       },
+      {
+        op: "merge",
+        body: { project: "proj-1", run: "run-merge", expect: "sha-123" },
+        expectedArgv: ["merge", "--run", "run-merge", "--expect", "sha-123"],
+        expectedCwd: "/tmp/af-repos/proj-1",
+        expectedTimeoutMs: 60_000,
+      },
     ];
 
     expect(cases.map((c) => c.op)).toEqual([...ALL_OPS]);
@@ -664,7 +672,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
 
     for (const op of [
       "unknown",
-      "merge",
+      "rebase",
       "hold-global",
       "status",
       "toString",

@@ -6,6 +6,7 @@ import {
   CardScopedSchema,
   type HoldMode,
   HoldSchema,
+  MergeSchema,
   ProjectAddSchema,
   ProjectRemoveSchema,
   ProjectScopedSchema,
@@ -347,6 +348,17 @@ const ROUTE_DEFINITIONS = {
     responseMode: "exit",
     buildCall: (input, ctx) => ({
       argv: ["install", "--project", input.project],
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  }),
+  merge: defineRoute({
+    schema: MergeSchema,
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv: ["merge", "--run", input.run, "--expect", input.expect ?? input.sha ?? ""],
       cwd: ctx.cwd,
       kind: "write",
       timeoutMs: AF_WRITE_TIMEOUT_MS,
