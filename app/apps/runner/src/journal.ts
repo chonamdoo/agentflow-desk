@@ -31,6 +31,7 @@ export interface JournalOptions {
   compactBytes?: number;
   /** While acks flow, persist (state, then compaction when due) at most this often. Default 250 ms. */
   persistMs?: number;
+  isLockHeld?: () => boolean;
 }
 
 /**
@@ -59,8 +60,12 @@ export class Journal {
   private fileBytes = 0;
   private ackedBytes = 0;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  private disabled = false;
 
-  constructor(dir: string, opts: JournalOptions = {}) {
+  constructor(
+    dir: string,
+    private readonly opts: JournalOptions = {},
+  ) {
     mkdirSync(dir, { recursive: true });
     this.file = join(dir, "journal.jsonl");
     this.stateFile = join(dir, "state.json");
@@ -111,6 +116,7 @@ export class Journal {
 
   /** Acknowledge everything with `seq <= seq` (cumulative ack). */
   ack(seq: number): void {
+    if (this.disabled) return;
     const upTo = Math.min(seq, this.state.lastSeq);
     if (upTo <= this.state.ackedSeq) return;
     this.state.ackedSeq = upTo;
@@ -130,14 +136,20 @@ export class Journal {
 
   /** Persist the acked position and drop every acked event from the file (runner shutdown). */
   close(): void {
+    if (this.disabled) return;
     this.persist(true);
   }
 
-  cancelScheduled(): void {
+  disable(): void {
+    this.disabled = true;
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = undefined;
     }
+  }
+
+  cancelScheduled(): void {
+    this.disable();
   }
 
   private advanceHead(ackedSeq: number): void {
@@ -156,11 +168,11 @@ export class Journal {
   }
 
   private schedulePersist(): void {
-    if (this.persistTimer) return;
+    if (this.disabled || this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = undefined;
       try {
-        this.persist(false);
+        if (!this.disabled) this.persist(false);
       } catch {
         // Only the acked position is late on disk; the next ack or `close` tries again.
       }
@@ -175,6 +187,11 @@ export class Journal {
   private persist(all: boolean): void {
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = undefined;
+    if (this.disabled) return;
+    if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
+      this.disable();
+      return;
+    }
     this.writeState(this.state);
     if (all ? this.head > 0 : this.compactDue()) this.compact();
   }

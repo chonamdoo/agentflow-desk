@@ -138,6 +138,7 @@ export class DesktopApp {
 
   /** Connect to (or start) the server and load the UI. */
   private async open(): Promise<void> {
+    if (this.quitting) return;
     try {
       this.connectAbort = new AbortController();
       this.conn = await connect({
@@ -151,7 +152,12 @@ export class DesktopApp {
         onUnexpectedExit: (code) => void this.onServerExit(code),
         log: this.log,
       });
+      if (this.quitting) {
+        await this.conn.server?.stop({ stopRunner: false });
+        return;
+      }
     } catch (error) {
+      if (this.quitting) return;
       this.log(`app: no server: ${String(error)}`);
       await dialog.showMessageBox({
         type: "error",
@@ -165,9 +171,11 @@ export class DesktopApp {
       this.startingServer = null;
       this.connectAbort = null;
     }
+    if (this.quitting) return;
     this.conn.server?.send({ type: "update.state", state: this.updates.state });
     this.browser.connect(this.conn);
     await this.window.load(launchUrl(this.conn, this.pendingPath ?? "/"));
+    if (this.quitting) return;
     this.pendingPath = null;
     this.loaded = true;
     this.monitor?.stop();
@@ -215,6 +223,7 @@ export class DesktopApp {
     event.preventDefault();
     if (this.quitting) return;
     this.quitting = true;
+    this.connectAbort?.abort();
     // Every step below is bounded, but quitting must finish even if one isn't: a timer here,
     // and a separate process for when the main thread itself is stuck in native shutdown.
     const watchdog = setTimeout(() => {

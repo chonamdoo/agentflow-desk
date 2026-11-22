@@ -174,6 +174,9 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       expect(client.status.state).toBe("disconnected");
       expect(client.status.lastError).not.toBe("Runner is unresponsive to heartbeat");
       expect(changes).toEqual([true, false]);
+      expect((client as unknown as { pingInterval?: unknown }).pingInterval).toBeUndefined();
+      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeUndefined();
+      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeUndefined();
       const err = await inFlight;
       expect(err).toBeInstanceOf(Error);
       expect(pingsReceived.length).toBe(pingsBefore);
@@ -202,8 +205,16 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       expect(client.isUnresponsive()).toBe(false);
       expect(client.status.state).toBe("disconnected");
       expect(client.status.lastError).toBeNull();
+      expect((client as unknown as { pingInterval?: unknown }).pingInterval).toBeUndefined();
+      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeUndefined();
+      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeUndefined();
       const err = await inFlight;
       expect(err).toBeInstanceOf(Error);
+      const origProviders = client.status.providers;
+      (client as unknown as { handle: (msg: unknown, cb: () => void) => void }).handle(
+        { type: "providers", providers: [{ id: "bad-fake", name: "Bad", models: [] }] },
+        () => {},
+      );
       (client as unknown as { handle: (msg: unknown, cb: () => void) => void }).handle(
         { type: "result", id: "fake-id", ok: true, result: {} },
         () => {},
@@ -212,6 +223,7 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
         { type: "pong", id: "fake-id" },
         () => {},
       );
+      expect(client.status.providers).toEqual(origProviders);
       expect(client.isUnresponsive()).toBe(false);
       expect(changes.includes(true)).toBe(false);
       expect(pingsReceived.length).toBe(pingsBefore);

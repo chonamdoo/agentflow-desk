@@ -164,13 +164,16 @@ async function linuxTable(): Promise<ProcessRow[]> {
         ? (bootSeconds + ticks / 100) * 1000
         : null;
       const cmdline = await readFile(`${dir}/cmdline`, "utf8").catch(() => "");
+      const trimmed = cmdline.replace(/\0+$/, "");
+      const argv = trimmed ? trimmed.split("\0") : null;
       return {
         pid: Number(name),
         ppid,
         exe: await readlink(`${dir}/exe`).catch(() => null),
-        commandLine: cmdline ? cmdline.replace(/\0+$/, "").replace(/\0/g, " ") : null,
+        commandLine: argv ? argv.join(" ") : null,
         cwd: await readlink(`${dir}/cwd`).catch(() => null),
         startedAt,
+        argv,
       };
     }),
   );

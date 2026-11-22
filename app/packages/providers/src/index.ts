@@ -51,6 +51,7 @@ export {
   applyLoginShellPath,
   type LoginShellPathOptions,
   mergeShellPath,
+  readLoginShellPath,
   usesLoginShellPath,
 } from "./util/login-shell-path";
 export { resolveNpm } from "./util/npm";

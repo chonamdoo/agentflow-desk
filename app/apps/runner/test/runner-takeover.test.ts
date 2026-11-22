@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RUNNER_PROTOCOL_VERSION, type RunnerLock, type SessionOptions } from "@codeden/contracts";
 import { FakeProvider, type ProviderSession } from "@codeden/providers";
@@ -51,13 +52,11 @@ function writeLockFile(lock: RunnerLock): void {
 }
 
 function idleProcess(args: string[]): ChildProcess {
-  const child = spawn(
-    process.execPath,
-    ["-e", "setInterval(() => {}, 1000)", "runner.js", "--", ...args],
-    {
-      stdio: "ignore",
-    },
-  );
+  const dummy = join(tmpdir(), "runner.js");
+  if (!existsSync(dummy)) writeFileSync(dummy, "setInterval(() => {}, 1000);");
+  const child = spawn(process.execPath, [dummy, ...args], {
+    stdio: "ignore",
+  });
   children.push(child);
   return child;
 }
@@ -141,6 +140,56 @@ describe("isLockOwner (#588)", () => {
         "/home/me/.codeden",
       ),
     ).toBe(false);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: "node server.js --config /settings/runner.js --home /home/me/.codeden",
+        }),
+        lock,
+        "/home/me/.codeden",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: null,
+          argv: ["/usr/bin/node", "/opt/Code Den/runner.js", "--home", "/var/my home"],
+        }),
+        lock,
+        "/var/my home",
+      ),
+    ).toBe(true);
+    expect(
+      isLockOwner(
+        row({
+          commandLine: null,
+          argv: [
+            "/usr/bin/node",
+            "/opt/Code Den/server.js",
+            "--config",
+            "/opt/Code Den/runner.js",
+            "--home",
+            "/var/my home",
+          ],
+        }),
+        lock,
+        "/var/my home",
+      ),
+    ).toBe(false);
+    expect(
+      isLockOwner(
+        row({ commandLine: "codeden-runner --home /home/me/.codeden" }),
+        lock,
+        "/home/me/.codeden",
+      ),
+    ).toBe(true);
+    expect(
+      isLockOwner(
+        row({ commandLine: "codeden runner --home /home/me/.codeden" }),
+        lock,
+        "/home/me/.codeden",
+      ),
+    ).toBe(true);
     expect(isLockOwner(row({ commandLine: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ startedAt: null }), lock, "/home/me/.codeden")).toBe(false);
     expect(isLockOwner(row({ pid: 43 }), lock, "/home/me/.codeden")).toBe(false);
@@ -168,6 +217,30 @@ describe("a runner replaced by another (#588)", () => {
     await waitUntil(() => shutdown);
     expect(readLock(runner.lockFile)?.token).toBe(takeover.token);
     expect(readFileSync(stateFile, "utf8")).toBe(state);
+  });
+
+  it("superseded runner never overwrites newer runner state on late ack or delayed persist", async () => {
+    let shutdown = false;
+    runner = await startRunner({
+      home,
+      enableFakeProvider: true,
+      lockCheckMs: 20,
+      onShutdown: () => {
+        shutdown = true;
+      },
+    });
+    const server = await TestServer.attach(runner);
+    const takeover = lockOf({ pid: process.pid + 1 });
+    const stateFile = join(home, "runner", "state.json");
+    const state = `${JSON.stringify({ runnerId: "kept", lastSeq: 42, ackedSeq: 40 })}\n`;
+    writeFileSync(stateFile, state);
+    writeFileSync(runner.lockFile, JSON.stringify(takeover));
+
+    await waitUntil(() => shutdown);
+    server.send({ type: "ack", seq: 1 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(readFileSync(stateFile, "utf8")).toBe(state);
+    await server.close();
   });
 
   it("ends sessions whose provider never finishes closing", async () => {

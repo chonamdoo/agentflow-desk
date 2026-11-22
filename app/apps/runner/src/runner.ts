@@ -119,7 +119,13 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   await assertSingleInstance(lockFile, opts.home, log);
 
   const token = randomBytes(32).toString("hex");
-  const journal = new Journal(dir);
+  const journal = new Journal(dir, {
+    isLockHeld: () => {
+      if (superseded) return false;
+      const current = readLock(lockFile);
+      return !current || current.token === token;
+    },
+  });
   // Claude Code support is installed on demand into `<home>/deps` in the published package.
   configureClaudeSdk({
     depsDir: join(opts.home, "deps"),
@@ -308,7 +314,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     if (!current || current.token === token || closing) return;
     log(`runner pid ${current.pid} took over this home; shutting down`);
     superseded = true;
-    journal.cancelScheduled();
+    journal.disable();
+    for (const conn of connections) conn.close("superseded");
     stopped = true;
     finish();
   }, opts.lockCheckMs ?? LOCK_CHECK_MS);
@@ -321,10 +328,12 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       removeLock();
       stopProviderUpdates();
       const graceful = (async () => {
-        await host.closeAll();
-        await terminals.closeAll();
         files.closeAll();
-        await browserManager.shutdown().catch((error: unknown) => log(`browser: ${String(error)}`));
+        await Promise.allSettled([
+          host.closeAll(),
+          terminals.closeAll(),
+          browserManager.shutdown().catch((error: unknown) => log(`browser: ${String(error)}`)),
+        ]);
       })();
       const graceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS;
       let timer: NodeJS.Timeout | undefined;
@@ -341,7 +350,10 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         }),
       ]);
       clearTimeout(timer);
-      if (late) log(`sessions did not close within ${graceMs} ms; ending their processes`);
+      if (late) {
+        log(`sessions did not close within ${graceMs} ms; ending their processes`);
+        files.closeAll();
+      }
       await supervisor.killAll(opts.sweepDescendants ?? false);
       for (const conn of connections) conn.close("runner stopping");
       wss.close();
@@ -354,7 +366,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       stopped = true;
       try {
         if (!superseded) journal.close();
-        else journal.cancelScheduled();
+        else journal.disable();
       } catch (error) {
         log(`journal: ${String(error)}`);
       }

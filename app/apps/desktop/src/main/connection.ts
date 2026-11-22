@@ -67,10 +67,16 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
       if (!started) throw new Error("The server started without an install token");
       return { url: ready.url, token: started, version: ready.version, server };
     } catch (error) {
+      if (
+        opts.signal?.aborted ||
+        (error instanceof ServerStartError && error.message === "Server start cancelled")
+      ) {
+        throw new ServerStartError("Server start cancelled", null);
+      }
       lastError = error;
       const inUse = error instanceof ServerStartError && error.code === "EADDRINUSE";
       log(`server: could not start on port ${port}: ${String(error)}`);
-      if (!inUse || opts.signal?.aborted) break;
+      if (!inUse) break;
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));

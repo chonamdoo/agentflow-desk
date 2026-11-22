@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connect } from "../src/main/connection";
-import { rotateLog, ServerProcess } from "../src/main/server-process";
+import { rotateLog, ServerProcess, ServerStartError } from "../src/main/server-process";
 import { serverLog } from "../src/server/log";
 
 const STUCK = resolve(__dirname, "support/stuck-server.mjs");
@@ -44,7 +44,10 @@ describe("ServerProcess.start", () => {
       vi.stubEnv("ZDOTDIR", home);
       vi.stubEnv("PATH", systemPath);
       vi.stubEnv("STUCK_SERVER_MODE", "record-path");
-      writeFileSync(join(home, ".zprofile"), 'export PATH="$ZDOTDIR/homebrew/bin:$PATH"\n');
+      writeFileSync(
+        join(home, ".zprofile"),
+        `export PATH="$ZDOTDIR/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n`,
+      );
       writeFileSync(
         join(home, ".zshrc"),
         `if [[ $PATH == "$ZDOTDIR/homebrew/bin:"* ]]; then
@@ -80,12 +83,44 @@ describe("ServerProcess.start", () => {
       vi.stubEnv("ZDOTDIR", home);
       vi.stubEnv("PATH", systemPath);
       vi.stubEnv("STUCK_SERVER_MODE", "record-path");
-      writeFileSync(join(home, ".zprofile"), 'export PATH="$ZDOTDIR/homebrew/bin:$PATH"\n');
+      writeFileSync(
+        join(home, ".zprofile"),
+        `export PATH="$ZDOTDIR/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n`,
+      );
       try {
         await server.start();
         const path = readFileSync(join(home, "server-path"), "utf8");
         expect(path).toBe(systemPath);
         expect(path).not.toContain("homebrew/bin");
+      } finally {
+        await server.stop({ stopRunner: false });
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== "darwin")(
+    "preserves launcher-provided PATH entries when merging macOS login shell PATH",
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), "codeden-shell-launcher-path-"));
+      dirs.push(home);
+      const server = stuckServer([], home);
+      const systemPath = "/custom/launcher/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+      vi.stubEnv("SHELL", "/bin/zsh");
+      vi.stubEnv("ZDOTDIR", home);
+      vi.stubEnv("PATH", systemPath);
+      vi.stubEnv("STUCK_SERVER_MODE", "record-path");
+      writeFileSync(
+        join(home, ".zprofile"),
+        `export PATH="$ZDOTDIR/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n`,
+      );
+      try {
+        await server.start();
+        const path = readFileSync(join(home, "server-path"), "utf8");
+        expect(path.split(":").slice(0, 2)).toEqual([
+          "/custom/launcher/bin",
+          join(home, "homebrew/bin"),
+        ]);
+        expect(process.env.PATH).toBe(systemPath);
       } finally {
         await server.stop({ stopRunner: false });
       }
@@ -144,6 +179,31 @@ describe("ServerProcess.stop", () => {
         log: () => {},
       }),
     ).rejects.toThrow("Server start cancelled");
+  });
+
+  it("stops retry on port 0 when connect is aborted after EADDRINUSE", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-connect-port0-abort-"));
+    dirs.push(home);
+    const controller = new AbortController();
+    const created: unknown[] = [];
+    await expect(
+      connect({
+        args: { home, port: null, hidden: false, fake: true, deepLink: null },
+        serverEntry: STUCK,
+        signal: controller.signal,
+        onServerCreated: (s) => {
+          created.push(s);
+          vi.spyOn(s, "start").mockImplementation(async () => {
+            controller.abort();
+            throw new ServerStartError("address already in use", "EADDRINUSE");
+          });
+        },
+        onUpdateCommand: () => {},
+        onUnexpectedExit: () => {},
+        log: () => {},
+      }),
+    ).rejects.toThrow("Server start cancelled");
+    expect(created.length).toBe(1);
   });
 });
 

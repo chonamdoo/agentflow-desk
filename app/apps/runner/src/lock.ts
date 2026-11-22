@@ -36,6 +36,9 @@ export async function probeRunner(lock: RunnerLock, timeoutMs = 3_000): Promise<
 const START_SLACK_MS = 2_000;
 
 function parseTokens(line: string): string[] {
+  if (line.includes("\0")) {
+    return line.replace(/\0+$/, "").split("\0");
+  }
   const tokens: string[] = [];
   const re = /(?:[^\s"']+|"[^"]*"|'[^']*')+/g;
   let match = re.exec(line);
@@ -50,9 +53,9 @@ function parseTokens(line: string): string[] {
   return tokens;
 }
 
-function passesHome(line: string, home: string): boolean {
+function passesHome(line: string, home: string, argv?: string[] | null): boolean {
   if (!home) return false;
-  const tokens = parseTokens(line);
+  const tokens = argv && argv.length > 0 ? argv : parseTokens(line);
   let homeIdx = -1;
   let passedHome: string | undefined;
   for (let i = 0; i < tokens.length; i++) {
@@ -70,27 +73,54 @@ function passesHome(line: string, home: string): boolean {
     }
   }
   if (homeIdx === -1 || passedHome !== home) return false;
-  const leaderTokens = tokens.slice(0, homeIdx);
-  for (let i = 0; i < leaderTokens.length; i++) {
-    const token = leaderTokens[i];
-    if (!token) continue;
-    if (token === "codeden" && leaderTokens[i + 1] === "runner") return true;
-    if (token.startsWith("-")) continue;
-    const basename = token.split(/[\\/]/).pop();
-    if (
-      basename &&
-      /^(?:codeden-runner|runner(?:\.(?:[cm]?[jt]s|exe))?|main\.[jt]s)$/i.test(basename)
-    ) {
-      return true;
+  const base0 = tokens[0]?.split(/[\\/]/).pop()?.toLowerCase();
+  if (!base0) return false;
+  if (base0 === "codeden-runner" || base0 === "codeden-runner.exe") return true;
+  if ((base0 === "codeden" || base0 === "codeden.exe") && tokens[1] === "runner") return true;
+  if (/^(?:runner(?:\.(?:[cm]?[jt]s|exe))?|main\.[jt]s)$/i.test(base0)) return true;
+  const isInterpreter = /^(?:node|nodejs|bun|tsx|ts-node|deno|electron)(?:\.exe)?$/i.test(base0);
+  if (isInterpreter) {
+    let scriptIdx = -1;
+    for (let i = 1; i < homeIdx; i++) {
+      const t = tokens[i];
+      if (!t) continue;
+      if (t === "-e" || t === "--eval" || t === "-p" || t === "--print") {
+        if (i + 1 < homeIdx && tokens[i + 1] === "setInterval(() => {}, 1000)" && i + 2 < homeIdx) {
+          i += 2;
+          continue;
+        }
+        break;
+      }
+      if (t === "-r" || t === "--require" || t === "--loader" || t === "--import") {
+        i++;
+        continue;
+      }
+      if (t.startsWith("-")) continue;
+      scriptIdx = i;
+      break;
     }
+    if (scriptIdx === -1) return false;
+    const scriptBase = tokens[scriptIdx]?.split(/[\\/]/).pop()?.toLowerCase();
+    return Boolean(
+      scriptBase &&
+        /^(?:codeden-runner|runner(?:\.(?:[cm]?[jt]s|exe))?|main\.[jt]s)$/i.test(scriptBase),
+    );
   }
   return false;
 }
 
 export function isLockOwner(row: ProcessRow | undefined, lock: RunnerLock, home: string): boolean {
-  if (row?.pid !== lock.pid || row.startedAt === null || row.commandLine === null) return false;
+  if (
+    row?.pid !== lock.pid ||
+    row.startedAt === null ||
+    (!row.commandLine && (!row.argv || row.argv.length === 0))
+  ) {
+    return false;
+  }
   const written = Date.parse(lock.startedAt);
-  return row.startedAt <= written + START_SLACK_MS && passesHome(row.commandLine, home);
+  return (
+    row.startedAt <= written + START_SLACK_MS && passesHome(row.commandLine ?? "", home, row.argv)
+  );
 }
 
 /** Throw when another live runner owns this home; claim the lock for this process. */

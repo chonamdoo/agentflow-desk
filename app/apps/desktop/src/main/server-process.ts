@@ -1,6 +1,5 @@
-import { type ChildProcess, execFile, fork } from "node:child_process";
+import { type ChildProcess, fork } from "node:child_process";
 import { mkdirSync, openSync, renameSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname } from "node:path";
 
 /** The server log is moved aside to `<file>.1` (one copy kept) when it grows past this. */
@@ -23,25 +22,7 @@ import {
   DesktopServerMessage,
   type DesktopUpdateCommand,
 } from "@codeden/contracts";
-
-async function macLoginPath(): Promise<string | undefined> {
-  if (process.platform !== "darwin") return undefined;
-  if (process.env.CODEDEN_LOGIN_SHELL === "0") return undefined;
-
-  return new Promise((resolve) => {
-    const shell = process.env.SHELL || "/bin/zsh";
-    const child = execFile(
-      shell,
-      ["-i", "-l", "-c", "command printf '\\000%s\\000' \"$PATH\""],
-      { cwd: homedir(), timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024 },
-      (error, stdout) => {
-        const [, path, trailing] = stdout.split("\0");
-        resolve(!error && trailing !== undefined && path ? path : undefined);
-      },
-    );
-    child.stdin?.end();
-  });
-}
+import { mergeShellPath, readLoginShellPath } from "@codeden/providers";
 
 export interface ServerReady {
   url: string;
@@ -92,8 +73,10 @@ export class ServerProcess {
 
   async start(): Promise<ServerReady> {
     this.stopping = false;
-    const loginPath = await macLoginPath();
+    const loginPath = process.platform === "darwin" ? await readLoginShellPath() : null;
     if (this.stopping) throw new ServerStartError("Server start cancelled", null);
+    const currentPath = process.env.PATH ?? "";
+    const mergedPath = loginPath ? mergeShellPath(currentPath, loginPath) : currentPath;
     mkdirSync(dirname(this.opts.logFile), { recursive: true });
     rotateLog(this.opts.logFile);
     const out = openSync(this.opts.logFile, "a");
@@ -103,7 +86,8 @@ export class ServerProcess {
       stdio: ["ignore", out, out, "ipc"],
       env: {
         ...process.env,
-        ...(loginPath ? { PATH: loginPath } : {}),
+        ...(mergedPath ? { PATH: mergedPath } : {}),
+        ...(loginPath ? { CODEDEN_LOGIN_SHELL_APPLIED: "1" } : {}),
         CODEDEN_DEPS_INSTALLER: "registry",
       },
       windowsHide: true,

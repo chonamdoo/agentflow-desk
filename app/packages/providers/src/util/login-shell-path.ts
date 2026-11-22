@@ -43,6 +43,7 @@ export function readLoginShellPath(
   opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<string | null> {
   const env = opts.env ?? process.env;
+  if (env.CODEDEN_LOGIN_SHELL === "0") return Promise.resolve(null);
   const shell = env.SHELL?.startsWith("/") ? env.SHELL : "/bin/sh";
   const mark = `_CODEDEN_PATH_${randomBytes(8).toString("hex")}_`;
   // `echo`, `;` and an absolute `printenv` work the same in sh, bash, zsh and fish.
@@ -159,6 +160,10 @@ export async function applyLoginShellPath(opts: LoginShellPathOptions = {}): Pro
   if (!usesLoginShellPath(opts.platform)) return [];
   // An escape hatch for a shell whose startup files misbehave without a terminal.
   if ((opts.env ?? process.env).CODEDEN_LOGIN_SHELL === "0") return [];
+  if ((opts.env ?? process.env).CODEDEN_LOGIN_SHELL_APPLIED === "1") {
+    enabled = true;
+    return [];
+  }
   enabled = true;
   return mergeInto(opts, true);
 }
