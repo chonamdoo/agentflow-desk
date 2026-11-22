@@ -73,6 +73,26 @@ def _require_systemd_user():
         pytest.fail(f"systemd user manager is not active: rc={res.returncode} {res.stdout} {res.stderr}")
 
 
+def _delegate_env(tmp_path: Path):
+    xdg_state = tmp_path / "xdg-state"
+    state_root = xdg_state / "agent-flow"
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "XDG_STATE_HOME": str(xdg_state),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "LC_ALL": "C",
+        "LANG": "C",
+    }
+    if "XDG_RUNTIME_DIR" in os.environ:
+        env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
+    if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    return state_root, home, env
+
+
 def _run_cmd(cmd, env=None, cwd=None, timeout=30.0):
     return subprocess.run(
         cmd,
@@ -87,22 +107,8 @@ def _run_cmd(cmd, env=None, cwd=None, timeout=30.0):
 def test_init_delegate_writes_fixed_root(tmp_path: Path):
     _require_systemd_user()
     af_bin = harness.default_af_bin()
-    repo = harness.new_repo(tmp_path / "repo", binary=af_bin)
-    state_root = tmp_path / "state"
-    home = tmp_path / "home"
-    home.mkdir(parents=True, exist_ok=True)
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(home),
-        "XDG_STATE_HOME": str(state_root),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "LC_ALL": "C",
-        "LANG": "C",
-    }
-    if "XDG_RUNTIME_DIR" in os.environ:
-        env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
-    if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
-        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    state_root, home, env = _delegate_env(tmp_path)
+    repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
 
     init_res = _run_cmd([str(af_bin), "scope", "init", "--delegate"], env=env, cwd=repo.path)
     assert init_res.returncode == 0, f"af scope init --delegate failed: {init_res.stdout}{init_res.stderr}"
@@ -133,22 +139,8 @@ def test_two_login_sessions_same_root(tmp_path: Path):
     _require_systemd_user()
     af_bin = harness.default_af_bin()
     seam_bin = harness.seam_af_bin()
-    repo = harness.new_repo(tmp_path / "repo", binary=af_bin)
-    state_root = tmp_path / "state"
-    home = tmp_path / "home"
-    home.mkdir(parents=True, exist_ok=True)
-    base_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(home),
-        "XDG_STATE_HOME": str(state_root),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "LC_ALL": "C",
-        "LANG": "C",
-    }
-    if "XDG_RUNTIME_DIR" in os.environ:
-        base_env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
-    if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
-        base_env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    state_root, home, base_env = _delegate_env(tmp_path)
+    repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
 
     init_res = _run_cmd([str(af_bin), "scope", "init", "--delegate"], env=base_env, cwd=repo.path)
     assert init_res.returncode == 0, f"scope init --delegate failed: {init_res.stdout}{init_res.stderr}"
@@ -166,7 +158,14 @@ def test_two_login_sessions_same_root(tmp_path: Path):
     assert board2["scope"]["root"] == fixed_root
     assert board1["scope"]["root"] == board2["scope"]["root"]
 
-    run_res = harness.start_run(repo, origin="card:delegate-two-sessions", binary=af_bin, env=env1)
+    run_res = harness.start_run(
+        repo,
+        origin="card:delegate-two-sessions",
+        binary=af_bin,
+        state_root=state_root,
+        home=home,
+        env=env1,
+    )
     run_id = run_res.run_id
     assert run_id is not None
 
@@ -200,27 +199,20 @@ def test_worker_joins_from_login_shell(tmp_path: Path):
     _require_systemd_user()
     af_bin = harness.default_af_bin()
     seam_bin = harness.seam_af_bin()
-    repo = harness.new_repo(tmp_path / "repo", binary=af_bin)
-    state_root = tmp_path / "state"
-    home = tmp_path / "home"
-    home.mkdir(parents=True, exist_ok=True)
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(home),
-        "XDG_STATE_HOME": str(state_root),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "LC_ALL": "C",
-        "LANG": "C",
-    }
-    if "XDG_RUNTIME_DIR" in os.environ:
-        env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
-    if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
-        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    state_root, home, env = _delegate_env(tmp_path)
+    repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
 
     _run_cmd([str(af_bin), "scope", "init", "--delegate"], env=env, cwd=repo.path)
     fixed_root = Path(json.loads((state_root / "scope.json").read_text("utf-8"))["root"])
 
-    run_res = harness.start_run(repo, origin="card:login-shell-work", binary=af_bin, env=env)
+    run_res = harness.start_run(
+        repo,
+        origin="card:login-shell-work",
+        binary=af_bin,
+        state_root=state_root,
+        home=home,
+        env=env,
+    )
     run_id = run_res.run_id
     assert run_id is not None
 
@@ -240,7 +232,14 @@ def test_worker_joins_from_login_shell(tmp_path: Path):
     _run_cmd([str(af_bin), "abort", "--run", run_id], env=env, cwd=repo.path)
     wproc.wait(timeout=10)
 
-    dis_run = harness.start_run(repo, origin="card:login-shell-dis", binary=af_bin, env=env)
+    dis_run = harness.start_run(
+        repo,
+        origin="card:login-shell-dis",
+        binary=af_bin,
+        state_root=state_root,
+        home=home,
+        env=env,
+    )
     assert dis_run.run_id is not None
     dis_env = dict(env)
     dis_env["AF_TEST_DISABLE"] = "reexec"
@@ -266,28 +265,21 @@ def test_reexec_once(tmp_path: Path):
     _require_systemd_user()
     seam_bin = harness.seam_af_bin()
     af_bin = harness.default_af_bin()
-    repo = harness.new_repo(tmp_path / "repo", binary=af_bin)
-    state_root = tmp_path / "state"
-    home = tmp_path / "home"
-    home.mkdir(parents=True, exist_ok=True)
+    state_root, home, env = _delegate_env(tmp_path)
+    repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
     fault_log = tmp_path / "fault.log"
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(home),
-        "XDG_STATE_HOME": str(state_root),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "AF_TEST_FAULT_LOG": str(fault_log),
-        "LC_ALL": "C",
-        "LANG": "C",
-    }
-    if "XDG_RUNTIME_DIR" in os.environ:
-        env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
-    if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
-        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    env["AF_TEST_FAULT_LOG"] = str(fault_log)
     env.pop("AF_SCOPE_REEXEC", None)
 
     _run_cmd([str(af_bin), "scope", "init", "--delegate"], env=env, cwd=repo.path)
-    run_res = harness.start_run(repo, origin="card:reexec-once", binary=af_bin, env=env)
+    run_res = harness.start_run(
+        repo,
+        origin="card:reexec-once",
+        binary=af_bin,
+        state_root=state_root,
+        home=home,
+        env=env,
+    )
     run_id = run_res.run_id
     assert run_id is not None
 
@@ -315,25 +307,18 @@ def test_worker_cannot_reach_user_manager_by_env(tmp_path: Path):
     _require_systemd_user()
     af_bin = harness.default_af_bin()
     seam_bin = harness.seam_af_bin()
-    repo = harness.new_repo(tmp_path / "repo", binary=af_bin)
-    state_root = tmp_path / "state"
-    home = tmp_path / "home"
-    home.mkdir(parents=True, exist_ok=True)
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(home),
-        "XDG_STATE_HOME": str(state_root),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "LC_ALL": "C",
-        "LANG": "C",
-    }
-    if "XDG_RUNTIME_DIR" in os.environ:
-        env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
-    if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
-        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    state_root, home, env = _delegate_env(tmp_path)
+    repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
 
     _run_cmd([str(af_bin), "scope", "init", "--delegate"], env=env, cwd=repo.path)
-    run_res = harness.start_run(repo, origin="card:worker-env-reach", binary=af_bin, env=env)
+    run_res = harness.start_run(
+        repo,
+        origin="card:worker-env-reach",
+        binary=af_bin,
+        state_root=state_root,
+        home=home,
+        env=env,
+    )
     run_id = run_res.run_id
     assert run_id is not None
 
@@ -350,7 +335,14 @@ def test_worker_cannot_reach_user_manager_by_env(tmp_path: Path):
     )
     assert exec_res.returncode == 0, f"worker reached user manager unexpectedly: {exec_res.stdout}{exec_res.stderr}"
 
-    run_res2 = harness.start_run(repo, origin="card:worker-env-dis", binary=af_bin, env=env)
+    run_res2 = harness.start_run(
+        repo,
+        origin="card:worker-env-dis",
+        binary=af_bin,
+        state_root=state_root,
+        home=home,
+        env=env,
+    )
     assert run_res2.run_id is not None
     dis_env = dict(env)
     dis_env["AF_TEST_DISABLE"] = "worker_env"
@@ -370,25 +362,18 @@ def test_worker_cannot_reach_user_manager_by_env(tmp_path: Path):
 def test_keeper_death_is_reboot(tmp_path: Path):
     _require_systemd_user()
     af_bin = harness.default_af_bin()
-    repo = harness.new_repo(tmp_path / "repo", binary=af_bin)
-    state_root = tmp_path / "state"
-    home = tmp_path / "home"
-    home.mkdir(parents=True, exist_ok=True)
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(home),
-        "XDG_STATE_HOME": str(state_root),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "LC_ALL": "C",
-        "LANG": "C",
-    }
-    if "XDG_RUNTIME_DIR" in os.environ:
-        env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
-    if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
-        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    state_root, home, env = _delegate_env(tmp_path)
+    repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
 
     _run_cmd([str(af_bin), "scope", "init", "--delegate"], env=env, cwd=repo.path)
-    run_res = harness.start_run(repo, origin="card:keeper-reboot", binary=af_bin, env=env)
+    run_res = harness.start_run(
+        repo,
+        origin="card:keeper-reboot",
+        binary=af_bin,
+        state_root=state_root,
+        home=home,
+        env=env,
+    )
     run_id = run_res.run_id
     assert run_id is not None
 
