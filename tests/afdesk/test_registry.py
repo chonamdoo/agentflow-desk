@@ -200,7 +200,7 @@ def test_auto_register_on_first_start(tmp_path: Path):
     pj1 = _read_project_json(repo1.common)
     assert pj1["id"] == id1
 
-    global_ctl = state / "global.control.jsonl"
+    global_ctl = state / "control.jsonl"
     assert global_ctl.is_file()
     global_lines = [json.loads(line) for line in global_ctl.read_text(encoding="utf-8").splitlines() if line.strip()]
     added_record = next(r for r in global_lines if r.get("type") == "project.added" and r.get("payload", {}).get("id") == id1)
@@ -307,83 +307,54 @@ def test_status_all_same_from_anywhere(tmp_path: Path):
 
 def test_project_flag_same_bytes_from_other_dir(tmp_path: Path):
     af = harness.seam_af_bin()
-    state = tmp_path / "state"
-    home = tmp_path / "home"
-
-    repo_dir = tmp_path / "repo"
-    repo = harness.new_repo(repo_dir, binary=af, state_root=state, home=home)
-    pid = _repo_id(repo.common)
-    harness.run_af_env(["project", "add"], cwd=repo.path, state_root=state, home=home, binary=af)
-
-    clock_file = tmp_path / "clock"
-    clock_file.write_text("1000\n", encoding="utf-8")
-    seed_file = tmp_path / "seed"
-    seed_file.write_text("constant_seed_for_k12_test\n", encoding="utf-8")
-
+    base_dir = tmp_path / "scenario"
+    state = base_dir / "state"
+    home = base_dir / "home"
+    repo_dir = base_dir / "repo"
+    clock_file = base_dir / "clock"
+    seed_file = base_dir / "seed"
     det_env = {
         "AF_TEST_IDENTITY": "path",
         "AF_TEST_ID_SEED": str(seed_file),
         "AF_TEST_CLOCK": str(clock_file),
+        "AF_TEST_DISABLE": "guard,sup_watch,timer,sweep",
     }
-
     req_id = "0192f3a4-5b6c-7000-8000-000000000001"
-    res_start1 = harness.run_af_env(
-        ["start", "--request-id", req_id, "--origin", "card:s1", "--composition", "core-stage1"],
-        cwd=repo.path,
-        state_root=state,
-        home=home,
-        binary=af,
-        env=det_env,
-    )
-    assert res_start1.returncode == 0, res_start1.stderr
-    res_abort1 = harness.run_af_env(
-        ["abort", "--request", req_id],
-        cwd=repo.path,
-        state_root=state,
-        home=home,
-        binary=af,
-        env=det_env,
-    )
-    assert res_abort1.returncode == 0, res_abort1.stderr
 
-    control_bytes_1 = (repo.common / "agent-flow" / "control.jsonl").read_bytes()
-    runs1 = sorted([p for p in (repo.common / "agent-flow" / "runs").iterdir() if p.is_dir()])
-    assert len(runs1) == 1
-    ledger_bytes_1 = (runs1[0] / "ledger.jsonl").read_bytes()
+    def run_scenario(use_project_flag: bool) -> tuple[bytes, bytes]:
+        base_dir.mkdir()
+        clock_file.write_text("1000\n", encoding="utf-8")
+        seed_file.write_text("constant_seed_for_k12_test\n", encoding="utf-8")
+        repo = harness.new_repo(
+            repo_dir, binary=af, state_root=state, home=home, env=det_env, commit_date="1735689600 +0000",
+        )
+        added = harness.run_af_env(
+            ["project", "add"], cwd=repo.path, state_root=state, home=home, binary=af, env=det_env,
+        )
+        assert added.returncode == 0, added.stderr
 
-    repo2_dir = tmp_path / "repo2"
-    repo2 = harness.new_repo(repo2_dir, binary=af, state_root=state, home=home)
-    pid2 = _repo_id(repo2.common)
-    harness.run_af_env(["project", "add"], cwd=repo2.path, state_root=state, home=home, binary=af)
+        selector = ["--project", _repo_id(repo.common)] if use_project_flag else []
+        cwd = home if use_project_flag else repo.path
+        started = harness.run_af_env(
+            [*selector, "start", "--request-id", req_id, "--origin", "card:s1", "--composition", "core-stage1"],
+            cwd=cwd, state_root=state, home=home, binary=af, env=det_env,
+        )
+        assert started.returncode == 0, started.stderr
+        aborted = harness.run_af_env(
+            [*selector, "abort", "--request", req_id],
+            cwd=cwd, state_root=state, home=home, binary=af, env=det_env,
+        )
+        assert aborted.returncode == 0, aborted.stderr
 
-    clock_file.write_text("1000\n", encoding="utf-8")
-    seed_file.write_text("constant_seed_for_k12_test\n", encoding="utf-8")
-    (state / ".af-test-id-counter").unlink(missing_ok=True)
+        runtime = repo.common / "agent-flow"
+        runs = [p for p in (runtime / "runs").iterdir() if p.is_dir()]
+        assert len(runs) == 1
+        return (runtime / "control.jsonl").read_bytes(), (runs[0] / "ledger.jsonl").read_bytes()
 
-    res_start2 = harness.run_af_env(
-        ["--project", pid2, "start", "--request-id", req_id, "--origin", "card:s1", "--composition", "core-stage1"],
-        cwd=home,
-        state_root=state,
-        home=home,
-        binary=af,
-        env=det_env,
-    )
-    assert res_start2.returncode == 0, res_start2.stderr
-    res_abort2 = harness.run_af_env(
-        ["--project", pid2, "abort", "--request", req_id],
-        cwd=home,
-        state_root=state,
-        home=home,
-        binary=af,
-        env=det_env,
-    )
-    assert res_abort2.returncode == 0, res_abort2.stderr
-
-    control_bytes_2 = (repo2.common / "agent-flow" / "control.jsonl").read_bytes()
+    control_bytes_1, ledger_bytes_1 = run_scenario(use_project_flag=False)
+    shutil.rmtree(base_dir)
+    control_bytes_2, ledger_bytes_2 = run_scenario(use_project_flag=True)
     assert control_bytes_1 == control_bytes_2
-    runs2 = sorted([p for p in (repo2.common / "agent-flow" / "runs").iterdir() if p.is_dir()])
-    assert len(runs2) == 1
-    ledger_bytes_2 = (runs2[0] / "ledger.jsonl").read_bytes()
     assert ledger_bytes_1 == ledger_bytes_2
 
 
@@ -402,15 +373,23 @@ def test_reconcile_all_covers_registered(tmp_path: Path):
     harness.start_run(repo1, request_id=req1, origin="card:c1", composition="core-stage1", binary=af, state_root=state, home=home)
     harness.start_run(repo2, request_id=req2, origin="card:c2", composition="core-stage1", binary=af, state_root=state, home=home)
 
-    harness.run_af_env(["abort", "--request", req1], cwd=repo1.path, state_root=state, home=home, binary=af, env={"AF_TEST_DISABLE": "guard,sup_watch,timer,sweep"})
-    harness.run_af_env(["abort", "--request", req2], cwd=repo2.path, state_root=state, home=home, binary=af, env={"AF_TEST_DISABLE": "guard,sup_watch,timer,sweep"})
+    abort_env = {
+        "AF_TEST_DISABLE": "guard,sup_watch,timer,sweep",
+        "AF_TEST_FAULT": "abort.intent_written:kill",
+    }
+    for repo, request_id in ((repo1, req1), (repo2, req2)):
+        aborted = harness.run_af_env(
+            ["abort", "--request", request_id],
+            cwd=repo.path, state_root=state, home=home, binary=af, env=abort_env,
+        )
+        assert aborted.returncode == -signal.SIGKILL, aborted.stderr
 
     res_doc_before = harness.run_af_env(["doctor", "--all"], cwd=home, state_root=state, home=home, binary=af)
     assert res_doc_before.returncode == 0, res_doc_before.stderr
     doc_before = json.loads(res_doc_before.stdout)
-    assert len(doc_before.get("projects", [])) == 2
+    assert len(doc_before["projects"]) == 2
     for p in doc_before["projects"]:
-        assert len(p.get("pending_cleanup", [])) > 0
+        assert len(p["pending_cleanup"]) > 0
 
     res_rec = harness.run_af_env(["reconcile", "--all"], cwd=home, state_root=state, home=home, binary=af)
     assert res_rec.returncode == 0, res_rec.stderr
@@ -418,8 +397,9 @@ def test_reconcile_all_covers_registered(tmp_path: Path):
     res_doc = harness.run_af_env(["doctor", "--all"], cwd=home, state_root=state, home=home, binary=af)
     assert res_doc.returncode == 0, res_doc.stderr
     doc = json.loads(res_doc.stdout)
-    for p in doc.get("projects", []):
-        assert p.get("pending_cleanup", []) == []
+    assert len(doc["projects"]) == 2
+    for p in doc["projects"]:
+        assert p["pending_cleanup"] == []
 
 
 def test_state_root_pin(tmp_path: Path):
@@ -724,25 +704,32 @@ def test_start_args_too_large(tmp_path: Path):
 
 
 def test_refused_request_is_tombstoned(tmp_path: Path):
-    af = harness.default_af_bin()
+    af = harness.seam_af_bin()
     state = tmp_path / "state"
     home = tmp_path / "home"
     repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
 
     req_id = _req_id()
     orig = "card:refused"
+    readme = repo.path / "README.md"
+    original_readme = readme.read_bytes()
+    readme.write_text("dirty\n", encoding="utf-8")
+    start_args = ["start", "--request-id", req_id, "--origin", orig, "--composition", "core-stage1"]
+    human_env = {"AF_HUMAN_SURFACE": "1"}
     res = harness.run_af_env(
-        ["start", "--request-id", req_id, "--origin", orig, "--flow", "nonexistent_flow@999", "--reason", "test"],
+        start_args,
         cwd=repo.path,
         state_root=state,
         home=home,
         binary=af,
+        env=human_env,
     )
-    assert res.returncode == 2, res.stdout
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "dirty_leader" in res.stderr, res.stderr
 
     ctl_lines = [json.loads(line) for line in (repo.common / "agent-flow" / "control.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     tombstone = next(r for r in ctl_lines if r.get("type") == "start.cancelled" and r.get("payload", {}).get("request_id") == req_id)
-    assert tombstone["payload"]["cause"] == "refused:route_invalid"
+    assert tombstone["payload"]["cause"] == "refused:dirty_leader"
     assert tombstone["payload"]["by"] == "human"
 
     res_board = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=af)
@@ -750,23 +737,24 @@ def test_refused_request_is_tombstoned(tmp_path: Path):
     board = json.loads(res_board.stdout)
     matching_req = next(r for r in board["requests"] if r["request_id"] == req_id)
     assert matching_req["state"] == "cancelled"
-    assert matching_req["refused"] is not None
+    assert matching_req["refused"] == "dirty_leader"
 
     matching_card = next(c for c in board["cards"] if c["request_id"] == req_id)
     assert matching_card["card_state"] == "CANCELLED"
 
     res_retry = harness.run_af_env(
-        ["start", "--request-id", req_id, "--origin", orig, "--composition", "core-stage1"],
+        start_args,
         cwd=repo.path,
         state_root=state,
         home=home,
         binary=af,
+        env=human_env,
     )
     assert res_retry.returncode == 2, res_retry.stdout
     assert "start_cancelled" in res_retry.stderr
 
-    seam = harness.seam_af_bin()
-    with harness.scope_root_ctx(binary=seam, state_root=state, home=home, repo=repo):
+    readme.write_bytes(original_readme)
+    with harness.scope_root_ctx(binary=af, state_root=state, home=home, repo=repo):
         req_busy = _req_id()
         orig_busy = "card:transientbusy"
         fault_log = tmp_path / "busy.fault.log"
@@ -775,7 +763,7 @@ def test_refused_request_is_tombstoned(tmp_path: Path):
             cwd=repo.path,
             state_root=state,
             home=home,
-            binary=seam,
+            binary=af,
             env={
                 "AF_TEST_FAULT": "start.before_create_lock:hang",
                 "AF_TEST_FAULT_LOG": str(fault_log),
@@ -788,7 +776,7 @@ def test_refused_request_is_tombstoned(tmp_path: Path):
                 cwd=repo.path,
                 state_root=state,
                 home=home,
-                binary=seam,
+                binary=af,
             )
             assert res_busy.returncode == 3, res_busy.stdout + res_busy.stderr
             assert "busy" in res_busy.stderr, res_busy.stderr
@@ -796,7 +784,7 @@ def test_refused_request_is_tombstoned(tmp_path: Path):
             ctl_lines_busy = [json.loads(line) for line in (repo.common / "agent-flow" / "control.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
             assert not any(r.get("type") == "start.cancelled" and r.get("payload", {}).get("request_id") == req_busy for r in ctl_lines_busy)
 
-            res_board_busy = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=seam)
+            res_board_busy = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=af)
             assert res_board_busy.returncode == 0
             board_busy = json.loads(res_board_busy.stdout)
             matching_req_busy = next(r for r in board_busy["requests"] if r["request_id"] == req_busy)
@@ -805,18 +793,12 @@ def test_refused_request_is_tombstoned(tmp_path: Path):
             matching_card_busy = next(c for c in board_busy["cards"] if c["origin"] == orig_busy)
             assert matching_card_busy["card_state"] == "QUEUED"
         finally:
-            try:
-                os.kill(proc1.pid, signal.SIGCONT)
-            except OSError:
-                pass
-            try:
-                os.kill(proc1.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            try:
-                proc1.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+            proc1.kill()
+            proc1.wait(timeout=5)
+            cleaned = harness.run_af_env(
+                ["abort", "--request", req_busy], cwd=repo.path, state_root=state, home=home, binary=af,
+            )
+            assert cleaned.returncode == 0, cleaned.stdout + cleaned.stderr
 
 
 def test_host_claim_changes_card_host(tmp_path: Path):

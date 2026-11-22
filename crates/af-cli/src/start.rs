@@ -4643,7 +4643,7 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
     // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
     // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
     // before seal_all secret check in `tests/test_auto_assemble.py`).
-    let text_fields: [(&str, Option<&str>); 8] = [
+    let text_fields = [
         ("--title", opts.title.as_deref()),
         ("--reason", opts.reason.as_deref()),
         ("--origin", opts.origin.as_deref()),
@@ -4651,6 +4651,7 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
         ("--composition", opts.composition.as_deref()),
         ("--profile", opts.profile.as_deref()),
         ("--spec", opts.spec.as_deref()),
+        ("--route", opts.route.as_deref()),
         ("--host", opts.host.as_deref()),
     ];
     for (flag, val) in text_fields {
@@ -4671,7 +4672,7 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             ));
         }
     }
-    if let Some(path) = &opts.route {
+    let route = if let Some(path) = &opts.route {
         let route = read_route(ctx, path)?;
         if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
             && af_core::secret::secret_shaped(reason_str).is_some()
@@ -4681,15 +4682,96 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
                 "route.recorded.payload.reason is secret-shaped — nothing was recorded",
             ));
         }
+        Some(route)
+    } else {
+        None
+    };
+    if let Some(flow) = &opts.flow
+        && crate::routing::split(flow).is_none()
+    {
+        return Err(refuse(
+            "route_invalid",
+            format!("--flow {flow:?}: flow must be <id>@<version>"),
+        ));
     }
-    if let Some(flow) = &opts.flow {
-        if crate::routing::split(flow).is_none() {
-            return Err(refuse(
-                "route_invalid",
-                format!("--flow {flow:?}: flow must be <id>@<version>"),
-            ));
+    if opts.request_id.is_some() || opts.origin.is_some() {
+        validate_request_plan(opts, ctx, route)?;
+    }
+    validate_spec_text(opts, ctx)?;
+    if let Err(e) = crate::registry::auto_register(&ctx.common) {
+        eprintln!("af: warning: cannot record project registration in global control ledger: {e}");
+    }
+    Ok(())
+}
+
+fn validate_request_plan(opts: &Options, ctx: &Ctx, route: Option<Value>) -> R<()> {
+    let decls = declarations(ctx).map_err(decl_refusal)?;
+    let route = match (route, &opts.flow, &opts.reason) {
+        (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
+        (route, _, _) => route,
+    };
+    if let Some(route) = &route
+        && opts.composition.is_none()
+    {
+        return Err(route_refusal(crate::routing::without_composition(route)));
+    }
+    let comp = composition(opts, &decls)?;
+    if route.is_none()
+        && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
+    {
+        let resolved = format!("{}@{}", comp.id, comp.version);
+        let pinned = crate::routing::pin_label(pin);
+        if pinned != resolved {
+            let hint = if pin.get("id").is_some() {
+                format!(" (start without --composition, or with --composition {pinned})")
+            } else {
+                " (af start does not run a path-pinned team graph yet: change or remove `composition` in                      .agent-flow/team.yaml to start a kit graph)"
+                    .to_owned()
+            };
+            let mut r = refuse(
+                "composition_conflicts_team_pin",
+                format!(
+                    "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins;                          --composition asked for {resolved}{hint} — nothing was written"
+                ),
+            );
+            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+            r.extra
+                .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
+            return Err(r);
         }
     }
+    if opt_in(&comp.id, comp.version) && !opts.managed {
+        return Err(refuse(
+            "managed_required",
+            format!(
+                "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
+                comp.id, comp.version
+            ),
+        ));
+    }
+    if let Some(route) = &route {
+        let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
+        let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+        crate::routing::bind(
+            route,
+            opts.composition.as_deref(),
+            &format!("{}@{}", comp.id, comp.version),
+            team_pin,
+            &ids,
+        )
+        .map_err(|r| {
+            let mut refusal = route_refusal(r);
+            pin_guidance(&mut refusal, opts);
+            refusal
+        })?;
+        crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
+            .map_err(route_refusal)?;
+    }
+    let _ = providers(opts)?;
+    Ok(())
+}
+
+fn validate_spec_text(opts: &Options, ctx: &Ctx) -> R<()> {
     if let Some(spec_arg) = &opts.spec {
         let path = ctx.cwd.join(spec_arg);
         let bytes = fs::read(&path)
@@ -4741,9 +4823,6 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
                 ));
             }
         }
-    }
-    if let Err(e) = crate::registry::auto_register(&ctx.common) {
-        eprintln!("af: warning: cannot record project registration in global control ledger: {e}");
     }
     Ok(())
 }
