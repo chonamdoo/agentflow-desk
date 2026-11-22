@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application' version '8.8.0' apply false
+    id 'org.jetbrains.kotlin.android' version '2.0.0' apply false
+}
+
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+android {
+    namespace 'com.example.android'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.example.android'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+
+    sourceSets {
+        screenTest {
+            java.srcDirs = ['src/screenTest/java']
+            resources.srcDirs = ['src/screenTest/resources']
+        }
+    }
+}
+
+configurations {
+    screenTestImplementation.extendsFrom testImplementation
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.12.0'
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+    testImplementation 'junit:junit:4.13.2'
+    screenTestImplementation 'org.robolectric:robolectric:4.14.1'
+    screenTestImplementation 'androidx.test:core:1.5.0'
+}
+
+tasks.register('screenTest', Test) {
+    description = 'Runs Robolectric screen tests separately from unit tests.'
+    group = 'verification'
+    testClassesDirs = sourceSets.screenTest.output.classesDirs
+    classpath = sourceSets.screenTest.runtimeClasspath
+}

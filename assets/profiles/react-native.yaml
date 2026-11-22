@@ -21,6 +21,9 @@ gates:
     command: [npm, run, lint]
     required: false
     phase: pre-commit
+#  - id: e2e
+#    command: [npm, run, "test:screens"]
+#    timeout_s: 900
 test_paths:
   - "**/__tests__/**"
   - "**/*.test.ts"

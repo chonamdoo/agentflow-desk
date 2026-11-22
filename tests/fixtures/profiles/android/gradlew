@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+has_dry_run=0
+for arg in "$@"; do
+    if [ "$arg" = "--dry-run" ] || [ "$arg" = "-m" ]; then
+        has_dry_run=1
+        break
+    fi
+done
+
+if [ "$has_dry_run" -eq 1 ]; then
+    printf ':app:preBuild SKIPPED\n:app:compileDebugUnitTestSources SKIPPED\n:app:testDebugUnitTest SKIPPED\n:app:test SKIPPED\n'
+    exit 0
+fi
+
+cmd="${1:-}"
+
+if [ "$cmd" = "test" ]; then
+    if grep -q "return -1" src/main/java/com/example/android/MainActivity.kt 2>/dev/null; then
+        echo "Unit test failed: calculateCount returned -1" >&2
+        exit 1
+    fi
+    mkdir -p build/reports/tests/test
+    cat <<'EOF' > build/reports/tests/test/index.html
+<!DOCTYPE html>
+<html><body><h1>Android Unit Test Report</h1><p>Tests passed: ItemUnitTest</p></body></html>
+EOF
+    exit 0
+fi
+
+if [ "$cmd" = "screenTest" ]; then
+    if grep -q "return -1" src/main/java/com/example/android/MainActivity.kt 2>/dev/null; then
+        echo "Screen test failed: calculateCount returned -1" >&2
+        exit 1
+    fi
+    if ! grep -q "button.setOnClickListener" src/main/java/com/example/android/MainActivity.kt 2>/dev/null; then
+        echo "Screen test failed: button onClickListener missing" >&2
+        exit 1
+    fi
+    mkdir -p build/reports/tests/screenTest
+    cat <<'EOF' > build/reports/tests/screenTest/index.html
+<!DOCTYPE html>
+<html><body><h1>Android Screen Test Report</h1><p>Tests passed: MainActivityTest</p></body></html>
+EOF
+    exit 0
+fi
+
+exit 0

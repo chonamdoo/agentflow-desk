@@ -17,6 +17,9 @@ gates:
     command: ["./gradlew", test]
     required: true
     phase: pre-push
+#  - id: e2e
+#    command: ["./gradlew", e2eTest]
+#    timeout_s: 900
 test_paths:
   - "**/src/test/**"
 # The test closure's config part (§9 `evidence.test_first`): Gradle build

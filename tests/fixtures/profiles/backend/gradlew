@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+cmd="${1:-}"
+
+if [ "$cmd" = "test" ]; then
+    if grep -q "return null;" src/main/java/com/example/backend/ItemService.java 2>/dev/null; then
+        echo "Unit test failed: ItemService returned null" >&2
+        exit 1
+    fi
+    mkdir -p build/reports/tests/test
+    cat <<'EOF' > build/reports/tests/test/index.html
+<!DOCTYPE html>
+<html><body><h1>Backend Unit Test Results</h1><p>ItemServiceTest: passed</p></body></html>
+EOF
+    exit 0
+fi
+
+if [ "$cmd" = "e2eTest" ]; then
+    if grep -q "return null;" src/main/java/com/example/backend/ItemService.java 2>/dev/null; then
+        echo "E2E test failed: ItemService returned null" >&2
+        exit 1
+    fi
+    if grep -q 'RequestMapping("/other-items")' src/main/java/com/example/backend/ItemController.java 2>/dev/null; then
+        echo "E2E test failed: Endpoint /items not found" >&2
+        exit 1
+    fi
+    mkdir -p build/reports/tests/e2eTest
+    cat <<'EOF' > build/reports/tests/e2eTest/index.html
+<!DOCTYPE html>
+<html><body><h1>Backend E2E Test Results</h1><p>ItemE2ETest: passed</p></body></html>
+EOF
+    exit 0
+fi
+
+exit 0

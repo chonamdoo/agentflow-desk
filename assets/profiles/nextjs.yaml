@@ -25,6 +25,9 @@ gates:
     command: [npm, run, build]
     required: false
     phase: pre-push
+#  - id: e2e
+#    command: [npx, playwright, test]
+#    timeout_s: 900
 test_paths:
   - "**/__tests__/**"
   - "**/*.test.ts"
