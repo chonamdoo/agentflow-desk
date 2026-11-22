@@ -1161,7 +1161,7 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
         assert p_res.returncode == 0, f"pause rc={p_res.returncode}"
 
         old_replay = harness.run_af_env(
-            ["replay", "--export", "--run", run_id],
+            ["replay", "--run", run_id],
             cwd=ctx.path,
             binary=old_bin,
             home=ctx.home,
@@ -1207,6 +1207,7 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
             binary=af_bin,
             home=ctx_old.home,
             state_root=ctx_old.state_root,
+            env=_merged_test_env({"AF_TEST_DISABLE": "relay_capability"}),
             timeout=15.0,
         )
         assert new_status.returncode == 0, f"new af must read old ledger cleanly: {new_status.stdout}{new_status.stderr}"
