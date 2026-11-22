@@ -2,7 +2,6 @@ import {
   type EventEnvelope,
   EventEnvelope as EventEnvelopeSchema,
   GITHUB_EVENT_TYPES,
-  type InboxItem,
   isAgentEnvelope,
   type Snapshot,
 } from "@codeden/contracts";
@@ -13,21 +12,19 @@ import type { CodeDenClient } from "./api/client";
 import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
 import { invalidateFactory } from "./factory";
-import { snapshotKey } from "./queries";
+import {
+  applyLiveInbox,
+  fetchGuardedSnapshot,
+  getWsInboxSeq,
+  mergeGuardedSnapshot,
+  snapshotKey,
+} from "./snapshot-inbox";
 import { applyDomainEvent } from "./snapshot-reducer";
 import { updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
 const listeners = new Set<EnvelopeListener>();
-
-function mergeInbox(items: InboxItem[], previous: InboxItem[]): InboxItem[] {
-  const incomingIds = new Set(items.map((item) => item.id));
-  const preservedResolved = previous.filter(
-    (item) => item.status !== "open" && !item.id.startsWith("af:") && !incomingIds.has(item.id),
-  );
-  return [...items, ...preservedResolved];
-}
 
 /** Subscribe to every parsed live event (toasts, notifications, cache invalidation). */
 export function onLiveEvent(listener: EnvelopeListener): () => void {
@@ -71,7 +68,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let unsubscribe: (() => void) | undefined;
   let stopped = false;
   let resyncing = false;
-  let wsInboxSeq = 0;
   conn().setSocket("connecting");
   const offState = client.onConnectionChange((state) => conn().setSocket(state));
 
@@ -97,7 +93,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const load = () =>
     queryClient.fetchQuery({
       queryKey: snapshotKey,
-      queryFn: () => client.getSnapshot(),
+      queryFn: () => fetchGuardedSnapshot(client, queryClient),
       staleTime: 0,
     });
 
@@ -116,11 +112,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           queryClient.setQueryData(updatesKey, msg.update);
           break;
         case "inbox":
-          queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) => {
-            if (!s) return s;
-            wsInboxSeq += 1;
-            return { ...s, inbox: mergeInbox(msg.items, s.inbox) };
-          });
+          applyLiveInbox(queryClient, msg.items);
           break;
         case "events":
           for (const e of msg.events) apply(e);
@@ -138,7 +130,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   const resync = async () => {
     resyncing = true;
-    const snapshotStartWsInboxSeq = wsInboxSeq;
+    const seqBefore = getWsInboxSeq(queryClient);
     try {
       const snap = await queryClient.fetchQuery({
         queryKey: ["realtime-resync"],
@@ -147,14 +139,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         gcTime: 0,
       });
       if (stopped) return;
-      const receivedLiveInbox = wsInboxSeq > snapshotStartWsInboxSeq;
-      queryClient.setQueryData<Snapshot>(snapshotKey, (prev) => {
-        if (!prev) return snap;
-        const inbox = receivedLiveInbox
-          ? mergeInbox(prev.inbox, snap.inbox)
-          : mergeInbox(snap.inbox, prev.inbox);
-        return { ...snap, inbox };
-      });
+      queryClient.setQueryData<Snapshot>(snapshotKey, (prev) =>
+        mergeGuardedSnapshot(prev, snap, queryClient, seqBefore),
+      );
       conn().setSeq(snap.seq);
       void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
       connect(snap.seq);

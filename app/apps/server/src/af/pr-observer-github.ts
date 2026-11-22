@@ -10,7 +10,7 @@ interface PrApiRequest {
 
 type PrObservation =
   | { type: "rateLimited"; waitMs: number }
-  | { type: "notModified"; requestEtag: string }
+  | { type: "notModified"; etag: string | null }
   | { type: "pr"; merged: boolean; etag: string | null };
 
 interface PrReadOptions extends Pick<AfPrObserverDeps, "fetch" | "invalidateGithubToken"> {
@@ -165,7 +165,7 @@ export async function readGithubPr(
   if (waitMs !== undefined) return { type: "rateLimited", waitMs };
   if (response.status === 304) {
     if (!requestEtag) throw new Error("GitHub returned 304 without a validated ETag");
-    return { type: "notModified", requestEtag };
+    return { type: "notModified", etag: response.headers.get("etag")?.trim() || null };
   }
   if (response.status !== 200)
     throw new Error(`GitHub PR request returned HTTP ${response.status}`);
@@ -175,6 +175,6 @@ export async function readGithubPr(
   return {
     type: "pr",
     merged: parseMerged(data, request.number),
-    etag: response.headers.get("etag"),
+    etag: response.headers.get("etag")?.trim() || null,
   };
 }

@@ -1,10 +1,12 @@
 import type { RunnerConnectionStatus, Snapshot, UiServerMessage } from "@codeden/contracts";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook } from "@testing-library/react";
+import { type ComponentType, createElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CodeDenClient } from "@/lib/api/client";
+import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { RealtimeSocket } from "@/lib/api/realtime-socket";
-import { snapshotKey } from "@/lib/queries";
+import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -113,7 +115,7 @@ describe("realtime runner status", () => {
     }
   });
 
-  it("keeps a live PR recovery through a late resync snapshot on the same socket", async () => {
+  function createMockWebSocketClass() {
     const sockets: MockWebSocket[] = [];
     class MockWebSocket {
       static readonly OPEN = 1;
@@ -139,6 +141,11 @@ describe("realtime runner status", () => {
         this.readyState = 3;
       }
     }
+    return { MockWebSocket, sockets };
+  }
+
+  it("keeps a live PR recovery through a late resync snapshot on the same socket", async () => {
+    const { MockWebSocket, sockets } = createMockWebSocketClass();
 
     const snapshot = await createMockClient().getSnapshot();
     const alert = outageItem(snapshot.generatedAt);
@@ -190,6 +197,102 @@ describe("realtime runner status", () => {
       expect(sockets).toEqual([ws]);
       expect(ws.readyState).toBe(MockWebSocket.OPEN);
     } finally {
+      stop?.();
+      unwatch();
+      offCache();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps a live PR recovery through an invalidated useSnapshot refetch on the same socket", async () => {
+    const { MockWebSocket, sockets } = createMockWebSocketClass();
+    const snapshot = await createMockClient().getSnapshot();
+    const alert = outageItem(snapshot.generatedAt);
+    const resolved = snapshot.inbox.filter((item) => item.status !== "open");
+    const initial = { ...snapshot, inbox: [alert, ...resolved] };
+    const nextSeq = snapshot.seq + 1;
+    const updatedGeneratedAt = "2026-11-23T00:00:00.000Z";
+    const request = Promise.withResolvers<Snapshot>();
+    const getSnapshot = vi
+      .fn<CodeDenClient["getSnapshot"]>()
+      .mockResolvedValueOnce(initial)
+      .mockReturnValueOnce(request.promise);
+    const socket = new RealtimeSocket("ws://localhost/ws");
+    const client: CodeDenClient = {
+      ...createMockClient(),
+      getSnapshot,
+      subscribe: socket.subscribe.bind(socket),
+      onConnectionChange: socket.onState.bind(socket),
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const alertCount = () =>
+      queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox.filter((item) => item.id === alert.id)
+        .length;
+    const counts: Array<number | undefined> = [];
+    const hookCounts: Array<number | undefined> = [];
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const offCache = queryClient.getQueryCache().subscribe(() => counts.push(alertCount()));
+    const unwatch = socket.watch("session-1", snapshot.seq, () => {});
+    stop = startRealtime(client, queryClient);
+
+    const Provider = ClientProvider as ComponentType<{
+      client: CodeDenClient;
+      children?: ReactNode;
+    }>;
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(
+        Provider,
+        { client },
+        createElement(QueryClientProvider, { client: queryClient }, children),
+      );
+    let hook: ReturnType<typeof renderHook<ReturnType<typeof useSnapshot>, unknown>> | undefined;
+
+    try {
+      await expect.poll(alertCount).toBe(1);
+      const ws = sockets[0];
+      if (!ws) throw new Error("Expected an active WebSocket");
+      ws.open();
+
+      hook = renderHook(
+        () => {
+          const result = useSnapshot();
+          hookCounts.push(result.data?.inbox.filter((item) => item.id === alert.id).length);
+          return result;
+        },
+        { wrapper },
+      );
+      await expect.poll(() => hook?.result.current.data?.seq).toBe(snapshot.seq);
+      expect(getSnapshot).toHaveBeenCalledTimes(1);
+
+      const invalidated = queryClient.invalidateQueries({ queryKey: snapshotKey });
+      await expect.poll(() => getSnapshot.mock.calls.length).toBe(2);
+
+      act(() => {
+        ws.receive({ type: "inbox", items: [] });
+      });
+      expect(alertCount()).toBe(0);
+      await expect.poll(() => hook?.result.current.data?.inbox).toEqual(resolved);
+      counts.length = 0;
+      hookCounts.length = 0;
+
+      await act(async () => {
+        request.resolve({ ...initial, seq: nextSeq, generatedAt: updatedGeneratedAt });
+        await invalidated;
+      });
+
+      await expect.poll(() => hook?.result.current.data?.seq).toBe(nextSeq);
+      expect(alertCount()).toBe(0);
+      expect(counts).not.toContain(1);
+      expect(hookCounts).not.toContain(1);
+      expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox).toEqual(resolved);
+      expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.seq).toBe(nextSeq);
+      expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.generatedAt).toBe(updatedGeneratedAt);
+      expect(hook.result.current.data?.inbox).toEqual(resolved);
+      expect(hook.result.current.data?.generatedAt).toBe(updatedGeneratedAt);
+      expect(sockets).toEqual([ws]);
+      expect(ws.readyState).toBe(MockWebSocket.OPEN);
+    } finally {
+      hook?.unmount();
       stop?.();
       unwatch();
       offCache();

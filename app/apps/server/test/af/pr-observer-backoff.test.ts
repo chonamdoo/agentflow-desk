@@ -1,0 +1,251 @@
+import type { InboxItem } from "@codeden/contracts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AfPrObserver, getPrUnreachableInboxItems } from "../../src/af/pr-observer";
+import type { AfBoardAllSnapshot } from "../../src/af/projection-db";
+import {
+  createPrObserverFixture,
+  PR_LOCAL_HOST,
+  PR_PROJECT_ID,
+  PR_PROJECT_PATH,
+  type PrObserverFixture,
+} from "./pr-observer-fixture";
+
+describe("M2 C18 AfPrObserver rate-limit backoff", () => {
+  let fx: PrObserverFixture;
+
+  beforeEach(() => {
+    fx = createPrObserverFixture();
+  });
+
+  afterEach(() => {
+    fx.close();
+  });
+
+  it("rate limit is wait not failure", async () => {
+    const snapshot: AfBoardAllSnapshot = {
+      schema: "af-board/1",
+      projects: [
+        {
+          id: PR_PROJECT_ID,
+          path: PR_PROJECT_PATH,
+          board: {
+            schema: "af-board/1",
+            cards: [
+              {
+                key: "c1",
+                origin: "card:c1",
+                title: "Card 1",
+                provider: "claude",
+                host: PR_LOCAL_HOST,
+                request_id: "req-1",
+                run: "run-1",
+                card_state: "PR_OPEN",
+              },
+              {
+                key: "c2",
+                origin: "card:c2",
+                title: "Card 2",
+                provider: "claude",
+                host: PR_LOCAL_HOST,
+                request_id: "req-2",
+                run: "run-2",
+                card_state: "PR_OPEN",
+              },
+            ],
+            runs: [],
+            prs: [
+              {
+                run: "run-1",
+                sha: "sha-1",
+                url: "https://github.com/acme/widgets/pull/42",
+                merged: false,
+              },
+              {
+                run: "run-2",
+                sha: "sha-2",
+                url: "https://github.com/acme/widgets/pull/43",
+                merged: false,
+              },
+            ],
+          },
+        },
+      ],
+    };
+    fx.projDb.applySnapshot(snapshot);
+
+    fx.httpConfig = {
+      status: 429,
+      headers: {
+        "retry-after": "120",
+      },
+      body: { message: "Too many requests" },
+    };
+
+    const raisedInboxItems: InboxItem[] = [];
+    const observer = new AfPrObserver(
+      {
+        invoker: fx.fakeAf,
+        db: fx.projDb,
+        fetch: fx.fakeFetch,
+        onInboxRaise: (item) => raisedInboxItems.push(item),
+      },
+      {
+        now: () => fx.simulatedTime,
+        pollIntervalMs: 60_000,
+        unreachableThresholdMs: 600_000,
+      },
+    );
+
+    const firstTick = await observer.tick();
+    expect(firstTick.polledCards).toEqual([`${PR_PROJECT_ID}:run-1`, `${PR_PROJECT_ID}:run-2`]);
+    expect(firstTick.backedOffCards).toEqual([]);
+
+    const state1 = observer.getPollState(PR_PROJECT_ID, "run-1");
+    const state2 = observer.getPollState(PR_PROJECT_ID, "run-2");
+    expect(state1?.consecutiveFailures).toBe(0);
+    expect(state1?.firstFailureAt).toBeUndefined();
+    expect(fx.invokerCalls).toHaveLength(0);
+    expect(state1?.rateLimitedUntil).toBe(fx.simulatedTime + 120_000);
+    expect(state2?.rateLimitedUntil).toBe(fx.simulatedTime + 120_000);
+    expect(raisedInboxItems).toHaveLength(0);
+
+    snapshot.projects[0]?.board.cards.push({
+      key: "c3",
+      origin: "card:c3",
+      title: "Card 3",
+      provider: "claude",
+      host: PR_LOCAL_HOST,
+      request_id: "req-3",
+      run: "run-3",
+      card_state: "PR_OPEN",
+    });
+    snapshot.projects[0]?.board.prs?.push({
+      run: "run-3",
+      sha: "sha-3",
+      url: "https://github.com/acme/widgets/pull/44",
+      merged: false,
+    });
+    fx.projDb.applySnapshot(snapshot);
+
+    fx.simulatedTime += 60_000;
+    const secondTick = await observer.tick();
+    expect(secondTick.polledCards).toEqual([]);
+    expect(secondTick.backedOffCards).toEqual([
+      `${PR_PROJECT_ID}:run-1`,
+      `${PR_PROJECT_ID}:run-2`,
+      `${PR_PROJECT_ID}:run-3`,
+    ]);
+    expect(fx.httpRequests).toHaveLength(2);
+
+    fx.simulatedTime += 59_999;
+    await observer.tick();
+    expect(fx.httpRequests).toHaveLength(2);
+    fx.simulatedTime += 1;
+    fx.httpConfig = {
+      handler: ({ url }) =>
+        Response.json({ number: Number(url.split("/").at(-1)), state: "open", merged: false }),
+    };
+
+    const thirdTick = await observer.tick();
+    expect(thirdTick.polledCards).toEqual([
+      `${PR_PROJECT_ID}:run-1`,
+      `${PR_PROJECT_ID}:run-2`,
+      `${PR_PROJECT_ID}:run-3`,
+    ]);
+    expect(fx.httpRequests).toHaveLength(5);
+    expect(fx.invokerCalls).toHaveLength(0);
+    expect(state1?.consecutiveFailures).toBe(0);
+  });
+
+  it.each([
+    { remaining: "0", waitMs: 300_000 },
+    { remaining: "1", waitMs: 600_000 },
+  ])(
+    "excludes rate-limit waits from outage duration (remaining=$remaining)",
+    async ({ remaining, waitMs }) => {
+      fx.commitBoard("PR_OPEN");
+      const observer = new AfPrObserver(
+        { invoker: fx.fakeAf, db: fx.projDb, fetch: fx.fakeFetch },
+        { now: () => fx.simulatedTime, secondaryLimitWaitMs: 600_000 },
+      );
+      const firstFailure = fx.simulatedTime;
+      fx.httpConfig = { status: 500 };
+      await observer.tick();
+
+      fx.simulatedTime += 60_000;
+      const retryAt = fx.simulatedTime + waitMs;
+      fx.httpConfig = {
+        status: 403,
+        headers: {
+          "x-ratelimit-remaining": remaining,
+          "x-ratelimit-reset": String((fx.simulatedTime + 300_000) / 1_000),
+        },
+        body: { message: "You have exceeded a secondary rate limit" },
+      };
+      await observer.tick();
+      expect(observer.getPollState(PR_PROJECT_ID, "run-1")).toMatchObject({
+        consecutiveFailures: 1,
+        firstFailureAt: firstFailure,
+        rateLimitedUntil: retryAt,
+      });
+
+      fx.simulatedTime = retryAt - 1;
+      await observer.tick();
+      expect(fx.httpRequests).toHaveLength(2);
+      fx.simulatedTime = retryAt;
+      fx.httpConfig = { status: 500 };
+      await observer.tick();
+      expect(fx.httpRequests).toHaveLength(3);
+
+      fx.simulatedTime = firstFailure + 600_000 + waitMs;
+      expect(getPrUnreachableInboxItems(observer, fx.projDb)).toEqual([]);
+      fx.simulatedTime += 1;
+      expect(getPrUnreachableInboxItems(observer, fx.projDb)).toHaveLength(1);
+    },
+  );
+
+  it("keeps a rate limit scoped to the GitHub credential that encountered it", async () => {
+    const original = fx.boardSnapshot("PR_OPEN");
+    const other = fx.boardSnapshot("PR_OPEN", {
+      merged: false,
+      url: "https://github.com/acme/other/pull/43",
+    });
+    const otherProject = other.projects[0];
+    if (!otherProject) throw new Error("Missing second project fixture");
+    otherProject.id = "z-project";
+    original.projects.push(otherProject);
+    fx.projDb.applySnapshot(original);
+
+    const githubToken = vi
+      .fn()
+      .mockReturnValueOnce("test-limited-token")
+      .mockReturnValueOnce("test-independent-token");
+    fx.httpConfig = {
+      handler: ({ url }) =>
+        url.endsWith("/42")
+          ? new Response(null, { status: 429, headers: { "retry-after": "120" } })
+          : Response.json(
+              { number: 43, state: "open", merged: false },
+              { headers: { etag: '"open"' } },
+            ),
+    };
+
+    const observer = new AfPrObserver(
+      { invoker: fx.fakeAf, db: fx.projDb, fetch: fx.fakeFetch, githubToken },
+      { now: () => fx.simulatedTime },
+    );
+    expect((await observer.tick()).polledCards).toEqual([
+      `${PR_PROJECT_ID}:run-1`,
+      "z-project:run-1",
+    ]);
+    expect(fx.httpRequests.map(({ headers }) => headers.get("authorization"))).toEqual([
+      "token test-limited-token",
+      "token test-independent-token",
+    ]);
+    expect(observer.getPollState(PR_PROJECT_ID, "run-1")?.rateLimitedUntil).toBe(
+      fx.simulatedTime + 120_000,
+    );
+    expect(observer.getPollState("z-project", "run-1")?.rateLimitedUntil).toBeUndefined();
+    expect(observer.getPollState("z-project", "run-1")?.etag).toBe('"open"');
+  });
+});

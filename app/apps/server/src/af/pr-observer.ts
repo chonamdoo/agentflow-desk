@@ -351,7 +351,10 @@ export class AfPrObserver {
       state.mergedEtag = response.merged ? response.etag : null;
       state.observedMergePending = response.merged;
       if (!response.merged) this.merge.resetBackoff(state);
-    } else if (state.observedMergePending && response.requestEtag !== state.mergedEtag) {
+    } else if (
+      state.observedMergePending &&
+      (!state.mergedEtag || !response.etag || response.etag !== state.mergedEtag)
+    ) {
       throw new Error("GitHub returned 304 without the verified merged ETag");
     }
     this.inbox.recordReachable(state, now);
