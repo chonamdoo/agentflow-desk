@@ -2120,7 +2120,7 @@ fn run_init_delegate(state: &Path) -> Outcome {
             .map_err(|e| (format!("scope init --delegate: {e}"), 78))?;
         let service_cgroup = mount.join(cg_rel.trim_start_matches('/'));
         let target_root = if seams::disabled("fixed_root") {
-            mount.join(format!("afdesk-unfixed-{}", std::process::id()))
+            service_cgroup.join(format!("afdesk-unfixed-{}", std::process::id()))
         } else {
             service_cgroup.join("afdesk")
         };
