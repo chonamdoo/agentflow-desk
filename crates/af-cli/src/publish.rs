@@ -66,7 +66,7 @@ fn publish_lock_path(common: &Path) -> PathBuf {
 }
 
 /// Resolve hermetic `git` from installed `kit.json` `toolchain.git` when present (#168 m7).
-fn resolve_git_bin(leader: &Path, common: &Path) -> PathBuf {
+pub(crate) fn resolve_git_bin(leader: &Path, common: &Path) -> PathBuf {
     let layout = af_install::kitjson::Layout::new(leader, common);
     if let af_install::kitjson::Installed::Present(rec) = af_install::kitjson::read(&layout)
         && let Some(p) = rec.toolchain_path("git")
@@ -77,18 +77,18 @@ fn resolve_git_bin(leader: &Path, common: &Path) -> PathBuf {
     PathBuf::from("git")
 }
 
-struct CmdOutput {
-    success: bool,
-    timed_out: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(crate) struct CmdOutput {
+    pub(crate) success: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 /// Run an external git/gh command non-interactively in its own process group (`process_group(0)`).
 /// On timeout, terminates the entire process group via `killpg`, reaps the direct child, and
 /// waits at most `PIPE_DRAIN_GRACE` for pipe readers so grandchildren holding pipes can never
 /// hang `publish` or `publish.lock` (#168 M2, #167 M8).
-fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<CmdOutput, String> {
+pub(crate) fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<CmdOutput, String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -155,7 +155,7 @@ fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<CmdOutput, Str
     })
 }
 
-fn find_gh_executable() -> Option<PathBuf> {
+pub(crate) fn find_gh_executable() -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_env) {
         if dir.as_os_str().is_empty() {
@@ -241,7 +241,10 @@ fn looks_like_remote_url(url: &str) -> bool {
 
 /// Resolve the single push target slug for `origin`. Rejects ambiguous multiple push URLs
 /// and unparseable remote URLs rather than falling back to a mismatched fetch URL (#167 M7).
-fn resolve_origin_push_slug(git_bin: &Path, leader: &Path) -> Result<Option<String>, (String, u8)> {
+pub(crate) fn resolve_origin_push_slug(
+    git_bin: &Path,
+    leader: &Path,
+) -> Result<Option<String>, (String, u8)> {
     let mut cmd = Command::new(git_bin);
     cmd.args(["remote", "get-url", "--push", "--all", "origin"])
         .current_dir(leader);
@@ -334,7 +337,7 @@ fn parse_pr_number_strict(url: &str) -> Option<u64> {
 
 /// Sanitize command stderr for error messages: check secret patterns on the FULL
 /// stderr BEFORE truncating so secrets beyond byte 240 cannot leak or bypass redaction (#157 m2).
-fn sanitize_stderr(raw: &[u8]) -> String {
+pub(crate) fn sanitize_stderr(raw: &[u8]) -> String {
     let full = String::from_utf8_lossy(raw);
     if af_core::secret::secret_shaped(&full).is_some() {
         return "<redacted>".to_owned();

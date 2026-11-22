@@ -51,6 +51,7 @@ mod leader_ff;
 mod lifecycle;
 mod live;
 mod managed;
+mod merge;
 mod observe;
 mod picker;
 mod plan;
@@ -142,7 +143,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 43] = [
+const KNOWN: [&str; 44] = [
     "abort",
     "boundary",
     "cancel",
@@ -160,6 +161,7 @@ const KNOWN: [&str; 43] = [
     "host",
     "install",
     "kit",
+    "merge",
     "metrics",
     "next",
     "plan",
@@ -253,6 +255,7 @@ enum Command {
     Uninstall(Vec<String>),
     Status(lifecycle::StatusOpts),
     Publish(publish::PublishOpts),
+    Merge(merge::MergeOpts),
     Tools(tools::ToolsCommand),
     Reconcile(Vec<String>),
     Schema(&'static str),
@@ -384,6 +387,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["uninstall", ..] => Some(Command::Uninstall(args[1..].to_vec())),
         ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
         ["publish", rest @ ..] => publish::parse(rest).map(Command::Publish),
+        ["merge", rest @ ..] => merge::parse(rest).map(Command::Merge),
         ["tools", rest @ ..] => tools::parse_tools(rest).map(Command::Tools),
         ["reconcile", ..] => Some(Command::Reconcile(args[1..].to_vec())),
         ["spec", rest @ ..] => recorder::parse_spec(rest).map(Command::Recorder),
@@ -849,6 +853,7 @@ fn run(command: &Command) -> Outcome {
             | Command::Stack(_)
             | Command::Skill(_)
             | Command::Publish(_)
+            | Command::Merge(_)
     ) {
         reconcile::sweep_current_repo();
     }
@@ -893,6 +898,7 @@ fn run(command: &Command) -> Outcome {
         Command::Uninstall(args) => uninstall(args),
         Command::Status(sel) if sel.board => board::status_board_cmd(sel),
         Command::Publish(opts) => publish::run(opts),
+        Command::Merge(opts) => merge::run(opts),
         Command::Tools(cmd) => tools::run(cmd),
         Command::Reconcile(args) => reconcile::run_cmd(args),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
