@@ -66,3 +66,9 @@ export function inboxCounts(items: InboxItem[], conflicts: number): Record<Inbox
     problems: count("problems"),
   };
 }
+
+export function isComputedPrOutageItem(item: Pick<InboxItem, "id" | "kind">): boolean {
+  return (
+    item.kind === "run_failed" && item.id.startsWith("af:") && item.id.endsWith(":pr_unreachable")
+  );
+}

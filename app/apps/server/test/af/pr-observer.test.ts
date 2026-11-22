@@ -235,6 +235,8 @@ describe("M2 C18 AfPrObserver & merge route", () => {
 
       for (const payload of [
         target,
+        { ...target, sha: "abc123" },
+        { ...target, expect: "commit-sha-456", sha: "abc123" },
         { ...target, expect: "--malicious-flag" },
         { ...target, sha: "--malicious-flag" },
         { ...target, project: "--all", expect: "commit-sha-456" },
@@ -435,32 +437,60 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     );
 
     const firstTick = await observer.tick();
-    expect(firstTick.polledCards).toEqual([`${projectId}:run-1`]);
-    expect(firstTick.backedOffCards).toContain(`${projectId}:run-2`);
+    expect(firstTick.polledCards).toEqual([`${projectId}:run-1`, `${projectId}:run-2`]);
+    expect(firstTick.backedOffCards).toEqual([]);
 
     const state1 = observer.getPollState(projectId, "run-1");
+    const state2 = observer.getPollState(projectId, "run-2");
     expect(state1?.consecutiveFailures).toBe(0);
     expect(state1?.firstFailureAt).toBeUndefined();
     expect(invokerCalls).toHaveLength(0);
     expect(state1?.rateLimitedUntil).toBe(simulatedTime + 120_000);
+    expect(state2?.rateLimitedUntil).toBe(simulatedTime + 120_000);
     expect(raisedInboxItems).toHaveLength(0);
+
+    snapshot.projects[0]?.board.cards.push({
+      key: "c3",
+      origin: "card:c3",
+      title: "Card 3",
+      provider: "claude",
+      host: localHost,
+      request_id: "req-3",
+      run: "run-3",
+      card_state: "PR_OPEN",
+    });
+    snapshot.projects[0]?.board.prs?.push({
+      run: "run-3",
+      sha: "sha-3",
+      url: "https://github.com/acme/widgets/pull/44",
+      merged: false,
+    });
+    projDb.applySnapshot(snapshot);
 
     simulatedTime += 60_000;
     const secondTick = await observer.tick();
     expect(secondTick.polledCards).toEqual([]);
-    expect(secondTick.backedOffCards).toEqual([`${projectId}:run-1`, `${projectId}:run-2`]);
-    expect(httpRequests).toHaveLength(1);
+    expect(secondTick.backedOffCards).toEqual([
+      `${projectId}:run-1`,
+      `${projectId}:run-2`,
+      `${projectId}:run-3`,
+    ]);
+    expect(httpRequests).toHaveLength(2);
 
     simulatedTime += 59_999;
     await observer.tick();
-    expect(httpRequests).toHaveLength(1);
+    expect(httpRequests).toHaveLength(2);
     simulatedTime += 1;
     httpConfig.handler = ({ url }) =>
       Response.json({ number: Number(url.split("/").at(-1)), state: "open", merged: false });
 
     const thirdTick = await observer.tick();
-    expect(thirdTick.polledCards).toEqual([`${projectId}:run-1`, `${projectId}:run-2`]);
-    expect(httpRequests).toHaveLength(3);
+    expect(thirdTick.polledCards).toEqual([
+      `${projectId}:run-1`,
+      `${projectId}:run-2`,
+      `${projectId}:run-3`,
+    ]);
+    expect(httpRequests).toHaveLength(5);
     expect(invokerCalls).toHaveLength(0);
     expect(state1?.consecutiveFailures).toBe(0);
   });
@@ -667,13 +697,13 @@ describe("M2 C18 AfPrObserver & merge route", () => {
     await observer.tick();
     expect(httpRequests).toHaveLength(4);
     expect(raisedInboxItems).toHaveLength(1);
-    expect(raisedInboxItems[0]?.id).toBe(`af:${projectId}:c1:pr_unreachable`);
+    expect(raisedInboxItems[0]?.id).toBe(`af:${projectId}:c1:run-1:pr_unreachable`);
     expect(raisedInboxItems[0]?.notify).toBe("failure");
     expect(raisedInboxItems[0]?.title).toContain("PR unreachable");
 
     const queryItems = getPrUnreachableInboxItems(observer, projDb, simulatedTime);
     expect(queryItems).toHaveLength(1);
-    expect(queryItems[0]?.id).toBe(`af:${projectId}:c1:pr_unreachable`);
+    expect(queryItems[0]?.id).toBe(`af:${projectId}:c1:run-1:pr_unreachable`);
 
     const mockServices = {
       inbox: {
@@ -688,14 +718,14 @@ describe("M2 C18 AfPrObserver & merge route", () => {
 
     const mergedList = listMergedInbox(mockServices);
     expect(mergedList).toHaveLength(1);
-    expect(mergedList[0]?.id).toBe(`af:${projectId}:c1:pr_unreachable`);
+    expect(mergedList[0]?.id).toBe(`af:${projectId}:c1:run-1:pr_unreachable`);
 
     const counts = getMergedInboxCounts(mockServices);
     expect(counts.open).toBe(1);
     expect(counts.byProject[projectId]).toBe(1);
 
-    const singleItem = getMergedInboxItem(mockServices, `af:${projectId}:c1:pr_unreachable`);
-    expect(singleItem?.id).toBe(`af:${projectId}:c1:pr_unreachable`);
+    const singleItem = getMergedInboxItem(mockServices, `af:${projectId}:c1:run-1:pr_unreachable`);
+    expect(singleItem?.id).toBe(`af:${projectId}:c1:run-1:pr_unreachable`);
 
     simulatedTime += 299_998;
     await observer.tick();
@@ -748,9 +778,10 @@ describe("M2 C18 AfPrObserver & merge route", () => {
       expect(observer.getPollState(projectId, "run-1")).toMatchObject({
         observedMergePending: true,
         etag: '"open"',
-        consecutiveFailures: 1,
-        firstFailureAt: simulatedTime,
+        consecutiveFailures: 0,
+        backoffUntil: simulatedTime + 60_000,
       });
+      expect(observer.getPollState(projectId, "run-1")?.firstFailureAt).toBeUndefined();
 
       simulatedTime += 59_999;
       await observer.tick();
@@ -770,6 +801,127 @@ describe("M2 C18 AfPrObserver & merge route", () => {
       expect(observer.getPollState(projectId, "run-1")?.firstFailureAt).toBeUndefined();
     },
   );
+
+  it("keeps PR unreachable clear across >10m of af merge --observed failures while retrying on 304", async () => {
+    commitBoard("PR_OPEN");
+    const raisedInboxItems: InboxItem[] = [];
+    const inboxChanges = vi.fn();
+    const failures: AfResult[] = [
+      { code: 3, stdout: "", stderr: "busy", timedOut: false },
+      { code: 1, stdout: "", stderr: "failed", timedOut: false },
+      { code: 0, stdout: "", stderr: "", timedOut: true },
+      { code: 3, stdout: "", stderr: "busy", timedOut: false },
+    ];
+    const afWithRetries = async (call: AfCall): Promise<AfResult> => {
+      const result = await fakeAf(call);
+      return failures[invokerCalls.length - 1] ?? result;
+    };
+    const observer = new AfPrObserver(
+      {
+        invoker: afWithRetries,
+        db: projDb,
+        fetch: fakeFetch,
+        onInboxRaise: (item) => raisedInboxItems.push(item),
+        onInboxChange: inboxChanges,
+      },
+      { now: () => simulatedTime, pollIntervalMs: 60_000, unreachableThresholdMs: 600_000 },
+    );
+
+    httpConfig.headers = { etag: '"open"' };
+    await observer.tick();
+
+    simulatedTime += 60_000;
+    const firstMergeFailureAt = simulatedTime;
+    httpConfig = {
+      headers: { etag: '"merged"' },
+      body: { number: 42, state: "closed", merged: true },
+    };
+    expect((await observer.tick()).mergedCards).toEqual([]);
+    expect(invokerCalls).toHaveLength(1);
+
+    httpConfig = { status: 304, headers: { etag: '"open"' } };
+    for (const delayMs of [60_000, 120_000, 240_000]) {
+      simulatedTime += delayMs;
+      expect((await observer.tick()).mergedCards).toEqual([]);
+    }
+    expect(invokerCalls).toHaveLength(4);
+
+    simulatedTime += 479_999;
+    expect(simulatedTime - firstMergeFailureAt).toBeGreaterThan(600_000);
+    await observer.tick();
+    expect(invokerCalls).toHaveLength(4);
+    expect(getPrUnreachableInboxItems(observer, projDb)).toEqual([]);
+    expect(raisedInboxItems).toHaveLength(0);
+    expect(inboxChanges).not.toHaveBeenCalled();
+    expect(observer.getPollState(projectId, "run-1")).toMatchObject({
+      observedMergePending: true,
+      etag: '"open"',
+      consecutiveFailures: 0,
+    });
+    expect(observer.getPollState(projectId, "run-1")?.firstFailureAt).toBeUndefined();
+
+    simulatedTime += 1;
+    expect((await observer.tick()).mergedCards).toEqual([`${projectId}:run-1`]);
+    expect(invokerCalls).toHaveLength(5);
+    expect(observer.getPollState(projectId, "run-1")).toMatchObject({
+      observedMergePending: false,
+      etag: '"merged"',
+      consecutiveFailures: 0,
+    });
+    expect(getPrUnreachableInboxItems(observer, projDb)).toEqual([]);
+  });
+
+  it("clears PR unreachable immediately when GitHub recovers with a merged PR even if af merge fails", async () => {
+    commitBoard("PR_OPEN");
+    const inboxChanges = vi.fn();
+    let mergeCalls = 0;
+    const failingThenPassingAf = async (call: AfCall): Promise<AfResult> => {
+      const result = await fakeAf(call);
+      mergeCalls += 1;
+      return mergeCalls === 1 ? { ...result, code: 3 } : result;
+    };
+    const observer = new AfPrObserver(
+      {
+        invoker: failingThenPassingAf,
+        db: projDb,
+        fetch: fakeFetch,
+        onInboxChange: inboxChanges,
+      },
+      { now: () => simulatedTime, pollIntervalMs: 60_000, unreachableThresholdMs: 600_000 },
+    );
+
+    httpConfig = { status: 503 };
+    for (const at of [0, 60_000, 180_000, 420_000]) {
+      simulatedTime = 1_700_000_000_000 + at;
+      await observer.tick();
+    }
+    simulatedTime = 1_700_000_600_001;
+    await observer.tick();
+    expect(getPrUnreachableInboxItems(observer, projDb)).toHaveLength(1);
+    expect(inboxChanges).toHaveBeenCalledTimes(1);
+
+    simulatedTime = 1_700_000_900_000;
+    httpConfig = {
+      status: 200,
+      headers: { etag: '"merged"' },
+      body: { number: 42, state: "closed", merged: true },
+    };
+    expect((await observer.tick()).mergedCards).toEqual([]);
+    expect(invokerCalls).toHaveLength(1);
+    expect(getPrUnreachableInboxItems(observer, projDb)).toEqual([]);
+    expect(inboxChanges).toHaveBeenCalledTimes(2);
+    expect(observer.getPollState(projectId, "run-1")).toMatchObject({
+      observedMergePending: true,
+      consecutiveFailures: 0,
+    });
+    expect(observer.getPollState(projectId, "run-1")?.firstFailureAt).toBeUndefined();
+
+    simulatedTime += 60_000;
+    httpConfig = { status: 304, headers: { etag: '"merged"' } };
+    expect((await observer.tick()).mergedCards).toEqual([`${projectId}:run-1`]);
+    expect(invokerCalls).toHaveLength(2);
+    expect(observer.getPollState(projectId, "run-1")?.etag).toBe('"merged"');
+  });
 
   it("invalid PR JSON response does not reset failures or advance etag", async () => {
     commitBoard("PR_OPEN", { merged: false, url: "https://github.com/acme/widgets/pull/42" });
@@ -964,42 +1116,105 @@ describe("M2 C18 AfPrObserver & merge route", () => {
   );
 
   for (const phase of ["headers", "body", "token", "rejected token"] as const) {
-    it(`isolates a stalled or rejected ${phase} lookup from other projects`, async () => {
+    it(`isolates 5 stalled or rejected ${phase} cards from a 6th healthy card sharing the same token`, async () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      const original = boardSnapshot("PR_OPEN");
-      const other = boardSnapshot("PR_OPEN", {
-        merged: false,
-        url: "https://github.com/acme/other/pull/43",
-      });
-      const otherProject = other.projects[0];
-      if (!otherProject) throw new Error("Missing second project fixture");
-      otherProject.id = "z-project";
-      original.projects.push(otherProject);
-      projDb.applySnapshot(original);
+      const stalledRuns = ["run-1", "run-2", "run-3", "run-4", "run-5"];
+      const snapshot: AfBoardAllSnapshot = {
+        schema: "af-board/1",
+        projects: [
+          {
+            id: projectId,
+            path: projectPath,
+            board: {
+              schema: "af-board/1",
+              cards: stalledRuns.map((run, index) => ({
+                key: `c${index + 1}`,
+                origin: `card:c${index + 1}`,
+                title: `Card ${index + 1}`,
+                provider: "claude",
+                host: localHost,
+                request_id: `req-${index + 1}`,
+                run,
+                card_state: "PR_OPEN",
+              })),
+              runs: [],
+              prs: stalledRuns.map((run, index) => ({
+                run,
+                sha: `sha-${index + 1}`,
+                url: `https://github.com/acme/widgets/pull/${42 + index}`,
+                merged: false,
+              })),
+            },
+          },
+          {
+            id: "z-project",
+            path: projectPath,
+            board: {
+              schema: "af-board/1",
+              cards: [
+                {
+                  key: "c6",
+                  origin: "card:c6",
+                  title: "Healthy Card",
+                  provider: "claude",
+                  host: localHost,
+                  request_id: "req-6",
+                  run: "run-6",
+                  card_state: "PR_OPEN",
+                },
+              ],
+              runs: [],
+              prs: [
+                {
+                  run: "run-6",
+                  sha: "sha-6",
+                  url: "https://github.com/acme/other/pull/47",
+                  merged: false,
+                },
+              ],
+            },
+          },
+        ],
+      };
+      projDb.applySnapshot(snapshot);
 
-      const nextProject = Promise.withResolvers<void>();
+      const healthyDone = Promise.withResolvers<void>();
       const stalled = Promise.withResolvers<never>();
-      const body = Promise.withResolvers<unknown>();
-      const bodyStarted = Promise.withResolvers<void>();
-      const lookup = vi
-        .fn()
-        .mockImplementationOnce(() => {
+      const bodies = stalledRuns.map(() => Promise.withResolvers<unknown>());
+      const bodyStarted = stalledRuns.map(() => Promise.withResolvers<void>());
+      const headerStarted = stalledRuns.map(() => Promise.withResolvers<void>());
+      let lookupCalls = 0;
+      const lookup = vi.fn(() => {
+        const index = lookupCalls++;
+        if (phase === "headers" || phase === "body") return "test-shared-token";
+        if (index < stalledRuns.length) {
           if (phase === "rejected token") throw new Error("GitHub credential unavailable");
-          return phase === "token" ? stalled.promise : "test-token-one";
-        })
-        .mockReturnValue("test-token-two");
-      httpConfig.handler = ({ url, headers }) => {
-        if (url.endsWith("/43")) {
-          expect(headers.get("authorization")).toBe("token test-token-two");
-          nextProject.resolve();
-          return Response.json({ number: 43, state: "open", merged: false });
+          return stalled.promise;
         }
-        if (phase === "headers") return stalled.promise;
+        return "test-shared-token";
+      });
+      httpConfig.handler = ({ url, headers }) => {
+        if (url.endsWith("/47")) {
+          expect(headers.get("authorization")).toBe("token test-shared-token");
+          healthyDone.resolve();
+          return Response.json({ number: 47, state: "open", merged: false });
+        }
+        const prNumber = Number(url.split("/").at(-1));
+        const idx = prNumber - 42;
+        if (phase === "headers") {
+          expect(headers.get("authorization")).toBe("token test-shared-token");
+          headerStarted[idx]?.resolve();
+          return stalled.promise;
+        }
         if (phase === "body") {
-          return deferredPrBody(bodyStarted.resolve, body.promise);
+          expect(headers.get("authorization")).toBe("token test-shared-token");
+          const body = bodies[idx];
+          const started = bodyStarted[idx];
+          if (!body || !started) throw new Error(`Missing body slot ${idx}`);
+          return deferredPrBody(started.resolve, body.promise);
         }
         expect(headers.get("authorization")).toBeNull();
-        return Response.json({ number: 42, state: "open", merged: false });
+        return Response.json({ number: prNumber, state: "open", merged: false });
       };
 
       const observer = new AfPrObserver(
@@ -1007,24 +1222,42 @@ describe("M2 C18 AfPrObserver & merge route", () => {
         { now: () => simulatedTime, requestTimeoutMs: 15_000 },
       );
       const tick = observer.tick();
-      await nextProject.promise;
-      if (phase === "body") await bodyStarted.promise;
+      await healthyDone.promise;
+      if (phase === "headers") {
+        await Promise.all(headerStarted.map((slot) => slot.promise));
+      }
+      if (phase === "body") {
+        await Promise.all(bodyStarted.map((slot) => slot.promise));
+      }
+
       await vi.advanceTimersByTimeAsync(14_999);
-      expect(observer.getPollState(projectId, "run-1")?.consecutiveFailures).toBe(0);
+      for (const run of stalledRuns) {
+        expect(observer.getPollState(projectId, run)?.consecutiveFailures).toBe(0);
+      }
       await vi.advanceTimersByTimeAsync(1);
 
-      expect((await tick).polledCards).toEqual([`${projectId}:run-1`, "z-project:run-1"]);
-      body.resolve({ number: 42, state: "closed", merged: true });
-      expect(observer.getPollState("z-project", "run-1")?.consecutiveFailures).toBe(0);
+      const tickResult = await tick;
+      expect(tickResult.polledCards).toEqual([
+        ...stalledRuns.map((run) => `${projectId}:${run}`),
+        "z-project:run-6",
+      ]);
+      for (const [idx, body] of bodies.entries()) {
+        body.resolve({ number: 42 + idx, state: "closed", merged: true });
+      }
+      expect(observer.getPollState("z-project", "run-6")?.consecutiveFailures).toBe(0);
       if (phase === "rejected token") {
-        expect(observer.getPollState(projectId, "run-1")?.consecutiveFailures).toBe(0);
-        expect(httpRequests).toHaveLength(2);
+        for (const run of stalledRuns) {
+          expect(observer.getPollState(projectId, run)?.consecutiveFailures).toBe(0);
+        }
+        expect(httpRequests).toHaveLength(6);
       } else {
-        expect(observer.getPollState(projectId, "run-1")?.lastError).toContain("timed out");
-        expect(observer.getPollState(projectId, "run-1")?.consecutiveFailures).toBe(1);
-        expect(httpRequests.find(({ url }) => url.endsWith("/42"))?.signal?.aborted).toBe(
-          phase === "token" ? undefined : true,
-        );
+        for (const [idx, run] of stalledRuns.entries()) {
+          expect(observer.getPollState(projectId, run)?.lastError).toContain("timed out");
+          expect(observer.getPollState(projectId, run)?.consecutiveFailures).toBe(1);
+          expect(
+            httpRequests.find(({ url }) => url.endsWith(`/${42 + idx}`))?.signal?.aborted,
+          ).toBe(phase === "token" ? undefined : true);
+        }
       }
       expect(invokerCalls).toHaveLength(0);
     });

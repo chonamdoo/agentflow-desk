@@ -7,6 +7,7 @@ import { QuestionCard } from "@/components/thread/cards/question-card";
 import { Markdown } from "@/components/thread/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ago } from "@/lib/format";
+import { isComputedPrOutageItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
 import type { TranscriptState } from "@/lib/transcript/reducer";
@@ -145,7 +146,7 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
               </p>
             ))}
           {item.kind === "pr_review" && !resolved && <PrReviewStatus item={item} />}
-          {!resolved && (
+          {!resolved && !isComputedPrOutageItem(item) && (
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
               <InboxActions item={item} />
             </div>

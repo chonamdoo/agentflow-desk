@@ -104,6 +104,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         case "update":
           queryClient.setQueryData(updatesKey, msg.update);
           break;
+        case "inbox":
+          queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) => {
+            if (!s) return s;
+            const incomingIds = new Set(msg.items.map((item) => item.id));
+            const preservedResolved = s.inbox.filter(
+              (item) =>
+                item.status !== "open" && !item.id.startsWith("af:") && !incomingIds.has(item.id),
+            );
+            return { ...s, inbox: [...msg.items, ...preservedResolved] };
+          });
+          break;
         case "events":
           for (const e of msg.events) apply(e);
           break;

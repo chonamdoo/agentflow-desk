@@ -562,6 +562,7 @@ describe("ui websocket", () => {
       events: [{ seq: 1, sessionId: null, type: "future.event", payload: { x: 1 }, ts }],
     });
     roundTrip(ServerToClientMessage, { type: "resync", reason: "gap", seq: 10 });
+    roundTrip(ServerToClientMessage, { type: "inbox", items: [sampleInboxItem] });
   });
 
   it("round-trips a snapshot", () => {

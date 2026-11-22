@@ -358,7 +358,7 @@ const ROUTE_DEFINITIONS = {
     cwdScope: "project",
     responseMode: "exit",
     buildCall: (input, ctx) => ({
-      argv: ["merge", "--run", input.run, "--expect", input.expect ?? input.sha ?? ""],
+      argv: ["merge", "--run", input.run, "--expect", input.expect],
       cwd: ctx.cwd,
       kind: "write",
       timeoutMs: AF_WRITE_TIMEOUT_MS,

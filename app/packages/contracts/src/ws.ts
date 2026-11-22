@@ -137,6 +137,7 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
   }),
   /** Update check or self-update progress changed (ephemeral; not in the event log, §16). */
   z.object({ type: z.literal("update"), update: UpdateStatus }),
+  z.object({ type: z.literal("inbox"), items: z.array(InboxItem) }),
   z.object({ type: z.literal("pong"), id: z.string() }),
   z.object({ type: z.literal("error"), error: ErrorInfo }),
 ]);

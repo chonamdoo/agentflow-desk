@@ -1,4 +1,5 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import type { InboxItem, UiServerMessage } from "@codeden/contracts";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
@@ -92,6 +93,68 @@ describe("failed runs in the inbox (#275)", () => {
       expect(
         screen.getByText("Security audit (Billing API) flagged 2 medium findings"),
       ).toBeTruthy();
+    } finally {
+      stop();
+    }
+  });
+
+  it("updates computed PR outage items live without rendering broken Retry or Dismiss actions", async () => {
+    const base = createMockClient();
+    const initialSnapshot = await base.getSnapshot();
+    const openItems = initialSnapshot.inbox.filter((i) => i.status === "open");
+    let push: (msg: UiServerMessage) => void = () => {};
+    const liveClient = Object.assign(base, {
+      subscribe: (_fromSeq: number, onMessage: (msg: UiServerMessage) => void) => {
+        push = onMessage;
+        return () => {};
+      },
+    });
+    const { queryClient } = renderWithClient(<InboxPage />, liveClient, { withRouter: true });
+    const stop = startRealtime(liveClient, queryClient);
+    try {
+      await screen.findByText("Failed runs · 2");
+      expect(screen.queryByText("PR unreachable: Feature")).toBeNull();
+
+      const outageItem: InboxItem = {
+        id: "af:p-storefront:feature:run-1:pr_unreachable",
+        kind: "run_failed",
+        status: "open",
+        priority: "high",
+        notify: "failure",
+        title: "PR unreachable: Feature",
+        body: "GitHub PR polling failed: HTTP 503",
+        projectId: "p-storefront",
+        sessionId: null,
+        threadId: null,
+        itemId: null,
+        requestId: null,
+        issue: null,
+        pr: null,
+        automationRunId: null,
+        attempts: 4,
+        createdAt: new Date(Date.now() - 600_000).toISOString(),
+        updatedAt: new Date().toISOString(),
+        resolvedAt: null,
+        resolution: { af: { project: "p-storefront", cardKey: "feature", run: "run-1" } },
+      };
+
+      await act(async () => {
+        push({ type: "inbox", items: [...openItems, outageItem] });
+      });
+
+      await screen.findByText("PR unreachable: Feature");
+      const outageEntry = await entry(outageItem.id);
+      expect(within(outageEntry).queryByRole("button", { name: /Retry/ })).toBeNull();
+      expect(within(outageEntry).queryByRole("button", { name: /Dismiss/ })).toBeNull();
+
+      const regularEntry = await entry("ib-failed-a11y");
+      expect(within(regularEntry).getByRole("button", { name: /Retry/ })).toBeTruthy();
+      expect(within(regularEntry).getByRole("button", { name: /Dismiss/ })).toBeTruthy();
+
+      await act(async () => {
+        push({ type: "inbox", items: openItems });
+      });
+      await waitFor(() => expect(screen.queryByText("PR unreachable: Feature")).toBeNull());
     } finally {
       stop();
     }

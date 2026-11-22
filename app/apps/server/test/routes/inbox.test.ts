@@ -1,18 +1,26 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { AfPrObserver } from "../../src/af/pr-observer";
-import { ProjectionDb } from "../../src/af/projection-db";
+import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
+import type { AfCall, AfResult } from "../../src/af/routes-table";
+import type { Exec } from "../../src/services/exec";
 import { startInProcessServer } from "../support/in-process-server";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 it("serves the current run's PR outage in inbox list, counts, detail, snapshot and tray", async () => {
   const dir = mkdtempSync(join(tmpdir(), "af-pr-inbox-"));
   const projectionDb = ProjectionDb.forHome(dir);
   const token = "s".repeat(64);
   const projectId = "project-pr";
-  const itemId = `af:${projectId}:feature:pr_unreachable`;
-  const detailPath = `/inbox/${encodeURIComponent(itemId)}`;
+  const run1ItemId = `af:${projectId}:feature:run-1:pr_unreachable`;
+  const run2ItemId = `af:${projectId}:feature:run-2:pr_unreachable`;
+  const run1DetailPath = `/inbox/${encodeURIComponent(run1ItemId)}`;
+  const run2DetailPath = `/inbox/${encodeURIComponent(run2ItemId)}`;
   let now = 0;
   const readPr = vi.fn(async () => new Response(null, { status: 503 }));
   const invoker = vi.fn(async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }));
@@ -85,18 +93,18 @@ it("serves the current run's PR outage in inbox list, counts, detail, snapshot a
       now = 600_000;
       expect(await get("/inbox")).toEqual([]);
       expect(await get("/inbox/counts")).toMatchObject({ open: 0 });
-      await get(detailPath, 404);
+      await get(run1DetailPath, 404);
 
       now += 1;
-      const item = {
-        id: itemId,
+      const run1Item = {
+        id: run1ItemId,
         kind: "run_failed",
         projectId,
         status: "open",
         attempts: 4,
         resolution: { af: { run: "run-1" } },
       };
-      expect(await get(`/inbox?status=open&projectId=${projectId}`)).toMatchObject([item]);
+      expect(await get(`/inbox?status=open&projectId=${projectId}`)).toMatchObject([run1Item]);
       expect(await get("/inbox?status=dismissed")).toEqual([]);
       expect(await get("/inbox?projectId=other")).toEqual([]);
       expect(await get("/inbox/counts")).toMatchObject({
@@ -104,22 +112,173 @@ it("serves the current run's PR outage in inbox list, counts, detail, snapshot a
         byKind: { run_failed: 1 },
         byProject: { [projectId]: 1 },
       });
-      expect(await get(detailPath)).toMatchObject(item);
+      expect(await get(run1DetailPath)).toMatchObject(run1Item);
       expect(await get("/activity")).toMatchObject({ inbox: 1 });
-      expect(await get("/snapshot")).toMatchObject({ inbox: [item] });
+      expect(await get("/snapshot")).toMatchObject({ inbox: [run1Item] });
       expect(readPr).toHaveBeenCalledTimes(4);
 
       publishBoard("run-2");
       expect(await get("/inbox")).toEqual([]);
       expect(await get("/inbox/counts")).toMatchObject({ open: 0 });
       expect(await get("/activity")).toMatchObject({ inbox: 0 });
-      await get(detailPath, 404);
+      await get(run1DetailPath, 404);
+
+      const run2Base = now;
+      for (const offset of [0, 60_000, 180_000, 420_000]) {
+        now = run2Base + offset;
+        await prObserver.tick();
+      }
+      now = run2Base + 600_001;
+      const run2Item = {
+        id: run2ItemId,
+        kind: "run_failed",
+        projectId,
+        status: "open",
+        attempts: 4,
+        resolution: { af: { run: "run-2" } },
+      };
+      expect(run2ItemId).not.toBe(run1ItemId);
+      expect(await get("/inbox")).toMatchObject([run2Item]);
+      await get(run1DetailPath, 404);
+      expect(await get(run2DetailPath)).toMatchObject(run2Item);
       expect(invoker).not.toHaveBeenCalled();
     } finally {
       await server.close();
     }
   } finally {
     projectionDb.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("broadcasts live inbox updates on outage entry, recovery, and run replacement in default server startup", async () => {
+  vi.useFakeTimers({
+    toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+  });
+  vi.setSystemTime(1_700_000_000_000);
+
+  const dir = mkdtempSync(join(tmpdir(), "af-pr-live-inbox-"));
+  const token = "s".repeat(64);
+  const projectId = "project-pr";
+  let currentRun = "run-1";
+  let githubHealthy = false;
+
+  const snapshot = (run: string): AfBoardAllSnapshot => ({
+    schema: "af-board/1",
+    projects: [
+      {
+        id: projectId,
+        path: dir,
+        board: {
+          runs: [],
+          cards: [
+            {
+              key: "feature",
+              title: "Feature",
+              origin: "card:feature",
+              host: null,
+              provider: null,
+              request_id: null,
+              run,
+              card_state: "PR_OPEN",
+            },
+          ],
+          prs: [
+            {
+              run,
+              sha: "abc123",
+              url: "https://github.com/acme/widgets/pull/42",
+              merged: false,
+            },
+          ],
+        },
+      },
+    ],
+  });
+
+  const invoker = vi.fn(async (call: AfCall): Promise<AfResult> => {
+    if (call.argv[0] === "status") {
+      return { code: 0, stdout: JSON.stringify(snapshot(currentRun)), stderr: "", timedOut: false };
+    }
+    return { code: 0, stdout: "", stderr: "", timedOut: false };
+  });
+  const fetchPr = vi.fn(async () =>
+    githubHealthy
+      ? Response.json({ number: 42, state: "open", merged: false })
+      : new Response(null, { status: 503 }),
+  ) as unknown as typeof fetch;
+  const exec: Exec = async () => ({
+    code: 1,
+    stdout: "",
+    stderr: "",
+    notFound: false,
+    timedOut: false,
+    path: null,
+  });
+
+  try {
+    const server = await startInProcessServer({
+      dataDir: dir,
+      port: 0,
+      token,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      github: { sync: false, fetch: fetchPr },
+      invoker,
+      exec,
+    });
+
+    try {
+      const ws = await server.connectWs();
+      const inboxBroadcasts = () =>
+        ws.messages.filter(
+          (msg): msg is Extract<(typeof ws.messages)[number], { type: "inbox" }> =>
+            msg.type === "inbox",
+        );
+
+      expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(599_999);
+      expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(2);
+      expect(inboxBroadcasts().at(-1)?.items).toMatchObject([
+        {
+          id: `af:${projectId}:feature:run-1:pr_unreachable`,
+          kind: "run_failed",
+          resolution: { af: { run: "run-1" } },
+        },
+      ]);
+
+      githubHealthy = true;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
+
+      githubHealthy = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(600_001);
+      expect(inboxBroadcasts().at(-1)?.items).toMatchObject([
+        {
+          id: `af:${projectId}:feature:run-1:pr_unreachable`,
+          resolution: { af: { run: "run-1" } },
+        },
+      ]);
+
+      const broadcastsBeforeReplace = inboxBroadcasts().length;
+      currentRun = "run-2";
+      server.services.projectionDb.applySnapshot(snapshot("run-2"));
+      expect(inboxBroadcasts().length).toBe(broadcastsBeforeReplace + 1);
+      expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
+
+      ws.close();
+    } finally {
+      await server.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

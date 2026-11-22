@@ -7,6 +7,7 @@ import { SPOT_CHECKS_ANCHOR } from "@/components/factory/spot-checks";
 import { ChecksBadge, ReviewDecisionBadge } from "@/components/github/github-bits";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { isComputedPrOutageItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { useLayoutStore } from "@/stores/layout";
 import { RunFailedActions } from "./run-failed-actions";
@@ -140,6 +141,7 @@ export function InboxActions({ item }: { item: InboxItem }) {
       );
     }
     case "run_failed":
+      if (isComputedPrOutageItem(item)) return null;
       return <RunFailedActions item={item} busy={busy} dismissButton={dismissButton} />;
     case "cleanup_failed":
       return (

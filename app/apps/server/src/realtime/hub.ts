@@ -1,5 +1,6 @@
 import {
   CODEDEN_VERSION,
+  type InboxItem,
   type RawEventEnvelope,
   UI_PROTOCOL_VERSION,
   UiClientMessage,
@@ -43,6 +44,7 @@ export interface WsHubOptions {
   flushMs?: number;
   /** The update status sent to each client on connect (§16). */
   updateStatus?: () => UpdateStatus;
+  inboxSnapshot?: () => InboxItem[];
   /**
    * Maps image paths in user messages back to their artifacts (`clientItemRecord`). Without
    * it, such paths are cut down to their file name.
@@ -99,6 +101,8 @@ export class WsHub {
         send(ws, { type: "runner", ...this.runnerStatus() });
         const update = this.opts.updateStatus?.();
         if (update) send(ws, { type: "update", update });
+        const inbox = this.opts.inboxSnapshot?.();
+        if (inbox) send(ws, { type: "inbox", items: inbox });
       },
       onMessage: (event, ws) => {
         if (!client) return;
@@ -143,6 +147,10 @@ export class WsHub {
   /** Push an update check or self-update change to every client (§16). */
   broadcastUpdate(update: UpdateStatus): void {
     for (const client of this.clients) send(client.ws, { type: "update", update });
+  }
+
+  broadcastInbox(items: InboxItem[]): void {
+    for (const client of this.clients) send(client.ws, { type: "inbox", items });
   }
 
   close(): void {

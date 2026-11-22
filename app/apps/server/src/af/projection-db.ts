@@ -526,6 +526,7 @@ export class ProjectionDb {
   private rebuildCount = 0;
   private rebuiltOnOpen = false;
   private closed = false;
+  private readonly changeListeners = new Set<() => void>();
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
@@ -550,6 +551,7 @@ export class ProjectionDb {
         this.writeProjectInActiveTxn(entry);
       });
     });
+    this.notifyChange();
   }
 
   applySnapshot(snapshot: AfBoardAllSnapshot): void {
@@ -625,6 +627,8 @@ export class ProjectionDb {
       });
       return { committedEntries: attemptCommitted, writeErrors: attemptErrors };
     });
+
+    this.notifyChange();
 
     const allErrors = [...validationErrors, ...writeErrors];
     if (allErrors.length > 0) {
@@ -740,10 +744,24 @@ export class ProjectionDb {
     });
   }
 
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
   close(): void {
     this.closed = true;
+    this.changeListeners.clear();
     if (this.client?.isOpen) {
       this.client.close();
+    }
+  }
+
+  private notifyChange(): void {
+    for (const listener of [...this.changeListeners]) {
+      listener();
     }
   }
 

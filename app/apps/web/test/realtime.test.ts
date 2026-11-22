@@ -60,4 +60,52 @@ describe("realtime runner status", () => {
     expect(cached?.sessions).toBe(snapshot.sessions);
     expect(useConnectionStore.getState().runner).toEqual(runner);
   });
+
+  it("applies live inbox updates for PR outage entry, recovery, and run replacement while preserving resolved items", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const resolvedItem = snapshot.inbox.find((item) => item.status !== "open");
+    const openItems = snapshot.inbox.filter((item) => item.status === "open");
+    const queryClient = new QueryClient();
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    const outageItem = {
+      id: "af:p-storefront:c1:run-1:pr_unreachable",
+      kind: "run_failed" as const,
+      status: "open" as const,
+      priority: "high" as const,
+      notify: "failure" as const,
+      title: "PR unreachable: Feature",
+      body: "GitHub PR polling failed: HTTP 503",
+      projectId: "p-storefront",
+      sessionId: null,
+      threadId: null,
+      itemId: null,
+      requestId: null,
+      issue: null,
+      pr: null,
+      automationRunId: null,
+      attempts: 4,
+      createdAt: snapshot.generatedAt,
+      updatedAt: snapshot.generatedAt,
+      resolvedAt: null,
+      resolution: { af: { project: "p-storefront", cardKey: "c1", run: "run-1" } },
+    };
+
+    push({ type: "inbox", items: [...openItems, outageItem] });
+    const afterEntry = queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox ?? [];
+    expect(afterEntry.some((item) => item.id === outageItem.id)).toBe(true);
+    if (resolvedItem) {
+      expect(afterEntry.some((item) => item.id === resolvedItem.id)).toBe(true);
+    }
+
+    push({ type: "inbox", items: openItems });
+    const afterRecovery = queryClient.getQueryData<Snapshot>(snapshotKey)?.inbox ?? [];
+    expect(afterRecovery.some((item) => item.id === outageItem.id)).toBe(false);
+    if (resolvedItem) {
+      expect(afterRecovery.some((item) => item.id === resolvedItem.id)).toBe(true);
+    }
+  });
 });

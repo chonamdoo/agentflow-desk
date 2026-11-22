@@ -142,17 +142,8 @@ export const MergeSchema = z
   .object({
     project: SafeIdSchema,
     run: SafeIdSchema,
-    expect: SafeNonFlagTextSchema.optional(),
-    sha: SafeNonFlagTextSchema.optional(),
+    expect: SafeNonFlagTextSchema,
   })
-  .strict()
-  .superRefine((val, ctx) => {
-    if (!val.expect && !val.sha) {
-      ctx.addIssue({
-        code: "custom",
-        message: "expect or sha is required",
-      });
-    }
-  });
+  .strict();
 
 export type MergeInput = z.infer<typeof MergeSchema>;
