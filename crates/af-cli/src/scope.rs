@@ -19,7 +19,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_core::ledger::Record;
@@ -334,6 +334,8 @@ pub struct PauseRequest {
     pub leaf: String,
     pub supervisor: ProcessStamp,
     pub boot_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requesters: Vec<ProcessStamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -851,14 +853,18 @@ fn receipt_supervisor_state(receipt: &LeafReceipt, allow_stopped: bool) -> bool 
     if receipt.boot_id != boot_id {
         return false;
     }
+    process_stamp_alive(receipt.supervisor, allow_stopped)
+}
+
+fn process_stamp_alive(process: ProcessStamp, allow_stopped: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
-        match fs::read_to_string(format!("/proc/{}/stat", receipt.supervisor.pid)) {
+        match af_sandbox::supervise::read_proc_stat(process.pid) {
             Ok(stat) => {
                 let Some((state, start_time)) = parse_linux_stat_state_and_start(&stat) else {
                     return allow_stopped;
                 };
-                if start_time != receipt.supervisor.start_time {
+                if start_time != process.start_time {
                     return false;
                 }
                 if matches!(state, "Z" | "X" | "x") {
@@ -876,13 +882,17 @@ fn receipt_supervisor_state(receipt: &LeafReceipt, allow_stopped: bool) -> bool 
     #[cfg(not(target_os = "linux"))]
     {
         let _ = allow_stopped;
-        af_sandbox::still_running(receipt.supervisor.pid, receipt.supervisor.start_time)
+        af_sandbox::still_running(process.pid, process.start_time)
     }
 }
 
 /// Whether the supervisor recorded in `receipt` is still alive on this boot (fail-closed, I7).
 pub fn receipt_supervisor_alive(receipt: &LeafReceipt) -> bool {
     receipt_supervisor_state(receipt, true)
+}
+
+pub fn receipt_supervisor_active(receipt: &LeafReceipt) -> bool {
+    receipt_supervisor_state(receipt, false)
 }
 
 /// Whether ANY verified active (non-stopped, non-zombie) supervisor receipt currently exists for `run`
@@ -1009,6 +1019,21 @@ pub struct ObservedPauseRequest {
     file: File,
 }
 
+pub struct SupervisedPause<'a> {
+    pub request: &'a ObservedPauseRequest,
+    pub receipt: &'a LeafReceipt,
+    pub leaf: &'a Leaf,
+}
+
+impl SupervisedPause<'_> {
+    pub fn still_owns_leaf(&self, common: &Path, run: &str) -> io::Result<bool> {
+        Ok(
+            read_receipt_checked(common, run, self.leaf.name())?.as_ref() == Some(self.receipt)
+                && self.leaf.populated()?,
+        )
+    }
+}
+
 impl ObservedPauseRequest {
     pub fn matches(&self, other: &Self) -> io::Result<bool> {
         if self.request != other.request {
@@ -1017,6 +1042,13 @@ impl ObservedPauseRequest {
         let observed = fstat(&self.file)?;
         let current = fstat(&other.file)?;
         Ok(observed.st_dev == current.st_dev && observed.st_ino == current.st_ino)
+    }
+
+    pub fn requesters_exited(&self) -> bool {
+        self.request
+            .requesters
+            .iter()
+            .all(|stamp| !process_stamp_alive(*stamp, true))
     }
 }
 
@@ -1055,6 +1087,40 @@ fn lock_pause_request(run_fd: &OwnedFd, deadline: Instant) -> io::Result<File> {
         return Err(io::Error::other("pause.request.lock was replaced"));
     }
     Ok(file)
+}
+
+pub struct PauseRequestLock {
+    run_fd: OwnedFd,
+    _lock: File,
+}
+
+impl PauseRequestLock {
+    pub fn acquire(common: &Path, run: &str, deadline: Instant) -> io::Result<Self> {
+        let run_fd = open_run_dirfd(common, run)?;
+        let lock = lock_pause_request(&run_fd, deadline)?;
+        Ok(Self {
+            run_fd,
+            _lock: lock,
+        })
+    }
+
+    pub fn read(&self, run: &str) -> io::Result<Option<ObservedPauseRequest>> {
+        read_pause_request_fd(&self.run_fd, run)
+    }
+
+    pub fn remove_if_matching(
+        &self,
+        run: &str,
+        expected: &ObservedPauseRequest,
+    ) -> io::Result<bool> {
+        let Some(actual) = self.read(run)? else {
+            return Ok(false);
+        };
+        if !expected.matches(&actual)? {
+            return Ok(false);
+        }
+        unlink_pause_request(&self.run_fd)
+    }
 }
 
 fn read_pause_request_fd(run_fd: &OwnedFd, run: &str) -> io::Result<Option<ObservedPauseRequest>> {
@@ -1112,30 +1178,76 @@ pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<Observe
     read_pause_request_fd(&run_fd, run)
 }
 
-pub fn stale_pause_request(common: &Path, run: &str) -> io::Result<Option<ObservedPauseRequest>> {
-    let Some(observed) = read_pause_request(common, run)? else {
-        return Ok(None);
+fn pause_request_is_stale(common: &Path, request: &PauseRequest) -> io::Result<bool> {
+    if !valid_leaf_name(&request.leaf) {
+        return Ok(true);
+    }
+    let Some(receipt) = read_receipt_checked(common, &request.run, &request.leaf)? else {
+        return Ok(true);
     };
-    let request = &observed.request;
-    if valid_leaf_name(&request.leaf)
-        && let Some(receipt) = read_receipt_checked(common, run, &request.leaf)?
+    Ok(!(receipt.state == "admitted"
         && receipt.supervisor == request.supervisor
         && receipt.boot_id == request.boot_id
-        && receipt_supervisor_alive(&receipt)
-    {
-        return Ok(None);
-    }
-    Ok(Some(observed))
+        && receipt_supervisor_alive(&receipt)))
 }
 
-pub fn remove_stale_pause_request(common: &Path, run: &str, deadline: Instant) -> io::Result<bool> {
-    if seams::disabled("req_owner_check") {
-        return Ok(false);
+const PAUSE_REQUEST_TMP_PREFIX: &str = "pause.request.tmp.";
+
+fn pause_request_temporaries(run_fd: &OwnedFd) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(run_fd)? {
+        let entry = entry?;
+        if let Ok(name) = entry.file_name().to_str()
+            && name.starts_with(PAUSE_REQUEST_TMP_PREFIX)
+        {
+            names.push(name.to_owned());
+        }
     }
-    match stale_pause_request(common, run)? {
-        Some(observed) => remove_pause_request_if_matching(common, run, &observed, deadline),
+    Ok(names)
+}
+
+fn has_pause_request_residue_fd(run_fd: &OwnedFd, common: &Path, run: &str) -> io::Result<bool> {
+    if !pause_request_temporaries(run_fd)?.is_empty() {
+        return Ok(true);
+    }
+    match read_pause_request_fd(run_fd, run)? {
+        Some(observed) => pause_request_is_stale(common, &observed.request),
         None => Ok(false),
     }
+}
+
+pub fn has_pause_request_residue(common: &Path, run: &str) -> io::Result<bool> {
+    has_pause_request_residue_fd(&open_run_dirfd(common, run)?, common, run)
+}
+
+pub fn remove_pause_request_residue(
+    common: &Path,
+    run: &str,
+    deadline: Instant,
+) -> io::Result<bool> {
+    let run_fd = open_run_dirfd(common, run)?;
+    if !has_pause_request_residue_fd(&run_fd, common, run)? {
+        return Ok(false);
+    }
+    let _lock = lock_pause_request(&run_fd, deadline)?;
+    let mut removed_tmp = false;
+    for name in pause_request_temporaries(&run_fd)? {
+        match unlinkat(&run_fd, name.as_str(), AtFlags::empty()) {
+            Ok(()) => removed_tmp = true,
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if removed_tmp {
+        fsync(&run_fd)?;
+    }
+    if !seams::disabled("req_owner_check")
+        && let Some(observed) = read_pause_request_fd(&run_fd, run)?
+        && pause_request_is_stale(common, &observed.request)?
+    {
+        return unlink_pause_request(&run_fd);
+    }
+    Ok(removed_tmp)
 }
 
 pub fn publish_pause_request(
@@ -1147,26 +1259,48 @@ pub fn publish_pause_request(
 ) -> io::Result<()> {
     let run_fd = open_run_dirfd(common, run)?;
     let _lock = lock_pause_request(&run_fd, Instant::now() + PAUSE_REQUEST_LOCK_WAIT)?;
-    let request = PauseRequest {
+    let requester = self_process_stamp()?;
+    let mut request = PauseRequest {
         schema: 1,
         run: run.to_owned(),
         leaf: leaf.to_owned(),
         supervisor,
         boot_id: boot_id.to_owned(),
+        requesters: vec![requester],
     };
-    if let Some(existing) = read_pause_request_fd(&run_fd, run)? {
-        if existing.request == request {
+    let existing = read_pause_request_fd(&run_fd, run)?;
+    if let Some(existing) = &existing {
+        if existing.request.leaf != request.leaf
+            || existing.request.supervisor != request.supervisor
+            || existing.request.boot_id != request.boot_id
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "pause.request already exists for another owner",
+            ));
+        }
+        if existing.request.requesters.contains(&requester) {
             return Ok(());
         }
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "pause.request already exists for another owner",
-        ));
+        request.requesters.extend(
+            existing
+                .request
+                .requesters
+                .iter()
+                .copied()
+                .filter(|stamp| process_stamp_alive(*stamp, true)),
+        );
     }
     let mut bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
     bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_SMALL_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "too many pending pause callers",
+        ));
+    }
     let tmp_name = format!(
-        "pause.request.tmp.{}.{}",
+        "{PAUSE_REQUEST_TMP_PREFIX}{}.{}",
         std::process::id(),
         next_tmp_seq()
     );
@@ -1180,13 +1314,17 @@ pub fn publish_pause_request(
         let mut file = File::from(tmp_fd);
         file.write_all(&bytes)?;
         file.sync_all()?;
-        linkat(
-            &run_fd,
-            &tmp_name,
-            &run_fd,
-            "pause.request",
-            AtFlags::empty(),
-        )?;
+        if existing.is_some() {
+            renameat(&run_fd, &tmp_name, &run_fd, "pause.request")?;
+        } else {
+            linkat(
+                &run_fd,
+                &tmp_name,
+                &run_fd,
+                "pause.request",
+                AtFlags::empty(),
+            )?;
+        }
         Ok(())
     })();
     let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
@@ -1201,15 +1339,7 @@ pub fn remove_pause_request_if_matching(
     expected: &ObservedPauseRequest,
     deadline: Instant,
 ) -> io::Result<bool> {
-    let run_fd = open_run_dirfd(common, run)?;
-    let _lock = lock_pause_request(&run_fd, deadline)?;
-    let Some(actual) = read_pause_request_fd(&run_fd, run)? else {
-        return Ok(false);
-    };
-    if !expected.matches(&actual)? {
-        return Ok(false);
-    }
-    unlink_pause_request(&run_fd)
+    PauseRequestLock::acquire(common, run, deadline)?.remove_if_matching(run, expected)
 }
 
 fn unlink_pause_request(run_fd: &OwnedFd) -> io::Result<bool> {
@@ -2919,6 +3049,7 @@ fn execute_gated(
     let watch_stop = Arc::new((Mutex::new(false), Condvar::new()));
     let intent_triggered = Arc::new(AtomicBool::new(false));
     let run_dir_path = repo.common.join("agent-flow").join("runs").join(req.run);
+    let admitted = Arc::new(OnceLock::<LeafReceipt>::new());
 
     let watcher_handle = if !seams::disabled("sup_watch") {
         let watch_leaf = leaf
@@ -2932,8 +3063,8 @@ fn execute_gated(
         let leader_c = repo.leader.clone();
         let run_c = req.run.to_owned();
         let leaf_name_c = leaf_name.clone();
-        let sup_stamp = sup_stamp;
         let watch_dir = RunDir::open(&repo.common, req.run).ok();
+        let watch_receipt = Arc::clone(&admitted);
         Some(std::thread::spawn(move || {
             let (lock, cv) = &*ws;
             let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2959,48 +3090,50 @@ fn execute_gated(
                         break;
                     }
                 }
-                if wa.load(Ordering::Acquire) {
-                    if let Ok(Some(preq)) = read_pause_request(&common_c, &run_c) {
-                        let cur_boot = current_boot_id();
-                        let owner_match = seams::disabled("req_owner_check")
-                            || (preq.request.supervisor == sup_stamp
-                                && preq.request.leaf == leaf_name_c
-                                && preq.request.boot_id == cur_boot);
-                        if owner_match {
-                            let desired = watch_dir.as_ref().and_then(|dir| {
-                                let bytes = dir.read_ledger_quiet().ok()?;
-                                let read = af_core::read(&bytes, &run_c);
-                                desired_state_checked(dir, &read).ok()
-                            });
-                            if desired == Some(DesiredState::Live) {
-                                drop(stopped);
-                                let _ = crate::lifecycle::perform_pause_procedure(
-                                    &leader_c,
-                                    &common_c,
-                                    &run_c,
-                                    "request",
-                                    Some(&preq),
-                                    Instant::now() + Duration::from_secs(10),
-                                );
-                                stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                if *stopped {
-                                    break;
-                                }
-                            } else if matches!(
-                                desired,
-                                Some(
-                                    DesiredState::Paused
-                                        | DesiredState::Done
-                                        | DesiredState::Aborted
-                                )
-                            ) {
-                                let _ = remove_pause_request_if_matching(
-                                    &common_c,
-                                    &run_c,
-                                    &preq,
-                                    Instant::now() + PAUSE_REQUEST_LOCK_WAIT,
-                                );
+                if wa.load(Ordering::Acquire)
+                    && let Ok(Some(preq)) = read_pause_request(&common_c, &run_c)
+                {
+                    let cur_boot = current_boot_id();
+                    let owner_match = seams::disabled("req_owner_check")
+                        || (preq.request.supervisor == sup_stamp
+                            && preq.request.leaf == leaf_name_c
+                            && preq.request.boot_id == cur_boot);
+                    if owner_match && preq.requesters_exited() {
+                        let desired = watch_dir.as_ref().and_then(|dir| {
+                            let bytes = dir.read_ledger_quiet().ok()?;
+                            let read = af_core::read(&bytes, &run_c);
+                            desired_state_checked(dir, &read).ok()
+                        });
+                        if desired == Some(DesiredState::Live)
+                            && let Some(receipt) = watch_receipt.get()
+                        {
+                            drop(stopped);
+                            let _ = crate::lifecycle::perform_pause_procedure(
+                                &leader_c,
+                                &common_c,
+                                &run_c,
+                                "request",
+                                Some(SupervisedPause {
+                                    request: &preq,
+                                    receipt,
+                                    leaf: &watch_leaf,
+                                }),
+                                Instant::now() + Duration::from_secs(10),
+                            );
+                            stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if *stopped {
+                                break;
                             }
+                        } else if matches!(
+                            desired,
+                            Some(DesiredState::Paused | DesiredState::Done | DesiredState::Aborted)
+                        ) {
+                            let _ = remove_pause_request_if_matching(
+                                &common_c,
+                                &run_c,
+                                &preq,
+                                Instant::now() + PAUSE_REQUEST_LOCK_WAIT,
+                            );
                         }
                     }
                 }
@@ -3014,7 +3147,6 @@ fn execute_gated(
         None
     };
 
-    let admitted_child: Mutex<Option<ProcessStamp>> = Mutex::new(None);
     let refused_step6 = AtomicBool::new(false);
     let unknown_step6 = AtomicBool::new(false);
     let intent_seen_step6 = AtomicBool::new(false);
@@ -3114,7 +3246,7 @@ fn execute_gated(
                 Other,
                 Error,
             }
-            let expected_child = admitted_child.lock().ok().and_then(|g| *g);
+            let expected_child = admitted.get().and_then(|receipt| receipt.child);
             let owner = match read_receipt_checked(&repo.common, req.run, leaf_ref.name()) {
                 Ok(Some(r)) => {
                     let mine = r.supervisor == sup_stamp
@@ -3211,10 +3343,6 @@ fn execute_gated(
             pid: child.pid,
             start_time: child.start_time,
         };
-        if let Ok(mut g) = admitted_child.lock() {
-            *g = Some(child_stamp);
-        }
-
         // Step 6 passed: write `admitted` receipt, then flush status line BEFORE exec!
         let admitted_receipt = LeafReceipt {
             schema: RECEIPT_SCHEMA,
@@ -3231,6 +3359,9 @@ fn execute_gated(
             argv0: safe_argv.clone(),
         };
         write_receipt(&repo.common, req.run, &admitted_receipt)?;
+        admitted
+            .set(admitted_receipt)
+            .map_err(|_| io::Error::other("worker receipt already admitted"))?;
         write_status_line(
             req.status,
             &json!({
@@ -5210,9 +5341,27 @@ mod tests {
         let held = lock_pause_request(&run_fd, Instant::now()).unwrap();
         assert_eq!(remove(&old).unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(publish().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let temp = tmp
+            .join("agent-flow")
+            .join("runs")
+            .join(SAMPLE_RUN)
+            .join("pause.request.tmp.123.1");
+        fs::write(&temp, b"partial").unwrap();
+        assert!(has_pause_request_residue(&tmp, SAMPLE_RUN).unwrap());
+        assert_eq!(
+            remove_pause_request_residue(&tmp, SAMPLE_RUN, Instant::now())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(temp.exists());
         drop(held);
 
         assert!(remove(&old).unwrap());
+        assert!(has_pause_request_residue(&tmp, SAMPLE_RUN).unwrap());
+        assert!(remove_pause_request_residue(&tmp, SAMPLE_RUN, Instant::now()).unwrap());
+        assert!(!temp.exists());
+        assert!(!has_pause_request_residue(&tmp, SAMPLE_RUN).unwrap());
         publish().unwrap();
         assert!(!remove(&old).unwrap());
         let new = read_pause_request(&tmp, SAMPLE_RUN).unwrap().unwrap();

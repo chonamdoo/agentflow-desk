@@ -673,9 +673,7 @@ fn run_cleanup_ro(
     if scope_view.scope_error {
         pending.push("rmdir".to_owned());
     }
-    if matches!(analysis.desired, "live" | "paused")
-        && !matches!(scope::stale_pause_request(common, run_id), Ok(None))
-    {
+    if !matches!(scope::has_pause_request_residue(common, run_id), Ok(false)) {
         pending.push("pause.request".to_owned());
     }
     match analysis.desired {

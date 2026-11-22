@@ -5045,9 +5045,12 @@ pub fn perform_pause_procedure(
     common: &Path,
     run: &str,
     cause_str: &str,
-    expected_request: Option<&scope::ObservedPauseRequest>,
+    supervised: Option<scope::SupervisedPause<'_>>,
     dl: Instant,
 ) -> Result<(String, u8), (String, u8)> {
+    if supervised.is_some() {
+        crate::seams::fault("pause.request_observed")?;
+    }
     let dir = open_run(common, run)?;
     let guard_dl = dl.min(Instant::now() + Duration::from_secs(2));
     let _ = crate::reconcile::ensure_run_guard(leader, common, run, guard_dl, true);
@@ -5088,72 +5091,118 @@ pub fn perform_pause_procedure(
         return Err((format!("run_not_live: run {run} is not live"), 2));
     }
 
-    if let Some(exp) = expected_request {
-        if !crate::seams::disabled("req_owner_check") {
-            let cur_req = scope::read_pause_request(common, run);
-            match cur_req {
-                Ok(Some(actual)) => {
-                    let cur_boot = scope::current_boot_id();
-                    let same_request = exp
-                        .matches(&actual)
-                        .map_err(|e| (format!("cannot inspect pause.request identity: {e}"), 1))?;
-                    if !same_request || actual.request.boot_id != cur_boot {
-                        drop(lock);
-                        return Err((
-                            "stale_request: pause.request owner mismatch under lock".to_string(),
-                            1,
-                        ));
-                    }
+    let request_lock = if supervised.is_some() {
+        Some(
+            scope::PauseRequestLock::acquire(common, run, dl).map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    (format!("busy: {e}"), 3)
+                } else {
+                    (format!("cannot lock pause.request: {e}"), 1)
                 }
-                _ => {
-                    drop(lock);
-                    return Err((
-                        "stale_request: pause.request missing under lock".to_string(),
-                        1,
-                    ));
-                }
-            }
+            })?,
+        )
+    } else {
+        None
+    };
+    if let Some((worker, request_lock)) = supervised.as_ref().zip(request_lock.as_ref()) {
+        let actual = request_lock
+            .read(run)
+            .map_err(|e| (format!("cannot inspect pause.request: {e}"), 1))?
+            .ok_or_else(|| {
+                (
+                    "stale_request: pause.request missing under lock".to_owned(),
+                    1,
+                )
+            })?;
+        let same_request = worker
+            .request
+            .matches(&actual)
+            .map_err(|e| (format!("cannot inspect pause.request identity: {e}"), 1))?;
+        if !same_request || !actual.requesters_exited() {
+            return Err((
+                "stale_request: pause.request changed under lock".to_owned(),
+                1,
+            ));
+        }
+        if !crate::seams::disabled("req_owner_check")
+            && (actual.request.boot_id != scope::current_boot_id()
+                || !worker
+                    .still_owns_leaf(common, run)
+                    .map_err(|e| (format!("cannot verify pause.request worker: {e}"), 1))?)
+        {
+            return Err((
+                "stale_request: pause.request owner mismatch under lock".to_owned(),
+                1,
+            ));
         }
     }
 
     let scope_lookup = scope::lookup_run_scope(common, run);
-    match &scope_lookup {
+    if supervised.is_some()
+        && !crate::seams::disabled("req_owner_check")
+        && !matches!(&scope_lookup, RunScopeLookup::Active { .. })
+    {
+        return Err((
+            "stale_request: worker scope is no longer active".to_owned(),
+            1,
+        ));
+    }
+    let gate = dir
+        .lock_commit_gate_with_budget(crate::store::COMMIT_GATE_TIMEOUT, Some(dl))
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                (format!("busy: {e}"), 3)
+            } else {
+                (format!("cannot acquire commit.gate: {e}"), 1)
+            }
+        })?;
+    if dir
+        .has_checked("abort.intent")
+        .map_err(|e| (format!("cannot inspect abort.intent: {e}"), 1))?
+    {
+        return Err(("run_not_live: run has pending abort intent".to_owned(), 2));
+    }
+    let thaw_unrecorded = |sc: &af_sandbox::cgroup::Scope| {
+        if gate.as_ref().is_none_or(|g| g.verify_inode().is_ok())
+            && matches!(dir.has_checked("abort.intent"), Ok(false))
+        {
+            let _ = sc.thaw();
+        }
+    };
+    let frozen_scope = match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
             if !crate::seams::disabled("frozen_wait") {
                 if let Err(e) = sc.freeze_nowait() {
                     drop(lock);
                     return Err((format!("cannot freeze scope: {e}"), 1));
                 }
-                let freeze_dl = Instant::now() + Duration::from_secs(5);
+                let freeze_dl = dl.min(Instant::now() + Duration::from_secs(5));
                 match sc.wait_frozen(freeze_dl) {
                     Ok(true) => {}
                     _ => {
-                        if let Ok(Some(gate)) = dir.lock_commit_gate_with_budget(
-                            crate::store::COMMIT_GATE_TIMEOUT,
-                            Some(dl),
-                        ) && gate.verify_inode().is_ok()
-                            && matches!(dir.has_checked("abort.intent"), Ok(false))
-                        {
-                            let _ = sc.thaw();
-                        }
-                        drop(lock);
+                        thaw_unrecorded(sc);
                         return Err((
                             format!("timeout waiting for scope freeze confirmation for run {run}"),
                             3,
                         ));
                     }
                 }
+                Some(sc)
+            } else {
+                None
             }
         }
-        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => None,
         RunScopeLookup::Error(e) => {
             drop(lock);
             return Err((format!("cannot inspect scope for run {run}: {e}"), 1));
         }
-    }
+    };
 
     if let Err((msg, code)) = crate::seams::fault("pause.frozen") {
-        drop(lock);
+        if let Some(sc) = frozen_scope {
+            thaw_unrecorded(sc);
+        }
         return Err((msg, code));
     }
 
@@ -5170,7 +5219,7 @@ pub fn perform_pause_procedure(
     paused_rec.insert("run".into(), json!(run));
 
     let tail_hash = read.ledger.tail_hash().to_owned();
-    match dir.append_locked(&lock, paused_rec, &tail_hash) {
+    match dir.append_locked_with_gate(&lock, paused_rec, &tail_hash, gate.as_ref()) {
         Ok(_) => {}
         Err(AppendError::AbortedIntent) => {
             drop(lock);
@@ -5183,17 +5232,25 @@ pub fn perform_pause_procedure(
                 1,
             ));
         }
-        Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
-            drop(lock);
+        Err(AppendError::Io(e)) => {
+            if let Some(sc) = frozen_scope {
+                thaw_unrecorded(sc);
+            }
             if e.kind() == io::ErrorKind::TimedOut {
                 return Err((format!("busy: {e}"), 3));
             }
             return Err((format!("cannot append run.paused: {e}"), 1));
         }
+        Err(AppendError::DurabilityPending(e)) => {
+            return Err((format!("cannot confirm run.paused durability: {e}"), 1));
+        }
     }
+    drop(gate);
 
-    let request_cleanup = if let Some(exp) = expected_request {
-        scope::remove_pause_request_if_matching(common, run, exp, dl).map(|_| ())
+    let request_cleanup = if let Some((worker, request_lock)) = supervised.zip(request_lock) {
+        request_lock
+            .remove_if_matching(run, worker.request)
+            .map(|_| ())
     } else {
         scope::remove_pause_request(common, run, dl)
     };
@@ -5259,16 +5316,28 @@ pub fn pause_cmd(opts: &PauseOpts) -> Outcome {
         }
         let (leaf, rc) = scope::find_inleaf_worker_identity(&w.common, &run)
             .map_err(|e| (format!("cannot determine in-leaf worker identity: {e}"), 1))?;
-        scope::publish_pause_request(&w.common, &run, &leaf, rc.supervisor, &rc.boot_id)
-            .map_err(|e| (format!("cannot publish pause.request: {e}"), 1))?;
+        scope::publish_pause_request(&w.common, &run, &leaf, rc.supervisor, &rc.boot_id).map_err(
+            |e| match e.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => (format!("busy: {e}"), 3),
+                _ => (format!("cannot publish pause.request: {e}"), 1),
+            },
+        )?;
+        crate::seams::fault("pause.request_published")?;
+        let (why, recovery): (_, &[_]) = if scope::receipt_supervisor_active(&rc) {
+            ("awaiting_supervisor", &["supervisor"])
+        } else if scope::receipt_supervisor_alive(&rc) {
+            ("supervisor_unavailable", &[])
+        } else {
+            ("supervisor_gone", &["next_af_call"])
+        };
         return Ok((
             line(&json!({
                 "accepted": true,
                 "pause_request": true,
                 "run": run,
                 "leaf": leaf,
-                "pending": [{"what": "pause.request", "why": "awaiting_supervisor"}],
-                "recovery": recovery_list(&w.common, &run, Instant::now()),
+                "pending": [{"what": "pause.request", "why": why}],
+                "recovery": recovery,
             })),
             4,
         ));
@@ -5338,10 +5407,9 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
                     .iter()
                     .rev()
                     .find(|r| r.kind == "hold.set" || r.kind == "hold.cleared")
+                    && rec.kind == "hold.set"
                 {
-                    if rec.kind == "hold.set" {
-                        return Err(("on_hold: repository is on hold".to_string(), 2));
-                    }
+                    return Err(("on_hold: repository is on hold".to_string(), 2));
                 }
                 Ok(())
             }
@@ -5422,7 +5490,12 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
 
         if let Some((what, why)) = check_scope_pending(&w.common, &run)? {
             drop(lock2);
-            if pending.is_empty() {
+            pending.retain(|item| item["what"] != "kill_scope");
+            if what == "kill_scope"
+                || !pending
+                    .iter()
+                    .any(|item| matches!(item["what"].as_str(), Some("thaw" | "commit_gate")))
+            {
                 pending.push(json!({"what": what, "why": why}));
             }
             return Ok((

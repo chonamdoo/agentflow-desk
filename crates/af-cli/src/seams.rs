@@ -53,6 +53,8 @@ pub const FAULT_POINTS: &[&str] = &[
     "start.final_checked",
     "reconcile.emptied",
     "pause.locked",
+    "pause.request_published",
+    "pause.request_observed",
     "pause.frozen",
     "pause.recorded",
 ];
@@ -652,11 +654,13 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 43);
+        assert_eq!(points.len(), 45);
         assert_eq!(devices.len(), 32);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(points.contains("pause.locked"));
+        assert!(points.contains("pause.request_published"));
+        assert!(points.contains("pause.request_observed"));
         assert!(points.contains("pause.frozen"));
         assert!(points.contains("pause.recorded"));
         assert!(devices.contains("origin_single_run"));

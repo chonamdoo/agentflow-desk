@@ -174,10 +174,15 @@ fn no_children() -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+pub fn read_proc_stat(pid: u32) -> io::Result<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+}
+
 /// The start time of a live (or not yet reaped) process.
 #[cfg(target_os = "linux")]
 pub fn start_time_of(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = read_proc_stat(pid).ok()?;
     parse_start_time(&stat)
 }
 
@@ -188,8 +193,7 @@ pub fn start_time_of(pid: u32) -> Option<u64> {
 /// killed supervisor), and its pid is not reused before that.
 #[cfg(target_os = "linux")]
 pub fn still_running(pid: u32, start_time: u64) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|stat| stat_is_running(&stat, start_time))
+    read_proc_stat(pid).is_ok_and(|stat| stat_is_running(&stat, start_time))
 }
 
 /// [`still_running`] on a `/proc/<pid>/stat` line.

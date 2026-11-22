@@ -905,8 +905,8 @@ fn run(command: &Command) -> Outcome {
                 )
             }
         }
-        Command::Pause(opts) => lifecycle::pause_cmd(&opts),
-        Command::Resume(opts) => lifecycle::resume_cmd(&opts),
+        Command::Pause(opts) => lifecycle::pause_cmd(opts),
+        Command::Resume(opts) => lifecycle::resume_cmd(opts),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),

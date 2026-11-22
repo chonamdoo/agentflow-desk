@@ -1177,6 +1177,12 @@ fn cleanup_stale_files_in_run_dir_inner(
     drop(dir);
 
     let mut removed_any = cleanup_owner_files_in_dirfd(&dir_fd, &names, &mut first_err);
+    match scope::remove_pause_request_residue(common, rid, Instant::now() + timer_cap) {
+        Ok(removed) => removed_any |= removed,
+        Err(e) => {
+            first_err.get_or_insert_with(|| format!("remove pause.request residue: {e}"));
+        }
+    }
     let mut guard_pid_held_by_other = false;
     let mut has_timer_unit = false;
     for name in names {
@@ -1198,15 +1204,6 @@ fn cleanup_stale_files_in_run_dir_inner(
                 Err(rustix::io::Errno::NOENT) => {}
                 Err(e) => {
                     first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
-                }
-            }
-            continue;
-        }
-        if name == "pause.request" {
-            match scope::remove_stale_pause_request(common, rid, Instant::now() + timer_cap) {
-                Ok(removed) => removed_any |= removed,
-                Err(e) => {
-                    first_err.get_or_insert_with(|| format!("remove {name}: {e}"));
                 }
             }
             continue;
@@ -2983,7 +2980,7 @@ fn reconcile_one_run_with_actor_cleanup(
         }
     };
 
-    if let Err(e) = scope::remove_stale_pause_request(common, rid, dl) {
+    if let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
         push_pending_item(pending_out, "pause.request", e.to_string());
     }
 
@@ -3440,7 +3437,9 @@ pub(crate) fn reconcile_paused(
         {
             push_pending_item(pending_out, "verify_dir", format!("{e}"));
         }
-        let _ = cleanup_index_lock_3cond(common, rid, &records, scope_empty, done_out, pending_out);
+        let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
+        let _ =
+            cleanup_index_lock_3cond(common, rid, &records, grade_a_empty, done_out, pending_out);
     }
 
     drop(lock);
@@ -3580,10 +3579,8 @@ pub(crate) fn reconcile_paused(
                     push_pending_item(pending_out, "leaf", format!("{e}"));
                 }
             }
-            if leaves_clean {
-                if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
-                    push_pending_item(pending_out, "receipts", format!("{e}"));
-                }
+            if leaves_clean && let Err(e) = scope::remove_all_receipts_checked(common, rid) {
+                push_pending_item(pending_out, "receipts", format!("{e}"));
             }
             match sc.thaw() {
                 Ok(()) => push_done_once(done_out, "thaw"),
@@ -3600,7 +3597,7 @@ pub(crate) fn reconcile_paused(
 
     drop(gate);
     drop(lock2);
-    if let Err(e) = scope::remove_stale_pause_request(common, rid, dl) {
+    if let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
         push_pending_item(pending_out, "pause.request", e.to_string());
     }
 }
