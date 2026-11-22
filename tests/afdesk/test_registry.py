@@ -590,7 +590,7 @@ def test_start_args_roundtrip(tmp_path: Path):
         binary=af,
     )
     assert res2.returncode == 0, res2.stderr
-    assert json.loads(res1.stdout)["run"] == json.loads(res2.stdout)["run"]
+    assert json.loads(res1.stdout.splitlines()[0])["run"] == json.loads(res2.stdout.splitlines()[0])["run"]
 
 
 def test_start_args_too_large(tmp_path: Path):

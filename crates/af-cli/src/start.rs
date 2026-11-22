@@ -5901,7 +5901,6 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             "start.cancelled",
             json!({
                 "request_id": req_id,
-                "run": rid,
                 "cause": format!("refused:{}", refusal.code),
                 "by": ctx.principal.kind(),
             }),
