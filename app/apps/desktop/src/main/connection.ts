@@ -58,7 +58,7 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
     });
     opts.onServerCreated?.(server);
     try {
-      const ready: ServerReady = await server.start();
+      const ready: ServerReady = await server.start(opts.signal);
       if (opts.signal?.aborted) {
         await server.stop({ stopRunner: false });
         throw new ServerStartError("Server start cancelled", null);

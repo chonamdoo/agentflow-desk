@@ -53,60 +53,104 @@ function parseTokens(line: string): string[] {
   return tokens;
 }
 
+function isRunnerScript(scriptPath: string | undefined): boolean {
+  if (!scriptPath) return false;
+  const scriptBase = scriptPath.split(/[\\/]/).pop()?.toLowerCase();
+  return Boolean(
+    scriptBase &&
+      /^(?:codeden-runner|runner(?:\.(?:[cm]?[jt]s|exe))?|main\.[jt]s)$/i.test(scriptBase),
+  );
+}
+
+function lineContainsHome(line: string, home: string): boolean {
+  for (const prefix of ["--home=", "--home "]) {
+    let idx = line.indexOf(prefix);
+    while (idx !== -1) {
+      let start = idx + prefix.length;
+      let quote = "";
+      if (line.charAt(start) === '"' || line.charAt(start) === "'") {
+        quote = line.charAt(start);
+        start++;
+      }
+      if (line.slice(start, start + home.length) === home) {
+        let after = line.charAt(start + home.length);
+        if (quote && after === quote) {
+          after = line.charAt(start + home.length + 1);
+        }
+        if (after === "" || after === " " || after === '"' || after === "'") {
+          return true;
+        }
+      }
+      idx = line.indexOf(prefix, idx + 1);
+    }
+  }
+  return false;
+}
+
+const KNOWN_LOADER_FLAGS = new Set(["-r", "--require", "--import", "--loader"]);
+
+function isRunnerCommand(tokens: string[], line: string): boolean {
+  const tok0 = tokens[0] ?? "";
+  const base0 = tok0.split(/[\\/]/).pop()?.toLowerCase();
+  if (!base0) return false;
+  if (
+    base0 === "codeden-runner" ||
+    base0 === "codeden-runner.exe" ||
+    base0 === "runner" ||
+    base0 === "runner.exe"
+  ) {
+    return true;
+  }
+  if ((base0 === "codeden" || base0 === "codeden.exe") && tokens[1] === "runner") {
+    return true;
+  }
+  if (isRunnerScript(tokens[1])) return true;
+  if (tokens[1] && KNOWN_LOADER_FLAGS.has(tokens[1]) && isRunnerScript(tokens[3])) return true;
+  const homeIdx = line.search(/(?:^|\s)--home(?:=|\s)/);
+  if (homeIdx > 0) {
+    let scriptPart = line.slice(tok0.length, homeIdx).trim();
+    if (scriptPart.startsWith('"') && scriptPart.endsWith('"')) {
+      scriptPart = scriptPart.slice(1, -1);
+    }
+    if (tokens[1] && KNOWN_LOADER_FLAGS.has(tokens[1]) && tokens[2]) {
+      const loaderEnd = line.indexOf(tokens[2]) + tokens[2].length;
+      scriptPart = line.slice(loaderEnd, homeIdx).trim();
+      if (scriptPart.startsWith('"') && scriptPart.endsWith('"')) {
+        scriptPart = scriptPart.slice(1, -1);
+      }
+    }
+    if (!scriptPart.includes(" -") && !scriptPart.startsWith("-") && isRunnerScript(scriptPart)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function passesHome(line: string, home: string, argv?: string[] | null): boolean {
   if (!home) return false;
   const tokens = argv && argv.length > 0 ? argv : parseTokens(line);
-  let homeIdx = -1;
-  let passedHome: string | undefined;
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (!t) continue;
-    if (t === "--home" && i + 1 < tokens.length) {
-      homeIdx = i;
-      passedHome = tokens[i + 1];
-      break;
-    }
-    if (t.startsWith("--home=")) {
-      homeIdx = i;
-      passedHome = t.slice("--home=".length).replace(/^["']|["']$/g, "");
-      break;
-    }
-  }
-  if (homeIdx === -1 || passedHome !== home) return false;
-  const base0 = tokens[0]?.split(/[\\/]/).pop()?.toLowerCase();
-  if (!base0) return false;
-  if (base0 === "codeden-runner" || base0 === "codeden-runner.exe") return true;
-  if ((base0 === "codeden" || base0 === "codeden.exe") && tokens[1] === "runner") return true;
-  if (/^(?:runner(?:\.(?:[cm]?[jt]s|exe))?|main\.[jt]s)$/i.test(base0)) return true;
-  const isInterpreter = /^(?:node|nodejs|bun|tsx|ts-node|deno|electron)(?:\.exe)?$/i.test(base0);
-  if (isInterpreter) {
-    let scriptIdx = -1;
-    for (let i = 1; i < homeIdx; i++) {
+  if (argv && argv.length > 0) {
+    let hasHome = false;
+    for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i];
       if (!t) continue;
-      if (t === "-e" || t === "--eval" || t === "-p" || t === "--print") {
-        if (i + 1 < homeIdx && tokens[i + 1] === "setInterval(() => {}, 1000)" && i + 2 < homeIdx) {
-          i += 2;
-          continue;
-        }
+      if (t === "--home" && tokens[i + 1] === home) {
+        hasHome = true;
         break;
       }
-      if (t === "-r" || t === "--require" || t === "--loader" || t === "--import") {
-        i++;
-        continue;
+      if (t.startsWith("--home=")) {
+        const val = t.slice("--home=".length).replace(/^["']|["']$/g, "");
+        if (val === home) {
+          hasHome = true;
+          break;
+        }
       }
-      if (t.startsWith("-")) continue;
-      scriptIdx = i;
-      break;
     }
-    if (scriptIdx === -1) return false;
-    const scriptBase = tokens[scriptIdx]?.split(/[\\/]/).pop()?.toLowerCase();
-    return Boolean(
-      scriptBase &&
-        /^(?:codeden-runner|runner(?:\.(?:[cm]?[jt]s|exe))?|main\.[jt]s)$/i.test(scriptBase),
-    );
+    if (!hasHome) return false;
+  } else if (!lineContainsHome(line, home)) {
+    return false;
   }
-  return false;
+  return isRunnerCommand(tokens, line);
 }
 
 export function isLockOwner(row: ProcessRow | undefined, lock: RunnerLock, home: string): boolean {
@@ -136,22 +180,28 @@ export async function assertSingleInstance(
       throw new Error(`Another runner (pid ${lock.pid}) is already running for this home`);
     }
     const rows = await processTable().catch(() => [] as ProcessRow[]);
-    if (
-      isLockOwner(
-        rows.find((r) => r.pid === lock.pid),
-        lock,
-        home,
-      )
-    ) {
-      log(`runner pid ${lock.pid} holds the lock but does not answer; stopping it`);
-      await killTree(lock.pid, 5_000);
-      const exited = await waitForExit(lock.pid, 5_000);
-      if (!exited) {
-        throw new Error(
-          `Failed to stop previous runner (pid ${lock.pid}); refusing to start duplicate runner`,
-        );
+    const targetRow = rows.find((r) => r.pid === lock.pid);
+    if (isLockOwner(targetRow, lock, home)) {
+      const freshLock = readLock(lockFile);
+      if (
+        freshLock &&
+        freshLock.pid === lock.pid &&
+        freshLock.startedAt === lock.startedAt &&
+        isAlive(lock.pid)
+      ) {
+        log(`runner pid ${lock.pid} holds the lock but does not answer; stopping it`);
+        await killTree(lock.pid, 5_000);
+        const exited = await waitForExit(lock.pid, 5_000);
+        if (!exited) {
+          throw new Error(
+            `Failed to stop previous runner (pid ${lock.pid}); refusing to start duplicate runner`,
+          );
+        }
+        rmSync(lockFile, { force: true });
       }
     }
+  } else if (lock && lock.pid !== process.pid && !isAlive(lock.pid)) {
+    rmSync(lockFile, { force: true });
   }
   activeLocks.add(lockFile);
 }

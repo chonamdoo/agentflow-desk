@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -99,6 +100,10 @@ export class Journal {
 
   /** Assign the next seq, persist the event, and return the wire message. */
   append(event: RunnerEvent): RunnerEventMessage {
+    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
+      this.disable();
+      throw new Error("Journal is disabled or lock lost");
+    }
     this.state.lastSeq += 1;
     const msg: RunnerEventMessage = {
       type: "event",
@@ -116,7 +121,10 @@ export class Journal {
 
   /** Acknowledge everything with `seq <= seq` (cumulative ack). */
   ack(seq: number): void {
-    if (this.disabled) return;
+    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
+      this.disable();
+      return;
+    }
     const upTo = Math.min(seq, this.state.lastSeq);
     if (upTo <= this.state.ackedSeq) return;
     this.state.ackedSeq = upTo;
@@ -136,7 +144,10 @@ export class Journal {
 
   /** Persist the acked position and drop every acked event from the file (runner shutdown). */
   close(): void {
-    if (this.disabled) return;
+    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
+      this.disable();
+      return;
+    }
     this.persist(true);
   }
 
@@ -198,9 +209,20 @@ export class Journal {
 
   /** Rewrite the file without its acked events. Callers write the state first. */
   private compact(): void {
+    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
+      this.disable();
+      return;
+    }
     const live = this.entries.slice(this.head);
     const tmp = `${this.file}.tmp`;
     writeFileSync(tmp, live.map((e) => `${JSON.stringify(e.msg)}\n`).join(""));
+    if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
+      this.disable();
+      try {
+        rmSync(tmp, { force: true });
+      } catch {}
+      return;
+    }
     renameSync(tmp, this.file);
     this.entries = live;
     this.head = 0;
@@ -209,8 +231,19 @@ export class Journal {
   }
 
   private writeState(state: JournalState): void {
+    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
+      this.disable();
+      return;
+    }
     const tmp = `${this.stateFile}.tmp`;
     writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
+    if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
+      this.disable();
+      try {
+        rmSync(tmp, { force: true });
+      } catch {}
+      return;
+    }
     renameSync(tmp, this.stateFile);
   }
 

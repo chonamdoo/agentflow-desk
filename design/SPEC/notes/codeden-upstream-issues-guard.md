@@ -255,7 +255,7 @@
   1. **`af scope exec`와 `M1 §8 R-2` 정합**: Linux Grade A의 `af` 카드 워커는 이미 `CONTRACTS.md §5.1` 실행 게이트(`already_running` 검사)와 감독자 부모 사망 감지(`PR_SET_PDEATHSIG` + `getppid()`)를 가지나, **macOS(Grade D, `M4 K18`/`M5`) 및 `C6` `SessionHost` 수준**에서 구 runner가 `host.closeAll()` hang으로 죽지 않거나 중복 `runner`가 `SessionHost`를 열어 `Codex` 스레드 락을 쥐면 새 runner의 `C11` attach loop가 매번 실패한다. `#590`이 구/교체 runner를 확실히 종료시켜 주면 `af scope exec` 감독자가 부모 사망을 보고 `worker-*` 잎을 비운 뒤 새 runner의 `C11` attach loop가 깨끗이 재부착할 수 있다(`M1 §8 R-2`).
   2. **`C11` attach loop 과도기 보호 (보강 필수)**: `#590`의 `assertSingleInstance`는 무응답 구 runner를 멈추기까지 **최대 `10s(probe) + 5s(killTree) + 5s(waitForExit)`** 가 걸릴 수 있다. 이 동안 `C11` `attach-loop.ts`가 `runner` 미연결/기동 중 오류(`runner_unavailable`)를 워커 10초 조기 종료로 세면 `fast exit backs off`가 오발동해 카드가 5분 잠기고 INBOX에 `attach_failed`가 뜬다!
   3. **`superseded` 종료 시 `af` 세션 `run_failed` 방지 (`C6`)**: `#590` `runner.ts:215-217`이 `superseded = true; stopped = true;`를 `finish()` 전에 켜므로 `journalEvent`가 교체된 구 runner의 늦은 `session.process` 이벤트를 저널에 쓰지 않는다. 여기에 `C6`의 "af 세션 종료는 실패 아님(`session-host.ts` / `reducer/process.ts`)"이 겹쳐 `run_failed` 오탐이 봉쇄된다.
-  4. **공백/한글 포함 `home` 경로 및 진입점 검증 (`M5 S32`)**: `passesHome` 및 `parseTokens` (`lock.ts`): OS별 argv 경계를 보존하고 따옴표(`"`, `'`)와 구분자를 엄격히 토큰화하여 `--home <path>` 및 `--home=<path>`를 파싱하며, `--home` 직전의 진입점 위치(실행 파일 또는 인터프리터 스크립트)만 러너 바이너리로 검증하고 비-러너 인자값 오인을 원천 차단한다.
+  4. **공백/한글 포함 `home` 경로 및 진입점 검증 (`M5 S32`)**: `passesHome` 및 `parseTokens` (`lock.ts`): Linux `/proc` 커맨드라인(null-delimited argv) 경계를 온전히 보존하고, POSIX `ps` 문자열에서는 경계 일치 정규식(`--home <path>`, `--home=<path>`)으로 공백 포함 경로를 판정한다. 진입점은 직접 러너 바이너리(`codeden-runner`, `runner`), CLI 서브커맨드(`codeden runner`), 패키지 런처(`process.execPath` + 번들 `runner.js`), 인터프리터 로더(`node --import tsx .../main.ts`)의 엄격한 위치 패턴만 인정하며, 알 수 없는 플래그 값이나 `-e` 등의 비-러너 인자 오인을 원천 차단한다.
 
 - **예방 가드 체크리스트 (`M1 C6 / C11`, `M5 C24`)**:
   - [ ] **`#590` 채택 (병합 대기 또는 `M1 C1/C6` 선별 유입)**: `apps/runner/src/{lock,runner,main,control,process/tree}.ts` 변경을 채택한다.
@@ -405,7 +405,7 @@
   - macOS arm64 환경에서 동시 다중 세션 실행 중 러너 프로세스가 특정 Node 스트림 읽기 콜백에서 CPU 100%(단일 코어 완전 점유)를 지속하며 무응답 상태에 빠져 데스크톱 UI가 프리즈되는 현상 보고.
 - **M1 Track D 하트비트 감시견 구현 (`apps/server/src/runner/client.ts`)**:
   - `RunnerClient`에 `pingIntervalMs`(기본 15s) 주기의 애플리케이션 레벨 `ping` 전송 및 `pongTimeoutMs`(기본 5s) 타임아웃 감시견 추가.
-  - 무응답 시 `setUnresponsive(true)`를 호출하여 `status.lastError`에 `"Runner is unresponsive to heartbeat"` 표기 및 `onStatus` 콜백으로 UI에 성능 저하(degraded, state.lastError) 상태 즉시 노출.
+  - 무응답 시 `setUnresponsive(true)`를 호출하여 `status.lastError`에 `"Runner is unresponsive to heartbeat"` 표기 및 `onStatus` 콜백으로 러너 상태 툴팁에 에러 상태 즉시 노출.
   - pong 재수신 시 자동으로 `setUnresponsive(false)` 복구.
   - 리소스 누수 방지: 모든 interval/timeout 타이머에 `.unref?.()` 호출, `stop()`, `onClosed()`, `connect()` 실패, `reject` 처리 시 `stopHeartbeat()`로 모든 타이머 즉시 해제.
   - `apps/server/test/runner-heartbeat.test.ts` 전수 통과 (4 passed in 1.53s).

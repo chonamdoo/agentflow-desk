@@ -47,6 +47,7 @@ type Transfer = (ReadTransfer | WriteTransfer) & { timer: NodeJS.Timeout; usedAt
  */
 export class WorkspaceFsHost {
   private readonly transfers = new Map<string, Transfer>();
+  private shuttingDown = false;
 
   constructor(
     private readonly home: string,
@@ -67,7 +68,12 @@ export class WorkspaceFsHost {
 
   /** Close every transfer (runner shutdown). */
   closeAll(): void {
-    for (const id of [...this.transfers.keys()]) this.drop(id, false);
+    this.shuttingDown = true;
+    for (const id of [...this.transfers.keys()]) {
+      try {
+        this.drop(id, false);
+      } catch {}
+    }
   }
 
   private workspace(root: string): DiskWorkspace {
@@ -90,6 +96,7 @@ export class WorkspaceFsHost {
         return this.workspace(command.root).write(command.path, bytes, command.createDirs);
       }
       case "transfer.open":
+        if (this.shuttingDown) throw new CommandError("fs_failed", "Runner is shutting down");
         return this.open(command);
       case "transfer.read":
         return this.readChunk(command.transferId);
@@ -184,10 +191,14 @@ export class WorkspaceFsHost {
     }
     this.transfers.delete(id);
     clearTimeout(t.timer);
-    closeSync(t.fd);
+    try {
+      closeSync(t.fd);
+    } catch {}
     if (t.mode === "read") return false;
     if (!commit) {
-      rmSync(t.temp, { force: true });
+      try {
+        rmSync(t.temp, { force: true });
+      } catch {}
       return false;
     }
     try {
@@ -195,7 +206,9 @@ export class WorkspaceFsHost {
       renameSync(t.temp, t.workspace.writable(t.path));
       return true;
     } catch (error) {
-      rmSync(t.temp, { force: true });
+      try {
+        rmSync(t.temp, { force: true });
+      } catch {}
       throw error;
     }
   }

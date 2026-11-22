@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
 
 /**
  * An app started from the macOS Dock or Finder (or a Linux desktop launcher) gets the system's
@@ -43,7 +44,8 @@ export function readLoginShellPath(
   opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<string | null> {
   const env = opts.env ?? process.env;
-  if (env.CODEDEN_LOGIN_SHELL === "0") return Promise.resolve(null);
+  if (env.CODEDEN_LOGIN_SHELL === "0" || env.CODEDEN_LOGIN_SHELL_APPLIED === "1")
+    return Promise.resolve(null);
   const shell = env.SHELL?.startsWith("/") ? env.SHELL : "/bin/sh";
   const mark = `_CODEDEN_PATH_${randomBytes(8).toString("hex")}_`;
   // `echo`, `;` and an absolute `printenv` work the same in sh, bash, zsh and fish.
@@ -60,6 +62,7 @@ export function readLoginShellPath(
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(shell, ["-i", "-l", "-c", script], {
+        cwd: homedir(),
         // Its own process group, so a timeout stops whatever the startup files started too.
         detached: true,
         stdio: ["ignore", "pipe", "ignore"],

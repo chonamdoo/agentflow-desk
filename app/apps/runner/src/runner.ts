@@ -118,6 +118,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   const lockFile = join(dir, "runner.json");
   await assertSingleInstance(lockFile, opts.home, log);
 
+  let superseded = false;
   const token = randomBytes(32).toString("hex");
   const journal = new Journal(dir, {
     isLockHeld: () => {
@@ -162,11 +163,12 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   let port = 0;
 
   let stopped = false;
-  let superseded = false;
   const journalEvent = (event: RunnerEvent) => {
-    if (stopped) return; // late callbacks after close (killed processes)
-    const msg = journal.append(event);
-    attached?.deliver(msg);
+    if (stopped || superseded) return; // late callbacks after close (killed processes)
+    try {
+      const msg = journal.append(event);
+      attached?.deliver(msg);
+    } catch {}
   };
   // Every durable event goes through the batcher: streamed deltas wait briefly to be merged,
   // and any other event journals the batches it follows first, so order is kept.
@@ -315,7 +317,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     log(`runner pid ${current.pid} took over this home; shutting down`);
     superseded = true;
     journal.disable();
-    for (const conn of connections) conn.close("superseded");
+    for (const conn of connections) conn.close("superseded", 4001);
     stopped = true;
     finish();
   }, opts.lockCheckMs ?? LOCK_CHECK_MS);
@@ -325,7 +327,6 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     closing ??= (async () => {
       // Stop advertising first so a new server spawns a fresh runner instead of reconnecting.
       clearInterval(lockWatch);
-      removeLock();
       stopProviderUpdates();
       const graceful = (async () => {
         files.closeAll();
@@ -361,7 +362,6 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         server.close(() => resolve());
         if ("closeAllConnections" in server) server.closeAllConnections();
       });
-      process.off("exit", removeLock);
       deltas.flush();
       stopped = true;
       try {
@@ -370,6 +370,8 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       } catch (error) {
         log(`journal: ${String(error)}`);
       }
+      if (!superseded) removeLock();
+      process.off("exit", removeLock);
       log("runner stopped");
     })();
     return closing;

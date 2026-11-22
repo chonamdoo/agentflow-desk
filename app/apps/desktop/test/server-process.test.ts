@@ -9,7 +9,11 @@ import { serverLog } from "../src/server/log";
 const STUCK = resolve(__dirname, "support/stuck-server.mjs");
 const dirs: string[] = [];
 
-function stuckServer(log: string[], home = mkdtempSync(join(tmpdir(), "codeden-server-process-"))) {
+function stuckServer(
+  log: string[],
+  home = mkdtempSync(join(tmpdir(), "codeden-server-process-")),
+  opts: { platform?: NodeJS.Platform; readLoginShellPath?: () => Promise<string | null> } = {},
+) {
   dirs.push(home);
   return new ServerProcess({
     entry: STUCK,
@@ -20,6 +24,8 @@ function stuckServer(log: string[], home = mkdtempSync(join(tmpdir(), "codeden-s
     onUpdateCommand: () => {},
     onUnexpectedExit: () => {},
     log: (m) => log.push(m),
+    platform: opts.platform,
+    readLoginShellPath: opts.readLoginShellPath,
   });
 }
 
@@ -34,98 +40,76 @@ afterEach(() => {
 });
 
 describe("ServerProcess.start", () => {
-  it.skipIf(process.platform !== "darwin")(
-    "passes the macOS login shell's PATH to the server",
-    async () => {
-      const home = mkdtempSync(join(tmpdir(), "codeden-shell-path-"));
-      const server = stuckServer([], home);
-      const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
-      vi.stubEnv("SHELL", "/bin/zsh");
-      vi.stubEnv("ZDOTDIR", home);
-      vi.stubEnv("PATH", systemPath);
-      vi.stubEnv("STUCK_SERVER_MODE", "record-path");
-      writeFileSync(
-        join(home, ".zprofile"),
-        `export PATH="$ZDOTDIR/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n`,
-      );
-      writeFileSync(
-        join(home, ".zshrc"),
-        `if [[ $PATH == "$ZDOTDIR/homebrew/bin:"* ]]; then
-        export PATH="$ZDOTDIR/nvm/bin:$PATH"
-      fi
-      print 'Welcome to zsh'
-      `,
-      );
+  it("passes the macOS login shell's PATH to the server", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-shell-path-"));
+    const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
+    const server = stuckServer([], home, {
+      platform: "darwin",
+      readLoginShellPath: async () =>
+        `${join(home, "nvm/bin")}:${join(home, "homebrew/bin")}:${systemPath}`,
+    });
+    vi.stubEnv("SHELL", "/bin/zsh");
+    vi.stubEnv("ZDOTDIR", home);
+    vi.stubEnv("PATH", systemPath);
+    vi.stubEnv("STUCK_SERVER_MODE", "record-path");
+    try {
+      await server.start();
+      const path = readFileSync(join(home, "server-path"), "utf8");
+      expect(path.split(":").slice(0, 2)).toEqual([
+        join(home, "nvm/bin"),
+        join(home, "homebrew/bin"),
+      ]);
+      expect(process.env.PATH).toBe(systemPath);
+    } finally {
+      await server.stop({ stopRunner: false });
+    }
+  });
 
-      try {
-        await server.start();
-        const path = readFileSync(join(home, "server-path"), "utf8");
-        expect(path.split(":").slice(0, 2)).toEqual([
-          join(home, "nvm/bin"),
-          join(home, "homebrew/bin"),
-        ]);
-        expect(path).not.toContain("Welcome to zsh");
-        expect(process.env.PATH).toBe(systemPath);
-      } finally {
-        await server.stop({ stopRunner: false });
-      }
-    },
-  );
+  it("skips reading the login shell PATH when CODEDEN_LOGIN_SHELL is 0", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-shell-path-off-"));
+    const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
+    const server = stuckServer([], home, {
+      platform: "darwin",
+    });
+    vi.stubEnv("CODEDEN_LOGIN_SHELL", "0");
+    vi.stubEnv("SHELL", "/bin/zsh");
+    vi.stubEnv("ZDOTDIR", home);
+    vi.stubEnv("PATH", systemPath);
+    vi.stubEnv("STUCK_SERVER_MODE", "record-path");
+    try {
+      await server.start();
+      const path = readFileSync(join(home, "server-path"), "utf8");
+      expect(path).toBe(systemPath);
+      expect(path).not.toContain("homebrew/bin");
+    } finally {
+      await server.stop({ stopRunner: false });
+    }
+  });
 
-  it.skipIf(process.platform !== "darwin")(
-    "skips reading the login shell PATH when CODEDEN_LOGIN_SHELL is 0",
-    async () => {
-      const home = mkdtempSync(join(tmpdir(), "codeden-shell-path-off-"));
-      const server = stuckServer([], home);
-      const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
-      vi.stubEnv("CODEDEN_LOGIN_SHELL", "0");
-      vi.stubEnv("SHELL", "/bin/zsh");
-      vi.stubEnv("ZDOTDIR", home);
-      vi.stubEnv("PATH", systemPath);
-      vi.stubEnv("STUCK_SERVER_MODE", "record-path");
-      writeFileSync(
-        join(home, ".zprofile"),
-        `export PATH="$ZDOTDIR/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n`,
-      );
-      try {
-        await server.start();
-        const path = readFileSync(join(home, "server-path"), "utf8");
-        expect(path).toBe(systemPath);
-        expect(path).not.toContain("homebrew/bin");
-      } finally {
-        await server.stop({ stopRunner: false });
-      }
-    },
-  );
-
-  it.skipIf(process.platform !== "darwin")(
-    "preserves launcher-provided PATH entries when merging macOS login shell PATH",
-    async () => {
-      const home = mkdtempSync(join(tmpdir(), "codeden-shell-launcher-path-"));
-      dirs.push(home);
-      const server = stuckServer([], home);
-      const systemPath = "/custom/launcher/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-      vi.stubEnv("SHELL", "/bin/zsh");
-      vi.stubEnv("ZDOTDIR", home);
-      vi.stubEnv("PATH", systemPath);
-      vi.stubEnv("STUCK_SERVER_MODE", "record-path");
-      writeFileSync(
-        join(home, ".zprofile"),
-        `export PATH="$ZDOTDIR/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n`,
-      );
-      try {
-        await server.start();
-        const path = readFileSync(join(home, "server-path"), "utf8");
-        expect(path.split(":").slice(0, 2)).toEqual([
-          "/custom/launcher/bin",
-          join(home, "homebrew/bin"),
-        ]);
-        expect(process.env.PATH).toBe(systemPath);
-      } finally {
-        await server.stop({ stopRunner: false });
-      }
-    },
-  );
+  it("preserves launcher-provided PATH entries when merging macOS login shell PATH", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-shell-launcher-path-"));
+    dirs.push(home);
+    const systemPath = "/custom/launcher/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    const server = stuckServer([], home, {
+      platform: "darwin",
+      readLoginShellPath: async () => `${join(home, "homebrew/bin")}:/usr/bin:/bin:/usr/sbin:/sbin`,
+    });
+    vi.stubEnv("SHELL", "/bin/zsh");
+    vi.stubEnv("ZDOTDIR", home);
+    vi.stubEnv("PATH", systemPath);
+    vi.stubEnv("STUCK_SERVER_MODE", "record-path");
+    try {
+      await server.start();
+      const path = readFileSync(join(home, "server-path"), "utf8");
+      expect(path.split(":").slice(0, 2)).toEqual([
+        "/custom/launcher/bin",
+        join(home, "homebrew/bin"),
+      ]);
+      expect(process.env.PATH).toBe(systemPath);
+    } finally {
+      await server.stop({ stopRunner: false });
+    }
+  });
 });
 
 describe("ServerProcess.stop", () => {
@@ -161,6 +145,27 @@ describe("ServerProcess.stop", () => {
     const startPromise = server.start();
     await server.stop({ stopRunner: false });
     await expect(startPromise).rejects.toThrow("Server start cancelled");
+    expect(server.pid).toBeUndefined();
+  });
+
+  it("aborts cleanly when signal is aborted before fork", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-server-pre-fork-abort-"));
+    const server = stuckServer([], home);
+    const controller = new AbortController();
+    controller.abort();
+    await expect(server.start(controller.signal)).rejects.toThrow("Server start cancelled");
+    expect(server.pid).toBeUndefined();
+  });
+
+  it("aborts cleanly and kills child when signal is aborted while waiting for ready", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-server-in-flight-abort-"));
+    const server = stuckServer([], home);
+    const controller = new AbortController();
+    const startPromise = server.start(controller.signal);
+    await vi.waitUntil(() => server.pid !== undefined, { timeout: 3_000, interval: 20 });
+    controller.abort();
+    await expect(startPromise).rejects.toThrow("Server start cancelled");
+    await vi.waitUntil(() => server.pid === undefined, { timeout: 3_000, interval: 20 });
     expect(server.pid).toBeUndefined();
   });
 

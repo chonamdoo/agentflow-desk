@@ -167,6 +167,7 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       expect(changes).toEqual([true]);
 
       const pingsBefore = pingsReceived.length;
+      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeDefined();
       const inFlight = client.request({ name: "runner.shutdown" }, 5_000).catch((err) => err);
       server.close();
       activeSocket?.terminate();
@@ -174,7 +175,7 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       expect(client.status.state).toBe("disconnected");
       expect(client.status.lastError).not.toBe("Runner is unresponsive to heartbeat");
       expect(changes).toEqual([true, false]);
-      expect((client as unknown as { pingInterval?: unknown }).pingInterval).toBeUndefined();
+      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeUndefined();
       expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeUndefined();
       expect((client as unknown as { activePingId?: unknown }).activePingId).toBeUndefined();
       const err = await inFlight;
@@ -200,12 +201,15 @@ describe("RunnerClient heartbeat watchdog (#599)", () => {
       const pingsBefore = pingsReceived.length;
       expect(pingsBefore).toBeGreaterThanOrEqual(1);
       expect(client.isUnresponsive()).toBe(false);
+      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeDefined();
+      expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeDefined();
+      expect((client as unknown as { activePingId?: unknown }).activePingId).toBeDefined();
       const inFlight = client.request({ name: "runner.shutdown" }, 5_000).catch((err) => err);
       await client.stop();
       expect(client.isUnresponsive()).toBe(false);
       expect(client.status.state).toBe("disconnected");
       expect(client.status.lastError).toBeNull();
-      expect((client as unknown as { pingInterval?: unknown }).pingInterval).toBeUndefined();
+      expect((client as unknown as { pingTimer?: unknown }).pingTimer).toBeUndefined();
       expect((client as unknown as { pongTimer?: unknown }).pongTimer).toBeUndefined();
       expect((client as unknown as { activePingId?: unknown }).activePingId).toBeUndefined();
       const err = await inFlight;

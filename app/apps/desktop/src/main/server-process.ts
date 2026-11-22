@@ -53,6 +53,8 @@ export interface ServerProcessOptions {
   /** The process exited without being asked to (crash, or `codeden stop` from a terminal). */
   onUnexpectedExit: (code: number | null) => void;
   log: (message: string) => void;
+  platform?: NodeJS.Platform;
+  readLoginShellPath?: () => Promise<string | null>;
 }
 
 /**
@@ -71,10 +73,15 @@ export class ServerProcess {
     return this.child?.pid;
   }
 
-  async start(): Promise<ServerReady> {
+  async start(signal?: AbortSignal): Promise<ServerReady> {
+    if (signal?.aborted || this.stopping)
+      throw new ServerStartError("Server start cancelled", null);
     this.stopping = false;
-    const loginPath = process.platform === "darwin" ? await readLoginShellPath() : null;
-    if (this.stopping) throw new ServerStartError("Server start cancelled", null);
+    const platform = this.opts.platform ?? process.platform;
+    const readShellPath = this.opts.readLoginShellPath ?? readLoginShellPath;
+    const loginPath = platform === "darwin" ? await readShellPath() : null;
+    if (signal?.aborted || this.stopping)
+      throw new ServerStartError("Server start cancelled", null);
     const currentPath = process.env.PATH ?? "";
     const mergedPath = loginPath ? mergeShellPath(currentPath, loginPath) : currentPath;
     mkdirSync(dirname(this.opts.logFile), { recursive: true });
@@ -97,15 +104,32 @@ export class ServerProcess {
 
     return new Promise<ServerReady>((resolve, reject) => {
       let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        this.stopping = true;
+        child.kill("SIGTERM");
+        setTimeout(() => {
+          if (this.child) child.kill("SIGKILL");
+        }, 1000).unref();
+        reject(new ServerStartError("Server start cancelled", null));
+      };
+      if (signal?.aborted || this.stopping) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
       child.on("message", (raw) => {
         const parsed = DesktopServerMessage.safeParse(raw);
         if (!parsed.success) return;
         const message = parsed.data;
         if (message.type === "ready" && !settled) {
           settled = true;
+          signal?.removeEventListener("abort", onAbort);
           resolve(message);
         } else if (message.type === "failed" && !settled) {
           settled = true;
+          signal?.removeEventListener("abort", onAbort);
           reject(new ServerStartError(message.message, message.code));
         } else if (message.type === "update.command") {
           this.opts.onUpdateCommand(message.id, message.command);
@@ -114,9 +138,16 @@ export class ServerProcess {
       child.once("exit", (code) => {
         this.opts.log(`server: exited (code ${code})`);
         this.child = undefined;
+        signal?.removeEventListener("abort", onAbort);
         if (!settled) {
           settled = true;
-          reject(new ServerStartError(`The server exited (code ${code}) before it started`, null));
+          if (this.stopping || signal?.aborted) {
+            reject(new ServerStartError("Server start cancelled", null));
+          } else {
+            reject(
+              new ServerStartError(`The server exited (code ${code}) before it started`, null),
+            );
+          }
           return;
         }
         if (!this.stopping) this.opts.onUnexpectedExit(code);

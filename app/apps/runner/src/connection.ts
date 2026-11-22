@@ -48,9 +48,9 @@ export class ServerConnection implements McpLinkChannel {
     this.attached = false;
   }
 
-  close(reason: string): void {
+  close(reason: string, code = 1000): void {
     this.attached = false;
-    this.ws.close(1000, reason);
+    this.ws.close(code, reason);
   }
 
   async handle(raw: unknown): Promise<void> {

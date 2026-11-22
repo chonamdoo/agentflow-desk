@@ -1,5 +1,5 @@
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -101,6 +101,32 @@ describe.runIf(process.platform !== "win32")("readLoginShellPath", () => {
     );
     const value = await readLoginShellPath({ env: { SHELL: shell, PATH: MINIMAL } });
     expect(value).toBe("/from/shell/bin:/usr/bin:/bin");
+  });
+
+  it("spawns the login shell with cwd set to homedir()", async () => {
+    const cwdFile = join(mkdtempSync(join(tmpdir(), "codeden-cwd-")), "cwd.txt");
+    const shell = fakeShell(
+      `pwd > "${cwdFile}"\nPATH=/from/shell/bin:/usr/bin:/bin\nexport PATH\neval "$4"`,
+    );
+    await readLoginShellPath({ env: { SHELL: shell, PATH: MINIMAL } });
+    const recordedCwd = readFileSync(cwdFile, "utf8").trim();
+    expect(recordedCwd).toBe(homedir());
+  });
+
+  it("skips spawning a shell when CODEDEN_LOGIN_SHELL_APPLIED is 1", async () => {
+    const shell = fakeShell("exit 1");
+    const read = vi.fn(async () => "/from/shell/bin");
+    const value = await readLoginShellPath({
+      env: { SHELL: shell, PATH: MINIMAL, CODEDEN_LOGIN_SHELL_APPLIED: "1" },
+    });
+    expect(value).toBeNull();
+    const added = await applyLoginShellPath({
+      platform: "darwin",
+      env: { PATH: MINIMAL, CODEDEN_LOGIN_SHELL_APPLIED: "1" },
+      read,
+    });
+    expect(added).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
   });
 
   it("gives up on a shell that hangs, and on one that prints no PATH", async () => {
