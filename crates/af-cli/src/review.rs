@@ -1106,7 +1106,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 (format!("run lock: {e}"), 1)
             }
         })?;
+    crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+    crate::scope::check_not_held(cx.common, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
         return Ok(Ran {
             appended,
@@ -1394,6 +1399,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         let _ = fs::remove_dir_all(&base_dir);
         let dmg_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
         crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &dmg_lock)?;
+        crate::scope::check_not_held(cx.common, cx.run)?;
         if af_sandbox::interrupted() {
             return Err((
                 "interrupted; the reviewers were ended and nothing was recorded".into(),
@@ -1401,6 +1407,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             ));
         }
         let fresh = verify::read_locked(cx.dir, cx.run)?;
+        if crate::scope::is_run_paused(&fresh) {
+            return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+        }
         if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
             return Ok(Ran {
                 appended,
@@ -1557,6 +1566,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     if !pre.is_empty() {
         let pre_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
         crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &pre_lock)?;
+        crate::scope::check_not_held(cx.common, cx.run)?;
         if af_sandbox::interrupted() {
             return Err((
                 "interrupted; the reviewers were ended and nothing was recorded".into(),
@@ -1564,6 +1574,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             ));
         }
         let fresh = verify::read_locked(cx.dir, cx.run)?;
+        if crate::scope::is_run_paused(&fresh) {
+            return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+        }
         if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
             return Ok(Ran {
                 appended,
@@ -2026,6 +2039,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // Under the lock again (CONTRACTS.md §12: 60s non-gate run lock): append only if not interrupted and job stands (#152 M9).
     let lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+    crate::scope::check_not_held(cx.common, cx.run)?;
     if af_sandbox::interrupted() {
         return Err((
             "interrupted; the reviewers were ended and nothing was recorded".into(),
@@ -2033,6 +2047,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         ));
     }
     let records = verify::read_locked(cx.dir, cx.run)?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     if !verify::ended(&records)
         && budget.is_some()
         && (job(&records).map(|j| j.0) != Some(invocation.to_owned()) || !owns_job(&root))

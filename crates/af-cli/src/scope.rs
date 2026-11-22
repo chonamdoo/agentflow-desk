@@ -1036,6 +1036,32 @@ pub(crate) fn is_run_paused(records: &[Record]) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn check_not_held(common: &Path, run: &str) -> Result<(), (String, u8)> {
+    match crate::control::check_held(common) {
+        Ok(Some(_)) => Err((format!("on_hold: run {run} is on hold"), 2)),
+        Ok(None) => Ok(()),
+        Err(e) => Err((format!("cannot inspect control ledger: {e}"), 1)),
+    }
+}
+
+fn check_not_held_or_paused(dir: &RunDir, common: &Path, run: &str) -> Result<(), (String, u8)> {
+    check_not_held(common, run)?;
+    let bytes = dir
+        .read_ledger()
+        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+    let read = af_core::read(&bytes, run);
+    if read.error.is_some() {
+        return Err((
+            "the ledger became unreadable under the run lock".to_owned(),
+            1,
+        ));
+    }
+    if is_run_paused(&read.ledger.records) {
+        return Err((format!("run_not_live: run {run} is paused"), 2));
+    }
+    Ok(())
+}
+
 pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<PauseRequest>> {
     let run_fd = open_run_dirfd(common, run)?;
     let fd = match openat(
@@ -4423,6 +4449,7 @@ fn enter_control_scope_locked_for_caller(
                 }
             }
             check_intent_under_lock(dir, common, run, lock)?;
+            check_not_held_or_paused(dir, common, run)?;
             Ok(WorkScopeContext::InWorkerLeaf)
         }
         principal::ScopeClass::Outside | principal::ScopeClass::ControlOrTaskLeaf => {
@@ -4432,6 +4459,7 @@ fn enter_control_scope_locked_for_caller(
                 match read_scope_json(&run_dir) {
                     Ok(None) => {
                         check_intent_under_lock(dir, common, run, lock)?;
+                        check_not_held_or_paused(dir, common, run)?;
                         return Ok(WorkScopeContext::Unscoped);
                     }
                     Ok(Some(_)) => {}
@@ -4453,6 +4481,7 @@ fn enter_control_scope_locked_for_caller(
                     1,
                 ));
             }
+            check_not_held(common, run)?;
             let d = desired_state_checked(dir, &read)
                 .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
             if d == DesiredState::Held {

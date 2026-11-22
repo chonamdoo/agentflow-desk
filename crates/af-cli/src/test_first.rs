@@ -322,7 +322,12 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         "green": {"sha": if met { head } else { "" }, "verify_seq": head_seq.unwrap_or(0)},
     });
     let lock = crate::scope::lock_run_bounded(cx.dir, cx.run)?;
+    crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+    crate::scope::check_not_held(cx.common, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     // Still this invocation's turn (another call may have recorded it).
     if af_core::next::test_first_job(&records)
         .as_ref()

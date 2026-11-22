@@ -1138,6 +1138,10 @@ impl Sandbox<'_> {
             ));
             return false;
         }
+        if let Err(err) = crate::scope::check_not_held(self.common, self.run) {
+            *self.refused.borrow_mut() = Some(err);
+            return false;
+        }
         true
     }
 
@@ -3651,6 +3655,10 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             )?);
         } else {
             crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+            crate::scope::check_not_held(cx.common, cx.run)?;
+            if crate::scope::is_run_paused(&records) {
+                return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+            }
         }
         let n = members.len();
         let is_unscoped = matches!(
@@ -3838,7 +3846,12 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                 130,
             ));
         }
+        crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+        crate::scope::check_not_held(cx.common, cx.run)?;
         let records = read_locked(cx.dir, cx.run)?;
+        if crate::scope::is_run_paused(&records) {
+            return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+        }
         if ended(&records) {
             continue;
         }
@@ -3870,7 +3883,12 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             130,
         ));
     }
+    crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+    crate::scope::check_not_held(cx.common, cx.run)?;
     let records = read_locked(cx.dir, cx.run)?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     let recorded = records.iter().any(|r| {
         matches!(&r.payload, Payload::EvidenceIntegrity(i)
             if i.sha == sha && i.tree_hash.as_deref() == Some(expected_tree.as_str()))

@@ -513,6 +513,7 @@ impl crate::interp::Ledger for Writer<'_> {
             ));
         }
         drop(gate);
+        crate::scope::check_not_held(self.dir.common(), &self.run)?;
         Ok(())
     }
 
@@ -593,7 +594,12 @@ impl Writer<'_> {
             .iter()
             .any(|r| matches!(r.payload, Payload::RunDone(_)));
         crate::leader_ff::reconcile_pending_for_run(self.dir.common(), &self.run, has_done)
-            .map_err(|e| (format!("leader_ff recovery failed: {e}"), 1))
+            .map_err(|e| (format!("leader_ff recovery failed: {e}"), 1))?;
+        crate::scope::check_not_held(self.dir.common(), &self.run)?;
+        if crate::scope::is_run_paused(&self.records) {
+            return Err((format!("run_not_live: run {} is paused", self.run), 2));
+        }
+        Ok(())
     }
 
     fn reload(&mut self) -> Result<(), (String, u8)> {
@@ -1419,6 +1425,10 @@ fn with_collected((text, code): (String, u8), collected: Vec<Value>) -> (String,
 
 fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     let w = here()?;
+    continue_run_in(&w, opts, collected)
+}
+
+fn continue_run_in(w: &Where, opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     // Out-of-scope sweep of ALL runs with pending cleanup BEFORE `--command` / target lock (#189 #16).
     if !principal::is_in_scope(Some(&w.common), None) || crate::seams::disabled("inleaf_no_sweep") {
         crate::reconcile::sweep_repo_until(
@@ -1429,7 +1439,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         );
     }
     if opts.command.is_some() || opts.resolve_command.is_some() || opts.inspect_action.is_some() {
-        return command::run(&w, opts);
+        return command::run(w, opts);
     }
     let views = runsel::all(&w.leader, &w.common);
     if opts.take_over && opts.select.worktree.is_none() {
@@ -1438,8 +1448,8 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
             2,
         ));
     }
-    let run = resolve(&w, &views, &opts.select, true)?.expect("required");
-    refuse_foreign(&w, &views, &run)?;
+    let run = resolve(w, &views, &opts.select, true)?.expect("required");
+    refuse_foreign(w, &views, &run)?;
     let dir = open_run(&w.common, &run)?;
     let root = w.common.join("agent-flow").join("runs").join(&run);
     let mut read = read_records(&dir)?;
@@ -1508,7 +1518,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     // the tail it was measured against is re-checked (§5 "쓰기" CAS): if
     // another call appended meanwhile, measure again (bounded).
     let mut tail = read.ledger.tail_hash().to_owned();
-    let mut measured = measure_leader(&w, ctl.as_ref(), wanted);
+    let mut measured = measure_leader(w, ctl.as_ref(), wanted);
     let mut rounds = 1;
     // The attempt this call read: a take-over rotates only that one (N7).
     let read_attempt = latest_attempt(&read.ledger.records);
@@ -1535,7 +1545,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         }
         drop(lock);
         tail = now_tail;
-        measured = measure_leader(&w, ctl.as_ref(), wanted);
+        measured = measure_leader(w, ctl.as_ref(), wanted);
         rounds += 1;
     };
     crate::seams::fault("continue.locked")?;
@@ -1576,6 +1586,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
             2,
         ));
     }
+    crate::scope::check_not_held(&w.common, &run)?;
     let mut is_paused = false;
     for r in &wr.records {
         if matches!(r.payload, Payload::RunPaused(_)) {
@@ -1705,7 +1716,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                 2,
             ));
         };
-        clear = stale_lock(&w, &reg, ws_path, min)?;
+        clear = stale_lock(w, &reg, ws_path, min)?;
     }
 
     // The bundle copy (#224): a ledger fact on change (v2.10.10).
@@ -5540,6 +5551,100 @@ mod tests {
         crate::leader_ff::reconcile_pending_for_run(&root, run, has_done2).unwrap();
         assert!(!crate::leader_ff::has_pending_in_run_dir(&run_dir).unwrap());
         drop(lock2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn continue_run_refuses_on_hold_and_corrupt_control_ledger() {
+        use super::*;
+
+        let root = std::env::temp_dir().join(format!("af-continue-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let common = root.join(".git");
+        let run = "0192f3a4-5b6c-7000-8000-000000000088";
+        let run_dir = common.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let mut genesis = rec(
+            "run.created",
+            json!({
+                "kit_version": VERSION,
+                "render_format": "1",
+                "pricing_digest": "0".repeat(64),
+                "prompt_protocol_digest": "0".repeat(64),
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": false, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "0".repeat(40),
+                "cost": {"coverage": "controller_spawned_only"},
+            }),
+            None,
+            None,
+        );
+        genesis.insert("run".into(), json!(run));
+        let line = af_core::ledger::seal_genesis(run, genesis).unwrap();
+        std::fs::write(run_dir.join("ledger.jsonl"), &line).unwrap();
+
+        let ctl_lock = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(&common),
+            "hold-test",
+            std::time::Duration::from_secs(1),
+            crate::control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        crate::control::append_under_lock(
+            &common,
+            &ctl_lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "pause", "by": "human"}),
+        )
+        .unwrap();
+        drop(ctl_lock);
+
+        let w = Where {
+            location: af_git::Location {
+                top: root.clone(),
+                linked: false,
+                common: common.clone(),
+            },
+            leader: root.clone(),
+            common: common.clone(),
+        };
+        let opts = ContinueOpts {
+            select: Select {
+                run: Some(run.to_owned()),
+                worktree: None,
+            },
+            ..Default::default()
+        };
+        let mut collected = Vec::new();
+        let (msg, code) = continue_run_in(&w, &opts, &mut collected).unwrap_err();
+        assert_eq!(code, 2, "{msg}");
+        assert!(msg.contains("on_hold"), "{msg}");
+        assert!(collected.is_empty());
+
+        let dir = RunDir::open(&common, run).unwrap();
+        assert_eq!(read_records(&dir).unwrap().ledger.records.len(), 1);
+
+        let mut wr = Writer {
+            dir: &dir,
+            lock: None,
+            commit_gate: None,
+            run: run.to_owned(),
+            records: Vec::new(),
+            appended: Vec::new(),
+            post_rename_pending: false,
+        };
+        let (wmsg, wcode) = wr.acquire().unwrap_err();
+        assert_eq!(wcode, 2, "{wmsg}");
+        assert!(wmsg.contains("on_hold"), "{wmsg}");
+        wr.release();
+
+        std::fs::write(common.join("agent-flow/control.jsonl"), b"{corrupt\n").unwrap();
+        let (cmsg, ccode) = continue_run_in(&w, &opts, &mut collected).unwrap_err();
+        assert_eq!(ccode, 1, "{cmsg}");
+        assert_eq!(read_records(&dir).unwrap().ledger.records.len(), 1);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

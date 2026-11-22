@@ -484,7 +484,11 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     let ns = namespace()?;
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)?;
+    crate::scope::check_not_held(&cx.w.common, &cx.run)?;
     let records = cx.read()?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     let fan = parallel(&records);
     if runsel::ended(&records) || (!fan && allocated(&records).is_some()) {
         return Err(fail(
@@ -867,7 +871,17 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
                     Duration::from_secs(60),
                 ))
                 .map_err(|e| io::Error::new(e.kind(), format!("busy: run {} lock: {e}", cx.run)))?;
+            crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)
+                .map_err(|e| io::Error::other(e.0))?;
+            crate::scope::check_not_held(&cx.w.common, &cx.run)
+                .map_err(|e| io::Error::other(e.0))?;
             let records = cx.read().map_err(|e| io::Error::other(e.0))?;
+            if crate::scope::is_run_paused(&records) {
+                return Err(io::Error::other(format!(
+                    "run_not_live: run {} is paused",
+                    cx.run
+                )));
+            }
             check_current(&records, &task, &a).map_err(|e| io::Error::other(e.0))?;
             let me = std::process::id();
             let start = supervise::start_time_of(me)
@@ -1014,7 +1028,12 @@ fn invalid_output(
 
 fn collect(cx: &Context) -> Outcome {
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
+    crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)?;
+    crate::scope::check_not_held(&cx.w.common, &cx.run)?;
     let records = cx.read()?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     let (task, a) = allocated(&records).ok_or_else(unknown)?;
     if applied(&records) {
         return Ok((
@@ -1569,7 +1588,12 @@ fn namespace_changed() -> Fail {
 /// integration workspace here: the controller integrates after the join.
 fn collect_branch(cx: &Context, task: &str) -> Outcome {
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
+    crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)?;
+    crate::scope::check_not_held(&cx.w.common, &cx.run)?;
     let records = cx.read()?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     let n = records
         .iter()
         .rev()
@@ -2789,7 +2813,11 @@ pub(crate) fn collect_for_continue(run: &str) -> Result<Vec<Value>, Fail> {
 /// for its launch, in `task_id` order, at most `policy.max_parallel` running,
 /// each as its own `run-tasks --task` supervisor process; wait for all.
 fn schedule(cx: &Context, provider: &str) -> Outcome {
+    crate::scope::check_not_held(&cx.w.common, &cx.run)?;
     let records = cx.read()?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     let state = af_core::next::fold(&records);
     let tasks = state.spawnable();
     if tasks.is_empty() {
