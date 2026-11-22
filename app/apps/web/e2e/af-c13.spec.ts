@@ -251,7 +251,10 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 request_id: "req-flow",
                 attempt: { task: "flow-task", n: 1 },
                 waiting_on: "none",
-                scope: { frozen: false, leaves: [] },
+                scope: {
+                  frozen: false,
+                  leaves: [{ leaf: "leaf-flow", members: 1, supervisor_alive: true }],
+                },
                 cleanup: { pending: [], recovery: [] },
                 lock: { held: true, pid: 1234 },
                 card_state: "WORKING",
@@ -375,7 +378,10 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 request_id: "req-pr",
                 attempt: null,
                 waiting_on: "none",
-                scope: { frozen: false, leaves: [] },
+                scope: {
+                  frozen: false,
+                  leaves: [{ leaf: "leaf-pr", members: 1, supervisor_alive: true }],
+                },
                 cleanup: { pending: [], recovery: [] },
                 lock: { held: true },
                 card_state: "WORKING",

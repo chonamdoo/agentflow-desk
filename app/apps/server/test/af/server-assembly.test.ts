@@ -1,10 +1,14 @@
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { WSContext } from "hono/ws";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type RunningServer, startServer } from "../../src";
 import { ProjectionDb, projectionDbPath } from "../../src/af/projection-db";
 import type { AfCall, AfResult } from "../../src/af/routes-table";
+import type { Db } from "../../src/db/client";
+import type { EventStore } from "../../src/events/store";
+import { WsHub } from "../../src/realtime/hub";
 import { removeTree } from "../support/remove-tree";
 
 const TOKEN = "a".repeat(64);
@@ -39,9 +43,13 @@ describe("server af assembly and integration", () => {
       };
     }
     if (call.argv[0] === "project" && call.argv[1] === "add") {
+      const projPath = call.argv[2] || "/project";
       return {
         code: 0,
-        stdout: JSON.stringify({ kit: { action: "installed", version: "0.2.0" } }),
+        stdout: JSON.stringify({
+          project: { id: "p1", path: projPath },
+          kit: { action: "current", version: "0.2.0" },
+        }),
         stderr: "",
         timedOut: false,
       };
@@ -243,5 +251,58 @@ describe("server af assembly and integration", () => {
     expect(snap?.schema).toBe("af-board/1");
     expect(snap?.projects).toHaveLength(1);
     expect(snap?.projects[0]?.id).toBe("p1");
+  });
+
+  it("resyncs projection_updated on reconnect subscribe even when headSeq is unchanged", () => {
+    const store = {
+      headSeq: () => 42,
+      subscribe: () => () => {},
+      listAfter: () => [],
+    } as unknown as EventStore;
+    const db = {} as Db;
+    const hub = new WsHub(store, db, () => ({
+      runner: {
+        state: "disconnected",
+        runnerId: null,
+        version: null,
+        providers: [],
+        lastError: null,
+      },
+      runners: [],
+    }));
+
+    const sent1: string[] = [];
+    const ws1 = {
+      readyState: 1,
+      send: (data: string) => sent1.push(data),
+      close: () => {},
+    } as unknown as WSContext;
+
+    const handlers = hub.handlers();
+    handlers.onOpen?.({} as never, ws1);
+    handlers.onMessage?.(
+      { data: JSON.stringify({ type: "subscribe", fromSeq: 42 }) } as never,
+      ws1,
+    );
+
+    hub.broadcastResync("projection_updated");
+    expect(sent1.some((msg) => msg.includes('"projection_updated"'))).toBe(true);
+
+    const sent2: string[] = [];
+    const ws2 = {
+      readyState: 1,
+      send: (data: string) => sent2.push(data),
+      close: () => {},
+    } as unknown as WSContext;
+
+    const reconnectHandlers = hub.handlers();
+    reconnectHandlers.onOpen?.({} as never, ws2);
+    reconnectHandlers.onMessage?.(
+      { data: JSON.stringify({ type: "subscribe", fromSeq: 42 }) } as never,
+      ws2,
+    );
+
+    expect(sent2.some((msg) => msg.includes('"projection_updated"'))).toBe(true);
+    hub.close();
   });
 });

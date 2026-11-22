@@ -595,7 +595,7 @@ export function AfCardList({
                                       run: card.run,
                                       op: "decide",
                                       index,
-                                      choice: c.label,
+                                      choice: c.choiceIndex,
                                     },
                                     `${c.label} 결정이 전달되었습니다.`,
                                   )

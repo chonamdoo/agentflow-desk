@@ -145,7 +145,7 @@ fi
 if [ "$cmd" = "project" ] && [ "$1" = "add" ]; then
   proj_path="$2"
   [ -z "$proj_path" ] && proj_path="/repo"
-  printf '{"ok":true,"project":{"id":"proj-c13","path":"%s"},"kit":{"action":"installed","version":"0.2.0"}}\\n' "$proj_path"
+  printf '{"ok":true,"project":{"id":"proj-c13","path":"%s"},"kit":{"action":"current","version":"0.2.0"}}\\n' "$proj_path"
   exit 0
 fi
 

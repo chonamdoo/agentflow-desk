@@ -36,6 +36,7 @@ interface Client {
   pending: RawEventEnvelope[];
   watches: Map<string, Watch>;
   timer: NodeJS.Timeout | undefined;
+  lastProjectionEpoch?: number;
 }
 
 export interface WsHubOptions {
@@ -63,6 +64,7 @@ export class WsHub {
   private readonly unsubscribe: () => void;
   private readonly flushMs: number;
   private readonly artifacts: ArtifactLookup;
+  private projectionEpoch = 0;
 
   constructor(
     private readonly store: EventStore,
@@ -152,9 +154,13 @@ export class WsHub {
       | "server_restarted"
       | "projection_updated" = "projection_updated",
   ): void {
+    if (reason === "projection_updated") {
+      this.projectionEpoch += 1;
+    }
     const head = this.store.headSeq();
     for (const client of this.clients) {
       send(client.ws, { type: "resync", reason, seq: head });
+      client.lastProjectionEpoch = this.projectionEpoch;
     }
   }
 
@@ -195,6 +201,10 @@ export class WsHub {
       if (batch.length < BATCH) break;
     }
     client.lastSent = Math.max(cursor, head);
+    if (this.projectionEpoch > (client.lastProjectionEpoch ?? 0)) {
+      client.lastProjectionEpoch = this.projectionEpoch;
+      send(client.ws, { type: "resync", reason: "projection_updated", seq: head });
+    }
   }
 
   private watch(client: Client, sessionId: string, fromSeq: number, threadIds?: string[]): void {

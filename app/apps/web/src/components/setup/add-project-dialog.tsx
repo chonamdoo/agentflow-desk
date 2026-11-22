@@ -1,4 +1,4 @@
-import { type CreateProjectRequest, Project, type Snapshot } from "@codeden/contracts";
+import type { CreateProjectRequest, Project, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { FolderOpen, GitBranch } from "lucide-react";
@@ -67,23 +67,23 @@ export function ProjectSourcePicker({
         if (!afProjId) {
           throw new Error("Failed to register project: missing project ID from agentflow");
         }
-        const name = input.source.path.split(/[\\/]/).filter(Boolean).pop() || "project";
-        const now = new Date().toISOString();
-        const project = Project.parse({
-          kind: "local",
-          id: afProjId,
-          name,
-          slug: name.toLowerCase().replace(/[^a-z0-9_-]/g, "-"),
-          path: input.source.path,
-          isGitRepo: true,
-          defaultBranch: "main",
-          defaultProvider: null,
-          autonomy: null,
-          timezone: null,
-          archivedAt: null,
-          createdAt: now,
-          updatedAt: now,
-        });
+        let project: Project | undefined;
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const snap = await queryClient.fetchQuery({
+            queryKey: snapshotKey,
+            queryFn: () => client.getSnapshot(),
+          });
+          const found = snap.projects.find((p) => p.id === afProjId);
+          if (found) {
+            project = found;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        if (!project) {
+          throw new Error(`Project ${afProjId} was registered but not found in server snapshot`);
+        }
         return {
           project,
           detected: {
@@ -91,16 +91,18 @@ export function ProjectSourcePicker({
             packageManager: null,
             suggestedSetupCommands: [],
           },
+          afMode: true,
         };
       }
-      return client.createProject(input);
+      return { ...(await client.createProject(input)), afMode: false };
     },
-    onSuccess: async ({ project, detected }) => {
-      // Known before its live event arrives, so the page `onCreated` opens never says "not found".
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s ? withCreatedProject(s, project) : s,
-      );
-      await queryClient.refetchQueries({ queryKey: snapshotKey });
+    onSuccess: async ({ project, detected, afMode }) => {
+      if (!afMode) {
+        // Known before its live event arrives, so the page `onCreated` opens never says "not found".
+        queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+          s ? withCreatedProject(s, project) : s,
+        );
+      }
       const facts = [
         detected.github ? `GitHub ${detected.github.owner}/${detected.github.repo}` : null,
         detected.packageManager ? `Detected ${detected.packageManager}` : null,

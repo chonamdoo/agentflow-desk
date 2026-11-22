@@ -104,24 +104,30 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
 
           {op === "act" && action?.op === "decide" && choices.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
-              {choices.map((c, idx) => (
-                <Button
-                  key={`choice-${c.label}`}
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  data-testid={`af-inbox-decide-${idx}`}
-                  onClick={() =>
-                    void handleAction({
-                      ...(body ?? {}),
-                      choice: c.label,
-                    })
-                  }
-                >
-                  <HelpCircle className="mr-1.5 size-3.5" />
-                  {c.label}
-                </Button>
-              ))}
+              {choices
+                .map((c, idx) => ({
+                  key: `choice-${idx}-${c.label}`,
+                  label: c.label,
+                  choiceIndex: idx,
+                }))
+                .map((c) => (
+                  <Button
+                    key={c.key}
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    data-testid={`af-inbox-decide-${c.choiceIndex}`}
+                    onClick={() =>
+                      void handleAction({
+                        ...(body ?? {}),
+                        choice: c.choiceIndex,
+                      })
+                    }
+                  >
+                    <HelpCircle className="mr-1.5 size-3.5" />
+                    {c.label}
+                  </Button>
+                ))}
             </div>
           )}
 
