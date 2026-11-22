@@ -958,27 +958,9 @@ fn required_relay_cap(cwd: &Path, args: &[String]) -> Option<&'static str> {
         ["decl", "profile", id, "--stack", stack] => {
             decl::profile_arg_uses_gate_mode(cwd, id, Some(stack))
         }
-        ["decl", "stacks"] => decl::start_uses_gate_mode(cwd, None),
-        ["start", rest @ ..] => {
-            let mut profile_id: Option<&str> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                if rest[i] == "--" {
-                    break;
-                }
-                if rest[i] == "--profile" {
-                    if let Some(val) = rest.get(i + 1) {
-                        profile_id = Some(val.split(':').next().unwrap_or(val));
-                    }
-                    break;
-                }
-                if let Some(val) = rest[i].strip_prefix("--profile=") {
-                    profile_id = Some(val.split(':').next().unwrap_or(val));
-                    break;
-                }
-                i += 1;
-            }
-            decl::start_uses_gate_mode(cwd, profile_id)
+        ["decl", "stacks"] => decl::stacks_use_gate_mode(cwd),
+        ["start", ..] => {
+            start::parse(&args[1..]).is_ok_and(|opts| decl::start_uses_gate_mode(cwd, &opts))
         }
         _ => false,
     };

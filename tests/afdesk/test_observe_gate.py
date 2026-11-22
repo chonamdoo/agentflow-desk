@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -51,6 +52,8 @@ def _setup_run(
     subdir: str = "case",
     pid: str = PROFILE_ID,
     provision: dict | None = None,
+    install_args: tuple[str, ...] = ("--ci",),
+    executable_files: tuple[str, ...] = (),
 ) -> tuple[harness.RepoContext, harness.RunResult, Path]:
     base = tmp_path / subdir
     base.mkdir(parents=True, exist_ok=True)
@@ -59,7 +62,8 @@ def _setup_run(
         binary=binary,
         state_root=base / "state",
         home=base / "home",
-        install_args=("--ci",),
+        files={".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  verify: {rerun_on_fail: 1}\n"},
+        install_args=install_args,
     )
     return _prepare_run(
         ctx,
@@ -69,6 +73,7 @@ def _setup_run(
         binary=binary,
         pid=pid,
         provision=provision,
+        executable_files=executable_files,
     )
 
 
@@ -81,6 +86,7 @@ def _prepare_run(
     binary: Path,
     pid: str = PROFILE_ID,
     provision: dict | None = None,
+    executable_files: tuple[str, ...] = (),
 ) -> tuple[harness.RepoContext, harness.RunResult, Path]:
     prof_path = ctx.path / ".agent-flow" / "profiles" / f"{pid}.yaml"
     prof_path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,33 +153,38 @@ def _prepare_run(
         p = ws / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
+        if rel in executable_files:
+            p.chmod(0o755)
     harness.run_git(ws, "add", "-A", "-f", "--", *sorted(gate_files.keys()))
     harness.run_git(
         ws, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "work"
     )
     head = harness.run_git(ws, "rev-parse", "HEAD").stdout.strip()
 
-    recs = harness.ledger_records(ctx.common, started.run_id)
-    invocation = ""
-    for rec in recs:
-        if rec["type"] == "node.entered":
-            invocation = rec["payload"]["invocation"]
-        elif rec["type"] == "edge.taken":
-            invocation = rec["payload"]["to_invocation"]
-    attempt = [r["payload"]["attempt"] for r in recs if r["type"] == "attempt.reserved"][-1]
-    plan_rev = [r["payload"]["rev"] for r in recs if r["type"] == "plan.validated"][-1]
-    spec_revs = [
-        r["payload"]["rev"]
-        for r in recs
-        if r["type"] in ("spec.baselined", "spec.delta_confirmed")
-    ]
+    events = _status_events(ctx, started.run_id)
+    invocation = [
+        e["attributes"]["agent_flow.edge.to_invocation"] for e in events if e["name"] == "edge.taken"
+    ][-1]
+    board = harness.run_af_env(
+        ["status", "--board", "--run", started.run_id],
+        cwd=ctx.path,
+        binary=ctx.binary,
+        home=ctx.home,
+        state_root=ctx.state_root,
+    )
+    assert board.returncode == 0, board.stdout + board.stderr
+    row = next(row for row in json.loads(board.stdout)["runs"] if row["run"] == started.run_id)
+    attempt = row["attempt"]["n"]
+    plan_revs = [e for e in events if e["name"] == "plan.validated"]
+    spec_revs = [e for e in events if e["name"] in ("spec.baselined", "spec.delta_confirmed")]
+    assert len(plan_revs) == len(spec_revs) == 1
     handoff = {
         "schema": 1,
         "binding": {
             "invocation": invocation,
             "attempt": attempt,
-            "spec_rev": max(spec_revs, default=1),
-            "plan_rev": plan_rev,
+            "spec_rev": 1,
+            "plan_rev": 1,
             "sha": head,
         },
         "objective": "work",
@@ -191,17 +202,34 @@ def _prepare_run(
     return ctx, started, ws
 
 
-def _latest_verify_receipt(ctx: harness.RepoContext, run_id: str) -> dict:
-    recs = harness.ledger_records(ctx.common, run_id)
-    done = [
-        r
-        for r in recs
-        if r["type"] == "evidence.verify" and r["payload"].get("result") != "incomplete"
+def _status_events(ctx: harness.RepoContext, run_id: str) -> list[dict]:
+    result = harness.run_af_env(
+        ["status", "--run", run_id, "--watch", "--events", "--timeout", "1"],
+        cwd=ctx.path,
+        binary=ctx.binary,
+        home=ctx.home,
+        state_root=ctx.state_root,
+    )
+    assert result.returncode == 0 or (
+        result.returncode == 1 and "status --watch: timeout after 1s at seq" in result.stderr
+    ), result.stdout + result.stderr
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+
+def _verify_receipts(ctx: harness.RepoContext, run_id: str, events: list[dict]) -> list[dict]:
+    verify_dir = ctx.common / "agent-flow" / "runs" / run_id / "verify"
+    paths = [
+        verify_dir / f"{e['attributes']['agent_flow.seq']}.json"
+        for e in events
+        if e["name"] == "evidence.verify"
     ]
-    assert done, "no completed verify record found"
-    seq = done[-1]["seq"]
-    receipt_path = ctx.common / "agent-flow" / "runs" / run_id / "verify" / f"{seq}.json"
-    return json.loads(receipt_path.read_text(encoding="utf-8"))
+    return [json.loads(path.read_text(encoding="utf-8")) for path in paths if path.is_file()]
+
+
+def _latest_verify_receipt(ctx: harness.RepoContext, run_id: str) -> dict:
+    done = _verify_receipts(ctx, run_id, _status_events(ctx, run_id))
+    assert done, "no completed verify receipt found"
+    return done[-1]
 
 
 def test_observe_fail_does_not_block(tmp_path: Path):
@@ -234,19 +262,18 @@ def test_observe_fail_does_not_block(tmp_path: Path):
     assert obs_gate["outcome"] == "fail"
     assert obs_gate["required"] is False
 
-    recs = harness.ledger_records(ctx.common, started.run_id)
-    verify_invs = {
-        rec["payload"].get("to_invocation")
-        for rec in recs
-        if rec["type"] == "edge.taken" and rec["payload"].get("to_path") == "verify"
-    }
-    assert verify_invs
+    events = _status_events(ctx, started.run_id)
+    green = next(
+        e["attributes"]["agent_flow.edge.to_invocation"]
+        for e in events
+        if e["name"] == "edge.taken"
+        and e["attributes"].get("agent_flow.node") == "verify"
+        and e["attributes"].get("agent_flow.edge.key") == "green"
+    )
     assert any(
-        rec["type"] == "edge.taken"
-        and rec["payload"].get("from_invocation") in verify_invs
-        and rec["payload"].get("key") == "green"
-        and rec["payload"].get("to_path") == "review"
-        for rec in recs
+        e["attributes"].get("agent_flow.invocation") == green
+        and e["attributes"].get("agent_flow.node") == "review"
+        for e in events
     )
 
     af_seam = harness.seam_af_bin()
@@ -323,82 +350,141 @@ def test_observe_timeout_does_not_error(tmp_path: Path):
 def test_observe_gate_that_dirties_checkout_does_not_invalidate(tmp_path: Path):
     af = harness.default_af_bin()
     iso_log = Path("/dev/shm") / f"af-k30-iso-{uuid.uuid4().hex}.jsonl"
+    release = [iso_log.with_suffix(f".{number}") for number in (1, 2)]
+    java = tmp_path / "jdk" / "bin" / "java"
+    java.parent.mkdir(parents=True)
+    java.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    java.chmod(0o755)
+    gates = [
+        {"id": "enforce-test", "command": ["./enforce/check"], "required": True},
+        {"id": "observe-dirty-1", "command": ["./first/gradlew"], "mode": "observe", "timeout_s": 10},
+        {"id": "observe-check-2", "command": ["./second/gradlew"], "mode": "observe", "timeout_s": 10},
+    ]
+    program = """import hashlib, json, os, pathlib, time
+home = pathlib.Path(os.environ['GRADLE_USER_HOME'])
+marker = home / 'init.d' / 'fixture.gradle'
+entry = {
+    'gate': GATE, 'cwd': os.getcwd(), 'home': os.environ['HOME'], 'tmp': os.environ['TMPDIR'],
+    'gradle_home': str(home), 'cache_dirty': marker.exists(), 'dirty_exists': pathlib.Path('dirty.txt').exists(),
+    'pass_sha256': hashlib.sha256(pathlib.Path('enforce/check').read_bytes()).hexdigest(),
+}
+if INDEX == 0:
+    pathlib.Path(os.environ['AF_VERIFY_JUNIT']).write_text('<testsuite tests="1"><testcase name="test_flag"/></testsuite>')
+if INDEX == 1:
+    pathlib.Path('dirty.txt').write_text('untracked')
+    with open('enforce/check', 'a') as f: f.write('\\nDIRTY = True\\n')
+if INDEX:
+    with open(LOG) as f: enforce_home = pathlib.Path(json.loads(f.readline())['gradle_home'])
     try:
-        gates = [
-            {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
-            {"id": "observe-dirty-1", "command": ["python3", "dirty_gate_1.py"], "mode": "observe"},
-            {"id": "observe-check-2", "command": ["python3", "check_gate_2.py"], "mode": "observe"},
-        ]
-        gate_files = {
-            "pass_gate.py": (
-                "import hashlib, json, os, pathlib\n"
-                f"with open({str(iso_log)!r}, 'a') as f:\n"
-                "    f.write(json.dumps({'gate': 'enforce-test', 'cwd': os.getcwd(), 'home': os.environ.get('HOME'), 'tmp': os.environ.get('TMPDIR'), 'pass_sha256': hashlib.sha256(pathlib.Path('pass_gate.py').read_bytes()).hexdigest()}) + '\\n')\n"
-                "p = os.environ.get('AF_VERIFY_JUNIT')\n"
-                "if p:\n"
-                "    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n"
-            ),
-            "dirty_gate_1.py": (
-                "import hashlib, json, os, pathlib\n"
-                f"with open({str(iso_log)!r}, 'a') as f:\n"
-                "    f.write(json.dumps({'gate': 'observe-dirty-1', 'cwd': os.getcwd(), 'home': os.environ.get('HOME'), 'tmp': os.environ.get('TMPDIR'), 'pass_sha256': hashlib.sha256(pathlib.Path('pass_gate.py').read_bytes()).hexdigest(), 'dirty_exists': pathlib.Path('dirty.txt').exists()}) + '\\n')\n"
-                "with open('dirty.txt', 'w') as f: f.write('untracked')\n"
-                "with open('pass_gate.py', 'a') as f: f.write('\\nDIRTY = True\\n')\n"
-            ),
-            "check_gate_2.py": (
-                "import hashlib, json, os, pathlib\n"
-                f"with open({str(iso_log)!r}, 'a') as f:\n"
-                "    f.write(json.dumps({'gate': 'observe-check-2', 'cwd': os.getcwd(), 'home': os.environ.get('HOME'), 'tmp': os.environ.get('TMPDIR'), 'pass_sha256': hashlib.sha256(pathlib.Path('pass_gate.py').read_bytes()).hexdigest(), 'dirty_exists': pathlib.Path('dirty.txt').exists()}) + '\\n')\n"
-            ),
-        }
-        ctx, started, ws = _setup_run(tmp_path, gates=gates, gate_files=gate_files, binary=af, subdir="t3")
-        committed_tree = harness.run_git(ws, "rev-parse", "HEAD^{tree}").stdout.strip()
-        committed_pass_sha = hashlib.sha256((ws / "pass_gate.py").read_bytes()).hexdigest()
-
-        r = harness.run_af_env(
-            ["continue", "--run", started.run_id],
-            cwd=ctx.path,
-            binary=af,
-            home=ctx.home,
-            state_root=ctx.state_root,
+        (enforce_home / 'observe-write').write_text('unexpected access')
+    except PermissionError:
+        entry['shared_cache_writable'] = False
+    else:
+        entry['shared_cache_writable'] = True
+marker.write_text('gate cache data')
+with open(LOG, 'a') as f: f.write(json.dumps(entry) + '\\n')
+if INDEX:
+    while not pathlib.Path(RELEASE).exists():
+        time.sleep(0.02)
+"""
+    gate_files = {}
+    for index, gate in enumerate(gates):
+        rel = gate["command"][0].removeprefix("./")
+        gate_files[rel] = (
+            "#!/usr/bin/python3\n"
+            f"INDEX = {index}\nGATE = {gate['id']!r}\nLOG = {str(iso_log)!r}\n"
+            f"RELEASE = {str(release[index - 1])!r}\n{program}"
         )
-        assert r.returncode in (0, 2), r.stdout + r.stderr
+
+    def entries_from_log() -> list[dict]:
+        if not iso_log.exists():
+            return []
+        data = iso_log.read_text(encoding="utf-8")
+        return [json.loads(line) for line in data.split("\n")[:-1]]
+
+    options = {
+        "gates": gates, "gate_files": gate_files, "provision": {"gradle": {}},
+        "install_args": ("--ci", "--toolchain", f"java={java.parent.parent}"),
+        "executable_files": tuple(gate_files),
+    }
+    try:
+        ctx, started, ws = _setup_run(tmp_path, binary=af, subdir="t3", **options)
+        sha = harness.run_git(ws, "rev-parse", "HEAD").stdout.strip()
+        committed_tree = harness.run_git(ws, "rev-parse", "HEAD^{tree}").stdout.strip()
+        committed_pass_sha = hashlib.sha256((ws / "enforce" / "check").read_bytes()).hexdigest()
+        outputs = []
+        worker = threading.Thread(target=lambda: outputs.append(harness.run_af_env(
+            ["continue", "--run", started.run_id],
+            cwd=ctx.path, binary=af, home=ctx.home, state_root=ctx.state_root, timeout=30.0,
+        )))
+        worker.start()
+        try:
+            for number, ack in enumerate(release, start=1):
+                def ready() -> tuple[bool, str]:
+                    return len(entries_from_log()) > number, f"waiting for observe gate {number}"
+                harness.wait_until(ready, timeout_s=8.0, interval_s=0.02)
+                entries = entries_from_log()
+                shared = Path(entries[0]["cwd"])
+                disposable = Path(entries[number]["cwd"])
+                git_env = {
+                    "GIT_WORK_TREE": str(disposable),
+                    "GIT_DIR": str(disposable.parent / "ctl" / "git"),
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(ctx.common / "objects"),
+                }
+                head = harness.run_git(disposable, "rev-parse", "HEAD", env=git_env)
+                assert head.returncode == 0 and head.stdout.strip() == sha, head
+                shared_env = {
+                    **git_env,
+                    "GIT_WORK_TREE": str(shared),
+                    "GIT_DIR": str(shared.parent / "ctl" / "git"),
+                    "GIT_INDEX_FILE": str(tmp_path / f"shared-index-{number}"),
+                }
+                indexed = harness.run_git(shared, "read-tree", sha, env=shared_env)
+                assert indexed.returncode == 0, indexed.stderr
+                status = harness.run_git(shared, "status", "--porcelain", "--untracked-files=all", env=shared_env)
+                assert status.returncode == 0 and not status.stdout, status
+                if number == 1:
+                    assert (disposable / "dirty.txt").is_file()
+                    assert hashlib.sha256((disposable / "enforce" / "check").read_bytes()).hexdigest() != committed_pass_sha
+                ack.touch()
+        finally:
+            for ack in release:
+                ack.touch()
+            worker.join(timeout=30.0)
+        assert not worker.is_alive() and len(outputs) == 1
+        assert outputs[0].returncode in (0, 2), outputs[0].stdout + outputs[0].stderr
         receipt = _latest_verify_receipt(ctx, started.run_id)
-        assert receipt["result"] == "green"
-        assert receipt["tree_hash"] == committed_tree
+        assert (receipt["result"], receipt["sha"], receipt["tree_hash"]) == ("green", sha, committed_tree)
+        assert [g["outcome"] for g in receipt["gates"]] == ["green", "green", "green"]
 
-        entries = [json.loads(line) for line in iso_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-        assert [e["gate"] for e in entries] == ["enforce-test", "observe-dirty-1", "observe-check-2"]
-        enf, obs1, obs2 = entries
-        assert len({enf["cwd"], obs1["cwd"], obs2["cwd"]}) == 3
-        assert len({enf["home"], obs1["home"], obs2["home"]}) == 3
-        assert len({enf["tmp"], obs1["tmp"], obs2["tmp"]}) == 3
-        assert obs1["pass_sha256"] == committed_pass_sha
-        assert obs1["dirty_exists"] is False
-        assert obs2["pass_sha256"] == committed_pass_sha
-        assert obs2["dirty_exists"] is False
+        entries = entries_from_log()
+        assert [e["gate"] for e in entries] == [g["id"] for g in gates]
+        for key in ("cwd", "home", "tmp", "gradle_home"):
+            assert len({entry[key] for entry in entries}) == 3, key
+        for entry in entries[1:]:
+            assert Path(entry["gradle_home"]).is_relative_to(Path(entry["home"]) / "cache")
+            assert not entry["cache_dirty"]
+            assert not entry["shared_cache_writable"]
+            assert not entry["dirty_exists"]
+            assert entry["pass_sha256"] == committed_pass_sha
+            assert not Path(entry["cwd"]).parent.exists()
         assert not (ws / "dirty.txt").exists()
-        assert hashlib.sha256((ws / "pass_gate.py").read_bytes()).hexdigest() == committed_pass_sha
-
-        assert not Path(obs1["cwd"]).parent.exists()
-        assert not Path(obs2["cwd"]).parent.exists()
+        assert hashlib.sha256((ws / "enforce" / "check").read_bytes()).hexdigest() == committed_pass_sha
         assert list((ctx.state_root / "verify").glob(f"*/{started.run_id}/**/*-disp*")) == []
 
         af_seam = harness.seam_af_bin()
-        ctx_dis, started_dis, _ = _setup_run(tmp_path, gates=gates, gate_files=gate_files, binary=af_seam, subdir="t3-dis")
+        ctx_dis, started_dis, _ = _setup_run(tmp_path, binary=af_seam, subdir="t3-dis", **options)
         harness.run_af_env(
             ["continue", "--run", started_dis.run_id],
-            cwd=ctx_dis.path,
-            binary=af_seam,
-            home=ctx_dis.home,
-            state_root=ctx_dis.state_root,
+            cwd=ctx_dis.path, binary=af_seam, home=ctx_dis.home, state_root=ctx_dis.state_root,
             env={"AF_TEST_DISABLE": "disposable_checkout"},
         )
         receipt_dis = _latest_verify_receipt(ctx_dis, started_dis.run_id)
-        assert receipt_dis["result"] == "invalid"
-        assert receipt_dis["reason"] == "checkout_changed"
+        assert (receipt_dis["result"], receipt_dis["reason"]) == ("invalid", "checkout_changed")
     finally:
         iso_log.unlink(missing_ok=True)
+        for ack in release:
+            ack.unlink(missing_ok=True)
 
 
 def test_timeout_s_applies_to_observe_gate(tmp_path: Path):
@@ -460,87 +546,43 @@ def test_timeout_s_applies_to_observe_gate(tmp_path: Path):
 
 def test_observe_missing_receipt_does_not_error(tmp_path: Path):
     af = harness.default_af_bin()
-    gate_files = {
-        "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
-        "pytest/__init__.py": "",
-        "pytest/__main__.py": "raise SystemExit(0)\n",
-    }
-    gates_obs = [
-        {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
-        {"id": "observe-test", "command": ["python3", "-m", "pytest"], "mode": "observe"},
-    ]
-    ctx, started, _ = _setup_run(
-        tmp_path,
-        gates=gates_obs,
-        gate_files=gate_files,
-        binary=af,
-        subdir="t5-obs",
-        provision={"packages": ["pytest"]},
-    )
-    r = harness.run_af_env(
-        ["continue", "--run", started.run_id],
-        cwd=ctx.path,
-        binary=af,
-        home=ctx.home,
-        state_root=ctx.state_root,
-    )
-    assert r.returncode in (0, 2), r.stdout + r.stderr
-    receipt = _latest_verify_receipt(ctx, started.run_id)
-    assert receipt["result"] == "green"
-    obs_gate = next(g for g in receipt["gates"] if g["id"] == "observe-test")
-    assert obs_gate["mode"] == "observe"
-    assert obs_gate["outcome"] == "error"
-    assert obs_gate["reason"] == "no_receipt"
-    assert obs_gate["required"] is False
-
-    gates_rf = [
-        {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
-        {"id": "opt-test", "command": ["python3", "-m", "pytest"], "required": False},
-    ]
-    ctx_rf, started_rf, _ = _setup_run(
-        tmp_path,
-        gates=gates_rf,
-        gate_files=gate_files,
-        binary=af,
-        subdir="t5-rf",
-        provision={"packages": ["pytest"]},
-    )
-    harness.run_af_env(
-        ["continue", "--run", started_rf.run_id],
-        cwd=ctx_rf.path,
-        binary=af,
-        home=ctx_rf.home,
-        state_root=ctx_rf.state_root,
-    )
-    receipt_rf = _latest_verify_receipt(ctx_rf, started_rf.run_id)
-    assert receipt_rf["result"] == "error"
-    assert receipt_rf["reason"] == "gate_error"
-    opt_gate = next(g for g in receipt_rf["gates"] if g["id"] == "opt-test")
-    assert opt_gate["outcome"] == "error"
-    assert opt_gate["reason"] == "no_receipt"
-
     af_seam = harness.seam_af_bin()
-    ctx_dis, started_dis, _ = _setup_run(
-        tmp_path,
-        gates=gates_obs,
-        gate_files=gate_files,
-        binary=af_seam,
-        subdir="t5-dis",
-        provision={"packages": ["pytest"]},
-    )
-    harness.run_af_env(
-        ["continue", "--run", started_dis.run_id],
-        cwd=ctx_dis.path,
-        binary=af_seam,
-        home=ctx_dis.home,
-        state_root=ctx_dis.state_root,
-        env={"AF_TEST_DISABLE": "observe_mode"},
-    )
-    receipt_dis = _latest_verify_receipt(ctx_dis, started_dis.run_id)
-    assert receipt_dis["result"] == "error"
-    obs_gate_dis = next(g for g in receipt_dis["gates"] if g["id"] == "observe-test")
-    assert obs_gate_dis["outcome"] == "error"
-    assert obs_gate_dis["reason"] == "no_receipt"
+    for scenario, entrypoint, exit_code, child_signal in [
+        ("exit", "raise SystemExit(0)\n", 0, None),
+        ("killed", "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n", None, signal.SIGKILL),
+    ]:
+        gate_files = {
+            "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
+            "pytest/__init__.py": "",
+            "pytest/__main__.py": entrypoint,
+        }
+        for case, mode, required, expected, binary, env in [
+            ("observe", "observe", False, "green", af, {}),
+            ("optional", "enforce", False, "error", af, {}),
+            ("disabled", "observe", False, "error", af_seam, {"AF_TEST_DISABLE": "observe_mode"}),
+        ]:
+            gates = [
+                {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
+                {"id": "receipt-test", "command": ["python3", "-m", "pytest"], "mode": mode, "required": required},
+            ]
+            ctx, started, _ = _setup_run(
+                tmp_path, gates=gates, gate_files=gate_files, binary=binary,
+                subdir=f"t5-{scenario}-{case}", provision={"packages": ["pytest"]},
+            )
+            result = harness.run_af_env(
+                ["continue", "--run", started.run_id],
+                cwd=ctx.path, binary=binary, home=ctx.home, state_root=ctx.state_root, env=env,
+            )
+            assert result.returncode in (0, 2), result.stdout + result.stderr
+            receipt = _latest_verify_receipt(ctx, started.run_id)
+            assert receipt["result"] == expected, (scenario, case, receipt)
+            assert receipt["reason"] == ("gate_error" if expected == "error" else None)
+            gate = next(g for g in receipt["gates"] if g["id"] == "receipt-test")
+            assert gate["mode"] == ("observe" if case == "observe" else "enforce")
+            assert gate["required"] is False
+            assert (gate["outcome"], gate["reason"]) == ("error", "no_receipt")
+            assert (gate["exit_code"], gate["signal"], gate["timed_out"]) == (exit_code, child_signal, False)
+            assert gate["junit_source"] is None
 
 
 def test_observe_runs_after_required(tmp_path: Path):
@@ -598,15 +640,9 @@ def test_observe_runs_after_required(tmp_path: Path):
             state_root=ctx_b.state_root,
         )
         assert int(enf_b.read_text(encoding="utf-8")) == 2
-        recs_b = harness.ledger_records(ctx_b.common, started_b.run_id)
-        verify_b = [
-            r
-            for r in recs_b
-            if r["type"] == "evidence.verify" and r["payload"].get("result") != "incomplete"
-        ]
-        assert verify_b[-1]["payload"]["result"] == "fail"
-        assert verify_b[-1]["payload"]["flaky"] is True
         receipt_b = _latest_verify_receipt(ctx_b, started_b.run_id)
+        assert receipt_b["result"] == "fail"
+        assert receipt_b["flaky"] is True
         assert "observe-test" not in [g["id"] for g in receipt_b["gates"]]
         assert not obs_b.exists()
 
@@ -644,6 +680,101 @@ def test_observe_runs_after_required(tmp_path: Path):
         events = [json.loads(line) for line in ord_c.read_text(encoding="utf-8").splitlines() if line.strip()]
         assert [e[0] for e in events] == ["enforce-done", "observe-start"]
         assert events[1][1] >= events[0][1]
+
+        ord_c.unlink()
+        af_seam = harness.seam_af_bin()
+        ctx_dis, started_dis, _ = _setup_run(
+            tmp_path, gates=gates_pass, gate_files=files_pass, binary=af_seam, subdir="t6-order-disabled",
+        )
+        harness.run_af_env(
+            ["continue", "--run", started_dis.run_id],
+            cwd=ctx_dis.path, binary=af_seam, home=ctx_dis.home, state_root=ctx_dis.state_root,
+            env={"AF_TEST_DISABLE": "observe_order"},
+        )
+        receipt_dis = _latest_verify_receipt(ctx_dis, started_dis.run_id)
+        assert receipt_dis["result"] == "green"
+        assert next(g for g in receipt_dis["gates"] if g["id"] == "observe-test")["mode"] == "observe"
+        events = [json.loads(line) for line in ord_c.read_text(encoding="utf-8").splitlines()]
+        assert [e[0] for e in events] == ["observe-start", "enforce-done"]
+
+        ord_c.unlink()
+        files_dirty = dict(files_pass)
+        files_dirty["pass_gate.py"] += "open('pass_gate.py', 'a').write('DIRTY = True\\n')\n"
+        ctx_dirty, started_dirty, _ = _setup_run(
+            tmp_path, gates=gates_pass, gate_files=files_dirty, binary=af, subdir="t6-dirty",
+        )
+        harness.run_af_env(
+            ["continue", "--run", started_dirty.run_id],
+            cwd=ctx_dirty.path, binary=af, home=ctx_dirty.home, state_root=ctx_dirty.state_root,
+        )
+        receipt_dirty = _latest_verify_receipt(ctx_dirty, started_dirty.run_id)
+        assert (receipt_dirty["result"], receipt_dirty["reason"]) == ("invalid", "checkout_changed")
+        assert [(g["id"], g["exit_code"], g["outcome"]) for g in receipt_dirty["gates"]] == [
+            ("enforce-test", 0, "green")
+        ]
+        events = [json.loads(line) for line in ord_c.read_text(encoding="utf-8").splitlines()]
+        assert [e[0] for e in events] == ["enforce-done"]
+
+        ord_c.unlink()
+        java = tmp_path / "order-jdk" / "bin" / "java"
+        java.parent.mkdir(parents=True)
+        java.write_text(
+            f"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'java fixture'; exit 0; fi\n"
+            f"printf '%s\\n' java >> {str(ord_c)!r}\nexit 1\n"
+        )
+        java.chmod(0o755)
+        uv = tmp_path / "order-toolchain" / "uv"
+        uv.parent.mkdir()
+        uv.write_text(
+            f"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'uv fixture'; exit 0; fi\n"
+            f"printf '%s\\n' uv >> {str(ord_c)!r}\nexit 1\n"
+        )
+        uv.chmod(0o755)
+        observers = [
+            {"id": "uv", "command": ["uv", "run", "pytest"], "mode": "observe"},
+            {"id": "npm", "command": ["npx", "playwright", "test"], "mode": "observe"},
+            {"id": "java", "command": ["./gradlew"], "mode": "observe"},
+        ]
+        prep_files = {
+            "uv.lock": "version = 1\n",
+            "package-lock.json": "invalid lock\n",
+            "gradlew": "#!/bin/sh\nexit 99\n",
+        }
+        for name, required_code, expected_order in [
+            ("failed", 1, ["required", "required"]),
+            ("green", 0, ["required", "uv", "java"]),
+        ]:
+            command = [
+                "python3", "-c",
+                f"with open({str(ord_c)!r}, 'a') as log: log.write('required\\n')\n"
+                f"raise SystemExit({required_code})",
+            ]
+            prep_gates = [{"id": "required", "command": command, "required": True}, *observers]
+            ctx_prep, started_prep, _ = _setup_run(
+                tmp_path, gates=prep_gates, gate_files=prep_files, binary=af, subdir=f"t6-prep-{name}",
+                provision={"gradle": {}}, executable_files=("gradlew",),
+                install_args=("--ci", "--toolchain", f"uv={uv}", "--toolchain", f"java={java.parent.parent}"),
+            )
+            continued = harness.run_af_env(
+                ["continue", "--run", started_prep.run_id],
+                cwd=ctx_prep.path, binary=af, home=ctx_prep.home, state_root=ctx_prep.state_root,
+            )
+            assert continued.returncode in (0, 2), continued.stdout + continued.stderr
+            receipt_prep = _latest_verify_receipt(ctx_prep, started_prep.run_id)
+            assert receipt_prep["result"] == ("fail" if required_code else "green"), receipt_prep
+            assert receipt_prep["provisioning"]["kind"] == "none"
+            assert receipt_prep["toolchain_probe"] is None
+            assert ord_c.read_text(encoding="utf-8").splitlines() == expected_order
+            gates_observed = {g["id"]: g for g in receipt_prep["gates"] if g["mode"] == "observe"}
+            if required_code:
+                assert not gates_observed
+            else:
+                assert {name: (g["outcome"], g["reason"]) for name, g in gates_observed.items()} == {
+                    "uv": ("unavailable", "provisioning_failed"),
+                    "npm": ("unavailable", "provisioning_failed"),
+                    "java": ("unavailable", "toolchain_unreadable"),
+                }
+            ord_c.unlink()
     finally:
         obs_a.unlink(missing_ok=True)
         enf_b.unlink(missing_ok=True)
@@ -670,9 +801,6 @@ def test_observe_no_rerun(tmp_path: Path):
             ),
         }
         ctx, started, _ = _setup_run(tmp_path, gates=gates, gate_files=gate_files, binary=af, subdir="t7")
-        recs_before = harness.ledger_records(ctx.common, started.run_id)
-        policy_pin = next(r["payload"] for r in recs_before if r["type"] == "policy.pinned")
-        assert policy_pin["verify"]["rerun_on_fail"] >= 1
 
         r = harness.run_af_env(
             ["continue", "--run", started.run_id],
@@ -688,13 +816,8 @@ def test_observe_no_rerun(tmp_path: Path):
         obs_gate = next(g for g in receipt["gates"] if g["id"] == "observe-test")
         assert obs_gate["outcome"] == "fail"
         assert obs_gate["flaky"] is None
-        recs = harness.ledger_records(ctx.common, started.run_id)
-        verify_recs = [
-            r
-            for r in recs
-            if r["type"] == "evidence.verify" and r["payload"].get("result") != "incomplete"
-        ]
-        assert len(verify_recs) == 1
+        events = _status_events(ctx, started.run_id)
+        assert len(_verify_receipts(ctx, started.run_id, events)) == 1
     finally:
         counter.unlink(missing_ok=True)
 
@@ -893,10 +1016,13 @@ def test_observe_gate_killed_by_cancel(tmp_path: Path):
             ctx.common, ctx.state_root, started.run_id, leader=ctx.path
         )
         assert p2_ok, f"P2: {p2_why}"
-        p3_ok, p3_why = harness.p3_ledger_aborted(
-            af, ctx.path, ctx.common, started.run_id, state_root=ctx.state_root, home=ctx.home
+        replay = harness.run_af_env(
+            ["replay", "--run", started.run_id],
+            cwd=ctx.path, binary=af, home=ctx.home, state_root=ctx.state_root,
         )
-        assert p3_ok, f"P3: {p3_why}"
+        assert replay.returncode == 0, f"P3: {replay.stdout}{replay.stderr}"
+        names = [event["name"] for event in _status_events(ctx, started.run_id)]
+        assert names.count("run.aborted") == 1 and names[-1] == "run.aborted", f"P3: {names}"
         board_res = harness.run_af_env(
             ["status", "--board", "--run", started.run_id],
             cwd=ctx.path,

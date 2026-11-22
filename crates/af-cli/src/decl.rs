@@ -15,6 +15,7 @@
 //!   checked as a set, with the staging entry count and the declaration digest.
 
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use af_decl::profile::{self, Resolved, Source};
@@ -136,14 +137,58 @@ pub(crate) fn profile_arg_uses_gate_mode(cwd: &Path, id: &str, stack: Option<&st
         .is_ok_and(|resolved| profile::uses_gate_mode(&resolved.profile))
 }
 
-pub(crate) fn start_uses_gate_mode(cwd: &Path, profile_id: Option<&str>) -> bool {
+pub(crate) fn start_uses_gate_mode(cwd: &Path, opts: &crate::start::Options) -> bool {
+    let Ok(location) = af_git::locate(cwd) else {
+        return false;
+    };
+    let Some(leader) = af_install::target::leader_of(&location.common) else {
+        return false;
+    };
+    let layout = af_install::kitjson::Layout::new(&leader, &location.common);
+    let af_install::kitjson::Installed::Present(record) = af_install::kitjson::read(&layout) else {
+        return false;
+    };
+    if !record.has_capability("afdesk/1") || record.has_capability("afdesk/4") {
+        return false;
+    }
+    let Ok(decls) = crate::start::declarations_at(&leader, &location.common) else {
+        return false;
+    };
+    let env_profile = std::env::var("AGENT_FLOW_PROFILE").ok();
+    crate::start::selected_profile_uses_gate_mode(
+        &location.top,
+        &leader,
+        opts.profile.as_deref(),
+        &decls,
+        env_profile.as_deref(),
+        || {
+            if record.moved_from(&layout).is_some() {
+                return None;
+            }
+            af_install::launcher::verify_binary(&record).ok()?;
+            let git = record.toolchain_path("git")?.canonicalize().ok()?;
+            let meta = git.metadata().ok()?;
+            if git.starts_with(&leader)
+                || !meta.is_file()
+                || meta.mode() & 0o022 != 0
+                || !matches!(meta.uid(), 0) && meta.uid() != rustix::process::geteuid().as_raw()
+            {
+                return None;
+            }
+            let expected = record.value["toolchain"]["git"]["sha256"].as_str()?;
+            let bytes = af_install::fsutil::read_regular(&git).ok()??;
+            if af_core::ledger::sha256_hex(&bytes) != expected {
+                return None;
+            }
+            crate::start::detect_stacks(&location.top, &leader, &git, &decls).ok()
+        },
+    )
+}
+
+pub(crate) fn stacks_use_gate_mode(cwd: &Path) -> bool {
     let Ok(root) = checkout_root(cwd) else {
         return false;
     };
-    if let Some(id) = profile_id {
-        return resolve_profile(&root, id, None)
-            .is_ok_and(|resolved| profile::uses_gate_mode(&resolved.profile));
-    }
     let dir = root.join(".agent-flow");
     let mut cx = Cx::new();
     let load = |cx: &mut Cx, path: PathBuf| -> Result<Option<yaml::Node>, DeclError> {

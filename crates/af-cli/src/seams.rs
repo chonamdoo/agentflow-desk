@@ -89,6 +89,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "apply_human_only",
     "observe_mode",
     "disposable_checkout",
+    "observe_order",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -650,7 +651,7 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 40);
-        assert_eq!(devices.len(), 32);
+        assert_eq!(devices.len(), 33);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(devices.contains("origin_single_run"));
@@ -659,6 +660,7 @@ mod tests {
         assert!(devices.contains("apply_human_only"));
         assert!(devices.contains("observe_mode"));
         assert!(devices.contains("disposable_checkout"));
+        assert!(devices.contains("observe_order"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

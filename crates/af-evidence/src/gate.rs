@@ -129,6 +129,9 @@ pub fn classify(o: &Observed) -> (Outcome, String) {
             _ => (Outcome::Green, "exit_0".to_owned()),
         },
         (Some(code), _) => (Outcome::Fail, format!("exit_{code}")),
+        (None, Some(9)) if o.receipt == Receipt::Absent => {
+            (Outcome::Error, "no_receipt".to_owned())
+        }
         (None, Some(sig)) => (Outcome::Fail, format!("signal_{sig}")),
         (None, None) => (Outcome::Error, "no_receipt".to_owned()),
     }
@@ -219,6 +222,19 @@ mod tests {
             ..Observed::default()
         };
         assert_eq!(classify(&killed), (Outcome::Fail, "signal_9".into()));
+        let without_receipt = Observed {
+            receipt: Receipt::Absent,
+            ..killed.clone()
+        };
+        assert_eq!(
+            classify(&without_receipt),
+            (Outcome::Error, "no_receipt".into())
+        );
+        let build = Observed {
+            receipt: Receipt::NotRequired,
+            ..killed
+        };
+        assert_eq!(classify(&build), (Outcome::Fail, "signal_9".into()));
         let unreaped = Observed {
             unreaped: true,
             ..exited(0)

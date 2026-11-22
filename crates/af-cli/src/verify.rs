@@ -38,6 +38,7 @@
 //! the leader or the checkout (#57·#96). Executables resolve only within
 //! §13's four grades (#320). Nothing an agent wrote is an input (#193·#378).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -1456,6 +1457,14 @@ fn materialize(ctl: &Ctl, common: &Path, layout: &Layout, sha: &str) -> Result<(
         true,
         &["checkout-index", "-a", "-f"],
     )?)?;
+    check(private_run(
+        ctl,
+        common,
+        layout,
+        &index,
+        false,
+        &["update-ref", "--no-deref", "HEAD", sha],
+    )?)?;
     let _ = fs::remove_file(&index);
     Ok(())
 }
@@ -1510,6 +1519,238 @@ fn tree_of(
 
 // --- provisioning, gates -------------------------------------------------------------------
 
+#[derive(Clone, Copy, Default)]
+struct LockNeeds {
+    uv: bool,
+    npm: bool,
+}
+
+impl LockNeeds {
+    const BOTH: Self = Self {
+        uv: true,
+        npm: true,
+    };
+
+    fn for_gate(gate: &Gate, project_fallback: Self) -> Self {
+        let Some(word) = gate.argv.first() else {
+            return Self::default();
+        };
+        let path = Path::new(word);
+        if path.iter().any(|part| part == "node_modules") {
+            return Self {
+                uv: false,
+                npm: true,
+            };
+        }
+        if path.iter().any(|part| part == ".venv") {
+            return Self {
+                uv: true,
+                npm: false,
+            };
+        }
+        let inline_loads_package = gate.argv.get(2).is_some_and(|source| {
+            source
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .any(|word| matches!(word, "import" | "__import__" | "require"))
+        });
+        let name = path.file_name().and_then(|name| name.to_str());
+        match name {
+            Some("python" | "python3")
+                if gate.argv.get(1).is_some_and(|arg| {
+                    matches!(arg.as_str(), "-V" | "--version")
+                        || arg == "-c" && !inline_loads_package
+                }) =>
+            {
+                Self::default()
+            }
+            Some("node")
+                if gate.argv.get(1).is_some_and(|arg| {
+                    matches!(arg.as_str(), "-v" | "--version")
+                        || matches!(arg.as_str(), "-e" | "--eval") && !inline_loads_package
+                }) =>
+            {
+                Self::default()
+            }
+            Some(
+                "python" | "python3" | "uv" | "pytest" | "py.test" | "ruff" | "mypy" | "coverage"
+                | "pylint" | "poetry" | "tox",
+            ) => Self {
+                uv: true,
+                npm: false,
+            },
+            Some(
+                "node" | "npm" | "npx" | "pnpm" | "yarn" | "playwright" | "tsc" | "eslint"
+                | "vitest" | "jest" | "tsx" | "next" | "vite" | "prettier",
+            ) => Self {
+                uv: false,
+                npm: true,
+            },
+            Some("git" | "gradle" | "gradlew" | "java" | "javac") => Self::default(),
+            Some(name) if name.ends_with(".py") => Self {
+                uv: true,
+                npm: false,
+            },
+            Some(name)
+                if name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs") =>
+            {
+                Self {
+                    uv: false,
+                    npm: true,
+                }
+            }
+            _ if is_project_tool(&gate.argv) => project_fallback,
+            _ => Self::default(),
+        }
+    }
+
+    fn named<'a>(gates: impl Iterator<Item = &'a Gate>) -> Self {
+        gates.fold(Self::default(), |needs, gate| {
+            needs.union(Self::for_gate(gate, Self::default()))
+        })
+    }
+
+    fn enforcing(
+        stack: &StackProfile,
+        observe_only: Option<Self>,
+        npm_bins: &BTreeSet<String>,
+    ) -> Self {
+        let mut gates = stack.gates.iter().filter(|g| g.mode == GateMode::Enforce);
+        if let Some(observe_only) = observe_only {
+            let fallback = Self::BOTH.excluding(observe_only);
+            gates.fold(Self::default(), |needs, gate| {
+                let npm_bin = gate
+                    .argv
+                    .first()
+                    .is_some_and(|word| npm_bins.contains(word));
+                let named = Self::for_gate(gate, Self::default());
+                let required = if !named.uv && !named.npm && is_project_tool(&gate.argv) && npm_bin
+                {
+                    Self {
+                        uv: false,
+                        npm: true,
+                    }
+                } else {
+                    Self::for_gate(gate, fallback)
+                };
+                needs.union(required)
+            })
+        } else if gates.next().is_some() {
+            Self::BOTH
+        } else {
+            Self::default()
+        }
+    }
+
+    fn excluding(self, other: Self) -> Self {
+        Self {
+            uv: self.uv && !other.uv,
+            npm: self.npm && !other.npm,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            uv: self.uv || other.uv,
+            npm: self.npm || other.npm,
+        }
+    }
+}
+
+fn locked_npm_bins(checkout: &Path, root: &str) -> BTreeSet<String> {
+    let Ok(checkout) = fs::canonicalize(checkout) else {
+        return BTreeSet::new();
+    };
+    let Some(lock) = fs::canonicalize(checkout.join(root))
+        .ok()
+        .filter(|path| path.starts_with(&checkout))
+        .and_then(|root| {
+            af_install::fsutil::read_regular(&root.join("package-lock.json"))
+                .ok()
+                .flatten()
+        })
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return BTreeSet::new();
+    };
+    lock["packages"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(path, _)| !path.is_empty())
+        .filter_map(|(_, package)| package["bin"].as_object())
+        .flat_map(|bin| bin.keys().cloned())
+        .collect()
+}
+
+fn gate_uses_jvm(gate: &Gate, checkout: &Path, root: &str) -> bool {
+    let Some(word) = gate.argv.first() else {
+        return false;
+    };
+    let jvm_word = |word| matches!(word, "gradlew" | "gradle" | "java" | "javac");
+    if Path::new(word)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(jvm_word)
+    {
+        return true;
+    }
+    if !word.contains('/') {
+        return false;
+    }
+    let Ok(checkout) = fs::canonicalize(checkout) else {
+        return false;
+    };
+    let Ok(script) = fs::canonicalize(checkout.join(root).join(word)) else {
+        return false;
+    };
+    if !script.starts_with(checkout) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(&script) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return false;
+    }
+    af_install::fsutil::read_regular(&script)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|source| source.starts_with("#!"))
+        .is_some_and(|source| {
+            source
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .any(|word| {
+                    jvm_word(word)
+                        || matches!(
+                            word,
+                            "JAVA_HOME"
+                                | "ANDROID_HOME"
+                                | "GRADLE_USER_HOME"
+                                | "GRADLE_RO_DEP_CACHE"
+                                | "AF_VERIFY_GRADLE_BUILD_DIR"
+                        )
+                })
+        })
+}
+
+fn enforce_uses_gradle(stack: &StackProfile, checkout: &Path) -> bool {
+    let mut enforce = stack
+        .gates
+        .iter()
+        .filter(|g| g.mode == GateMode::Enforce)
+        .peekable();
+    stack.gradle.is_some()
+        && enforce.peek().is_some()
+        && (!stack
+            .gates
+            .iter()
+            .any(|g| g.mode == GateMode::Observe && gate_uses_jvm(g, checkout, &stack.pin.root))
+            || enforce.any(|g| gate_uses_jvm(g, checkout, &stack.pin.root)))
+}
+
+#[derive(Clone)]
 struct Provisioned {
     receipt: Value,
     ok: bool,
@@ -2329,6 +2570,9 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     let (state, cases) = match (own, gradle) {
         (Some(None), _) | (_, Some(Err(()))) => (Receipt::Damaged, vec![]),
         (None, None) if is_test_gate(&g.argv) => (Receipt::Absent, vec![]),
+        (None, Some(Ok((0, _)))) if o.signal == Some(rustix::process::Signal::KILL.as_raw()) => {
+            (Receipt::Absent, vec![])
+        }
         (None, None) => (Receipt::NotRequired, vec![]),
         (own, gradle) => {
             let mut cases = own.flatten().unwrap_or_default();
@@ -2463,19 +2707,18 @@ fn stack_layout(group: &Layout, run_cache: &Path, id: &str) -> Layout {
 /// `python -I -c pass` when its provisioning or a gate uses the python pin,
 /// `node -e 0` when a gate runs `node` — under the gates' profile, read set,
 /// env and cwd. Returns the receipts and whether one failed.
-fn host_probes(
+fn host_probes<'a>(
     sb: &Sandbox<'_>,
     stack: &StackProfile,
+    gates: impl Iterator<Item = &'a Gate> + Clone,
     prov: &Provisioned,
     tools: &Toolchain,
     env: &[(String, String)],
     read_dirs: &[PathBuf],
 ) -> (Vec<Value>, bool) {
     let first = |w: &[&str]| {
-        stack
-            .gates
-            .iter()
-            .filter(|g| g.mode == GateMode::Enforce)
+        gates
+            .clone()
             .any(|g| g.argv.first().is_some_and(|a| w.contains(&a.as_str())))
     };
     let mut wanted: Vec<(&str, Vec<&str>)> = Vec::new();
@@ -2526,210 +2769,6 @@ fn host_probes(
     (out, failed)
 }
 
-fn observe_error_gate(
-    g: &Gate,
-    stack: &StackProfile,
-    outcome: Outcome,
-    reason: &str,
-    detail: Option<&str>,
-) -> GateRun {
-    let mut receipt = json!({
-        "id": g.id, "argv": g.argv, "required": false, "phase": g.phase,
-        "mode": g.mode.as_str(),
-        "flaky": Value::Null,
-        "execution": g.execution, "cwd": rel_of(&stack.pin.root), "junit_source": null,
-        "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
-        "stdout": "", "stderr": "",
-        "network": if g.network_required { "required" } else { "none" }, "network_effective": null,
-        "outcome": outcome.name(),
-        "reason": reason,
-    });
-    if let Some(d) = detail {
-        receipt["detail"] = json!(d);
-    }
-    GateRun {
-        receipt,
-        required: false,
-        outcome,
-        mode: g.mode,
-    }
-}
-
-fn run_observe_gate(
-    job: &Job<'_>,
-    group: &Sandbox<'_>,
-    cx: &Ctx<'_>,
-    base_env: &[(String, String)],
-    g: &Gate,
-    index: usize,
-) -> GateRun {
-    let stack = cx.stack;
-    let layout = cx.sb.layout;
-    let disp_base = layout.base.join(format!("{}-disp-{index}", stack.pin.id));
-    let disp_layout = Layout::new(disp_base.clone(), layout.cache.clone());
-    for dir in [&disp_layout.tmp, &disp_layout.junit, &disp_layout.cache] {
-        if let Err(e) = fs::create_dir_all(dir) {
-            let _ = remove_tree(&disp_base);
-            return observe_error_gate(
-                g,
-                stack,
-                Outcome::Error,
-                "checkout_failed",
-                Some(&e.to_string()),
-            );
-        }
-    }
-    if let Err(e) = materialize(job.ctl, job.common, &disp_layout, job.sha) {
-        let _ = remove_tree(&disp_base);
-        return observe_error_gate(
-            g,
-            stack,
-            Outcome::Error,
-            "checkout_failed",
-            Some(&relativize::scrub(&e, "", "")),
-        );
-    }
-    let mut disp_base_env = scratch_env(job, &disp_layout);
-    let mut disp_read_dirs = cx.read_dirs.clone();
-    let mut disp_gradle_build_opt = None;
-    if cx.gradle_build.is_some() {
-        for key in [
-            "JAVA_HOME",
-            "ANDROID_HOME",
-            "GRADLE_RO_DEP_CACHE",
-            "GRADLE_USER_HOME",
-        ] {
-            if let Some((_, val)) = base_env.iter().find(|(k, _)| k == key) {
-                venv::put(&mut disp_base_env, key, val.clone());
-            }
-        }
-        let tmp_opt = format!("-Djava.io.tmpdir={}", path_str(&disp_layout.tmp));
-        match venv::proxy::Proxies::read(job.inherited)
-            .and_then(|proxy| proxy.java_tool_options(&tmp_opt))
-        {
-            Ok(opts) => venv::put(&mut disp_base_env, "JAVA_TOOL_OPTIONS", opts),
-            Err(detail) => {
-                let _ = remove_tree(&disp_base);
-                return observe_error_gate(
-                    g,
-                    stack,
-                    Outcome::Unavailable,
-                    "provisioning_failed",
-                    Some(detail),
-                );
-            }
-        }
-        let disp_gradle_build = disp_layout.scratch.join("gradle-build");
-        if let Err(e) = fs::create_dir_all(&disp_gradle_build) {
-            let _ = remove_tree(&disp_base);
-            return observe_error_gate(
-                g,
-                stack,
-                Outcome::Error,
-                "checkout_failed",
-                Some(&e.to_string()),
-            );
-        }
-        venv::put(
-            &mut disp_base_env,
-            "AF_VERIFY_GRADLE_BUILD_DIR",
-            path_str(&disp_gradle_build),
-        );
-        disp_gradle_build_opt = Some(disp_gradle_build);
-    }
-    let disp_refused = std::cell::RefCell::new(None);
-    let disp_leaf_cleanup_failed = std::cell::Cell::new(false);
-    let mut disp_prov_layout = disp_layout.clone();
-    disp_prov_layout.cache = group.layout.cache.clone();
-    let disp_prov_sb = Sandbox {
-        backend: group.backend,
-        view: group.view.clone(),
-        layout: &disp_prov_layout,
-        protect: group.protect.clone(),
-        dir: group.dir,
-        leader: group.leader,
-        common: group.common,
-        run: group.run,
-        scope_ctx: group.scope_ctx,
-        job_seq: group.job_seq,
-        leaf_seq: group.leaf_seq,
-        leaf_cleanup_failed: &disp_leaf_cleanup_failed,
-        refused: &disp_refused,
-    };
-    let disp_uv = combine(
-        provision_lock(
-            &disp_prov_sb,
-            &stack.pin.provision_root,
-            job.tools,
-            &disp_base_env,
-        ),
-        provision_npm(
-            &disp_prov_sb,
-            &stack.pin.provision_root,
-            job.tools,
-            &disp_base_env,
-        ),
-    );
-    if let Some((_, code)) = disp_prov_sb.take_refused() {
-        if disp_leaf_cleanup_failed.get() {
-            group.leaf_cleanup_failed.set(true);
-        } else {
-            let _ = remove_tree(&disp_base);
-        }
-        return observe_error_gate(
-            g,
-            stack,
-            Outcome::Unavailable,
-            leaf_refusal_reason(code),
-            None,
-        );
-    }
-    let mut disp_prov = provisioned(disp_uv.as_ref(), stack);
-    if stack.gradle.is_some() && cx.gradle_build.is_none() {
-        disp_prov.ok = false;
-    }
-    if let (Some(_), Some(npm)) = (&disp_prov.node_bin, &job.tools.npm)
-        && !disp_read_dirs.contains(&npm.package)
-    {
-        disp_read_dirs.push(npm.package.clone());
-    }
-    let disp_sb = Sandbox {
-        backend: group.backend,
-        view: group.view.clone(),
-        layout: &disp_layout,
-        protect: group.protect.clone(),
-        dir: group.dir,
-        leader: group.leader,
-        common: group.common,
-        run: group.run,
-        scope_ctx: group.scope_ctx,
-        job_seq: group.job_seq,
-        leaf_seq: group.leaf_seq,
-        leaf_cleanup_failed: &disp_leaf_cleanup_failed,
-        refused: &disp_refused,
-    };
-    let disp_cx = Ctx {
-        sb: &disp_sb,
-        stack,
-        tools: cx.tools,
-        excluded: cx.excluded,
-        base_env: &disp_base_env,
-        inherited_path: cx.inherited_path,
-        read_dirs: disp_read_dirs,
-        toolchain_unreadable: cx.toolchain_unreadable,
-        gradle_build: disp_gradle_build_opt,
-        enforced: cx.enforced,
-        net_probe: cx.net_probe,
-    };
-    let gate_run = run_gate(&disp_cx, &mut disp_prov, g, index);
-    if disp_leaf_cleanup_failed.get() {
-        group.leaf_cleanup_failed.set(true);
-    } else {
-        let _ = remove_tree(&disp_base);
-    }
-    gate_run
-}
-
 /// One stack's gates in a provisioned checkout (§32.x feat/1b-stack-verify):
 /// JVM setup and probes, the gates with cwd = its root, then the bracket
 /// against `baseline` and the security digest at its start.
@@ -2743,8 +2782,11 @@ fn run_stack(
     allow_observe: bool,
 ) -> (StackRun, bool) {
     let layout = stack_layout(group.layout, &group.layout.cache, &stack.pin.id);
-    for dir in [&layout.tmp, &layout.junit, &layout.cache] {
+    for dir in [&layout.tmp, &layout.junit] {
         let _ = fs::create_dir_all(dir);
+    }
+    if stack.gates.iter().any(|g| g.mode == GateMode::Enforce) {
+        let _ = fs::create_dir_all(&layout.cache);
     }
     let sb = Sandbox {
         backend: group.backend,
@@ -2769,71 +2811,32 @@ fn run_stack(
     if let (Some(_), Some(npm)) = (&prov.node_bin, &job.tools.npm) {
         read_dirs.push(npm.package.clone());
     }
-    let mut probe_receipt = Value::Null;
-    let mut toolchain_unreadable = false;
-    let mut gradle_build = None;
-    if let Some(decl) = &stack.gradle
-        && prov.ok
-    {
-        let stack_root = layout.checkout.join(&stack.pin.root);
-        match jvm_setup(job, &layout, decl, &stack_root) {
-            Err(detail) => {
-                prov.ok = false;
-                prov.receipt["result"] = json!("failed");
-                prov.receipt["detail"] = json!(detail);
-            }
-            Ok(jvm) => {
-                for (k, v) in jvm.env {
-                    venv::put(&mut base_env, &k, v);
-                }
-                for dir in jvm.read_dirs {
-                    if !read_dirs.contains(&dir) {
-                        read_dirs.push(dir);
-                    }
-                }
-                gradle_build = Some(layout.scratch.join("gradle-build"));
-                prov.receipt["gradle"] = jvm.receipt;
-                prov.tools_used.extend(jvm.tools_used);
-                let argv: Vec<OsString> = vec![
-                    jvm.java_home.join("bin").join("java").into(),
-                    "-version".into(),
-                ];
-                let mut probe = json!({"tool": "java", "argv": ["$JAVA_HOME/bin/java", "-version"],
-                                       "result": "ok", "exit_code": null, "signal": null,
-                                       "timed_out": false, "stderr": ""});
-                match sb.run(
-                    &argv,
-                    &stack_root,
-                    base_env.clone(),
-                    read_dirs.clone(),
-                    PROBE_TIMEOUT_S,
-                ) {
-                    Exec::Ran(o) => {
-                        let ok = o.spawn_errno.is_none() && !o.timed_out && o.exit_code == Some(0);
-                        probe["exit_code"] = json!(o.exit_code);
-                        probe["signal"] = json!(o.signal);
-                        probe["timed_out"] = json!(o.timed_out);
-                        probe["stderr"] = json!(kept(&o.stderr, &layout, &base_env));
-                        if !ok {
-                            probe["result"] = json!("failed");
-                            toolchain_unreadable = true;
-                        }
-                    }
-                    Exec::Unavailable(reason) => {
-                        // The sandbox itself: the gates report the same reason.
-                        probe["result"] = json!("not_run");
-                        probe["reason"] = json!(reason);
-                    }
-                }
-                probe_receipt = probe;
-            }
-        }
-    }
+    let decl = stack
+        .gradle
+        .as_ref()
+        .filter(|_| enforce_uses_gradle(stack, &layout.checkout));
+    let (probe_receipt, mut toolchain_unreadable, gradle_build) = prepare_jvm(
+        job,
+        &sb,
+        stack,
+        decl,
+        &mut prov,
+        &mut base_env,
+        &mut read_dirs,
+    );
     // The host toolchain probes (python, node), like the java one.
     let has_enforce = stack.gates.iter().any(|g| g.mode == GateMode::Enforce);
     let mut probes = Vec::new();
     if has_enforce && prov.ok && !toolchain_unreadable {
-        let (out, failed) = host_probes(&sb, stack, &prov, job.tools, &base_env, &read_dirs);
+        let (out, failed) = host_probes(
+            &sb,
+            stack,
+            stack.gates.iter().filter(|g| g.mode == GateMode::Enforce),
+            &prov,
+            job.tools,
+            &base_env,
+            &read_dirs,
+        );
         probes = out;
         toolchain_unreadable = failed;
     }
@@ -2870,7 +2873,19 @@ fn run_stack(
         enforced: job.enforced,
         net_probe: net_probe.as_ref().map(Result::is_ok),
     };
+    let run_observations = |out: &mut Vec<(usize, GateRun)>| {
+        for &(i, g) in &observe_gates {
+            if af_sandbox::interrupted() {
+                break;
+            }
+            out.push((i, run_observe_gate(job, group, stack, g, i)));
+        }
+    };
+    let observe_first = allow_observe && crate::seams::disabled("observe_order");
     let mut all_gates: Vec<(usize, GateRun)> = Vec::new();
+    if observe_first {
+        run_observations(&mut all_gates);
+    }
     for (i, g) in enforce_gates {
         all_gates.push((i, run_gate(&cx, &mut prov, g, i)));
     }
@@ -2907,28 +2922,27 @@ fn run_stack(
     } else {
         (outcome.name(), aggregate_reason.map(str::to_owned))
     };
-    if allow_observe && result == "green" && !observe_gates.is_empty() && !af_sandbox::interrupted()
-    {
-        if net_probe.is_none()
-            && job.enforced
-            && observe_gates.iter().any(|(_, g)| !g.network_required)
-        {
-            net_probe = Some(af_sandbox::network::probe());
-        }
-        let obs_cx = Ctx {
-            sb: cx.sb,
-            stack: cx.stack,
-            tools: cx.tools,
-            excluded: cx.excluded,
-            base_env: cx.base_env,
-            inherited_path: cx.inherited_path,
-            read_dirs: cx.read_dirs.clone(),
-            toolchain_unreadable: cx.toolchain_unreadable,
-            gradle_build: cx.gradle_build.clone(),
-            enforced: cx.enforced,
-            net_probe: net_probe.as_ref().map(Result::is_ok),
-        };
-        if crate::seams::disabled("disposable_checkout") {
+    if allow_observe && !observe_first && result == "green" && !af_sandbox::interrupted() {
+        if crate::seams::disabled("disposable_checkout") && !observe_gates.is_empty() {
+            if net_probe.is_none()
+                && job.enforced
+                && observe_gates.iter().any(|(_, g)| !g.network_required)
+            {
+                net_probe = Some(af_sandbox::network::probe());
+            }
+            let obs_cx = Ctx {
+                sb: cx.sb,
+                stack: cx.stack,
+                tools: cx.tools,
+                excluded: cx.excluded,
+                base_env: cx.base_env,
+                inherited_path: cx.inherited_path,
+                read_dirs: cx.read_dirs.clone(),
+                toolchain_unreadable: cx.toolchain_unreadable,
+                gradle_build: cx.gradle_build.clone(),
+                enforced: cx.enforced,
+                net_probe: net_probe.as_ref().map(Result::is_ok),
+            };
             for (i, g) in observe_gates {
                 if af_sandbox::interrupted() {
                     break;
@@ -2948,19 +2962,7 @@ fn run_stack(
                 changed = true;
             }
         } else {
-            for (i, g) in observe_gates {
-                if af_sandbox::interrupted() {
-                    break;
-                }
-                all_gates.push((i, run_observe_gate(job, group, &obs_cx, &base_env, g, i)));
-            }
-            let obs_triples: Vec<(bool, Outcome, GateMode)> = all_gates
-                .iter()
-                .map(|(_, g)| (g.required, g.outcome, g.mode))
-                .collect();
-            let (final_outcome, final_reason) = gate::aggregate_with_mode(&obs_triples);
-            result = final_outcome.name();
-            reason = final_reason.map(str::to_owned);
+            run_observations(&mut all_gates);
         }
     }
     let network_probe = match &net_probe {
@@ -3013,6 +3015,7 @@ fn verify_pass(
     stacks: &[&StackProfile],
     tag: &str,
     allow_observe: bool,
+    observe_only: Option<LockNeeds>,
 ) -> Result<(Vec<StackRun>, Vec<usize>), Fail> {
     let layout = sb.layout;
     let all = |result: &'static str, reason: &str, extra: &dyn Fn(&mut Value)| {
@@ -3026,20 +3029,6 @@ fn verify_pass(
             .collect();
         (runs, Vec::new())
     };
-    let proxy_check = venv::proxy::Proxies::read(job.inherited).and_then(|proxy| {
-        if stacks.iter().any(|s| s.gradle.is_some()) {
-            proxy
-                .java_tool_options(&format!("-Djava.io.tmpdir={}", path_str(&layout.tmp)))
-                .map(|_| ())
-        } else {
-            Ok(())
-        }
-    });
-    if let Err(detail) = proxy_check {
-        return Ok(all("unavailable", "provisioning_failed", &|r| {
-            r["provisioning"] = json!({"result": "failed", "detail": detail});
-        }));
-    }
     if let Err(e) = materialize(job.ctl, job.common, layout, job.sha) {
         let detail = relativize::scrub(&e, "", "");
         return Ok(all("error", "checkout_failed", &|r| {
@@ -3048,6 +3037,28 @@ fn verify_pass(
     }
     for dir in [&layout.tmp, &layout.junit] {
         let _ = fs::create_dir_all(dir);
+    }
+    let has_enforce = stacks
+        .iter()
+        .any(|s| s.gates.iter().any(|g| g.mode == GateMode::Enforce));
+    let proxy_check = has_enforce.then(|| {
+        venv::proxy::Proxies::read(job.inherited).and_then(|proxy| {
+            if stacks
+                .iter()
+                .any(|s| enforce_uses_gradle(s, &layout.checkout))
+            {
+                proxy
+                    .java_tool_options(&format!("-Djava.io.tmpdir={}", path_str(&layout.tmp)))
+                    .map(|_| ())
+            } else {
+                Ok(())
+            }
+        })
+    });
+    if let Some(Err(detail)) = proxy_check {
+        return Ok(all("unavailable", "provisioning_failed", &|r| {
+            r["provisioning"] = json!({"result": "failed", "detail": detail});
+        }));
     }
     let base_env = scratch_env(job, layout);
     let before = content_tree(
@@ -3064,10 +3075,27 @@ fn verify_pass(
         }));
     }
     let root = &stacks[0].pin.provision_root;
-    let uv = combine(
-        provision_lock(sb, root, job.tools, &base_env),
-        provision_npm(sb, root, job.tools, &base_env),
-    );
+    let npm_bins = if observe_only.is_some_and(|needs| needs.npm) {
+        locked_npm_bins(&layout.checkout, root)
+    } else {
+        BTreeSet::new()
+    };
+    let needs: Vec<_> = stacks
+        .iter()
+        .map(|stack| LockNeeds::enforcing(stack, observe_only, &npm_bins))
+        .collect();
+    let shared = needs
+        .iter()
+        .copied()
+        .fold(LockNeeds::default(), LockNeeds::union);
+    let uv = shared
+        .uv
+        .then(|| provision_lock(sb, root, job.tools, &base_env))
+        .flatten();
+    let npm = shared
+        .npm
+        .then(|| provision_npm(sb, root, job.tools, &base_env))
+        .flatten();
     if let Some(err) = sb.take_refused() {
         return Err(err);
     }
@@ -3086,7 +3114,7 @@ fn verify_pass(
         &format!("{tag}-tracked"),
     );
     if tracked.as_deref() != Some(job.expected_tree.as_str()) {
-        let receipt = uv
+        let receipt = combine(uv, npm)
             .as_ref()
             .map(|u| u.receipt.clone())
             .unwrap_or(Value::Null);
@@ -3110,7 +3138,12 @@ fn verify_pass(
     let mut runs = Vec::new();
     let mut rest = Vec::new();
     for (i, stack) in stacks.iter().enumerate() {
-        let prov = provisioned(uv.as_ref(), stack);
+        let needs = needs[i];
+        let lock = combine(
+            uv.as_ref().filter(|_| needs.uv).cloned(),
+            npm.as_ref().filter(|_| needs.npm).cloned(),
+        );
+        let prov = provisioned(lock.as_ref(), stack);
         let (run, changed) = run_stack(job, sb, stack, prov, &baseline, tag, allow_observe);
         if let Some(err) = sb.take_refused() {
             return Err(err);
@@ -3139,6 +3172,231 @@ fn verify_pass(
         }
     }
     Ok((runs, rest))
+}
+
+fn prepare_jvm(
+    job: &Job<'_>,
+    sb: &Sandbox<'_>,
+    stack: &StackProfile,
+    decl: Option<&GradleDecl>,
+    prov: &mut Provisioned,
+    base_env: &mut Vec<(String, String)>,
+    read_dirs: &mut Vec<PathBuf>,
+) -> (Value, bool, Option<PathBuf>) {
+    let layout = sb.layout;
+    let mut probe_receipt = Value::Null;
+    let mut toolchain_unreadable = false;
+    let mut gradle_build = None;
+    if let Some(decl) = decl.filter(|_| prov.ok) {
+        let stack_root = layout.checkout.join(&stack.pin.root);
+        match jvm_setup(job, layout, decl, &stack_root) {
+            Err(detail) => {
+                prov.ok = false;
+                prov.receipt["result"] = json!("failed");
+                prov.receipt["detail"] = json!(detail);
+            }
+            Ok(jvm) => {
+                for (k, v) in jvm.env {
+                    venv::put(base_env, &k, v);
+                }
+                for dir in jvm.read_dirs {
+                    if !read_dirs.contains(&dir) {
+                        read_dirs.push(dir);
+                    }
+                }
+                gradle_build = Some(layout.scratch.join("gradle-build"));
+                prov.receipt["gradle"] = jvm.receipt;
+                prov.tools_used.extend(jvm.tools_used);
+                let argv: Vec<OsString> = vec![
+                    jvm.java_home.join("bin").join("java").into(),
+                    "-version".into(),
+                ];
+                let mut probe = json!({"tool": "java", "argv": ["$JAVA_HOME/bin/java", "-version"],
+                                       "result": "ok", "exit_code": null, "signal": null,
+                                       "timed_out": false, "stderr": ""});
+                match sb.run(
+                    &argv,
+                    &stack_root,
+                    base_env.clone(),
+                    read_dirs.clone(),
+                    PROBE_TIMEOUT_S,
+                ) {
+                    Exec::Ran(o) => {
+                        let ok = o.spawn_errno.is_none() && !o.timed_out && o.exit_code == Some(0);
+                        probe["exit_code"] = json!(o.exit_code);
+                        probe["signal"] = json!(o.signal);
+                        probe["timed_out"] = json!(o.timed_out);
+                        probe["stderr"] = json!(kept(&o.stderr, layout, base_env));
+                        if !ok {
+                            probe["result"] = json!("failed");
+                            toolchain_unreadable = true;
+                        }
+                    }
+                    Exec::Unavailable(reason) => {
+                        // The sandbox itself: the gates report the same reason.
+                        probe["result"] = json!("not_run");
+                        probe["reason"] = json!(reason);
+                    }
+                }
+                probe_receipt = probe;
+            }
+        }
+    }
+    (probe_receipt, toolchain_unreadable, gradle_build)
+}
+
+fn observe_error_gate(
+    g: &Gate,
+    stack: &StackProfile,
+    outcome: Outcome,
+    reason: &str,
+    detail: Option<&str>,
+) -> GateRun {
+    let mut receipt = json!({
+        "id": g.id, "argv": g.argv, "required": false, "phase": g.phase,
+        "mode": g.mode.as_str(),
+        "flaky": Value::Null,
+        "execution": g.execution, "cwd": rel_of(&stack.pin.root), "junit_source": null,
+        "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
+        "stdout": "", "stderr": "",
+        "network": if g.network_required { "required" } else { "none" }, "network_effective": null,
+        "outcome": outcome.name(),
+        "reason": reason,
+    });
+    if let Some(d) = detail {
+        receipt["detail"] = json!(d);
+    }
+    GateRun {
+        receipt,
+        required: false,
+        outcome,
+        mode: g.mode,
+    }
+}
+
+fn run_observe_gate(
+    job: &Job<'_>,
+    group: &Sandbox<'_>,
+    stack: &StackProfile,
+    g: &Gate,
+    index: usize,
+) -> GateRun {
+    let disp_base = group
+        .layout
+        .base
+        .join(format!("{}-disp-{index}", stack.pin.id));
+    let layout = Layout::new(disp_base.clone(), disp_base.join("scratch").join("cache"));
+    let prepare = || -> Result<(), String> {
+        for dir in [&layout.tmp, &layout.junit, &layout.cache] {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        materialize(job.ctl, job.common, &layout, job.sha)
+    };
+    if let Err(detail) = prepare() {
+        let _ = remove_tree(&disp_base);
+        return observe_error_gate(
+            g,
+            stack,
+            Outcome::Error,
+            "checkout_failed",
+            Some(&relativize::scrub(&detail, "", "")),
+        );
+    }
+    let refused = std::cell::RefCell::new(None);
+    let leaf_cleanup_failed = std::cell::Cell::new(false);
+    let sb = Sandbox {
+        backend: group.backend,
+        view: group.view.clone(),
+        layout: &layout,
+        protect: group.protect.clone(),
+        dir: group.dir,
+        leader: group.leader,
+        common: group.common,
+        run: group.run,
+        scope_ctx: group.scope_ctx,
+        job_seq: group.job_seq,
+        leaf_seq: group.leaf_seq,
+        leaf_cleanup_failed: &leaf_cleanup_failed,
+        refused: &refused,
+    };
+    let mut env = scratch_env(job, &layout);
+    let mut read_dirs = job.tools.dirs();
+    let needs = LockNeeds::for_gate(g, LockNeeds::BOTH);
+    let root = &stack.pin.provision_root;
+    let lock = combine(
+        needs
+            .uv
+            .then(|| provision_lock(&sb, root, job.tools, &env))
+            .flatten(),
+        needs
+            .npm
+            .then(|| provision_npm(&sb, root, job.tools, &env))
+            .flatten(),
+    );
+    let mut prov = provisioned(lock.as_ref(), stack);
+    if let (Some(_), Some(npm)) = (&prov.node_bin, &job.tools.npm) {
+        read_dirs.push(npm.package.clone());
+    }
+    let decl = stack.gradle.as_ref().filter(|_| {
+        gate_uses_jvm(g, &layout.checkout, &stack.pin.root)
+            || !stack
+                .gates
+                .iter()
+                .any(|gate| gate_uses_jvm(gate, &layout.checkout, &stack.pin.root))
+    });
+    let (java_probe, mut unreadable, gradle_build) =
+        prepare_jvm(job, &sb, stack, decl, &mut prov, &mut env, &mut read_dirs);
+    unreadable |= java_probe["result"] == "not_run";
+    let mut probes = Vec::new();
+    if !java_probe.is_null() {
+        probes.push(java_probe);
+    }
+    if prov.ok && !unreadable {
+        let (out, failed) = host_probes(
+            &sb,
+            stack,
+            std::iter::once(g),
+            &prov,
+            job.tools,
+            &env,
+            &read_dirs,
+        );
+        unreadable = failed || out.iter().any(|probe| probe["result"] == "not_run");
+        probes.extend(out);
+    }
+    let net_probe =
+        (job.enforced && !g.network_required).then(|| af_sandbox::network::probe().is_ok());
+    let cx = Ctx {
+        sb: &sb,
+        stack,
+        tools: job.tools,
+        excluded: job.excluded,
+        base_env: &env,
+        inherited_path: job.inherited_path,
+        read_dirs,
+        toolchain_unreadable: unreadable,
+        gradle_build,
+        enforced: job.enforced,
+        net_probe,
+    };
+    let mut run = run_gate(&cx, &mut prov, g, index);
+    if let Some((_, code)) = sb.take_refused() {
+        run = observe_error_gate(
+            g,
+            stack,
+            Outcome::Unavailable,
+            leaf_refusal_reason(code),
+            None,
+        );
+    }
+    run.receipt["provisioning"] = prov.receipt;
+    run.receipt["toolchain_probes"] = json!(probes);
+    if leaf_cleanup_failed.get() {
+        group.leaf_cleanup_failed.set(true);
+    } else {
+        let _ = remove_tree(&disp_base);
+    }
+    run
 }
 
 fn verify_payload(
@@ -4050,7 +4308,19 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             }
         }
         let cache = cx.common.join("agent-flow").join("cache").join(cx.run);
-        fs::create_dir_all(&cache).map_err(|e| (format!("verify cache: {e}"), 1))?;
+        if members
+            .iter()
+            .any(|stack| stack.gates.iter().any(|g| g.mode == GateMode::Enforce))
+        {
+            fs::create_dir_all(&cache).map_err(|e| (format!("verify cache: {e}"), 1))?;
+        }
+        let gates = members.iter().flat_map(|stack| &stack.gates);
+        let observing = gates.clone().filter(|gate| gate.mode == GateMode::Observe);
+        let observe_only = observing.clone().next().map(|_| {
+            LockNeeds::named(observing).excluding(LockNeeds::named(
+                gates.filter(|gate| gate.mode == GateMode::Enforce),
+            ))
+        });
         let rerun_on_fail = records
             .iter()
             .find_map(|r| match &r.payload {
@@ -4086,7 +4356,7 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                 leaf_cleanup_failed: &leaf_cleanup_failed,
                 refused: &refused,
             };
-            let out = verify_pass(&job_cx, &sb, only, &tag, allow_observe);
+            let out = verify_pass(&job_cx, &sb, only, &tag, allow_observe, observe_only);
             if !leaf_cleanup_failed.get() {
                 let _ = remove_tree(&layout.base);
             }

@@ -66,7 +66,7 @@ pub struct Options {
     flow: Option<String>,
     reason: Option<String>,
     spec: Option<String>,
-    profile: Option<String>,
+    pub(crate) profile: Option<String>,
     models: Vec<String>,
     budget: Option<f64>,
     allow_dirty: bool,
@@ -1043,10 +1043,22 @@ pub(crate) fn no_stacks() -> Refusal {
     )
 }
 
-fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection> {
-    let env = std::env::var("AGENT_FLOW_PROFILE")
-        .ok()
-        .filter(|v| !v.is_empty() && !decls.ignore_env);
+fn plain_selection(stacks: Vec<Chosen>) -> Selection {
+    Selection {
+        stacks,
+        ignored: Vec::new(),
+        disagreement: None,
+        fallback: false,
+        team_declared: false,
+    }
+}
+
+fn declared_selection(
+    profile: Option<&str>,
+    decls: &Decls,
+    env_profile: Option<&str>,
+) -> R<Option<Selection>> {
+    let env = env_profile.filter(|v| !v.is_empty() && !decls.ignore_env);
     let explicit = profile.map(explicit_stack).transpose()?;
     let team_stacks = decls.team.as_ref().and_then(|t| t.stacks.clone());
     if let Some(team) = &team_stacks {
@@ -1090,6 +1102,50 @@ fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection>
             return Err(no_stacks());
         }
         ignored.sort();
+        return Ok(Some(Selection {
+            stacks: out,
+            ignored,
+            disagreement: None,
+            fallback: false,
+            team_declared: true,
+        }));
+    }
+    if let Some(env) = env {
+        if !af_decl::schema::is_name(env) {
+            return Err(refuse(
+                "unknown_profile",
+                format!("AGENT_FLOW_PROFILE={env:?} is not a profile id"),
+            ));
+        }
+        return Ok(Some(plain_selection(vec![Chosen::single(env, ".", "env")])));
+    }
+    if let Some(explicit) = explicit {
+        return Ok(Some(plain_selection(vec![explicit])));
+    }
+    let staged = apply_staging(&[], &decls.staging);
+    if !staged.is_empty() {
+        return Ok(Some(plain_selection(staged)));
+    }
+    if let Some(local) = &decls.local {
+        let merged = apply_local(&decls.cx, &[], local)?;
+        if !merged.is_empty() {
+            return Ok(Some(plain_selection(merged)));
+        }
+    }
+    Ok(None)
+}
+
+fn select(
+    profile: Option<&str>,
+    decls: &Decls,
+    report: &Report,
+    env_profile: Option<&str>,
+) -> R<Selection> {
+    let Some(mut selection) = declared_selection(profile, decls, env_profile)? else {
+        return detected_selection(report);
+    };
+    if selection.team_declared {
+        let out = &selection.stacks;
         // Detection is comparison only (W-P2, #295): never a block.
         let unpinned: Vec<String> = report
             .candidates
@@ -1106,45 +1162,13 @@ fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection>
             .filter(|s| !report.candidates.iter().any(|c| c.root == s.root))
             .map(|s| s.id.clone())
             .collect();
-        let disagreement = (!unpinned.is_empty())
+        selection.disagreement = (!unpinned.is_empty())
             .then(|| json!({"unpinned": unpinned, "missing_signals": missing}));
-        return Ok(Selection {
-            stacks: out,
-            ignored,
-            disagreement,
-            fallback: false,
-            team_declared: true,
-        });
     }
-    let plain = |stacks: Vec<Chosen>| Selection {
-        stacks,
-        ignored: Vec::new(),
-        disagreement: None,
-        fallback: false,
-        team_declared: false,
-    };
-    if let Some(env) = env {
-        if !af_decl::schema::is_name(&env) {
-            return Err(refuse(
-                "unknown_profile",
-                format!("AGENT_FLOW_PROFILE={env:?} is not a profile id"),
-            ));
-        }
-        return Ok(plain(vec![Chosen::single(&env, ".", "env")]));
-    }
-    if let Some(explicit) = explicit {
-        return Ok(plain(vec![explicit]));
-    }
-    let staged = apply_staging(&[], &decls.staging);
-    if !staged.is_empty() {
-        return Ok(plain(staged));
-    }
-    if let Some(local) = &decls.local {
-        let merged = apply_local(&decls.cx, &[], local)?;
-        if !merged.is_empty() {
-            return Ok(plain(merged));
-        }
-    }
+    Ok(selection)
+}
+
+fn detected_selection(report: &Report) -> R<Selection> {
     let unsure: Vec<_> = report
         .candidates
         .iter()
@@ -1254,7 +1278,7 @@ fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection>
         })
         .collect();
     if exact.is_empty() {
-        let mut s = plain(vec![Chosen::single("generic", ".", "fallback")]);
+        let mut s = plain_selection(vec![Chosen::single("generic", ".", "fallback")]);
         s.fallback = true;
         return Ok(s);
     }
@@ -1269,7 +1293,7 @@ fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection>
             taken.push(c.id.clone());
         }
     }
-    Ok(plain(exact))
+    Ok(plain_selection(exact))
 }
 
 // --- profile and policy -------------------------------------------------------------------
@@ -2953,6 +2977,38 @@ struct Plan {
     report: Value,
 }
 
+pub(crate) fn detect_stacks(top: &Path, leader: &Path, git: &Path, decls: &Decls) -> R<Report> {
+    let depth = envelope(decls)
+        .get("detect")
+        .and_then(|d| d.get("max_depth"))
+        .and_then(Value::as_u64)
+        .map_or(af_core::detect::DEFAULT_MAX_DEPTH, |d| d as u32);
+    stack::detect_at(top, leader, git, depth)
+        .map_err(|e| fail("git_unavailable", format!("stack detection: {e}")))
+}
+
+pub(crate) fn selected_profile_uses_gate_mode(
+    top: &Path,
+    leader: &Path,
+    profile: Option<&str>,
+    decls: &Decls,
+    env_profile: Option<&str>,
+    detect: impl FnOnce() -> Option<Report>,
+) -> bool {
+    let selection = match declared_selection(profile, decls, env_profile) {
+        Ok(Some(selection)) => Some(selection),
+        Ok(None) => detect().and_then(|report| detected_selection(&report).ok()),
+        Err(_) => None,
+    };
+    selection
+        .and_then(|selection| resolve_stacks(top, leader, &selection.stacks).ok())
+        .is_some_and(|stacks| {
+            stacks
+                .iter()
+                .any(|stack| af_decl::profile::uses_gate_mode(stack.profile()))
+        })
+}
+
 /// The stack pin of a `start` (R15 K-P2·V30·V31·W-P1–W-P5): detection is a
 /// proposal, the selection order applies once, the result is checked against
 /// the catalogue and the team envelope. `af stack list|check` and the
@@ -2968,14 +3024,9 @@ pub(crate) fn pin_stacks(
     decls: &Decls,
     previous: Option<&Value>,
 ) -> R<StackPins> {
-    let depth = envelope(decls)
-        .get("detect")
-        .and_then(|d| d.get("max_depth"))
-        .and_then(Value::as_u64)
-        .map_or(af_core::detect::DEFAULT_MAX_DEPTH, |d| d as u32);
-    let report = stack::detect_at(top, leader, tool, depth)
-        .map_err(|e| fail("git_unavailable", format!("stack detection: {e}")))?;
-    let selection = select(profile, decls, &report)?;
+    let env_profile = std::env::var("AGENT_FLOW_PROFILE").ok();
+    let report = detect_stacks(top, leader, tool, decls)?;
+    let selection = select(profile, decls, &report, env_profile.as_deref())?;
     secret_free(&selection.stacks)?;
     let pinned = resolve_stacks(top, leader, &selection.stacks)?;
     let first = pinned.first().ok_or_else(no_stacks)?;
@@ -6161,6 +6212,75 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn relay_checks_the_same_stack_override_as_start() {
+        let root = scratch("start-relay-profile");
+        let common = root.join(".git");
+        fs::create_dir_all(common.join("objects")).unwrap();
+        fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let profiles = root.join(".agent-flow").join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::write(
+            profiles.join("python@default.local.yaml"),
+            "gates:\n  - id: observe\n    command: [python3, -c, pass]\n    mode: observe\n",
+        )
+        .unwrap();
+        let binary = std::env::current_exe().unwrap();
+        let digest = af_core::ledger::sha256_hex(&fs::read(&binary).unwrap());
+        let record = json!({
+            "schema": af_install::kitjson::SCHEMA, "generation": 1,
+            "kit": {"version": "test", "target": "test", "artifact_digest": digest,
+                    "capabilities": ["afdesk/1"]},
+            "root": {"leader": root, "common_dir": common},
+            "binary": {"path": binary, "sha256": digest},
+            "hooks": {}, "managed_hooks": {}, "host_registrations": {}
+        });
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let kit_json = layout.kit_json();
+        fs::create_dir_all(kit_json.parent().unwrap()).unwrap();
+        fs::write(kit_json, record.to_string()).unwrap();
+        let args = args(&["start", "--profile", "python"]);
+        let capability = crate::required_relay_cap(&root, &args);
+        assert_eq!(capability, Some("afdesk/4"));
+        assert!(matches!(
+            af_install::relay_with_cap(&root, capability),
+            af_install::Relay::KitTooOld { required, .. } if required == "afdesk/4"
+        ));
+        let old = af_install::kitjson::KitRecord::parse(record.to_string().as_bytes()).unwrap();
+        assert_eq!(decl::require_afdesk4_for_record(&old).unwrap_err().1, 78);
+
+        let decls = declarations_at(&root, &common).unwrap();
+        assert!(selected_profile_uses_gate_mode(
+            &root,
+            &root,
+            Some("generic"),
+            &decls,
+            Some("python"),
+            || panic!("environment selection must not invoke detection"),
+        ));
+        fs::write(
+            root.join(".agent-flow/team.yaml"),
+            "schema: 1\nprofile: generic\n",
+        )
+        .unwrap();
+        let capability = crate::required_relay_cap(&root, &args);
+        assert_eq!(capability, Some("afdesk/1"));
+        assert!(matches!(
+            af_install::relay_with_cap(&root, capability),
+            af_install::Relay::Here
+        ));
+        let decls = declarations_at(&root, &common).unwrap();
+        assert!(!selected_profile_uses_gate_mode(
+            &root,
+            &root,
+            None,
+            &decls,
+            Some("python"),
+            || panic!("team selection must not invoke detection"),
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
