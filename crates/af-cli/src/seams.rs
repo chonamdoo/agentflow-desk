@@ -653,7 +653,7 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 42);
+        assert_eq!(points.len(), 44);
         assert_eq!(devices.len(), 32);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
