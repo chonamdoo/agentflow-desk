@@ -2,10 +2,10 @@
 //!
 //! Strictly read-only: takes no locks, writes no files, creates no cgroups, and never reads a clock.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::{fs, io};
 
 use af_core::decision::{Decision, WaitOn};
 use af_core::ledger::Record;
@@ -805,17 +805,10 @@ pub fn pending_run_cleanups_ro_with_budget(
     let names: Vec<String> = if let Some(rid) = only_run {
         vec![rid.to_owned()]
     } else {
-        let runs_dir = common.join("agent-flow").join("runs");
-        let Ok(entries) = fs::read_dir(&runs_dir) else {
-            return out;
-        };
-        let mut n: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| runsel::is_uuidv7(name))
-            .collect();
-        n.sort();
-        n
+        match runsel::directory_ids(common) {
+            Ok(names) => names,
+            Err(e) => return vec![runsel::directory_error(e)],
+        }
     };
     let views: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
         .into_iter()
@@ -865,25 +858,14 @@ pub fn pending_run_cleanups_ro_with_budget(
     out
 }
 
-fn collect_all_run_ids(common: &Path) -> Vec<String> {
+fn collect_all_run_ids(common: &Path) -> io::Result<Vec<String>> {
     let runs_dir = common.join("agent-flow").join("runs");
-    let mut names = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(&runs_dir) {
-        for e in entries.flatten() {
-            if let Ok(name) = e.file_name().into_string()
-                && runsel::is_uuidv7(&name)
-            {
-                let probe = probe_genesis_ro(common, &name);
-                let run_dir = runs_dir.join(&name);
-                if probe != GenesisProbe::Absent
-                    || fs::symlink_metadata(run_dir.join("abort.intent")).is_ok()
-                {
-                    names.insert(name);
-                }
-            }
-        }
-    }
-    names.into_iter().collect()
+    let mut names = runsel::directory_ids(common)?;
+    names.retain(|name| {
+        probe_genesis_ro(common, name) != GenesisProbe::Absent
+            || fs::symlink_metadata(runs_dir.join(name).join("abort.intent")).is_ok()
+    });
+    Ok(names)
 }
 
 fn build_prs_view(ctl: &ControlState) -> Vec<Value> {
@@ -945,7 +927,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         opts.select.run.clone()
     };
 
-    let body = build_board_for_repo(&common, &leader, selected_run)?;
+    let body = build_board_for_repo(&common, &leader, selected_run, None)?;
     Ok((crate::line(&body), 0))
 }
 
@@ -954,23 +936,21 @@ pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
     let sr =
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = crate::registry::active_projects(&sr)?;
+    let self_info = control::self_info_json();
+    let machine_digest = self_info["sha256"].as_str().filter(|s| !s.is_empty());
 
     let mut projects_json = Vec::new();
     for proj in projects.values() {
-        match af_git::common_dir(&proj.path) {
-            Ok(common) => {
+        match proj.registered_common(&sr) {
+            Ok(Some(common)) => {
                 let leader =
                     af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
-                match build_board_for_repo(&common, &leader, None) {
+                match build_board_for_repo(&common, &leader, None, machine_digest) {
                     Ok(inner_board) => {
                         projects_json.push(json!({
                             "id": proj.id,
                             "path": proj.path.display().to_string(),
-                            "kit": {
-                                "version": crate::VERSION,
-                                "capabilities": ["afdesk/1"],
-                                "differs_from_machine": false,
-                            },
+                            "kit": inner_board["kit"],
                             "board": inner_board,
                         }));
                     }
@@ -983,17 +963,17 @@ pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
                     }
                 }
             }
-            Err(e) => {
+            Ok(None) => {}
+            Err((error, _)) => {
                 projects_json.push(json!({
                     "id": proj.id,
                     "path": proj.path.display().to_string(),
-                    "error": format!("cannot read git common dir: {e}"),
+                    "error": error,
                 }));
             }
         }
     }
 
-    let self_info = control::self_info_json();
     let body = json!({
         "schema": BOARD_SCHEMA,
         "projects": projects_json,
@@ -1011,12 +991,14 @@ pub fn build_board_for_repo(
     common: &std::path::Path,
     leader: &std::path::Path,
     selected_run: Option<String>,
+    machine_digest: Option<&str>,
 ) -> Result<Value, (String, u8)> {
     let ctl_state = match control::read(common) {
         Ok(s) => s.unwrap_or_default(),
         Err(e) => return Err((format!("status --board: {e}"), 1)),
     };
-    let all_run_ids = collect_all_run_ids(common);
+    let all_run_ids =
+        collect_all_run_ids(common).map_err(|e| (format!("status --board: {e}"), 1))?;
     if let Some(ref target) = selected_run
         && !all_run_ids.iter().any(|id| id == target)
     {
@@ -1049,13 +1031,16 @@ pub fn build_board_for_repo(
             .filter(|r| !r.origin.is_empty())
             .map(|r| r.origin.clone());
         let fallback_request = req_meta.map(|r| r.request_id.clone());
-        let analysis = analyze_run_records(
+        let mut analysis = analyze_run_records(
             &run_dir,
             has_genesis,
             recs,
             fallback_origin,
             fallback_request,
         );
+        if analysis.has_genesis && analysis.desired == "live" && ctl_state.hold.is_some() {
+            analysis.desired = "held";
+        }
         let scope_view = inspect_run_scope_ro(common, &run_dir, run_id);
         // Canonical run lock is `ledger.lock` (`store::LOCK_NAME`, CONTRACTS.md §1, §3.7, §6.5).
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
@@ -1102,16 +1087,8 @@ pub fn build_board_for_repo(
                 .collect();
             let run_host = analysis
                 .origin
-                .as_ref()
-                .and_then(|orig| ctl_state.host_claims_by_origin.get(orig).cloned())
-                .or_else(|| {
-                    analysis.request_id.as_ref().and_then(|req_id| {
-                        ctl_state
-                            .requests_by_id
-                            .get(req_id)
-                            .and_then(|r| r.host.clone())
-                    })
-                });
+                .as_deref()
+                .and_then(|origin| ctl_state.host_for_origin(origin));
             runs_json.push(json!({
                 "run": run_id,
                 "desired": analysis.desired,
@@ -1196,11 +1173,7 @@ pub fn build_board_for_repo(
                 ..CardStateInput::default()
             })
         };
-        let host = ctl_state
-            .host_claims_by_origin
-            .get(&req.origin)
-            .cloned()
-            .or_else(|| req.host.clone());
+        let host = ctl_state.host_for_origin(&req.origin);
         cards_by_origin.insert(
             req.origin.clone(),
             json!({
@@ -1219,11 +1192,13 @@ pub fn build_board_for_repo(
     let prs = build_prs_view(&ctl_state);
     let scope_top = template_scope_ro();
     let self_info = control::self_info_json();
-    let hold_val = Value::Null;
+    let hold_val = ctl_state.hold.map(
+        |hold| json!({"gen": hold.generation, "mode": hold.mode, "scope": "repo", "drained": true}),
+    );
 
     let repo_id = crate::registry::project_id(common).unwrap_or_default();
     let abs_repo = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
-    let pj = crate::registry::read_project_json(common).ok().flatten();
+    let pj = crate::registry::read_project_json(common)?;
     let is_registered = pj.is_some();
     let remembered_sr = pj
         .map(|p| p.state_root.display().to_string())
@@ -1239,6 +1214,12 @@ pub fn build_board_for_repo(
         "registered": is_registered,
         "state_root": remembered_sr,
     });
+    let locked_machine_digest = crate::tools::machine_digest(Path::new(&remembered_sr));
+    let kit = crate::registry::kit_summary(
+        common,
+        leader,
+        machine_digest.or(locked_machine_digest.as_deref()),
+    );
 
     let body = json!({
         "schema": BOARD_SCHEMA,
@@ -1251,6 +1232,7 @@ pub fn build_board_for_repo(
             "hold": hold_val,
         },
         "project": proj_val,
+        "kit": kit,
         "self": self_info,
     });
     Ok(body)

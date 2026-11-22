@@ -8,6 +8,7 @@
 //! never selects a run (no attach by name shape, #136·#129), and two or more
 //! active runs at the leader select none.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use af_core::ledger::Record;
@@ -114,6 +115,39 @@ pub fn is_uuidv7(id: &str) -> bool {
         })
         && bytes[14] == b'7'
         && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+}
+
+pub(crate) fn directory_ids(common: &Path) -> io::Result<Vec<String>> {
+    let runtime = common.join("agent-flow");
+    if let Some(replaced) = af_install::active::replaced_runtime(&runtime) {
+        return Err(io::Error::other(format!(
+            "{} is not a real directory",
+            replaced.path.display()
+        )));
+    }
+    let runs = runtime.join("runs");
+    let read_error = |err: io::Error| {
+        io::Error::new(err.kind(), format!("cannot read {}: {err}", runs.display()))
+    };
+    let entries = match std::fs::read_dir(&runs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(read_error(e)),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry.map_err(read_error)?.file_name().into_string()
+            && is_uuidv7(&name)
+        {
+            ids.push(name);
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+pub(crate) fn directory_error(error: io::Error) -> serde_json::Value {
+    serde_json::json!({"pending": ["runs_dir"], "error": error.to_string()})
 }
 
 /// The run whose int ws is named `name` (exactly `int-<run>` of a ledger).

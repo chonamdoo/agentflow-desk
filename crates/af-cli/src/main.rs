@@ -282,6 +282,8 @@ enum Command {
     StateRoot,
     #[cfg(feature = "test-seams")]
     DoctorSeamSelftest,
+    #[cfg(feature = "test-seams")]
+    TestSetRepoHold(String),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -425,6 +427,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["doctor", "--all"] => Some(Command::DoctorAll),
         #[cfg(feature = "test-seams")]
         ["doctor", "--seam-selftest"] => Some(Command::DoctorSeamSelftest),
+        #[cfg(feature = "test-seams")]
+        ["__test_set_repo_hold", mode] => Some(Command::TestSetRepoHold((*mode).to_owned())),
         ["project", "add", rest @ ..] => {
             let mut rebind = false;
             let mut path = None;
@@ -455,8 +459,10 @@ fn relayable(args: &[String]) -> bool {
     }
     match args.first().map(String::as_str) {
         None => false,
+        #[cfg(feature = "test-seams")]
+        Some("__test_set_repo_hold") => false,
         Some(first) if SELF_HANDLED.contains(&first) => false,
-        Some("status") if args.iter().any(|a| a == "--all") => false,
+        Some("status") if has_cli_flag(args, "--all") => false,
         Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
         // §32.x feat/1b-export: an export archive is checked without a repository.
         Some("replay") if args.get(1).is_some_and(|a| a == "--export") => false,
@@ -869,7 +875,7 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
     if decision.is_blocked() { 2 } else { 0 }
 }
 
-fn run(command: &Command) -> Outcome {
+fn run(command: &Command, global_all: bool) -> Outcome {
     // Out-of-scope tombstoned-request sweep before all lock-taking commands (CONTRACTS.md §6.6).
     // `Start` invokes sweep after Step 0 argument validation (#83 #10), and `Abort` accounts
     // sweep inside its single `--budget` deadline (#83 #7).
@@ -928,7 +934,7 @@ fn run(command: &Command) -> Outcome {
         Command::Status(sel) if sel.board => board::status_board_cmd(sel),
         Command::Publish(opts) => publish::run(opts),
         Command::Tools(cmd) => tools::run(cmd),
-        Command::Reconcile(args) => reconcile::run_cmd(args),
+        Command::Reconcile(args) => reconcile::run_cmd(args, global_all),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
@@ -964,6 +970,8 @@ fn run(command: &Command) -> Outcome {
         }
         #[cfg(feature = "test-seams")]
         Command::DoctorSeamSelftest => seams::selftest(),
+        #[cfg(feature = "test-seams")]
+        Command::TestSetRepoHold(mode) => control::set_repo_hold_for_test(&[mode]),
         Command::RoutingTable => routing::table_bytes()
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .map(|text| (text.to_owned(), 0))
@@ -1046,7 +1054,65 @@ pub(crate) fn flag_takes_val(flag: &str) -> bool {
             | "--cert"
             | "--skill"
             | "--stack"
+            | "--text"
+            | "--reject"
+            | "--command"
+            | "--resolve-command"
+            | "--inspect-action"
+            | "--base"
+            | "--cache"
+            | "--checkout"
+            | "--claude"
+            | "--codex"
+            | "--delta"
+            | "--depends-on"
+            | "--drop"
+            | "--exit-code"
+            | "--export"
+            | "--hosts"
+            | "--internal-guard-spawner"
+            | "--kind"
+            | "--launcher-as-bare"
+            | "--max-depth"
+            | "--node"
+            | "--option"
+            | "--out"
+            | "--output-limit"
+            | "--protect-parent"
+            | "--provider-state"
+            | "--provision-root"
+            | "--ref"
+            | "--restore-backup"
+            | "--scratch"
+            | "--select"
+            | "--seq"
+            | "--sha256"
+            | "--since"
+            | "--signal"
+            | "--spec-rev"
+            | "--timeout-ms"
+            | "--to"
+            | "--toolchain-dir"
+            | "--until"
+            | "--url"
     )
+}
+
+fn cli_tokens(args: &[String]) -> impl Iterator<Item = (usize, &str)> {
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        let word = args.get(index)?.as_str();
+        if word == "--" {
+            return None;
+        }
+        let start = index;
+        index += if flag_takes_val(word) { 2 } else { 1 };
+        Some((start, word))
+    })
+}
+
+pub(crate) fn has_cli_flag(args: &[String], flag: &str) -> bool {
+    cli_tokens(args).any(|(_, word)| word == flag)
 }
 
 fn main() -> ExitCode {
@@ -1065,54 +1131,38 @@ fn main() -> ExitCode {
     let mut args = Vec::new();
     let mut raw = Vec::new();
     raw.push(argv0.clone());
-    let mut i = 0;
-    while i < raw_words.len() {
-        if raw_words[i] == "--" {
-            while i < raw_words.len() {
-                args.push(raw_words[i].clone());
-                raw.push(raw_args[i + 1].clone());
-                i += 1;
-            }
-            break;
-        }
-        if raw_words[i] == "--project" {
-            if i + 1 < raw_words.len() {
-                let target = raw_words[i + 1].clone();
-                if target.trim().is_empty() {
-                    return write_all("", "af: empty argument for --project\n", 2);
-                }
-                project_target = Some(target);
-                i += 2;
-                continue;
-            } else {
+    let mut copied = 0;
+    for (index, word) in cli_tokens(&raw_words) {
+        let (target, end) = if word == "--project" {
+            let Some(target) = raw_words.get(index + 1) else {
                 return write_all("", "af: missing argument for --project\n", 2);
-            }
-        } else if let Some(stripped) = raw_words[i].strip_prefix("--project=") {
-            if stripped.trim().is_empty() {
-                return write_all("", "af: empty argument for --project\n", 2);
-            }
-            project_target = Some(stripped.to_owned());
-            i += 1;
+            };
+            (target.as_str(), index + 2)
+        } else if let Some(target) = word.strip_prefix("--project=") {
+            (target, index + 1)
+        } else {
             continue;
+        };
+        if target.trim().is_empty() {
+            return write_all("", "af: empty argument for --project\n", 2);
         }
-        let word = raw_words[i].clone();
-        let raw_item = raw_args[i + 1].clone();
-        args.push(word.clone());
-        raw.push(raw_item);
-        i += 1;
-
-        if flag_takes_val(&word) && i < raw_words.len() {
-            args.push(raw_words[i].clone());
-            raw.push(raw_args[i + 1].clone());
-            i += 1;
-        }
+        project_target = Some(target);
+        args.extend_from_slice(&raw_words[copied..index]);
+        raw.extend_from_slice(&raw_args[copied + 1..index + 1]);
+        copied = end;
     }
+    args.extend_from_slice(&raw_words[copied..]);
+    raw.extend_from_slice(&raw_args[copied + 1..]);
 
-    if args.iter().any(|a| a == "--all") && project_target.is_some() {
+    let verb = args.first().map(String::as_str).unwrap_or("");
+    let all_target = matches!(verb, "status" | "doctor" | "install" | "reconcile")
+        && has_cli_flag(&args, "--all");
+    if all_target && project_target.is_some() && verb != "reconcile" {
         return write_all("", "af: --project and --all cannot be used together\n", 2);
     }
+    let global_all = all_target && project_target.is_none();
 
-    if let Some(ref target_str) = project_target {
+    if let Some(target_str) = project_target {
         let target = match registry::resolve_project_target(target_str) {
             Ok(p) => p,
             Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
@@ -1126,13 +1176,11 @@ fn main() -> ExitCode {
         }
     }
 
-    let verb = args.first().map(String::as_str).unwrap_or("");
-    let is_all = args.iter().any(|a| a == "--all");
     if verb != "project"
         && verb != "state-root"
         && verb != "install"
         && verb != "uninstall"
-        && !is_all
+        && !global_all
         && !is_help_request(&args)
         && let Ok(cwd) = std::env::current_dir()
         && let Ok(common) = af_git::common_dir(&cwd)
@@ -1173,7 +1221,11 @@ fn main() -> ExitCode {
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
         // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
-        let required_cap = (!seams::disabled("relay_capability")).then_some("afdesk/1");
+        let required_cap = (!seams::disabled("relay_capability")).then_some(if verb == "start" {
+            "afdesk/2"
+        } else {
+            "afdesk/1"
+        });
         let relay = match std::env::current_dir() {
             Ok(cwd) => af_install::relay_with_cap(&cwd, required_cap),
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
@@ -1270,7 +1322,7 @@ fn main() -> ExitCode {
         let _ = writeln!(stderr, "{USAGE}");
         return ExitCode::from(2);
     };
-    match run(&command) {
+    match run(&command, global_all) {
         Ok((text, code)) => {
             let mut stdout = io::stdout().lock();
             match stdout
@@ -1671,7 +1723,7 @@ mod tests {
             (&["stack", "detect", "--help"][..], stack_staging::USAGE),
         ] {
             let cmd = parse(&words(argv)).expect("help command must parse");
-            let (out, code) = run(&cmd).expect("help command must succeed");
+            let (out, code) = run(&cmd, false).expect("help command must succeed");
             assert_eq!(code, 0, "{argv:?}");
             assert_eq!(out, format!("{expected}\n"), "{argv:?}");
         }

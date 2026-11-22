@@ -127,6 +127,29 @@ pub struct HostClaimed {
     pub by: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HoldMode {
+    Pause,
+    Cancel,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HoldSet {
+    #[serde(rename = "gen")]
+    pub generation: u64,
+    pub mode: HoldMode,
+    pub by: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HoldCleared {
+    #[serde(rename = "gen")]
+    pub generation: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PrOpened {
@@ -151,6 +174,8 @@ pub enum ControlPayload {
     StartRequested(StartRequested),
     StartCancelled(StartCancelled),
     HostClaimed(HostClaimed),
+    HoldSet(HoldSet),
+    HoldCleared(HoldCleared),
     PrOpened(PrOpened),
     PrMerged(PrMerged),
 }
@@ -171,8 +196,11 @@ pub struct ControlState {
     pub raw_bytes: Vec<u8>,
     pub requests_by_id: BTreeMap<String, StartRequested>,
     pub request_order: Vec<String>,
+    latest_request_ids_by_origin: BTreeMap<String, String>,
     pub cancelled_by_id: BTreeMap<String, StartCancelled>,
     pub host_claims_by_origin: BTreeMap<String, String>,
+    pub hold: Option<HoldSet>,
+    last_hold_gen: u64,
     pub prs_by_run: BTreeMap<String, PrOpened>,
     pub merged_prs_by_run: BTreeMap<String, PrMerged>,
 }
@@ -198,11 +226,15 @@ impl ControlState {
 
     /// Most recent `start.requested` matching `origin`.
     pub fn latest_request_for_origin(&self, origin: &str) -> Option<&StartRequested> {
-        self.request_order
-            .iter()
-            .rev()
-            .filter_map(|id| self.requests_by_id.get(id))
-            .find(|r| r.origin == origin)
+        let id = self.latest_request_ids_by_origin.get(origin)?;
+        self.requests_by_id.get(id)
+    }
+
+    pub fn host_for_origin(&self, origin: &str) -> Option<&str> {
+        self.host_claims_by_origin
+            .get(origin)
+            .map(String::as_str)
+            .or_else(|| self.latest_request_for_origin(origin)?.host.as_deref())
     }
 
     /// Find the `start.requested` entry whose allocated `run` equals `run`.
@@ -396,6 +428,9 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     )));
                 }
                 state.request_order.push(p.request_id.clone());
+                state
+                    .latest_request_ids_by_origin
+                    .insert(p.origin.clone(), p.request_id.clone());
                 state.requests_by_id.insert(p.request_id.clone(), p.clone());
                 ControlPayload::StartRequested(p)
             }
@@ -425,7 +460,7 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
             "host.claimed" => {
                 let p: HostClaimed = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
-                if p.origin.is_empty() || p.host.is_empty() {
+                if !valid_origin(&p.origin) || p.host.is_empty() {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid host.claimed origin/host"
                     )));
@@ -434,6 +469,31 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     .host_claims_by_origin
                     .insert(p.origin.clone(), p.host.clone());
                 ControlPayload::HostClaimed(p)
+            }
+            "hold.set" => {
+                let p: HoldSet = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if p.generation <= state.last_hold_gen || p.by.is_empty() {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid hold.set generation or actor"
+                    )));
+                }
+                state.last_hold_gen = p.generation;
+                state.hold = Some(p.clone());
+                ControlPayload::HoldSet(p)
+            }
+            "hold.cleared" => {
+                let p: HoldCleared = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if p.generation == 0 {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid hold.cleared generation"
+                    )));
+                }
+                if state.hold.as_ref().map(|hold| hold.generation) == Some(p.generation) {
+                    state.hold = None;
+                }
+                ControlPayload::HoldCleared(p)
             }
             "pr.opened" => {
                 let p: PrOpened = serde_json::from_value(payload_val.clone())
@@ -658,6 +718,43 @@ pub fn append_under_lock(
     let parsed = parse_control_bytes(&out)?;
     write_control_atomic(&dir_fd, &out).map_err(ControlError::Io)?;
     Ok(parsed)
+}
+
+#[cfg(feature = "test-seams")]
+pub fn set_repo_hold_for_test(words: &[&str]) -> crate::Outcome {
+    if !matches!(words, ["pause" | "cancel" | "clear"]) {
+        return Err(("expected pause, cancel or clear".to_owned(), 2));
+    }
+    let cwd = crate::cwd()?;
+    let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
+    let lock = TimedLock::acquire(
+        &control_lock_path(&common),
+        "set-repo-hold-test",
+        Duration::from_secs(DEFAULT_LOCK_SECS),
+        HolderKillPolicy::AfterOwnerAge,
+    )
+    .map_err(|e| (format!("cannot acquire control.lock: {e}"), 3))?;
+    let state = read(&common)
+        .map_err(|e| (format!("read control ledger: {e}"), 1))?
+        .unwrap_or_default();
+    let (kind, payload) = if words == ["clear"] {
+        let Some(hold) = state.hold else {
+            return Ok((String::new(), 0));
+        };
+        ("hold.cleared", json!({"gen": hold.generation}))
+    } else {
+        let generation = state
+            .last_hold_gen
+            .checked_add(1)
+            .ok_or_else(|| ("hold generation overflow".to_owned(), 1))?;
+        (
+            "hold.set",
+            json!({"gen": generation, "mode": words[0], "by": "human"}),
+        )
+    };
+    append_under_lock(&common, &lock, kind, payload)
+        .map_err(|e| (format!("append {kind}: {e}"), 1))?;
+    Ok((String::new(), 0))
 }
 
 // --- Inode-pinned timed lock with FIFO-safe owner records & /proc/locks holder kill (§6.5) --

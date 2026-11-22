@@ -107,6 +107,13 @@ def _no_residue(rp, before: dict) -> None:
     assert sh.residue(rp) == before
 
 
+def _assert_unregistered(rp) -> None:
+    runtime = rp.common / "agent-flow"
+    assert not (runtime / "project.json").exists()
+    assert not (runtime / "control.jsonl").exists()
+    assert not (sh.state_root(rp) / "control.jsonl").exists()
+
+
 def _stack_pins(rp, run: str) -> list[dict]:
     return sh.one(rp, run, "bundle.pinned")["profile"]["stacks"]
 
@@ -218,6 +225,7 @@ def test_flow_is_checked_like_a_route_file(af_bin: Path, tmp_path: Path):
     _refusal(_agent_starts(rp, "bugfix@1", "token " + SECRET), "secret_shaped")
     _refusal(_agent_starts(rp, "bugfix"), "route_not_in_table")
     _no_residue(rp, before)
+    _assert_unregistered(rp)
 
 
 def test_the_brief_routing_table_is_one_line_per_entry(af_bin: Path, tmp_path: Path):
@@ -295,6 +303,7 @@ def test_a_team_pin_between_code_flows_hands_the_agent_the_retry(af_bin: Path, t
         assert not {"retry", "ask"} & set(refused), refused
         assert SECRET not in leaky.stdout + leaky.stderr
     _no_residue(rp, before)
+    _assert_unregistered(rp)
 
     result = _run_argv(rp, body["retry"])
     assert result.returncode == 0, result.stdout + result.stderr
@@ -351,6 +360,7 @@ def test_a_team_pin_between_a_code_flow_and_a_report_flow_is_a_question(af_bin: 
     leaky = sh.af(rp, "start", *_flow_args("figure-out@1", "token " + SECRET))
     refused = _refusal(leaky, "route_conflicts_team_pin")
     assert not {"retry", "ask"} & set(refused) and SECRET not in leaky.stdout + leaky.stderr, refused
+    _assert_unregistered(rp)
 
 
 def test_a_path_pinned_team_graph_is_reported_as_not_routable(af_bin: Path, tmp_path: Path):

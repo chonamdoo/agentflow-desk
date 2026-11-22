@@ -9,7 +9,10 @@
 //!
 //! None of them writes anything, and none is a lifecycle exemption.
 
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use af_host::Host;
 use af_host::collect::ProcessEnd;
@@ -137,45 +140,43 @@ pub fn resolve_host_id() -> Result<String, (String, u8)> {
     let env = af_install::state_root::Env::from_process();
     let sr =
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
-    let path = sr.join("host-id");
-    let _ = std::fs::create_dir_all(&sr);
+    host_id_in(&sr).map_err(|e| (format!("cannot resolve or initialize host-id: {e}"), 1))
+}
 
-    for _ in 0..50 {
-        if let Ok(id) = std::fs::read_to_string(&path) {
-            let trimmed = id.trim();
-            if let Some(canon) = crate::control::canonicalize_uuid(trimmed) {
-                return Ok(canon);
-            }
-        }
-
-        let new_id = crate::start::uuidv7().map_err(|e| (format!("uuid: {e}"), 1))?;
-        let tmp_path = sr.join(format!("host-id.tmp.{}", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-        {
-            Ok(mut file) => {
-                use std::io::Write;
-                if file.write_all(format!("{new_id}\n").as_bytes()).is_ok()
-                    && file.sync_all().is_ok()
-                {
-                    match std::fs::rename(&tmp_path, &path) {
-                        Ok(()) => return Ok(new_id),
-                        Err(_) => {
-                            let _ = std::fs::remove_file(&tmp_path);
-                        }
-                    }
-                } else {
-                    let _ = std::fs::remove_file(&tmp_path);
-                }
-            }
-            Err(_) => {}
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+fn host_id_in(state_root: &Path) -> io::Result<String> {
+    let path = state_root.join("host-id");
+    let read_id = || {
+        let id = fs::read_to_string(&path)?;
+        control::canonicalize_uuid(id.trim())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid host-id"))
+    };
+    match read_id() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        result => return result,
     }
-    Err(("cannot resolve or initialize host-id".to_owned(), 1))
+
+    fs::create_dir_all(state_root)?;
+    let new_id = crate::start::uuidv7()?;
+    let tmp_path = state_root.join(format!(".host-id.{}.{new_id}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    let published = (|| {
+        writeln!(file, "{new_id}")?;
+        file.sync_all()?;
+        fs::hard_link(&tmp_path, &path)
+    })();
+    let _ = fs::remove_file(&tmp_path);
+    match published {
+        Ok(()) => {
+            File::open(state_root)?.sync_all()?;
+            Ok(new_id)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_id(),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
@@ -220,23 +221,22 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
             return Ok((format!("{id}\n"), 0));
         }
         HostCommand::Claim { origin, host } => {
+            if af_core::secret::secret_shaped(origin).is_some() {
+                return Err(("origin is secret-shaped".to_owned(), 2));
+            }
             if !crate::control::valid_origin(origin) {
                 return Err((
                     format!("invalid origin {origin:?}: must match ^[a-z]+:[A-Za-z0-9_-]{{1,64}}$"),
                     2,
                 ));
             }
-            let target_host = match host {
-                Some(h) => {
-                    if af_core::secret::secret_shaped(h).is_some() {
-                        return Err(("host string is secret-shaped".to_string(), 2));
-                    }
-                    h.clone()
+            if let Some(host) = host {
+                if host.is_empty() {
+                    return Err(("host must not be empty".to_owned(), 2));
                 }
-                None => resolve_host_id()?,
-            };
-            if af_core::secret::secret_shaped(&target_host).is_some() {
-                return Err(("host string is secret-shaped".to_string(), 2));
+                if af_core::secret::secret_shaped(host).is_some() {
+                    return Err(("host string is secret-shaped".to_owned(), 2));
+                }
             }
             let cwd =
                 std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
@@ -245,9 +245,9 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
             let layout = af_install::kitjson::Layout::new(&leader, &common);
             match af_install::kitjson::read(&layout) {
                 af_install::kitjson::Installed::Present(rec) => {
-                    if !rec.has_capability("afdesk/1") {
+                    if !rec.has_capability("afdesk/2") {
                         return Err((
-                            "kit_too_old: kit lacks required capability afdesk/1".to_string(),
+                            "kit_too_old: kit lacks required capability afdesk/2".to_string(),
                             78,
                         ));
                     }
@@ -263,6 +263,10 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
                 }
             }
 
+            let target_host = match host {
+                Some(host) => host.clone(),
+                None => resolve_host_id()?,
+            };
             let lock_path = control::control_lock_path(&common);
             let lock = control::TimedLock::acquire(
                 &lock_path,
@@ -302,6 +306,35 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_host_id_creation_publishes_one_id() {
+        let state_root = std::env::temp_dir().join(format!(
+            "af-host-id-{}-{}",
+            std::process::id(),
+            crate::start::uuidv7().unwrap()
+        ));
+        fs::create_dir(&state_root).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let ids = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        host_id_in(&state_root).unwrap()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let persisted = host_id_in(&state_root).unwrap();
+        assert!(ids.iter().all(|id| *id == persisted));
+        fs::remove_file(state_root.join("host-id")).unwrap();
+        fs::remove_dir(state_root).unwrap();
+    }
 
     #[test]
     fn embedded_pricing_parses_strictly() {

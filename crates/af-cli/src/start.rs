@@ -535,6 +535,7 @@ struct Ctx {
     record: KitRecord,
     ctl: Ctl,
     principal: Principal,
+    registration_confirmed: bool,
 }
 
 fn context(opts: &Options) -> R<Ctx> {
@@ -607,6 +608,7 @@ fn context(opts: &Options) -> R<Ctx> {
         record,
         ctl,
         principal,
+        registration_confirmed: false,
     })
 }
 
@@ -2460,6 +2462,10 @@ fn state_root() -> R<PathBuf> {
 
 pub(crate) fn unsafe_dir(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
+    unsafe_dir_metadata(path, &meta)
+}
+
+fn unsafe_dir_metadata(path: &Path, meta: &fs::Metadata) -> Option<String> {
     if meta.file_type().is_symlink() {
         return Some(format!("{} is a symlink", path.display()));
     }
@@ -2475,7 +2481,7 @@ pub(crate) fn unsafe_dir(path: &Path) -> Option<String> {
     None
 }
 
-fn check_state_root(state: &Path, repo_id: &str) -> R<()> {
+fn check_state_root(state: &Path, repo_id: Option<&str>) -> R<()> {
     if let Some(parent) = state.parent()
         && let Ok(meta) = fs::metadata(parent)
     {
@@ -2490,12 +2496,22 @@ fn check_state_root(state: &Path, repo_id: &str) -> R<()> {
             ));
         }
     }
-    for path in [
-        state.to_path_buf(),
-        state.join("worktrees"),
-        state.join("worktrees").join(repo_id),
-    ] {
-        if let Some(why) = unsafe_dir(&path) {
+    let worktrees = state.join("worktrees");
+    for path in [state.to_path_buf(), worktrees.clone()]
+        .into_iter()
+        .chain(repo_id.map(|id| worktrees.join(id)))
+    {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(refuse(
+                    "state_root",
+                    format!("cannot inspect {}: {e}", path.display()),
+                ));
+            }
+        };
+        if let Some(why) = unsafe_dir_metadata(&path, &meta) {
             return Err(refuse(
                 "state_root",
                 format!("unsafe state root: {why} (the central workspace root is never shared)"),
@@ -3339,29 +3355,18 @@ fn reuse_spec_banner(
     ))
 }
 
-fn plan(
-    opts: &Options,
-    ctx: &Ctx,
-    preallocated_run: Option<String>,
-    scope_root: Option<String>,
-) -> R<Plan> {
+fn plan_inputs(opts: &Options, ctx: &Ctx, decls: &Decls, route: Option<&Value>) -> R<Composition> {
     // Composition and declarations.
-    let decls = declarations(ctx).map_err(decl_refusal)?;
     // Proposal work-type-router §3.1·§3.4: the agent's route is checked
     // before the composition resolves (the routing table, V19 (a)), then
     // bound to it (choice = --composition, the team pin wins, supersedes an
     // aborted run). It changes only `selected_by` and adds `route.recorded`.
-    let route = match (&opts.route, &opts.flow, &opts.reason) {
-        (Some(path), _, _) => Some(read_route(ctx, path)?),
-        (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
-        _ => None,
-    };
-    if let Some(route) = &route
+    if let Some(route) = route
         && opts.composition.is_none()
     {
         return Err(route_refusal(crate::routing::without_composition(route)));
     }
-    let mut comp = composition(opts, &decls)?;
+    let mut comp = composition(opts, decls)?;
     // Design §6 `start` (a composition mismatch is rc 2), proposal
     // work-type-router §1: the team pin wins over an explicit --composition,
     // an opt-in graph included. With --route, `routing::bind` makes the same
@@ -3403,7 +3408,7 @@ fn plan(
             ),
         ));
     }
-    if let Some(route) = &route {
+    if let Some(route) = route {
         let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
         let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
         crate::routing::bind(
@@ -3422,6 +3427,26 @@ fn plan(
             .map_err(route_refusal)?;
         comp.selected_by = "agent";
     }
+    Ok(comp)
+}
+
+fn start_route(opts: &Options, ctx: &Ctx) -> R<Option<Value>> {
+    match (&opts.route, &opts.flow, &opts.reason) {
+        (Some(path), _, _) => read_route(ctx, path).map(Some),
+        (None, Some(flow), Some(reason)) => flow_route(flow, reason).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn plan(
+    opts: &Options,
+    ctx: &Ctx,
+    preallocated_run: Option<String>,
+    scope_root: Option<String>,
+) -> R<Plan> {
+    let decls = declarations(ctx).map_err(decl_refusal)?;
+    let route = start_route(opts, ctx)?;
+    let comp = plan_inputs(opts, ctx, &decls, route.as_ref())?;
     if let Some(min) = decls
         .team
         .as_ref()
@@ -3840,7 +3865,7 @@ fn plan(
         message: format!("the repository id: {e} (it is created once and never replaced)"),
         extra: Map::new(),
     })?;
-    check_state_root(&state, &repo_id)?;
+    check_state_root(&state, Some(&repo_id))?;
     // Gradle init scripts are code run inside verify: pinned here, once
     // (§32.x feat/1a-gradle-home-provision).
     let mut writable_roots: Vec<PathBuf> = vec![
@@ -4602,14 +4627,8 @@ fn seam_fault(point: &str) -> R<()> {
 /// Step 0 (CONTRACTS.md §3.4): validate ALL text, request, route, model, spec, and policy
 /// arguments BEFORE sweep and BEFORE touching `control.jsonl` (#83 #10, #85 #3, Design Change #62).
 fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
-    if let Err((msg, code)) = crate::registry::check_state_root_pin(&ctx.common, "start", &[]) {
-        return Err(Refusal {
-            rc: code,
-            code: "state_root_mismatch",
-            message: msg,
-            extra: Map::new(),
-        });
-    }
+    crate::registry::check_state_root_pin(&ctx.common, "start", &[])
+        .map_err(registration_refusal)?;
     if let Some(req_id) = opts.request_id.take() {
         let Some(canon) = crate::control::canonicalize_uuid(&req_id) else {
             return Err(refuse(
@@ -4643,9 +4662,9 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
     // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
     // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
     // before seal_all secret check in `tests/test_auto_assemble.py`).
+    let legacy = opts.request_id.is_none() && opts.origin.is_none();
     let text_fields = [
         ("--title", opts.title.as_deref()),
-        ("--reason", opts.reason.as_deref()),
         ("--origin", opts.origin.as_deref()),
         ("--flow", opts.flow.as_deref()),
         ("--composition", opts.composition.as_deref()),
@@ -4664,110 +4683,87 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             ));
         }
     }
-    for model in &opts.models {
-        if af_core::secret::secret_shaped(model).is_some() {
-            return Err(refuse(
-                "secret_shaped",
-                "--model is secret-shaped — nothing was recorded",
-            ));
-        }
-    }
-    let route = if let Some(path) = &opts.route {
-        let route = read_route(ctx, path)?;
-        if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
-            && af_core::secret::secret_shaped(reason_str).is_some()
-        {
-            return Err(refuse(
-                "secret_shaped",
-                "route.recorded.payload.reason is secret-shaped — nothing was recorded",
-            ));
-        }
-        Some(route)
+    let delayed_secret = if opts
+        .reason
+        .as_deref()
+        .is_some_and(|reason| af_core::secret::secret_shaped(reason).is_some())
+    {
+        Some("--reason")
+    } else if opts
+        .models
+        .iter()
+        .any(|model| af_core::secret::secret_shaped(model).is_some())
+    {
+        Some("--model")
     } else {
         None
     };
-    if let Some(flow) = &opts.flow
-        && crate::routing::split(flow).is_none()
+    let refuse_secret = |field| {
+        refuse(
+            "secret_shaped",
+            format!("{field} is secret-shaped — nothing was recorded"),
+        )
+    };
+    if let Some(field) = delayed_secret
+        && !legacy
     {
-        return Err(refuse(
-            "route_invalid",
-            format!("--flow {flow:?}: flow must be <id>@<version>"),
-        ));
+        return Err(refuse_secret(field));
     }
-    if opts.request_id.is_some() || opts.origin.is_some() {
-        validate_request_plan(opts, ctx, route)?;
+    let redact_on_error = |error| delayed_secret.map_or(error, refuse_secret);
+    let decls = declarations(ctx)
+        .map_err(decl_refusal)
+        .map_err(redact_on_error)?;
+    let route = start_route(opts, ctx).map_err(redact_on_error)?;
+    let secret_field = delayed_secret.or_else(|| {
+        route
+            .as_ref()
+            .and_then(|r| r.get("reason"))
+            .and_then(Value::as_str)
+            .filter(|reason| af_core::secret::secret_shaped(reason).is_some())
+            .map(|_| "route.recorded.payload.reason")
+    });
+    if let Some(field) = secret_field {
+        if legacy
+            && let Err(conflict) = plan_inputs(opts, ctx, &decls, route.as_ref())
+            && conflict.code == "route_conflicts_team_pin"
+        {
+            return Err(conflict);
+        }
+        return Err(refuse_secret(field));
     }
+    plan_inputs(opts, ctx, &decls, route.as_ref())?;
+    providers(opts)?;
     validate_spec_text(opts, ctx)?;
-    if let Err(e) = crate::registry::auto_register(&ctx.common) {
-        eprintln!("af: warning: cannot record project registration in global control ledger: {e}");
-    }
     Ok(())
 }
 
-fn validate_request_plan(opts: &Options, ctx: &Ctx, route: Option<Value>) -> R<()> {
-    let decls = declarations(ctx).map_err(decl_refusal)?;
-    let route = match (route, &opts.flow, &opts.reason) {
-        (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
-        (route, _, _) => route,
+fn registration_refusal((message, rc): (String, u8)) -> Refusal {
+    let code = if message.starts_with("project_moved:") {
+        "project_moved"
+    } else if message.starts_with("project_registration_changed:") {
+        "project_registration_changed"
+    } else if rc == 78 {
+        "state_root_mismatch"
+    } else {
+        "io"
     };
-    if let Some(route) = &route
-        && opts.composition.is_none()
-    {
-        return Err(route_refusal(crate::routing::without_composition(route)));
+    Refusal {
+        rc,
+        code,
+        message,
+        extra: Map::new(),
     }
-    let comp = composition(opts, &decls)?;
-    if route.is_none()
-        && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
-    {
-        let resolved = format!("{}@{}", comp.id, comp.version);
-        let pinned = crate::routing::pin_label(pin);
-        if pinned != resolved {
-            let hint = if pin.get("id").is_some() {
-                format!(" (start without --composition, or with --composition {pinned})")
-            } else {
-                " (af start does not run a path-pinned team graph yet: change or remove `composition` in                      .agent-flow/team.yaml to start a kit graph)"
-                    .to_owned()
-            };
-            let mut r = refuse(
-                "composition_conflicts_team_pin",
-                format!(
-                    "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins;                          --composition asked for {resolved}{hint} — nothing was written"
-                ),
-            );
-            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-            r.extra
-                .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
-            return Err(r);
-        }
+}
+
+fn verify_registration(ctx: &Ctx) -> R<()> {
+    crate::registry::verify_start_registration(&ctx.common, ctx.registration_confirmed)
+        .map_err(registration_refusal)
+}
+
+fn check_hold(ctl: &crate::control::ControlState) -> R<()> {
+    if ctl.hold.is_some() {
+        return Err(refuse("on_hold", "the repository is on hold"));
     }
-    if opt_in(&comp.id, comp.version) && !opts.managed {
-        return Err(refuse(
-            "managed_required",
-            format!(
-                "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
-                comp.id, comp.version
-            ),
-        ));
-    }
-    if let Some(route) = &route {
-        let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
-        let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-        crate::routing::bind(
-            route,
-            opts.composition.as_deref(),
-            &format!("{}@{}", comp.id, comp.version),
-            team_pin,
-            &ids,
-        )
-        .map_err(|r| {
-            let mut refusal = route_refusal(r);
-            pin_guidance(&mut refusal, opts);
-            refusal
-        })?;
-        crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
-            .map_err(route_refusal)?;
-    }
-    let _ = providers(opts)?;
     Ok(())
 }
 
@@ -4854,6 +4850,10 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
     };
 
     if opts.request_id.is_none() && opts.origin.is_none() {
+        let ctl_state = crate::control::read(&ctx.common)
+            .map_err(|e| fail("io", format!("{e}")))?
+            .unwrap_or_default();
+        check_hold(&ctl_state)?;
         return Ok(PreparedRequest::Proceed {
             run_id: None,
             scope_root: template_scope_root,
@@ -4881,11 +4881,13 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
         crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
     })?;
 
+    verify_registration(ctx)?;
     let ctl_state = crate::control::read(&ctx.common)
         .map_err(|e| fail("io", format!("{e}")))?
         .unwrap_or_default();
 
     // Step 2: tombstone check.
+    check_hold(&ctl_state)?;
     if let Some(req_id) = &opts.request_id
         && ctl_state.cancellation(req_id).is_some()
     {
@@ -5287,7 +5289,7 @@ fn write_journaled(
         ] {
             make_dir(&d, j, common).map_err(|e| io_fail("state root", e))?;
         }
-        check_state_root(&plan.state, &plan.repo_id)?;
+        check_state_root(&plan.state, Some(&plan.repo_id))?;
         if fs::symlink_metadata(&plan.ws_path).is_ok() {
             return Err(fail(
                 "io",
@@ -5475,6 +5477,7 @@ fn write_journaled(
         },
         crate::control::LockError::Io(ioe) => io_fail("control.lock", ioe),
     })?;
+    verify_registration(ctx)?;
     let ctl_state = crate::control::read(common)
         .map_err(|e| fail("io", format!("{e}")))?
         .unwrap_or_default();
@@ -5486,6 +5489,7 @@ fn write_journaled(
             format!("start request {req_id} was cancelled before genesis"),
         ));
     }
+    check_hold(&ctl_state)?;
     match crate::control::run_ledger_state(common, &plan.run) {
         crate::control::LedgerState::Valid(_, _) => {
             return Ok(WriteOutcome::AlreadyCommitted(plan.run.clone()));
@@ -5501,6 +5505,9 @@ fn write_journaled(
             "conflict_state",
             format!("origin {origin} already has a non-terminal run"),
         ));
+    }
+    if crate::seams::fault_fail("start.at_capacity") {
+        return Err(refuse("at_capacity", "the repository is at capacity"));
     }
     seam_fault("start.final_checked")?;
     crate::scope::pin_run_scope(common, &plan.run, run_lock)
@@ -5555,24 +5562,24 @@ pub(crate) fn tombstone_refused_request(
     let ctl = crate::control::read(common)
         .map_err(|e| fail("io", format!("{e}")))?
         .unwrap_or_default();
-    if let Some(r) = ctl.requests_by_id.get(req_id) {
-        if !ctl.cancelled_by_id.contains_key(req_id) {
-            match crate::control::run_ledger_state(common, &r.run) {
-                crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
-                crate::control::LedgerState::Valid(_, _) => {}
-                crate::control::LedgerState::Absent => {
-                    crate::control::append_under_lock(
-                        common,
-                        &ctl_lock,
-                        "start.cancelled",
-                        json!({
-                            "request_id": req_id,
-                            "cause": format!("refused:{code}"),
-                            "by": principal_kind,
-                        }),
-                    )
-                    .map_err(|e| fail("io", format!("append start.cancelled: {e}")))?;
-                }
+    if let Some(r) = ctl.requests_by_id.get(req_id)
+        && !ctl.cancelled_by_id.contains_key(req_id)
+    {
+        match crate::control::run_ledger_state(common, &r.run) {
+            crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
+            crate::control::LedgerState::Valid(_, _) => {}
+            crate::control::LedgerState::Absent => {
+                crate::control::append_under_lock(
+                    common,
+                    &ctl_lock,
+                    "start.cancelled",
+                    json!({
+                        "request_id": req_id,
+                        "cause": format!("refused:{code}"),
+                        "by": principal_kind,
+                    }),
+                )
+                .map_err(|e| fail("io", format!("append start.cancelled: {e}")))?;
             }
         }
     }
@@ -5580,12 +5587,8 @@ pub(crate) fn tombstone_refused_request(
 }
 
 pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
-    let has_k7_flag = args.iter().any(|a| {
-        a == "--request-id"
-            || a.starts_with("--request-id=")
-            || a == "--origin"
-            || a.starts_with("--origin=")
-    });
+    let has_k7_flag =
+        crate::has_cli_flag(args, "--request-id") || crate::has_cli_flag(args, "--origin");
     let mut opts = parse(args).map_err(|e| {
         if has_k7_flag {
             (format!("invalid_args: {e}\n{USAGE}"), 2)
@@ -5607,10 +5610,10 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             continue;
         }
         start_args.push(arg.clone());
-        if crate::flag_takes_val(arg) {
-            if let Some(val) = it.next() {
-                start_args.push(val.clone());
-            }
+        if crate::flag_takes_val(arg)
+            && let Some(val) = it.next()
+        {
+            start_args.push(val.clone());
         }
     }
     let start_args_len: usize = start_args.iter().map(|s| s.len() + 1).sum();
@@ -5620,14 +5623,24 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     opts.start_args = start_args;
     let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
     let outcome = (|| -> R<(String, u8)> {
-        let ctx = context(&opts)?;
+        let mut ctx = context(&opts)?;
         // Step 0: validate ALL args (and canonicalize request_id) before sweep and control.jsonl.
         validate_step0(&mut opts, &ctx)?;
         // Capture caller scope ONCE before joining our own `start-<request_id>` (#113 #5, #114 #7, #125 B2).
         let state = state_root()?;
-        if let Some(why) = unsafe_dir(&state) {
-            return Err(refuse("state_root", why));
-        }
+        let repo_id = match af_install::repoid::read(&ctx.common) {
+            Ok(id) => Some(id),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                None
+            }
+            Err(e) => return Err(fail("repo_id", format!("the repository id: {e}"))),
+        };
+        check_state_root(&state, repo_id.as_deref())?;
         let caller_in_scope = crate::control::self_in_scope_checked(None, Some(&state), None)
             .map_err(|e| Refusal {
                 rc: 78,
@@ -5635,6 +5648,8 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 message: format!("scope check failed: {e}"),
                 extra: Map::new(),
             })?;
+        ctx.registration_confirmed =
+            crate::registry::auto_register(&ctx.common).map_err(registration_refusal)?;
         // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
         crate::reconcile::sweep_repo_until_with_request(
             &ctx.leader,
@@ -5827,7 +5842,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
         // Step 6: acquire worktree-create.lock (60s + .owner + >60s holder kill per §6.5(c)),
         // re-check tombstone/genesis, roll back any dead starter's journal, then write.
         let create_lock = acquire_create_lock()?;
-        if let Some(ref req_id) = opts.request_id {
+        {
             // S5 (#125 B1): hold `control.lock` under `worktree-create.lock` across tombstone check
             // and any Step-6 `rollback_request()` so cancellation cannot interleave!
             let s6_ctl_lock = crate::control::TimedLock::acquire(
@@ -5845,10 +5860,14 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 },
                 crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
             })?;
+            verify_registration(&ctx)?;
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
                 .unwrap_or_default();
-            if ctl_state.cancellation(req_id).is_some() {
+            check_hold(&ctl_state)?;
+            if let Some(req_id) = &opts.request_id
+                && ctl_state.cancellation(req_id).is_some()
+            {
                 drop(s6_ctl_lock);
                 drop(create_lock);
                 return Err(refuse(
@@ -5856,7 +5875,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                     format!("start request {req_id} was cancelled"),
                 ));
             }
-            if let Some(ref rid) = pre_run {
+            if let (Some(req_id), Some(rid)) = (&opts.request_id, &pre_run) {
                 match crate::control::run_ledger_state(&ctx.common, rid) {
                     crate::control::LedgerState::Valid(_, _) => {
                         drop(s6_ctl_lock);
@@ -6001,6 +6020,10 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                         | "conflict_state"
                         | "busy"
                         | "on_hold"
+                        | "at_capacity"
+                        | "state_root_mismatch"
+                        | "project_moved"
+                        | "project_registration_changed"
                         | "no_scope"
                         | "invalid_request_id"
                         | "invalid_origin"

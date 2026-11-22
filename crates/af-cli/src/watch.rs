@@ -10,8 +10,8 @@
 //! JSON Lines on stdout, flushed per line, bounded by `--max-events` and
 //! `--timeout`; the run's end ends the watch (rc 0).
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -188,141 +188,94 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
     let sr =
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
-    let mut emitted: u64 = 0;
-    let mut seen_records: std::collections::BTreeMap<(String, String), u64> =
-        std::collections::BTreeMap::new();
-    let mut known_projects: std::collections::BTreeMap<String, PathBuf> =
-        std::collections::BTreeMap::new();
-    let mut global_ctl_last_seq: u64 = 0;
-
-    let global_ctl_path = sr.join(crate::registry::GLOBAL_CONTROL_LEDGER);
-    if let Ok(bytes) = std::fs::read(&global_ctl_path) {
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            for line in text.split('\n') {
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(val) = serde_json::from_str::<Value>(line) {
-                    let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
-                    if seq > global_ctl_last_seq {
-                        global_ctl_last_seq = seq;
-                    }
-                    if let Some(t) = val.get("type").and_then(Value::as_str) {
-                        if t == "project.added" {
-                            if let Some(id) = val["payload"]["id"].as_str() {
-                                if let Some(p) = val["payload"]["path"].as_str() {
-                                    known_projects.insert(id.to_string(), PathBuf::from(p));
-                                }
-                            }
-                        } else if t == "project.removed" {
-                            if let Some(id) = val["payload"]["id"].as_str() {
-                                known_projects.remove(id);
-                            }
-                        }
-                    }
-                }
-            }
+    let mut emitted = 0;
+    let mut emit_counted = |event: &Value| -> Result<(), Fail> {
+        emit(event)?;
+        emitted += 1;
+        if emitted >= opts.max_events {
+            return Err(("status --watch: max events reached".to_owned(), 1));
         }
-    }
+        Ok(())
+    };
+    let mut seen_records = BTreeMap::new();
+    let mut global_seq =
+        crate::registry::read_global_control_validated(&sr)?.map_or(0, |ledger| ledger.last_seq);
 
     loop {
-        if let Ok(bytes) = std::fs::read(&global_ctl_path) {
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                for line in text.split('\n') {
-                    if line.is_empty() {
+        let ledger = crate::registry::read_global_control_validated(&sr)?;
+        if ledger.as_ref().map_or(0, |ledger| ledger.last_seq) < global_seq {
+            return Err((
+                "status --watch: global control ledger was truncated".to_owned(),
+                1,
+            ));
+        }
+        if let Some(ledger) = ledger {
+            for change in ledger
+                .changes
+                .iter()
+                .filter(|change| change.seq > global_seq)
+            {
+                emit_counted(&json!({
+                    "project": change.project.id,
+                    "event": change.event,
+                    "path": change.project.path,
+                }))?;
+            }
+            global_seq = ledger.last_seq;
+
+            for (project_id, project) in ledger.projects {
+                let Some(common) = project.registered_common(&sr)? else {
+                    continue;
+                };
+                let run_ids = runsel::directory_ids(&common)
+                    .map_err(|e| (format!("status --watch project {project_id}: {e}"), 2))?;
+                for run_id in run_ids {
+                    let damaged = |why: String| {
+                        (
+                            format!("status --watch project {project_id} run {run_id}: {why}"),
+                            2,
+                        )
+                    };
+                    let dir = match RunDir::open(&common, &run_id) {
+                        Ok(dir) => dir,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(damaged(e.to_string())),
+                    };
+                    let stamp = dir.ledger_stamp().map_err(|e| damaged(e.to_string()))?;
+                    let key = (project_id.clone(), run_id.clone());
+                    if stamp.is_none() {
+                        if seen_records.contains_key(&key) {
+                            return Err(damaged("ledger is missing".to_owned()));
+                        }
                         continue;
                     }
-                    if let Ok(val) = serde_json::from_str::<Value>(line) {
-                        let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
-                        if seq > global_ctl_last_seq {
-                            global_ctl_last_seq = seq;
-                            if let Some(t) = val.get("type").and_then(Value::as_str) {
-                                if t == "project.added" {
-                                    if let Some(id) = val["payload"]["id"].as_str() {
-                                        let p = val["payload"]["path"].as_str().unwrap_or("");
-                                        known_projects.insert(id.to_string(), PathBuf::from(p));
-                                        let evt = json!({
-                                            "project": id,
-                                            "event": "project.added",
-                                            "path": p,
-                                        });
-                                        emit(&evt)?;
-                                        emitted += 1;
-                                        if emitted >= opts.max_events {
-                                            return Err((
-                                                format!("status --watch: max events reached"),
-                                                1,
-                                            ));
-                                        }
-                                    }
-                                } else if t == "project.removed" {
-                                    if let Some(id) = val["payload"]["id"].as_str() {
-                                        let p = val["payload"]["path"].as_str().unwrap_or("");
-                                        known_projects.remove(id);
-                                        let evt = json!({
-                                            "project": id,
-                                            "event": "project.removed",
-                                            "path": p,
-                                        });
-                                        emit(&evt)?;
-                                        emitted += 1;
-                                        if emitted >= opts.max_events {
-                                            return Err((
-                                                format!("status --watch: max events reached"),
-                                                1,
-                                            ));
-                                        }
-                                    }
-                                }
+                    let bytes = dir
+                        .read_ledger_quiet()
+                        .map_err(|e| damaged(e.to_string()))?;
+                    let read = af_core::read(&bytes, &run_id);
+                    if let Some(error) = read.error {
+                        if dir.ledger_stamp().map_err(|e| damaged(e.to_string()))? != stamp {
+                            continue;
+                        }
+                        return Err(damaged(format!("ledger does not read ({error:?})")));
+                    }
+                    let last_seq = seen_records.get(&key).copied().unwrap_or(opts.after_seq);
+                    let records = read.ledger.records;
+                    let tail_seq = records.last().map_or(0, |record| record.seq);
+                    if tail_seq <= last_seq {
+                        continue;
+                    }
+                    if opts.events {
+                        for mut event in events::derive(&run_id, &records) {
+                            if event["attributes"]["agent_flow.seq"].as_u64().unwrap_or(0)
+                                > last_seq
+                            {
+                                event["project"] = json!(project_id);
+                                emit_counted(&event)?;
                             }
                         }
                     }
-                }
-            }
-        }
-
-        for (proj_id, proj_path) in &known_projects {
-            if let Ok(common) = af_git::common_dir(proj_path) {
-                let runs_dir = common.join("agent-flow").join("runs");
-                if let Ok(entries) = std::fs::read_dir(&runs_dir) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if runsel::is_uuidv7(&name)
-                            && let Ok(dir) = RunDir::open(&common, &name)
-                            && let Ok(bytes) = dir.read_ledger()
-                        {
-                            let read = af_core::read(&bytes, &name);
-                            let key = (proj_id.clone(), name.clone());
-                            let last_seq =
-                                seen_records.get(&key).copied().unwrap_or(opts.after_seq);
-                            let records = read.ledger.records;
-                            let tail_seq = records.last().map_or(0, |r| r.seq);
-                            if tail_seq > last_seq {
-                                if opts.events {
-                                    for mut event in events::derive(&name, &records) {
-                                        let seq = event["attributes"]["agent_flow.seq"]
-                                            .as_u64()
-                                            .unwrap_or(0);
-                                        if seq <= last_seq {
-                                            continue;
-                                        }
-                                        if let Some(obj) = event.as_object_mut() {
-                                            obj.insert("project".to_string(), json!(proj_id));
-                                        }
-                                        emit(&event)?;
-                                        emitted += 1;
-                                        if emitted >= opts.max_events {
-                                            return Err((
-                                                format!("status --watch: max events reached"),
-                                                1,
-                                            ));
-                                        }
-                                    }
-                                }
-                                seen_records.insert(key, tail_seq);
-                            }
-                        }
-                    }
+                    seen_records.insert(key, tail_seq);
                 }
             }
         }

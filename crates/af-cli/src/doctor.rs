@@ -981,16 +981,29 @@ fn source_checks(layout: &Layout, record: &KitRecord, refresh: bool, out: &mut V
     }
 }
 
+fn pending_run_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
+    let mut entries = crate::board::pending_run_cleanups_ro(leader, common);
+    if !entries
+        .iter()
+        .any(|entry| entry["pending"][0].as_str() == Some("runs_dir"))
+    {
+        entries.extend(crate::scope::pending_cleanup_entries(leader, common));
+    }
+    entries
+}
+
 pub fn doctor_all() -> Outcome {
     let env = af_install::state_root::Env::unpinned_from_process();
     let (sr, source) = af_install::state_root::state_root_and_source(&env)
         .map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = crate::registry::active_projects(&sr)?;
+    let machine = crate::control::self_info_json();
+    let machine_digest = machine["sha256"].as_str().filter(|s| !s.is_empty());
 
     let mut projects_json = Vec::new();
     for proj in projects.values() {
-        let (pending, pinned_str, mismatch) = match af_git::common_dir(&proj.path) {
-            Ok(common) => {
+        let (pending, pinned_str, mismatch, kit) = match proj.registered_common(&sr) {
+            Ok(Some(common)) => {
                 let leader =
                     af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
                 let mut p_entries = Vec::new();
@@ -1002,8 +1015,7 @@ pub fn doctor_all() -> Outcome {
                         p_entries.push(json!({"pending": ["control_ledger"], "error": msg}));
                     }
                 }
-                p_entries.extend(crate::board::pending_run_cleanups_ro(&leader, &common));
-                p_entries.extend(crate::scope::pending_cleanup_entries(&leader, &common));
+                p_entries.extend(pending_run_cleanup_entries(&leader, &common));
 
                 let pj = crate::registry::read_project_json(&common).ok().flatten();
                 let pin_info = if let Some(ref p) = pj {
@@ -1017,21 +1029,25 @@ pub fn doctor_all() -> Outcome {
                 } else {
                     (None, false)
                 };
-                (p_entries, pin_info.0, pin_info.1)
+                let kit = crate::registry::kit_summary(&common, &leader, machine_digest);
+                (p_entries, pin_info.0, pin_info.1, kit)
             }
-            Err(e) => (
+            Ok(None) => continue,
+            Err((error, _)) => (
                 vec![json!({
                     "pending": ["git_common_dir"],
-                    "error": format!("cannot read git common dir: {e}"),
+                    "error": error,
                 })],
                 None,
                 false,
+                Value::Null,
             ),
         };
         projects_json.push(json!({
             "id": proj.id,
             "path": proj.path.display().to_string(),
             "pending_cleanup": pending,
+            "kit": kit,
             "state_root": {
                 "resolved": sr.display().to_string(),
                 "source": source,
@@ -1177,10 +1193,7 @@ fn attach_scope_fields(
         ),
     > = BTreeMap::new();
     let mut other_entries = Vec::new();
-    for entry in crate::board::pending_run_cleanups_ro(leader, common)
-        .into_iter()
-        .chain(crate::scope::pending_cleanup_entries(leader, common))
-    {
+    for entry in pending_run_cleanup_entries(leader, common) {
         if let Some(rid) = entry["run"].as_str() {
             let (p_set, r_set) = by_run.entry(rid.to_owned()).or_default();
             if let Some(arr) = entry["pending"].as_array() {

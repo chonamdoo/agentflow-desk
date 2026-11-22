@@ -173,14 +173,17 @@ fn login_shell_path_env() -> Option<String> {
     if let Ok(val) = std::env::var("AF_TEST_LOGIN_SHELL_PATH") {
         return Some(val);
     }
+    let shell = af_sandbox::current_user_login_shell()?;
+    login_shell_path(Command::new(shell))
+}
+
+fn login_shell_path(mut cmd: Command) -> Option<String> {
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    let shell = af_sandbox::current_user_login_shell()?;
-    let mut cmd = Command::new(shell);
-    cmd.args(["-lc", "printf %s \"$PATH\""])
+    cmd.args(["-lc", "printf '\\000af.path_env.v1\\000%s\\000' \"$PATH\""])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -188,14 +191,12 @@ fn login_shell_path_env() -> Option<String> {
     cmd.process_group(0);
     let mut child = cmd.spawn().ok()?;
     let pid = child.id();
-    let mut out_pipe = child.stdout.take();
+    let out_pipe = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe {
-            let _ = p.take(64 * 1024).read_to_end(&mut buf);
-        }
-        let _ = tx.send(buf);
+        let read = out_pipe.take(64 * 1024 + 1).read_to_end(&mut buf);
+        let _ = tx.send(read.ok().filter(|&size| size <= 64 * 1024).map(|_| buf));
     });
     let dl = Instant::now() + Duration::from_secs(5);
     let ok = loop {
@@ -221,14 +222,18 @@ fn login_shell_path_env() -> Option<String> {
     if !ok {
         return None;
     }
-    let stdout = rx.recv_timeout(Duration::from_millis(500)).ok()?;
-    let text = String::from_utf8(stdout).ok()?;
-    let trimmed = text.trim();
-    if !trimmed.is_empty() {
-        Some(trimmed.to_string())
-    } else {
-        None
+    let stdout = rx.recv_timeout(Duration::from_millis(500)).ok()??;
+    let mut fields = stdout.split(|&byte| byte == 0);
+    fields.next()?;
+    if fields.next()? != b"af.path_env.v1" {
+        return None;
     }
+    let path = fields.next()?;
+    fields.next()?;
+    if fields.next().is_some() || path.is_empty() {
+        return None;
+    }
+    String::from_utf8(path.to_vec()).ok()
 }
 
 fn find_in_login_shell(name: &str) -> Option<PathBuf> {
@@ -582,6 +587,16 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub(crate) fn machine_digest(state_root: &Path) -> Option<String> {
+    let bytes =
+        control::read_regular_file_limited(&state_root.join(TOOLS_LOCK_FILE), MAX_TOOLS_LOCK_BYTES)
+            .ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    let digest = doc["af"]["sha256"].as_str()?;
+    (doc["schema"].as_u64() == Some(TOOLS_LOCK_SCHEMA) && is_hex64(digest))
+        .then(|| digest.to_owned())
+}
+
 /// TOCTOU-free provider resolution from `<state_root>/tools.lock.json` for K3's gated
 /// `scope::run_work` (CONTRACTS.md §14, `#158 B11`).
 ///
@@ -736,6 +751,24 @@ pub fn resolve_work_provider_fd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_shell_path_ignores_output_outside_the_frame() {
+        let mut shell = Command::new("/bin/sh");
+        shell.args([
+            "-c",
+            "printf 'startup noise'; PATH=' /first:/second ' /bin/sh -c \"$2\"; printf 'exit noise'",
+            "sh",
+        ]);
+        assert_eq!(login_shell_path(shell).as_deref(), Some(" /first:/second "));
+    }
+
+    #[test]
+    fn login_shell_path_rejects_oversized_stdout() {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "/bin/sh \"$@\"; printf '%65537s' x", "sh"]);
+        assert_eq!(login_shell_path(shell), None);
+    }
 
     #[test]
     fn parse_tools_resolve_flags() {

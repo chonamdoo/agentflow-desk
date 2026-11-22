@@ -4778,7 +4778,7 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
 }
 
 /// Public CLI handler for `af reconcile (--run <id> | --all) [--end-workers] [--timeout <s=30>] [--rearm]`.
-pub fn run_cmd(args: &[String]) -> Outcome {
+pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
     let opts = parse_args(args)?;
     let dl = saturating_deadline_secs(opts.timeout_secs.unwrap_or(DEFAULT_RECONCILE_TIMEOUT_SECS));
 
@@ -4791,8 +4791,9 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         return run_internal_rearm_timer(rid, opts.internal_guard_spawner, opts.already_detached);
     }
 
-    if opts.all {
-        if let Ok(w) = lifecycle::here() {
+    if global_all && opts.all {
+        let current = lifecycle::here().ok();
+        if let Some(w) = &current {
             caller_is_in_scope_fail_closed(&w.common, None)?;
         } else {
             caller_is_in_scope_fail_closed_without_repo()?;
@@ -4805,12 +4806,21 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         let sr = af_install::state_root::state_root(&env)
             .map_err(|e| (format!("state root: {e}"), 78))?;
         let projects = crate::registry::active_projects(&sr)?;
+        let mut seen = BTreeSet::new();
 
         for proj in projects.values() {
-            match af_git::common_dir(&proj.path) {
-                Ok(common) => {
-                    let leader =
-                        af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+            match proj.registered_common(&sr) {
+                Ok(Some(common)) => {
+                    let Some(leader) = af_install::target::leader_of(&common) else {
+                        all_pending.push(json!({
+                            "project": proj.id,
+                            "error": "unsupported repository layout",
+                        }));
+                        continue;
+                    };
+                    if !seen.insert(common.clone()) {
+                        continue;
+                    }
                     reconcile_repo_internal(
                         &leader,
                         &common,
@@ -4821,26 +4831,35 @@ pub fn run_cmd(args: &[String]) -> Outcome {
                         &mut unconverged_runs,
                     );
                 }
-                Err(e) => {
+                Ok(None) => {}
+                Err((error, _)) => {
                     all_pending.push(json!({
                         "project": proj.id,
-                        "error": format!("cannot read git common dir: {e}"),
+                        "error": error,
                     }));
                 }
             }
         }
-        if projects.is_empty()
-            && let Ok(w) = lifecycle::here()
+        if let Some(w) = current
+            && seen.insert(w.common.clone())
         {
-            reconcile_repo_internal(
-                &w.leader,
-                &w.common,
-                &opts,
-                dl,
-                &mut all_done,
-                &mut all_pending,
-                &mut unconverged_runs,
-            );
+            match crate::registry::check_state_root_pin(&w.common, "reconcile", &[]) {
+                Ok(pinned) => {
+                    if let Some(pinned) = pinned {
+                        af_install::state_root::pin_process_state_root(pinned);
+                    }
+                    reconcile_repo_internal(
+                        &w.leader,
+                        &w.common,
+                        &opts,
+                        dl,
+                        &mut all_done,
+                        &mut all_pending,
+                        &mut unconverged_runs,
+                    );
+                }
+                Err((error, _)) => all_pending.push(json!({"error": error})),
+            }
         }
 
         let converged = all_pending.is_empty();
