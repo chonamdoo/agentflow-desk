@@ -1139,19 +1139,37 @@ def test_plain_start_respects_hold(tmp_path: Path) -> None:
 
         control = ctx.common / "agent-flow" / "control.jsonl"
         control_before = control.read_bytes()
+        malformed = base / "malformed-route.json"
+        malformed.write_text("{", encoding="utf-8")
+        unsupported = base / "unsupported-route.json"
+        unsupported.write_text(json.dumps({
+            "schema": 1, "choice": "not-a-flow@1", "considered": [],
+            "reason": "invalid route", "supersedes": None,
+        }), encoding="utf-8")
+        fifo = base / "route.fifo"
+        os.mkfifo(fifo)
+        synthetic_secret = "ghp_" + uuid.uuid4().hex + uuid.uuid4().hex[:4]
         for opts in ([], ["--request-id", _uuid()]):
             for invalid_args, refusal in (
                 (["--composition", harness.DEFAULT_COMPOSITION, "--model", "invalid"], "unknown_model"),
                 (["--flow", "not-a-flow@1", "--reason", "invalid route"], "route_not_in_table"),
+                (["--composition", harness.DEFAULT_COMPOSITION, "--route", str(malformed)], "route_invalid"),
+                (["--composition", harness.DEFAULT_COMPOSITION, "--route", str(unsupported)], "route_not_in_table"),
+                (["--composition", harness.DEFAULT_COMPOSITION, "--route", str(fifo)], "route_invalid"),
+                (["--flow", f"{harness.DEFAULT_COMPOSITION}@1", "--reason", synthetic_secret], "secret_shaped"),
+                (["--composition", harness.DEFAULT_COMPOSITION, "--route", synthetic_secret], "secret_shaped"),
+                (["--composition", harness.DEFAULT_COMPOSITION, "--model", f"worker={synthetic_secret}"], "secret_shaped"),
             ):
                 invalid = harness.run_af_env(
                     ["start", "--spec", str(spec_path), *invalid_args, *opts],
                     cwd=ctx.path, binary=af_bin, home=ctx.home, state_root=ctx.state_root,
                     env=_merged_test_env(HUMAN_ENV), timeout=10.0,
                 )
-                assert invalid.returncode == 2 and json.loads(invalid.stdout)["refused"] == refusal, (
-                    invalid.stdout, invalid.stderr,
-                )
+                assert synthetic_secret not in invalid.stdout + invalid.stderr
+                report = json.loads(invalid.stdout)
+                assert invalid.returncode == 2 and report["refused"] == refusal, report
+                stderr_code = refusal if opts else "start"
+                assert invalid.stderr.endswith(f"af: {stderr_code}: {report['message']}\n")
         assert control.read_bytes() == control_before
 
         plain_res = harness.run_af_env(

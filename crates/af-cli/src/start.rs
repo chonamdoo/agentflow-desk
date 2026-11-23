@@ -211,10 +211,18 @@ fn route_refusal(r: crate::routing::Refused) -> Refusal {
 /// `--route <file>` (proposal work-type-router §3.1·§3.4): the file read once
 /// (at most 64 KiB) and checked against the kit routing table.
 fn read_route(ctx: &Ctx, path: &str) -> R<Value> {
+    use rustix::fs::{Mode, OFlags, open};
+
     const MAX: u64 = 64 * 1024;
     let full = ctx.cwd.join(path);
     let invalid = |why: String| refuse("route_invalid", format!("--route {path}: {why}"));
-    let file = fs::File::open(&full).map_err(|e| invalid(e.to_string()))?;
+    let fd = open(
+        &full,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| invalid(io::Error::from(e).to_string()))?;
+    let file = fs::File::from(fd);
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(invalid("not a regular file".into()));
     }
@@ -226,7 +234,16 @@ fn read_route(ctx: &Ctx, path: &str) -> R<Value> {
         return Err(invalid(format!("larger than {MAX} bytes")));
     }
     let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-    crate::routing::read(&format!("--route {path}"), &bytes, &ids).map_err(route_refusal)
+    crate::routing::read(&format!("--route {path}"), &bytes, &ids).map_err(|r| {
+        if af_core::secret::secret_shaped(&r.message).is_some() {
+            refuse(
+                r.code,
+                format!("--route {path}: secret-shaped detail withheld — nothing was recorded"),
+            )
+        } else {
+            route_refusal(r)
+        }
+    })
 }
 
 /// `--flow <id>@<v> --reason <text>`: the route record `start` builds itself,
@@ -3344,29 +3361,13 @@ fn reuse_spec_banner(
     ))
 }
 
-fn plan(
-    opts: &Options,
-    ctx: &Ctx,
-    preallocated_run: Option<String>,
-    scope_root: Option<String>,
-) -> R<Plan> {
-    // Composition and declarations.
-    let decls = declarations(ctx).map_err(decl_refusal)?;
-    // Proposal work-type-router §3.1·§3.4: the agent's route is checked
-    // before the composition resolves (the routing table, V19 (a)), then
-    // bound to it (choice = --composition, the team pin wins, supersedes an
-    // aborted run). It changes only `selected_by` and adds `route.recorded`.
-    let route = match (&opts.route, &opts.flow, &opts.reason) {
-        (Some(path), _, _) => Some(read_route(ctx, path)?),
-        (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
-        _ => None,
-    };
-    if let Some(route) = &route
+fn start_composition(opts: &Options, decls: &Decls, route: Option<&Value>) -> R<Composition> {
+    if let Some(route) = route
         && opts.composition.is_none()
     {
         return Err(route_refusal(crate::routing::without_composition(route)));
     }
-    let mut comp = composition(opts, &decls)?;
+    let mut comp = composition(opts, decls)?;
     // Design §6 `start` (a composition mismatch is rc 2), proposal
     // work-type-router §1: the team pin wins over an explicit --composition,
     // an opt-in graph included. With --route, `routing::bind` makes the same
@@ -3408,7 +3409,7 @@ fn plan(
             ),
         ));
     }
-    if let Some(route) = &route {
+    if let Some(route) = route {
         let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
         let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
         crate::routing::bind(
@@ -3423,9 +3424,23 @@ fn plan(
             pin_guidance(&mut refusal, opts);
             refusal
         })?;
+        comp.selected_by = "agent";
+    }
+    Ok(comp)
+}
+
+fn plan(
+    opts: &Options,
+    ctx: &Ctx,
+    route: Option<Value>,
+    preallocated_run: Option<String>,
+    scope_root: Option<String>,
+) -> R<Plan> {
+    let decls = declarations(ctx).map_err(decl_refusal)?;
+    let comp = start_composition(opts, &decls, route.as_ref())?;
+    if let Some(route) = &route {
         crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
             .map_err(route_refusal)?;
-        comp.selected_by = "agent";
     }
     if let Some(min) = decls
         .team
@@ -4642,126 +4657,86 @@ fn validate_start_fields(opts: &mut Options) -> R<()> {
             "--title is secret-shaped — nothing was recorded",
         ));
     }
-    if opts.request_id.is_some() || opts.origin.is_some() {
-        let text_fields: [(&str, Option<&str>); 7] = [
-            ("--reason", opts.reason.as_deref()),
-            ("--origin", opts.origin.as_deref()),
-            ("--flow", opts.flow.as_deref()),
-            ("--composition", opts.composition.as_deref()),
-            ("--profile", opts.profile.as_deref()),
-            ("--spec", opts.spec.as_deref()),
-            ("--route", opts.route.as_deref()),
-        ];
-        for (flag, val) in text_fields {
-            if let Some(text) = val
-                && af_core::secret::secret_shaped(text).is_some()
-            {
-                return Err(refuse(
-                    "secret_shaped",
-                    format!("{flag} is secret-shaped — nothing was recorded"),
-                ));
-            }
+    let request_form = opts.request_id.is_some() || opts.origin.is_some();
+    let text_fields = [
+        ("--reason", opts.reason.as_deref().filter(|_| request_form)),
+        ("--origin", opts.origin.as_deref()),
+        ("--flow", opts.flow.as_deref()),
+        ("--composition", opts.composition.as_deref()),
+        ("--profile", opts.profile.as_deref()),
+        ("--spec", opts.spec.as_deref()),
+        ("--route", opts.route.as_deref()),
+    ];
+    for (flag, val) in text_fields {
+        if let Some(text) = val
+            && af_core::secret::secret_shaped(text).is_some()
+        {
+            return Err(refuse(
+                "secret_shaped",
+                format!("{flag} is secret-shaped — nothing was recorded"),
+            ));
         }
-        for model in &opts.models {
-            if af_core::secret::secret_shaped(model).is_some() {
-                return Err(refuse(
-                    "secret_shaped",
-                    "--model is secret-shaped — nothing was recorded",
-                ));
-            }
-        }
+    }
+    if request_form {
+        validate_start_model_text(opts)?;
     }
     Ok(())
 }
 
-fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
+fn validate_start_model_text(opts: &Options) -> R<()> {
+    if opts
+        .models
+        .iter()
+        .any(|model| af_core::secret::secret_shaped(model).is_some())
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "--model is secret-shaped — nothing was recorded",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<Option<Value>> {
     // CONTRACTS.md §3.4: validate before sweep and before touching control.jsonl.
     validate_start_fields(opts)?;
-    // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
-    // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
-    // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
-    // before seal_all secret check in `tests/test_auto_assemble.py`).
-    if opts.request_id.is_none() && opts.origin.is_none() {
-        if let (None, Some(flow), Some(reason)) = (&opts.route, &opts.flow, &opts.reason) {
-            flow_route(flow, reason)?;
-        }
-        if !opts.models.is_empty() {
-            providers(opts)?;
-        }
+    let request_form = opts.request_id.is_some() || opts.origin.is_some();
+    let decls = declarations(ctx).map_err(decl_refusal)?;
+    let route = match (&opts.route, &opts.flow, &opts.reason) {
+        (Some(path), _, _) => Some(read_route(ctx, path)?),
+        (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
+        _ => None,
+    };
+    let secret_reason = route
+        .as_ref()
+        .and_then(|route| route.get("reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|reason| af_core::secret::secret_shaped(reason).is_some());
+    if request_form && secret_reason {
+        return Err(refuse(
+            "secret_shaped",
+            "route.recorded.payload.reason is secret-shaped — nothing was recorded",
+        ));
     }
-    if opts.request_id.is_some() || opts.origin.is_some() {
-        let decls = declarations(ctx).map_err(decl_refusal)?;
-        let route = match (&opts.route, &opts.flow, &opts.reason) {
-            (Some(path), _, _) => Some(read_route(ctx, path)?),
-            (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
-            _ => None,
-        };
-        if let Some(route) = &route {
-            if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
-                && af_core::secret::secret_shaped(reason_str).is_some()
-            {
-                return Err(refuse(
-                    "secret_shaped",
-                    "route.recorded.payload.reason is secret-shaped — nothing was recorded",
-                ));
-            }
-            if opts.composition.is_none() {
-                return Err(route_refusal(crate::routing::without_composition(route)));
-            }
-        }
-        let comp = composition(opts, &decls)?;
-        if route.is_none()
-            && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
-        {
-            let resolved = format!("{}@{}", comp.id, comp.version);
-            let pinned = crate::routing::pin_label(pin);
-            if pinned != resolved {
-                let hint = if pin.get("id").is_some() {
-                    format!(" (start without --composition, or with --composition {pinned})")
-                } else {
-                    " (af start does not run a path-pinned team graph yet: change or remove `composition` in                      .agent-flow/team.yaml to start a kit graph)"
-                        .to_owned()
-                };
-                let mut r = refuse(
-                    "composition_conflicts_team_pin",
-                    format!(
-                        "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins;                          --composition asked for {resolved}{hint} — nothing was written"
-                    ),
-                );
-                let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-                r.extra
-                    .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
-                return Err(r);
-            }
-        }
-        if opt_in(&comp.id, comp.version) && !opts.managed {
-            return Err(refuse(
-                "managed_required",
-                format!(
-                    "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
-                    comp.id, comp.version
-                ),
-            ));
-        }
-        if let Some(route) = &route {
-            let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
-            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-            crate::routing::bind(
-                route,
-                opts.composition.as_deref(),
-                &format!("{}@{}", comp.id, comp.version),
-                team_pin,
-                &ids,
-            )
-            .map_err(|r| {
-                let mut refusal = route_refusal(r);
-                pin_guidance(&mut refusal, opts);
-                refusal
-            })?;
-            crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
-                .map_err(route_refusal)?;
-        }
-        let _ = providers(opts)?;
+    start_composition(opts, &decls, route.as_ref())?;
+    if secret_reason {
+        return Err(refuse(
+            "secret_shaped",
+            format!(
+                "{}payload.reason — nothing was recorded",
+                af_core::secret::SECRET_REFUSAL
+            ),
+        ));
+    }
+    if request_form && let Some(route) = &route {
+        crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
+            .map_err(route_refusal)?;
+    }
+    if !request_form {
+        validate_start_model_text(opts)?;
+    }
+    providers(opts)?;
+    if request_form {
         if let Some(spec_arg) = &opts.spec {
             let path = ctx.cwd.join(spec_arg);
             let bytes = fs::read(&path)
@@ -4820,7 +4795,7 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
         let _ = pin_controller_budget(opts, &mut limits)?;
     }
-    Ok(())
+    Ok(route)
 }
 
 enum PreparedRequest {
@@ -5643,7 +5618,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let outcome = (|| -> R<(String, u8)> {
         let ctx = context(&opts)?;
         // Step 0: validate ALL args (and canonicalize request_id) before sweep and control.jsonl.
-        validate_step0(&mut opts, &ctx)?;
+        let route = validate_step0(&mut opts, &ctx)?;
         // Capture caller scope ONCE before joining our own `start-<request_id>` (#113 #5, #114 #7, #125 B2).
         let state = state_root()?;
         if let Some(why) = unsafe_dir(&state) {
@@ -5832,7 +5807,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
 
         // Plan outside `worktree-create.lock` (avoids self-deadlock with `repoid::resolve`
         // and minimizes lock hold duration, #85 #13).
-        let plan = plan(&opts, &ctx, pre_run.clone(), scope_root)?;
+        let plan = plan(&opts, &ctx, route, pre_run.clone(), scope_root)?;
 
         // Step 6: acquire worktree-create.lock (60s + .owner + >60s holder kill per §6.5(c)),
         // re-check tombstone/genesis, roll back any dead starter's journal, then write.

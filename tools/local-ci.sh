@@ -152,20 +152,25 @@ pythons() {
 }
 
 build_compat_fixture() (
-    set -e
     revision=$1
     output=$2
     shift 2
     source="$work/source-$revision"
     archive="$work/source-$revision.tar"
-    fixture_target="$work/compat-target"
-    mkdir "$source"
-    GIT_NO_LAZY_FETCH=1 git --no-replace-objects archive --format=tar --output="$archive" "$revision"
-    tar -xmf "$archive" -C "$source"
-    cd "$source"
+    fixture_target="$work/compat-target-$revision"
+    if ! { mkdir "$source" &&
+        GIT_NO_LAZY_FETCH=1 git --no-replace-objects archive --format=tar --output="$archive" "$revision" &&
+        tar -xmf "$archive" -C "$source" &&
+        cd "$source"; }; then
+        echo "compat fixture $revision: source preparation failed" >&2
+        exit 1
+    fi
     AF_BUILD_COMMIT="$revision" CARGO_TARGET_DIR="$fixture_target" \
         CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
-        cargo build --offline --locked --target "$linux_x64" "$@"
+        cargo build --offline --locked --target "$linux_x64" "$@" || {
+        echo "compat fixture $revision: cargo build failed" >&2
+        exit 1
+    }
     cp "$fixture_target/$linux_x64/debug/af" "$output"
 )
 
