@@ -13,7 +13,9 @@ import { PrObserverMerge } from "./pr-observer-merge";
 import {
   type AfPrObserverDeps,
   type AfPrObserverOptions,
+  applyPrObservation,
   type CardPollState,
+  createCardPollState,
   type PollOutcome,
   type PrObserverTickResult,
   type PrPollState,
@@ -164,17 +166,7 @@ export class AfPrObserver {
         if (!state || state.cardKey !== card.key) {
           if (state && !db.hasAuthoritativeProject(card.project)) continue;
           if (state && this.removeState(state, now)) outageCleared = true;
-          state = {
-            compositeKey: key,
-            project: card.project,
-            cardKey: card.key,
-            card,
-            run: card.run,
-            consecutiveFailures: 0,
-            afConsecutiveFailures: 0,
-            mergedEtag: null,
-            failureWaitMs: 0,
-          };
+          state = createCardPollState(key, card);
           this.states.set(key, state);
         }
         currentRuns.add(key);
@@ -373,32 +365,22 @@ export class AfPrObserver {
     );
     signal.throwIfAborted();
     const now = this.now();
-    if (response.type === "rateLimited") {
-      const until = Math.max(this.rateLimits.get(scope) ?? 0, now + response.waitMs);
-      this.rateLimits.set(scope, until);
-      for (const tracked of this.states.values()) {
-        if (tracked.authScope !== scope) continue;
-        setRateLimit(tracked, until, now);
-        this.inbox.schedule(tracked, now);
-      }
-      return "polled";
-    }
+    if (response.type === "rateLimited") return this.applyRateLimit(scope, response.waitMs, now);
     if (this.states.get(state.compositeKey) !== state) return "skipped";
-    if (response.type === "pr") {
-      state.etag = response.etag ?? undefined;
-      state.mergedEtag = response.merged ? response.etag : null;
-      state.observedMergePending = response.merged;
-      if (!response.merged) this.merge.resetBackoff(state);
-    } else if (
-      state.observedMergePending &&
-      (!state.mergedEtag || !response.etag || response.etag !== state.mergedEtag)
-    ) {
-      state.etag = undefined;
-      state.mergedEtag = null;
-      throw new Error("GitHub returned 304 without the verified merged ETag");
-    }
+    const mergePending = applyPrObservation(state, response, this.merge);
     this.inbox.recordReachable(state, now);
-    return state.observedMergePending ? "merged" : "polled";
+    return mergePending ? "merged" : "polled";
+  }
+
+  private applyRateLimit(scope: string, waitMs: number, now: number): PollOutcome {
+    const until = Math.max(this.rateLimits.get(scope) ?? 0, now + waitMs);
+    this.rateLimits.set(scope, until);
+    for (const tracked of this.states.values()) {
+      if (tracked.authScope !== scope) continue;
+      setRateLimit(tracked, until, now);
+      this.inbox.schedule(tracked, now);
+    }
+    return "polled";
   }
 
   getUnreachableInboxItems(db: ProjectionDb, now: number, query?: ListInboxQuery): InboxItem[] {

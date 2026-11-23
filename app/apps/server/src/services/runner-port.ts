@@ -90,6 +90,21 @@ export function runnerForSession(deps: RunnerDeps, sessionId: string): RunnerPor
   return deps.runners ? deps.runners.forSession(sessionId) : deps.runner;
 }
 
+export async function runnerHasLiveAfWorker(
+  runner: RunnerPort,
+  sessionId: string,
+): Promise<boolean> {
+  if (!runner.isConnected()) return false;
+  try {
+    const status = await runner.request({ name: "runner.status" });
+    return status.sessions.some(
+      (worker) => worker.sessionId === sessionId && worker.liveWorker === true,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** The error for a runner that is not connected, naming it when it isn't the home runner. */
 export function runnerUnavailable(runner: RunnerPort): ServiceError {
   const name = runner.describe?.();
@@ -121,6 +136,7 @@ export function toServiceError(error: unknown): ServiceError {
     code === "unknown_session" ||
     code === "unsupported" ||
     code === "no_turn" ||
+    code === "af_no_live_worker" ||
     code === "turn_running" ||
     code === "compacting" ||
     code === "dialog_open" ||

@@ -38,6 +38,14 @@ export function computeAfInboxItems(
   if (query?.sessionId) return [];
 
   const state = getOrCreateInboxState(db, options?.state);
+  if (
+    typeof db.isInitialized === "function" &&
+    !db.isInitialized() &&
+    !db.needsRebuildSnapshot() &&
+    state.confirmedItems.size === 0
+  ) {
+    return [];
+  }
   const nowMs = typeof options?.now === "function" ? options.now() : (options?.now ?? Date.now());
   const cards = db.getCards(query?.projectId);
   const items = options?.attachLoop

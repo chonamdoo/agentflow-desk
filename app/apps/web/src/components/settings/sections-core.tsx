@@ -1,4 +1,5 @@
 import type { Role } from "@codeden/contracts";
+import { AlertTriangle } from "lucide-react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -19,6 +20,7 @@ import { UpdateModeSetting } from "./update-mode";
 
 export function GeneralSettings() {
   const { settings, update } = useSettings();
+  const afState = useSnapshotData((s) => s.af, undefined);
   const preference = useThemeStore((s) => s.preference);
   const setPreference = useThemeStore((s) => s.setPreference);
   return (
@@ -132,6 +134,33 @@ export function GeneralSettings() {
             />
             days
           </div>
+        </SettingRow>
+      </SettingsSection>
+      <SettingsSection
+        title="AgentFlow 상태 뿌리"
+        description="에이전트플로우 원장 및 상태가 저장되는 루트 디렉터리입니다."
+      >
+        {afState?.state_root_mismatch && (
+          <div
+            data-testid="af-state-root-mismatch"
+            className="mb-4 flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-500"
+          >
+            <AlertTriangle className="size-4 shrink-0" />
+            <span>
+              {afState.state_root_warning || "호스트 상태 뿌리와 af 상태 뿌리가 일치하지 않습니다."}
+            </span>
+          </div>
+        )}
+        <SettingRow
+          label="상태 뿌리 경로"
+          help="호스트 및 CLI가 참조하는 상태 저장소 디렉터리입니다 (읽기 전용)."
+        >
+          <input
+            readOnly
+            data-testid="af-state-root"
+            value={afState?.state_root ?? afState?.host_state_root ?? "설정되지 않음"}
+            className="w-full rounded-md border border-border bg-muted px-3 py-1.5 font-mono text-xs text-muted-foreground outline-none"
+          />
         </SettingRow>
       </SettingsSection>
     </>

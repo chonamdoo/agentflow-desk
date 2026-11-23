@@ -6,6 +6,7 @@ import {
   RunnerCommand,
   RunnerCommandResults,
   RunnerLock,
+  RunnerShutdownHealth,
   RunnerToServerMessage,
   ServerToRunnerMessage,
 } from "../src";
@@ -200,9 +201,26 @@ describe("runner protocol", () => {
     });
     roundTrip(RunnerToServerMessage, {
       type: "event",
+      seq: 98,
+      ts,
+      event: {
+        kind: "session.process",
+        sessionId: "s1",
+        state: "worker_started",
+        workerMonotonicMs: 1200.5,
+      },
+    });
+    roundTrip(RunnerToServerMessage, {
+      type: "event",
       seq: 99,
       ts,
-      event: { kind: "session.process", sessionId: "s1", state: "exited", exitCode: 0 },
+      event: {
+        kind: "session.process",
+        sessionId: "s1",
+        state: "exited",
+        exitCode: 0,
+        workerMonotonicMs: 1900.25,
+      },
     });
     roundTrip(RunnerToServerMessage, {
       type: "stream",
@@ -396,5 +414,13 @@ describe("runner protocol", () => {
       startedAt: ts,
     });
     expect(RunnerLock.safeParse({ pid: 1, port: 0 }).success).toBe(false);
+  });
+
+  it("recognizes the authenticated shutdown health payload", () => {
+    expect(roundTrip(RunnerShutdownHealth, { ok: false, shuttingDown: true })).toEqual({
+      ok: false,
+      shuttingDown: true,
+    });
+    expect(RunnerShutdownHealth.safeParse({ ok: true }).success).toBe(false);
   });
 });

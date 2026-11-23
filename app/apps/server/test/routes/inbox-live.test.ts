@@ -43,11 +43,24 @@ it.each([
         },
       ],
     });
-    const invoker = vi.fn<(call: AfCall) => Promise<AfResult>>().mockResolvedValue({
-      code: 0,
-      stdout: JSON.stringify(board("WORKING")),
-      stderr: "",
-      timedOut: false,
+    let cliCardState = state;
+    const invoker = vi.fn<(call: AfCall) => Promise<AfResult>>(async (call) => {
+      if (call.argv.includes("--watch")) return new Promise(() => {});
+      if (call.argv[0] === "host" && call.argv[1] === "id") {
+        return { code: 0, stdout: "host-1\n", stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "doctor") {
+        return { code: 0, stdout: '{"doctor":{"scope":{}}}', stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify(board(cliCardState)),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { code: 0, stdout: "", stderr: "", timedOut: false };
     });
 
     try {
@@ -89,11 +102,11 @@ it.each([
         expect(ws.messages.filter((msg) => msg.type === "inbox")).toMatchObject([
           { items: [item] },
         ]);
-        expect(invoker).not.toHaveBeenCalled();
 
+        cliCardState = "WORKING";
         await vi.advanceTimersByTimeAsync(60_000 - delay);
 
-        expect(invoker).toHaveBeenCalledExactlyOnceWith(
+        expect(invoker).toHaveBeenCalledWith(
           expect.objectContaining({ argv: ["status", "--all", "--board"], kind: "read" }),
         );
         expect(ws.messages.filter((msg) => msg.type === "inbox")).toMatchObject([

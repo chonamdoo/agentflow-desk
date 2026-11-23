@@ -1,12 +1,15 @@
-import type { ChildProcess } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import type { Options, Query } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvent, SessionOptions } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildQueryOptions } from "../src/claude/options";
 import { ClaudeSession } from "../src/claude/session";
+import { shellQuote } from "../src/util/scope";
 
 function stubSdk() {
   const launches: Options[] = [];
@@ -82,16 +85,23 @@ describe("Claude worker under af scope exec", () => {
     },
   });
 
-  const open = (sdk: ReturnType<typeof stubSdk>, extra: Partial<SessionOptions>) => {
+  const drainEvents = async (session: ClaudeSession, events: AgentEvent[] = []) => {
+    for await (const event of session.events) events.push(event);
+  };
+
+  const open = (
+    sdk: ReturnType<typeof stubSdk>,
+    extra: Partial<SessionOptions>,
+    onWorkerStarted?: () => void,
+  ) => {
     const events: AgentEvent[] = [];
     const session = new ClaudeSession(base(extra), {
       executable: { kind: "native", path: "/bin/claude" } as never,
       query: sdk.query,
+      onWorkerStarted,
     });
     sessions.push(session);
-    const drained = (async () => {
-      for await (const e of session.events) events.push(e);
-    })();
+    const drained = drainEvents(session, events);
     return { session, events, drained };
   };
 
@@ -191,7 +201,8 @@ describe("Claude worker under af scope exec", () => {
 
   it("ends the worker event stream when an admitted scope dies mid-turn", async () => {
     const sdk = stubSdk();
-    const { session, events } = open(sdk, scoped("/opt/af/bin/af"));
+    const onWorkerStarted = vi.fn();
+    const { session, events } = open(sdk, scoped("/opt/af/bin/af"), onWorkerStarted);
     await session.send({ text: "hello", attachments: [] });
     writeFileSync(statusFile, JSON.stringify({ scope: "admitted" }));
 
@@ -202,8 +213,136 @@ describe("Claude worker under af scope exec", () => {
       error: { code: "provider_exited" },
     });
     expect(session.processExit?.error.code).toBe("provider_exited");
+    expect(onWorkerStarted).not.toHaveBeenCalled();
   });
 
+  it("refuses queued turns after the admitted worker exits while the AF wrapper lives", async () => {
+    const sdk = stubSdk();
+    const { session } = open(sdk, scoped("/opt/af/bin/af"));
+    const spawnWrapper = sdk.launches[0]?.spawnClaudeCodeProcess;
+    if (!spawnWrapper) throw new Error("spawner missing");
+    const wrapper = spawnWrapper({
+      command: process.execPath,
+      args: ["-e", "process.stdin.resume()"],
+      cwd: dir,
+      env: {},
+      signal: new AbortController().signal,
+    }) as unknown as ChildProcess;
+    const worker = spawn(process.execPath, ["-e", "process.stdin.resume()"], { cwd: dir });
+    const wrapperExit = once(wrapper, "exit");
+    const workerExit = once(worker, "exit");
+    const input = { text: "queued work", attachments: [] };
+    try {
+      await Promise.all([once(wrapper, "spawn"), once(worker, "spawn")]);
+      expect(worker.pid).not.toBe(wrapper.pid);
+      writeFileSync(statusFile, JSON.stringify({ scope: "admitted", pid: worker.pid }));
+      expect(session.hasLiveWorker()).toBe(true);
+      worker.stdin.end();
+      expect(await workerExit).toEqual([0, null]);
+
+      expect(wrapper.exitCode).toBeNull();
+      expect(session.hasLiveWorker()).toBe(false);
+      await expect(session.send(input, { requireLiveWorker: true })).rejects.toMatchObject({
+        code: "af_no_live_worker",
+      });
+    } finally {
+      worker.stdin.end();
+      wrapper.stdin?.end();
+      await Promise.all([workerExit, wrapperExit]);
+    }
+
+    sdk.exit();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(session.send(input, { requireLiveWorker: true })).rejects.toMatchObject({
+      code: "af_no_live_worker",
+    });
+    expect(sdk.launches).toHaveLength(1);
+  });
+
+  it("confirms a silent worker exit before the scoped SDK stream closes", async () => {
+    const fakeAf = join(import.meta.dirname, "fixtures", "fake-af", "af");
+    const provider = join(dir, "claude");
+    writeFileSync(provider, "#!/bin/sh\nprintf 'worker error' >&2\nexit 7\n", { mode: 0o700 });
+    const sdk = stubSdk();
+    const onWorkerStarted = vi.fn();
+    const session = new ClaudeSession(base(scoped(fakeAf)), {
+      executable: { kind: "native", path: provider },
+      query: (params) => {
+        const q = sdk.query(params);
+        const command = params.options?.pathToClaudeCodeExecutable;
+        const spawn = params.options?.spawnClaudeCodeProcess;
+        if (!command || !spawn) throw new Error("Expected the scoped worker launcher");
+        const child = spawn({
+          command,
+          args: [],
+          cwd: dir,
+          env: {},
+          signal: new AbortController().signal,
+        });
+        child.on("exit", sdk.exit);
+        return q;
+      },
+      onWorkerStarted,
+    });
+    sessions.push(session);
+
+    await drainEvents(session);
+    expect(onWorkerStarted).toHaveBeenCalledTimes(1);
+    expect(session.processExit?.error.detail).toBe("worker error");
+  });
+
+  it.each([false, true])(
+    "observes npm JavaScript workers without protocol output (entry exists: %s)",
+    async (exists) => {
+      const fakeAf = join(import.meta.dirname, "fixtures", "fake-af", "af");
+      const pinnedAf = join(dir, "af");
+      writeFileSync(
+        pinnedAf,
+        `#!/bin/sh\nPATH=${shellQuote(dirname(process.execPath))} exec ${shellQuote(fakeAf)} "$@"\n`,
+        { mode: 0o700 },
+      );
+      const script = join(dir, "claude.mjs");
+      if (exists)
+        writeFileSync(script, 'process.stderr.write("npm worker error"); process.exit(7);');
+      const sdk = stubSdk();
+      const onWorkerStarted = vi.fn();
+      const protocol = vi.fn();
+      const session = new ClaudeSession(base(scoped(pinnedAf)), {
+        executable: { kind: "node-script", path: script, script },
+        query: (params) => {
+          const q = sdk.query(params);
+          const command = params.options?.pathToClaudeCodeExecutable;
+          const spawn = params.options?.spawnClaudeCodeProcess;
+          if (!command || !spawn) throw new Error("Expected the scoped worker launcher");
+          const child = spawn({
+            command,
+            args: [],
+            cwd: dir,
+            env: {},
+            signal: new AbortController().signal,
+          });
+          const stdout = child.stdout;
+          if (!stdout) throw new Error("Expected CLI stdout");
+          const lines = createInterface({ input: stdout });
+          q[Symbol.asyncIterator] = async function* () {
+            for await (const line of lines) {
+              protocol(line);
+              yield JSON.parse(line);
+            }
+          };
+          return q;
+        },
+        onWorkerStarted,
+      });
+      sessions.push(session);
+
+      await drainEvents(session);
+      expect(protocol).not.toHaveBeenCalled();
+      expect(onWorkerStarted).toHaveBeenCalledTimes(exists ? 1 : 0);
+      if (exists) expect(session.processExit?.error.detail).toBe("npm worker error");
+      else expect(session.processExit?.error.detail).toContain("MODULE_NOT_FOUND");
+    },
+  );
   it("opens a regular session with the SDK's own spawn and no wrapper", () => {
     const sdk = stubSdk();
     process.env.AFDESK_TEST = "";

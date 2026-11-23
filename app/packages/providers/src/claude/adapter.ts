@@ -10,14 +10,16 @@ import {
   type ProviderAdapter,
   type ProviderSession,
   type RefreshModelsOptions,
+  type WorkerStarted,
   withFork,
 } from "../adapter";
 import { executableFingerprint, ModelFreshness } from "../freshness";
 import { ModelCatalog } from "../models";
+import { resolveAfProvider } from "../util/af-provider";
 import type { ResolvedCommand } from "../util/exec";
-import { quickLocate } from "../util/locate";
+import { ensureLocated, quickLocate } from "../util/locate";
 import type { UtilityModel } from "../utility";
-import { detectClaude } from "./detect";
+import { CLAUDE_MIN_VERSION, detectClaude } from "./detect";
 import { forkClaudeConversation } from "./fork";
 import { listClaudeModels, toModelInfos } from "./models";
 import { ClaudeUtilityModel } from "./one-shot";
@@ -102,6 +104,10 @@ export class ClaudeAdapter implements ProviderAdapter {
     return this.options.executable ?? quickLocate("claude");
   }
 
+  private async locatedExecutable(): Promise<ResolvedCommand | undefined> {
+    return this.options.executable ?? (await ensureLocated("claude", CLAUDE_MIN_VERSION)).command;
+  }
+
   /** Finds a working copy (validating each one), so a broken shim never wins. */
   detect(): Promise<ProviderStatus> {
     return detectClaude(this.options.executable ? { executable: this.options.executable } : {});
@@ -128,29 +134,30 @@ export class ClaudeAdapter implements ProviderAdapter {
    * or (with `maxAgeMs`) when the list is recent and `claude` has not changed. Never throws.
    */
   refreshModels(opts: RefreshModelsOptions = {}): Promise<void> {
-    if (
-      opts.maxAgeMs !== undefined &&
-      this.freshness.isFresh(executableFingerprint(this.executable()), opts.maxAgeMs)
-    ) {
-      return this.refreshing ?? Promise.resolve();
-    }
-    this.refreshing ??= this.discoverModels().finally(() => {
+    this.refreshing ??= this.discoverModels(opts).finally(() => {
       this.refreshing = undefined;
     });
     return this.refreshing;
   }
 
-  async openSession(opts: SessionOptions): Promise<ProviderSession> {
-    const executable = this.executable();
+  async openSession(
+    opts: SessionOptions,
+    onWorkerStarted?: WorkerStarted,
+  ): Promise<ProviderSession> {
+    const scoped = opts.afScope
+      ? await resolveAfProvider({ ...opts, afScope: opts.afScope }, "claude", CLAUDE_MIN_VERSION)
+      : undefined;
+    const executable = scoped?.executable ?? (await this.locatedExecutable());
     if (!executable) throw new Error("Claude Code is not installed (no `claude` on PATH)");
     const { query, getSubagentMessages } = await (this.options.loadSdk ?? loadClaudeSdk)();
-    return new ClaudeSession(await withFork(this, opts), {
+    return new ClaudeSession(await withFork(this, scoped?.options ?? opts), {
       executable,
       query,
+      onWorkerStarted,
       ...(getSubagentMessages ? { getSubagentMessages } : {}),
       // Every session start reports the list of the `claude` it runs: the cheapest refresh.
       onModels: (models) => {
-        if (!models.length) return;
+        if (scoped || !models.length) return;
         this.freshness.confirm(executableFingerprint(executable));
         this.catalog.set(toModelInfos(models));
       },
@@ -171,9 +178,15 @@ export class ClaudeAdapter implements ProviderAdapter {
     return new ClaudeUtilityModel(() => this.executable());
   }
 
-  private async discoverModels(): Promise<void> {
-    const exe = this.executable();
+  private async discoverModels(opts: RefreshModelsOptions): Promise<void> {
+    const exe = await this.locatedExecutable();
     if (!exe) return;
+    if (
+      opts.maxAgeMs !== undefined &&
+      this.freshness.isFresh(executableFingerprint(exe), opts.maxAgeMs)
+    ) {
+      return;
+    }
     const load = this.options.loadSdk ?? (claudeSdkReady() ? loadClaudeSdk : undefined);
     if (!load) return;
     try {

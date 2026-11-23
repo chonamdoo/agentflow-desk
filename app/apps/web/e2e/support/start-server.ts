@@ -7,7 +7,15 @@
  *     [--port 0] [--builtin] [--exit-with-stdin] [--no-path-refresh]
  */
 import { parseArgs } from "node:util";
-import { ensureHome, ensureInstallToken, startServer } from "@codeden/server";
+import {
+  ensureHome,
+  ensureInstallToken,
+  markLoginShellPathApplied,
+  startServer,
+} from "@codeden/server";
+import { createAfLegacyRouteGuard } from "../../../server/src/af/legacy-guard";
+
+markLoginShellPathApplied();
 
 const { values } = parseArgs({
   options: {
@@ -20,6 +28,7 @@ const { values } = parseArgs({
     "exit-with-stdin": { type: "boolean", default: false },
     /** Keep the PATH this process was given (no Windows registry refresh on re-checks). */
     "no-path-refresh": { type: "boolean", default: false },
+    "legacy-fixture": { type: "boolean", default: false },
   },
 });
 if (!values.home) {
@@ -38,6 +47,9 @@ const server = await startServer({
   waitForRunner: true,
   userHome: values["user-home"],
   ...(values["no-path-refresh"] ? { refreshPath: async () => undefined } : {}),
+  ...(values["legacy-fixture"]
+    ? { afLegacyGuard: createAfLegacyRouteGuard({ registeredWorktrees: () => [] }) }
+    : {}),
   log: (m) => console.log(`[codeden] ${m}`),
 });
 console.log(

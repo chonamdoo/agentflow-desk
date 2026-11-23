@@ -2,7 +2,8 @@ import { existsSync, openSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AfPrObserver } from "../../src/af/pr-observer";
-import type { AfCall, AfResult } from "../../src/af/routes-table";
+import { projectionSnapshot } from "../../src/af/projection-snapshot";
+import type { AfResult } from "../../src/af/routes-table";
 import { startInProcessServer } from "../support/in-process-server";
 import {
   createPrObserverFixture,
@@ -40,7 +41,10 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
       secrets: "memory",
       checkSetupOnStart: false,
       github: { sync: false },
-      invoker: fx.fakeAf,
+      invoker: fx.startupInvoker({
+        board: () => projectionSnapshot(fx.projDb, () => {}),
+        once: true,
+      }),
       projectionDb: fx.projDb,
     });
 
@@ -58,7 +62,8 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
       const target = { project: PR_PROJECT_ID, run: "run-1" };
       const valid = { ...target, expect: "commit-sha-456" };
       expect((await post("merge", valid, false)).status).toBe(401);
-      expect((await post("start", { project: PR_PROJECT_ID })).status).toBe(404);
+      expect((await post("unknown-op", { project: PR_PROJECT_ID })).status).toBe(404);
+      expect((await post("start", { project: PR_PROJECT_ID })).status).toBe(400);
       expect(fx.invokerCalls).toHaveLength(0);
 
       for (const payload of [
@@ -157,12 +162,11 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
     async (mode) => {
       vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
       fx.projDb.applySnapshot(fx.boardSnapshot("MERGED", { merged: true }));
-      const boardInvoker = async (call: AfCall): Promise<AfResult> => {
-        const result = await fx.fakeAf(call);
-        return call.argv[0] === "status"
-          ? { ...result, stdout: JSON.stringify(fx.boardSnapshot("PR_OPEN")) }
-          : result;
-      };
+      let allowBoard = true;
+      const boardInvoker = fx.startupInvoker({
+        board: () => (allowBoard ? fx.boardSnapshot("PR_OPEN") : null),
+        recordStatus: true,
+      });
 
       const previous = await fx.startObservedServer(undefined, boardInvoker);
       await previous.close();
@@ -195,6 +199,8 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
         body: { number: 42, state: "closed", merged: true },
       };
 
+      allowBoard = false;
+      fx.invokerCalls.length = 0;
       const fresh = await fx.startObservedServer(undefined, boardInvoker).finally(() => {
         if (mode === "unreadable") open.mockRestore();
       });
@@ -205,12 +211,21 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
         expect(projection.getStats().rebuiltOnOpen).toBe(mode !== "removed");
         expect(projection.getCards()).toEqual([]);
         expect(fx.httpRequests).toHaveLength(0);
+        allowBoard = true;
+        fx.invokerCalls.length = 0;
         await vi.advanceTimersByTimeAsync(60_000);
-        expect(fx.invokerCalls.map((call) => call.argv)).toEqual([
-          ["status", "--all", "--board"],
-          ["merge", "--run", "run-1", "--observed"],
+        expect(fx.invokerCalls.map((call) => call.argv)).toContainEqual([
+          "status",
+          "--all",
+          "--board",
         ]);
-        expect(fx.invokerCalls[1]).toMatchObject({
+        expect(fx.invokerCalls.map((call) => call.argv)).toContainEqual([
+          "merge",
+          "--run",
+          "run-1",
+          "--observed",
+        ]);
+        expect(fx.invokerCalls.find((call) => call.argv[0] === "merge")).toMatchObject({
           cwd: PR_PROJECT_PATH,
           kind: "write",
           human: false,
@@ -236,12 +251,13 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
           : new Response(null, { status: 404 }),
     };
 
-    const server = await fx.startObservedServer("test-private-token", async (call) => {
-      const result = await fx.fakeAf(call);
-      return call.argv[0] === "status"
-        ? { ...result, stdout: JSON.stringify(fx.boardSnapshot("PR_OPEN")) }
-        : result;
-    });
+    const server = await fx.startObservedServer(
+      "test-private-token",
+      fx.startupInvoker({
+        board: () => fx.boardSnapshot("PR_OPEN"),
+        recordStatus: true,
+      }),
+    );
 
     try {
       await vi.advanceTimersByTimeAsync(59_999);
@@ -250,10 +266,14 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
       expect(fx.httpRequests.map((request) => request.headers.get("authorization"))).toEqual([
         "token test-private-token",
       ]);
-      expect(fx.invokerCalls.map((call) => call.argv)).toEqual([
-        ["status", "--all", "--board"],
-        ["merge", "--run", "run-1", "--observed"],
+      expect(fx.invokerCalls.map((call) => call.argv)).toContainEqual([
+        "status",
+        "--all",
+        "--board",
       ]);
+      expect(fx.invokerCalls.filter((call) => call.argv[0] === "merge").map((c) => c.argv)).toEqual(
+        [["merge", "--run", "run-1", "--observed"]],
+      );
     } finally {
       await server.close();
     }
@@ -291,24 +311,25 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
     };
     const server = await fx.startObservedServer(
       () => token,
-      async (call) => {
-        const result = await fx.fakeAf(call);
-        return call.argv[0] === "status"
-          ? { ...result, stdout: JSON.stringify(fx.boardSnapshot("PR_OPEN")) }
-          : result;
-      },
+      fx.startupInvoker({
+        board: () => fx.boardSnapshot("PR_OPEN"),
+        recordStatus: true,
+      }),
     );
 
     try {
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(fx.invokerCalls.map((call) => call.argv[0])).toEqual(["status"]);
+      expect(fx.invokerCalls.some((call) => call.argv[0] === "status")).toBe(true);
+      expect(fx.invokerCalls.filter((call) => call.argv[0] === "merge")).toEqual([]);
       token = "test-renewed-token";
       await vi.advanceTimersByTimeAsync(60_000);
       expect(fx.httpRequests.map((request) => request.headers.get("authorization"))).toEqual([
         "token test-expired-token",
         "token test-renewed-token",
       ]);
-      expect(fx.invokerCalls.map((call) => call.argv[0])).toEqual(["status", "status", "merge"]);
+      expect(fx.invokerCalls.filter((call) => call.argv[0] === "merge").map((c) => c.argv)).toEqual(
+        [["merge", "--run", "run-1", "--observed"]],
+      );
     } finally {
       await server.close();
     }

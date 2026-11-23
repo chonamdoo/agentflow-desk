@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { AfPrObserver } from "../../src/af/pr-observer";
 import { ProjectionDb } from "../../src/af/projection-db";
+import { projectionSnapshot } from "../../src/af/projection-snapshot";
+import type { AfCall } from "../../src/af/routes-table";
 import { type RunningServer, startServer } from "../../src/server";
 import { removeTree } from "../support/remove-tree";
 import { TestWsClient } from "../support/ws-client";
@@ -22,7 +24,26 @@ it("retries the latest inbox only for a reconnect whose open and subscribe reads
       ? Response.json({ number: 42, state: "open", merged: false })
       : new Response(null, { status: 503 }),
   );
-  const invoker = vi.fn(async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }));
+  let startupBoardServed = false;
+  const invoker = vi.fn(async (call: AfCall) => {
+    if (call.argv.includes("--watch")) return new Promise<never>(() => {});
+    if (call.argv[0] === "host" && call.argv[1] === "id") {
+      return { code: 0, stdout: "host-1\n", stderr: "", timedOut: false };
+    }
+    if (call.argv[0] === "doctor") {
+      return { code: 0, stdout: '{"doctor":{"scope":{}}}', stderr: "", timedOut: false };
+    }
+    if (call.argv[0] === "status" && call.argv.includes("--board") && !startupBoardServed) {
+      startupBoardServed = true;
+      return {
+        code: 0,
+        stdout: JSON.stringify(projectionSnapshot(projectionDb, () => {})),
+        stderr: "",
+        timedOut: false,
+      };
+    }
+    return { code: 0, stdout: "", stderr: "", timedOut: false };
+  });
   const prObserver = new AfPrObserver(
     { db: projectionDb, invoker, fetch: fetchPr },
     { now: () => now },

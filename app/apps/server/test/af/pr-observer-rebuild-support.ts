@@ -1,7 +1,12 @@
 import { Snapshot } from "@codeden/contracts";
 import { expect } from "vitest";
 import { AfPrObserver } from "../../src/af/pr-observer";
-import type { AfBoardProjectEntry, ProjectionDb } from "../../src/af/projection-db";
+import type {
+  AfBoardAllSnapshot,
+  AfBoardProjectEntry,
+  ProjectionDb,
+} from "../../src/af/projection-db";
+import { projectionSnapshot } from "../../src/af/projection-snapshot";
 import { startInProcessServer } from "../support/in-process-server";
 import { TestWsClient } from "../support/ws-client";
 import { type createPrObserverFixture, PR_SERVER_TOKEN } from "./pr-observer-fixture";
@@ -9,6 +14,15 @@ import { type createPrObserverFixture, PR_SERVER_TOKEN } from "./pr-observer-fix
 export type RebuildFixture = ReturnType<typeof createPrObserverFixture>;
 
 export const rebuildTransports = ["TCP", "in-process"] as const;
+
+function verifiedSnapshot(db: ProjectionDb): AfBoardAllSnapshot {
+  const snap = projectionSnapshot(db, () => {});
+  if (!snap) return { schema: "af-board/1", projects: [] };
+  return {
+    ...snap,
+    projects: snap.projects.filter((project) => db.canReadProjectSnapshot(project.id)),
+  };
+}
 
 export async function startInboxServer(
   transport: (typeof rebuildTransports)[number],
@@ -29,7 +43,7 @@ export async function startInboxServer(
     github: { sync: false },
     projectionDb: db,
     prObserver,
-    invoker: fx.fakeAf,
+    invoker: fx.startupInvoker({ board: () => verifiedSnapshot(db), once: true }),
   } as const;
   const inProcess = transport === "in-process" ? await startInProcessServer(options) : null;
   const server = inProcess ?? (await (await import("../../src/server")).startServer(options));

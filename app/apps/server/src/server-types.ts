@@ -1,6 +1,9 @@
 import type { ImageEngineRegistry } from "@codeden/providers";
 import type { AfLegacyRouteGuard } from "./af/legacy-guard";
 import type { AfPrObserver } from "./af/pr-observer";
+import type { AfBoardAllSnapshot, ProjectionDb } from "./af/projection-db";
+import type { Projector } from "./af/projector";
+import type { AfInvokerLike } from "./af/routes-table";
 import type { AfdeskFlagOverrides } from "./afdesk-flags";
 import type { Database } from "./db/client";
 import type { EventStore } from "./events/store";
@@ -129,9 +132,12 @@ export interface StartServerOptions {
   networkInterfaces?: () => InterfaceMap;
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
-  invoker?: ServicesOptions["invoker"];
-  projectionDb?: ServicesOptions["projectionDb"];
+  afInvoker?: AfInvokerLike;
+  invoker?: AfInvokerLike;
+  projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   prObserver?: AfPrObserver;
+  hostId?: string | (() => string | Promise<string>);
+  testMode?: boolean;
   log?: (message: string) => void;
 }
 
@@ -151,6 +157,14 @@ export interface RunningServer {
   runners: RunnerHub;
   /** Network access (§15.1): the switch, password, remote sessions and the listener binding. */
   network: NetworkAccess;
+  projectionDb?: ProjectionDb | null;
+  afInvoker?: AfInvokerLike;
+  afGuard?: AfLegacyRouteGuard;
+  projector?: Projector;
+  broadcastResync?: (
+    reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",
+  ) => void;
+  getProjectionSnapshot?: () => AfBoardAllSnapshot | null;
   /** Stop listening and disconnect from the runner (which keeps running). */
   close(opts?: { stopRunner?: boolean }): Promise<void>;
 }

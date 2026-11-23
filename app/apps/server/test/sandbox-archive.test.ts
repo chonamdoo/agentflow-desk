@@ -9,7 +9,7 @@ import { BackendError } from "../src/execution/backend";
 import { type Exec, runTool } from "../src/services/exec";
 import type { GitBroker } from "../src/services/git-broker";
 import { cleanupInboxId } from "../src/services/sessions/worktree-cleanup";
-import { waitUntil } from "./support/harness";
+import { createEmptyAfInvoker, waitForAfProjectionReady, waitUntil } from "./support/harness";
 import { removeTree } from "./support/remove-tree";
 import { ScriptedBackend } from "./support/scripted-backend";
 
@@ -99,7 +99,9 @@ beforeEach(async () => {
     gitBroker,
     executionBackends: { docker: backend },
     afdeskFlags: { dockerBackend: true },
+    afInvoker: createEmptyAfInvoker(join(serverHome, "af-state")),
   });
+  await waitForAfProjectionReady(server);
   const { project } = await server.services.projects.create({
     source: { type: "local", path: work },
   });

@@ -217,7 +217,7 @@ describe("ui websocket", () => {
       ws.on("open", () => ws.send(JSON.stringify({ type: "subscribe", fromSeq: 0 })));
       ws.on("error", reject);
       ws.on("message", (data) => {
-        const message: ServerToClientMessage = JSON.parse(data.toString());
+        const message = JSON.parse(data.toString()) as ServerToClientMessage;
         messages.push(message);
         if (message.type !== "events") return;
         const seqs = messages.flatMap((m) =>

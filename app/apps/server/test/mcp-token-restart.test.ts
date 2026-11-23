@@ -13,7 +13,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type RunningServer, type StartServerOptions, startServer } from "../src";
-import { waitUntil } from "./support/harness";
+import { createEmptyAfInvoker, waitForAfProjectionReady, waitUntil } from "./support/harness";
 import { removeTree } from "./support/remove-tree";
 
 /**
@@ -84,6 +84,7 @@ const options = (): StartServerOptions => ({
   checkSetupOnStart: false,
   userHome: home,
   realtimeFlushMs: 10,
+  afInvoker: createEmptyAfInvoker(join(home, "af-state")),
 });
 
 function current(): RunningServer {
@@ -93,6 +94,7 @@ function current(): RunningServer {
 
 async function startServerOnHome(): Promise<void> {
   server = await startServer(options());
+  await waitForAfProjectionReady(server);
   await waitUntil(() => server?.runner?.mcpProxyUrl ?? undefined);
 }
 

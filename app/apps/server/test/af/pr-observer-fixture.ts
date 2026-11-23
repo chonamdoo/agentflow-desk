@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "vitest";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
-import type { AfCall, AfResult } from "../../src/af/routes-table";
+import type { AfCall, AfInvokeFn, AfResult } from "../../src/af/routes-table";
 import type { Exec } from "../../src/services/exec";
 import { startInProcessServer } from "../support/in-process-server";
 
@@ -102,6 +102,37 @@ export function createPrObserverFixture() {
     invokerCalls.push(call);
     return { code: 0, stdout: "", stderr: "", timedOut: false };
   };
+
+  function startupInvoker(options?: {
+    board?: () => AfBoardAllSnapshot | null;
+    once?: boolean;
+    recordStatus?: boolean;
+    onOther?: AfInvokeFn;
+  }): AfInvokeFn {
+    let served = false;
+    return async (call: AfCall): Promise<AfResult> => {
+      if (call.argv.includes("--watch")) return new Promise<never>(() => {});
+      if (call.argv[0] === "host" && call.argv[1] === "id") {
+        return { code: 0, stdout: "host-1\n", stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "doctor") {
+        return { code: 0, stdout: '{"doctor":{"scope":{}}}', stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "reconcile") {
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        const snap = options?.board?.();
+        if (snap && (!options?.once || !served)) {
+          served = true;
+          if (options?.recordStatus) invokerCalls.push(call);
+          return { code: 0, stdout: JSON.stringify(snap), stderr: "", timedOut: false };
+        }
+        return { code: 1, stdout: "", stderr: "unavailable", timedOut: false };
+      }
+      return (options?.onOther ?? fakeAf)(call);
+    };
+  }
 
   function boardSnapshot(
     cardState: string,
@@ -209,6 +240,7 @@ export function createPrObserverFixture() {
     fakeFetch,
     mergedPrResponse,
     fakeAf,
+    startupInvoker,
     boardSnapshot,
     commitBoard,
     startObservedServer,

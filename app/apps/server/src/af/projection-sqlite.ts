@@ -1,5 +1,6 @@
-import { closeSync, existsSync, openSync, readSync, rmSync } from "node:fs";
-import type { DatabaseSync } from "node:sqlite";
+import { closeSync, existsSync, mkdirSync, openSync, readSync, rmSync, statSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type {
   AfBoardKit,
   AfBoardRunRow,
@@ -49,6 +50,8 @@ const EXPECTED_TABLES: Record<string, ReadonlyArray<{ name: string; type: string
 
 const SQLITE_HEADER = "SQLite format 3\0";
 export const PROJECT_BOARD_PREFIX = "project_board:";
+export const DISPLAY_PROJECT_LINK_PREFIX = "display_project_link:";
+export const GITHUB_DISPLAY_PREFIX = "github_display:";
 export const SNAPSHOT_VERIFIED_SQL =
   "json_type(CASE WHEN json_valid(v) THEN v END, '$.snapshot_verified') = 'true'";
 
@@ -178,9 +181,21 @@ export function runInTransaction<T>(client: DatabaseSync, fn: () => T): T {
 }
 
 export function readProjectsFromDb(client: DatabaseSync): ProjectionProjectRecord[] {
+  const orderRaw = client.prepare("SELECT v FROM meta WHERE k = 'project_order_json'").get() as
+    | { v: string }
+    | undefined;
+  const order = orderRaw?.v ? (JSON.parse(orderRaw.v) as string[]) : null;
   const rows = client
-    .prepare("SELECT id, path, kit_json FROM projects ORDER BY id ASC")
+    .prepare("SELECT id, path, kit_json FROM projects ORDER BY rowid ASC")
     .all() as Array<{ id: string; path: string; kit_json: string | null }>;
+  if (order && order.length > 0) {
+    const orderMap = new Map(order.map((id, index) => [id, index]));
+    rows.sort((a, b) => {
+      const ai = orderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+      const bi = orderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+      return ai - bi;
+    });
+  }
   return rows.map((row) => ({
     id: row.id,
     path: row.path,
@@ -231,4 +246,90 @@ export function readCardsFromDb(client: DatabaseSync, projectId?: string): Proje
           "SELECT project, key, origin, title, provider, host, request_id, run, card_state FROM cards ORDER BY project ASC, key ASC",
         )
         .all()) as unknown as ProjectionCardRecord[];
+}
+
+export function createFreshProjectionClient(dbPath: string): {
+  client: DatabaseSync;
+  openedIno: number | null;
+} {
+  removeDbFiles(dbPath);
+  const client = new DatabaseSync(dbPath);
+  configureConnection(client);
+  runInTransaction(client, () => {
+    for (const ddl of SCHEMA_STATEMENTS) {
+      client.exec(ddl);
+    }
+  });
+  return {
+    client,
+    openedIno: dbPath === ":memory:" ? null : statSync(dbPath).ino,
+  };
+}
+
+export function openProjectionClient(dbPath: string): {
+  client: DatabaseSync;
+  openedIno: number | null;
+  snapshotCoverage: Set<string>;
+  rebuiltOnOpen: boolean;
+  rebuildCountDelta: number;
+} {
+  if (dbPath !== ":memory:") {
+    mkdirSync(dirname(dbPath), { recursive: true });
+  }
+  const existedBefore = dbPath !== ":memory:" && existsSync(dbPath);
+  if (!existedBefore) {
+    const fresh = createFreshProjectionClient(dbPath);
+    return { ...fresh, snapshotCoverage: new Set(), rebuiltOnOpen: false, rebuildCountDelta: 0 };
+  }
+
+  let candidate: DatabaseSync | null = null;
+  try {
+    if (!hasValidSqliteHeader(dbPath)) {
+      throw new Error("SQLITE_NOTADB: invalid file header");
+    }
+    candidate = new DatabaseSync(dbPath);
+    configureConnection(candidate);
+    if (!hasValidSchema(candidate)) {
+      throw new Error("SQLITE_CORRUPT: schema mismatch");
+    }
+    const provenProjects = candidate
+      .prepare(
+        `SELECT projects.id FROM projects JOIN meta ON meta.k = ? || projects.id
+         WHERE ${SNAPSHOT_VERIFIED_SQL}`,
+      )
+      .all(PROJECT_BOARD_PREFIX) as Array<{ id: string }>;
+    return {
+      client: candidate,
+      openedIno: statSync(dbPath).ino,
+      snapshotCoverage: new Set(provenProjects.map(({ id }) => id)),
+      rebuiltOnOpen: false,
+      rebuildCountDelta: 0,
+    };
+  } catch (err) {
+    if (candidate?.isOpen) {
+      candidate.close();
+    }
+    if (
+      !isCorruptionOrSchemaError(err) &&
+      !isUnavailableFileError(err) &&
+      !isSqliteOpenError(err)
+    ) {
+      throw err;
+    }
+    const fresh = createFreshProjectionClient(dbPath);
+    return { ...fresh, snapshotCoverage: new Set(), rebuiltOnOpen: true, rebuildCountDelta: 1 };
+  }
+}
+
+export function isProjectionDiskTampered(dbPath: string, openedIno: number | null): boolean {
+  if (dbPath === ":memory:") return false;
+  try {
+    if (!existsSync(dbPath)) return true;
+    const stats = statSync(dbPath);
+    if (stats.ino !== openedIno) return true;
+    return !hasValidSqliteHeader(dbPath);
+  } catch (err) {
+    if (isUnavailableFileError(err)) return true;
+    throw err;
+  }
 }

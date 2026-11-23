@@ -8,6 +8,7 @@ import {
   type ErrorComponentProps,
   lazyRouteComponent,
   Outlet,
+  type RouterHistory,
   redirect,
 } from "@tanstack/react-router";
 import type { ReactNode } from "react";
@@ -344,13 +345,17 @@ const routeTree = rootRoute.addChildren([
   factoryViewRoute,
 ]);
 
-export const router = createRouter({
-  routeTree,
-  defaultPreload: "intent",
-  // A page whose chunk takes longer than a second (a slow link) shows a spinner meanwhile.
-  defaultPendingComponent: PanelLoading,
-  defaultErrorComponent: RouteError,
-});
+export const createAppRouter = (history?: RouterHistory) =>
+  createRouter({
+    routeTree,
+    history,
+    defaultPreload: "intent",
+    // A page whose chunk takes longer than a second (a slow link) shows a spinner meanwhile.
+    defaultPendingComponent: PanelLoading,
+    defaultErrorComponent: RouteError,
+  });
+
+export const router = createAppRouter();
 
 declare module "@tanstack/react-router" {
   interface Register {

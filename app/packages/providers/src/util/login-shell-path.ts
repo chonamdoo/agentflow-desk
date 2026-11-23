@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
 
 /**
  * An app started from the macOS Dock or Finder (or a Linux desktop launcher) gets the system's
@@ -40,9 +41,11 @@ export function usesLoginShellPath(platform: NodeJS.Platform = process.platform)
  * the PATH as it is".
  */
 export function readLoginShellPath(
-  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<string | null> {
   const env = opts.env ?? process.env;
+  if (env.CODEDEN_LOGIN_SHELL === "0") return Promise.resolve(null);
+  if (opts.signal?.aborted) return Promise.resolve(null);
   const shell = env.SHELL?.startsWith("/") ? env.SHELL : "/bin/sh";
   const mark = `_CODEDEN_PATH_${randomBytes(8).toString("hex")}_`;
   // `echo`, `;` and an absolute `printenv` work the same in sh, bash, zsh and fish.
@@ -50,15 +53,23 @@ export function readLoginShellPath(
   return new Promise((resolve) => {
     let out = "";
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
+    const onAbort = () => {
+      stopGroup(child?.pid);
+      child?.stdout?.destroy();
+      finish(null);
+    };
     const finish = (value: string | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
       resolve(value);
     };
-    let child: ReturnType<typeof spawn>;
     try {
       child = spawn(shell, ["-i", "-l", "-c", script], {
+        cwd: homedir(),
         // Its own process group, so a timeout stops whatever the startup files started too.
         detached: true,
         stdio: ["ignore", "pipe", "ignore"],
@@ -74,8 +85,14 @@ export function readLoginShellPath(
       resolve(null);
       return;
     }
-    const timer = setTimeout(() => {
-      stopGroup(child.pid);
+    if (opts.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      stopGroup(child?.pid);
+      child?.stdout?.destroy();
       finish(null);
     }, opts.timeoutMs ?? 5_000);
     timer.unref?.();
@@ -85,8 +102,8 @@ export function readLoginShellPath(
       // the pipe open must not keep this waiting.
       const value = parseMarkedPath(out, mark);
       if (value) {
-        child.stdout?.destroy();
-        child.unref();
+        child?.stdout?.destroy();
+        child?.unref();
         finish(value);
       }
     });
@@ -100,7 +117,11 @@ function stopGroup(pid: number | undefined): void {
   try {
     process.kill(-pid, "SIGKILL");
   } catch {
-    // Already gone.
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
   }
 }
 
@@ -159,6 +180,12 @@ export async function applyLoginShellPath(opts: LoginShellPathOptions = {}): Pro
   if (!usesLoginShellPath(opts.platform)) return [];
   // An escape hatch for a shell whose startup files misbehave without a terminal.
   if ((opts.env ?? process.env).CODEDEN_LOGIN_SHELL === "0") return [];
+  if ((opts.env ?? process.env).CODEDEN_LOGIN_SHELL_APPLIED === "1") {
+    enabled = true;
+    if (opts.env) delete opts.env.CODEDEN_LOGIN_SHELL_APPLIED;
+    else delete process.env.CODEDEN_LOGIN_SHELL_APPLIED;
+    return [];
+  }
   enabled = true;
   return mergeInto(opts, true);
 }

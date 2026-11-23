@@ -34,12 +34,14 @@ function SortableProject({
   project,
   sessions,
   position,
+  fixedOrder,
 }: {
   project: Project;
   sessions: Session[];
   position: GroupPosition;
+  fixedOrder: boolean;
 }) {
-  const sortable = useSortable({ id: project.id });
+  const sortable = useSortable({ id: project.id, disabled: fixedOrder });
   const drag = {
     setNodeRef: sortable.setNodeRef,
     setActivatorNodeRef: sortable.setActivatorNodeRef,
@@ -51,7 +53,14 @@ function SortableProject({
     },
     isDragging: sortable.isDragging,
   };
-  return <ProjectGroup project={project} sessions={sessions} drag={drag} position={position} />;
+  return (
+    <ProjectGroup
+      project={project}
+      sessions={sessions}
+      drag={fixedOrder ? undefined : drag}
+      position={position}
+    />
+  );
 }
 
 /**
@@ -63,11 +72,13 @@ export function SortableProjectGroup({
   projects,
   sessions,
   label,
+  fixedOrder = false,
 }: {
   projects: Project[];
   sessions: Session[];
   /** Group name for screen reader announcements. */
   label: string;
+  fixedOrder?: boolean;
 }) {
   const actions = useProjectActions();
   const sensors = useSensors(
@@ -109,6 +120,7 @@ export function SortableProjectGroup({
             project={project}
             sessions={sessions.filter((s) => s.projectId === project.id)}
             position={{ index, count: projects.length }}
+            fixedOrder={fixedOrder}
           />
         ))}
       </SortableContext>

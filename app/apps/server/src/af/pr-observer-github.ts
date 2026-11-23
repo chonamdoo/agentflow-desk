@@ -8,7 +8,7 @@ interface PrApiRequest {
   number: number;
 }
 
-type PrObservation =
+export type PrObservation =
   | { type: "rateLimited"; waitMs: number }
   | { type: "notModified"; etag: string | null }
   | { type: "pr"; merged: boolean; etag: string | null };

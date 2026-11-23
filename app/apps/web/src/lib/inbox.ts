@@ -16,6 +16,7 @@ const GROUPS: { id: InboxItemKind; title: string; filter: Exclude<InboxFilter, "
   { id: "pr_review", title: "Pull requests ready", filter: "reviews" },
   { id: "spot_check", title: "Spot-checks", filter: "reviews" },
   { id: "run_failed", title: "Failed runs", filter: "problems" },
+  { id: "attach_failed", title: "Worker attachment failures", filter: "problems" },
   { id: "cleanup_failed", title: "Worktrees not removed", filter: "problems" },
   { id: "triage", title: "Triage decisions", filter: "asks" },
   { id: "automation_result", title: "Automation results", filter: "reviews" },
@@ -42,8 +43,11 @@ export function groupInbox(items: InboxItem[], filter: InboxFilter = "all"): Inb
     .filter((g) => g.items.length > 0);
 }
 
-export function isAfInboxItem(item: Pick<InboxItem, "id">): boolean {
-  return item.id.startsWith("af:");
+export function isAfInboxItem(item: Pick<InboxItem, "id"> & { resolution?: unknown }): boolean {
+  return (
+    (typeof item.id === "string" && item.id.startsWith("af:")) ||
+    Boolean((item.resolution as { af?: unknown } | null | undefined)?.af)
+  );
 }
 
 export function splitForDismiss(items: InboxItem[]): { dismiss: InboxItem[]; stay: InboxItem[] } {

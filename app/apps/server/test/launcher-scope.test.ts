@@ -50,6 +50,7 @@ describe("SessionLauncher afScope and auxiliary process controls", () => {
       worktreesDir: join(env.dir, "wt"),
       orchestratorDir: join(env.dir, "orchestrator"),
       tokens: { mint: () => "token" } as unknown as McpTokenStore,
+      resolveAfStateRoot: async () => env.dir,
     });
   });
 
@@ -144,6 +145,7 @@ describe("SessionLauncher afScope and auxiliary process controls", () => {
           name: "session.start",
           sessionId: codexSession.id,
           providerId: "codex",
+          options: expect.objectContaining({ env: { AGENT_FLOW_STATE_ROOT: env.dir } }),
         }),
       ]),
     );
@@ -164,6 +166,7 @@ describe("SessionLauncher afScope and auxiliary process controls", () => {
           name: "session.start",
           sessionId: claudeSession.id,
           providerId: "claude",
+          options: expect.objectContaining({ env: { AGENT_FLOW_STATE_ROOT: env.dir } }),
         }),
       ]),
     );

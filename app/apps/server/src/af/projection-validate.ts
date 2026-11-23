@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type { AfBoardAllSnapshot, AfBoardProjectEntry, AfBoardPrRow } from "./projection-types";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -6,6 +7,34 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNullableString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
+}
+
+export function isValidWorktreePath(value: unknown): value is string {
+  return (
+    typeof value === "string" && value.length > 0 && isAbsolute(value) && !value.includes("\0")
+  );
+}
+
+export function runRequiresWorktree(run: { readonly card_state: string }): boolean {
+  return run.card_state === "WORKING";
+}
+
+export function hasCompleteWorktreeProjection(snapshot: AfBoardAllSnapshot): boolean {
+  if (!Array.isArray(snapshot.projects)) return false;
+  for (const entry of snapshot.projects) {
+    if (!isRecord(entry) || !isRecord(entry.board) || !Array.isArray(entry.board.runs)) {
+      return false;
+    }
+    for (const run of entry.board.runs) {
+      if (!isRecord(run) || typeof run.card_state !== "string") return false;
+      if (run.worktree != null) {
+        if (!isValidWorktreePath(run.worktree)) return false;
+      } else if (runRequiresWorktree(run as { card_state: string })) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 export function validatePrRows(prs: unknown, projectId: string): asserts prs is AfBoardPrRow[] {
@@ -92,6 +121,13 @@ export function validateProjectEntry(entry: unknown, index: number): AfBoardProj
     }
     if (seenRunIds.has(runItem.run)) {
       throw new Error(`Duplicate run id ${runItem.run} at index ${j} for ${entry.id}`);
+    }
+    if (runItem.worktree != null) {
+      if (!isValidWorktreePath(runItem.worktree)) {
+        throw new Error(`Invalid worktree for run ${runItem.run} in ${entry.id}`);
+      }
+    } else if (runRequiresWorktree(runItem as { card_state: string })) {
+      throw new Error(`Missing worktree for WORKING run ${runItem.run} in ${entry.id}`);
     }
     seenRunIds.add(runItem.run);
     validateRunActions(runItem.actions, entry.id, j);

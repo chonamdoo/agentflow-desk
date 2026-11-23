@@ -7,10 +7,10 @@ export interface AfBoardSelf {
 }
 
 export interface AfBoardKit {
-  version: string;
-  digest: string;
+  version: string | null;
+  digest: string | null;
   capabilities: string[];
-  differs_from_machine: boolean;
+  differs_from_machine: boolean | null;
 }
 
 export interface AfBoardLeaf {
@@ -47,6 +47,7 @@ export type AfBoardAction =
       decision: string;
       question: string;
       choices: AfBoardActionChoice[];
+      input?: "text";
       argv?: string[];
     }
   | {
@@ -129,7 +130,7 @@ export interface AfBoardProjectBoard {
   runs: AfBoardRunRow[];
   requests?: AfBoardRequestRow[];
   prs?: AfBoardPrRow[];
-  scope?: { grade: string; root: string | null; [key: string]: unknown };
+  scope?: { grade: string; root: string | null; [key: string]: unknown } | null;
   self?: AfBoardSelf;
   control?: { hold: AfHoldState | null };
   project?: { id: string; path: string; registered: boolean; state_root: string };

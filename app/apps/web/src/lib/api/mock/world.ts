@@ -5,6 +5,7 @@ import type {
   FactoryStatus,
   Item,
   ItemRecord,
+  Project,
   ServerToClientMessage,
   Session,
   SessionSnapshot,
@@ -45,6 +46,7 @@ export class MockWorld {
   conflicts: ConflictRecord[] = structuredClone(conflicts);
   factory = new Map<string, FactoryStatus>();
   files = new Map<string, string>();
+  addedProjects = new Map<string, Project>();
   private log: EventEnvelope[] = [];
   private listeners = new Set<Listener>();
 

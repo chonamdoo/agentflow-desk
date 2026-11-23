@@ -16,6 +16,14 @@ import type {
 } from "@codeden/contracts";
 import type { UtilityModel } from "./utility";
 
+/** Monotonic runner-host timestamps (ms) recorded for worker start and exit. */
+export interface WorkerExecution {
+  readonly startedAtMs: number;
+  readonly exitedAtMs?: number;
+}
+
+export type WorkerStarted = (execution: WorkerExecution) => void;
+
 /**
  * A provider adapter (§7.1), loaded by the runner. One instance per provider; it opens any
  * number of sessions. Adapters translate provider-native protocols into `AgentEvent`s and
@@ -42,7 +50,7 @@ export interface ProviderAdapter {
    * Optional. Returns the unsubscribe function.
    */
   onModelsChanged?(listener: () => void): () => void;
-  openSession(opts: SessionOptions): Promise<ProviderSession>;
+  openSession(opts: SessionOptions, onWorkerStarted?: WorkerStarted): Promise<ProviderSession>;
   /**
    * Copy the conversation behind `resumeToken` into a new one and return the copy's resume
    * token; the original is never written to. Present exactly when `capabilities().fork`.
@@ -96,7 +104,8 @@ export interface ProviderSession {
   readonly events: AsyncIterable<AgentEvent>;
   readonly processExit?: { exitCode: number | null; error: ErrorInfo };
   /** Start a turn. Rejects if a turn is already running. */
-  send(input: UserInput): Promise<void>;
+  send(input: UserInput, options?: { requireLiveWorker: boolean }): Promise<void>;
+  hasLiveWorker?(): boolean;
   /** Inject input into the running turn. Present only when `capabilities().steer`. */
   steer?(input: UserInput): Promise<void>;
   /** Stop the running turn; emits `turn.interrupted`. No-op when idle. */

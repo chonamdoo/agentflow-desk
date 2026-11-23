@@ -26,8 +26,10 @@ import {
   isPureSlashCommand,
   isSessionTurnActive,
 } from "../af/legacy-guard";
+import type { ProjectionProjectRecord } from "../af/projection-db";
 import type { AppServices } from "../services/container";
-import { badRequest, conflict, notFound } from "../services/errors";
+import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
+import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
 import { clientItemRecord } from "../services/sessions/client-items";
 import { exportSessionTranscript } from "../services/sessions/transcript-export";
 import { jsonBody, queryOf } from "./validate";
@@ -37,25 +39,60 @@ import { jsonBody, queryOf } from "./validate";
  * fork, handoff, review, export as Markdown, archive (removes the worktree, §9), unarchive and the
  * queued-message tray. `installToken` is hidden from exports wherever it appears.
  */
-export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLegacyRouteGuard) {
+export function sessionRoutes(
+  s: AppServices,
+  installToken: string,
+  guard?: AfLegacyRouteGuard,
+  prepareProjectGit?: PrepareProjectGit,
+) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
+  const projectView = () =>
+    afProjectView(s.projects.list({ includeArchived: true }), s.projectionDb, s.db, s.store);
   return (
     new Hono()
-      .get("/", queryOf(ListSessionsQuery), (c) => c.json(s.sessionRepo.list(c.req.valid("query"))))
+      .get("/", queryOf(ListSessionsQuery), (c) => {
+        const query = c.req.valid("query");
+        const view = projectView();
+        const ids = query.projectId ? view.storageIds(query.projectId) : undefined;
+        return c.json(s.sessionRepo.list(query, ids).map(view.publicSession));
+      })
       .post("/", jsonBody(StartSessionRequest), async (c) => {
         const req = c.req.valid("json");
         let projectPath: string | null = null;
+        let projectToMaterialize: ProjectionProjectRecord | undefined;
         if (req.projectId) {
-          try {
-            projectPath = s.projects.get(req.projectId).path;
-          } catch {
-            projectPath = null;
+          const view = projectView();
+          const af = view.projected(req.projectId);
+          if (af) {
+            projectPath = af.path;
+            const stored = view.storageProject(req.projectId) ?? view.storageProject(af.id);
+            req.projectId = stored?.id ?? af.id;
+            if (!stored) projectToMaterialize = af;
+          } else {
+            try {
+              projectPath = s.projects.get(req.projectId).path;
+            } catch (err) {
+              if (!(err instanceof ServiceError && err.status === 404)) throw err;
+              projectPath = null;
+            }
           }
         }
         afGuard.assertCreateSessionAllowed(req, projectPath);
         if (req.conflict?.resolution === "join") {
           const joinTarget = s.sessionRepo.find(req.conflict.sessionId)?.session;
           if (joinTarget) afGuard.assertAfSessionLive(joinTarget, "messages");
+        }
+        if (projectToMaterialize) {
+          const git = await prepareProjectGit?.(projectToMaterialize);
+          const { project, materialize } = projectView().projectForStorage(
+            projectToMaterialize.id,
+            git,
+            (path) => afGuard.assertCreateSessionAllowed(req, path),
+          );
+          req.projectId = project.id;
+          if (materialize) {
+            s.store.append([{ type: "project.created", sessionId: null, payload: { project } }]);
+          }
         }
         const result = await s.sessions.start(req);
         if (result.status !== "conflict") {
@@ -68,10 +105,14 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         const record = s.orchestration.conflicts.record(req, result.existing);
         return c.json({ ...result, conflictId: record.id }, 409);
       })
-      .get("/:id", (c) => c.json(s.sessions.detail(c.req.param("id"))))
-      .patch("/:id", jsonBody(UpdateSessionRequest), async (c) =>
-        c.json(await s.sessions.update(c.req.param("id"), c.req.valid("json"))),
-      )
+      .get("/:id", (c) => {
+        const detail = s.sessions.detail(c.req.param("id"));
+        return c.json({ ...detail, session: projectView().publicSession(detail.session) });
+      })
+      .patch("/:id", jsonBody(UpdateSessionRequest), async (c) => {
+        const session = await s.sessions.update(c.req.param("id"), c.req.valid("json"));
+        return c.json(projectView().publicSession(session));
+      })
       .post("/:id/messages", jsonBody(SendMessageRequest), async (c) => {
         const id = c.req.param("id");
         const session = s.sessionRepo.get(id);
@@ -122,10 +163,11 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         const session = s.sessionRepo.get(id);
         const afRun = afGuard.sessionRun(session);
         if (afRun) {
-          await afGuard.abortRun(afRun, session);
-          return c.json(s.sessionRepo.get(id));
+          const completed = await afGuard.abortRun(afRun, session);
+          return c.json(projectView().publicSession(s.sessionRepo.get(id)), completed ? 200 : 202);
         }
-        return c.json(await s.sessions.stop(id));
+        const stopped = await s.sessions.stop(id);
+        return c.json(projectView().publicSession(stopped));
       })
       // A new session continuing this one's conversation and code (§9); 409 when it can't.
       .post("/:id/fork", jsonBody(ForkSessionRequest), async (c) => {
@@ -165,7 +207,7 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
             curr.archivedAt ? curr : { ...curr, archivedAt: new Date().toISOString() },
           );
           return c.json({
-            session: updated,
+            session: projectView().publicSession(updated),
             worktree: { status: "none" as const, message: null },
           });
         }
@@ -188,7 +230,7 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
         const id = c.req.param("id");
         const messageId = c.req.param("messageId");
         const session = s.sessionRepo.get(id);
-        afGuard.assertAfSendNowAllowed(session);
+        await afGuard.assertAfSendNowAllowed(session);
         const queued = s.queue.list(id).find((m) => m.id === messageId);
         if (
           afGuard.sessionRun(session) !== null &&

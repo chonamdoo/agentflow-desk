@@ -1,23 +1,16 @@
 import { AfAttachLoop, type AfAttachLoopDeps } from "./attach-loop";
-import type { Projector } from "./projector";
 
-export function createAfRuntime({
-  projector,
-  shutdown,
-  ...attachDeps
-}: AfAttachLoopDeps & { projector: Projector; shutdown: AbortController }) {
-  const attachLoop = new AfAttachLoop(attachDeps);
+export function createAfRuntime(options: AfAttachLoopDeps) {
+  const attachLoop = new AfAttachLoop(options);
 
   return {
-    projectionDb: attachDeps.db,
+    projectionDb: options.db,
     attachLoop,
-    async start() {
-      await projector.start();
+    async start(projectionStarted: Promise<void> | undefined) {
+      await projectionStarted;
       attachLoop.start();
     },
     stop() {
-      projector.stop();
-      shutdown.abort();
       return attachLoop.stop();
     },
   };

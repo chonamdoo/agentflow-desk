@@ -1,4 +1,6 @@
 import type { InboxItem } from "@codeden/contracts";
+import type { PrObservation } from "./pr-observer-github";
+import type { PrObserverMerge } from "./pr-observer-merge";
 import type { ProjectionCardRecord, ProjectionDb } from "./projection-db";
 import type { AfInvokerLike } from "./routes-table";
 
@@ -82,6 +84,46 @@ export function setRateLimit(state: CardPollState, until: number | undefined, no
   state.rateLimitedUntil = until;
   state.failureWaitSince =
     state.firstFailureAt !== undefined && until !== undefined && until > now ? now : undefined;
+}
+
+export function applyPrObservation(
+  state: CardPollState,
+  response: Exclude<PrObservation, { type: "rateLimited" }>,
+  merge: PrObserverMerge,
+): boolean {
+  if (response.type === "pr") {
+    state.etag = response.etag ?? undefined;
+    state.mergedEtag = response.merged ? response.etag : null;
+    state.observedMergePending = response.merged;
+    if (!response.merged) merge.resetBackoff(state);
+    return state.observedMergePending === true;
+  }
+  if (
+    state.observedMergePending &&
+    (!state.mergedEtag || !response.etag || response.etag !== state.mergedEtag)
+  ) {
+    state.etag = undefined;
+    state.mergedEtag = null;
+    throw new Error("GitHub returned 304 without the verified merged ETag");
+  }
+  return state.observedMergePending === true;
+}
+
+export function createCardPollState(
+  compositeKey: string,
+  card: ProjectionCardRecord,
+): CardPollState {
+  return {
+    compositeKey,
+    project: card.project,
+    cardKey: card.key,
+    card,
+    run: card.run ?? "",
+    consecutiveFailures: 0,
+    afConsecutiveFailures: 0,
+    mergedEtag: null,
+    failureWaitMs: 0,
+  };
 }
 
 export function backoffUntil(

@@ -1,6 +1,10 @@
 import {
+  AfOperationResult,
+  AfStartReceipt,
+  type AfState,
   ArchivedSessionsPage,
   ClaudeSdkStatus,
+  CloneProjectResponse,
   CompactSessionResponse,
   CreateProjectResponse,
   DiffResult,
@@ -106,6 +110,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getSessionSnapshot: (id, query = {}) => {
       const params = new URLSearchParams();
       if (query.turns !== undefined) params.set("turns", String(query.turns));
+      if (query.countEarlier === false) params.set("countEarlier", "false");
       if (query.before) params.set("before", query.before);
       if (query.item) params.set("item", query.item);
       const qs = params.size ? `?${params}` : "";
@@ -146,7 +151,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     // A 409 conflict is persisted by the server (`conflictId`) and listed by `listConflicts`.
     startSession: (input) => fetchStart(origin, input),
     async stopSession(id) {
-      await post(`/sessions/${enc(id)}/stop`);
+      const response = await http.raw("POST", `/sessions/${enc(id)}/stop`);
+      return response.status === 202 ? "pending" : undefined;
     },
     forkSession: (id, req) =>
       post(`/sessions/${enc(id)}/fork`, req ?? {}, (v) => ForkSessionResponse.parse(v)),
@@ -176,6 +182,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     restoreInbox: (ids) => post("/inbox/restore", { ids }, (v) => RestoreInboxResponse.parse(v)),
 
     createProject: (input) => post("/projects", input, (v) => CreateProjectResponse.parse(v)),
+    cloneProject: (input) => post("/projects/clone", input, (v) => CloneProjectResponse.parse(v)),
     updateProject: (id, patch) =>
       call("PATCH", `/projects/${enc(id)}`, patch, (v) => Project.parse(v)),
     executionBackends: ({ projectId, refresh } = {}) => {
@@ -262,6 +269,33 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     speechSummary: (text) =>
       post("/utility/speech-summary", { text }, (v) => SpeechSummaryResponse.parse(v)),
+    afOp: async (op, body) => {
+      const res = await post(`/af/${enc(op)}`, body ?? {}, AfOperationResult.parse);
+      if (res.timedOut) {
+        throw new Error(`af ${op} timed out`);
+      }
+      const reportsPartial = ["abort", "abort-run", "resume", "hold", "reconcile"].includes(op);
+      if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
+        const detail = (res.stderr || res.stdout).trim();
+        throw new Error(
+          detail
+            ? `af ${op} failed (exit ${res.code}): ${detail}`
+            : `af ${op} failed with exit code ${res.code}`,
+        );
+      }
+      if (op === "start") {
+        const receipt = AfStartReceipt.safeParse(res);
+        const card = (body as { card?: unknown } | null | undefined)?.card;
+        if (
+          !receipt.success ||
+          (typeof card === "string" && receipt.data.origin !== `card:${card}`)
+        ) {
+          throw new Error("af start did not confirm the requested run");
+        }
+      }
+      return res;
+    },
+    getAfState: () => get("/af/state", (v) => v as AfState),
 
     browser: httpBrowserApi(http, wsBase),
     agentConfig: httpAgentConfigApi(http),

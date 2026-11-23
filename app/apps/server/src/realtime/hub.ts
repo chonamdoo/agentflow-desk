@@ -37,6 +37,7 @@ interface Client {
   watches: Map<string, Watch>;
   timer: NodeJS.Timeout | undefined;
   inboxPending: boolean;
+  lastProjectionEpoch?: number;
 }
 
 export type InboxSnapshot = Omit<Extract<UiServerMessage, { type: "inbox" }>, "type">;
@@ -53,6 +54,7 @@ export interface WsHubOptions {
    * it, such paths are cut down to their file name.
    */
   artifacts?: ArtifactLookup;
+  presentDomainEvents?: (events: RawEventEnvelope[]) => RawEventEnvelope[];
 }
 
 const noArtifacts: ArtifactLookup = { artifactForPath: () => undefined };
@@ -68,6 +70,7 @@ export class WsHub {
   private readonly unsubscribe: () => void;
   private readonly flushMs: number;
   private readonly artifacts: ArtifactLookup;
+  private projectionEpoch = 0;
 
   constructor(
     private readonly store: EventStore,
@@ -161,6 +164,23 @@ export class WsHub {
     }
   }
 
+  broadcastResync(
+    reason:
+      | "gap"
+      | "too_far_behind"
+      | "server_restarted"
+      | "projection_updated" = "projection_updated",
+  ): void {
+    if (reason === "projection_updated") {
+      this.projectionEpoch += 1;
+    }
+    const head = this.store.headSeq();
+    for (const client of this.clients) {
+      send(client.ws, { type: "resync", reason, seq: head });
+      client.lastProjectionEpoch = this.projectionEpoch;
+    }
+  }
+
   close(): void {
     this.unsubscribe();
     for (const client of this.clients) {
@@ -199,6 +219,10 @@ export class WsHub {
     }
     client.lastSent = Math.max(cursor, head);
     this.sendInbox(client);
+    if (this.projectionEpoch > (client.lastProjectionEpoch ?? 0)) {
+      client.lastProjectionEpoch = this.projectionEpoch;
+      send(client.ws, { type: "resync", reason: "projection_updated", seq: head });
+    }
   }
 
   private sendInbox(client: Client): void {
@@ -293,7 +317,8 @@ export class WsHub {
 
   /** Events as sent to a client: deltas merged, attachment paths mapped. */
   private present(events: RawEventEnvelope[]): RawEventEnvelope[] {
-    return coalesceEvents(events).map((e) => clientEvent(e, this.artifacts));
+    const coalesced = coalesceEvents(events).map((e) => clientEvent(e, this.artifacts));
+    return this.opts.presentDomainEvents?.(coalesced) ?? coalesced;
   }
 }
 

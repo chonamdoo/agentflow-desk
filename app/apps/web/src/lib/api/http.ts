@@ -1,13 +1,46 @@
+export interface ApiRequestErrorDetails {
+  readonly exitCode?: number;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly timedOut?: boolean;
+}
+
 /** A failed API call, with the server's error code when it sent one. */
 export class ApiRequestError extends Error {
+  readonly exitCode?: number;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly timedOut?: boolean;
+
   constructor(
     readonly status: number,
     readonly code: string,
     message: string,
+    details?: ApiRequestErrorDetails,
   ) {
     super(message);
     this.name = "ApiRequestError";
+    if (details) {
+      this.exitCode = details.exitCode;
+      this.stdout = details.stdout;
+      this.stderr = details.stderr;
+      this.timedOut = details.timedOut;
+    }
   }
+}
+
+function formatAfErrorMessage(
+  base: string,
+  code: number,
+  stderr: string,
+  stdout: string,
+  timedOut: boolean,
+): string {
+  const detail = (code !== 0 || timedOut ? stderr || stdout : stderr).trim();
+  const hasExit = new RegExp(`\\bexit(?:\\s+code)?\\s+${code}\\b`, "i").test(base);
+  const withExit = hasExit ? base : `${base} (exit ${code})`;
+  if (!detail || withExit.includes(detail)) return withExit;
+  return `${withExit}: ${detail}`;
 }
 
 export interface Fetcher {
@@ -44,6 +77,10 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
       const payload = (await res.json().catch(() => null)) as {
         error?: string | { code?: string; message?: string };
         feature?: string;
+        code?: number;
+        stdout?: string;
+        stderr?: string;
+        timedOut?: boolean;
       } | null;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
       const errMessage =
@@ -52,12 +89,35 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
             ? `Feature "${payload.feature}" is disabled`
             : payload.error
           : payload?.error?.message;
+      const hasAfResult =
+        typeof payload?.code === "number" && typeof payload?.timedOut === "boolean";
+      const fallbackCode = hasAfResult
+        ? payload.timedOut
+          ? "af_timeout"
+          : "af_failed"
+        : res.status === 404
+          ? "not_found"
+          : "http_error";
+      const afDetails: ApiRequestErrorDetails | undefined = hasAfResult
+        ? {
+            exitCode: payload.code,
+            stdout: typeof payload.stdout === "string" ? payload.stdout : "",
+            stderr: typeof payload.stderr === "string" ? payload.stderr : "",
+            timedOut: payload.timedOut,
+          }
+        : undefined;
+      const finalMessage = afDetails
+        ? formatAfErrorMessage(
+            errMessage ??
+              (afDetails.timedOut ? `${method} ${path} timed out` : `${method} ${path} failed`),
+            afDetails.exitCode ?? 0,
+            afDetails.stderr ?? "",
+            afDetails.stdout ?? "",
+            afDetails.timedOut ?? false,
+          )
+        : (errMessage ?? `${method} ${path} failed (${res.status})`);
       if (res.status === 401) onUnauthorized(errCode ?? "unauthorized");
-      throw new ApiRequestError(
-        res.status,
-        errCode ?? (res.status === 404 ? "not_found" : "http_error"),
-        errMessage ?? `${method} ${path} failed (${res.status})`,
-      );
+      throw new ApiRequestError(res.status, errCode ?? fallbackCode, finalMessage, afDetails);
     }
     return res;
   }

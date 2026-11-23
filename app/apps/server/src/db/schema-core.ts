@@ -133,6 +133,9 @@ export const sessions = sqliteTable(
     usage: json<Usage>("usage"),
     /** How the session was started (workspace fallback, forced conflict reason, queue). */
     startMeta: json<StoredStartMeta>("start_meta"),
+    afRun: text("af_run"),
+    afTask: text("af_task"),
+    afAttempt: integer("af_attempt"),
     /** Structured result from the agent's `finish` tool. */
     result: json<SessionResult>("result"),
     /** Why the provider last refused to open the session (`Session.startError`). */
@@ -159,7 +162,10 @@ export const threads = sqliteTable(
     agentType: text("agent_type"),
     createdAt: text("created_at").notNull(),
   },
-  (t) => [primaryKey({ columns: [t.sessionId, t.id] })],
+  (t) => [
+    primaryKey({ columns: [t.sessionId, t.id] }),
+    index("threads_parent_item").on(t.sessionId, t.parentItemId),
+  ],
 );
 
 export const turns = sqliteTable(
@@ -179,7 +185,10 @@ export const turns = sqliteTable(
     /** What the turn was for (`TurnKind`, from its `turn.started`); null: `work`. */
     kind: text("kind").$type<TurnKind>(),
   },
-  (t) => [primaryKey({ columns: [t.sessionId, t.id] })],
+  (t) => [
+    primaryKey({ columns: [t.sessionId, t.id] }),
+    index("turns_thread_started").on(t.sessionId, t.threadId, t.startedAt),
+  ],
 );
 
 export const items = sqliteTable(
@@ -199,6 +208,8 @@ export const items = sqliteTable(
   (t) => [
     primaryKey({ columns: [t.sessionId, t.id] }),
     index("items_thread").on(t.sessionId, t.threadId, t.position),
+    index("items_turn").on(t.sessionId, t.threadId, t.turnId),
+    index("items_thread_kind").on(t.sessionId, t.threadId, t.kind),
   ],
 );
 

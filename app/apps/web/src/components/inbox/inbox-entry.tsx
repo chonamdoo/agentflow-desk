@@ -1,6 +1,7 @@
 import { type InboxItem, InboxSettlement } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
+import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
 import { QuestionCard } from "@/components/thread/cards/question-card";
@@ -10,7 +11,7 @@ import { ago } from "@/lib/format";
 import { isAfInboxItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
-import type { TranscriptState } from "@/lib/transcript/reducer";
+import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { FactoryInboxCard, factoryInboxKind } from "./factory-inbox";
 import { InboxActions, PrReviewStatus } from "./inbox-actions";
@@ -30,21 +31,28 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
 }
 
 /** The mirrored approval or question, answered with the same card as the transcript. */
-function MirroredRequest({ item, sessionId }: { item: InboxItem; sessionId: string }) {
+function MirroredRequest({ item }: { item: InboxItem }) {
   // The latest turn, reaching back to the request if it is older.
-  const { transcript } = useTranscript(sessionId, {
+  const { transcript, focusedTranscript } = useTranscript(item.sessionId ?? undefined, {
     turns: 1,
     ...(item.itemId ? { item: item.itemId } : {}),
   });
-  const mirrored = item.itemId ? transcript?.items[item.itemId]?.item : undefined;
+  const source =
+    hasLoadedRootTurn(transcript, item.itemId ?? undefined) || !focusedTranscript
+      ? transcript
+      : focusedTranscript;
+  const mirrored = item.itemId ? source?.items[item.itemId]?.item : undefined;
+  if (!item.sessionId) return null;
   if (!transcript) return <Skeleton className="h-24 w-full rounded-xl" />;
   if (mirrored?.kind === "approval_request") {
     const plan =
-      mirrored.action === "plan" && item.itemId ? planBefore(transcript, item.itemId) : undefined;
-    return <ApprovalCard item={mirrored} sessionId={sessionId} compact plan={plan} />;
+      mirrored.action === "plan" && item.itemId && source
+        ? planBefore(source, item.itemId)
+        : undefined;
+    return <ApprovalCard item={mirrored} sessionId={item.sessionId} compact plan={plan} />;
   }
   if (mirrored?.kind === "user_question")
-    return <QuestionCard item={mirrored} sessionId={sessionId} />;
+    return <QuestionCard item={mirrored} sessionId={item.sessionId} />;
   return (
     <div className="rounded-xl border border-border bg-card px-4 py-3">
       <h3 className="text-[14px] font-medium">{item.title}</h3>
@@ -75,7 +83,8 @@ export const FOCUSED_ENTRY =
 export function InboxEntry({ item, focused = false }: { item: InboxItem; focused?: boolean }) {
   const project = useProject(item.projectId);
   const resolved = item.status !== "open";
-  const isRequest = item.kind === "approval" || item.kind === "question";
+  const isAfItem = isAfInboxItem(item);
+  const mirrors = item.kind === "approval" || item.kind === "question";
   return (
     <article
       id={inboxEntryId(item.id)}
@@ -123,8 +132,10 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
           )}
         </span>
       </div>
-      {isRequest && !resolved && item.sessionId ? (
-        <MirroredRequest item={item} sessionId={item.sessionId} />
+      {isAfItem && !resolved ? (
+        <AfInboxCard item={item} />
+      ) : mirrors && !resolved ? (
+        <MirroredRequest item={item} />
       ) : item.kind === "triage" ? (
         <TriageCard item={item} />
       ) : factoryInboxKind(item) ? (
@@ -145,16 +156,11 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
               </p>
             ))}
           {item.kind === "pr_review" && !resolved && <PrReviewStatus item={item} />}
-          {!resolved &&
-            !isRequest &&
-            !(
-              isAfInboxItem(item) &&
-              (item.kind === "run_failed" || item.kind === "cleanup_failed")
-            ) && (
-              <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                <InboxActions item={item} />
-              </div>
-            )}
+          {!resolved && !mirrors && !isAfItem && (
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              <InboxActions item={item} />
+            </div>
+          )}
           {resolved && (
             <p className="mt-2 text-2xs text-status-done">
               Resolved {item.resolvedAt ? ago(item.resolvedAt) : ""}

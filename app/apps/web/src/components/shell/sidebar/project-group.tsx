@@ -3,6 +3,7 @@ import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/
 import { Link } from "@tanstack/react-router";
 import { Archive, Bot, ChevronRight, GripVertical, House, Plus } from "lucide-react";
 import { type CSSProperties, useState } from "react";
+import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
 import { StatusDot } from "@/components/common/status-dot";
 import { statusTone } from "@/lib/format";
 import { useSnapshotData } from "@/lib/queries";
@@ -65,7 +66,7 @@ export function ProjectGroup({
 }: {
   project: Project;
   sessions: Session[];
-  drag: ProjectDrag;
+  drag?: ProjectDrag;
   position: GroupPosition;
 }) {
   const open = useLayoutStore((s) => s.expandedProjects[project.id] ?? false);
@@ -80,84 +81,116 @@ export function ProjectGroup({
   const agents = sortSessions(sessions.filter((s) => s.role === "agent" && !s.archivedAt));
   // Counted by the server: the snapshot carries only the recently archived sessions.
   const archived = useSnapshotData((s) => s.archivedSessionCounts[project.id] ?? 0, 0);
+  const afKit = useSnapshotData(
+    (s) => s.af?.projects?.find((p) => p.id === project.id)?.kit ?? null,
+    null,
+  );
   const visible = showAll ? agents : agents.slice(0, LIMIT);
   const attention = agents.some((s) => s.status === "waiting");
   const running = agents.filter((s) => statusTone[s.status] === "running").length;
 
+  const head = (
+    <div
+      {...drag?.listeners}
+      className={cn(rowBase, "group/head pr-1", homeActive && "text-sidebar-accent-foreground")}
+    >
+      {drag && (
+        <button
+          type="button"
+          ref={drag.setActivatorNodeRef}
+          {...drag.attributes}
+          aria-label={`Reorder ${project.name}`}
+          className="absolute top-1/2 -left-3 flex h-5 w-3 -translate-y-1/2 cursor-grab items-center justify-center rounded-sm text-muted-foreground/70 opacity-0 outline-none transition-opacity group-hover/head:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring active:cursor-grabbing"
+        >
+          <GripVertical className="size-3" />
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={() => toggle(project.id)}
+        className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
+        aria-expanded={open}
+      >
+        <ChevronRight
+          className={cn(
+            "size-3 shrink-0 text-muted-foreground transition-transform duration-150",
+            open && "rotate-90",
+          )}
+        />
+        <ProjectTile project={project} />
+        <span className="truncate font-medium">{project.name}</span>
+        {afKit && (
+          <span className="flex items-center gap-1 text-3xs font-mono text-muted-foreground">
+            <span data-testid="sidebar-af-kit-version">
+              {afKit.version === null ? "kit 없음" : `v${afKit.version}`}
+            </span>
+            {afKit.differs_from_machine && (
+              <span
+                data-testid="sidebar-af-kit-differs"
+                className="rounded bg-amber-500/15 px-1 py-0.2 text-3xs font-medium text-amber-500"
+              >
+                기계와 다름
+              </span>
+            )}
+          </span>
+        )}
+        {!open && (attention || running > 0) && (
+          <span className="ml-auto flex items-center gap-1 pr-1">
+            {attention && <span className="size-1.5 rounded-full bg-status-waiting" />}
+            {running > 0 && (
+              <span className="text-3xs text-muted-foreground tabular-nums">{running}</span>
+            )}
+          </span>
+        )}
+      </button>
+      {afKit && (afKit.version === null || afKit.differs_from_machine) && (
+        <AfKitInstallButton projectId={project.id} testId="sidebar-af-kit-install" />
+      )}
+      {/* Actions never start a drag; the row around them does. */}
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        className="flex items-center opacity-0 transition-opacity group-hover/head:opacity-100 focus-within:opacity-100 has-[[data-state=open]]:opacity-100 touch:opacity-100"
+      >
+        <Link
+          to="/projects/$projectId"
+          params={{ projectId: project.id }}
+          className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-border hover:text-foreground"
+          title="Project home"
+        >
+          <House className="size-3.5" />
+        </Link>
+        <Link
+          to="/projects/$projectId/new"
+          params={{ projectId: project.id }}
+          className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-border hover:text-foreground"
+          title="New session"
+        >
+          <Plus className="size-3.5" />
+        </Link>
+        {drag && <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />}
+      </div>
+    </div>
+  );
+
   return (
     <div
-      ref={drag.setNodeRef}
-      style={drag.style}
+      ref={drag?.setNodeRef}
+      style={drag?.style}
       data-project-id={project.id}
       className={cn(
         "flex flex-col gap-px",
         open && "pb-1.5",
-        drag.isDragging &&
+        drag?.isDragging &&
           "relative z-10 rounded-md bg-sidebar shadow-md ring-1 ring-sidebar-border",
       )}
     >
-      <RowMenu menu={menu} entries={entries}>
-        <div
-          {...drag.listeners}
-          className={cn(rowBase, "group/head pr-1", homeActive && "text-sidebar-accent-foreground")}
-        >
-          <button
-            type="button"
-            ref={drag.setActivatorNodeRef}
-            {...drag.attributes}
-            aria-label={`Reorder ${project.name}`}
-            className="absolute top-1/2 -left-3 flex h-5 w-3 -translate-y-1/2 cursor-grab items-center justify-center rounded-sm text-muted-foreground/70 opacity-0 outline-none transition-opacity group-hover/head:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring active:cursor-grabbing"
-          >
-            <GripVertical className="size-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => toggle(project.id)}
-            className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
-            aria-expanded={open}
-          >
-            <ChevronRight
-              className={cn(
-                "size-3 shrink-0 text-muted-foreground transition-transform duration-150",
-                open && "rotate-90",
-              )}
-            />
-            <ProjectTile project={project} />
-            <span className="truncate font-medium">{project.name}</span>
-            {!open && (attention || running > 0) && (
-              <span className="ml-auto flex items-center gap-1 pr-1">
-                {attention && <span className="size-1.5 rounded-full bg-status-waiting" />}
-                {running > 0 && (
-                  <span className="text-3xs text-muted-foreground tabular-nums">{running}</span>
-                )}
-              </span>
-            )}
-          </button>
-          {/* Actions never start a drag; the row around them does. */}
-          <div
-            onPointerDown={(e) => e.stopPropagation()}
-            className="flex items-center opacity-0 transition-opacity group-hover/head:opacity-100 focus-within:opacity-100 has-[[data-state=open]]:opacity-100 touch:opacity-100"
-          >
-            <Link
-              to="/projects/$projectId"
-              params={{ projectId: project.id }}
-              className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-border hover:text-foreground"
-              title="Project home"
-            >
-              <House className="size-3.5" />
-            </Link>
-            <Link
-              to="/projects/$projectId/new"
-              params={{ projectId: project.id }}
-              className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-border hover:text-foreground"
-              title="New session"
-            >
-              <Plus className="size-3.5" />
-            </Link>
-            <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />
-          </div>
-        </div>
-      </RowMenu>
+      {drag ? (
+        <RowMenu menu={menu} entries={entries}>
+          {head}
+        </RowMenu>
+      ) : (
+        head
+      )}
 
       {open && (
         <div className={childGroup}>

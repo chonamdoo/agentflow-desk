@@ -3,8 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { findMigrationsDir, openDatabase } from "../src/db/client";
+import { rowToSession } from "../src/db/rows";
+import { sessions } from "../src/db/schema";
+import { EventStore } from "../src/events/store";
 import { SearchBackfill } from "../src/services/search/backfill";
 import { SEARCH_TOKENIZER } from "../src/services/search/trigrams";
+import { sampleSession } from "./helpers";
 import { removeTree } from "./support/remove-tree";
 
 const all = findMigrationsDir();
@@ -97,6 +101,68 @@ function expectFullSchema(file: string): void {
 
 afterEach(async () => {
   for (const dir of temps.splice(0)) await removeTree(dir);
+});
+
+it("backfills AF session display columns from both start metadata layouts", () => {
+  const file = join(tempDir(), "legacy-af.db");
+  const old = openDatabase(
+    file,
+    partialMigrations((name) => !name.endsWith("_af_session_fields")),
+  );
+  const scope = { run: "run-1", task: "t1", attempt: 0, statusFile: "/work/status" };
+  try {
+    expect(columns(old.client, "sessions")).not.toContain("af_run");
+    const insert = old.client.prepare(`INSERT INTO sessions
+      (id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at, start_meta)
+      VALUES (?, 'agent', '{"kind":"user"}', 'work', 'request:work', '{"projectId":null}',
+        'fake', 'auto', 'idle', '/work', ?, ?, ?)`);
+    for (const [id, meta] of [
+      ["direct", { afScope: scope }],
+      ["nested", { meta: { af_run: "run-1", afScope: scope } }],
+      ["legacy", {}],
+    ] as const) {
+      insert.run(id, sampleSession.createdAt, sampleSession.updatedAt, JSON.stringify(meta));
+    }
+  } finally {
+    old.close();
+  }
+
+  const upgraded = openDatabase(file);
+  try {
+    const rows = upgraded.db.select().from(sessions).orderBy(sessions.id).all();
+    expect(rows).toMatchObject([
+      { id: "direct", afRun: "run-1", afTask: "t1", afAttempt: 0 },
+      { id: "legacy", afRun: null, afTask: null, afAttempt: null },
+      { id: "nested", afRun: "run-1", afTask: "t1", afAttempt: 0 },
+    ]);
+    for (const row of rows) {
+      if (row.id === "legacy") expect(rowToSession(row).af_run).toBeUndefined();
+      else expect(rowToSession(row)).toMatchObject({ af_run: "run-1", afScope: scope });
+    }
+  } finally {
+    upgraded.close();
+  }
+});
+
+it("projects AF session display fields from session events", () => {
+  const database = openDatabase(":memory:");
+  try {
+    const afScope = { run: "run-1", task: "t1", attempt: 2, statusFile: "/work/status" };
+    const store = new EventStore(database.db);
+    store.append([
+      {
+        type: "session.created",
+        sessionId: sampleSession.id,
+        payload: { session: { ...sampleSession, afScope } },
+      },
+    ]);
+    const row = database.db.select().from(sessions).get();
+    expect(row).toMatchObject({ afRun: "run-1", afTask: "t1", afAttempt: 2 });
+    if (!row) throw new Error("Session projection is missing");
+    expect(rowToSession(row)).toMatchObject({ af_run: "run-1", afScope });
+  } finally {
+    database.close();
+  }
 });
 
 // Each case creates and migrates SQLite databases through every migration; on a busy Windows

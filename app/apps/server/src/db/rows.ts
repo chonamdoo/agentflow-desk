@@ -76,8 +76,12 @@ export function rowToProject(r: ProjectRow): Project {
 
 /** Session columns only; `usage` and `startMeta` are written separately. */
 export function sessionToRow(s: Session): Omit<SessionRow, "usage" | "startMeta"> {
+  const { af_run, afScope, ...session } = s;
   return {
-    ...s,
+    ...session,
+    afRun: af_run ?? afScope?.run ?? null,
+    afTask: afScope?.task ?? null,
+    afAttempt: afScope?.attempt ?? null,
     planMode: s.planMode ?? false,
     checks: s.checks ?? null,
     result: s.result ?? null,
@@ -99,17 +103,18 @@ export function rowToSession(r: SessionRow): Session {
       }
     | null
     | undefined;
-  if (!meta) return session;
-  const af_run = meta.af_run ?? meta.meta?.af_run;
-  const afScope = meta.afScope ?? meta.meta?.afScope;
-  if (af_run !== undefined || afScope !== undefined) {
-    return {
-      ...session,
-      ...(af_run !== undefined ? { af_run } : {}),
-      ...(afScope !== undefined ? { afScope } : {}),
-    };
-  }
-  return session;
+  const af_run = r.afRun ?? meta?.af_run ?? meta?.meta?.af_run;
+  const scope = meta?.afScope ?? meta?.meta?.afScope;
+  const afScope = scope && {
+    ...scope,
+    ...(r.afTask != null ? { task: r.afTask } : {}),
+    attempt: r.afAttempt ?? scope.attempt,
+  };
+  return {
+    ...session,
+    ...(af_run !== undefined ? { af_run } : {}),
+    ...(afScope !== undefined ? { afScope } : {}),
+  };
 }
 
 export function inboxToRow(i: InboxItem): InboxRow {
@@ -147,7 +152,7 @@ export function rowToThread(r: typeof threads.$inferSelect): Thread {
   return r;
 }
 
-export function rowToTurn(r: typeof turns.$inferSelect): Turn {
+export function rowToTurn(r: typeof turns.$inferSelect & { rowId?: number }): Turn {
   const { usage: _usage, ...turn } = r;
   return { ...turn, status: r.status as Turn["status"] };
 }

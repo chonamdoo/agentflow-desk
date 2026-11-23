@@ -2,16 +2,23 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CODEDEN_VERSION, InboxItem, RUNNER_PROTOCOL_VERSION } from "@codeden/contracts";
-import { FakeProvider, ProviderRegistry, type ProviderSession } from "@codeden/providers";
+import {
+  FakeProvider,
+  type ProviderAdapter,
+  ProviderRegistry,
+  type ProviderSession,
+} from "@codeden/providers";
 import { SessionHost } from "@codeden/runner";
 import { afterEach, expect, it, vi } from "vitest";
 import { type AfInvoker, createAfInvoker } from "../../src/af/invoke";
 import { markLoginShellPathApplied, resetLoginShellPathApplied } from "../../src/af/tools";
 import { HttpListener } from "../../src/network/listener";
+import { createApi } from "../../src/routes/api";
 import { inboxRoutes } from "../../src/routes/inbox";
 import { findOrStartRunner, openLoopbackTransport } from "../../src/runner/transport-loopback";
 import { type RunningServer, startServer } from "../../src/server";
 import { removeTree } from "../support/remove-tree";
+import { admitWorker } from "./attach-loop-fixture";
 
 vi.mock("../../src/af/invoke", { spy: true });
 vi.mock("../../src/runner/transport-loopback", { spy: true });
@@ -155,13 +162,24 @@ it("projects and attaches af workers at startup, forwards exits to the inbox, an
   const provider = new FakeProvider({ reply });
   const opened: ProviderSession[] = [];
   const open = provider.openSession.bind(provider);
-  vi.spyOn(provider, "openSession").mockImplementation(async (options) => {
-    const session = await open(options);
-    opened.push(session);
-    return session;
-  });
+  vi.spyOn(provider as ProviderAdapter, "openSession").mockImplementation(
+    async (options, onWorkerStarted) => {
+      const scope = options.afScope;
+      if (!scope) throw new Error("Missing AF scope for attached worker");
+      admitWorker(scope);
+      const session = await open(options);
+      onWorkerStarted?.({ startedAtMs: Number(process.hrtime.bigint()) / 1e6 });
+      opened.push(session);
+      return session;
+    },
+  );
   connectRunner(provider);
-  vi.spyOn(HttpListener.prototype, "listen").mockResolvedValue(12346);
+  vi.spyOn(HttpListener.prototype, "listen").mockImplementation(async () => {
+    expect(invoke.mock.calls.filter(([call]) => call.argv[0] === "host")).toMatchObject([
+      [{ argv: ["host", "id"], kind: "read" }],
+    ]);
+    return 12346;
+  });
   const running = await startServer({
     port: 0,
     dataDir: home,
@@ -177,6 +195,9 @@ it("projects and attaches af workers at startup, forwards exits to the inbox, an
   await vi.waitFor(() =>
     expect(runtime?.projectionDb.getCard(project, key)?.card_state).toBe("IDLE"),
   );
+  expect(running.projectionDb).toBe(runtime?.projectionDb);
+  expect(invoke.mock.calls.filter(([call]) => call.argv.includes("--watch"))).toHaveLength(1);
+  expect(invoke.mock.calls.filter(([call]) => call.argv[0] === "host")).toHaveLength(1);
   await vi.waitFor(() => expect(reply).toHaveBeenCalledWith(expect.stringContaining("af status")), {
     timeout: 12_000,
   });
@@ -212,6 +233,33 @@ it("projects and attaches af workers at startup, forwards exits to the inbox, an
       body: expect.stringContaining("exit code 7. Stderr: stderr tail"),
     },
   ]);
+  const api = createApi({
+    services: running.services,
+    startedAt: Date.now(),
+    runnerStatus: () => running.runners.status(),
+    network: {
+      network: running.network,
+      sessionCookie: () => "session",
+      tokenCookie: () => "token",
+      token,
+    },
+    shutdown: () => {},
+    projectionStatus: () => running.projector?.projectionStatus() ?? "unavailable",
+  });
+  expect(await (await api.request("/snapshot")).json()).toMatchObject({
+    inbox: [{ kind: "attach_failed", projectId: project }],
+  });
+  expect(await (await api.request("/activity")).json()).toMatchObject({ inbox: 1 });
+  const dismiss = await api.request("/inbox/dismiss", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ filter: { projectId: project, kinds: ["attach_failed"] } }),
+  });
+  expect(dismiss.status).toBe(200);
+  expect(await dismiss.json()).toMatchObject({
+    dismissed: 0,
+    skippedAfIds: [`af:${project}:${key}:attach_failed`],
+  });
   expect(watchSignal?.aborted).toBe(false);
 
   const opening = Promise.withResolvers<void>();

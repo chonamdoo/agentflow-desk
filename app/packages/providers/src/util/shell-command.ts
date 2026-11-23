@@ -14,6 +14,16 @@ export function defaultShell(
   return env.SHELL || "/bin/bash";
 }
 
+const LOGIN_SHELLS = new Set(["zsh", "bash", "sh", "ksh", "dash", "fish", "tcsh", "csh"]);
+
+export function defaultShellArgs(
+  shell: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (platform !== "darwin") return [];
+  return LOGIN_SHELLS.has(path.posix.basename(shell).toLowerCase()) ? ["-l"] : [];
+}
+
 /** How a shell parses a command line. */
 export type ShellSyntax = "powershell" | "cmd" | "posix";
 

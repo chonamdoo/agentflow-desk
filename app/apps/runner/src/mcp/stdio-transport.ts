@@ -5,6 +5,7 @@ import { ReadBuffer, serializeMessage } from "@modelcontextprotocol/sdk/shared/s
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import crossSpawn from "cross-spawn";
+import { captureProcessLife, type ProcessLife } from "../process/tree";
 
 /** Starts the server process: `cross-spawn` by default, a fake child in tests. */
 export type SpawnServer = (
@@ -39,6 +40,7 @@ export class McpStdioTransport implements Transport {
 
   /** The server process, from spawn on; null when it could not be started. */
   pid: number | null = null;
+  life?: ProcessLife;
   private child: ChildProcess | null = null;
   private readonly buffer = new ReadBuffer();
 
@@ -48,6 +50,7 @@ export class McpStdioTransport implements Transport {
     if (this.child) throw new Error("Already started");
     const spawn = this.params.spawn ?? crossSpawn;
     return new Promise((resolve, reject) => {
+      const startedAt = Date.now();
       const child = spawn(this.params.command, this.params.args, {
         cwd: this.params.cwd,
         env: this.params.env,
@@ -56,6 +59,7 @@ export class McpStdioTransport implements Transport {
         detached: process.platform !== "win32",
       });
       this.child = child;
+      this.life = captureProcessLife(child, startedAt);
       child.once("error", (error) => {
         reject(error);
         this.onerror?.(error);

@@ -1,42 +1,7 @@
 import { describe, expect, it } from "vitest";
-import {
-  killTreeAndOrphans,
-  type ProcessEntry,
-  parseProcessRows,
-  type TreeOps,
-  treeIn,
-} from "../src/process/tree";
-
-/**
- * Finding what a process started (#412). On Windows a process keeps the pid of a parent that
- * exited, and pids are reused: processes naming a pid as their parent may have been started by
- * an earlier process that had it, and must never be killed with it.
- */
-
-const row = (pid: number, ppid: number, startedAt: number | null): ProcessEntry => ({
-  pid,
-  ppid,
-  startedAt,
-});
-
-/** A check's shell, pid 100, alive from 10 s to 20 s after the epoch; it has exited. */
-const life = { startedAt: 10_000, endedAt: 20_000 };
-const rows = [
-  // An earlier process with pid 100 started these (a browser, a sync client); its pid was reused.
-  row(200, 100, 5_000),
-  row(201, 200, 6_000),
-  // What the shell started, and what that started in turn.
-  row(300, 100, 12_000),
-  row(301, 300, 13_000),
-  // An earlier process with pid 300 started this one.
-  row(302, 300, 11_000),
-  // A later process with pid 100 started this one, after the shell exited.
-  row(400, 100, 25_000),
-  // No start time to check.
-  row(500, 100, null),
-  // Reported a clock tick before the spawn time taken in Node.
-  row(600, 100, 9_990),
-];
+import { parsePsTable } from "../src/process/table";
+import { parseProcessRows, treeIn } from "../src/process/tree";
+import { life, row, rows } from "./process-tree-fixtures";
 
 describe("treeIn", () => {
   it("on Windows, follows a parent id only to processes started during the parent's life", () => {
@@ -48,6 +13,28 @@ describe("treeIn", () => {
     expect(treeIn(running, 100, { checkStarts: true })).toEqual([300, 400, 301]);
     expect(treeIn(rows, 100, { checkStarts: true })).toEqual([]);
   });
+
+  it.each(["POSIX", "CIM"])(
+    "bounds every parent edge to its observation in a mixed %s inventory",
+    (inventory) => {
+      const root = row(100, 1, 10_000);
+      const parent = {
+        ...row(200, 100, 12_000),
+        observedAt: inventory === "POSIX" ? 19_000 : undefined,
+      };
+      const genuine = row(300, 200, 18_000);
+      const fromReusedParent = row(400, 200, 19_500);
+      const snapshot = [root, parent, genuine, fromReusedParent];
+      expect(
+        treeIn(snapshot, root.pid, {
+          checkStarts: true,
+          root: { startedAt: 10_000, endedAt: 20_000 },
+          observedAt: inventory === "POSIX" ? 20_000 : 19_000,
+          slackMs: 0,
+        }),
+      ).toEqual([parent.pid, genuine.pid]);
+    },
+  );
 
   it("follows parent ids as they are where orphans get a new parent (POSIX)", () => {
     expect(treeIn(rows, 100, { checkStarts: false })).toEqual([
@@ -61,33 +48,16 @@ describe("treeIn", () => {
       row(11, 10, null),
     ]);
   });
-});
 
-describe("killTreeAndOrphans on Windows", () => {
-  const ops = (alive: boolean, killed: number[]): TreeOps => ({
-    platform: "win32",
-    table: async () => rows,
-    isAlive: () => alive,
-    now: () => 20_000,
-    killTree: async () => {
-      throw new Error("never taskkill /T on Windows");
-    },
-    killProcess: (pid) => killed.push(pid),
-    killGroup: () => {
-      throw new Error("no process groups on Windows");
-    },
-  });
-
-  it("never kills a process an earlier owner of the pid started", async () => {
-    const killed: number[] = [];
-    await killTreeAndOrphans(100, life, { ops: ops(true, killed) });
-    // The shell was seen exiting: its pid is no longer its own, so only what it started goes.
-    expect(killed).toEqual([300, 600, 301]);
-  });
-
-  it("ends a running process first, then what it started before that", async () => {
-    const killed: number[] = [];
-    await killTreeAndOrphans(100, { startedAt: 10_000 }, { ops: ops(true, killed) });
-    expect(killed).toEqual([100, 300, 600, 301]);
+  it("binds Darwin command lines to a stable precise start on both sides of ps", () => {
+    const stamp = "Sat Nov 21 10:00:05 2026";
+    const first = Date.parse(stamp) + 0.125;
+    const before = [row(100, 1, first)];
+    const output = `100 1 ${stamp} node runner.js --home /test`;
+    expect(parsePsTable(output, { before, after: before })[0]?.startedAt).toBe(first);
+    expect(
+      parsePsTable(output, { before, after: [row(100, 1, first + 0.25)] })[0]?.startedAt,
+    ).toBeNull();
+    expect(parsePsTable(output, { before, after: [] })[0]?.startedAt).toBeNull();
   });
 });

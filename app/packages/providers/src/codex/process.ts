@@ -1,7 +1,9 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
+import type { WorkerStarted } from "../adapter";
 import { agentEnv } from "../util/agent-env";
 import { type ResolvedCommand, spawnResolved } from "../util/exec";
-import { type AfScope, readScopeStatus } from "../util/scope";
+import { type AfScope, clearScopeStatus, readScopeStatus } from "../util/scope";
+import { ScopedWorkerLaunch } from "../util/worker-launch";
 import type { InitializeParams, InitializeResponse } from "./protocol";
 import { CodexRpc, type CodexRpcHandlers } from "./rpc";
 
@@ -27,9 +29,13 @@ export async function startAppServer(
     signal?: AbortSignal;
     scope?: AfScope;
     session?: string;
+    onWorkerStarted?: WorkerStarted;
   } = {},
 ): Promise<{ rpc: CodexRpc; info: InitializeResponse }> {
   const env = agentEnv(opts.env);
+  if (opts.scope) clearScopeStatus(opts.scope);
+  const workerLaunch =
+    opts.scope && opts.onWorkerStarted ? new ScopedWorkerLaunch(opts.onWorkerStarted) : undefined;
   const child = spawnResolved(
     exe,
     ["app-server"],
@@ -41,9 +47,10 @@ export async function startAppServer(
     {
       session: opts.session,
       scope: opts.scope,
+      workerLaunch,
     },
   );
-  const rpc = new CodexRpc(child, handlers);
+  const rpc = new CodexRpc(child, handlers, workerLaunch?.finished);
   if (opts.signal) {
     if (opts.signal.aborted) void rpc.close();
     else opts.signal.addEventListener("abort", () => void rpc.close(), { once: true });
@@ -61,8 +68,9 @@ export async function startAppServer(
     rpc.notify("initialized");
     return { rpc, info };
   } catch (error) {
-    rpc.close();
+    const closed = rpc.close();
     if (opts.scope) {
+      await closed;
       const status = readScopeStatus(opts.scope.statusFile);
       if (status?.scope === "refused") {
         const err = new Error(status.code ?? "scope_refused");

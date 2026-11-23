@@ -78,6 +78,16 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("project.created", z.object({ project: Project })),
   globalEvent("project.updated", z.object({ project: Project })),
   globalEvent("project.archived", z.object({ projectId: Id })),
+  /** Reassigns a project ID and its references to the AF ID; backfill may preserve the current path and `sortOrder`. */
+  globalEvent(
+    "project.rekeyed",
+    z.object({
+      fromId: Id,
+      toId: Id,
+      path: z.string().min(1).optional(),
+      sortOrder: z.int().nonnegative().optional(),
+    }),
+  ),
   /**
    * The user rearranged the project list (§13). `projectIds` is every non-archived project in
    * its new order; each one's `sortOrder` becomes its index. Archived projects keep theirs.
@@ -85,7 +95,7 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("projects.reordered", z.object({ projectIds: z.array(Id) })),
   globalEvent("session.created", z.object({ session: Session })),
   /** Any change to a session row, including status transitions. */
-  globalEvent("session.updated", z.object({ session: Session })),
+  globalEvent("session.updated", z.object({ session: Session, originalProjectId: Id.optional() })),
   globalEvent("inbox.created", z.object({ item: InboxItem })),
   globalEvent("inbox.updated", z.object({ item: InboxItem })),
   globalEvent("automation.saved", z.object({ automation: Automation })),

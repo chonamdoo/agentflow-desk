@@ -257,21 +257,35 @@ export class SessionService {
 
     const queued = queuedBehind.length > 0;
     const session = this.buildSession(req, project, { purpose, workKey, scope, queued });
-    const meta: StoredStartMeta = {
-      workspaceMode: workspace.mode,
-      workspaceFallback: null,
-      forced,
-      queuedBehind,
-      // A pending start keeps its pasted images as artifacts, like a queued message.
-      pending: queued
-        ? { input: req.input && this.externalize(session, req.input), workspace }
-        : null,
-    };
-    repo.create(session, meta);
+    const { artifacts } = this.deps;
+    const prepared =
+      req.input &&
+      artifacts.prepareAttachments(req.input, {
+        sessionId: session.id,
+        projectId: session.projectId,
+      });
+    let runnerInput: UserInput | undefined;
+    try {
+      runnerInput =
+        !queued && prepared
+          ? artifacts.resolveAttachments(prepared.input, prepared.events)
+          : undefined;
+      const meta: StoredStartMeta = {
+        workspaceMode: workspace.mode,
+        workspaceFallback: null,
+        forced,
+        queuedBehind,
+        pending: queued ? { input: prepared?.input, workspace } : null,
+      };
+      repo.create(session, meta, prepared?.events);
+    } catch (error) {
+      if (prepared) artifacts.discardUncommitted(prepared.events);
+      throw error;
+    }
     if (queued) {
       return { status: "queued", sessionId: session.id, behind: queuedBehind };
     }
-    this.launchInBackground(session.id, req.input, workspace);
+    this.launchInBackground(session.id, runnerInput, workspace);
     return { status: "started", sessionId: session.id };
   }
 
@@ -327,16 +341,14 @@ export class SessionService {
 
   /** Start a queued session whose blockers finished (called by the queue). */
   startQueued(session: Session): void {
-    const meta = this.deps.repo.find(session.id)?.startMeta;
-    const pending = meta?.pending ?? { workspace: { mode: "worktree" as const } };
-    this.deps.repo.setStartMeta(session.id, (m) => ({
-      ...(m ?? meta ?? fallbackMeta()),
-      pending: null,
-    }));
-    this.deps.repo.update(session.id, (s) =>
-      s.status === "queued" ? { ...s, status: "starting" } : s,
-    );
-    this.launchInBackground(session.id, pending.input, pending.workspace);
+    const { repo } = this.deps;
+    const current = repo.find(session.id);
+    if (current?.session.status !== "queued") return;
+    const meta = current.startMeta ?? fallbackMeta();
+    const pending = meta.pending ?? { workspace: { mode: "worktree" as const } };
+    const input = pending.input ? this.forRunner(current.session, pending.input) : undefined;
+    repo.startQueued(current.session, meta);
+    this.launchInBackground(session.id, input, pending.workspace);
   }
 
   /** Send now, steer or queue (`whenBusy`); `from` labels the message if it is queued. */
@@ -387,7 +399,7 @@ export class SessionService {
     return { status: "sent" };
   }
 
-  async steer(id: string, raw: UserInput): Promise<void> {
+  async steer(id: string, raw: UserInput, options?: { queued: boolean }): Promise<void> {
     const session = this.deps.repo.get(id);
     this.deps.legacyGuard?.assertAfSessionLive(session, "steer");
     if (!BUSY.has(session.status)) throw conflict("No turn is running", "no_turn");
@@ -396,8 +408,14 @@ export class SessionService {
     }
     if (compactionRunning(this.deps.repo, session)) throw compactingRefusal();
     const input = this.forRunner(session, raw);
+    const requireLiveWorker = options?.queued && this.isAfSession(session);
     await this.runnerOf(id)
-      .request({ name: "session.steer", sessionId: id, input })
+      .request({
+        name: "session.steer",
+        sessionId: id,
+        input,
+        ...(requireLiveWorker ? { requireLiveWorker } : {}),
+      })
       .catch((e) => {
         throw toServiceError(e);
       });
@@ -511,21 +529,33 @@ export class SessionService {
     const next = this.deps.outbox.peek(id);
     if (!next) return;
     const session = this.deps.repo.get(id);
-    if (this.deps.legacyGuard && !this.deps.legacyGuard.canAutoDeliverQueue(session)) return;
     if (!FLUSHABLE.has(session.status)) return;
+    const afSession = this.isAfSession(session);
+    if (afSession) {
+      if (!(await this.deps.legacyGuard?.canAutoDeliverQueue(session))) return;
+      if (
+        this.delivering.has(id) ||
+        this.holds.isHeld(id) ||
+        this.deps.outbox.peek(id)?.id !== next.id
+      )
+        return;
+      const current = this.deps.repo.get(id);
+      if (current.archivedAt || !FLUSHABLE.has(current.status)) return;
+    }
     this.deps.outbox.remove(next, "sent");
     try {
-      await this.sendNow(session, next.input, next.from);
+      await this.sendNow(session, next.input, next.from, !afSession);
     } catch (error) {
       if (isTurnRunningError(error)) {
         this.deps.outbox.restore(next);
         this.flushIfSettled(id);
         return;
       }
-      const transient = isTransientRunnerError(error);
+      const transient =
+        isTransientRunnerError(error) || runnerErrorCode(error) === "af_no_live_worker";
       this.holds.hold(id, transient);
       this.deps.outbox.restore(next);
-      if (!transient && session.status !== "failed") {
+      if (!afSession && !transient && session.status !== "failed") {
         this.deps.launcher.fail(id, `send-${Date.now()}`, error);
       }
     }
@@ -574,11 +604,22 @@ export class SessionService {
 
   // ---------------------------------------------------------------- internals
 
+  isAfSession(session: Session): boolean {
+    return Boolean(
+      this.deps.legacyGuard?.sessionRun(session) ?? session.af_run ?? session.afScope?.run,
+    );
+  }
+
   /**
    * Start a turn. Marks the session `delivering` before anything is awaited; messages queued
    * meanwhile are delivered once it is settled again (`flushIfSettled`).
    */
-  private async sendNow(session: Session, raw: UserInput, from: QueueSender): Promise<void> {
+  private async sendNow(
+    session: Session,
+    raw: UserInput,
+    from: QueueSender,
+    allowResume = true,
+  ): Promise<void> {
     this.delivering.add(session.id);
     try {
       // A new message takes over from a check run; the loop's own message comes after its run.
@@ -586,7 +627,7 @@ export class SessionService {
       this.countChecksRound(session.id, raw, from);
       const decorated = this.inputDecorator?.(session, raw, from) ?? { input: raw };
       try {
-        await this.deliver(session, this.forRunner(session, decorated.input));
+        await this.deliver(session, this.forRunner(session, decorated.input), allowResume);
       } catch (error) {
         decorated.failed?.(error);
         throw error;
@@ -624,7 +665,7 @@ export class SessionService {
   }
 
   /** Hand a turn's input to the runner, resuming the session when it no longer hosts it. */
-  private async deliver(session: Session, input: UserInput): Promise<void> {
+  private async deliver(session: Session, input: UserInput, allowResume: boolean): Promise<void> {
     const runner = this.runnerOf(session.id);
     await applyPendingConfig(this.deps.repo, runner, session);
     const previous = session.status;
@@ -638,15 +679,20 @@ export class SessionService {
     try {
       // Cleanup removed the worktree (§9), or a container session's start failed and took its
       // container with it: make it again, then resume through the provider.
-      if (session.worktreeRemovedAt || this.needsSandbox(session)) {
+      if (allowResume && (session.worktreeRemovedAt || this.needsSandbox(session))) {
         await this.deps.launcher.resume(this.deps.repo.get(session.id), input);
         return;
       }
       try {
-        await runner.request({ name: "session.send", sessionId: session.id, input });
+        await runner.request({
+          name: "session.send",
+          sessionId: session.id,
+          input,
+          ...(!allowResume ? { requireLiveWorker: true } : {}),
+        });
       } catch (error) {
         // The runner no longer hosts it (restart, stopped): resume through the provider.
-        if (runnerErrorCode(error) !== "unknown_session") throw error;
+        if (!allowResume || runnerErrorCode(error) !== "unknown_session") throw error;
         await this.deps.launcher.resume(this.deps.repo.get(session.id), input);
       }
     } catch (error) {
@@ -692,10 +738,8 @@ export class SessionService {
     workspace: WorkspaceRequest,
     fork?: LaunchFork,
   ) {
-    const session = this.deps.repo.get(id);
-    const prepared = input ? this.forRunner(session, input) : undefined;
     const promise = this.deps.launcher
-      .launch(id, { input: prepared, workspace, ...(fork ? { fork } : {}) })
+      .launch(id, { input, workspace, ...(fork ? { fork } : {}) })
       .finally(() => this.launching.delete(id));
     this.launching.set(id, promise);
   }

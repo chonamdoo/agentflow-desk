@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { type AfOperationResult, AfStartReceipt } from "@codeden/contracts";
 import { Hono } from "hono";
 import { z } from "zod";
+import { canonicalPath } from "../af/legacy-guard";
 import { UuidSchema } from "../af/routes-schemas";
 import {
   AF_ROUTES,
@@ -11,11 +13,12 @@ import {
   type AfInvokerLike,
   type AfOp,
   type AfResponseMode,
+  type AfStartTarget,
   extractRunActions,
   type ProjectionReader,
   toAfInvokeFn,
 } from "../af/routes-table";
-import { badRequest, notFound } from "../services/errors";
+import { badRequest, notFound, ServiceError } from "../services/errors";
 import { errorResponse } from "./validate";
 
 export type AfLogger = ((message: string) => void) | { readonly error: (message: string) => void };
@@ -31,24 +34,20 @@ export interface AfRouteDeps {
   newRequestId?: () => string;
   newCardId?: () => string;
   onBackgroundError?: (op: string, error: unknown) => void;
+  onAfterOp?: (op: string) => void;
   log?: AfLogger;
 }
 
-export interface AfRouteResponse {
-  code: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-  requested?: string;
-  origin?: string;
-  run?: string;
-}
+export type AfRouteResponse = AfOperationResult;
 
-interface RequestedLine {
-  requested: string;
-  origin?: string;
-  run?: string;
-}
+type AfExecutionOutcome =
+  | { readonly status: 200; readonly body: AfRouteResponse }
+  | {
+      readonly status: 502 | 504;
+      readonly body: AfRouteResponse & {
+        readonly error: { readonly code: string; readonly message: string };
+      };
+    };
 
 function writeLog(logger: AfLogger | undefined, message: string): void {
   if (!logger) return;
@@ -59,7 +58,7 @@ function writeLog(logger: AfLogger | undefined, message: string): void {
   logger.error(message);
 }
 
-function parseRequestedLine(line: string, expectedRequestId?: string): RequestedLine | null {
+function parseRequestedLine(line: string, expected: AfStartTarget): AfStartReceipt | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith("{")) return null;
   let parsed: unknown;
@@ -68,18 +67,18 @@ function parseRequestedLine(line: string, expectedRequestId?: string): Requested
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const record = parsed as Record<string, unknown>;
-  if (typeof record.requested !== "string" || record.requested.length === 0) return null;
-  if (expectedRequestId !== undefined && record.requested !== expectedRequestId) return null;
-  return {
-    requested: record.requested,
-    origin: typeof record.origin === "string" ? record.origin : undefined,
-    run: typeof record.run === "string" ? record.run : undefined,
-  };
+  const receipt = AfStartReceipt.safeParse(parsed);
+  if (
+    !receipt.success ||
+    receipt.data.requested !== expected.requestId ||
+    receipt.data.origin !== expected.origin
+  ) {
+    return null;
+  }
+  return receipt.data;
 }
 
-async function resolveCwd(
+async function resolveProjectTarget(
   cwdScope: AfCwdScope,
   input: Record<string, unknown>,
   deps: AfRouteDeps,
@@ -89,11 +88,29 @@ async function resolveCwd(
   if (typeof project !== "string" || project.length === 0) {
     throw badRequest("Missing project");
   }
+  const ready = await deps.projection.isReady?.();
+  if (ready === "pending") throw notFound(`Unknown project: ${project}`, "project_not_found");
+  if (ready === false) {
+    throw new ServiceError(503, "projection_unavailable", "af board projection is unavailable");
+  }
   const projects = await deps.projection.getProjects();
-  const matched = projects.find((item) => item.id === project);
-  if (matched) return matched.path;
+  const matched =
+    projects.find((item) => item.id === project) ??
+    projects.find((item) => canonicalPath(item.path) === canonicalPath(project));
+  if (matched) {
+    input.project = matched.id;
+    return matched.path;
+  }
   const fallback = deps.resolveProjectPath ? await deps.resolveProjectPath(project) : undefined;
-  if (fallback) return fallback;
+  if (fallback) {
+    const ownedByAnother = projects.some(
+      (item) => canonicalPath(item.path) === canonicalPath(fallback),
+    );
+    if (ownedByAnother) {
+      throw notFound(`Unknown project: ${project}`, "project_not_found");
+    }
+    return fallback;
+  }
   throw notFound(`Unknown project: ${project}`, "project_not_found");
 }
 
@@ -115,23 +132,26 @@ function notifyBackgroundError(
   writeLog(deps.log, `af background call failed for ${op}: ${detail}`);
 }
 
-async function invokeUntilExit(invoke: AfInvokeFn, call: AfCall): Promise<AfRouteResponse> {
+async function invokeUntilExit(invoke: AfInvokeFn, call: AfCall): Promise<AfExecutionOutcome> {
   const result = await invoke({ ...call, human: true });
   return {
-    code: result.code,
-    stdout: result.stdout,
-    stderr: result.stderr,
-    timedOut: result.timedOut,
+    status: 200,
+    body: {
+      code: result.code,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      timedOut: result.timedOut,
+    },
   };
 }
 
 function invokeUntilRequestedLine(
   invoke: AfInvokeFn,
   call: AfCall,
-  expectedRequestId: string | undefined,
+  expected: AfStartTarget,
   onBackgroundFailure: (error: unknown) => void,
-): Promise<AfRouteResponse> {
-  return new Promise<AfRouteResponse>((resolve, reject) => {
+): Promise<AfExecutionOutcome> {
+  return new Promise<AfExecutionOutcome>((resolve, reject) => {
     let httpSettled = false;
 
     const afPromise = Promise.resolve().then(() =>
@@ -141,17 +161,18 @@ function invokeUntilRequestedLine(
         onLine: (line) => {
           call.onLine?.(line);
           if (httpSettled) return;
-          const requested = parseRequestedLine(line, expectedRequestId);
+          const requested = parseRequestedLine(line, expected);
           if (!requested) return;
           httpSettled = true;
           resolve({
-            code: 0,
-            stdout: line,
-            stderr: "",
-            timedOut: false,
-            requested: requested.requested,
-            origin: requested.origin,
-            run: requested.run,
+            status: 200,
+            body: {
+              code: 0,
+              stdout: line,
+              stderr: "",
+              timedOut: false,
+              ...requested,
+            },
           });
         },
       }),
@@ -161,11 +182,66 @@ function invokeUntilRequestedLine(
       (result) => {
         if (!httpSettled) {
           httpSettled = true;
+          if (result.timedOut) {
+            const detail = (result.stderr || result.stdout).trim();
+            resolve({
+              status: 504,
+              body: {
+                error: {
+                  code: "af_start_timeout",
+                  message: detail
+                    ? `af start timed out (exit ${result.code}): ${detail}`
+                    : `af start timed out (exit ${result.code})`,
+                },
+                code: result.code,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                timedOut: true,
+              },
+            });
+            return;
+          }
+          if (result.code !== 0) {
+            const detail = (result.stderr || result.stdout).trim();
+            resolve({
+              status: 502,
+              body: {
+                error: {
+                  code: "af_start_failed",
+                  message: detail
+                    ? `af start failed (exit ${result.code}): ${detail}`
+                    : `af start failed with exit code ${result.code}`,
+                },
+                code: result.code,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                timedOut: false,
+              },
+            });
+            return;
+          }
+          for (const line of result.stdout.split("\n")) {
+            const requested = parseRequestedLine(line, expected);
+            if (requested) {
+              resolve({ status: 200, body: { ...result, ...requested } });
+              return;
+            }
+          }
+          const detail = result.stderr.trim();
           resolve({
-            code: result.code,
-            stdout: result.stdout,
-            stderr: result.stderr,
-            timedOut: result.timedOut,
+            status: 502,
+            body: {
+              error: {
+                code: "invalid_start_response",
+                message: detail
+                  ? `af start did not confirm the requested run (exit ${result.code}): ${detail}`
+                  : `af start did not confirm the requested run (exit ${result.code})`,
+              },
+              code: result.code,
+              stdout: result.stdout,
+              stderr: result.stderr,
+              timedOut: false,
+            },
           });
           return;
         }
@@ -195,14 +271,16 @@ const RESPONSE_EXECUTORS: Readonly<
     (
       invoke: AfInvokeFn,
       call: AfCall,
-      expectedRequestId: string | undefined,
+      expected: AfStartTarget | undefined,
       onBackgroundFailure: (error: unknown) => void,
-    ) => Promise<AfRouteResponse>
+    ) => Promise<AfExecutionOutcome>
   >
 > = Object.freeze({
   exit: (invoke, call) => invokeUntilExit(invoke, call),
-  on_requested_line: (invoke, call, expectedRequestId, onBackgroundFailure) =>
-    invokeUntilRequestedLine(invoke, call, expectedRequestId, onBackgroundFailure),
+  on_requested_line: (invoke, call, expected, onBackgroundFailure) => {
+    if (!expected) throw new ServiceError(500, "missing_start_target", "Missing af start target");
+    return invokeUntilRequestedLine(invoke, call, expected, onBackgroundFailure);
+  },
 });
 
 export function afRoutes(deps: AfRouteDeps) {
@@ -226,13 +304,13 @@ export function afRoutes(deps: AfRouteDeps) {
         throw badRequest(z.prettifyError(parsed.error));
       }
       const inputRecord = parsed.data as Record<string, unknown>;
-      const cwd = await resolveCwd(entry.cwdScope, inputRecord, deps);
-      let expectedRequestId: string | undefined;
+      const cwd = await resolveProjectTarget(entry.cwdScope, inputRecord, deps);
+      let expectedStartTarget: AfStartTarget | undefined;
       const ctx: AfBuildContext = {
         cwd,
         getHostId: async () =>
           typeof deps.hostId === "function" ? deps.hostId() : (deps.hostId ?? ""),
-        resolveRequestId: (candidate) => {
+        resolveStartTarget: (candidate, card) => {
           let resolved: string;
           if (deps.testMode === true && candidate !== undefined) {
             const parsedReqId = UuidSchema.safeParse(candidate);
@@ -243,10 +321,12 @@ export function afRoutes(deps: AfRouteDeps) {
           } else {
             resolved = (deps.newRequestId ?? randomUUID)();
           }
-          expectedRequestId = resolved;
-          return resolved;
+          expectedStartTarget = {
+            requestId: resolved,
+            origin: `card:${card ?? (deps.newCardId ?? randomUUID)()}`,
+          };
+          return expectedStartTarget;
         },
-        newCardId: deps.newCardId ?? randomUUID,
         readRunActions: async (project, run) => {
           try {
             return extractRunActions(await deps.projection.getRun(project, run));
@@ -258,12 +338,17 @@ export function afRoutes(deps: AfRouteDeps) {
         },
       };
       const call = await entry.buildCall(parsed.data, ctx);
-      const responseBody = await RESPONSE_EXECUTORS[entry.responseMode](
+      const executed = await RESPONSE_EXECUTORS[entry.responseMode](
         invokeFn,
         call,
-        expectedRequestId,
+        expectedStartTarget,
         (error) => notifyBackgroundError(deps, op, error),
       );
-      return c.json(responseBody, 200);
+      if (executed.status !== 200) {
+        return c.json(executed.body, executed.status);
+      }
+      const body = entry.mapResult?.(executed.body, call) ?? executed.body;
+      deps.onAfterOp?.(op);
+      return c.json(body, 200);
     });
 }

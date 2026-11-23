@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  AfOperationResult,
   ARCHIVED_SESSIONS_DEFAULT_LIMIT,
   ArchivedSessionsPage,
   ArchivedSessionsQuery,
@@ -27,6 +28,7 @@ import {
   RetryInboxResponse,
   ReviewSessionRequest,
   ReviewSessionResponse,
+  RunnerConnectionStatus,
   SESSION_LOOKUP_MAX,
   SendMessageRequest,
   SessionSnapshot,
@@ -51,6 +53,28 @@ function roundTrip<T>(schema: { parse: (v: unknown) => T }, value: unknown): T {
 }
 
 describe("api schemas", () => {
+  it("round-trips each uploaded file source and keeps workspace mentions source-free", () => {
+    const file = { type: "file", name: "notes.md", path: "notes.md", mediaType: "text/markdown" };
+    const mention = { type: "file", name: "README.md", path: "docs/README.md" };
+    const attachments = [
+      { ...file, source: { type: "base64", data: "IyBOb3Rlcwo=" } },
+      { ...file, source: { type: "artifact", artifactId: "a1" } },
+      {
+        ...file,
+        path: "/artifacts/s1/a1.md",
+        source: { type: "path", path: "/artifacts/s1/a1.md" },
+      },
+      mention,
+    ];
+    const req = roundTrip(SendMessageRequest, { input: { text: "Read the notes", attachments } });
+    expect(req.input.attachments).toEqual(attachments);
+    expect(
+      SendMessageRequest.safeParse({
+        input: { text: "", attachments: [{ ...file, source: { type: "base64", data: "%" } }] },
+      }).success,
+    ).toBe(false);
+  });
+
   it("fills start-session defaults", () => {
     const req = roundTrip(StartSessionRequest, { projectId: "p1", input: { text: "hi" } });
     expect(req.role).toBe("agent");
@@ -430,6 +454,10 @@ describe("api schemas", () => {
   it("pages a session snapshot by root turns", () => {
     expect(roundTrip(SessionSnapshotQuery, {})).toEqual({});
     expect(SessionSnapshotQuery.parse({ turns: "20" })).toEqual({ turns: 20 });
+    expect(SessionSnapshotQuery.parse({ turns: "20", countEarlier: "false" })).toEqual({
+      turns: 20,
+      countEarlier: false,
+    });
     expect(roundTrip(SessionSnapshotQuery, { turns: 20, before: "u9" })).toEqual({
       turns: 20,
       before: "u9",
@@ -452,6 +480,23 @@ describe("api schemas", () => {
     // A server from before paging sent no count: it was always the whole session.
     expect(roundTrip(SessionSnapshot, snapshot).earlierTurns).toBe(0);
     expect(roundTrip(SessionSnapshot, { ...snapshot, earlierTurns: 12 }).earlierTurns).toBe(12);
+    expect(roundTrip(SessionSnapshot, { ...snapshot, hasMoreTurns: true }).hasMoreTurns).toBe(true);
+    const focused = { threads: [], turns: [], items: [] };
+    expect(roundTrip(SessionSnapshot, { ...snapshot, focused }).focused).toEqual(focused);
+  });
+
+  it("round-trips an attached runner's responsiveness and accepts older status messages", () => {
+    const status = {
+      state: "connected",
+      runnerId: "r1",
+      version: "0.0.0",
+      providers: [],
+      lastError: null,
+    };
+    expect(roundTrip(RunnerConnectionStatus, status).responsive).toBeUndefined();
+    expect(roundTrip(RunnerConnectionStatus, { ...status, responsive: false }).responsive).toBe(
+      false,
+    );
   });
 
   it("coerces query strings", () => {
@@ -484,4 +529,25 @@ describe("api schemas", () => {
   it("defaults setup to not completed", () => {
     expect(defaultSettings().setup).toEqual({ completed: false, completedAt: null });
   });
+});
+
+it("round-trips AF project registration with an authoritative ID", () => {
+  const result = {
+    code: 0,
+    stdout: "",
+    stderr: "",
+    timedOut: false,
+    registration: {
+      project: { id: "registered-af-project", path: "/repos/demo" },
+      added: true,
+      kit: { action: "installed", version: "0.2.0", capabilities: ["afdesk/1"] },
+    },
+  };
+  expect(AfOperationResult.parse(JSON.parse(JSON.stringify(result)))).toEqual(result);
+  expect(
+    AfOperationResult.safeParse({
+      ...result,
+      registration: { ...result.registration, project: { path: "/repos/demo" } },
+    }).success,
+  ).toBe(false);
 });

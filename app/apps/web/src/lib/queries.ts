@@ -1,4 +1,11 @@
-import type { Project, ProjectCheck, Session, Snapshot } from "@codeden/contracts";
+import type {
+  Project,
+  ProjectCheck,
+  Session,
+  SessionSnapshot,
+  Snapshot,
+  TranscriptMessage,
+} from "@codeden/contracts";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
@@ -6,7 +13,11 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient } from "./api";
 import { sessionLoader } from "./session-batch";
 import { snapshotQueryOptions } from "./snapshot-inbox";
-import type { TranscriptState } from "./transcript/reducer";
+import {
+  hasEarlierTurns,
+  type TranscriptState,
+  transcriptFromSnapshot,
+} from "./transcript/reducer";
 
 export { snapshotKey } from "./snapshot-inbox";
 
@@ -135,7 +146,15 @@ export function useSession(sessionId: string | undefined): Session | undefined {
 }
 
 export function useProject(projectId: string | null | undefined): Project | undefined {
-  return useSnapshotData((s) => s.projects.find((x) => x.id === projectId), undefined);
+  return useSnapshotData(
+    (s) =>
+      s.projects.find((x) => x.id === projectId) ??
+      s.projects.find((x) => {
+        const afProj = s.af?.projects?.find((af) => af.id === projectId);
+        return Boolean(afProj && x.path === afProj.path);
+      }),
+    undefined,
+  );
 }
 
 const NO_CHECKS: ProjectCheck[] = [];
@@ -160,6 +179,65 @@ export function useProjectChecks(projectId: string): ProjectCheck[] {
 /** Root turns a transcript opens with, and each page of earlier ones adds. */
 export const TRANSCRIPT_PAGE_TURNS = 20;
 
+function transcriptQuery(
+  client: CodeDenClient,
+  sessionId: string | undefined,
+  turns: number,
+  item: string | undefined,
+) {
+  return {
+    queryKey: ["session", sessionId, turns, item ?? null],
+    queryFn: () =>
+      client.getSessionSnapshot(sessionId ?? "", {
+        turns,
+        countEarlier: false,
+        ...(item ? { item } : {}),
+      }),
+    enabled: Boolean(sessionId),
+    staleTime: Infinity,
+  };
+}
+
+function focusedPage(snapshot: SessionSnapshot | undefined): TranscriptState | undefined {
+  if (!snapshot?.focused) return undefined;
+  return transcriptFromSnapshot({
+    ...snapshot,
+    ...snapshot.focused,
+    earlierTurns: 0,
+    hasMoreTurns: false,
+  });
+}
+
+function touchesFocused(page: NonNullable<SessionSnapshot["focused"]>, msg: TranscriptMessage) {
+  const turns = new Set(page.turns.map((turn) => turn.id));
+  const children = new Set(page.threads.filter((t) => t.parentThreadId).map((thread) => thread.id));
+  const items = new Set(page.items.map((entry) => entry.item.id));
+  const cardThreads = new Set(
+    page.items.flatMap((entry) =>
+      entry.item.kind === "subagent" ? [entry.item.childThreadId] : [],
+    ),
+  );
+  return (
+    msg.turns.some((turn) => turns.has(turn.id) || children.has(turn.threadId)) ||
+    msg.items.some((item) => turns.has(item.turnId) || children.has(item.threadId)) ||
+    msg.threads.some(
+      (thread) =>
+        children.has(thread.id) ||
+        cardThreads.has(thread.id) ||
+        (thread.parentItemId && items.has(thread.parentItemId)),
+    )
+  );
+}
+
+export function useFocusedTranscript(sessionId: string, item: string | undefined) {
+  const client = useClient();
+  return useQuery({
+    ...transcriptQuery(client, sessionId, TRANSCRIPT_PAGE_TURNS, item),
+    enabled: Boolean(item),
+    select: focusedPage,
+  }).data;
+}
+
 /**
  * Load a session's transcript into the live store and return it. Only its latest root turns are
  * fetched (`turns`, a page by default), reaching back to `item` when given (a search hit), so a
@@ -171,6 +249,7 @@ export function useTranscript(
   opts: { turns?: number; item?: string } = {},
 ): {
   transcript: TranscriptState | undefined;
+  focusedTranscript: TranscriptState | undefined;
   isLoading: boolean;
   error: Error | null;
 } {
@@ -178,12 +257,7 @@ export function useTranscript(
   const queryClient = useQueryClient();
   const turns = opts.turns ?? TRANSCRIPT_PAGE_TURNS;
   const item = opts.item;
-  const query = useQuery({
-    queryKey: ["session", sessionId, turns, item ?? null],
-    queryFn: () => client.getSessionSnapshot(sessionId ?? "", { turns, ...(item ? { item } : {}) }),
-    enabled: Boolean(sessionId),
-    staleTime: Infinity,
-  });
+  const query = useQuery(transcriptQuery(client, sessionId, turns, item));
   const resynced = useRef(false);
   useEffect(() => {
     if (!query.data) return;
@@ -194,22 +268,36 @@ export function useTranscript(
   const seq = query.data?.seq;
   useEffect(() => {
     if (!sessionId || seq === undefined) return;
+    const { queryKey } = transcriptQuery(client, sessionId, turns, item);
     return client.watchSession(sessionId, seq, (msg) => {
-      if (msg.type === "transcript") useTranscriptsStore.getState().applyTranscript(msg);
-      else {
+      if (msg.type === "transcript") {
+        useTranscriptsStore.getState().applyTranscript(msg);
+        if (item) {
+          const snapshot = queryClient.getQueryData<SessionSnapshot>(queryKey);
+          if (
+            snapshot?.focused &&
+            msg.seq > snapshot.seq &&
+            touchesFocused(snapshot.focused, msg)
+          ) {
+            void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
+          }
+        }
+      } else {
         resynced.current = true;
         void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
       }
     });
-  }, [client, queryClient, sessionId, seq]);
+  }, [client, item, queryClient, sessionId, seq, turns]);
   const transcript = useTranscriptsStore((s) => (sessionId ? s.byId[sessionId] : undefined));
-  return { transcript, isLoading: query.isLoading, error: query.error };
+  const focusedTranscript = useMemo(() => focusedPage(query.data), [query.data]);
+  return { transcript, focusedTranscript, isLoading: query.isLoading, error: query.error };
 }
 
 /** The root turns before a loaded transcript's earliest one, and loading them a page at a time. */
 export interface EarlierTurns {
   /** How many there are on the server (0 once the whole thread is loaded). */
   count: number;
+  hasMore: boolean;
   loading: boolean;
   /** Load the page before the earliest loaded turn into the session's transcript. */
   load: () => void;
@@ -219,14 +307,19 @@ export interface EarlierTurns {
 export function useEarlierTurns(sessionId: string): EarlierTurns {
   const client = useClient();
   const count = useTranscriptsStore((s) => s.byId[sessionId]?.earlierTurns ?? 0);
+  const hasMore = useTranscriptsStore((s) => {
+    const transcript = s.byId[sessionId];
+    return transcript ? hasEarlierTurns(transcript) : false;
+  });
   const page = useMutation({
     mutationFn: async () => {
       const t = useTranscriptsStore.getState().byId[sessionId];
       const before = t?.rootThreadId ? t.threads[t.rootThreadId]?.turnIds[0] : undefined;
-      if (!t || !before || t.earlierTurns === 0) return;
+      if (!t || !before || !hasEarlierTurns(t)) return;
       const snap = await client.getSessionSnapshot(sessionId, {
         turns: TRANSCRIPT_PAGE_TURNS,
         before,
+        countEarlier: false,
       });
       useTranscriptsStore.getState().load(snap);
     },
@@ -234,6 +327,7 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
   });
   return {
     count,
+    hasMore,
     loading: page.isPending,
     load: () => {
       if (!page.isPending) page.mutate();

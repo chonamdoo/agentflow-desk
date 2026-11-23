@@ -21,6 +21,9 @@ export interface AfAttachLoopDeps {
   readonly launcher: Pick<SessionLauncher, "sessionOptions">;
   readonly repo?: SessionRepo;
   readonly stateRoot?: string;
+  readonly getHostId?: () => string;
+  readonly isProjectionReady?: () => boolean;
+  readonly onBackoffChanged?: () => void;
   readonly log?: (message: string) => void;
 }
 
@@ -35,11 +38,11 @@ export interface AfAttachLoopOptions {
   readonly now?: () => number;
 }
 
-export interface WorkerExitInfo {
+interface WorkerExitInfo {
   readonly exitCode?: number | null;
   readonly stderrTail?: string;
-  readonly durationMs?: number;
-  readonly exitedAt?: number;
+  readonly exitedAt: number;
+  readonly workerMonotonicMs?: number;
 }
 
 export interface CardBackoffState {
@@ -84,10 +87,9 @@ export class AfAttachLoop {
   private readonly inFlightLaunches = new Set<string>();
   private readonly sessionToCardMap = new Map<string, string>();
   private readonly cardToSessionMap = new Map<string, string>();
-  private readonly sessionStartTimes = new Map<string, number>();
   private readonly sessionStatusFiles = new Map<string, string>();
+  private readonly workerStarts = new Map<string, { observedAt: number; monotonicMs?: number }>();
   private readonly sessionTokens = new Map<string, string>();
-  private readonly processedExitsForSession = new Set<string>();
   private readonly cardDetails = new Map<string, CardIdentity>();
   private readonly statusDir: string;
   private readonly ownStatusDir: boolean;
@@ -151,15 +153,36 @@ export class AfAttachLoop {
 
   resetBackoff(project: string, cardKey: string): void {
     const compositeKey = `${project}:${cardKey}`;
-    this.backoffStates.delete(compositeKey);
+    this.deleteBackoffState(compositeKey);
   }
 
   getBackoffStates(): CardBackoffState[] {
     return Array.from(this.backoffStates.values());
   }
 
+  private deleteBackoffState(compositeKey: string): void {
+    const hadDeadline = this.backoffStates.get(compositeKey)?.backoffUntil !== undefined;
+    this.backoffStates.delete(compositeKey);
+    if (hadDeadline) this.deps.onBackoffChanged?.();
+  }
+
+  private clearExpiredBackoffDeadlines(now: number): void {
+    let changed = false;
+    for (const [key, state] of this.backoffStates) {
+      if (state.backoffUntil !== undefined && state.backoffUntil <= now) {
+        this.backoffStates.set(key, { ...state, backoffUntil: undefined });
+        changed = true;
+      }
+    }
+    if (changed) this.deps.onBackoffChanged?.();
+  }
+
   async tick(): Promise<AttachTickResult> {
     if (this.inFlightTick || this.shutdown.signal.aborted) {
+      return { attachedCardKeys: [], skippedCardKeys: [], backedOffCardKeys: [] };
+    }
+    this.clearExpiredBackoffDeadlines(this.now());
+    if (this.deps.isProjectionReady?.() === false) {
       return { attachedCardKeys: [], skippedCardKeys: [], backedOffCardKeys: [] };
     }
     this.inFlightTick = this.doTick();
@@ -174,15 +197,19 @@ export class AfAttachLoop {
     const attachedCardKeys: string[] = [];
     const skippedCardKeys: string[] = [];
     const backedOffCardKeys: string[] = [];
-
     const localHostId = await this.resolveLocalHostId();
     if (!localHostId || this.shutdown.signal.aborted) {
       return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
     }
 
     const statusRequestedAt = this.now();
+    const statusRequestedMonotonicMs = Number(process.hrtime.bigint()) / 1e6;
     const hostedSessions = await this.getHostedSessionIds();
-    if (!hostedSessions || this.shutdown.signal.aborted) {
+    if (
+      !hostedSessions ||
+      this.shutdown.signal.aborted ||
+      this.deps.isProjectionReady?.() === false
+    ) {
       return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
     }
 
@@ -194,14 +221,18 @@ export class AfAttachLoop {
         (card.run ?? undefined) !== state.run ||
         (card.card_state !== "IDLE" && card.card_state !== "WORKING")
       ) {
-        this.backoffStates.delete(key);
+        this.deleteBackoffState(key);
         continue;
       }
       const sessionId = this.cardToSessionMap.get(key);
       if (!sessionId || !hostedSessions.has(sessionId)) continue;
-      const startedAt = this.sessionStartTimes.get(sessionId);
-      if (startedAt !== undefined && statusRequestedAt - startedAt > this.fastExitThresholdMs) {
-        this.backoffStates.delete(key);
+      const start = this.workerStarts.get(sessionId);
+      const elapsed =
+        start?.monotonicMs !== undefined
+          ? statusRequestedMonotonicMs - start.monotonicMs
+          : start && statusRequestedAt - start.observedAt;
+      if (elapsed !== undefined && elapsed > this.fastExitThresholdMs) {
+        this.deleteBackoffState(key);
       }
     }
 
@@ -212,28 +243,27 @@ export class AfAttachLoop {
         }
       }
     }
-    if (this.processedExitsForSession.size > 1000) {
-      for (const id of this.processedExitsForSession) {
-        if (!this.sessionToCardMap.has(id)) {
-          this.processedExitsForSession.delete(id);
-        }
-      }
-    }
-
-    const allCards = this.deps.db.getCards();
-    const idleLocalCards = allCards.filter(
-      (c) => c.card_state === "IDLE" && c.host === localHostId,
-    );
-
-    const lockedAfPath = await this.resolveAfPath();
-    if (!lockedAfPath) {
+    const tools = await this.resolveAfTools();
+    if (!tools) {
       return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
     }
 
+    const idleLocalCards = this.deps.db
+      .getCards()
+      .filter((c) => c.card_state === "IDLE" && c.host === localHostId);
     const currentTime = this.now();
 
     for (const card of idleLocalCards) {
-      if (this.shutdown.signal.aborted) break;
+      if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) break;
+      const currentCard = this.deps.db.getCard(card.project, card.key);
+      if (
+        !currentCard ||
+        currentCard.run !== card.run ||
+        currentCard.card_state !== "IDLE" ||
+        currentCard.host !== localHostId
+      ) {
+        continue;
+      }
       const compositeKey = `${card.project}:${card.key}`;
       this.cardDetails.set(compositeKey, {
         project: card.project,
@@ -251,7 +281,7 @@ export class AfAttachLoop {
         continue;
       }
 
-      if (this.isLiveWorkerPresent(card, compositeKey, hostedSessions)) {
+      if (this.isLiveWorkerPresent(currentCard, compositeKey, hostedSessions)) {
         skippedCardKeys.push(compositeKey);
         continue;
       }
@@ -266,11 +296,11 @@ export class AfAttachLoop {
       this.inFlightLaunches.add(compositeKey);
       try {
         const attached = await this.launchWorkerForCard(
-          card,
+          currentCard,
           compositeKey,
           worktree,
           runRecord,
-          lockedAfPath,
+          tools,
         );
         if (attached) {
           attachedCardKeys.push(compositeKey);
@@ -286,6 +316,7 @@ export class AfAttachLoop {
   }
 
   private async resolveLocalHostId(): Promise<string | null> {
+    if (this.deps.getHostId) return this.deps.getHostId() || null;
     if (this.cachedHostId) return this.cachedHostId;
     try {
       const res = await this.deps.invoker.af({
@@ -341,10 +372,8 @@ export class AfAttachLoop {
       if (match) {
         this.cardToSessionMap.set(compositeKey, match.id);
         this.sessionToCardMap.set(match.id, compositeKey);
-        const parsedStart = Date.parse(match.createdAt);
-        if (!Number.isNaN(parsedStart)) {
-          this.sessionStartTimes.set(match.id, parsedStart);
-        }
+        if (match.afScope?.statusFile)
+          this.sessionStatusFiles.set(match.id, match.afScope.statusFile);
         return true;
       }
     }
@@ -357,7 +386,7 @@ export class AfAttachLoop {
     compositeKey: string,
     worktree: string,
     runRecord: { row: Record<string, unknown> } | null,
-    lockedAfPath: string,
+    tools: { afPath: string; stateRoot: string },
   ): Promise<boolean> {
     const sessionId = randomUUID();
     const runId = card.run ?? undefined;
@@ -395,7 +424,7 @@ export class AfAttachLoop {
       task: taskStr,
       attempt: attemptNum,
       statusFile,
-      afPath: lockedAfPath,
+      afPath: tools.afPath,
     };
 
     const rawProvider = runRecord?.row?.provider ?? card.provider;
@@ -461,12 +490,10 @@ export class AfAttachLoop {
 
     this.sessionToCardMap.set(sessionId, compositeKey);
     this.cardToSessionMap.set(compositeKey, sessionId);
-    const startedAt = this.now();
-    this.sessionStartTimes.set(sessionId, startedAt);
     this.sessionStatusFiles.set(sessionId, statusFile);
     this.sessionTokens.set(sessionId, token);
 
-    const options = this.deps.launcher.sessionOptions(session, token);
+    const options = this.deps.launcher.sessionOptions(session, token, tools.stateRoot);
 
     try {
       const result = await this.deps.runner.request(
@@ -495,7 +522,8 @@ export class AfAttachLoop {
       return true;
     } catch (error) {
       const code = runnerErrorCode(error);
-      const scopeStatus = existsSync(statusFile) ? readScopeStatus(statusFile) : null;
+      const trackedStatusFile = this.sessionStatusFiles.get(sessionId);
+      const scopeStatus = trackedStatusFile ? readScopeStatus(trackedStatusFile) : null;
       const isRefused = code === "scope_refused" || scopeStatus?.scope === "refused";
 
       if (isRefused) {
@@ -517,8 +545,8 @@ export class AfAttachLoop {
         this.sessionTokens.delete(sessionId);
         this.cardToSessionMap.delete(compositeKey);
         this.sessionToCardMap.delete(sessionId);
-        this.sessionStartTimes.delete(sessionId);
         this.sessionStatusFiles.delete(sessionId);
+        this.workerStarts.delete(sessionId);
         if (existsSync(statusFile)) {
           try {
             unlinkSync(statusFile);
@@ -531,7 +559,7 @@ export class AfAttachLoop {
         return false;
       }
 
-      if (code === "runner_unavailable" || code === "runner_disconnected") {
+      if (code === "runner_unavailable" || code === "runner_disconnected" || code === "draining") {
         if (this.shutdown.signal.aborted) return false;
         if (this.deps.repo) {
           try {
@@ -555,61 +583,73 @@ export class AfAttachLoop {
           }));
         } catch {}
       }
+      const errObj = error as { exitCode?: number; stderr?: string } | undefined;
+      this.recordScopedExit(sessionId, compositeKey, {
+        exitCode: typeof errObj?.exitCode === "number" ? errObj.exitCode : 1,
+        stderrTail: typeof errObj?.stderr === "string" ? errObj.stderr : errorMessage(error),
+        exitedAt: this.now(),
+        workerMonotonicMs: Number(process.hrtime.bigint()) / 1e6,
+      });
       this.cleanupSession(sessionId, compositeKey, statusFile);
-      if (!this.processedExitsForSession.has(sessionId)) {
-        this.processedExitsForSession.add(sessionId);
-        const errObj = error as { exitCode?: number; stderr?: string } | undefined;
-        const exitCode = typeof errObj?.exitCode === "number" ? errObj.exitCode : 1;
-        const stderrTail = typeof errObj?.stderr === "string" ? errObj.stderr : errorMessage(error);
-        const exitedAt = this.now();
-        this.recordWorkerExit(compositeKey, {
-          exitCode,
-          stderrTail,
-          durationMs: Math.max(0, exitedAt - startedAt),
-          exitedAt,
-        });
-      }
       return false;
     }
   }
 
-  handleProcessEvent(event: RunnerEvent, exitedAt = this.now()): void {
+  handleProcessEvent(event: RunnerEvent, observedAt = this.now()): void {
     if (event.kind !== "session.process") return;
-    if (event.state !== "exited" && event.state !== "crashed") return;
-
     const compositeKey = this.sessionToCardMap.get(event.sessionId);
     if (!compositeKey) return;
 
-    const statusFile = this.sessionStatusFiles.get(event.sessionId);
-    const scopeStatus = statusFile && existsSync(statusFile) ? readScopeStatus(statusFile) : null;
-    const isRefused = scopeStatus?.scope === "refused";
-    const isStoppedOrRunnerExit = event.reason === "stopped" || event.reason === "runner_exit";
-
-    if (isRefused) {
-      this.processedExitsForSession.add(event.sessionId);
-    } else if (!isStoppedOrRunnerExit && !this.processedExitsForSession.has(event.sessionId)) {
-      this.processedExitsForSession.add(event.sessionId);
-      const startTime = this.sessionStartTimes.get(event.sessionId);
-      if (startTime !== undefined) {
-        const stderrTail = event.error?.detail ?? event.error?.message ?? "";
-        this.recordWorkerExit(compositeKey, {
-          exitCode:
-            event.exitCode === undefined ? (event.state === "crashed" ? 1 : 0) : event.exitCode,
-          stderrTail,
-          durationMs: Math.max(0, exitedAt - startTime),
-          exitedAt,
+    if (event.state === "worker_started") {
+      const statusFile = this.sessionStatusFiles.get(event.sessionId);
+      const status = statusFile ? readScopeStatus(statusFile) : null;
+      if (
+        status?.scope === "admitted" &&
+        (event.workerMonotonicMs !== undefined || Math.floor(status.admittedAt) <= observedAt) &&
+        !this.workerStarts.has(event.sessionId)
+      ) {
+        this.workerStarts.set(event.sessionId, {
+          observedAt,
+          monotonicMs: event.workerMonotonicMs,
         });
       }
+      return;
+    }
+    if (event.state !== "exited" && event.state !== "crashed") return;
+
+    const statusFile = this.sessionStatusFiles.get(event.sessionId);
+    const isStoppedOrRunnerExit = event.reason === "stopped" || event.reason === "runner_exit";
+
+    if (!isStoppedOrRunnerExit) {
+      const stderrTail = event.error?.detail ?? event.error?.message ?? "";
+      this.recordScopedExit(event.sessionId, compositeKey, {
+        exitCode:
+          event.exitCode === undefined ? (event.state === "crashed" ? 1 : 0) : event.exitCode,
+        stderrTail,
+        exitedAt: observedAt,
+        workerMonotonicMs: event.workerMonotonicMs,
+      });
     }
 
     this.cleanupSession(event.sessionId, compositeKey, statusFile);
   }
 
-  private recordWorkerExit(compositeKey: string, info: WorkerExitInfo): void {
-    if (info.durationMs !== undefined && info.durationMs > this.fastExitThresholdMs) {
-      this.backoffStates.delete(compositeKey);
+  private recordScopedExit(sessionId: string, compositeKey: string, info: WorkerExitInfo): void {
+    const start = this.workerStarts.get(sessionId);
+    if (!start) return;
+    const elapsed =
+      start.monotonicMs === undefined
+        ? info.exitedAt - start.observedAt
+        : (info.workerMonotonicMs ?? NaN) - start.monotonicMs;
+    if (!(elapsed >= 0)) return;
+    if (elapsed > this.fastExitThresholdMs) {
+      this.deleteBackoffState(compositeKey);
       return;
     }
+    this.recordWorkerExit(compositeKey, info);
+  }
+
+  private recordWorkerExit(compositeKey: string, info: WorkerExitInfo): void {
     const existing = this.backoffStates.get(compositeKey);
     const consecutiveFastExits = (existing?.consecutiveFastExits ?? 0) + 1;
     const maxFastExits = this.options.maxFastExits ?? 3;
@@ -637,6 +677,7 @@ export class AfAttachLoop {
       lastFailedAt: currentTime,
     };
     this.backoffStates.set(compositeKey, newState);
+    if (shouldBackoff) this.deps.onBackoffChanged?.();
   }
 
   private cleanupSession(sessionId: string, compositeKey?: string, statusFile?: string): void {
@@ -645,9 +686,9 @@ export class AfAttachLoop {
       this.cardToSessionMap.delete(key);
     }
     this.sessionToCardMap.delete(sessionId);
-    this.sessionStartTimes.delete(sessionId);
     const targetStatusFile = statusFile ?? this.sessionStatusFiles.get(sessionId);
     this.sessionStatusFiles.delete(sessionId);
+    this.workerStarts.delete(sessionId);
     this.deps.tokens.revokeSession(sessionId);
     this.sessionTokens.delete(sessionId);
     if (targetStatusFile && existsSync(targetStatusFile)) {
@@ -661,6 +702,7 @@ export class AfAttachLoop {
   private async getHostedSessionIds(): Promise<Set<string> | null> {
     try {
       const status = await this.deps.runner.request({ name: "runner.status" }, 10_000);
+      if (status.draining) return null;
       return new Set(status.sessions.map((s) => s.sessionId));
     } catch (error) {
       this.deps.log?.(`attach loop: runner status failed: ${errorMessage(error)}`);
@@ -668,15 +710,15 @@ export class AfAttachLoop {
     }
   }
 
-  private async resolveAfPath(): Promise<string | null> {
-    if (this.options.lockedAfPath) return this.options.lockedAfPath;
+  private async resolveAfTools(): Promise<{ afPath: string; stateRoot: string } | null> {
     try {
       const stateRoot = this.deps.stateRoot ?? (await this.deps.invoker.resolveStateRoot());
       if (!stateRoot) return null;
       const isApplied = this.options.isLoginShellApplied ?? isLoginShellPathApplied;
-      return resolveLockedAfPath(stateRoot, {
-        isLoginShellApplied: isApplied,
-      });
+      const afPath =
+        this.options.lockedAfPath ??
+        resolveLockedAfPath(stateRoot, { isLoginShellApplied: isApplied });
+      return { afPath, stateRoot };
     } catch {
       return null;
     }

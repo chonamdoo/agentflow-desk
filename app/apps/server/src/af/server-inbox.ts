@@ -3,13 +3,15 @@ import { isDeepStrictEqual } from "node:util";
 import type { InboxItem } from "@codeden/contracts";
 import type { InboxSnapshot } from "../realtime/hub";
 import type { AppServices } from "../services/container";
-import { computeMergedAfInbox, mergeInboxItems } from "./inbox";
+import { type AfInboxState, computeMergedAfInbox, mergeInboxItems } from "./inbox";
 
 export interface AfInboxBridgeDeps {
   readonly services: AppServices;
   readonly broadcastInbox: (snapshot: () => InboxSnapshot, unchanged?: boolean) => void;
   readonly observePr: boolean;
   readonly log: (message: string) => void;
+  readonly inboxState?: AfInboxState;
+  readonly isInboxReady?: () => boolean;
 }
 
 export function createAfInboxBridge({
@@ -17,6 +19,8 @@ export function createAfInboxBridge({
   broadcastInbox,
   observePr,
   log,
+  inboxState,
+  isInboxReady,
 }: AfInboxBridgeDeps) {
   const inboxServerId = randomUUID();
   let inboxRevision = 0;
@@ -26,7 +30,8 @@ export function createAfInboxBridge({
   let rebuildWithInboxUpdate: number | undefined;
 
   const readAfInbox = () => {
-    const items = computeMergedAfInbox(services, openInbox);
+    if (isInboxReady && !isInboxReady()) return [];
+    const items = computeMergedAfInbox(services, openInbox, undefined, { state: inboxState });
     if (services.projectionDb.needsRebuildSnapshot()) {
       const { rebuildCount } = services.projectionDb.getStats();
       if (rebuildWithInboxUpdate !== rebuildCount) {

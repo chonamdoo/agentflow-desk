@@ -777,6 +777,8 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
       "projection-types.ts",
       "projection-validate.ts",
       "projection-sqlite.ts",
+      "projection-store.ts",
+      "projection-git.ts",
       "projection-db.ts",
       "projector.ts",
     ]

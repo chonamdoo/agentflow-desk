@@ -9,6 +9,8 @@ import {
   ProjectionDb,
   SnapshotValidationError,
 } from "../../src/af/projection-db";
+import { projectionSnapshot } from "../../src/af/projection-snapshot";
+import type { AfCall } from "../../src/af/routes-table";
 import type { RunningServer } from "../../src/server";
 import { startInProcessServer } from "../support/in-process-server";
 import { removeTree } from "../support/remove-tree";
@@ -38,7 +40,26 @@ it.each([
         ? Response.json({ number: 42, state: "open", merged: false })
         : new Response(null, { status: 503 }),
     );
-    const invoker = vi.fn(async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }));
+    let startupBoardServed = false;
+    const invoker = vi.fn(async (call: AfCall) => {
+      if (call.argv.includes("--watch")) return new Promise<never>(() => {});
+      if (call.argv[0] === "host" && call.argv[1] === "id") {
+        return { code: 0, stdout: "host-1\n", stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "doctor") {
+        return { code: 0, stdout: '{"doctor":{"scope":{}}}', stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "status" && call.argv.includes("--board") && !startupBoardServed) {
+        startupBoardServed = true;
+        return {
+          code: 0,
+          stdout: JSON.stringify(projectionSnapshot(projectionDb, () => {})),
+          stderr: "",
+          timedOut: false,
+        };
+      }
+      return { code: 1, stdout: "", stderr: "unavailable", timedOut: false };
+    });
     const prObserver = new AfPrObserver(
       { db: projectionDb, invoker, fetch: fetchPr },
       { now: () => now },
@@ -60,6 +81,7 @@ it.each([
             cleanup: { pending: [], recovery: [] },
             lock: { held: false },
             card_state: cardState,
+            ...(cardState === "WORKING" ? { worktree: join(home, `wt-${id}`) } : {}),
             actions:
               cardState === "NEEDS_YOU"
                 ? [{ op: "approve", label: `Approve ${id}`, argv: ["continue", "--run", run] }]
@@ -260,7 +282,10 @@ it.each(["TCP", "in-process"])(
         github: { sync: false },
         projectionDb: fx.projDb,
         prObserver: observer,
-        invoker: fx.fakeAf,
+        invoker: fx.startupInvoker({
+          board: () => projectionSnapshot(fx.projDb, () => {}),
+          once: true,
+        }),
       } as const;
       const inProcess = transport === "in-process" ? await startInProcessServer(options) : null;
       const running = inProcess ?? (await (await import("../../src/server")).startServer(options));

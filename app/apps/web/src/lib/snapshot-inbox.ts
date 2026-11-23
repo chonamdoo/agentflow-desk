@@ -115,7 +115,11 @@ export function mergeGuardedSnapshot(
   const afSource = latestAfInbox(queryClient, prev, snap, read, resetSequence, crossedRestart);
   const afInboxVersion = afSource.afInboxVersion;
   retirePreviousInboxServer(queryClient, prev.afInboxVersion, afInboxVersion);
-  if (crossedRestart || (!resetSequence && prev.seq > snap.seq)) {
+  if (
+    crossedRestart ||
+    (!resetSequence &&
+      (prev.seq > snap.seq || (prev.seq === snap.seq && prev.generatedAt > snap.generatedAt)))
+  ) {
     return afSource === prev
       ? prev
       : { ...prev, inbox: replaceAfInbox(prev.inbox, snap.inbox), afInboxVersion };
@@ -127,7 +131,8 @@ export function mergeGuardedSnapshot(
 export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryClient) {
   return queryOptions({
     queryKey: snapshotKey,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
+      signal?.throwIfAborted();
       const read = snapshotReadGuard(queryClient);
       const snap = await client.getSnapshot();
       const prev = queryClient.getQueryData<Snapshot>(snapshotKey);

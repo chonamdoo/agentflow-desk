@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import {
   agentEventToNewEvent,
+  EventEnvelope,
   type ProviderInfo,
   type RunnerCommandName,
   type RunnerCommandOf,
@@ -8,6 +9,9 @@ import {
   type UserInput,
 } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openDatabase } from "../src/db/client";
+import { applyProjection } from "../src/events/projector";
+import { EventStore } from "../src/events/store";
 import type { McpTokenStore } from "../src/mcp/tokens";
 import { RunnerCommandError } from "../src/runner/client";
 import type { ProjectService } from "../src/services/projects/project-service";
@@ -15,6 +19,7 @@ import type { RunnerPort } from "../src/services/runner-port";
 import { forkTitle } from "../src/services/sessions/fork";
 import { SessionLauncher } from "../src/services/sessions/launcher";
 import { Outbox } from "../src/services/sessions/outbox";
+import { SessionRepo } from "../src/services/sessions/repo";
 import { SessionService, type SessionServiceDeps } from "../src/services/sessions/session-service";
 import { createGithubEnv, type GithubEnv } from "./support/github-env";
 
@@ -177,6 +182,36 @@ async function settle(sessions: SessionService): Promise<void> {
 }
 
 describe("forking a session", () => {
+  it("persists canonical project references when a rekey lands during the provider fork", async () => {
+    const { sessions } = services();
+    const fromId = env.githubProject.id;
+    const toId = "af-a";
+    const src = source({ projectId: fromId, scope: { projectId: fromId } });
+    script.duringFork = () => {
+      env.store.append([{ type: "project.rekeyed", sessionId: null, payload: { fromId, toId } }]);
+    };
+
+    const { sessionId } = await sessions.fork(src.id, {});
+    await settle(sessions);
+    const canonical = { projectId: toId, scope: { projectId: toId } };
+    expect(env.repo.get(sessionId)).toMatchObject(canonical);
+    const history = env.store.listAfter(0).map((event) => EventEnvelope.parse(event));
+    expect(
+      history.find((e) => e.type === "session.created" && e.sessionId === sessionId),
+    ).toMatchObject({ payload: { session: canonical } });
+
+    const replayed = openDatabase(":memory:");
+    try {
+      replayed.db.transaction((tx) => {
+        for (const event of history) applyProjection(tx, event);
+      });
+      const repo = new SessionRepo(replayed.db, new EventStore(replayed.db));
+      expect(repo.get(sessionId)).toMatchObject(canonical);
+    } finally {
+      replayed.close();
+    }
+  });
+
   it("starts a new session with the same agent, work and permissions, from the latest checkpoint", async () => {
     const { sessions } = services();
     const src = source();

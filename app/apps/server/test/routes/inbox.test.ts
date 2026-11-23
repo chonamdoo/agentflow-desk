@@ -5,6 +5,8 @@ import { Snapshot } from "@codeden/contracts";
 import { afterEach, expect, it, vi } from "vitest";
 import { AfPrObserver } from "../../src/af/pr-observer";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
+import { projectionSnapshot } from "../../src/af/projection-snapshot";
+import type { AfCall } from "../../src/af/routes-table";
 import { inboxItems } from "../../src/db/schema";
 import { startInProcessServer } from "../support/in-process-server";
 
@@ -21,7 +23,23 @@ it.each(["server_restarted", "too_far_behind"] as const)(
     const project = "project-af";
     const afId = `af:${project}:feature:approval`;
     const regularId = "regular-inbox";
-    const invoker = vi.fn(async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }));
+    let boardCalls = 0;
+    const invoker = vi.fn(async (call: AfCall) => {
+      if (call.argv.includes("--watch")) return new Promise<never>(() => {});
+      if (call.argv[0] === "host" && call.argv[1] === "id") {
+        return { code: 0, stdout: "host-1\n", stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "doctor") {
+        return { code: 0, stdout: '{"doctor":{"scope":{}}}', stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        boardCalls += 1;
+        return boardCalls === 1
+          ? { code: 0, stdout: JSON.stringify(board), stderr: "", timedOut: false }
+          : { code: 1, stdout: "", stderr: "unavailable", timedOut: false };
+      }
+      return { code: 0, stdout: "", stderr: "", timedOut: false };
+    });
     const board: AfBoardAllSnapshot = {
       schema: "af-board/1",
       projects: [
@@ -164,7 +182,24 @@ it("serves the current run's PR outage in inbox list, counts, detail, snapshot a
   const run2DetailPath = `/inbox/${encodeURIComponent(run2ItemId)}`;
   let now = 0;
   const readPr = vi.fn(async () => new Response(null, { status: 503 }));
-  const invoker = vi.fn(async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }));
+  const invoker = vi.fn(async (call: AfCall) => {
+    if (call.argv.includes("--watch")) return new Promise<never>(() => {});
+    if (call.argv[0] === "host" && call.argv[1] === "id") {
+      return { code: 0, stdout: "host-1\n", stderr: "", timedOut: false };
+    }
+    if (call.argv[0] === "doctor") {
+      return { code: 0, stdout: '{"doctor":{"scope":{}}}', stderr: "", timedOut: false };
+    }
+    if (call.argv[0] === "status" && call.argv.includes("--board")) {
+      return {
+        code: 0,
+        stdout: JSON.stringify(projectionSnapshot(projectionDb, () => {})),
+        stderr: "",
+        timedOut: false,
+      };
+    }
+    return { code: 0, stdout: "", stderr: "", timedOut: false };
+  });
   const prObserver = new AfPrObserver(
     { invoker, db: projectionDb, fetch: readPr },
     { now: () => now },
@@ -282,7 +317,7 @@ it("serves the current run's PR outage in inbox list, counts, detail, snapshot a
       expect(await get("/inbox")).toMatchObject([run2Item]);
       await get(run1DetailPath, 404);
       expect(await get(run2DetailPath)).toMatchObject(run2Item);
-      expect(invoker).not.toHaveBeenCalled();
+      expect(invoker.mock.calls.filter(([call]) => call.argv[0] === "merge")).toEqual([]);
 
       const timestamp = new Date(now).toISOString();
       server.services.db.transaction((tx) => {

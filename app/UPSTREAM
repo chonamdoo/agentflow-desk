@@ -3,6 +3,12 @@ upstream-commit: 911551159b30ae44367c1cea5f2ba3fa9f755346
 upstream-license: app/LICENSE (MIT)
 upstream-unmerged: #559 @548a9970bf03acd61297797a04699370dc326c82
 upstream-unmerged: #578 @b46192e5fed24ed0131fef8a78fc8f5e962d17f5
-upstream-unmerged: #580 @ac1e963fa0958631508277030e6b3554f74e2246
-upstream-unmerged: #584 @982550edd68cbf8b42e7d5dad2b380ee469e0930
-note-584: applied; 100% conflict-free with #559/#578/#580 and causes zero line-number shift on M1.md C6/C7 cited files (claude/options.ts, codex/process.ts, launcher.ts, lifecycle.ts, codex/session.ts, one-shot.ts, session-host.ts, terminal-host.ts, browser/launcher.ts, recovery.ts, auto-retry.ts, checks-loop.ts, commands.ts, setup.ts, routes/sessions.ts, routes/inbox.ts)
+upstream-unmerged: #580 @c71d3fe3bf543e284c451557411dd3659775ae41
+upstream-unmerged: #584 @c6f54c39e1c4eae70ef5ab7ee2b8d9f060b72cae
+note-584: cold-start executable discovery runs outside session scope. Provider launches retain their M1 C6 scope hooks and C7 route boundaries.
+upstream-unmerged: #576 @ef08d7b842560baf509bb434e02de958079f8307
+upstream-unmerged: #590 @97593f948711e810021a3ed2b5a65031c941c2da
+upstream-unmerged: #591 @2864b02a78cacd608f0249d17afde2ceac4c6c4d
+upstream-unmerged: #592 @0c7d11b20ab908379bc92e4b32e58bdbdecdc486
+upstream-unmerged: #597 @9aa5210719e7f3e91d1d5a4b58aad80a17e5ed01
+upstream-unmerged: #604 @9bc3d1240d1d8093e8ea4192a24bb213a3e6e157

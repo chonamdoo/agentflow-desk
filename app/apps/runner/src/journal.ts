@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
 import {
-  appendFileSync,
+  closeSync,
   existsSync,
+  fstatSync,
+  ftruncateSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { join } from "node:path";
 import { type RunnerEvent, RunnerEventMessage } from "@codeden/contracts";
@@ -24,6 +28,13 @@ interface Entry {
   bytes: number;
 }
 
+interface PendingEntry extends Entry {
+  line: string;
+}
+
+const STREAM_BATCH_ENTRIES = 16;
+const STREAM_BATCH_BYTES = 128 * 1024;
+
 export interface JournalOptions {
   /** Compact once this many acked events are still in the file. Default 1,000. */
   compactEntries?: number;
@@ -31,6 +42,12 @@ export interface JournalOptions {
   compactBytes?: number;
   /** While acks flow, persist (state, then compaction when due) at most this often. Default 250 ms. */
   persistMs?: number;
+  onAppend?: (message: RunnerEventMessage) => void;
+  onAppendError?: (error: Error) => void;
+  isLockHeld?: () => boolean;
+  withLock?: (write: () => void) => boolean;
+  onPersistError?: (err: unknown) => void;
+  runnerId?: string;
 }
 
 /**
@@ -59,8 +76,19 @@ export class Journal {
   private fileBytes = 0;
   private ackedBytes = 0;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  private disabled = false;
+  private pending: PendingEntry[] = [];
+  private pendingBytes = 0;
+  private flushTimer: ReturnType<typeof setImmediate> | undefined;
+  private appendError: Error | undefined;
+  private appendCount = 0;
+  private appendMaxMs = 0;
+  private queuedBytesPeak = 0;
 
-  constructor(dir: string, opts: JournalOptions = {}) {
+  constructor(
+    dir: string,
+    private readonly opts: JournalOptions = {},
+  ) {
     mkdirSync(dir, { recursive: true });
     this.file = join(dir, "journal.jsonl");
     this.stateFile = join(dir, "state.json");
@@ -92,25 +120,131 @@ export class Journal {
     return this.entries.length - this.head;
   }
 
+  get queuedBytes(): number {
+    return this.fileBytes - this.ackedBytes + this.pendingBytes;
+  }
+
+  takeAppendDiagnostics() {
+    const metrics = {
+      appendCount: this.appendCount,
+      appendMaxMs: this.appendMaxMs,
+      journalQueuedBytes: Math.max(this.queuedBytes, this.queuedBytesPeak),
+    };
+    this.appendCount = 0;
+    this.appendMaxMs = 0;
+    this.queuedBytesPeak = this.queuedBytes;
+    return metrics;
+  }
+
   /** Assign the next seq, persist the event, and return the wire message. */
   append(event: RunnerEvent): RunnerEventMessage {
-    this.state.lastSeq += 1;
+    this.ensureWritable();
+    this.flushDeltas();
+    const entry = this.prepare(event);
+    this.write([entry]);
+    return entry.msg;
+  }
+
+  queueDelta(event: RunnerEvent): void {
+    this.ensureWritable();
+    if (this.appendError) throw this.appendError;
+    const entry = this.prepare(event);
+    if (
+      this.pending.length === STREAM_BATCH_ENTRIES ||
+      this.pendingBytes + entry.bytes > STREAM_BATCH_BYTES
+    ) {
+      this.flushDeltas();
+    }
+    if (entry.bytes > STREAM_BATCH_BYTES) {
+      this.write([entry]);
+      return;
+    }
+    this.pending.push(entry);
+    this.pendingBytes += entry.bytes;
+    this.queuedBytesPeak = Math.max(this.queuedBytesPeak, this.queuedBytes);
+    this.flushTimer ??= setImmediate(() => {
+      try {
+        this.flushDeltas();
+      } catch (error) {
+        if ((error === this.appendError && this.opts.onAppendError) || this.disabled) return;
+        throw error;
+      }
+    });
+  }
+
+  flushDeltas(): void {
+    if (this.flushTimer) clearImmediate(this.flushTimer);
+    this.flushTimer = undefined;
+    this.ensureWritable();
+    if (this.appendError) throw this.appendError;
+    if (this.pending.length === 0) return;
+    const entries = this.pending;
+    this.pending = [];
+    this.pendingBytes = 0;
+    this.write(entries);
+  }
+
+  private ensureWritable(): void {
+    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
+      this.disable();
+      throw new Error("Journal is disabled or lock lost");
+    }
+  }
+
+  private prepare(event: RunnerEvent): PendingEntry {
     const msg: RunnerEventMessage = {
       type: "event",
-      seq: this.state.lastSeq,
+      seq: this.state.lastSeq + this.pending.length + 1,
       ts: new Date().toISOString(),
       event,
     };
     const line = `${JSON.stringify(msg)}\n`;
-    appendFileSync(this.file, line);
-    const bytes = Buffer.byteLength(line);
-    this.entries.push({ msg, bytes });
-    this.fileBytes += bytes;
-    return msg;
+    return { msg, line, bytes: Buffer.byteLength(line) };
+  }
+
+  private withOwnership(write: () => void): boolean {
+    if (this.disabled) return false;
+    if (this.opts.withLock) {
+      if (this.opts.withLock(write)) return true;
+    } else if (!this.opts.isLockHeld || this.opts.isLockHeld()) {
+      write();
+      return true;
+    }
+    this.disable();
+    return false;
+  }
+
+  private write(batch: PendingEntry[]): void {
+    const startedAt = performance.now();
+    try {
+      const written = this.withOwnership(() => {
+        const data = Buffer.from(batch.map((entry) => entry.line).join(""));
+        appendBatch(this.file, data);
+        this.appendCount += 1;
+        this.appendMaxMs = Math.max(this.appendMaxMs, performance.now() - startedAt);
+        for (const { msg, bytes } of batch) {
+          this.entries.push({ msg, bytes });
+          this.fileBytes += bytes;
+          this.state.lastSeq = msg.seq;
+        }
+        this.queuedBytesPeak = Math.max(this.queuedBytesPeak, this.queuedBytes);
+      });
+      if (!written) throw new Error("Journal is disabled or lock lost");
+    } catch (error) {
+      if (this.disabled) throw error;
+      this.appendError = error instanceof Error ? error : new Error(String(error));
+      this.opts.onAppendError?.(this.appendError);
+      throw this.appendError;
+    }
+    for (const { msg } of batch) this.opts.onAppend?.(msg);
   }
 
   /** Acknowledge everything with `seq <= seq` (cumulative ack). */
   ack(seq: number): void {
+    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
+      this.disable();
+      return;
+    }
     const upTo = Math.min(seq, this.state.lastSeq);
     if (upTo <= this.state.ackedSeq) return;
     this.state.ackedSeq = upTo;
@@ -130,7 +264,38 @@ export class Journal {
 
   /** Persist the acked position and drop every acked event from the file (runner shutdown). */
   close(): void {
+    if (this.disabled || (this.opts.isLockHeld && !this.opts.isLockHeld())) {
+      this.disable();
+      return;
+    }
+    this.flushDeltas();
     this.persist(true);
+  }
+
+  disable(): void {
+    this.disabled = true;
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    if (this.flushTimer) {
+      clearImmediate(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    this.pending = [];
+    this.pendingBytes = 0;
+  }
+
+  cancelScheduled(): void {
+    this.disable();
+  }
+
+  isPersistScheduled(): boolean {
+    return this.persistTimer !== undefined;
+  }
+
+  isDisabled(): boolean {
+    return this.disabled;
   }
 
   private advanceHead(ackedSeq: number): void {
@@ -149,13 +314,17 @@ export class Journal {
   }
 
   private schedulePersist(): void {
-    if (this.persistTimer) return;
+    if (this.disabled || this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = undefined;
       try {
-        this.persist(false);
-      } catch {
+        if (!this.disabled) this.persist(false);
+      } catch (err: unknown) {
+        if (this.opts.isLockHeld && !this.opts.isLockHeld()) {
+          this.disable();
+        }
         // Only the acked position is late on disk; the next ack or `close` tries again.
+        this.opts.onPersistError?.(err);
       }
     }, this.persistMs);
     this.persistTimer.unref();
@@ -168,8 +337,11 @@ export class Journal {
   private persist(all: boolean): void {
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = undefined;
-    this.writeState(this.state);
-    if (all ? this.head > 0 : this.compactDue()) this.compact();
+    if (this.appendError) throw this.appendError;
+    this.withOwnership(() => {
+      this.writeState(this.state);
+      if (all ? this.head > 0 : this.compactDue()) this.compact();
+    });
   }
 
   /** Rewrite the file without its acked events. Callers write the state first. */
@@ -199,8 +371,10 @@ export class Journal {
     } catch {
       // first run
     }
-    const fresh = { runnerId: randomUUID(), lastSeq: 0, ackedSeq: 0 };
-    this.writeState(fresh);
+    const fresh = { runnerId: this.opts.runnerId ?? randomUUID(), lastSeq: 0, ackedSeq: 0 };
+    if (this.opts.isLockHeld ? this.opts.isLockHeld() : true) {
+      this.writeState(fresh);
+    }
     return fresh;
   }
 
@@ -216,6 +390,35 @@ export class Journal {
       else torn = true; // a line cut short by a crash is skipped
     }
     return { entries: entries.sort((a, b) => a.msg.seq - b.msg.seq), torn };
+  }
+}
+
+function appendBatch(file: string, data: Buffer): void {
+  const fd = openSync(file, "a");
+  try {
+    const previousSize = fstatSync(fd).size;
+    try {
+      let written = 0;
+      while (written < data.length) {
+        const bytes = writeSync(fd, data, written, data.length - written, null);
+        if (bytes <= 0) throw new Error("Short write to runner journal");
+        written += bytes;
+      }
+    } catch (writeError) {
+      try {
+        const appended = fstatSync(fd).size - previousSize;
+        const complete = data.subarray(0, appended).lastIndexOf(10) + 1;
+        if (complete < appended) ftruncateSync(fd, previousSize + complete);
+      } catch (rollbackError) {
+        throw new AggregateError(
+          [writeError, rollbackError],
+          `Runner journal append failed (${String(writeError)}); rollback failed (${String(rollbackError)})`,
+        );
+      }
+      throw writeError;
+    }
+  } finally {
+    closeSync(fd);
   }
 }
 

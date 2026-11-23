@@ -14,6 +14,7 @@ import {
 } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type RunningServer, startServer } from "../src";
+import { createAfLegacyRouteGuard } from "../src/af/legacy-guard";
 import type { Exec } from "../src/services/exec";
 import { removeTree } from "./support/remove-tree";
 
@@ -48,6 +49,7 @@ beforeEach(async () => {
     checkSetupOnStart: false,
     exec: fakeExec,
     userHome: join(home, "user"),
+    afLegacyGuard: createAfLegacyRouteGuard({ registeredWorktrees: () => [] }),
   });
 });
 

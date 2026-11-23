@@ -38,10 +38,12 @@ export class CodexRpc {
   >();
   private stderrTail = "";
   private exited = false;
+  private readonly exitComplete = Promise.withResolvers<void>();
 
   constructor(
     private readonly child: ChildProcess,
     private readonly handlers: CodexRpcHandlers,
+    launchEvidence?: Promise<void>,
   ) {
     const stdout = child.stdout;
     if (!stdout || !child.stdin) throw new Error("codex app-server needs piped stdio");
@@ -50,7 +52,10 @@ export class CodexRpc {
       this.stderrTail = (this.stderrTail + d).slice(-4000);
     });
     child.stdin.on("error", () => {});
-    child.on("exit", (code) => this.onExit(code));
+    child.on("exit", (code) => {
+      if (launchEvidence) void launchEvidence.then(() => this.onExit(code));
+      else this.onExit(code);
+    });
     child.on("error", (error) => {
       this.stderrTail += `\n${error.message}`;
       this.onExit(null);
@@ -82,9 +87,12 @@ export class CodexRpc {
   close(): Promise<void> {
     if (this.exited) return Promise.resolve();
     const exited = new Promise<void>((resolve) => {
-      this.child.once("exit", () => resolve());
       const hardStop = setTimeout(() => resolve(), 5000);
       hardStop.unref();
+      void this.exitComplete.promise.then(() => {
+        clearTimeout(hardStop);
+        resolve();
+      });
     });
     try {
       this.child.stdin?.end();
@@ -143,6 +151,7 @@ export class CodexRpc {
   private onExit(code: number | null): void {
     if (this.exited) return;
     this.exited = true;
+    this.exitComplete.resolve();
     const error = new CodexRpcError(-32000, `codex app-server exited (code ${code ?? "unknown"})`);
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();

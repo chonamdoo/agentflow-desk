@@ -54,6 +54,7 @@ export interface RunnerCore {
   /** The runner's log (background work such as emptying the worktree trash). */
   log?: (message: string) => void;
   isDraining: () => boolean;
+  isShuttingDown?: () => boolean;
   drain: (opts: { reason: string; timeoutMs?: number; exitWhenDrained?: boolean }) => void;
   /** Point the MCP proxy at an upstream; returns the agent-facing proxy URL. */
   configureMcp: (upstream: { url: string | null; link: boolean }) => string | null;
@@ -222,6 +223,7 @@ async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Pr
     }
 
     case "pty.open":
+      if (core.isShuttingDown?.()) throw new CommandError("draining", "Runner is shutting down");
       return terminals.open(command);
     case "pty.input":
       terminals.input(command.ptyId, command.data);
@@ -236,6 +238,7 @@ async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Pr
       return {};
 
     case "check.run": {
+      if (core.isShuttingDown?.()) throw new CommandError("draining", "Runner is shutting down");
       if (host.isAfSession(command.sessionId) || host.isAfWorktree(command.cwd)) {
         throw new CommandError("unsupported", "Checks are disabled for af sessions");
       }

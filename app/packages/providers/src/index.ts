@@ -51,6 +51,7 @@ export {
   applyLoginShellPath,
   type LoginShellPathOptions,
   mergeShellPath,
+  readLoginShellPath,
   usesLoginShellPath,
 } from "./util/login-shell-path";
 export { resolveNpm } from "./util/npm";
@@ -65,6 +66,7 @@ export {
 export { currentSession, withSession } from "./util/session-context";
 export {
   defaultShell,
+  defaultShellArgs,
   quoteForShell,
   type ShellSyntax,
   shellCommandLine,

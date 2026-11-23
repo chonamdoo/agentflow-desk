@@ -34,24 +34,118 @@ export type ApiError = z.infer<typeof ApiError>;
 
 // ---------------------------------------------------------------- projects
 
+export const AfProjectRegistration = z.object({
+  project: z.object({
+    id: z.string().min(1),
+    path: z.string().min(1),
+  }),
+  added: z.boolean(),
+  kit: z.object({
+    action: z.enum(["installed", "upgraded", "current", "blocked"]),
+    version: z.string(),
+    capabilities: z.array(z.string()),
+  }),
+});
+export type AfProjectRegistration = z.infer<typeof AfProjectRegistration>;
+
+export const AfStartReceipt = z.object({
+  requested: z.string().regex(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i),
+  origin: z.string().regex(/^card:[A-Za-z0-9_-]{1,64}$/),
+  run: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/),
+});
+export type AfStartReceipt = z.infer<typeof AfStartReceipt>;
+
+const AfActionArgv = z.array(z.string().min(1)).min(1);
+const decisionAnswerPrefix = [
+  z.literal("decision"),
+  z.literal("answer"),
+  z.literal("--worktree"),
+  z.string().min(1),
+  z.literal("--run"),
+  z.string().min(1),
+] as const;
+export const AfTextDecisionArgv = z.tuple([
+  ...decisionAnswerPrefix,
+  z.literal("--id"),
+  z.string().min(1),
+  z.literal("--text-stdin"),
+]);
+export const AfConditionalChoiceArgv = z.tuple([
+  ...decisionAnswerPrefix,
+  z.literal("--option"),
+  z.string().regex(/^[1-9][0-9]*$/),
+  z.literal("--if-unanswered"),
+  z.literal("--"),
+  z.string().min(1),
+]);
+const AfBoardActionIdentity = z.object({
+  op: z.enum(["approve", "spec_approve", "spec_confirm", "decide"]),
+  approval_id: z.string().optional(),
+  token: z.string().optional(),
+  rev: z.number().optional(),
+  decision: z.string().min(1).optional(),
+  argv: AfActionArgv.optional(),
+  input: z.literal("text").optional(),
+});
+
+export const AfActionChoice = z.object({
+  label: z.string().min(1),
+  value: z.string().optional(),
+  argv: AfActionArgv,
+});
+export type AfActionChoice = z.infer<typeof AfActionChoice>;
+
+export function afActionKey(action: unknown): string | null {
+  const parsed = AfBoardActionIdentity.safeParse(action);
+  if (!parsed.success) return null;
+  const { op, approval_id, token, rev, decision, argv, input } = parsed.data;
+  if (op === "decide" ? !decision : !argv) return null;
+  if (input === "text") {
+    if (op !== "decide" || !AfTextDecisionArgv.safeParse(argv).success) return null;
+    return JSON.stringify([op, approval_id, token, rev, decision, argv, input]);
+  }
+  return JSON.stringify([op, approval_id, token, rev, decision, argv]);
+}
+
+export function afActionChoiceKey(choice: AfActionChoice): string {
+  return JSON.stringify([choice.label, choice.value, choice.argv]);
+}
+
+export const AfOperationResult = z.object({
+  code: z.number(),
+  stdout: z.string(),
+  stderr: z.string(),
+  timedOut: z.boolean(),
+  requested: z.string().optional(),
+  origin: z.string().optional(),
+  run: z.string().optional(),
+  registration: AfProjectRegistration.optional(),
+});
+export type AfOperationResult = z.infer<typeof AfOperationResult>;
+
 /** Package managers CodeDen recognises when adding a project (§14 step 5). */
 export const PackageManager = z.enum(["pnpm", "npm", "yarn", "bun"]);
 export type PackageManager = z.infer<typeof PackageManager>;
 
+/** `POST /api/projects/clone` clones a repository and leaves registration to the caller. */
+export const CloneProjectRequest = z.object({
+  /** `https://github.com/owner/repo(.git)`, `git@github.com:owner/repo.git`, or `owner/repo`. */
+  url: z.string().min(1),
+  /**
+   * Exact target folder. When omitted the repo is cloned into `<parentDir>/<repo>`, with
+   * `parentDir` defaulting to `~/codeden-projects`.
+   */
+  path: z.string().min(1).optional(),
+  parentDir: z.string().min(1).optional(),
+});
+export type CloneProjectRequest = z.infer<typeof CloneProjectRequest>;
+export const CloneProjectResponse = z.object({ path: z.string().min(1) });
+export type CloneProjectResponse = z.infer<typeof CloneProjectResponse>;
+
 /** Where a new project comes from: an existing folder, or a git URL to clone. */
 export const ProjectSource = z.discriminatedUnion("type", [
   z.object({ type: z.literal("local"), path: z.string().min(1) }),
-  z.object({
-    type: z.literal("clone"),
-    /** `https://github.com/owner/repo(.git)`, `git@github.com:owner/repo.git`, or `owner/repo`. */
-    url: z.string().min(1),
-    /**
-     * Exact target folder. When omitted the repo is cloned into `<parentDir>/<repo>`, with
-     * `parentDir` defaulting to `~/codeden-projects`.
-     */
-    path: z.string().min(1).optional(),
-    parentDir: z.string().min(1).optional(),
-  }),
+  CloneProjectRequest.extend({ type: z.literal("clone") }),
 ]);
 export type ProjectSource = z.infer<typeof ProjectSource>;
 
@@ -443,19 +537,21 @@ export type ThreadItemsQuery = z.infer<typeof ThreadItemsQuery>;
  * `GET /api/sessions/:id/snapshot` query. Without `turns` the snapshot holds the whole session.
  * With it, the snapshot holds only the latest `turns` turns of the root thread, their items, and
  * the subagent threads those items started (with all of their turns and items), so opening a
- * long-lived session costs a page, not its history. `SessionSnapshot.earlierTurns` counts the
- * root turns left out before them.
+ * long-lived session costs a page, not its history.
  */
 export const SessionSnapshotQuery = z
   .object({
     /** Only the latest this many turns of the root thread. */
     turns: z.coerce.number().int().min(1).max(500).optional(),
+    /** When false, `earlierTurns` is 0 and `hasMoreTurns` reports whether earlier pages exist. */
+    countEarlier: z.union([z.boolean(), z.stringbool()]).optional(),
     /** With `turns`: the page before this root turn (the turns that started before it). */
     before: Id.optional(),
     /**
-     * With `turns`: reach back far enough to include the root turn that holds this item (in the
-     * root thread, or in a subagent thread under it), so a search hit or link opens at it. An
-     * item the session doesn't have is ignored.
+     * With `turns`: when this item's owning root turn (in the root thread, or in a subagent thread
+     * under it) is outside the returned page, include that turn separately in
+     * `SessionSnapshot.focused` so a search hit or link opens at it. An item already in the page
+     * or not in the session is ignored.
      */
     item: Id.optional(),
   })

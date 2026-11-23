@@ -1,5 +1,5 @@
 import type { TranscriptMessage } from "@codeden/contracts";
-import { byStart, type ThreadState, type TranscriptState } from "./reducer";
+import { byStart, hasEarlierTurns, type ThreadState, type TranscriptState } from "./reducer";
 
 /**
  * Apply a `transcript` message from `watch_session`: the latest state of every thread, turn
@@ -20,8 +20,8 @@ export function applyTranscriptMessage(
   // A transcript holding only the latest turns ignores changes to root turns before them (a late
   // update to an old item): those arrive, current, with their page.
   const root = prev.rootThreadId ? prev.threads[prev.rootThreadId] : undefined;
-  const partial = prev.earlierTurns > 0 && root !== undefined;
-  const firstStart = root ? prev.turns[root.turnIds[0] ?? ""]?.startedAt : undefined;
+  const partial = hasEarlierTurns(prev) && root !== undefined;
+  const firstTurn = root ? prev.turns[root.turnIds[0] ?? ""] : undefined;
   const firstPosition = root ? prev.items[root.itemIds[0] ?? ""]?.position : undefined;
   const touched = new Set<string>();
   const thread = (id: string): ThreadState => {
@@ -44,6 +44,7 @@ export function applyTranscriptMessage(
   };
 
   for (const t of msg.threads) {
+    if (partial && t.id !== root.id && t.parentThreadId !== null) continue;
     const copy = thread(t.id);
     copy.parentThreadId = t.parentThreadId;
     copy.parentItemId = t.parentItemId;
@@ -52,18 +53,20 @@ export function applyTranscriptMessage(
     if (!t.parentThreadId && !state.rootThreadId) state.rootThreadId = t.id;
   }
   for (const turn of msg.turns) {
+    if (partial && turn.threadId !== root.id) continue;
     const unloaded =
       partial &&
       turn.threadId === root?.id &&
       !prev.turns[turn.id] &&
-      firstStart !== undefined &&
-      turn.startedAt < firstStart;
+      firstTurn !== undefined &&
+      byStart(turn, firstTurn) <= 0;
     if (unloaded) continue;
     state.turns[turn.id] = {
       id: turn.id,
       threadId: turn.threadId,
       status: turn.status,
       startedAt: turn.startedAt,
+      rowId: turn.rowId ?? prev.turns[turn.id]?.rowId,
       completedAt: turn.completedAt,
       error: turn.error,
       // Where the conversation can be forked through this turn ("Fork from here", §9).
@@ -82,15 +85,19 @@ export function applyTranscriptMessage(
     }
     if (!state.rootThreadId) state.rootThreadId = turn.threadId;
   }
+  const rejectedRootItems = new Set<string>();
   for (const r of msg.items) {
+    if (partial && r.threadId !== root.id) continue;
     const existing = state.items[r.item.id];
     const unloaded =
       partial &&
       !existing &&
       r.threadId === root?.id &&
-      firstPosition !== undefined &&
-      r.position < firstPosition;
-    if (unloaded) continue;
+      (!state.turns[r.turnId] || (firstPosition !== undefined && r.position < firstPosition));
+    if (unloaded) {
+      rejectedRootItems.add(r.item.id);
+      continue;
+    }
     state.items[r.item.id] = {
       item: r.item,
       threadId: r.threadId,
@@ -102,6 +109,80 @@ export function applyTranscriptMessage(
     const at = t.itemIds.findIndex((id) => (state.items[id]?.position ?? -1) > r.position);
     if (at === -1) t.itemIds.push(r.item.id);
     else t.itemIds.splice(at, 0, r.item.id);
+  }
+  if (partial) {
+    const childThreads = msg.threads.filter((t) => t.id !== root.id && t.parentThreadId !== null);
+    const acceptedThreads = new Set<string>();
+    let added = true;
+    while (added) {
+      added = false;
+      for (const t of childThreads) {
+        if (acceptedThreads.has(t.id)) continue;
+        const parentAllowed = t.parentItemId === null || !rejectedRootItems.has(t.parentItemId);
+        const alreadyLoaded = Boolean(prev.threads[t.id]);
+        const linksLoadedParent =
+          parentAllowed &&
+          ((t.parentItemId !== null && Boolean(state.items[t.parentItemId])) ||
+            (t.parentThreadId !== root.id &&
+              t.parentThreadId !== null &&
+              Boolean(state.threads[t.parentThreadId])) ||
+            (t.parentThreadId === root.id &&
+              !t.parentItemId &&
+              Object.values(state.items).some(
+                (entry) => entry.item.kind === "subagent" && entry.item.childThreadId === t.id,
+              )) ||
+            (t.parentThreadId === root.id &&
+              firstTurn !== undefined &&
+              t.createdAt >= firstTurn.startedAt));
+        if (!alreadyLoaded && !linksLoadedParent) continue;
+        const copy = thread(t.id);
+        copy.parentThreadId = t.parentThreadId;
+        copy.parentItemId = t.parentItemId;
+        copy.title = t.title;
+        copy.agentType = t.agentType;
+        acceptedThreads.add(t.id);
+        added = true;
+      }
+    }
+    for (const turn of msg.turns) {
+      if (turn.threadId === root.id || !state.threads[turn.threadId]) continue;
+      state.turns[turn.id] = {
+        id: turn.id,
+        threadId: turn.threadId,
+        status: turn.status,
+        startedAt: turn.startedAt,
+        rowId: turn.rowId ?? prev.turns[turn.id]?.rowId,
+        completedAt: turn.completedAt,
+        error: turn.error,
+        forkPoint: turn.forkPoint ?? null,
+        kind: turn.kind ?? null,
+      };
+      const t = thread(turn.threadId);
+      if (!t.turnIds.includes(turn.id)) {
+        const at = t.turnIds.findIndex((id) => {
+          const other = state.turns[id];
+          return other !== undefined && byStart(other, turn) > 0;
+        });
+        if (at === -1) t.turnIds.push(turn.id);
+        else t.turnIds.splice(at, 0, turn.id);
+      }
+    }
+    for (const r of msg.items) {
+      if (r.threadId === root.id) continue;
+      const existing = state.items[r.item.id];
+      if (!existing && !state.threads[r.threadId]) continue;
+      state.items[r.item.id] = {
+        item: r.item,
+        threadId: r.threadId,
+        turnId: r.turnId,
+        position: r.position,
+      };
+      if (existing) continue;
+      const t = thread(r.threadId);
+      const at = t.itemIds.findIndex((id) => (state.items[id]?.position ?? -1) > r.position);
+      if (at === -1) t.itemIds.push(r.item.id);
+      else t.itemIds.splice(at, 0, r.item.id);
+    }
   }
   if (msg.usage) state.usage = msg.usage;
   return state;

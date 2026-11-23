@@ -383,6 +383,68 @@ exit 0
     ]);
   });
 
+  it("preserves the start argv for execution and redacts a structured secret refusal in the log", async () => {
+    const root = createTempDir();
+    const homeDir = join(root, "home");
+    const stateRoot = join(root, "state");
+    const argvPath = join(root, "received-argv");
+    const rejected = ["start", "--title", "fixture secret report", "fixture credential input"];
+    const accepted = ["start", "--title", "Example", "A normal task"];
+    const lockedAf = writeExecutable(
+      join(root, "bin", "af"),
+      `#!/bin/sh
+printf '%s\\n' "$@" > "${argvPath}"
+if [ "$3" = "fixture secret report" ]; then
+  echo '{"refused":"secret_shaped","message":"input is secret-shaped"}'
+  exit 2
+fi
+exit 0
+`,
+    );
+    writeToolsLock(stateRoot, lockedAf);
+    markLoginShellPathApplied();
+    const invoker = createAfInvoker({
+      home: homeDir,
+      env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot },
+      platform: "darwin",
+    });
+    const start = (argv: string[]) => invoker.af({ argv, cwd: root, kind: "write", human: true });
+
+    expect((await start(rejected)).code).toBe(2);
+    expect(readFileSync(argvPath, "utf8").trimEnd().split("\n")).toEqual(rejected);
+    expect((await start(accepted)).code).toBe(0);
+    expect(readFileSync(argvPath, "utf8").trimEnd().split("\n")).toEqual(accepted);
+    expect(readCallsLog(homeDir)).toEqual([
+      { seq: 1, kind: "write", argv: ["start", "[redacted]"], exe: lockedAf, code: 2, human: true },
+      { seq: 2, kind: "write", argv: accepted, exe: lockedAf, code: 0, human: true },
+    ]);
+  });
+
+  it("streams exact UTF-8 stdin without recording it in the call log", async () => {
+    const root = createTempDir();
+    const homeDir = join(root, "home");
+    const stateRoot = join(root, "state");
+    const lockedAf = writeExecutable(join(root, "bin", "af"), "#!/bin/sh\nexec /bin/cat\n");
+    writeToolsLock(stateRoot, lockedAf);
+    markLoginShellPathApplied();
+    const invoker = createAfInvoker({
+      home: homeDir,
+      env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot },
+      platform: "darwin",
+    });
+    const argv = ["decision", "answer", "--text-stdin"];
+    const stdin = "  --text\n한글 답변  \n";
+    expect(await invoker.af({ argv, cwd: root, kind: "write", stdin })).toEqual({
+      code: 0,
+      stdout: stdin,
+      stderr: "",
+      timedOut: false,
+    });
+    expect(readCallsLog(homeDir)).toEqual([
+      { seq: 1, kind: "write", argv, exe: lockedAf, code: 0, human: false },
+    ]);
+  });
+
   it("human marker only on route calls and stripped otherwise", async () => {
     const root = createTempDir();
     const homeDir = join(root, "home");
