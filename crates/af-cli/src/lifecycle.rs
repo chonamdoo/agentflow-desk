@@ -1693,12 +1693,20 @@ fn continue_preflight(
     Ok(has_done)
 }
 
+fn kit_record() -> Option<af_install::kitjson::KitRecord> {
+    match af_install::self_installation() {
+        Some(af_install::kitjson::Installed::Present(k)) => Some(k),
+        _ => None,
+    }
+}
+
 fn continue_run(
     opts: &ContinueOpts,
     resumed: Option<&Path>,
     progress: &mut ContinueProgress,
     appends: &Arc<Mutex<Vec<u64>>>,
 ) -> Outcome {
+    let diag_start = crate::diag::monotonic_ns();
     let w = here()?;
     // Out-of-scope sweep of ALL runs with pending cleanup BEFORE `--command` / target lock (#189 #16).
     if resumed.is_none()
@@ -2074,10 +2082,26 @@ fn continue_run(
         .map(|(_, p, _, _)| p.clone())
         .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
     let run_root = w.common.join("agent-flow").join("runs").join(&run);
+    let mut collector_diag = Vec::new();
     // Collect the existing attempt before approval and any rotation (§35 4):
     // a refused token must never rotate or execute the next action.
     // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
-    crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+    if let Err(err) = crate::interp::collect_with_diag(
+        &mut wr,
+        &run_root,
+        ws_live.as_deref(),
+        &mut observed,
+        Some(&mut collector_diag),
+    ) {
+        wr.release();
+        crate::diag::emit_collector_events(
+            &w.common,
+            kit_record().as_ref(),
+            collector_diag,
+            crate::diag::monotonic_ns().saturating_sub(diag_start),
+        );
+        return Err(err);
+    }
     // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
     crate::review::end_budget_orphans(
         &dir,
@@ -2232,7 +2256,22 @@ fn continue_run(
             "{next}:{}",
             af_core::ledger::sha256_hex(nonce.as_bytes())
         ));
-        crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+        if let Err(err) = crate::interp::collect_with_diag(
+            &mut wr,
+            &run_root,
+            ws_live.as_deref(),
+            &mut observed,
+            Some(&mut collector_diag),
+        ) {
+            wr.release();
+            crate::diag::emit_collector_events(
+                &w.common,
+                kit_record().as_ref(),
+                collector_diag,
+                crate::diag::monotonic_ns().saturating_sub(diag_start),
+            );
+            return Err(err);
+        }
     }
 
     // The interpreter's effects (§6 continue 전체): edges, the host
@@ -2696,6 +2735,14 @@ fn continue_run(
     let records = wr.records.clone();
     let appended = wr.appended.clone();
     wr.release();
+    let kit = kit_record();
+    let elapsed_ns = crate::diag::monotonic_ns().saturating_sub(diag_start);
+    if !collector_diag.is_empty() {
+        crate::diag::emit_collector_events(&w.common, kit.as_ref(), collector_diag, elapsed_ns);
+    }
+    let state_diag =
+        crate::diag_state::diagnose_run_state(&w.common, &run, None, Some(&decision), None, false);
+    crate::diag::emit_state_diagnosis(&w.common, kit.as_ref(), &run, state_diag, elapsed_ns);
     let binding = binding_state(&w.common, &w.leader, &run, &records);
     observed.insert("binding".into(), json!(binding));
     let mut body = json!({
@@ -4157,6 +4204,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     principal::refuse_joined_control_abort()?;
     // Step 0 (CONTRACTS.md §6.4): ignore SIGPIPE & SIGHUP and establish single absolute
     // budget deadline BEFORE any run lookup, journal, or cleanup side effect (`#51` B2).
+    let diag_start = crate::diag::monotonic_ns();
     af_sandbox::ignore_sigpipe_and_sighup();
     let budget_dl =
         deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
@@ -4945,6 +4993,16 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         &run,
         budget_dl,
         &mut all_pending,
+    );
+    let kit = kit_record();
+    let state_diag =
+        crate::diag_state::diagnose_run_state(&w.common, &run, None, None, None, !readable_ledger);
+    crate::diag::emit_state_diagnosis(
+        &w.common,
+        kit.as_ref(),
+        &run,
+        state_diag,
+        crate::diag::monotonic_ns().saturating_sub(diag_start),
     );
     if !all_pending.is_empty() {
         return accepted_pending_outcome(

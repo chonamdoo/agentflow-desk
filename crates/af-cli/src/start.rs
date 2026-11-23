@@ -6480,6 +6480,7 @@ pub(crate) fn validate_relay_task(
 }
 
 pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (String, u8)> {
+    let diag_start = crate::diag::monotonic_ns();
     let mut opts = parse(args).map_err(|error| parse_error(args, &error))?;
     let mut start_args: Vec<String> = Vec::new();
     let mut it = args.iter();
@@ -6914,6 +6915,25 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
         report["setup"] = setup;
         let read = af_core::read(&genesis, &plan.run);
         let decision = af_core::decide_read(&read);
+        let kit = match af_install::self_installation() {
+            Some(af_install::kitjson::Installed::Present(k)) => Some(k),
+            _ => None,
+        };
+        let state_diag = crate::diag_state::diagnose_run_state(
+            &ctx.common,
+            &plan.run,
+            Some(&genesis),
+            Some(&decision),
+            None,
+            false,
+        );
+        crate::diag::emit_state_diagnosis(
+            &ctx.common,
+            kit.as_ref(),
+            &plan.run,
+            state_diag,
+            crate::diag::monotonic_ns().saturating_sub(diag_start),
+        );
         report["decision"] = serde_json::to_value(&decision).expect("serialises");
         let status = project::status_json(
             &plan.run,

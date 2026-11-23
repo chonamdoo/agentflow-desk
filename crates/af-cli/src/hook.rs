@@ -30,14 +30,20 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use af_boundary::binding::{self, Binding};
+use af_boundary::binding::{self, Binding, ReadRunReport};
 use af_boundary::judge::{self, ActiveWs, Ctx, Mode, Protected};
 use af_boundary::shell::{self, Item};
 
+use crate::diag::{
+    self, ConsumedBy, EventDraft, LedgerReadError, LedgerReadErrorCode, LedgerReadState,
+    LedgerSnapshot, MetricsMeta, ReadSource, ReasonCode, VerdictCategory,
+};
+use crate::diag_store;
 use crate::store::RunDir;
 use af_boundary::snapshot::{self, Git, Sweep};
 use af_boundary::{LIFECYCLE_EXEMPT, OWN_ABORT, PROTECTED_BRANCHES, repo, spool};
 use af_core::ledger::Record;
+use af_core::record::Payload;
 use af_host::Host;
 use af_host::decision::{Verdict, decision_out};
 use af_host::event::{EventKind, HostEvent, ToolClass};
@@ -57,15 +63,186 @@ struct RunInfo {
     /// The valid records; `None` when the ledger is absent or damaged.
     records: Option<Vec<Record>>,
     ws: Vec<(String, PathBuf)>,
+    ledger_read_state: LedgerReadState,
+    ledger_read_error: Option<LedgerReadError>,
+    tail_snapshot: Option<(u64, String)>,
 }
 
-struct World {
+pub(crate) struct World {
     record: KitRecord,
     leader: PathBuf,
     common: PathBuf,
     runs: Vec<RunInfo>,
     checkouts: Vec<PathBuf>,
     bindings: Vec<Binding>,
+    binding_reports: Vec<(String, ReadRunReport)>,
+}
+
+#[derive(Default)]
+pub(crate) struct DiagSpec {
+    pub(crate) verdict_category: Option<VerdictCategory>,
+    pub(crate) reason_code: Option<ReasonCode>,
+    pub(crate) run_alias: Option<String>,
+    pub(crate) task: Option<String>,
+    pub(crate) attempt: Option<u64>,
+    pub(crate) invocation: Option<String>,
+    pub(crate) host_session_id: Option<String>,
+    pub(crate) session_generation: Option<u64>,
+    pub(crate) ledger_read_state: Option<LedgerReadState>,
+    pub(crate) ledger_read_error: Option<LedgerReadError>,
+    pub(crate) ledger_snapshot: Option<LedgerSnapshot>,
+    pub(crate) terminal: bool,
+}
+
+struct HookDiag {
+    correlation_key: String,
+    hook_invocation_id: String,
+    start_ns: u64,
+    kit: Option<KitRecord>,
+    common: Option<PathBuf>,
+    host_kind: String,
+    host_version: Option<String>,
+    hook_name: String,
+    event_kind: String,
+    binding_corrupt_lines: u64,
+    bound_fresh_in_bind: bool,
+    emitted: Vec<EventDraft>,
+}
+
+impl HookDiag {
+    fn new(name: &str) -> Self {
+        let id = diag::uuidv4();
+        Self {
+            correlation_key: id.clone(),
+            hook_invocation_id: id,
+            start_ns: diag::monotonic_ns(),
+            kit: None,
+            common: None,
+            host_kind: "unknown".to_owned(),
+            host_version: None,
+            hook_name: name.to_owned(),
+            event_kind: "none".to_owned(),
+            binding_corrupt_lines: 0,
+            bound_fresh_in_bind: false,
+            emitted: Vec::new(),
+        }
+    }
+
+    fn set_kit(&mut self, kit: KitRecord) {
+        if self.common.is_none()
+            && let Some(c) = kit.str_at("root", "common_dir")
+        {
+            self.common = Some(canonical(Path::new(c)));
+        }
+        self.kit = Some(kit);
+    }
+
+    fn set_common(&mut self, common: PathBuf) {
+        self.common = Some(common);
+    }
+
+    fn set_host(&mut self, host_kind: &str, host_version: Option<&str>) {
+        self.host_kind = host_kind.to_owned();
+        self.host_version = diag::sanitize_host_version(host_version);
+    }
+
+    fn set_event(&mut self, event: &HostEvent) {
+        self.event_kind = diag::host_event_kind_name(event.event).to_owned();
+        if let Some(v) = event.host_version.as_deref() {
+            self.host_version = diag::sanitize_host_version(Some(v));
+        }
+    }
+
+    fn push(&mut self, spec: DiagSpec) {
+        let cat = spec.verdict_category.unwrap_or(VerdictCategory::Observed);
+        let reason = spec.reason_code.unwrap_or(ReasonCode::HookJudged);
+        let valid_run = spec.run_alias.filter(|r| is_uuidv7(r));
+        let stream = diag_store::stream_name_for_run(valid_run.as_deref());
+        let elapsed = diag::monotonic_ns().saturating_sub(self.start_ns);
+        let is_err = cat == VerdictCategory::HookError;
+        let read_state = spec
+            .ledger_read_state
+            .unwrap_or(LedgerReadState::NotAttempted);
+        let snapshot = if read_state == LedgerReadState::Loaded {
+            spec.ledger_snapshot
+        } else {
+            None
+        };
+        let rt = diag::runtime_meta(
+            self.kit.as_ref(),
+            &self.host_kind,
+            self.host_version.as_deref(),
+            None,
+            None,
+        );
+        self.emitted.push(EventDraft {
+            stream,
+            parent_seq: None,
+            parent_stream: None,
+            correlation_key: self.correlation_key.clone(),
+            hook_invocation_id: Some(self.hook_invocation_id.clone()),
+            ts: diag::now_rfc3339_ns(),
+            monotonic_ns: Some(elapsed),
+            run_alias: valid_run,
+            task: spec.task,
+            attempt: spec.attempt,
+            invocation: spec.invocation,
+            host_session_id: diag::sanitize_session_id(spec.host_session_id.as_deref()),
+            session_generation: spec.session_generation,
+            hook_name: self.hook_name.clone(),
+            event_kind: self.event_kind.clone(),
+            fact_kind: None,
+            spool_line: None,
+            verdict_category: cat,
+            reason_code: reason,
+            runtime: rt,
+            ledger_read_state: read_state,
+            ledger_read_error: spec.ledger_read_error,
+            ledger_snapshot: snapshot,
+            state_diagnosis: None,
+            metrics: MetricsMeta {
+                normal_denominator: u64::from(spec.terminal && !is_err),
+                lost_count: 0,
+                lost_count_unknown: false,
+                dropped_count: 0,
+                dropped_count_unknown: false,
+                error_count: u64::from(is_err),
+                gap_range: None,
+            },
+        });
+    }
+
+    fn finish(mut self, verdict: &Verdict, exit_code: u8) {
+        if self.emitted.is_empty() {
+            return;
+        }
+        let outcome = diag::verdict_name(verdict).to_owned();
+        let any_err = self
+            .emitted
+            .iter()
+            .any(|e| e.verdict_category == VerdictCategory::HookError);
+        for ev in &mut self.emitted {
+            ev.runtime.outcome = Some(outcome.clone());
+            ev.runtime.exit_code = Some(exit_code);
+            if any_err {
+                ev.metrics.normal_denominator = 0;
+            }
+        }
+        if !any_err
+            && let Some(last) = self.emitted.last_mut()
+            && last.metrics.normal_denominator == 0
+        {
+            last.metrics.normal_denominator = 1;
+        }
+        if let Some(last) = self.emitted.last_mut() {
+            last.metrics.error_count = last
+                .metrics
+                .error_count
+                .saturating_add(self.binding_corrupt_lines);
+        }
+        let common = self.common.or_else(diag::resolve_common_dir_best_effort);
+        diag::handoff_hook_events(common.as_deref(), self.emitted);
+    }
 }
 
 /// Directory entry names (an unreadable directory lists nothing).
@@ -97,6 +274,13 @@ fn run_info(leader: &Path, common: &Path, run: &str) -> Option<RunInfo> {
             active: true,
             records: None,
             ws: Vec::new(),
+            ledger_read_state: LedgerReadState::IoFailed,
+            ledger_read_error: Some(LedgerReadError {
+                code: LedgerReadErrorCode::IoError,
+                line: None,
+                schema_found: None,
+            }),
+            tail_snapshot: None,
         });
     }
     let marker = std::fs::symlink_metadata(dir.join("aborted.json")).is_ok();
@@ -105,16 +289,43 @@ fn run_info(leader: &Path, common: &Path, run: &str) -> Option<RunInfo> {
     // the run is its own damage (records None), not a failure of the hook.
     let oversized = std::fs::symlink_metadata(dir.join("ledger.jsonl"))
         .is_ok_and(|m| m.len() > MAX_LEDGER_BYTES);
-    let bytes = if oversized {
-        Vec::new()
+    let (bytes, ledger_io_err) = if oversized {
+        (Vec::new(), false)
     } else {
-        RunDir::open(common, run)
-            .and_then(|d| d.read_ledger())
-            .unwrap_or_default()
+        match RunDir::open(common, run).and_then(|d| d.read_ledger()) {
+            Ok(b) => (b, false),
+            Err(_) => (Vec::new(), true),
+        }
     };
     let read = af_core::read(&bytes, run);
-    let damaged = oversized || read.error.is_some();
+    let damaged = oversized || ledger_io_err || read.error.is_some();
+    let (ledger_read_state, ledger_read_error) = if oversized {
+        (
+            LedgerReadState::ParseFailed,
+            Some(LedgerReadError {
+                code: LedgerReadErrorCode::OversizedLedger,
+                line: None,
+                schema_found: None,
+            }),
+        )
+    } else if ledger_io_err {
+        (
+            LedgerReadState::IoFailed,
+            Some(LedgerReadError {
+                code: LedgerReadErrorCode::IoError,
+                line: None,
+                schema_found: None,
+            }),
+        )
+    } else if let Some(err) = diag::map_ledger_read_error(&bytes, &read) {
+        (LedgerReadState::ParseFailed, Some(err))
+    } else {
+        (LedgerReadState::Loaded, None)
+    };
     let prefix = read.ledger.records;
+    let tail_snapshot = (!damaged)
+        .then(|| prefix.last().map(|r| (r.seq, r.hash.clone())))
+        .flatten();
     let active = if damaged {
         !marker
     } else {
@@ -130,6 +341,9 @@ fn run_info(leader: &Path, common: &Path, run: &str) -> Option<RunInfo> {
         active,
         records: (!damaged).then_some(prefix),
         ws,
+        ledger_read_state,
+        ledger_read_error,
+        tail_snapshot,
     })
 }
 
@@ -138,7 +352,7 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 impl World {
-    fn load(record: KitRecord) -> Result<World, String> {
+    pub(crate) fn load(record: KitRecord) -> Result<World, String> {
         let leader = PathBuf::from(record.str_at("root", "leader").unwrap_or(""));
         let common = PathBuf::from(record.str_at("root", "common_dir").unwrap_or(""));
         let leader = canonical(&leader);
@@ -151,7 +365,14 @@ impl World {
             .iter()
             .filter_map(|run| run_info(&leader, &common, run))
             .collect();
-        let bindings = binding::read_all(&common, &ids);
+        let mut binding_reports = Vec::with_capacity(ids.len());
+        let mut bindings = Vec::new();
+        for id in &ids {
+            let rep = binding::read_run_report(&common, id);
+            bindings.extend(rep.bindings.iter().cloned());
+            binding_reports.push((id.clone(), rep));
+        }
+        bindings.sort_by(|a, b| (&a.run, a.seq).cmp(&(&b.run, b.seq)));
         let checkouts = repo::checkouts(&leader, &common);
         Ok(World {
             record,
@@ -160,11 +381,213 @@ impl World {
             runs,
             checkouts,
             bindings,
+            binding_reports,
         })
     }
 
     fn run(&self, id: &str) -> Option<&RunInfo> {
         self.runs.iter().find(|r| r.run == id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn binding_corrupt_count_for_test(&self) -> u64 {
+        self.binding_corrupt_count()
+    }
+
+    fn binding_corrupt_count(&self) -> u64 {
+        self.binding_reports
+            .iter()
+            .map(|(_, r)| r.corrupt_lines as u64)
+            .sum()
+    }
+
+    fn snapshot_for_run(
+        &self,
+        run: &str,
+        source: ReadSource,
+        consumed_by: Option<ConsumedBy>,
+    ) -> (
+        LedgerReadState,
+        Option<LedgerReadError>,
+        Option<LedgerSnapshot>,
+    ) {
+        let Some(info) = self.run(run) else {
+            return (LedgerReadState::NotAttempted, None, None);
+        };
+        let snap = if info.ledger_read_state == LedgerReadState::Loaded {
+            info.tail_snapshot
+                .as_ref()
+                .map(|(seq, hash)| LedgerSnapshot {
+                    seq: *seq,
+                    hash: hash.clone(),
+                    read_source: source,
+                    consumed_by: if source == ReadSource::WorldLoaded {
+                        consumed_by
+                    } else {
+                        None
+                    },
+                })
+        } else {
+            None
+        };
+        (info.ledger_read_state, info.ledger_read_error.clone(), snap)
+    }
+
+    pub(crate) fn diagnose_unbound(&self, host: Host, event: &HostEvent) -> DiagSpec {
+        let sid = event.session_id.clone();
+        let Some(session_str) = sid.as_deref() else {
+            return DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::CleanUnboundSession),
+                terminal: true,
+                ..DiagSpec::default()
+            };
+        };
+        let mut matching: Vec<&Binding> = self
+            .bindings
+            .iter()
+            .filter(|b| b.host == host.name() && b.session_id == session_str)
+            .collect();
+        if self.binding_reports.iter().any(|(_, r)| r.io_error)
+            || (matching.is_empty()
+                && self
+                    .binding_reports
+                    .iter()
+                    .any(|(_, r)| r.total_lines > 0 && r.bindings.is_empty()))
+        {
+            return DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::BindLogReadFailed),
+                host_session_id: sid,
+                terminal: true,
+                ..DiagSpec::default()
+            };
+        }
+        if let Some((b, info)) = matching.iter().find_map(|b| {
+            self.run(&b.run)
+                .filter(|i| i.ledger_read_state == LedgerReadState::ParseFailed)
+                .map(|i| (*b, i))
+        }) {
+            return DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::TargetRunLedgerCorrupted),
+                run_alias: Some(b.run.clone()),
+                attempt: Some(b.attempt),
+                host_session_id: sid,
+                ledger_read_state: Some(info.ledger_read_state),
+                ledger_read_error: info.ledger_read_error.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            };
+        }
+        if let Some((b, info)) = matching.iter().find_map(|b| {
+            self.run(&b.run)
+                .filter(|i| i.ledger_read_state == LedgerReadState::IoFailed)
+                .map(|i| (*b, i))
+        }) {
+            return DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::TargetRunLedgerIoFailed),
+                run_alias: Some(b.run.clone()),
+                attempt: Some(b.attempt),
+                host_session_id: sid,
+                ledger_read_state: Some(info.ledger_read_state),
+                ledger_read_error: info.ledger_read_error.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            };
+        }
+        if matching.is_empty() {
+            return DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::CleanUnboundSession),
+                host_session_id: sid,
+                terminal: true,
+                ..DiagSpec::default()
+            };
+        }
+        matching.sort_by(|a, b| {
+            (
+                std::cmp::Reverse(a.attempt),
+                std::cmp::Reverse(a.seq),
+                &a.run,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.attempt),
+                    std::cmp::Reverse(b.seq),
+                    &b.run,
+                ))
+        });
+        let b0 = matching[0];
+        let Some(info) = self.run(&b0.run) else {
+            return DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::UnboundRunMissing),
+                run_alias: Some(b0.run.clone()),
+                attempt: Some(b0.attempt),
+                host_session_id: sid,
+                terminal: true,
+                ..DiagSpec::default()
+            };
+        };
+        if !info.claim {
+            return DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::UnboundClaimLost),
+                run_alias: Some(b0.run.clone()),
+                attempt: Some(b0.attempt),
+                host_session_id: sid,
+                terminal: true,
+                ..DiagSpec::default()
+            };
+        }
+        let (st, err, snap) = self.snapshot_for_run(
+            &b0.run,
+            ReadSource::WorldLoaded,
+            Some(ConsumedBy::PendingRender),
+        );
+        let Some(records) = info.records.as_deref() else {
+            return DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::UnboundRunMissing),
+                run_alias: Some(b0.run.clone()),
+                attempt: Some(b0.attempt),
+                host_session_id: sid,
+                ledger_read_state: Some(st),
+                ledger_read_error: err,
+                ledger_snapshot: snap,
+                terminal: true,
+                ..DiagSpec::default()
+            };
+        };
+        let task = binding::task_of(records, &b0.nonce_digest);
+        let latest = binding::latest_for(records, b0);
+        let reason = if binding::ended(records) {
+            ReasonCode::UnboundRunEnded
+        } else if latest.attempt != b0.attempt || latest.nonce_digest != b0.nonce_digest {
+            ReasonCode::UnboundStaleAttempt
+        } else if !binding::owner(&self.bindings, &b0.run, &b0.ws, latest.attempt)
+            .is_some_and(|o| o.session_id == b0.session_id && o.seq == b0.seq)
+        {
+            ReasonCode::UnboundOwnershipLost
+        } else if binding::allocated_ws(records, &b0.ws).is_none() {
+            ReasonCode::UnboundWorkspaceDeallocated
+        } else {
+            ReasonCode::UnboundRegistrationChanged
+        };
+        DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(reason),
+            run_alias: Some(b0.run.clone()),
+            task,
+            attempt: Some(b0.attempt),
+            host_session_id: sid,
+            ledger_read_state: Some(st),
+            ledger_read_error: err,
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        }
     }
 
     fn active_ws(&self) -> Vec<ActiveWs> {
@@ -324,8 +747,15 @@ fn unbound_lines(world: &World) -> String {
     out
 }
 
-fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
+fn guard(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Verdict {
     if event.event != EventKind::PreTool {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::GuardHostWorktreeAllowed),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let state = session(world, host, event);
@@ -349,10 +779,20 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
         });
         out
     };
-    let ctx = match &state {
+    let (bound_spec, ctx) = match &state {
         Session::Bound(b) => {
+            let (st, err, snap) = world.snapshot_for_run(
+                &b.run,
+                ReadSource::WorldLoaded,
+                Some(ConsumedBy::GuardHostWorktree),
+            );
+            let task = world
+                .run(&b.run)
+                .and_then(|i| i.records.as_deref())
+                .and_then(|r| binding::task_of(r, &b.nonce_digest));
             let ws = canonical(Path::new(&b.checkout));
-            Ctx {
+            let spec = (Some(b.run.clone()), task, Some(b.attempt), st, err, snap);
+            let c = Ctx {
                 mode: Mode::Bound {
                     run: b.run.clone(),
                     ws_name: b.ws.clone(),
@@ -374,17 +814,26 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 home: home(),
                 cdpath: cdpath(),
                 launcher: &launcher,
-            }
+            };
+            (spec, c)
         }
         Session::Unbound => {
             if !any_active {
+                diag.push(DiagSpec {
+                    verdict_category: Some(VerdictCategory::Observed),
+                    reason_code: Some(ReasonCode::GuardHostWorktreeAllowed),
+                    host_session_id: event.session_id.clone(),
+                    terminal: true,
+                    ..DiagSpec::default()
+                });
                 return Verdict::Allow;
             }
             let own = cwd
                 .as_deref()
                 .and_then(|c| checkout_of(world, c))
                 .filter(|c| *c != world.leader && !active.iter().any(|a| a.path == *c));
-            Ctx {
+            let spec = (None, None, None, LedgerReadState::NotAttempted, None, None);
+            let c = Ctx {
                 mode: Mode::Unbound,
                 protected: all_protected(own.as_deref()),
                 own,
@@ -395,7 +844,8 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 home: home(),
                 cdpath: cdpath(),
                 launcher: &launcher,
-            }
+            };
+            (spec, c)
         }
     };
     let block = match event.tool.class {
@@ -406,8 +856,24 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
         ToolClass::Write | ToolClass::Edit => judge::judge_paths(&ctx, &event.paths),
         _ => None,
     };
+    let (run_alias, task, attempt, st, err, snap) = bound_spec;
     match block {
-        None => Verdict::Allow,
+        None => {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::GuardHostWorktreeAllowed),
+                run_alias,
+                task,
+                attempt,
+                host_session_id: event.session_id.clone(),
+                ledger_read_state: Some(st),
+                ledger_read_error: err,
+                ledger_snapshot: snap,
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            Verdict::Allow
+        }
         Some(block) => {
             let tail = match &state {
                 Session::Bound(b) => format!(
@@ -416,6 +882,19 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 ),
                 Session::Unbound => unbound_lines(world),
             };
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::GuardHostWorktreeBlocked),
+                run_alias,
+                task,
+                attempt,
+                host_session_id: event.session_id.clone(),
+                ledger_read_state: Some(st),
+                ledger_read_error: err,
+                ledger_snapshot: snap,
+                terminal: true,
+                ..DiagSpec::default()
+            });
             Verdict::Block(format!("af guard [{}]: {}{tail}", block.rule, block.detail))
         }
     }
@@ -423,11 +902,25 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
 
 /// `git commit|push` on a protected branch of the checkout it really runs in
 /// (the same wrapper/`cd` reading as the boundary judge, #169).
-fn protected_branch(event: &HostEvent) -> Verdict {
+fn protected_branch(event: &HostEvent, diag: &mut HookDiag) -> Verdict {
     if event.event != EventKind::PreTool || event.tool.class != ToolClass::Command {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::ProtectedBranchAllowed),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let Some(command) = event.command.as_deref() else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::ProtectedBranchAllowed),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
     let never = |_: &str, _: Option<&Path>| false;
@@ -444,10 +937,28 @@ fn protected_branch(event: &HostEvent) -> Verdict {
         launcher: &never,
     };
     match judge::protected_branch(&ctx, command, &branch_of) {
-        Some(branch) => Verdict::Block(format!(
-            "BLOCKED: 보호 브랜치 '{branch}'에서 직접 커밋/푸시하지 마세요. 작업 worktree(af continue --worktree <int>)에서 하세요."
-        )),
-        None => Verdict::Allow,
+        Some(branch) => {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::ProtectedBranchBlocked),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            Verdict::Block(format!(
+                "BLOCKED: 보호 브랜치 '{branch}'에서 직접 커밋/푸시하지 마세요. 작업 worktree(af continue --worktree <int>)에서 하세요."
+            ))
+        }
+        None => {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::ProtectedBranchAllowed),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            Verdict::Allow
+        }
     }
 }
 
@@ -539,6 +1050,7 @@ fn wrapped_lifecycle(
     command: &str,
     cwd: Option<&Path>,
     next: Option<&str>,
+    diag: &mut HookDiag,
 ) -> Verdict {
     let Ok(script) = shell::parse(command) else {
         return Verdict::Allow;
@@ -557,22 +1069,69 @@ fn wrapped_lifecycle(
         return Verdict::Allow;
     };
     if let Session::Bound(b) = session(world, host, event) {
-        // A subagent's payload carries the owner's session id: its call
-        // neither receives the owner's render nor uses it up, and it is not
-        // unbound, so nothing is said (§33.7, 2026-11-12).
         if event.agent_id.is_some() {
+            let (st, err, snap) = world.snapshot_for_run(
+                &b.run,
+                ReadSource::WorldLoaded,
+                Some(ConsumedBy::WrappedBind),
+            );
+            let recs = world.run(&b.run).and_then(|i| i.records.as_deref());
+            let task = recs.and_then(|r| binding::task_of(r, &b.nonce_digest));
+            let inv = recs.and_then(|r| active_invocation(r, b.attempt, task.as_deref()));
+            let sess_gen = recs.map(|r| session_gen_count(r, &b.session_id));
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::SubagentCall),
+                run_alias: Some(b.run.clone()),
+                task,
+                attempt: Some(b.attempt),
+                invocation: inv,
+                host_session_id: event.session_id.clone(),
+                session_generation: sess_gen,
+                ledger_read_state: Some(st),
+                ledger_read_error: err,
+                ledger_snapshot: snap,
+                terminal: false,
+            });
             return Verdict::Allow;
         }
-        return owner_render(world, host, &b);
+        return owner_render(world, host, &b, diag);
     }
     let rerun = next
         .filter(|n| worktree_of(n).is_some())
         .unwrap_or("af continue");
+    diag.push(DiagSpec {
+        verdict_category: Some(VerdictCategory::HookError),
+        reason_code: Some(ReasonCode::WrappedLifecycleRefused),
+        host_session_id: event.session_id.clone(),
+        terminal: true,
+        ..DiagSpec::default()
+    });
     Verdict::BindFailed(format!(
         "af hook bind-host-worktree: `af {verb}` ran wrapped in a pipe, redirect or command list \
          (`|`, `>`, `2>&1`, `cd … &&`), so no binding was recorded and this session is not bound. \
          Rerun it as a single direct command from the checkout, with nothing around it: {rerun}"
     ))
+}
+
+fn active_invocation(records: &[Record], attempt: u64, task: Option<&str>) -> Option<String> {
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e)
+            if e.attempt == Some(attempt) && r.task.as_deref().is_none_or(|t| Some(t) == task) =>
+        {
+            Some(e.invocation.clone())
+        }
+        _ => None,
+    })
+}
+
+fn session_gen_count(records: &[Record], session_id: &str) -> u64 {
+    records
+        .iter()
+        .filter(
+            |r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == session_id),
+        )
+        .count() as u64
 }
 
 /// The `continue_receipt:` line of an rc-0 lifecycle call names this verb
@@ -604,7 +1163,44 @@ fn is_uuidv7(id: &str) -> bool {
         && matches!(b[19], b'8' | b'9' | b'a' | b'b')
 }
 
-fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
+fn fresh_snapshot(records: &[Record]) -> Option<LedgerSnapshot> {
+    records.last().map(|r| LedgerSnapshot {
+        seq: r.seq,
+        hash: r.hash.clone(),
+        read_source: ReadSource::DirFreshLocked,
+        consumed_by: None,
+    })
+}
+
+fn bind_fail(
+    diag: &mut HookDiag,
+    reason: ReasonCode,
+    run: &str,
+    sid: Option<&str>,
+    attempt: Option<u64>,
+    read: (
+        LedgerReadState,
+        Option<LedgerReadError>,
+        Option<LedgerSnapshot>,
+    ),
+    why: String,
+) -> Verdict {
+    diag.push(DiagSpec {
+        verdict_category: Some(VerdictCategory::HookError),
+        reason_code: Some(reason),
+        run_alias: Some(run.to_owned()),
+        attempt,
+        host_session_id: sid.map(str::to_owned),
+        ledger_read_state: Some(read.0),
+        ledger_read_error: read.1,
+        ledger_snapshot: read.2,
+        terminal: true,
+        ..DiagSpec::default()
+    });
+    Verdict::BindFailed(format!("af hook bind-host-worktree: {why}"))
+}
+
+fn bind(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Verdict {
     if !matches!(
         event.event,
         EventKind::PostTool | EventKind::PostToolFailure
@@ -638,13 +1234,20 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         .map(str::to_owned)
         .or_else(|| line("next_command"));
     let Some(lifecycle) = single_lifecycle(world, command, cwd.as_deref()) else {
-        return wrapped_lifecycle(world, host, event, command, cwd.as_deref(), next.as_deref());
+        return wrapped_lifecycle(
+            world,
+            host,
+            event,
+            command,
+            cwd.as_deref(),
+            next.as_deref(),
+            diag,
+        );
     };
     let Some(ws_name) = next.as_deref().and_then(worktree_of) else {
         return Verdict::Allow;
     };
     let takeover_line = line("binding_takeover");
-    let fail = |why: String| Verdict::BindFailed(format!("af hook bind-host-worktree: {why}"));
     let run = match status
         .as_ref()
         .and_then(|s| s.get("run"))
@@ -654,56 +1257,120 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         None => ws_name.strip_prefix("int-").unwrap_or("").to_owned(),
     };
     let Some(session_id) = event.session_id.clone() else {
-        return fail("the payload has no host session id — nothing can be bound".into());
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedNoSessionId,
+            &run,
+            None,
+            None,
+            (LedgerReadState::NotAttempted, None, None),
+            "the payload has no host session id — nothing can be bound".into(),
+        );
     };
     // #327: a host whose post event fires on failures too and reports no
     // result (Codex) binds only on the lifecycle's own rc-0 receipt line.
     let unreported =
         af_host::caps::capabilities(host).is_some_and(|c| c.post_tool_result == Some("unreported"));
     if unreported && !receipt_matches(line("continue_receipt").as_deref(), &lifecycle.verb, &run) {
-        return fail(format!(
-            "`af {}` did not report a successful end (no matching continue_receipt line) — no binding was \
-             recorded; rerun it as a single direct command",
-            lifecycle.verb
-        ));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedReceiptMismatch,
+            &run,
+            Some(&session_id),
+            None,
+            (LedgerReadState::NotAttempted, None, None),
+            format!(
+                "`af {}` did not report a successful end (no matching continue_receipt line) — no binding was \
+                 recorded; rerun it as a single direct command",
+                lifecycle.verb
+            ),
+        );
     }
     let layout = Layout::new(&world.leader, &world.common);
     let problems = af_install::status::hook_integrity(&layout, &world.record);
     if !problems.is_empty() {
-        return fail(format!(
-            "hook integrity: {} — no binding was recorded (see `af status`)",
-            problems.join("; ")
-        ));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedHookIntegrity,
+            &run,
+            Some(&session_id),
+            None,
+            (LedgerReadState::NotAttempted, None, None),
+            format!(
+                "hook integrity: {} — no binding was recorded (see `af status`)",
+                problems.join("; ")
+            ),
+        );
     }
     let info = world.run(&run).filter(|r| r.active && is_uuidv7(&run));
     let Some((info, records)) = info.and_then(|i| i.records.as_deref().map(|r| (i, r))) else {
-        return fail(format!(
-            "run {run:?} is not a verified active run of this repository"
-        ));
+        let snap_state =
+            world.snapshot_for_run(&run, ReadSource::WorldLoaded, Some(ConsumedBy::BindDirect));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedRunNotActive,
+            &run,
+            Some(&session_id),
+            None,
+            snap_state,
+            format!("run {run:?} is not a verified active run of this repository"),
+        );
     };
+    let (w_st, w_err, w_snap) =
+        world.snapshot_for_run(&run, ReadSource::WorldLoaded, Some(ConsumedBy::BindDirect));
     if !info.claim || binding::ended(records) {
-        return fail(format!(
-            "run {run} is not a verified active run of this repository"
-        ));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedRunEnded,
+            &run,
+            Some(&session_id),
+            None,
+            (w_st, w_err, w_snap),
+            format!("run {run} is not a verified active run of this repository"),
+        );
     }
     let Some(ws_path) = binding::allocated_ws(records, &ws_name) else {
-        return fail(format!("{ws_name} is not an int ws of run {run}"));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedUnallocatedWs,
+            &run,
+            Some(&session_id),
+            None,
+            (w_st, w_err, w_snap),
+            format!("{ws_name} is not an int ws of run {run}"),
+        );
     };
     let ws_path = canonical(Path::new(&ws_path));
     let Some(registration) = repo::registration(&world.common, &ws_path) else {
-        return fail(format!(
-            "{} is not a registered worktree of this repository",
-            ws_path.display()
-        ));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedUnregisteredWs,
+            &run,
+            Some(&session_id),
+            None,
+            (w_st, w_err, w_snap),
+            format!(
+                "{} is not a registered worktree of this repository",
+                ws_path.display()
+            ),
+        );
     };
     if let Some(other) = world.live_bindings().into_iter().find(|b| {
         b.host == host.name() && b.session_id == session_id && !(b.run == run && b.ws == ws_name)
     }) {
-        return fail(format!(
-            "already bound — this session is bound to run {} ({}); run {run} belongs to a new session \
-             (one session does not move between checkouts)",
-            other.run, other.ws
-        ));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedSessionCollision,
+            &run,
+            Some(&session_id),
+            None,
+            (w_st, w_err, w_snap),
+            format!(
+                "already bound — this session is bound to run {} ({}); run {run} belongs to a new session \
+                 (one session does not move between checkouts)",
+                other.run, other.ws
+            ),
+        );
     }
     // Re-check the holder and publish under the run's ledger lock (§32.9):
     // the binding log is controller state, derived from the ledger here.
@@ -717,26 +1384,99 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     }
     let dir = match RunDir::open(&world.common, &run) {
         Ok(dir) => dir,
-        Err(e) => return fail(format!("cannot open run {run}: {e}")),
+        Err(e) => {
+            return bind_fail(
+                diag,
+                ReasonCode::BindFailedRunDirOpen,
+                &run,
+                Some(&session_id),
+                None,
+                (
+                    LedgerReadState::IoFailed,
+                    Some(LedgerReadError {
+                        code: LedgerReadErrorCode::IoError,
+                        line: None,
+                        schema_found: None,
+                    }),
+                    None,
+                ),
+                format!("cannot open run {run}: {e}"),
+            );
+        }
     };
     let _lock = match dir.lock_timeout(BIND_LOCK_TIMEOUT) {
         Ok(lock) => lock,
-        Err(e) => return fail(format!("could not take the run lock of {run}: {e}")),
-    };
-    let fresh = match dir.read_ledger().map(|b| af_core::read(&b, &run)) {
-        Ok(read) if read.error.is_none() && !binding::ended(&read.ledger.records) => {
-            read.ledger.records
+        Err(e) => {
+            return bind_fail(
+                diag,
+                ReasonCode::BindFailedLockTimeout,
+                &run,
+                Some(&session_id),
+                None,
+                (LedgerReadState::NotAttempted, None, None),
+                format!("could not take the run lock of {run}: {e}"),
+            );
         }
-        _ => {
-            return fail(format!(
-                "run {run} is not a verified active run of this repository"
-            ));
+    };
+    let fresh_bytes = match dir.read_ledger() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return bind_fail(
+                diag,
+                ReasonCode::BindFailedLedgerIo,
+                &run,
+                Some(&session_id),
+                None,
+                (
+                    LedgerReadState::IoFailed,
+                    Some(LedgerReadError {
+                        code: LedgerReadErrorCode::IoError,
+                        line: None,
+                        schema_found: None,
+                    }),
+                    None,
+                ),
+                format!("run {run} is not a verified active run of this repository"),
+            );
         }
     };
+    let read = af_core::read(&fresh_bytes, &run);
+    if read.error.is_some() {
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedLedgerCorrupted,
+            &run,
+            Some(&session_id),
+            None,
+            (
+                LedgerReadState::ParseFailed,
+                diag::map_ledger_read_error(&fresh_bytes, &read),
+                None,
+            ),
+            format!("run {run} is not a verified active run of this repository"),
+        );
+    }
+    if binding::ended(&read.ledger.records) {
+        let f_snap = fresh_snapshot(&read.ledger.records);
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedFreshRunEnded,
+            &run,
+            Some(&session_id),
+            None,
+            (LedgerReadState::Loaded, None, f_snap),
+            format!("run {run} is not a verified active run of this repository"),
+        );
+    }
+    let fresh = read.ledger.records;
+    let f_snap = fresh_snapshot(&fresh);
     // The int ws is bound at the run's session attempt: its own task's latest,
     // never a slice reserved after it (unit brief O9; in a graph without a
     // fan_out every attempt is that task's).
     let latest = binding::session_latest(&fresh);
+    let fresh_task = binding::task_of(&fresh, &latest.nonce_digest);
+    let fresh_inv = active_invocation(&fresh, latest.attempt, fresh_task.as_deref());
+    let fresh_gen = session_gen_count(&fresh, &session_id);
     let all = binding::read_run(&world.common, &run);
     let owner = binding::owner(&all, &run, &ws_name, latest.attempt).cloned();
     let owner_live = owner.as_ref().is_some_and(|o| {
@@ -747,15 +1487,64 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         // nor uses it up (§33.7, 2026-11-12); the owner gets it after its
         // own next call.
         if event.agent_id.is_some() {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::SubagentCall),
+                run_alias: Some(run),
+                task: fresh_task,
+                attempt: Some(latest.attempt),
+                invocation: fresh_inv,
+                host_session_id: Some(session_id),
+                session_generation: Some(fresh_gen),
+                ledger_read_state: Some(LedgerReadState::Loaded),
+                ledger_snapshot: f_snap,
+                terminal: false,
+                ..DiagSpec::default()
+            });
             return Verdict::Allow;
         }
         // The owner's own call is idempotent; it gets the current render —
         // or one reference line when it already holds it (R14).
         let held = holds_render(world, host, &run, &fresh, &ws_path, &session_id);
-        return with_session(
-            owner_context(&dir, &world.common, &run, &fresh, &ws_path, "", held),
+        let cap = diag.emitted.len();
+        let ctx_verdict = with_session(
+            owner_context(
+                OwnerCtxInput {
+                    dir: &dir,
+                    common: &world.common,
+                    run: &run,
+                    records: &fresh,
+                    ws: &ws_path,
+                    live: "",
+                    held,
+                    read_source: ReadSource::DirFreshLocked,
+                    consumed_by: None,
+                    session_id: Some(&session_id),
+                    snapshot: f_snap,
+                },
+                diag,
+            ),
             &session_id,
         );
+        if ctx_verdict == Verdict::Allow {
+            diag.emitted.truncate(cap);
+        } else if SUBMISSION.with(|s| s.borrow().is_some()) {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::RenderHanded),
+                run_alias: Some(run),
+                task: fresh_task,
+                attempt: Some(latest.attempt),
+                invocation: fresh_inv,
+                host_session_id: Some(session_id),
+                session_generation: Some(fresh_gen),
+                ledger_read_state: Some(LedgerReadState::Loaded),
+                ledger_snapshot: fresh_snapshot(&fresh),
+                terminal: false,
+                ..DiagSpec::default()
+            });
+        }
+        return ctx_verdict;
     }
     if let Some(token) = &takeover_line {
         let receipted = lifecycle.verb == "continue"
@@ -767,42 +1556,88 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         if !(lifecycle.take_over || receipted)
             || lifecycle.worktree.as_deref() != Some(ws_name.as_str())
         {
-            return fail(format!(
-                "a take-over binds only `af continue --worktree {ws_name} --take-over` (explicit --worktree)"
-            ));
+            return bind_fail(
+                diag,
+                ReasonCode::BindFailedTakeoverWithoutWs,
+                &run,
+                Some(&session_id),
+                Some(latest.attempt),
+                (LedgerReadState::Loaded, None, f_snap),
+                format!(
+                    "a take-over binds only `af continue --worktree {ws_name} --take-over` (explicit --worktree)"
+                ),
+            );
         }
         if !latest.takeover || *token != format!("{}:{}", latest.attempt, latest.nonce_digest) {
-            return fail(format!(
-                "the binding_takeover line does not name the latest take-over attempt of run {run}"
-            ));
+            return bind_fail(
+                diag,
+                ReasonCode::BindFailedTakeoverTokenMismatch,
+                &run,
+                Some(&session_id),
+                Some(latest.attempt),
+                (LedgerReadState::Loaded, None, f_snap),
+                format!(
+                    "the binding_takeover line does not name the latest take-over attempt of run {run}"
+                ),
+            );
         }
         // The take-over attempt is owned by the first binder of that attempt.
         if owner.as_ref().is_some_and(|o| o.session_id != session_id) {
-            return fail(format!(
-                "attempt {} of run {run} was already taken over by another session — a take-over reply binds once",
-                latest.attempt
-            ));
+            return bind_fail(
+                diag,
+                ReasonCode::BindFailedTakeoverAlreadyOwned,
+                &run,
+                Some(&session_id),
+                Some(latest.attempt),
+                (LedgerReadState::Loaded, None, f_snap),
+                format!(
+                    "attempt {} of run {run} was already taken over by another session — a take-over reply binds once",
+                    latest.attempt
+                ),
+            );
         }
     } else if latest.takeover {
-        return fail(format!(
-            "attempt {} of run {run} was reserved by a take-over; bind it with the `binding_takeover:` line of that \
-             `continue --take-over`",
-            latest.attempt
-        ));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedTakeoverRequired,
+            &run,
+            Some(&session_id),
+            Some(latest.attempt),
+            (LedgerReadState::Loaded, None, f_snap),
+            format!(
+                "attempt {} of run {run} was reserved by a take-over; bind it with the `binding_takeover:` line of that \
+                 `continue --take-over`",
+                latest.attempt
+            ),
+        );
     } else if owner.is_none()
         && let Some(carried) = binding::carried_owner(&all, &fresh, &run, &ws_name)
         && carried.session_id != session_id
     {
-        return fail(format!(
-            "attempt {} of run {run} carries the owner of attempt {} — this session stays unbound; only \
-             `af continue --worktree {ws_name} --take-over` transfers ownership",
-            latest.attempt, carried.attempt
-        ));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedCarriedOwnerCollision,
+            &run,
+            Some(&session_id),
+            Some(latest.attempt),
+            (LedgerReadState::Loaded, None, f_snap),
+            format!(
+                "attempt {} of run {run} carries the owner of attempt {} — this session stays unbound; only \
+                 `af continue --worktree {ws_name} --take-over` transfers ownership",
+                latest.attempt, carried.attempt
+            ),
+        );
     } else if owner_live {
         let lines = unbound_lines(world);
-        return fail(format!(
-            "{ws_name} is bound to another session — this session stays unbound.{lines}"
-        ));
+        return bind_fail(
+            diag,
+            ReasonCode::BindFailedExistingOwnerLive,
+            &run,
+            Some(&session_id),
+            Some(latest.attempt),
+            (LedgerReadState::Loaded, None, f_snap),
+            format!("{ws_name} is bound to another session — this session stays unbound.{lines}"),
+        );
     }
     let now = crate::now_rfc3339();
     // Integrity was checked above; the leader snapshot is taken now (#100).
@@ -811,7 +1646,7 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     let new = Binding {
         schema: binding::SCHEMA,
         host: host.name().to_owned(),
-        session_id,
+        session_id: session_id.clone(),
         run: run.clone(),
         ws: ws_name,
         checkout: ws_path.to_string_lossy().into_owned(),
@@ -825,12 +1660,85 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     };
     match binding::append(&world.common, &new) {
         // The binding stands; a subagent's call gets no render (§33.7).
-        Ok(()) if event.agent_id.is_some() => Verdict::Allow,
-        Ok(()) => with_session(
-            owner_context(&dir, &world.common, &run, &fresh, &ws_path, "", None),
-            &new.session_id,
+        Ok(()) if event.agent_id.is_some() => {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::SubagentCall),
+                run_alias: Some(run),
+                task: fresh_task,
+                attempt: Some(latest.attempt),
+                invocation: fresh_inv,
+                host_session_id: Some(session_id),
+                session_generation: Some(fresh_gen),
+                ledger_read_state: Some(LedgerReadState::Loaded),
+                ledger_snapshot: f_snap,
+                terminal: false,
+                ..DiagSpec::default()
+            });
+            Verdict::Allow
+        }
+        Ok(()) => {
+            diag.bound_fresh_in_bind = true;
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::BindAllowedProceedsToRender),
+                run_alias: Some(run.clone()),
+                task: fresh_task.clone(),
+                attempt: Some(latest.attempt),
+                invocation: fresh_inv.clone(),
+                host_session_id: Some(new.session_id.clone()),
+                session_generation: Some(fresh_gen),
+                ledger_read_state: Some(LedgerReadState::Loaded),
+                ledger_snapshot: f_snap.clone(),
+                terminal: false,
+                ..DiagSpec::default()
+            });
+            let ctx_verdict = with_session(
+                owner_context(
+                    OwnerCtxInput {
+                        dir: &dir,
+                        common: &world.common,
+                        run: &run,
+                        records: &fresh,
+                        ws: &ws_path,
+                        live: "",
+                        held: None,
+                        read_source: ReadSource::DirFreshLocked,
+                        consumed_by: None,
+                        session_id: Some(&new.session_id),
+                        snapshot: f_snap,
+                    },
+                    diag,
+                ),
+                &new.session_id,
+            );
+            if SUBMISSION.with(|s| s.borrow().is_some()) {
+                diag.push(DiagSpec {
+                    verdict_category: Some(VerdictCategory::Observed),
+                    reason_code: Some(ReasonCode::RenderHanded),
+                    run_alias: Some(run),
+                    task: fresh_task,
+                    attempt: Some(latest.attempt),
+                    invocation: fresh_inv,
+                    host_session_id: Some(new.session_id),
+                    session_generation: Some(fresh_gen),
+                    ledger_read_state: Some(LedgerReadState::Loaded),
+                    ledger_snapshot: fresh_snapshot(&fresh),
+                    terminal: false,
+                    ..DiagSpec::default()
+                });
+            }
+            ctx_verdict
+        }
+        Err(e) => bind_fail(
+            diag,
+            ReasonCode::BindFailedAppendFailed,
+            &run,
+            Some(&new.session_id),
+            Some(latest.attempt),
+            (LedgerReadState::Loaded, None, f_snap),
+            e,
         ),
-        Err(e) => fail(e),
     }
 }
 
@@ -838,18 +1746,17 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
 /// in the ws spool only after the stdout write succeeded (§33.1·§33.2 (5)).
 struct Submission {
     ws: PathBuf,
-    /// `bind` (a `continue` PostToolUse) or `session_start` (§33.10).
     event: &'static str,
     channel: &'static str,
     cause: Option<String>,
     session_id: Option<String>,
-    /// `(invocation, attempt, sha256, bytes, render_digest)` of the handed
-    /// render — `render_digest` is the recorded `render.emitted` digest it
-    /// stands for, whatever the scope (§33.7, 2026-11-12); `None` for a
-    /// SessionStart that rendered nothing (the generation still counts).
     render: Option<(String, u64, String, u64, String)>,
-    /// `full` | `reasons_elided` | `suffix` | `pointer` (§33.13·§34 r1 7).
     scope: &'static str,
+    run: String,
+    task: String,
+    attempt: u64,
+    generation: Option<u64>,
+    snapshot: Option<LedgerSnapshot>,
 }
 
 impl Submission {
@@ -874,13 +1781,15 @@ impl Submission {
         out
     }
 
-    fn record(&self) {
+    fn record_checked(&self) -> bool {
         if let Err(e) = spool::append_named(&self.ws, spool::RENDERS, &self.line()) {
             let _ = writeln!(
                 io::stderr().lock(),
                 "af hook: render submission not recorded: {e}"
             );
+            return false;
         }
+        true
     }
 }
 
@@ -890,25 +1799,63 @@ thread_local! {
 
 /// Write the hook's stdout, then — only when that write and its flush
 /// succeeded — the pending render submission (`renders.jsonl`).
-fn emit_submitted(stdout: &str) -> bool {
+fn emit_submitted(stdout: &str, diag: &mut HookDiag) -> bool {
     let Some(mut sub) = SUBMISSION.with(|s| s.borrow_mut().take()) else {
         return false;
     };
+    let inv = sub.render.as_ref().map(|r| r.0.clone());
     let mut out = io::stdout().lock();
     if out
         .write_all(stdout.as_bytes())
         .and_then(|()| out.flush())
         .is_err()
     {
-        // Bytes we cannot vouch for were never submitted; a SessionStart
-        // was still observed, so its generation event stays (§33.11 B(4)).
         if sub.event == "session_start" {
             sub.render = None;
-            sub.record();
+            let _ = sub.record_checked();
         }
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::HookError),
+            reason_code: Some(ReasonCode::RenderHandedStdoutFailed),
+            run_alias: Some(sub.run),
+            task: Some(sub.task),
+            attempt: Some(sub.attempt),
+            invocation: inv,
+            host_session_id: sub.session_id,
+            session_generation: sub.generation,
+            ledger_read_state: Some(LedgerReadState::Loaded),
+            ledger_snapshot: sub.snapshot,
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return true;
     }
-    sub.record();
+    let ok = sub.record_checked();
+    let (cat, reason) = if ok {
+        (
+            VerdictCategory::SubmittedUncollected,
+            ReasonCode::PendingLedgerCollection,
+        )
+    } else {
+        (
+            VerdictCategory::HookError,
+            ReasonCode::StdoutFlushedSpoolAppendFailed,
+        )
+    };
+    diag.push(DiagSpec {
+        verdict_category: Some(cat),
+        reason_code: Some(reason),
+        run_alias: Some(sub.run),
+        task: Some(sub.task),
+        attempt: Some(sub.attempt),
+        invocation: inv,
+        host_session_id: sub.session_id,
+        session_generation: sub.generation,
+        ledger_read_state: Some(LedgerReadState::Loaded),
+        ledger_snapshot: sub.snapshot,
+        terminal: true,
+        ..DiagSpec::default()
+    });
     true
 }
 
@@ -927,7 +1874,7 @@ fn with_session(verdict: Verdict, session_id: &str) -> Verdict {
 /// lifecycle call, whatever its shape (§33.7, 2026-11-12): the same as after
 /// a direct call — the current render and token, or the reference line when
 /// it holds that render (R14). Nothing for any other state.
-fn owner_render(world: &World, host: Host, b: &Binding) -> Verdict {
+fn owner_render(world: &World, host: Host, b: &Binding, diag: &mut HookDiag) -> Verdict {
     let Some(records) = world
         .run(&b.run)
         .filter(|r| r.active)
@@ -943,35 +1890,96 @@ fn owner_render(world: &World, host: Host, b: &Binding) -> Verdict {
     };
     let ws = canonical(Path::new(&b.checkout));
     let held = holds_render(world, host, &b.run, records, &ws, &b.session_id);
-    with_session(
-        owner_context(&dir, &world.common, &b.run, records, &ws, "", held),
+    let (st, _, snap) = world.snapshot_for_run(
+        &b.run,
+        ReadSource::WorldLoaded,
+        Some(ConsumedBy::WrappedBind),
+    );
+    let captured_before = diag.emitted.len();
+    let verdict = with_session(
+        owner_context(
+            OwnerCtxInput {
+                dir: &dir,
+                common: &world.common,
+                run: &b.run,
+                records,
+                ws: &ws,
+                live: "",
+                held,
+                read_source: ReadSource::WorldLoaded,
+                consumed_by: Some(ConsumedBy::WrappedBind),
+                session_id: Some(&b.session_id),
+                snapshot: if st == LedgerReadState::Loaded {
+                    snap.clone()
+                } else {
+                    None
+                },
+            },
+            diag,
+        ),
         &b.session_id,
-    )
+    );
+    if verdict == Verdict::Allow {
+        diag.emitted.truncate(captured_before);
+        return Verdict::Allow;
+    }
+    if SUBMISSION.with(|s| s.borrow().is_some()) {
+        let task = binding::task_of(records, &b.nonce_digest);
+        let inv = active_invocation(records, b.attempt, task.as_deref());
+        let sess_gen = session_gen_count(records, &b.session_id);
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::RenderHanded),
+            run_alias: Some(b.run.clone()),
+            task,
+            attempt: Some(b.attempt),
+            invocation: inv,
+            host_session_id: Some(b.session_id.clone()),
+            session_generation: Some(sess_gen),
+            ledger_read_state: Some(st),
+            ledger_snapshot: snap,
+            terminal: false,
+            ..DiagSpec::default()
+        });
+    }
+    verdict
 }
 
 /// The largest render spool [`handed`] reads (lines of a few hundred bytes).
 const MAX_RENDER_SPOOL_BYTES: u64 = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandedCheck {
+    No,
+    Yes,
+    SpoolReadFailed,
+    SpoolOversized,
+}
+
 /// Whether the ws render spool records that `emitted` was handed to
 /// `session` — in any scope (a body, an elided or pointer form, a reference
 /// line) and on any channel. A spool that is there but cannot be read counts
 /// as handed: it must not turn every later call into a render.
-fn handed(ws: &Path, session: &str, emitted: &af_core::record::RenderEmitted) -> bool {
+fn handed_checked(
+    ws: &Path,
+    session: &str,
+    emitted: &af_core::record::RenderEmitted,
+) -> HandedCheck {
     let path = ws.join(spool::SCRATCH).join(spool::RENDERS);
     match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
-        Ok(m) if m.is_file() && m.len() <= MAX_RENDER_SPOOL_BYTES => {}
-        _ => return true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return HandedCheck::No,
+        Ok(m) if !m.is_file() => return HandedCheck::SpoolReadFailed,
+        Ok(m) if m.len() > MAX_RENDER_SPOOL_BYTES => return HandedCheck::SpoolOversized,
+        Ok(_) => {}
+        Err(_) => return HandedCheck::SpoolReadFailed,
     }
     let Ok(Some(bytes)) = af_install::fsutil::read_regular(&path) else {
-        return true;
+        return HandedCheck::SpoolReadFailed;
     };
-    bytes
+    let found = bytes
         .split(|b| *b == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .any(|v| {
-            // A line of an earlier kit names no digest: its body is the full
-            // render exactly when its sha256 is the recorded digest.
             let digest = match &v["render_digest"] {
                 Value::Null => &v["sha256"],
                 d => d,
@@ -980,27 +1988,40 @@ fn handed(ws: &Path, session: &str, emitted: &af_core::record::RenderEmitted) ->
                 && v["invocation"] == json!(emitted.invocation)
                 && v["attempt"] == json!(emitted.attempt)
                 && *digest == json!(emitted.render_digest)
-        })
+        });
+    if found {
+        HandedCheck::Yes
+    } else {
+        HandedCheck::No
+    }
+}
+
+enum UnhandedStatus {
+    Unhanded,
+    RunEnded,
+    StaleAttempt,
+    DecisionNotRender,
+    NoEmittedRender,
+    AlreadyHanded,
+    SpoolReadFailed,
+    SpoolOversized,
 }
 
 /// The render of the latest attempt that its live owner session `b` has
 /// not been handed yet (§33.7, 2026-11-12): the run renders, that attempt
 /// has a recorded render, and no spool line hands it to `b`'s session.
-fn unhanded_render<'a>(
-    b: &Binding,
-    records: &'a [Record],
-) -> Option<&'a af_core::record::RenderEmitted> {
-    use af_core::record::Payload;
-    if binding::ended(records)
-        || binding::latest_for(records, b).attempt != b.attempt
-        || af_core::next::fold(records).decide() != af_core::Decision::Render
-    {
-        return None;
+fn unhanded_render_checked(b: &Binding, records: &[Record]) -> UnhandedStatus {
+    if binding::ended(records) {
+        return UnhandedStatus::RunEnded;
     }
-    // The render of the binding's own attempt: its task too, never a slice's
-    // render of the same attempt number (unit brief O9).
+    if binding::latest_for(records, b).attempt != b.attempt {
+        return UnhandedStatus::StaleAttempt;
+    }
+    if af_core::next::fold(records).decide() != af_core::Decision::Render {
+        return UnhandedStatus::DecisionNotRender;
+    }
     let task = binding::task_of(records, &b.nonce_digest);
-    let emitted = records.iter().rev().find_map(|r| match &r.payload {
+    let Some(emitted) = records.iter().rev().find_map(|r| match &r.payload {
         Payload::RenderEmitted(e)
             if e.attempt == Some(b.attempt)
                 && r.task.as_deref().is_none_or(|t| Some(t) == task.as_deref()) =>
@@ -1008,8 +2029,51 @@ fn unhanded_render<'a>(
             Some(e)
         }
         _ => None,
-    })?;
-    (!handed(&canonical(Path::new(&b.checkout)), &b.session_id, emitted)).then_some(emitted)
+    }) else {
+        return UnhandedStatus::NoEmittedRender;
+    };
+    match handed_checked(&canonical(Path::new(&b.checkout)), &b.session_id, emitted) {
+        HandedCheck::No => UnhandedStatus::Unhanded,
+        HandedCheck::Yes => UnhandedStatus::AlreadyHanded,
+        HandedCheck::SpoolReadFailed => UnhandedStatus::SpoolReadFailed,
+        HandedCheck::SpoolOversized => UnhandedStatus::SpoolOversized,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pending_render_events_for_test(
+    world: &World,
+    host: Host,
+    event: &HostEvent,
+    name: &str,
+) -> (Verdict, Vec<crate::diag::EventDraft>) {
+    let mut diag = HookDiag::new(name);
+    diag.set_host(host.name(), None);
+    diag.set_event(event);
+    diag.set_common(world.common.clone());
+    diag.binding_corrupt_lines = world.binding_corrupt_count();
+    let verdict = pending_render(world, host, event, &mut diag);
+    (verdict, diag.emitted)
+}
+
+fn check_bound_ledger_health(info: &RunInfo, b: &Binding, diag: &mut HookDiag) -> bool {
+    let reason = match info.ledger_read_state {
+        LedgerReadState::ParseFailed => ReasonCode::TargetRunLedgerCorrupted,
+        LedgerReadState::IoFailed => ReasonCode::TargetRunLedgerIoFailed,
+        _ => return true,
+    };
+    diag.push(DiagSpec {
+        verdict_category: Some(VerdictCategory::HookError),
+        reason_code: Some(reason),
+        run_alias: Some(b.run.clone()),
+        attempt: Some(b.attempt),
+        host_session_id: Some(b.session_id.clone()),
+        ledger_read_state: Some(info.ledger_read_state),
+        ledger_read_error: info.ledger_read_error.clone(),
+        terminal: true,
+        ..DiagSpec::default()
+    });
+    false
 }
 
 /// A render the live owner session of the latest attempt has not been
@@ -1021,33 +2085,161 @@ fn unhanded_render<'a>(
 /// is read, so no other session — unbound, another one, a taken-over owner
 /// — ever gets the render or the token. Once per render (its spool line);
 /// a subagent's call (`agent_id`) neither receives it nor uses it up.
-fn pending_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
+fn pending_render(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Verdict {
     if event.event != EventKind::PostTool || event.agent_id.is_some() {
+        let reason = if event.agent_id.is_some() {
+            ReasonCode::SubagentCall
+        } else {
+            ReasonCode::NonPostTool
+        };
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(reason),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let Session::Bound(b) = session(world, host, event) else {
+        if !diag.bound_fresh_in_bind {
+            diag.push(world.diagnose_unbound(host, event));
+        }
         return Verdict::Allow;
     };
-    let Some(records) = world
-        .run(&b.run)
-        .filter(|r| r.active)
-        .and_then(|r| r.records.as_deref())
-    else {
+    let Some(info) = world.run(&b.run) else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::RunInactiveOrMissing),
+            run_alias: Some(b.run.clone()),
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id.clone()),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
-    if unhanded_render(&b, records).is_none() {
+    if !check_bound_ledger_health(info, &b, diag) {
+        return Verdict::Allow;
+    }
+    let (st, err, snap) = world.snapshot_for_run(
+        &b.run,
+        ReadSource::WorldLoaded,
+        Some(ConsumedBy::PendingRender),
+    );
+    let Some(records) = info.records.as_deref().filter(|_| info.active) else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::RunInactiveOrMissing),
+            run_alias: Some(b.run.clone()),
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id.clone()),
+            ledger_read_state: Some(st),
+            ledger_read_error: err,
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        return Verdict::Allow;
+    };
+    let task = binding::task_of(records, &b.nonce_digest);
+    let inv = active_invocation(records, b.attempt, task.as_deref());
+    let sess_gen = session_gen_count(records, &b.session_id);
+    let early = match unhanded_render_checked(&b, records) {
+        UnhandedStatus::Unhanded => None,
+        UnhandedStatus::RunEnded => Some((VerdictCategory::NormalExcluded, ReasonCode::RunEnded)),
+        UnhandedStatus::StaleAttempt => {
+            Some((VerdictCategory::NormalExcluded, ReasonCode::StaleAttempt))
+        }
+        UnhandedStatus::DecisionNotRender => Some((
+            VerdictCategory::NormalExcluded,
+            ReasonCode::DecisionNotRender,
+        )),
+        UnhandedStatus::NoEmittedRender => {
+            Some((VerdictCategory::NormalExcluded, ReasonCode::NoEmittedRender))
+        }
+        UnhandedStatus::AlreadyHanded => {
+            Some((VerdictCategory::NormalExcluded, ReasonCode::AlreadyHanded))
+        }
+        UnhandedStatus::SpoolReadFailed => {
+            Some((VerdictCategory::HookError, ReasonCode::SpoolReadFailed))
+        }
+        UnhandedStatus::SpoolOversized => {
+            Some((VerdictCategory::HookError, ReasonCode::SpoolOversized))
+        }
+    };
+    if let Some((cat, reason)) = early {
+        diag.push(DiagSpec {
+            verdict_category: Some(cat),
+            reason_code: Some(reason),
+            run_alias: Some(b.run),
+            task,
+            attempt: Some(b.attempt),
+            invocation: inv,
+            host_session_id: Some(b.session_id),
+            session_generation: Some(sess_gen),
+            ledger_read_state: Some(st),
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let Ok(dir) = RunDir::open(&world.common, &b.run) else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::HookError),
+            reason_code: Some(ReasonCode::RunDirOpenFailed),
+            run_alias: Some(b.run),
+            task,
+            attempt: Some(b.attempt),
+            invocation: inv,
+            host_session_id: Some(b.session_id),
+            session_generation: Some(sess_gen),
+            ledger_read_state: Some(LedgerReadState::IoFailed),
+            ledger_read_error: Some(LedgerReadError {
+                code: LedgerReadErrorCode::IoError,
+                line: None,
+                schema_found: None,
+            }),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
     let ws = canonical(Path::new(&b.checkout));
-    let verdict = owner_context(&dir, &world.common, &b.run, records, &ws, "", None);
-    // Only render bytes go out on this path: a render that cannot be
-    // reproduced is said where it is asked for, not after every call.
+    let verdict = owner_context(
+        OwnerCtxInput {
+            dir: &dir,
+            common: &world.common,
+            run: &b.run,
+            records,
+            ws: &ws,
+            live: "",
+            held: None,
+            read_source: ReadSource::WorldLoaded,
+            consumed_by: Some(ConsumedBy::PendingRender),
+            session_id: Some(&b.session_id),
+            snapshot: snap.clone(),
+        },
+        diag,
+    );
     if SUBMISSION.with(|s| s.borrow().is_none()) {
         return Verdict::Allow;
     }
+    diag.push(DiagSpec {
+        verdict_category: Some(VerdictCategory::Observed),
+        reason_code: Some(ReasonCode::RenderHanded),
+        run_alias: Some(b.run),
+        task,
+        attempt: Some(b.attempt),
+        invocation: inv,
+        host_session_id: Some(b.session_id.clone()),
+        session_generation: Some(sess_gen),
+        ledger_read_state: Some(st),
+        ledger_snapshot: snap,
+        terminal: false,
+        ..DiagSpec::default()
+    });
     with_session(verdict, &b.session_id)
 }
 
@@ -1055,8 +2247,15 @@ fn pending_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
 /// the live owner session of the latest attempt re-injects the render of
 /// the current state; every other source or session gets nothing. The
 /// generation event is recorded whether or not a render was handed over.
-fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
+fn session_render(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Verdict {
     if event.event != EventKind::SessionStart {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::SessionRenderNoWrite),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let Some(cause) = event
@@ -1064,12 +2263,16 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
         .as_deref()
         .filter(|s| matches!(*s, "compact" | "resume"))
     else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::SessionRenderNoWrite),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
     let Session::Bound(b) = session(world, host, event) else {
-        // Unverifiable liveness (e.g. a torn ledger tail mid-append) must not
-        // lose the event (§33.11 C-1): a session that ever bound a checkout
-        // records it there. A generation only ever lowers `retention`.
         let known = event.session_id.as_deref().and_then(|id| {
             world
                 .bindings
@@ -1078,7 +2281,7 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 .find(|b| b.host == host.name() && b.session_id == id)
         });
         if let Some(b) = known {
-            Submission {
+            let spool_ok = Submission {
                 ws: canonical(Path::new(&b.checkout)),
                 event: "session_start",
                 channel: "session_render",
@@ -1086,14 +2289,47 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 session_id: Some(b.session_id.clone()),
                 render: None,
                 scope: "full",
+                run: b.run.clone(),
+                task: String::new(),
+                attempt: b.attempt,
+                generation: None,
+                snapshot: None,
             }
-            .record();
+            .record_checked();
+            diag.push(DiagSpec {
+                verdict_category: Some(if spool_ok {
+                    VerdictCategory::NormalExcluded
+                } else {
+                    VerdictCategory::HookError
+                }),
+                reason_code: Some(if spool_ok {
+                    ReasonCode::SessionRenderEarlyGenerationOnly
+                } else {
+                    ReasonCode::SessionRenderSpoolFailed
+                }),
+                run_alias: Some(b.run.clone()),
+                attempt: Some(b.attempt),
+                host_session_id: Some(b.session_id.clone()),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+        } else {
+            let unb = world.diagnose_unbound(host, event);
+            if unb.verdict_category == Some(VerdictCategory::HookError) {
+                diag.push(unb);
+            } else {
+                diag.push(DiagSpec {
+                    verdict_category: Some(VerdictCategory::NormalExcluded),
+                    reason_code: Some(ReasonCode::SessionRenderUnboundNoWrite),
+                    host_session_id: event.session_id.clone(),
+                    terminal: true,
+                    ..DiagSpec::default()
+                });
+            }
         }
         return Verdict::Allow;
     };
     let ws = canonical(Path::new(&b.checkout));
-    // The event itself was observed: it is never lost to an early return
-    // below (§33.11 C-1) — only the render part may be absent.
     let event_only = || {
         Submission {
             ws: ws.clone(),
@@ -1103,27 +2339,121 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
             session_id: Some(b.session_id.clone()),
             render: None,
             scope: "full",
+            run: b.run.clone(),
+            task: String::new(),
+            attempt: b.attempt,
+            generation: None,
+            snapshot: None,
         }
-        .record();
-        Verdict::Allow
+        .record_checked()
     };
     let Ok(dir) = RunDir::open(&world.common, &b.run) else {
-        return event_only();
+        let _ = event_only();
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::HookError),
+            reason_code: Some(ReasonCode::SessionRenderLedgerError),
+            run_alias: Some(b.run.clone()),
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id.clone()),
+            ledger_read_state: Some(LedgerReadState::IoFailed),
+            ledger_read_error: Some(LedgerReadError {
+                code: LedgerReadErrorCode::IoError,
+                line: None,
+                schema_found: None,
+            }),
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        return Verdict::Allow;
     };
-    let Ok(read) = dir.read_ledger().map(|bytes| af_core::read(&bytes, &b.run)) else {
-        return event_only();
+    let Ok(raw_ledger) = dir.read_ledger() else {
+        let _ = event_only();
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::HookError),
+            reason_code: Some(ReasonCode::SessionRenderLedgerError),
+            run_alias: Some(b.run.clone()),
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id.clone()),
+            ledger_read_state: Some(LedgerReadState::IoFailed),
+            ledger_read_error: Some(LedgerReadError {
+                code: LedgerReadErrorCode::IoError,
+                line: None,
+                schema_found: None,
+            }),
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        return Verdict::Allow;
     };
-    if read.error.is_some() || binding::ended(&read.ledger.records) {
-        return event_only();
+    let read = af_core::read(&raw_ledger, &b.run);
+    if read.error.is_some() {
+        let _ = event_only();
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::HookError),
+            reason_code: Some(ReasonCode::SessionRenderLedgerError),
+            run_alias: Some(b.run.clone()),
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id.clone()),
+            ledger_read_state: Some(LedgerReadState::ParseFailed),
+            ledger_read_error: diag::map_ledger_read_error(&raw_ledger, &read),
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        return Verdict::Allow;
     }
     let records = read.ledger.records;
-    if binding::latest_for(&records, &b).attempt != b.attempt {
-        return event_only();
+    let re_snap = records.last().map(|r| LedgerSnapshot {
+        seq: r.seq,
+        hash: r.hash.clone(),
+        read_source: ReadSource::DirReRead,
+        consumed_by: None,
+    });
+    let task = binding::task_of(&records, &b.nonce_digest);
+    let inv = active_invocation(&records, b.attempt, task.as_deref());
+    let sess_gen = session_gen_count(&records, &b.session_id);
+    if binding::ended(&records) || binding::latest_for(&records, &b).attempt != b.attempt {
+        let spool_ok = event_only();
+        diag.push(DiagSpec {
+            verdict_category: Some(if spool_ok {
+                VerdictCategory::NormalExcluded
+            } else {
+                VerdictCategory::HookError
+            }),
+            reason_code: Some(if spool_ok {
+                ReasonCode::SessionRenderEarlyGenerationOnly
+            } else {
+                ReasonCode::SessionRenderSpoolFailed
+            }),
+            run_alias: Some(b.run.clone()),
+            task,
+            attempt: Some(b.attempt),
+            invocation: inv,
+            host_session_id: Some(b.session_id.clone()),
+            session_generation: Some(sess_gen),
+            ledger_read_state: Some(LedgerReadState::Loaded),
+            ledger_snapshot: re_snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        return Verdict::Allow;
     }
-    // §32.x feat/1b-hooks-3: the run's state now, behind the render (or
-    // alone when the run does not render — a wait, a blocked run).
     let live = crate::live::block(&dir, &b.run, &b.ws, &records);
-    let verdict = owner_context(&dir, &world.common, &b.run, &records, &ws, &live, None);
+    let verdict = owner_context(
+        OwnerCtxInput {
+            dir: &dir,
+            common: &world.common,
+            run: &b.run,
+            records: &records,
+            ws: &ws,
+            live: &live,
+            held: None,
+            read_source: ReadSource::DirReRead,
+            consumed_by: None,
+            session_id: Some(&b.session_id),
+            snapshot: re_snap.clone(),
+        },
+        diag,
+    );
     let pending = SUBMISSION.with(|s| match s.borrow_mut().as_mut() {
         Some(sub) => {
             sub.event = "session_start";
@@ -1135,31 +2465,103 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
         None => false,
     });
     if !pending {
-        // Nothing to hand over (not a render state): the generation still
-        // rose. A render that cannot be reproduced is still said (§34 r1 5);
-        // the live state goes out either way.
-        event_only();
+        let spool_ok = event_only();
+        if !spool_ok {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::SessionRenderSpoolFailed),
+                run_alias: Some(b.run.clone()),
+                task,
+                attempt: Some(b.attempt),
+                invocation: inv,
+                host_session_id: Some(b.session_id.clone()),
+                session_generation: Some(sess_gen),
+                ledger_read_state: Some(LedgerReadState::Loaded),
+                ledger_snapshot: re_snap,
+                terminal: true,
+                ..DiagSpec::default()
+            });
+        } else {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::SessionRenderGenerationOnlyLive),
+                run_alias: Some(b.run.clone()),
+                task,
+                attempt: Some(b.attempt),
+                invocation: inv,
+                host_session_id: Some(b.session_id.clone()),
+                session_generation: Some(sess_gen),
+                ledger_read_state: Some(LedgerReadState::Loaded),
+                ledger_snapshot: re_snap,
+                terminal: true,
+                ..DiagSpec::default()
+            });
+        }
         return match verdict {
             Verdict::Context(said) => Verdict::Context(format!("{said}{live}")),
             _ => Verdict::Context(live),
         };
     }
+    diag.push(DiagSpec {
+        verdict_category: Some(VerdictCategory::Observed),
+        reason_code: Some(ReasonCode::SessionRenderReinject),
+        run_alias: Some(b.run),
+        task,
+        attempt: Some(b.attempt),
+        invocation: inv,
+        host_session_id: Some(b.session_id),
+        session_generation: Some(sess_gen),
+        ledger_read_state: Some(LedgerReadState::Loaded),
+        ledger_snapshot: re_snap,
+        terminal: false,
+        ..DiagSpec::default()
+    });
     verdict
 }
 
 /// 1b `session-compacting` (§8.3·§33.11): the owner session's PreCompact is
 /// recorded in the ws spool; no output, no injection (PreCompact has no
 /// `additionalContext`).
-fn session_compacting(world: &World, host: Host, event: &HostEvent) -> Verdict {
+fn session_compacting(
+    world: &World,
+    host: Host,
+    event: &HostEvent,
+    diag: &mut HookDiag,
+) -> Verdict {
     if event.event != EventKind::PreCompact {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::SessionRenderNoWrite),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let Some(trigger) = event.compact_trigger.as_deref() else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::SessionRenderNoWrite),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
     let Session::Bound(b) = session(world, host, event) else {
+        if !diag.bound_fresh_in_bind {
+            diag.push(world.diagnose_unbound(host, event));
+        }
         return Verdict::Allow;
     };
+    let (st, err, snap) = world.snapshot_for_run(
+        &b.run,
+        ReadSource::WorldLoaded,
+        Some(ConsumedBy::SessionCompacting),
+    );
+    let recs = world.run(&b.run).and_then(|i| i.records.as_deref());
+    let task = recs.and_then(|r| binding::task_of(r, &b.nonce_digest));
+    let sess_gen = recs.map(|r| session_gen_count(r, &b.session_id));
     let ws = canonical(Path::new(&b.checkout));
     let mut line = serde_json::to_vec(&json!({
         "schema": 1, "event": "pre_compact", "trigger": trigger, "session_id": b.session_id,
@@ -1171,6 +2573,35 @@ fn session_compacting(world: &World, host: Host, event: &HostEvent) -> Verdict {
             io::stderr().lock(),
             "af hook session-compacting: not recorded: {e}"
         );
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::HookError),
+            reason_code: Some(ReasonCode::SessionCompactingSpoolFailed),
+            run_alias: Some(b.run),
+            task,
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id),
+            session_generation: sess_gen,
+            ledger_read_state: Some(st),
+            ledger_read_error: err,
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
+    } else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::SessionCompactingSpooled),
+            run_alias: Some(b.run),
+            task,
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id),
+            session_generation: sess_gen,
+            ledger_read_state: Some(st),
+            ledger_read_error: err,
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
     }
     Verdict::Allow
 }
@@ -1187,70 +2618,211 @@ const RENDER_POINTER: &str = "<<<af render-pointer";
 /// been handed yet, after any call (§33.7, 2026-11-12): when the run renders,
 /// the recorded render bytes of that attempt and its attempt token (for
 /// `af render --task` and `af continue`). Nothing for any other state.
-fn owner_context(
-    dir: &RunDir,
-    common: &Path,
-    run: &str,
-    records: &[Record],
-    ws: &Path,
-    live: &str,
+struct OwnerCtxInput<'a> {
+    dir: &'a RunDir,
+    common: &'a Path,
+    run: &'a str,
+    records: &'a [Record],
+    ws: &'a Path,
+    live: &'a str,
     held: Option<String>,
-) -> Verdict {
-    use af_core::record::Payload;
-    if af_core::next::fold(records).decide() != af_core::Decision::Render {
+    read_source: ReadSource,
+    consumed_by: Option<ConsumedBy>,
+    session_id: Option<&'a str>,
+    snapshot: Option<LedgerSnapshot>,
+}
+
+fn owner_context(input: OwnerCtxInput<'_>, diag: &mut HookDiag) -> Verdict {
+    let snap_loaded = input.snapshot.clone().or_else(|| {
+        input.records.last().map(|r| LedgerSnapshot {
+            seq: r.seq,
+            hash: r.hash.clone(),
+            read_source: input.read_source,
+            consumed_by: if input.read_source == ReadSource::WorldLoaded {
+                input.consumed_by
+            } else {
+                None
+            },
+        })
+    });
+    let sid_owned = input.session_id.map(str::to_owned);
+    let sess_gen = input
+        .session_id
+        .map(|s| session_gen_count(input.records, s));
+    if af_core::next::fold(input.records).decide() != af_core::Decision::Render {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::DecisionNotRender),
+            run_alias: Some(input.run.to_owned()),
+            host_session_id: sid_owned,
+            session_generation: sess_gen,
+            ledger_read_state: Some(LedgerReadState::Loaded),
+            ledger_snapshot: snap_loaded,
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
-    // The session's attempt (its task's latest): in a graph with a fan_out a
-    // slice's reservation is never the owner's render or token (unit brief O9).
-    let Some(reserved) = af_core::next::session_reserved(records).cloned() else {
+    let Some(reserved) = af_core::next::session_reserved(input.records).cloned() else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::NoReservedAttempt),
+            run_alias: Some(input.run.to_owned()),
+            host_session_id: sid_owned,
+            session_generation: sess_gen,
+            ledger_read_state: Some(LedgerReadState::Loaded),
+            ledger_snapshot: snap_loaded,
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
     let mine = |r: &Record| r.task.as_deref().is_none_or(|t| t == reserved.task);
-    let emitted = records.iter().any(|r| {
+    let emitted = input.records.iter().any(|r| {
         matches!(&r.payload, Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt))
             && mine(r)
     });
-    let Some(secret) = crate::lifecycle::secret(dir).filter(|_| emitted) else {
+    if !emitted {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::NoEmittedRender),
+            run_alias: Some(input.run.to_owned()),
+            task: Some(reserved.task),
+            attempt: Some(reserved.attempt),
+            host_session_id: sid_owned,
+            session_generation: sess_gen,
+            ledger_read_state: Some(LedgerReadState::Loaded),
+            ledger_snapshot: snap_loaded,
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
+    }
+    let secret = match crate::lifecycle::secret(input.dir) {
+        Some(s) => s,
+        None => {
+            let (category, reason) = match input.dir.has_checked("secret") {
+                Ok(false) => (
+                    VerdictCategory::NormalExcluded,
+                    ReasonCode::AttemptTokenAbsent,
+                ),
+                Ok(true) | Err(_) => (VerdictCategory::HookError, ReasonCode::SecretReadFailed),
+            };
+            diag.push(DiagSpec {
+                verdict_category: Some(category),
+                reason_code: Some(reason),
+                run_alias: Some(input.run.to_owned()),
+                task: Some(reserved.task),
+                attempt: Some(reserved.attempt),
+                host_session_id: sid_owned,
+                session_generation: sess_gen,
+                ledger_read_state: Some(LedgerReadState::Loaded),
+                ledger_snapshot: snap_loaded,
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            return Verdict::Allow;
+        }
     };
-    let root = common.join("agent-flow").join("runs").join(run);
-    let bytes = match crate::render_cmd::reconstruct(dir, run, records, &reserved.task, &root) {
+    let root = input.common.join("agent-flow").join("runs").join(input.run);
+    let bytes = match crate::render_cmd::reconstruct(
+        input.dir,
+        input.run,
+        input.records,
+        &reserved.task,
+        &root,
+    ) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Verdict::Allow,
-        // Never a silent Allow (§34 r1 5): the session is told, nothing blocks.
+        Ok(None) => {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::NoReconstructedBytes),
+                run_alias: Some(input.run.to_owned()),
+                task: Some(reserved.task),
+                attempt: Some(reserved.attempt),
+                host_session_id: sid_owned,
+                session_generation: sess_gen,
+                ledger_read_state: Some(LedgerReadState::Loaded),
+                ledger_snapshot: snap_loaded,
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            return Verdict::Allow;
+        }
         Err(crate::render_cmd::Unreproducible) => {
             let line = crate::render_cmd::UNREPRODUCIBLE;
             let _ = writeln!(io::stderr().lock(), "{line}");
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::ReconstructionUnreproducible),
+                run_alias: Some(input.run.to_owned()),
+                task: Some(reserved.task),
+                attempt: Some(reserved.attempt),
+                host_session_id: sid_owned,
+                session_generation: sess_gen,
+                ledger_read_state: Some(LedgerReadState::Loaded),
+                ledger_snapshot: snap_loaded,
+                terminal: true,
+                ..DiagSpec::default()
+            });
             return Verdict::Context(format!("{line}\n"));
         }
     };
     let token =
         af_core::token::attempt_token(&secret, &reserved.task, reserved.attempt, &reserved.nonce);
-    let Some(emitted) = records.iter().rev().find_map(|r| match &r.payload {
+    let Some(emitted) = input.records.iter().rev().find_map(|r| match &r.payload {
         Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt) && mine(r) => {
             Some(e.clone())
         }
         _ => None,
     }) else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::NoEmittedRender),
+            run_alias: Some(input.run.to_owned()),
+            task: Some(reserved.task),
+            attempt: Some(reserved.attempt),
+            host_session_id: sid_owned,
+            session_generation: sess_gen,
+            ledger_read_state: Some(LedgerReadState::Loaded),
+            ledger_snapshot: snap_loaded,
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
     let marker = format!(
         "\n{TOKEN_OPEN}\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n{TOKEN_CLOSE}\n",
         reserved.task
     );
-    let (mut body, mut scope) = bounded_render(&bytes, &emitted, common, marker.len() + live.len());
-    // A pointer names the run-directory copy: never handed over while that
-    // copy is not the recorded bytes (the hook holds no run lock to rewrite
-    // it; `af continue` does). The session is told, nothing blocks.
-    if matches!(scope, "suffix" | "pointer") && !copy_is_recorded(dir, run, &emitted) {
+    let (mut body, mut scope) = bounded_render(
+        &bytes,
+        &emitted,
+        input.common,
+        marker.len() + input.live.len(),
+    );
+    if matches!(scope, "suffix" | "pointer") && !copy_is_recorded(input.dir, input.run, &emitted) {
         let line = crate::render_cmd::COPY_NOT_RECORDED;
         let _ = writeln!(io::stderr().lock(), "{line}");
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::RenderCopyUnrecorded),
+            run_alias: Some(input.run.to_owned()),
+            task: Some(reserved.task),
+            attempt: Some(reserved.attempt),
+            invocation: Some(emitted.invocation),
+            host_session_id: sid_owned,
+            session_generation: sess_gen,
+            ledger_read_state: Some(LedgerReadState::Loaded),
+            ledger_snapshot: snap_loaded,
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Context(format!("{line}\n"));
     }
-    // R14 (§8.3 두 채널, §32.x feat/1b-hooks-3): the same full bytes the
-    // session already holds in this generation go out as one reference line.
+    let mut is_ref = false;
     if scope == "full"
-        && held.as_deref() == Some(af_core::ledger::sha256_hex(body.as_bytes()).as_str())
+        && input.held.as_deref() == Some(af_core::ledger::sha256_hex(body.as_bytes()).as_str())
     {
         body = format!(
             "{RENDER_REF} {} {} {} {}>>>\n(this session already holds this render in its current context generation; \
@@ -1262,14 +2834,37 @@ fn owner_context(
             reserved.task
         );
         scope = "reference";
+        is_ref = true;
     }
+    diag.push(DiagSpec {
+        verdict_category: Some(if is_ref {
+            VerdictCategory::NormalExcluded
+        } else {
+            VerdictCategory::Observed
+        }),
+        reason_code: Some(if is_ref {
+            ReasonCode::HeldReferenceLine
+        } else {
+            ReasonCode::RenderPrepared
+        }),
+        run_alias: Some(input.run.to_owned()),
+        task: Some(reserved.task.clone()),
+        attempt: Some(reserved.attempt),
+        invocation: Some(emitted.invocation.clone()),
+        host_session_id: sid_owned.clone(),
+        session_generation: sess_gen,
+        ledger_read_state: Some(LedgerReadState::Loaded),
+        ledger_snapshot: snap_loaded.clone(),
+        terminal: false,
+        ..DiagSpec::default()
+    });
     SUBMISSION.with(|s| {
         *s.borrow_mut() = Some(Submission {
-            ws: ws.to_path_buf(),
+            ws: input.ws.to_path_buf(),
             event: "bind",
             channel: "continue_context",
             cause: None,
-            session_id: None,
+            session_id: sid_owned,
             render: Some((
                 emitted.invocation.clone(),
                 reserved.attempt,
@@ -1278,9 +2873,14 @@ fn owner_context(
                 emitted.render_digest.clone(),
             )),
             scope,
+            run: input.run.to_owned(),
+            task: reserved.task,
+            attempt: reserved.attempt,
+            generation: sess_gen,
+            snapshot: snap_loaded,
         });
     });
-    Verdict::Context(format!("{body}{live}{marker}"))
+    Verdict::Context(format!("{body}{}{marker}", input.live))
 }
 
 /// Whether the run-directory copy of a recorded render holds its recorded
@@ -1494,12 +3094,19 @@ fn is_recovery(world: &World, command: &str, cwd: Option<&Path>) -> bool {
     any
 }
 
-fn tripwire(world: &World, host: Host, event: &HostEvent) -> Verdict {
+fn tripwire(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Verdict {
     if !matches!(
         event.event,
         EventKind::PostTool | EventKind::PostToolFailure
     ) || event.tool.class != ToolClass::Command
     {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::WorktreeTripwireAllowed),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let cwd = event_cwd(event);
@@ -1508,21 +3115,39 @@ fn tripwire(world: &World, host: Host, event: &HostEvent) -> Verdict {
         .as_deref()
         .is_some_and(|c| is_recovery(world, c, cwd.as_deref()))
     {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::WorktreeTripwireAllowed),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let Session::Bound(b) = session(world, host, event) else {
+        let mut spec = world.diagnose_unbound(host, event);
+        if spec.verdict_category != Some(VerdictCategory::HookError) {
+            spec.verdict_category = Some(VerdictCategory::Observed);
+            spec.reason_code = Some(ReasonCode::WorktreeTripwireAllowed);
+        }
+        diag.push(spec);
         return Verdict::Allow;
     };
+    let (st, err, snap) = world.snapshot_for_run(
+        &b.run,
+        ReadSource::WorldLoaded,
+        Some(ConsumedBy::WorktreeTripwire),
+    );
+    let recs = world.run(&b.run).and_then(|i| i.records.as_deref());
+    let task = recs.and_then(|r| binding::task_of(r, &b.nonce_digest));
+    let sess_gen = recs.map(|r| session_gen_count(r, &b.session_id));
     let now = world.snapshot();
     // The status report the latest `approval.leader_drift_ack` approved is
     // the status baseline; once an ack exists the binding's original
     // snapshot no longer passes (§7.2 v2.10.10, #169).
     let mut baseline = b.leader_snapshot.clone();
     let mut unapproved = None;
-    if let Some(acked) = world
-        .run(&b.run)
-        .and_then(|r| r.records.as_deref())
-        .and_then(latest_ack)
+    if let Some(acked) = recs.and_then(latest_ack)
         && let Some(digest) = snapshot::status_report_digest(&now)
     {
         baseline.status = now.status.clone();
@@ -1543,8 +3168,36 @@ fn tripwire(world: &World, host: Host, event: &HostEvent) -> Verdict {
     );
     findings.extend(unapproved);
     if findings.is_empty() {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::WorktreeTripwireAllowed),
+            run_alias: Some(b.run),
+            task,
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id),
+            session_generation: sess_gen,
+            ledger_read_state: Some(st),
+            ledger_read_error: err,
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
+    diag.push(DiagSpec {
+        verdict_category: Some(VerdictCategory::Observed),
+        reason_code: Some(ReasonCode::WorktreeTripwireLeaderChanged),
+        run_alias: Some(b.run),
+        task,
+        attempt: Some(b.attempt),
+        host_session_id: Some(b.session_id),
+        session_generation: sess_gen,
+        ledger_read_state: Some(st),
+        ledger_read_error: err,
+        ledger_snapshot: snap,
+        terminal: true,
+        ..DiagSpec::default()
+    });
     Verdict::LeaderChanged(format!(
         "worktree-tripwire: the leader changed outside the bound worktree — {}. Stop and resume from the bound \
          worktree {}: run `af continue --worktree {}` to report it (a status-axis change can be approved there)",
@@ -1576,22 +3229,60 @@ fn latest_ack(records: &[Record]) -> Option<String> {
     acked
 }
 
-fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String> {
+struct SpoolOutcome {
+    wrote: bool,
+    spec: DiagSpec,
+}
+
+fn spool_hook_checked(
+    world: &World,
+    host: Host,
+    event: &HostEvent,
+) -> Result<SpoolOutcome, Box<(String, DiagSpec)>> {
     if !matches!(
         event.event,
         EventKind::PostTool | EventKind::PostToolFailure
     ) || event.tool.class != ToolClass::Command
     {
-        return Ok(());
+        return Ok(SpoolOutcome {
+            wrote: false,
+            spec: DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::SpoolCommandRunSkippedNoWrite),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            },
+        });
     }
     let Some(command) = event.command.as_deref() else {
-        return Ok(());
+        return Ok(SpoolOutcome {
+            wrote: false,
+            spec: DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::SpoolCommandRunSkippedNoWrite),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            },
+        });
     };
-    // Attribution is the binding projection (INV-7(iii)): an unbound session's
-    // command is never written into a ws spool, whatever its cwd says.
     let Session::Bound(b) = session(world, host, event) else {
-        return Ok(());
+        let mut spec = world.diagnose_unbound(host, event);
+        if spec.verdict_category != Some(VerdictCategory::HookError) {
+            spec.verdict_category = Some(VerdictCategory::NormalExcluded);
+            spec.reason_code = Some(ReasonCode::SpoolCommandRunSkippedNoWrite);
+        }
+        return Ok(SpoolOutcome { wrote: false, spec });
     };
+    let (st, err, snap) = world.snapshot_for_run(
+        &b.run,
+        ReadSource::WorldLoaded,
+        Some(ConsumedBy::SpoolCommandRun),
+    );
+    let recs = world.run(&b.run).and_then(|i| i.records.as_deref());
+    let task = recs.and_then(|r| binding::task_of(r, &b.nonce_digest));
+    let sess_gen = recs.map(|r| session_gen_count(r, &b.session_id));
     let bound = Some(b);
     let ws = canonical(Path::new(&bound.as_ref().expect("bound").checkout));
     let argv = shell::argv_words(command).unwrap_or_else(|| vec![command.to_owned()]);
@@ -1618,21 +3309,80 @@ fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String
         json!(bound.as_ref().map(|b| b.attempt)),
     );
     let line = spool::record_line(&argv, fields);
-    spool::append(&ws, &line)
-        .map_err(|e| format!("cannot append to the spool of {}: {e}", ws.display()))
+    let b_ref = bound.as_ref().expect("bound");
+    match spool::append(&ws, &line) {
+        Ok(()) => Ok(SpoolOutcome {
+            wrote: true,
+            spec: DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::SpoolCommandRunSucceeded),
+                run_alias: Some(b_ref.run.clone()),
+                task,
+                attempt: Some(b_ref.attempt),
+                host_session_id: Some(b_ref.session_id.clone()),
+                session_generation: sess_gen,
+                ledger_read_state: Some(st),
+                ledger_read_error: err,
+                ledger_snapshot: snap,
+                terminal: true,
+                ..DiagSpec::default()
+            },
+        }),
+        Err(e) => Err(Box::new((
+            format!("cannot append to the spool of {}: {e}", ws.display()),
+            DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::SpoolCommandRunFailed),
+                run_alias: Some(b_ref.run.clone()),
+                task,
+                attempt: Some(b_ref.attempt),
+                host_session_id: Some(b_ref.session_id.clone()),
+                session_generation: sess_gen,
+                ledger_read_state: Some(st),
+                ledger_read_error: err,
+                ledger_snapshot: snap,
+                terminal: true,
+                ..DiagSpec::default()
+            },
+        ))),
+    }
 }
 
 /// §32.x `feat/1b-skill-index`: a successful host `Read` of a pinned skill
 /// file of the bound run goes into the ws spool `reads.jsonl` as
 /// `{schema, session_id, attempt_hint, file: <skill>/<path>, offset, limit}`;
 /// `continue` turns it into `skill.read`. Any other read writes nothing.
-fn spool_read(world: &World, host: Host, event: &HostEvent, raw: &[u8]) -> Result<(), String> {
+fn spool_read_checked(
+    world: &World,
+    host: Host,
+    event: &HostEvent,
+    raw: &[u8],
+) -> Result<SpoolOutcome, Box<(String, DiagSpec)>> {
     if event.event != EventKind::PostTool || event.tool.class != ToolClass::Read {
-        return Ok(());
+        return Ok(SpoolOutcome {
+            wrote: false,
+            spec: DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::SpoolReadSkippedNoWrite),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            },
+        });
     }
     let Session::Bound(b) = session(world, host, event) else {
-        return Ok(());
+        let mut spec = world.diagnose_unbound(host, event);
+        if spec.verdict_category != Some(VerdictCategory::HookError) {
+            spec.verdict_category = Some(VerdictCategory::NormalExcluded);
+            spec.reason_code = Some(ReasonCode::SpoolReadSkippedNoWrite);
+        }
+        return Ok(SpoolOutcome { wrote: false, spec });
     };
+    let (st, err, snap) =
+        world.snapshot_for_run(&b.run, ReadSource::WorldLoaded, Some(ConsumedBy::SpoolRead));
+    let recs = world.run(&b.run).and_then(|i| i.records.as_deref());
+    let task = recs.and_then(|r| binding::task_of(r, &b.nonce_digest));
+    let sess_gen = recs.map(|r| session_gen_count(r, &b.session_id));
     let skills = canonical(
         &world
             .common
@@ -1648,13 +3398,26 @@ fn spool_read(world: &World, host: Host, event: &HostEvent, raw: &[u8]) -> Resul
             .ok()
             .map(|rel| rel.to_string_lossy().into_owned())
     }) else {
-        return Ok(());
+        return Ok(SpoolOutcome {
+            wrote: false,
+            spec: DiagSpec {
+                verdict_category: Some(VerdictCategory::NormalExcluded),
+                reason_code: Some(ReasonCode::SpoolReadSkippedNoWrite),
+                run_alias: Some(b.run),
+                task,
+                attempt: Some(b.attempt),
+                host_session_id: Some(b.session_id),
+                session_generation: sess_gen,
+                ledger_read_state: Some(st),
+                ledger_read_error: err,
+                ledger_snapshot: snap,
+                terminal: true,
+                ..DiagSpec::default()
+            },
+        });
     };
     let input = serde_json::from_slice::<Value>(raw).ok();
     let number = |key: &str| input.as_ref().and_then(|v| v["tool_input"][key].as_u64());
-    // Claude reports what it returned (`tool_response.file{content,
-    // startLine, numLines, totalLines}`, measured 2.1.318): the range, and
-    // the content's digest — never the text itself.
     let returned = input.as_ref().map(|v| &v["tool_response"]["file"]);
     let shown = |key: &str| returned.and_then(|f| f[key].as_u64());
     let content_sha = returned
@@ -1666,11 +3429,66 @@ fn spool_read(world: &World, host: Host, event: &HostEvent, raw: &[u8]) -> Resul
         "start_line": shown("startLine"), "num_lines": shown("numLines"),
         "total_lines": shown("totalLines"), "content_sha256": content_sha,
     });
-    let mut bytes = serde_json::to_vec(&line).map_err(|e| e.to_string())?;
+    let mut bytes = match serde_json::to_vec(&line) {
+        Ok(b) => b,
+        Err(e) => {
+            return Err(Box::new((
+                e.to_string(),
+                DiagSpec {
+                    verdict_category: Some(VerdictCategory::HookError),
+                    reason_code: Some(ReasonCode::SpoolReadFailed),
+                    run_alias: Some(b.run),
+                    task,
+                    attempt: Some(b.attempt),
+                    host_session_id: Some(b.session_id),
+                    session_generation: sess_gen,
+                    ledger_read_state: Some(st),
+                    ledger_read_error: err,
+                    ledger_snapshot: snap,
+                    terminal: true,
+                    ..DiagSpec::default()
+                },
+            )));
+        }
+    };
     bytes.push(b'\n');
     let ws = canonical(Path::new(&b.checkout));
-    spool::append_named(&ws, spool::READS, &bytes)
-        .map_err(|e| format!("cannot append to the read spool of {}: {e}", ws.display()))
+    match spool::append_named(&ws, spool::READS, &bytes) {
+        Ok(()) => Ok(SpoolOutcome {
+            wrote: true,
+            spec: DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::SpoolReadSucceeded),
+                run_alias: Some(b.run),
+                task,
+                attempt: Some(b.attempt),
+                host_session_id: Some(b.session_id),
+                session_generation: sess_gen,
+                ledger_read_state: Some(st),
+                ledger_read_error: err,
+                ledger_snapshot: snap,
+                terminal: true,
+                ..DiagSpec::default()
+            },
+        }),
+        Err(e) => Err(Box::new((
+            format!("cannot append to the read spool of {}: {e}", ws.display()),
+            DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::SpoolReadFailed),
+                run_alias: Some(b.run),
+                task,
+                attempt: Some(b.attempt),
+                host_session_id: Some(b.session_id),
+                session_generation: sess_gen,
+                ledger_read_state: Some(st),
+                ledger_read_error: err,
+                ledger_snapshot: snap,
+                terminal: true,
+                ..DiagSpec::default()
+            },
+        ))),
+    }
 }
 
 /// The changes of one edit tool call, from the payload's tool input (host
@@ -1736,52 +3554,180 @@ fn edit_changes(
 /// 1b `comment-checker` (§32.x `feat/1b-hooks-3`, #39): judged on the event
 /// a host's checker is registered for — Claude/OMP/Pi after the edit,
 /// Codex before `apply_patch` (it has no PostToolUse for patches).
-fn comment_checker(host: Host, event: &HostEvent, raw: &[u8]) -> Verdict {
+fn comment_checker(host: Host, event: &HostEvent, raw: &[u8], diag: &mut HookDiag) -> Verdict {
     let wanted = match host {
         Host::Claude | Host::Omp | Host::Pi => EventKind::PostTool,
         Host::Codex => EventKind::PreTool,
-        Host::Generic => return Verdict::Allow,
+        Host::Generic => {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::CommentCheckerAllowed),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            return Verdict::Allow;
+        }
     };
     if event.event != wanted {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::CommentCheckerAllowed),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let Ok(payload) = serde_json::from_slice::<Value>(raw) else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::CommentCheckerAllowed),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
     let findings = af_boundary::comment::check(&edit_changes(host, event, &payload));
     match af_boundary::comment::report(&findings, |s| af_core::secret::secret_shaped(s).is_some()) {
-        Some(text) => Verdict::Notice(text),
-        None => Verdict::Allow,
+        Some(text) => {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::CommentCheckerViolation),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            Verdict::Notice(text)
+        }
+        None => {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::CommentCheckerAllowed),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            Verdict::Allow
+        }
     }
 }
 
 /// 1b `stop-gate` (§32.x `feat/1b-hooks-3`): the live owner session of the
 /// latest attempt of an active run only; everything else is silent.
-fn stop_gate(world: &World, host: Host, event: &HostEvent, active: Option<bool>) -> Verdict {
+fn stop_gate(
+    world: &World,
+    host: Host,
+    event: &HostEvent,
+    active: Option<bool>,
+    diag: &mut HookDiag,
+) -> Verdict {
     if event.event != EventKind::Stop {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::StopGateAllowed),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let Session::Bound(b) = session(world, host, event) else {
+        let mut spec = world.diagnose_unbound(host, event);
+        if spec.verdict_category != Some(VerdictCategory::HookError) {
+            spec.verdict_category = Some(VerdictCategory::Observed);
+            spec.reason_code = Some(ReasonCode::StopGateAllowed);
+        }
+        diag.push(spec);
         return Verdict::Allow;
     };
-    let Some(records) = world
-        .run(&b.run)
-        .filter(|r| r.active)
-        .and_then(|r| r.records.as_deref())
-    else {
+    let Some(info) = world.run(&b.run) else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::StopGateAllowed),
+            run_alias: Some(b.run),
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
-    if binding::ended(records) || binding::latest_for(records, &b).attempt != b.attempt {
+    if !check_bound_ledger_health(info, &b, diag) {
         return Verdict::Allow;
     }
-    crate::stopgate::judge(
+    let (st, err, snap) =
+        world.snapshot_for_run(&b.run, ReadSource::WorldLoaded, Some(ConsumedBy::StopGate));
+    let Some(records) = info.records.as_deref().filter(|_| info.active) else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::StopGateAllowed),
+            run_alias: Some(b.run),
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id),
+            ledger_read_state: Some(st),
+            ledger_read_error: err,
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        return Verdict::Allow;
+    };
+    let task = binding::task_of(records, &b.nonce_digest);
+    let inv = active_invocation(records, b.attempt, task.as_deref());
+    let sess_gen = session_gen_count(records, &b.session_id);
+    if binding::ended(records) || binding::latest_for(records, &b).attempt != b.attempt {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::Observed),
+            reason_code: Some(ReasonCode::StopGateAllowed),
+            run_alias: Some(b.run),
+            task,
+            attempt: Some(b.attempt),
+            invocation: inv,
+            host_session_id: Some(b.session_id),
+            session_generation: Some(sess_gen),
+            ledger_read_state: Some(st),
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        return Verdict::Allow;
+    }
+    let status = unhanded_render_checked(&b, records);
+    let unhanded = matches!(status, UnhandedStatus::Unhanded);
+    let spool_err = match status {
+        UnhandedStatus::SpoolReadFailed => Some(ReasonCode::SpoolReadFailed),
+        UnhandedStatus::SpoolOversized => Some(ReasonCode::SpoolOversized),
+        _ => None,
+    };
+    let (verdict, judge_reason) = crate::stopgate::judge_with_reason(
         &b.run,
         &b.ws,
         &canonical(Path::new(&b.checkout)),
         records,
         active,
-        unhanded_render(&b, records).is_some(),
-    )
+        unhanded,
+    );
+    let (cat, reason) = match spool_err {
+        Some(err_code) => (VerdictCategory::HookError, err_code),
+        None => (VerdictCategory::Observed, judge_reason),
+    };
+    diag.push(DiagSpec {
+        verdict_category: Some(cat),
+        reason_code: Some(reason),
+        run_alias: Some(b.run),
+        task,
+        attempt: Some(b.attempt),
+        invocation: inv,
+        host_session_id: Some(b.session_id),
+        session_generation: Some(sess_gen),
+        ledger_read_state: Some(st),
+        ledger_snapshot: snap,
+        terminal: true,
+        ..DiagSpec::default()
+    });
+    verdict
 }
 
 /// 1b `prompt-context` (design §8.3 R11 (5), §32.x `feat/1b-prompt-context`):
@@ -1790,26 +3736,106 @@ fn stop_gate(world: &World, host: Host, event: &HostEvent, active: Option<bool>)
 /// only a `continue` binds), and only when the installation recorded the
 /// `--prompt-context` opt-in. It reads the ledger and writes nothing: no
 /// spool line, no submission, no fact; the prompt itself is never read.
-fn prompt_context(world: &World, host: Host, event: &HostEvent) -> Verdict {
+fn prompt_context(world: &World, host: Host, event: &HostEvent, diag: &mut HookDiag) -> Verdict {
     if event.event != EventKind::PromptSubmit || host != Host::Claude {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::PromptContextDisabled),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     if world.record.value["hooks"]["prompt_context"].as_bool() != Some(true) {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::PromptContextDisabled),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     }
     let Session::Bound(b) = session(world, host, event) else {
+        if !diag.bound_fresh_in_bind {
+            diag.push(world.diagnose_unbound(host, event));
+        }
         return Verdict::Allow;
     };
-    let Some(records) = world
-        .run(&b.run)
-        .filter(|r| r.active)
-        .and_then(|r| r.records.as_deref())
-    else {
+    let Some(info) = world.run(&b.run) else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::RunInactiveOrMissing),
+            run_alias: Some(b.run),
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id),
+            terminal: true,
+            ..DiagSpec::default()
+        });
         return Verdict::Allow;
     };
-    if binding::ended(records) || binding::latest_for(records, &b).attempt != b.attempt {
+    if !check_bound_ledger_health(info, &b, diag) {
         return Verdict::Allow;
     }
+    let (st, err, snap) = world.snapshot_for_run(
+        &b.run,
+        ReadSource::WorldLoaded,
+        Some(ConsumedBy::PromptContext),
+    );
+    let Some(records) = info.records.as_deref().filter(|_| info.active) else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(ReasonCode::RunInactiveOrMissing),
+            run_alias: Some(b.run),
+            attempt: Some(b.attempt),
+            host_session_id: Some(b.session_id),
+            ledger_read_state: Some(st),
+            ledger_read_error: err,
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        return Verdict::Allow;
+    };
+    let task = binding::task_of(records, &b.nonce_digest);
+    let inv = active_invocation(records, b.attempt, task.as_deref());
+    let sess_gen = session_gen_count(records, &b.session_id);
+    if binding::ended(records) || binding::latest_for(records, &b).attempt != b.attempt {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::NormalExcluded),
+            reason_code: Some(if binding::ended(records) {
+                ReasonCode::RunEnded
+            } else {
+                ReasonCode::StaleAttempt
+            }),
+            run_alias: Some(b.run),
+            task,
+            attempt: Some(b.attempt),
+            invocation: inv,
+            host_session_id: Some(b.session_id),
+            session_generation: Some(sess_gen),
+            ledger_read_state: Some(st),
+            ledger_snapshot: snap,
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        return Verdict::Allow;
+    }
+    diag.push(DiagSpec {
+        verdict_category: Some(VerdictCategory::Observed),
+        reason_code: Some(ReasonCode::PromptContextHanded),
+        run_alias: Some(b.run.clone()),
+        task,
+        attempt: Some(b.attempt),
+        invocation: inv,
+        host_session_id: Some(b.session_id),
+        session_generation: Some(sess_gen),
+        ledger_read_state: Some(st),
+        ledger_snapshot: snap,
+        terminal: true,
+        ..DiagSpec::default()
+    });
     Verdict::Context(crate::live::prompt_block(&b.run, &b.ws, records))
 }
 
@@ -1846,11 +3872,22 @@ fn note(name: &str, why: &str) {
 
 /// Run one hook; returns (stdout, exit code). Never fails.
 pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
+    let mut diag = HookDiag::new(name);
+    if let Some(h) = host_flag {
+        diag.set_host(Host::parse(h).unwrap_or(Host::Generic).name(), None);
+    }
     let raw =
         match af_host::input::read_bounded(io::stdin().lock(), af_host::input::MAX_PAYLOAD_BYTES) {
             Ok(raw) => raw,
             Err(e) => {
                 note(name, &format!("cannot read the payload: {e}"));
+                diag.push(DiagSpec {
+                    verdict_category: Some(VerdictCategory::HookError),
+                    reason_code: Some(ReasonCode::PayloadReadFailed),
+                    terminal: true,
+                    ..DiagSpec::default()
+                });
+                diag.finish(&Verdict::Allow, 0);
                 return (String::new(), 0);
             }
         };
@@ -1858,14 +3895,30 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         Some(Installed::Present(record)) => record,
         _ => {
             note(name, "this binary is not a verified installation");
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::UnverifiedInstallation),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            diag.finish(&Verdict::Allow, 0);
             return (String::new(), 0);
         }
     };
+    diag.set_kit(record.clone());
     let host = match host_flag {
         Some(h) => Host::parse(h).unwrap_or(Host::Generic),
         None => unflagged_host(&record),
     };
+    diag.set_host(host.name(), None);
     if !host.has_adapter() {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::HookError),
+            reason_code: Some(ReasonCode::UnsupportedHostAdapter),
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        diag.finish(&Verdict::Allow, 0);
         return (String::new(), 0);
     }
     let event = match &raw {
@@ -1873,8 +3926,17 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         Err(digest) => af_host::event::oversized(host, digest.clone()),
     };
     let Some(mut event) = event else {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::HookError),
+            reason_code: Some(ReasonCode::PayloadNormalizationFailed),
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        diag.finish(&Verdict::Allow, 0);
         return (String::new(), 0);
     };
+    diag.set_event(&event);
+    diag.set_host(&event.host, event.host_version.as_deref());
     // Rule 4 (#328): a declared host the installation did not register is
     // attributed `unknown`. The two guards still judge (protection is host
     // neutral; a mismatched call must not switch it off); the recorders and
@@ -1883,40 +3945,83 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         let registered = registered_hosts(&record);
         let matched = registered.contains(&host).then_some(host);
         af_host::event::attribute(&mut event, host, matched.or(registered.first().copied()));
+        diag.set_host(&event.host, event.host_version.as_deref());
         if matched.is_none() && !matches!(name, "guard-host-worktree" | "guard-protected-branch") {
             let _ = writeln!(
                 io::stderr().lock(),
                 "af hook {name}: --host {} is not registered by this installation (attributed unknown); nothing recorded",
                 host.name()
             );
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::UnregisteredHost),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            diag.finish(&Verdict::Allow, 0);
             return (String::new(), 0);
         }
     }
-    if let Some(unrecognized) = &event.unrecognized_payload
-        && matches!(
+    if let Some(unrecognized) = &event.unrecognized_payload {
+        if matches!(
             unrecognized.reason,
             af_host::event::UnrecognizedReason::InvalidJson
                 | af_host::event::UnrecognizedReason::NotAnObject
-        )
-    {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "af hook {name}: hook payload is not a JSON object"
-        );
-        return (String::new(), 0);
+        ) {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "af hook {name}: hook payload is not a JSON object"
+            );
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::InvalidPayloadJson),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            diag.finish(&Verdict::Allow, 0);
+            return (String::new(), 0);
+        }
+        if matches!(
+            unrecognized.reason,
+            af_host::event::UnrecognizedReason::TooLarge
+        ) {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::PayloadOversized),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            diag.finish(&Verdict::Allow, 0);
+            return (String::new(), 0);
+        }
     }
     if name == "guard-protected-branch" {
-        let out = decision_out(host, event.event, &protected_branch(&event));
+        let verdict = protected_branch(&event, &mut diag);
+        let out = decision_out(host, event.event, &verdict);
         let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
+        diag.finish(&verdict, out.exit_code);
         return (out.stdout, out.exit_code);
     }
     if name == "comment-checker" {
         let verdict = match &raw {
-            Ok(bytes) => comment_checker(host, &event, bytes),
-            Err(_) => Verdict::Allow,
+            Ok(bytes) => comment_checker(host, &event, bytes, &mut diag),
+            Err(_) => {
+                diag.push(DiagSpec {
+                    verdict_category: Some(VerdictCategory::Observed),
+                    reason_code: Some(ReasonCode::CommentCheckerAllowed),
+                    host_session_id: event.session_id.clone(),
+                    terminal: true,
+                    ..DiagSpec::default()
+                });
+                Verdict::Allow
+            }
         };
         let out = decision_out(host, event.event, &verdict);
         let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
+        diag.finish(&verdict, out.exit_code);
         return (out.stdout, out.exit_code);
     }
     // Stop: `stop_hook_active` (absent = the cap is treated as reached).
@@ -1927,48 +4032,93 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         Err(_) => None,
     };
     if matches!(event.event, EventKind::Unknown) {
+        diag.push(DiagSpec {
+            verdict_category: Some(VerdictCategory::HookError),
+            reason_code: Some(ReasonCode::UnknownEventKind),
+            host_session_id: event.session_id.clone(),
+            terminal: true,
+            ..DiagSpec::default()
+        });
+        diag.finish(&Verdict::Allow, 0);
         return (String::new(), 0);
     }
     let world = match World::load(record) {
         Ok(world) => world,
         Err(why) => {
             note(name, &why);
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::HookError),
+                reason_code: Some(ReasonCode::WorldLoadFailed),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            diag.finish(&Verdict::Allow, 0);
             return (String::new(), 0);
         }
     };
+    diag.set_common(world.common.clone());
+    diag.binding_corrupt_lines = world.binding_corrupt_count();
     let verdict = match name {
-        "guard-host-worktree" => guard(&world, host, &event),
-        "bind-host-worktree" => match bind(&world, host, &event) {
-            Verdict::Allow => pending_render(&world, host, &event),
+        "guard-host-worktree" => guard(&world, host, &event, &mut diag),
+        "bind-host-worktree" => match bind(&world, host, &event, &mut diag) {
+            Verdict::Allow => pending_render(&world, host, &event, &mut diag),
             verdict => verdict,
         },
-        "worktree-tripwire" => tripwire(&world, host, &event),
-        "session-render" => session_render(&world, host, &event),
-        "session-compacting" => session_compacting(&world, host, &event),
-        "stop-gate" => stop_gate(&world, host, &event, stop_active),
-        "prompt-context" => prompt_context(&world, host, &event),
+        "worktree-tripwire" => tripwire(&world, host, &event, &mut diag),
+        "session-render" => session_render(&world, host, &event, &mut diag),
+        "session-compacting" => session_compacting(&world, host, &event, &mut diag),
+        "stop-gate" => stop_gate(&world, host, &event, stop_active, &mut diag),
+        "prompt-context" => prompt_context(&world, host, &event, &mut diag),
         "spool-command-run" => {
-            if let Err(why) = spool_hook(&world, host, &event) {
-                let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");
+            let cmd_res = spool_hook_checked(&world, host, &event);
+            let read_res = match &raw {
+                Ok(bytes) => Some(spool_read_checked(&world, host, &event, bytes)),
+                Err(_) => None,
+            };
+            if let Err(err) = &cmd_res {
+                let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {}", err.0);
             }
-            if let Ok(bytes) = &raw
-                && let Err(why) = spool_read(&world, host, &event, bytes)
-            {
-                let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");
+            if let Some(Err(err)) = &read_res {
+                let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {}", err.0);
+            }
+            match (cmd_res, read_res) {
+                (Err(err), _) => diag.push(err.1),
+                (_, Some(Err(err))) => diag.push(err.1),
+                (Ok(c), _) if c.wrote => diag.push(c.spec),
+                (_, Some(Ok(r))) if r.wrote => diag.push(r.spec),
+                (_, Some(Ok(r)))
+                    if event.event == EventKind::PostTool
+                        && event.tool.class == ToolClass::Read =>
+                {
+                    diag.push(r.spec);
+                }
+                (Ok(c), _) => diag.push(c.spec),
             }
             Verdict::Allow
         }
-        _ => Verdict::Allow,
+        _ => {
+            diag.push(DiagSpec {
+                verdict_category: Some(VerdictCategory::Observed),
+                reason_code: Some(ReasonCode::HookJudged),
+                host_session_id: event.session_id.clone(),
+                terminal: true,
+                ..DiagSpec::default()
+            });
+            Verdict::Allow
+        }
     };
     if verdict == Verdict::JudgeError {
         note(name, "the boundary inputs could not be read");
     }
     let out = decision_out(host, event.event, &verdict);
     let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
-    if out.exit_code == 0 && !out.stdout.is_empty() && emit_submitted(&out.stdout) {
+    if out.exit_code == 0 && !out.stdout.is_empty() && emit_submitted(&out.stdout, &mut diag) {
+        diag.finish(&verdict, out.exit_code);
         return (String::new(), out.exit_code);
     }
     SUBMISSION.with(|s| s.borrow_mut().take());
+    diag.finish(&verdict, out.exit_code);
     (out.stdout, out.exit_code)
 }
 
