@@ -1754,6 +1754,7 @@ fn main() -> ExitCode {
             Err((msg, code)) => return write_all("", &format!("af: {}\n", diagnostic(&msg)), code),
         }
     }
+    let mut foreign_installed_start = false;
     let start_repo = if verb == "start" && !is_help_request(&args) && !seams::disabled("kit_check")
     {
         std::env::current_dir().ok().and_then(|cwd| {
@@ -1767,6 +1768,7 @@ fn main() -> ExitCode {
                     .and_then(|cp| std::fs::canonicalize(cp).ok());
                 let cwd_common = std::fs::canonicalize(&common).ok();
                 if own_common.is_some() && own_common != cwd_common {
+                    foreign_installed_start = true;
                     return None;
                 }
             }
@@ -1929,6 +1931,7 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(78);
             }
+            af_install::Relay::NotFound(_) if foreign_installed_start => ("", String::new()),
             af_install::Relay::NotFound(why) => ("found", why),
             af_install::Relay::Unverified(why) => ("verified", why),
         };
