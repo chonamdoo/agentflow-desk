@@ -223,6 +223,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       if (stream.kind === "pty.output") terminals.onStream(stream);
       else browserBridge.onStream(stream);
     },
+    onHomeProcessEvent: (event, ts) => {
+      services.afRuntime?.attachLoop.handleProcessEvent(event, Date.parse(ts));
+    },
     onReady: (runnerId) => {
       services.checksLoop.onRunnerReady();
       void services.recovery.onRunnerReady(runnerId);
@@ -246,6 +249,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     flushMs: opts.realtimeFlushMs,
     updateStatus: () => services.updates.snapshot(),
     inboxSnapshot,
+    onInboxSnapshotError: (error) => {
+      services.prObserver.queueInboxChange(publishAfInbox);
+      log(`WS inbox snapshot failed: ${String(error)}`);
+    },
     artifacts: { artifactForPath: (path) => services.artifacts.artifactForPath(path) },
   });
   const secrets =
@@ -300,6 +307,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     invoker: opts.invoker,
     projectionDb: opts.projectionDb,
     prObserver: opts.prObserver,
+    enableAfRuntime: opts.runner !== false,
     log,
   });
   // Find out early whether `generate_image` can be offered to agents.
@@ -318,10 +326,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     const afItems = afInboxItems(items);
     const currentIds = new Set(afItems.map(({ id }) => id));
     const removedSinceSnapshot = [...sentAfInboxIds].some((id) => !currentIds.has(id));
-    if (!removedSinceSnapshot && isDeepStrictEqual(publishedAfInbox, afItems)) return;
+    const changed = removedSinceSnapshot || !isDeepStrictEqual(publishedAfInbox, afItems);
+    if (!changed) {
+      hub.broadcastInbox(() => inboxSnapshot(items), true);
+      return;
+    }
     publishedAfInbox = afItems;
     sentAfInboxIds.clear();
-    hub.broadcastInbox(inboxSnapshot(items));
+    hub.broadcastInbox(() => inboxSnapshot(items));
   };
   const stopPrObserverInbox = services.prObserver.onInboxChange(publishAfInbox);
   services.prObserver.start();
@@ -501,11 +513,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     else started.catch((error: unknown) => log(`runner: ${String(error)}`));
   }
 
+  void services.afRuntime?.start();
+
   // Sessions in containers from before this start continue there, through new links.
   if (isAfdeskFeatureEnabled(flags, "dockerBackend")) void sandboxes.reattach();
 
   async function close(closeOpts: { stopRunner?: boolean } = {}): Promise<void> {
     closing ??= (async () => {
+      const afStopped = services.afRuntime?.stop();
       services.lifecycle.stop();
       services.orchestration.stop();
       services.github.stop();
@@ -531,6 +546,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       stopUpdateEvents();
       stopTerminalEvents();
       await runners.close({ stopHome: closeOpts.stopRunner });
+      await afStopped;
       hub.close();
       wss.close();
       await listener.close();

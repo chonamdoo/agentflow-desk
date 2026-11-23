@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import type { UiClientMessage, UiServerMessage } from "@codeden/contracts";
 import WebSocket from "ws";
 
@@ -58,5 +59,12 @@ export class TestWsClient {
 
   close(): void {
     this.ws.close();
+  }
+
+  async disconnect(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) return;
+    const closed = once(this.ws, "close");
+    this.close();
+    await closed;
   }
 }

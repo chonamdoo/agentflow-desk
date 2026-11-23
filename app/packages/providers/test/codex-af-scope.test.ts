@@ -120,6 +120,8 @@ describe("Codex worker under af scope exec", () => {
     const { session, events } = await openSession(true);
     await session.send({ text: "Go", attachments: [] });
     await vi.waitFor(() => expect(events.some((e) => e.type === "turn.failed")).toBe(true), WAIT);
+    expect(session.events.isClosed).toBe(true);
+    expect(session.processExit?.error.code).toBe("provider_exited");
     await new Promise((resolve) => setTimeout(resolve, 400));
 
     expect(archived()).toEqual([]);

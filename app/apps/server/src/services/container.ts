@@ -2,12 +2,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
-import { createAfInvoker } from "../af/invoke";
+import { type AfInvoker, createAfInvoker } from "../af/invoke";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
 import { AfPrObserver } from "../af/pr-observer";
 import { ProjectionDb } from "../af/projection-db";
 import { Projector } from "../af/projector";
-import type { AfInvokerLike } from "../af/routes-table";
+import type { AfInvokeFn, AfInvokerLike } from "../af/routes-table";
+import { createAfRuntime } from "../af/runtime";
 import {
   type AfdeskFlagOverrides,
   type AfdeskFlags,
@@ -144,9 +145,10 @@ export interface ServicesOptions {
   autoRetry?: Pick<AutoRetryDeps, "delaysMs" | "usageMarginMs">;
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
-  invoker?: AfInvokerLike;
+  invoker?: AfInvokeFn | { af: AfInvokeFn; resolveStateRoot?: AfInvoker["resolveStateRoot"] };
   projectionDb?: ProjectionDb;
   prObserver?: AfPrObserver;
+  enableAfRuntime?: boolean;
   log?: (message: string) => void;
 }
 
@@ -158,6 +160,7 @@ export interface AppServices {
   paths: HomePaths;
   flags: Readonly<AfdeskFlags>;
   afLegacyGuard?: AfLegacyRouteGuard;
+  afRuntime?: ReturnType<typeof createAfRuntime>;
   /** The home runner (global work). Session work goes through `runners.forSession`. */
   runner: RunnerPort;
   /** Which runner serves each session. */
@@ -347,7 +350,8 @@ export function createServices(opts: ServicesOptions): AppServices {
     tokens: mcpTokens,
     log: opts.log,
   });
-  const invoker = opts.invoker ?? createAfInvoker({ home: opts.paths.home });
+  const defaultInvoker = createAfInvoker({ home: opts.paths.home, userHome });
+  const invoker = opts.invoker ?? defaultInvoker;
   const github = new GithubService({
     db: opts.db,
     store: opts.store,
@@ -469,10 +473,12 @@ export function createServices(opts: ServicesOptions): AppServices {
     log: opts.log,
   });
   const projectionDb = opts.projectionDb ?? ProjectionDb.forHome(opts.paths.home);
+  const invoke: AfInvokeFn = typeof invoker === "function" ? invoker : (call) => invoker.af(call);
+  const projectionShutdown = new AbortController();
   const projector = new Projector({
     db: projectionDb,
-    invoke: (call) => (typeof invoker === "function" ? invoker(call) : invoker.af(call)),
-    cwd: opts.paths.home,
+    invoke: (call) => invoke({ ...call, signal: call.signal ?? projectionShutdown.signal }),
+    cwd: opts.enableAfRuntime ? userHome : opts.paths.home,
     onError: (error) => opts.log?.(`AF board refresh failed: ${String(error)}`),
   });
   const prObserver =
@@ -496,6 +502,24 @@ export function createServices(opts: ServicesOptions): AppServices {
     invoker,
     projectionDb,
     prObserver,
+    afRuntime: opts.enableAfRuntime
+      ? createAfRuntime({
+          invoker: {
+            af: invoke,
+            resolveStateRoot: () =>
+              (typeof invoker !== "function" ? invoker.resolveStateRoot?.() : undefined) ??
+              defaultInvoker.resolveStateRoot(),
+          },
+          db: projectionDb,
+          projector,
+          shutdown: projectionShutdown,
+          runner: opts.runner,
+          tokens: mcpTokens,
+          launcher,
+          repo: sessionRepo,
+          log: opts.log,
+        })
+      : undefined,
     runner: opts.runner,
     runners,
     sandboxes,

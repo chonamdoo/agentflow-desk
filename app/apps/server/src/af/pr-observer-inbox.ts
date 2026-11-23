@@ -38,6 +38,10 @@ export class PrObserverInbox {
     this.retryChanges();
   }
 
+  queueChange(listener: () => void): void {
+    if (this.inboxChangeListeners.has(listener)) this.pendingChanges.add(listener);
+  }
+
   retryChanges(): void {
     for (const listener of [...this.pendingChanges]) {
       if (!this.pendingChanges.has(listener)) continue;

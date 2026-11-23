@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import type { InboxCounts, InboxItem, JsonValue, ListInboxQuery } from "@codeden/contracts";
 import type { AppServices } from "../services/container";
+import { type AfAttachLoop, getAttachFailedInboxItems } from "./attach-loop";
 import { type AfPrObserver, getPrUnreachableInboxItems } from "./pr-observer";
 import {
   type AfBoardAction,
@@ -73,6 +74,7 @@ export interface AfInboxComputeOptions {
   readonly state?: AfInboxState;
   readonly now?: number | (() => number);
   readonly abortThresholdSec?: number;
+  readonly attachLoop?: AfAttachLoop;
   readonly prObserver?: AfPrObserver;
 }
 
@@ -149,7 +151,9 @@ export function computeAfInboxItems(
   const nowMs = typeof options?.now === "function" ? options.now() : (options?.now ?? Date.now());
   const nowIso = new Date(nowMs).toISOString();
   const cards = db.getCards(query?.projectId);
-  const items: InboxItem[] = [];
+  const items = options?.attachLoop
+    ? getAttachFailedInboxItems(options.attachLoop, db, undefined, nowMs, query)
+    : [];
   const activeAbortingKeys = new Set<string>();
   const activeItemIds = new Set<string>();
 
@@ -512,7 +516,11 @@ function computeMergedAfInbox(
   options?: AfInboxComputeOptions,
 ): InboxItem[] {
   return withProjectionDb(s, projectionDb, (db) =>
-    computeAfInboxItems(db, query, { prObserver: s.prObserver, ...options }),
+    computeAfInboxItems(db, query, {
+      attachLoop: s.afRuntime?.attachLoop,
+      prObserver: s.prObserver,
+      ...options,
+    }),
   );
 }
 

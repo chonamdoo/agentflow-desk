@@ -67,6 +67,10 @@ export class AfPrObserver {
     return this.inbox.onChange(listener);
   }
 
+  queueInboxChange(listener: () => void): void {
+    this.inbox.queueChange(listener);
+  }
+
   start(): void {
     if (this.timer) return;
     if (this.abortController.signal.aborted) this.abortController = new AbortController();

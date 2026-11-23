@@ -185,11 +185,19 @@ export class SessionHost {
     const { session, checkpoints } = hosted;
     if (checkpoints) this.checkpoint(cmd.sessionId, hosted, undefined, true);
     this.emit({ kind: "session.process", sessionId: cmd.sessionId, state: "ready" });
-    void this.pump(cmd.sessionId, hosted);
+    const pumping = this.pump(cmd.sessionId, hosted);
     if (cmd.input) {
       // The baseline must capture the tree before the first turn touches it.
       await hosted.checkpointChain;
-      await session.send(cmd.input);
+      try {
+        await session.send(cmd.input);
+      } catch (error) {
+        if (hosted.afScope && this.sessions.has(cmd.sessionId)) {
+          await this.stop(cmd.sessionId);
+          await pumping;
+        }
+        throw error;
+      }
     }
     return { resumeToken: session.resumeToken() ?? null };
   }
@@ -377,11 +385,13 @@ export class SessionHost {
         this.emit({ kind: "agent", sessionId, event });
       }
       await hosted.checkpointChain;
+      const processExit = hosted.session.processExit;
       this.emit({
         kind: "session.process",
         sessionId,
         state: "exited",
-        exitCode: 0,
+        exitCode: processExit ? processExit.exitCode : 0,
+        ...(processExit ? { error: processExit.error } : {}),
         reason: hosted.closeReason ?? "ended",
         ...(hosted.closeReason === "runner_exit"
           ? { interruptedTurn: hosted.turnCutOff || hosted.drainInterrupted }

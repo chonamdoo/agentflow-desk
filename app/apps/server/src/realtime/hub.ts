@@ -36,6 +36,7 @@ interface Client {
   pending: RawEventEnvelope[];
   watches: Map<string, Watch>;
   timer: NodeJS.Timeout | undefined;
+  inboxPending: boolean;
 }
 
 export type InboxSnapshot = Omit<Extract<UiServerMessage, { type: "inbox" }>, "type">;
@@ -46,6 +47,7 @@ export interface WsHubOptions {
   /** The update status sent to each client on connect (§16). */
   updateStatus?: () => UpdateStatus;
   inboxSnapshot?: () => InboxSnapshot;
+  onInboxSnapshotError?: (error: unknown) => void;
   /**
    * Maps image paths in user messages back to their artifacts (`clientItemRecord`). Without
    * it, such paths are cut down to their file name.
@@ -91,6 +93,7 @@ export class WsHub {
           pending: [],
           watches: new Map(),
           timer: undefined,
+          inboxPending: false,
         };
         this.clients.add(client);
         send(ws, {
@@ -119,6 +122,7 @@ export class WsHub {
           case "unsubscribe":
             client.lastSent = undefined;
             client.pending = [];
+            client.inboxPending = false;
             break;
           case "subscribe":
             this.subscribe(client, msg.fromSeq, msg.sessionIds, msg.agentEvents);
@@ -149,8 +153,13 @@ export class WsHub {
     for (const client of this.clients) send(client.ws, { type: "update", update });
   }
 
-  broadcastInbox(inbox: InboxSnapshot): void {
-    for (const client of this.clients) send(client.ws, { type: "inbox", ...inbox });
+  broadcastInbox(snapshot: () => InboxSnapshot, pendingOnly = false): void {
+    let inbox = pendingOnly ? undefined : snapshot();
+    for (const client of this.clients) {
+      if (pendingOnly && !client.inboxPending) continue;
+      inbox ??= snapshot();
+      this.deliverInbox(client, inbox);
+    }
   }
 
   close(): void {
@@ -170,6 +179,7 @@ export class WsHub {
   ): void {
     const head = this.store.headSeq();
     client.pending = [];
+    client.inboxPending = false;
     if (fromSeq > head) {
       send(client.ws, { type: "resync", reason: "server_restarted", seq: head });
       return;
@@ -194,8 +204,18 @@ export class WsHub {
   }
 
   private sendInbox(client: Client): void {
-    const inbox = this.opts.inboxSnapshot?.();
-    if (inbox) send(client.ws, { type: "inbox", ...inbox });
+    try {
+      const inbox = this.opts.inboxSnapshot?.();
+      if (inbox) this.deliverInbox(client, inbox);
+    } catch (error) {
+      client.inboxPending = true;
+      this.opts.onInboxSnapshotError?.(error);
+    }
+  }
+
+  private deliverInbox(client: Client, inbox: InboxSnapshot): void {
+    send(client.ws, { type: "inbox", ...inbox });
+    client.inboxPending = false;
   }
 
   private watch(client: Client, sessionId: string, fromSeq: number, threadIds?: string[]): void {
@@ -241,6 +261,7 @@ export class WsHub {
         if (client.pending.length > MAX_PENDING) {
           client.pending = [];
           client.lastSent = undefined;
+          client.inboxPending = false;
           send(client.ws, { type: "resync", reason: "gap", seq: this.store.headSeq() });
           schedule = false;
         }

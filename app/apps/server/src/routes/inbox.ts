@@ -39,16 +39,17 @@ export function inboxRoutes(
     (guardOrOpts && !("assertInboxActionAllowed" in guardOrOpts)
       ? (guardOrOpts as InboxRouteOptions)
       : undefined);
+  const projectionDb = options?.projectionDb ?? s.afRuntime?.projectionDb;
+  const computeOptions = {
+    attachLoop: s.afRuntime?.attachLoop,
+    ...options?.computeOptions,
+  };
 
   return new Hono()
     .get("/", queryOf(ListInboxQuery), (c) =>
-      c.json(
-        listMergedInbox(s, c.req.valid("query"), options?.projectionDb, options?.computeOptions),
-      ),
+      c.json(listMergedInbox(s, c.req.valid("query"), projectionDb, computeOptions)),
     )
-    .get("/counts", (c) =>
-      c.json(getMergedInboxCounts(s, options?.projectionDb, options?.computeOptions)),
-    )
+    .get("/counts", (c) => c.json(getMergedInboxCounts(s, projectionDb, computeOptions)))
     .post("/dismiss", jsonBody(DismissInboxRequest), (c) => {
       const { ids, filter, note } = c.req.valid("json");
       if (ids) {
@@ -86,7 +87,7 @@ export function inboxRoutes(
       if (!isAfInboxId(id)) {
         return c.json(s.inbox.get(id));
       }
-      const item = getMergedInboxItem(s, id, options?.projectionDb, options?.computeOptions);
+      const item = getMergedInboxItem(s, id, projectionDb, computeOptions);
       if (!item) {
         throw notFound(`No inbox item ${id}`, "inbox_not_found");
       }

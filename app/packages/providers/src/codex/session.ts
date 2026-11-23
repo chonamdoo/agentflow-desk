@@ -61,6 +61,7 @@ export { codexEffort };
  */
 export class CodexSession implements ProviderSession {
   readonly events = new AsyncQueue<AgentEvent>();
+  processExit: ProviderSession["processExit"];
   private readonly mapper: CodexEventMapper;
   private readonly broker: ApprovalBroker;
   private rpc: CodexRpc | undefined;
@@ -475,18 +476,23 @@ export class CodexSession implements ProviderSession {
         message: `Scope execution refused: ${scopeStatus.code ?? "scope_refused"}`,
       });
       this.turnPending = false;
+      void this.close();
       return;
     }
-    // Sub-agents ran in the same process: their turns end with it.
-    this.mapper.endAll({
-      type: "failed",
+    const error = {
       code: "provider_exited",
-      // The next message starts app-server again and resumes the thread.
-      kind: "transient",
+      kind: "transient" as const,
       message: `codex app-server exited (code ${code ?? "unknown"})`,
       ...(stderr ? { detail: stderr.slice(-2000) } : {}),
-    });
+    };
+    // Sub-agents ran in the same process: their turns end with it.
+    this.mapper.endAll({ type: "failed", ...error });
     this.turnPending = false;
+    if (this.opts.afScope) {
+      this.processExit = { exitCode: code, error };
+      void this.close();
+      return;
+    }
     this.archiveAfterExit(exited);
   }
 
