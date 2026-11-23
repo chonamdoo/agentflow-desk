@@ -167,6 +167,9 @@ export class RunnerClient {
   private runnerId: string | undefined;
   private lastAckedSeq = 0;
   private proxyUrl: string | null = null;
+  private mcpConfigured = false;
+  private handshakeGen = 0;
+  private mcpProxyWaiters: Array<(url: string | null) => void> = [];
   private runnerPid: number | undefined;
   private where: RunnerHostInfo | null = null;
   private current: RunnerConnectionStatus = {
@@ -191,6 +194,34 @@ export class RunnerClient {
   /** Agent-facing MCP proxy URL on the runner, once configured. */
   get mcpProxyUrl(): string | null {
     return this.proxyUrl;
+  }
+
+  waitForMcpProxy(timeoutMs: number): Promise<string | null> {
+    if (this.proxyUrl !== null) return Promise.resolve(this.proxyUrl);
+    if (this.current.state !== "connected" || this.mcpConfigured) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let settled = false;
+      const waiter = (url: string | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(url);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.mcpProxyWaiters = this.mcpProxyWaiters.filter((w) => w !== waiter);
+        resolve(this.proxyUrl);
+      }, timeoutMs);
+      timer.unref?.();
+      this.mcpProxyWaiters.push(waiter);
+    });
+  }
+
+  private resolveMcpProxyWaiters(url: string | null): void {
+    const waiters = this.mcpProxyWaiters;
+    this.mcpProxyWaiters = [];
+    for (const waiter of waiters) waiter(url);
   }
 
   /** Where the runner runs, from its last `welcome`; null before one (or from older runners). */
@@ -542,7 +573,11 @@ export class RunnerClient {
     });
     this.send({ type: "resume", lastAckedSeq: this.lastAckedSeq });
     this.scheduleHeartbeat(this.opts.pingIntervalMs ?? HEARTBEAT_INTERVAL_MS);
-    this.afterHandshake(msg);
+    const gen = ++this.handshakeGen;
+    this.proxyUrl = null;
+    this.mcpConfigured = false;
+    this.resolveMcpProxyWaiters(null);
+    this.afterHandshake(msg, gen);
     const waiters = this.connectedWaiters;
     this.connectedWaiters = [];
     for (const w of waiters) w();
@@ -553,26 +588,43 @@ export class RunnerClient {
    * (§4.2): it finishes or interrupts running turns, closes sessions (resumable through
    * their resume tokens) and exits; the reconnect loop then starts a current runner.
    */
-  private afterHandshake(msg: RunnerWelcome): void {
+  private afterHandshake(msg: RunnerWelcome, gen: number): void {
     const log = this.opts.log;
     const mismatch = msg.runnerVersion !== CODEDEN_VERSION && this.opts.launch !== null;
     // The proxy tunnels over this connection, or forwards to the server's loopback `/mcp`.
     const mcpUpstreamUrl = this.opts.mcpLink ? null : this.opts.mcpUpstreamUrl;
-    const configured =
-      mcpUpstreamUrl !== undefined
-        ? this.request({
-            name: "runner.configure",
-            mcpUpstreamUrl,
-            ...(this.opts.mcpLink ? { mcpLink: true } : {}),
-          })
-            .then((r) => {
-              this.proxyUrl = r.mcpProxyUrl;
-            })
-            .catch((error: unknown) => log?.(`runner: configure failed: ${String(error)}`))
-        : Promise.resolve();
+    let configured: Promise<void>;
+    if (mcpUpstreamUrl !== undefined) {
+      configured = this.request({
+        name: "runner.configure",
+        mcpUpstreamUrl,
+        ...(this.opts.mcpLink ? { mcpLink: true } : {}),
+      })
+        .then((r) => {
+          if (this.handshakeGen !== gen) return;
+          this.proxyUrl = r.mcpProxyUrl;
+          this.mcpConfigured = true;
+          this.resolveMcpProxyWaiters(this.proxyUrl);
+        })
+        .catch((error: unknown) => {
+          log?.(`runner: configure failed: ${String(error)}`);
+          if (this.handshakeGen !== gen) return;
+          this.proxyUrl = null;
+          this.mcpConfigured = true;
+          this.resolveMcpProxyWaiters(null);
+        });
+    } else {
+      this.mcpConfigured = true;
+      this.resolveMcpProxyWaiters(null);
+      configured = Promise.resolve();
+    }
     if (!mismatch && !msg.draining) {
       void configured.then(() => {
-        if (this.runnerId === msg.runnerId && this.current.state === "connected") {
+        if (
+          this.handshakeGen === gen &&
+          this.runnerId === msg.runnerId &&
+          this.current.state === "connected"
+        ) {
           this.opts.onReady?.(msg.runnerId);
         }
       });
@@ -667,6 +719,10 @@ export class RunnerClient {
   }
 
   private failPending(reason: string): void {
+    this.handshakeGen += 1;
+    this.proxyUrl = null;
+    this.mcpConfigured = false;
+    this.resolveMcpProxyWaiters(null);
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
       pending.reject(this.unavailable(reason));

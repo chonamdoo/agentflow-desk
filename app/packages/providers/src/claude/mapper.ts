@@ -438,7 +438,11 @@ export class ClaudeEventMapper {
       return;
     }
     // Queued (steered) input that ran as its own CLI turn still belongs to this CodeDen turn.
-    if (typeof msg.queued_turn_count === "number" && msg.queued_turn_count > 0) return;
+    if (typeof msg.queued_turn_count === "number" && msg.queued_turn_count > 0) {
+      const ctx = { threadId: this.rootThreadId, turnId: this.rootTurnId };
+      this.stream.finish("completed", (item) => this.item(ctx, "item.completed", item));
+      return;
+    }
     const subtype = str(msg, "subtype");
     if (subtype === "success" && msg.is_error !== true) {
       this.endTurn({ type: "completed", stopReason: str(msg, "stop_reason") ?? "end_turn" });

@@ -19,6 +19,7 @@ export interface RunnerPort {
   providers(): ProviderInfo[];
   /** Agent-facing MCP proxy URL on the runner (§4.4), once configured. */
   mcpProxyUrl(): string | null;
+  waitForMcpProxy?(timeoutMs: number): Promise<string | null>;
   /** Resolve true once connected, false after `timeoutMs`. */
   waitForConnection(timeoutMs: number): Promise<boolean>;
   request<N extends RunnerCommandName>(
@@ -207,6 +208,7 @@ export function runnerPort(
     runnerId: () => get()?.status.runnerId ?? null,
     providers: () => get()?.status.providers ?? [],
     mcpProxyUrl: () => get()?.mcpProxyUrl ?? null,
+    waitForMcpProxy: (timeoutMs) => get()?.waitForMcpProxy(timeoutMs) ?? Promise.resolve(null),
     waitForConnection: async (timeoutMs) => {
       const client = get();
       if (!client) return false;

@@ -63,6 +63,7 @@ export interface LauncherDeps extends RunnerDeps {
   log?: (message: string) => void;
   /** How long to wait for the runner before failing a start. */
   connectTimeoutMs?: number;
+  mcpReadyTimeoutMs?: number;
   /** Clone URLs and brokered credentials for runners that don't share this disk (§9). */
   git?: GitBroker;
   /** Sandboxes for projects whose sessions run in containers (`docs/remote-runners.md` §8). */
@@ -334,12 +335,31 @@ export class SessionLauncher {
    * (its events came first), did open it: it counts as opened, with the resume token its events
    * carry, rather than failing a session that is working.
    */
+  private async resolveMcpProxyUrl(runner: RunnerPort, session: Session): Promise<string | null> {
+    const immediate = runner.mcpProxyUrl();
+    if (immediate) return immediate;
+    const isRoleSession = session.role === "pm" || session.role === "orchestrator";
+    if (!isRoleSession || typeof runner.waitForMcpProxy !== "function") {
+      return null;
+    }
+    const readyUrl = await runner.waitForMcpProxy(this.deps.mcpReadyTimeoutMs ?? 5_000);
+    if (!readyUrl) {
+      throw new ServiceError(
+        503,
+        "mcp_not_ready",
+        `Runner MCP proxy is not ready for ${session.role} session`,
+      );
+    }
+    return readyUrl;
+  }
+
   private async open(runner: RunnerPort, session: Session, input: UserInput | undefined) {
     const afStateRoot =
       session.afScope && usesLockedAfProvider(session.provider)
         ? await this.deps.resolveAfStateRoot?.()
         : undefined;
-    const token = runner.mcpProxyUrl()
+    const proxyUrl = await this.resolveMcpProxyUrl(runner, session);
+    const token = proxyUrl
       ? this.deps.tokens.mint({
           role: session.role,
           sessionId: session.id,
@@ -354,7 +374,7 @@ export class SessionLauncher {
           name: "session.start",
           sessionId: session.id,
           providerId: session.provider,
-          options: this.sessionOptions(session, token, afStateRoot),
+          options: this.sessionOptions(session, token, afStateRoot, proxyUrl),
           input,
         },
         START_TIMEOUT_MS,
@@ -398,9 +418,10 @@ export class SessionLauncher {
     session: Session,
     mcpToken: string | null = null,
     afStateRoot?: string,
+    resolvedProxyUrl?: string | null,
   ): SessionOptions {
     const project = this.projectOf(session);
-    const proxyUrl = runnerForSession(this.deps, session.id).mcpProxyUrl();
+    const proxyUrl = resolvedProxyUrl ?? runnerForSession(this.deps, session.id).mcpProxyUrl();
     const mcpServers: McpServerConfig[] = [];
     if (proxyUrl && mcpToken) {
       mcpServers.push({
