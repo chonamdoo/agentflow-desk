@@ -13,6 +13,7 @@ import type { RunningServer } from "../../src/server";
 import { startInProcessServer } from "../support/in-process-server";
 import { removeTree } from "../support/remove-tree";
 import { TestWsClient } from "../support/ws-client";
+import { createPrObserverFixture, PR_SERVER_TOKEN } from "./pr-observer-fixture";
 
 it.each([
   { transport: "TCP", refresh: "first rebuild" },
@@ -217,6 +218,122 @@ it.each([
       await server?.close();
       projectionDb.close();
       await removeTree(home);
+    }
+  },
+);
+
+it.each(["TCP", "in-process"])(
+  "publishes a new GitHub outage over %s while its project board is unverified",
+  async (transport) => {
+    const fx = createPrObserverFixture();
+    const [b] = fx.boardSnapshot("PR_OPEN").projects;
+    if (!b) throw new Error("Expected a PR project");
+    const a = { ...b, id: "healthy-project" };
+    const withState = (project: AfBoardProjectEntry, cardState: string): AfBoardProjectEntry => ({
+      ...project,
+      board: {
+        ...project.board,
+        cards: project.board.cards.map((card) => ({ ...card, card_state: cardState })),
+      },
+    });
+    const apply = (...projects: AfBoardProjectEntry[]) =>
+      fx.projDb.applySnapshot({ schema: "af-board/1", projects });
+    const observer = new AfPrObserver(
+      { db: fx.projDb, invoker: fx.fakeAf, fetch: fx.fakeFetch },
+      { now: () => fx.simulatedTime },
+    );
+    const startedAt = fx.simulatedTime;
+    const outageId = `af:${b.id}:c1:run-1:pr_unreachable`;
+    const approvalA = `af:${a.id}:c1:approval`;
+    let server: RunningServer | undefined;
+    let closeClient: (() => void) | undefined;
+
+    try {
+      apply(withState(a, "WORKING"), b);
+      const options = {
+        port: 0,
+        dataDir: fx.tempDir,
+        token: PR_SERVER_TOKEN,
+        runner: false,
+        secrets: "memory",
+        checkSetupOnStart: false,
+        github: { sync: false },
+        projectionDb: fx.projDb,
+        prObserver: observer,
+        invoker: fx.fakeAf,
+      } as const;
+      const inProcess = transport === "in-process" ? await startInProcessServer(options) : null;
+      const running = inProcess ?? (await (await import("../../src/server")).startServer(options));
+      server = running;
+      const client = inProcess
+        ? await inProcess.connectWs()
+        : await TestWsClient.connect(running.url, PR_SERVER_TOKEN);
+      closeClient = () => client.close();
+      const headers = { authorization: `Bearer ${PR_SERVER_TOKEN}` };
+      const request = (path: string) =>
+        inProcess
+          ? inProcess.request(path, { headers })
+          : fetch(new URL(path, running.url), { headers });
+      const ids = (items: Snapshot["inbox"]) => items.map(({ id }) => id).sort();
+      const expectInbox = async (phase: string, expected: string[], broadcasts: number) => {
+        if ("waitFor" in client) {
+          client.send({ type: "ping", id: phase });
+          await client.waitFor(
+            (message) => message.type === "pong" && message.id === phase,
+            10_000,
+          );
+        }
+        const messages = client.messages.filter((message) => message.type === "inbox");
+        expect(messages).toHaveLength(broadcasts);
+        const latest = messages.at(-1);
+        if (!latest?.afInboxVersion) throw new Error("Expected a versioned WS inbox");
+        expect(ids(latest.items)).toEqual(expected);
+        const response = await request("/api/snapshot");
+        expect(response.status).toBe(200);
+        const snapshot = Snapshot.parse(await response.json());
+        expect(snapshot.inbox).toEqual(latest.items);
+        expect(snapshot.afInboxVersion?.serverId).toBe(latest.afInboxVersion.serverId);
+        expect(snapshot.afInboxVersion?.revision).toBeGreaterThan(latest.afInboxVersion.revision);
+        const activity = await request("/api/activity");
+        expect(activity.status).toBe(200);
+        expect(await activity.json()).toMatchObject({ inbox: expected.length });
+      };
+
+      fx.httpConfig = { status: 503 };
+      await observer.tick();
+      expect(observer.getPollState(b.id, "run-1")?.firstFailureAt).toBe(startedAt);
+      await expectInbox("first failure", [], 1);
+
+      const needsApproval = withState(a, "NEEDS_YOU");
+      const staleApproval = withState(b, "NEEDS_YOU");
+      fx.simulatedTime = startedAt + 60_000;
+      expect(() => apply(needsApproval, staleApproval, b)).toThrow(/duplicate project id/);
+      expect(fx.projDb.hasAuthoritativeProject(a.id)).toBe(true);
+      expect(fx.projDb.hasAuthoritativeProject(b.id)).toBe(false);
+      expect(fx.projDb.getCard(b.id, "c1")?.card_state).toBe("NEEDS_YOU");
+      await expectInbox("partial refresh", [approvalA], 2);
+
+      fx.simulatedTime = startedAt + 600_000;
+      await observer.tick();
+      await expectInbox("ten minutes", [approvalA], 2);
+
+      fx.simulatedTime += 1;
+      await observer.tick();
+      expect(fx.httpRequests).toHaveLength(1);
+      expect(fx.projDb.hasAuthoritativeProject(b.id)).toBe(false);
+      expect(observer.getPollState(b.id, "run-1")?.inboxRaised).toBe(true);
+      await expectInbox("past threshold", [approvalA, outageId], 3);
+
+      fx.httpConfig = {};
+      apply(needsApproval, b);
+      await observer.tick();
+      expect(fx.httpRequests).toHaveLength(2);
+      expect(observer.getPollState(b.id, "run-1")?.firstFailureAt).toBeUndefined();
+      await expectInbox("recovered", [approvalA], 4);
+    } finally {
+      closeClient?.();
+      await server?.close();
+      fx.close();
     }
   },
 );

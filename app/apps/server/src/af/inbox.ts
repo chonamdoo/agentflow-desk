@@ -471,15 +471,14 @@ export function computeAfInboxItems(
     }
   }
 
-  if (options?.prObserver) {
-    const unreachableItems = getPrUnreachableInboxItems(
-      options.prObserver,
-      db,
-      options.now === undefined ? undefined : nowMs,
-      query,
-    );
-    items.push(...unreachableItems);
-  }
+  const prDiagnostics = options?.prObserver
+    ? getPrUnreachableInboxItems(
+        options.prObserver,
+        db,
+        options.now === undefined ? undefined : nowMs,
+        query,
+      )
+    : [];
 
   const confirmedItems = new Map(
     items
@@ -493,7 +492,7 @@ export function computeAfInboxItems(
     }
   }
   for (const [id, item] of confirmedItems) state.confirmedItems.set(id, item);
-  return [...state.confirmedItems.values()].filter(
+  return [...state.confirmedItems.values(), ...prDiagnostics].filter(
     (item) => !query?.projectId || query.projectId === item.projectId,
   );
 }
