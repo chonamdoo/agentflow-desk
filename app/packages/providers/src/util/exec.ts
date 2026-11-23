@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { type AfScope, wrapCommand } from "./scope";
 import { currentSession } from "./session-context";
+import type { ScopedWorkerLaunch } from "./worker-launch";
 
 /**
  * How to launch a resolved executable. On Windows, npm-style `.cmd` shims cannot be spawned
@@ -195,11 +196,13 @@ export function spawnResolved(
   cmd: ResolvedCommand,
   args: readonly string[],
   options: SpawnOptions = {},
-  extra?: { session?: string; scope?: AfScope },
+  extra?: { session?: string; scope?: AfScope; workerLaunch?: ScopedWorkerLaunch },
 ): ChildProcess {
   let [file, argv] = spawnArgs(cmd, args);
   let effectiveEnv = options.env ?? process.env;
+  const asNode = cmd.kind === "node-script" && scriptRuntime().electron;
   if (extra?.scope) {
+    if (extra.workerLaunch) [file, argv] = extra.workerLaunch.command(file, argv, asNode);
     const wrapped = wrapCommand(extra.scope, file, argv, extra.scope.afPath);
     file = wrapped.command;
     argv = wrapped.args;
@@ -209,17 +212,17 @@ export function spawnResolved(
       effectiveEnv = sanitized;
     }
   }
-  const asNode = cmd.kind === "node-script" && scriptRuntime().electron;
   const verbatim = !extra?.scope && cmd.kind === "shell-script";
 
   const child = spawn(file, argv, {
     windowsHide: true,
     ...options,
     env: effectiveEnv,
-    ...(asNode ? { env: ownNodeEnv(effectiveEnv) } : {}),
+    ...(asNode || extra?.workerLaunch ? { env: ownNodeEnv(effectiveEnv) } : {}),
     ...(verbatim ? { windowsVerbatimArguments: true } : {}),
   });
 
+  extra?.workerLaunch?.observe(child);
   logSpawn(child.pid, file, extra?.session);
 
   return child;

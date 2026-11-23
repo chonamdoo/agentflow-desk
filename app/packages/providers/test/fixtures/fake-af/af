@@ -23,4 +23,7 @@ if [ -n "$FAKE_AF_REFUSE" ]; then
   exit 3
 fi
 printf '{"scope":"admitted"}' > "$status"
+if [ -n "$FAKE_AF_STOP_AFTER_ADMISSION" ]; then
+  exit 1
+fi
 exec "$@"

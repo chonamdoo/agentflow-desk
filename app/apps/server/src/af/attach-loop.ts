@@ -35,11 +35,10 @@ export interface AfAttachLoopOptions {
   readonly now?: () => number;
 }
 
-export interface WorkerExitInfo {
+interface WorkerExitInfo {
   readonly exitCode?: number | null;
   readonly stderrTail?: string;
-  readonly durationMs?: number;
-  readonly exitedAt?: number;
+  readonly exitedAt: number;
 }
 
 export interface CardBackoffState {
@@ -85,6 +84,7 @@ export class AfAttachLoop {
   private readonly sessionToCardMap = new Map<string, string>();
   private readonly cardToSessionMap = new Map<string, string>();
   private readonly sessionStatusFiles = new Map<string, string>();
+  private readonly workerStarts = new Map<string, { admittedAt: number; observedAt: number }>();
   private readonly sessionTokens = new Map<string, string>();
   private readonly cardDetails = new Map<string, CardIdentity>();
   private readonly statusDir: string;
@@ -197,12 +197,8 @@ export class AfAttachLoop {
       }
       const sessionId = this.cardToSessionMap.get(key);
       if (!sessionId || !hostedSessions.has(sessionId)) continue;
-      const statusFile = this.sessionStatusFiles.get(sessionId);
-      const scopeStatus = statusFile ? readScopeStatus(statusFile) : null;
-      if (
-        scopeStatus?.scope === "admitted" &&
-        statusRequestedAt - scopeStatus.admittedAt > this.fastExitThresholdMs
-      ) {
+      const startedAt = this.workerStarts.get(sessionId)?.observedAt;
+      if (startedAt !== undefined && statusRequestedAt - startedAt > this.fastExitThresholdMs) {
         this.backoffStates.delete(key);
       }
     }
@@ -509,6 +505,7 @@ export class AfAttachLoop {
         this.cardToSessionMap.delete(compositeKey);
         this.sessionToCardMap.delete(sessionId);
         this.sessionStatusFiles.delete(sessionId);
+        this.workerStarts.delete(sessionId);
         if (existsSync(statusFile)) {
           try {
             unlinkSync(statusFile);
@@ -545,53 +542,64 @@ export class AfAttachLoop {
           }));
         } catch {}
       }
-      if (scopeStatus?.scope === "admitted") {
-        const errObj = error as { exitCode?: number; stderr?: string } | undefined;
-        const exitCode = typeof errObj?.exitCode === "number" ? errObj.exitCode : 1;
-        const stderrTail = typeof errObj?.stderr === "string" ? errObj.stderr : errorMessage(error);
-        const exitedAt = this.now();
-        this.recordWorkerExit(compositeKey, {
-          exitCode,
-          stderrTail,
-          durationMs: Math.max(0, exitedAt - scopeStatus.admittedAt),
-          exitedAt,
-        });
-      }
+      const errObj = error as { exitCode?: number; stderr?: string } | undefined;
+      this.recordScopedExit(sessionId, compositeKey, {
+        exitCode: typeof errObj?.exitCode === "number" ? errObj.exitCode : 1,
+        stderrTail: typeof errObj?.stderr === "string" ? errObj.stderr : errorMessage(error),
+        exitedAt: this.now(),
+      });
       this.cleanupSession(sessionId, compositeKey, statusFile);
       return false;
     }
   }
 
-  handleProcessEvent(event: RunnerEvent, exitedAt = this.now()): void {
+  handleProcessEvent(event: RunnerEvent, observedAt = this.now()): void {
     if (event.kind !== "session.process") return;
-    if (event.state !== "exited" && event.state !== "crashed") return;
-
     const compositeKey = this.sessionToCardMap.get(event.sessionId);
     if (!compositeKey) return;
 
+    if (event.state === "worker_started") {
+      const statusFile = this.sessionStatusFiles.get(event.sessionId);
+      const status = statusFile ? readScopeStatus(statusFile) : null;
+      if (
+        status?.scope === "admitted" &&
+        Math.floor(status.admittedAt) <= observedAt &&
+        !this.workerStarts.has(event.sessionId)
+      ) {
+        this.workerStarts.set(event.sessionId, { admittedAt: status.admittedAt, observedAt });
+      }
+      return;
+    }
+    if (event.state !== "exited" && event.state !== "crashed") return;
+
     const statusFile = this.sessionStatusFiles.get(event.sessionId);
-    const scopeStatus = statusFile ? readScopeStatus(statusFile) : null;
     const isStoppedOrRunnerExit = event.reason === "stopped" || event.reason === "runner_exit";
 
-    if (scopeStatus?.scope === "admitted" && !isStoppedOrRunnerExit) {
+    if (!isStoppedOrRunnerExit) {
       const stderrTail = event.error?.detail ?? event.error?.message ?? "";
-      this.recordWorkerExit(compositeKey, {
+      this.recordScopedExit(event.sessionId, compositeKey, {
         exitCode:
           event.exitCode === undefined ? (event.state === "crashed" ? 1 : 0) : event.exitCode,
         stderrTail,
-        durationMs: Math.max(0, exitedAt - scopeStatus.admittedAt),
-        exitedAt,
+        exitedAt: observedAt,
       });
     }
 
     this.cleanupSession(event.sessionId, compositeKey, statusFile);
   }
 
-  private recordWorkerExit(compositeKey: string, info: WorkerExitInfo): void {
-    if (info.durationMs !== undefined && info.durationMs > this.fastExitThresholdMs) {
+  private recordScopedExit(sessionId: string, compositeKey: string, info: WorkerExitInfo): void {
+    const start = this.workerStarts.get(sessionId);
+    if (!start || !(start.observedAt <= info.exitedAt)) return;
+    if (info.exitedAt - start.observedAt > this.fastExitThresholdMs) {
       this.backoffStates.delete(compositeKey);
       return;
     }
+    if (info.exitedAt - start.admittedAt > this.fastExitThresholdMs) return;
+    this.recordWorkerExit(compositeKey, info);
+  }
+
+  private recordWorkerExit(compositeKey: string, info: WorkerExitInfo): void {
     const existing = this.backoffStates.get(compositeKey);
     const consecutiveFastExits = (existing?.consecutiveFastExits ?? 0) + 1;
     const maxFastExits = this.options.maxFastExits ?? 3;
@@ -629,6 +637,7 @@ export class AfAttachLoop {
     this.sessionToCardMap.delete(sessionId);
     const targetStatusFile = statusFile ?? this.sessionStatusFiles.get(sessionId);
     this.sessionStatusFiles.delete(sessionId);
+    this.workerStarts.delete(sessionId);
     this.deps.tokens.revokeSession(sessionId);
     this.sessionTokens.delete(sessionId);
     if (targetStatusFile && existsSync(targetStatusFile)) {

@@ -81,10 +81,11 @@ describe("Codex worker under af scope exec", () => {
       .filter(Boolean)
       .map((line) => JSON.parse(line) as { pid: number; argv0: string; session: string | null });
 
-  async function openSession(scoped: boolean) {
+  async function openSession(scoped: boolean, onWorkerStarted?: () => void) {
     const session = new CodexSession(options(scoped), {
       executable: fakeCodex,
       archiveTimeoutMs: 100,
+      onWorkerStarted,
     });
     await session.start();
     open.push(session);
@@ -96,7 +97,8 @@ describe("Codex worker under af scope exec", () => {
   }
 
   it("worker is in leaf: app-server starts through af scope exec and is logged under its session", async () => {
-    await openSession(true);
+    const onWorkerStarted = vi.fn();
+    await openSession(true, onWorkerStarted);
 
     const call = readFileSync(afLog, "utf8").trim();
     expect(call).toContain("scope exec --run run-1 --role worker --task t1 --attempt 1");
@@ -104,7 +106,29 @@ describe("Codex worker under af scope exec", () => {
     expect(call).toContain("app-server");
     expect(JSON.parse(readFileSync(statusFile, "utf8"))).toEqual({ scope: "admitted" });
     expect(spawnLog()).toContainEqual(expect.objectContaining({ argv0: fakeAf, session: "s1" }));
+    expect(onWorkerStarted).toHaveBeenCalled();
   });
+
+  it.each(["no exec", "failed exec", "silent provider exit"] as const)(
+    "distinguishes worker execution from an admitted start (%s)",
+    async (scenario) => {
+      const onWorkerStarted = vi.fn();
+      const path = join(dir, "provider");
+      if (scenario !== "failed exec") writeFileSync(path, "#!/bin/sh\nexit 7\n", { mode: 0o700 });
+      const env: Record<string, string> =
+        scenario === "no exec" ? { FAKE_AF_STOP_AFTER_ADMISSION: "1" } : {};
+      const session = new CodexSession(options(true, env), {
+        executable: { kind: "native", path },
+        onWorkerStarted,
+      });
+      open.push(session);
+
+      await expect(session.start()).rejects.toThrow("codex app-server exited");
+      expect(JSON.parse(readFileSync(statusFile, "utf8"))).toEqual({ scope: "admitted" });
+      expect(initializes()).toBe(0);
+      expect(onWorkerStarted).toHaveBeenCalledTimes(scenario === "silent provider exit" ? 1 : 0);
+    },
+  );
 
   it("a refusing af makes the start fail as scope_refused", async () => {
     const session = new CodexSession(options(true, { FAKE_AF_REFUSE: "1" }), {

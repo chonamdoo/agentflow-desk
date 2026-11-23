@@ -143,7 +143,19 @@ export class SessionHost {
       this.emit({ kind: "session.process", sessionId: cmd.sessionId, state: "starting" });
       let opened: ProviderSession;
       try {
-        opened = await adapter.openSession(agentSessionOptions(cmd.options));
+        let workerStarted = false;
+        const onWorkerStarted = cmd.options.afScope
+          ? () => {
+              if (workerStarted) return;
+              workerStarted = true;
+              this.emit({
+                kind: "session.process",
+                sessionId: cmd.sessionId,
+                state: "worker_started",
+              });
+            }
+          : undefined;
+        opened = await adapter.openSession(agentSessionOptions(cmd.options), onWorkerStarted);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const isRefused =

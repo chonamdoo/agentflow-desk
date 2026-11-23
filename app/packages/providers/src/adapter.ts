@@ -42,7 +42,7 @@ export interface ProviderAdapter {
    * Optional. Returns the unsubscribe function.
    */
   onModelsChanged?(listener: () => void): () => void;
-  openSession(opts: SessionOptions): Promise<ProviderSession>;
+  openSession(opts: SessionOptions, onWorkerStarted?: () => void): Promise<ProviderSession>;
   /**
    * Copy the conversation behind `resumeToken` into a new one and return the copy's resume
    * token; the original is never written to. Present exactly when `capabilities().fork`.

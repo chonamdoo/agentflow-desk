@@ -2,6 +2,7 @@ import { CODEDEN_VERSION } from "@codeden/contracts";
 import { agentEnv } from "../util/agent-env";
 import { type ResolvedCommand, spawnResolved } from "../util/exec";
 import { type AfScope, readScopeStatus } from "../util/scope";
+import { ScopedWorkerLaunch } from "../util/worker-launch";
 import type { InitializeParams, InitializeResponse } from "./protocol";
 import { CodexRpc, type CodexRpcHandlers } from "./rpc";
 
@@ -27,9 +28,12 @@ export async function startAppServer(
     signal?: AbortSignal;
     scope?: AfScope;
     session?: string;
+    onWorkerStarted?: () => void;
   } = {},
 ): Promise<{ rpc: CodexRpc; info: InitializeResponse }> {
   const env = agentEnv(opts.env);
+  const workerLaunch =
+    opts.scope && opts.onWorkerStarted ? new ScopedWorkerLaunch(opts.onWorkerStarted) : undefined;
   const child = spawnResolved(
     exe,
     ["app-server"],
@@ -41,9 +45,10 @@ export async function startAppServer(
     {
       session: opts.session,
       scope: opts.scope,
+      workerLaunch,
     },
   );
-  const rpc = new CodexRpc(child, handlers);
+  const rpc = new CodexRpc(child, handlers, workerLaunch?.finished);
   if (opts.signal) {
     if (opts.signal.aborted) void rpc.close();
     else opts.signal.addEventListener("abort", () => void rpc.close(), { once: true });

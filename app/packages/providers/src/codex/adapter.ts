@@ -150,7 +150,7 @@ export class CodexAdapter implements ProviderAdapter {
     return this.refreshing;
   }
 
-  async openSession(opts: SessionOptions): Promise<ProviderSession> {
+  async openSession(opts: SessionOptions, onWorkerStarted?: () => void): Promise<ProviderSession> {
     const scoped = opts.afScope
       ? await resolveAfProvider({ ...opts, afScope: opts.afScope }, "codex", CODEX_MIN_VERSION)
       : undefined;
@@ -159,6 +159,7 @@ export class CodexAdapter implements ProviderAdapter {
     let scopedModels: ModelInfo[] = [];
     const session = new CodexSession(await withFork(this, scoped?.options ?? opts), {
       executable,
+      onWorkerStarted,
       onModels: (models) => {
         const visible = visibleCodexModels(models);
         if (!visible.length) return;

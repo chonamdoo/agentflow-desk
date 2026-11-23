@@ -19,10 +19,11 @@ import {
   type UserInput,
 } from "@codeden/contracts";
 import { agentEnv } from "../util/agent-env";
-import { logSpawn, type ResolvedCommand } from "../util/exec";
+import { logSpawn, ownNodeEnv, type ResolvedCommand } from "../util/exec";
 import { explicitModel } from "../util/model";
 import type { AfScope } from "../util/scope";
 import { wrapperScript } from "../util/scope";
+import type { ScopedWorkerLaunch } from "../util/worker-launch";
 import { permissionModeFor } from "./permissions";
 import { EDIT_TOOLS } from "./tools";
 
@@ -66,12 +67,14 @@ export function executableOptions(
   cmd: ResolvedCommand,
   scope?: AfScope,
   afPath?: string,
+  workerLaunch?: ScopedWorkerLaunch,
 ): Pick<Options, "pathToClaudeCodeExecutable" | "executable"> {
   if (scope) {
     const script = wrapperScript(
       scope,
       cmd.kind === "node-script" ? cmd.script : cmd.path,
       scope.afPath ?? afPath,
+      workerLaunch,
     );
     const safeRun = scope.run.replace(/[^a-zA-Z0-9_-]/g, "_");
     const safeTask = (scope.task ?? "default").replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -115,6 +118,7 @@ export interface QueryOptionsInput {
   abortController?: AbortController;
   resume?: string;
   stderr?: (data: string) => void;
+  workerLaunch?: ScopedWorkerLaunch;
   /**
    * The session's MCP servers as a private file (`writePrivateMcpConfig` with `{ mcpServers }`),
    * required when it has any.
@@ -153,7 +157,12 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
   const effort = claudeEffort(session.effort);
   const pinnedPath = Boolean(session.afScope?.afPath && isAbsolute(session.afScope.afPath));
   return {
-    ...executableOptions(input.executable, session.afScope, session.afScope?.afPath),
+    ...executableOptions(
+      input.executable,
+      session.afScope,
+      session.afScope?.afPath,
+      input.workerLaunch,
+    ),
     cwd: session.cwd,
     additionalDirectories: session.additionalDirectories,
     ...(explicitModel(session.model) ? { model: explicitModel(session.model) } : {}),
@@ -175,15 +184,20 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
       ...(session.systemPrompt ? { append: session.systemPrompt } : {}),
     },
     env: claudeEnv(session.env),
-    ...(pinnedPath || process.env.AFDESK_TEST === "1"
+    ...(input.workerLaunch || pinnedPath || process.env.AFDESK_TEST === "1"
       ? {
           spawnClaudeCodeProcess: (spawnOpts: SpawnOptionsLike) => {
+            const env = pinnedPath ? withoutPath(spawnOpts.env) : spawnOpts.env;
             const child: ChildProcess = spawn(spawnOpts.command, spawnOpts.args, {
               cwd: spawnOpts.cwd,
-              env: pinnedPath ? withoutPath(spawnOpts.env) : spawnOpts.env,
+              env: input.workerLaunch ? ownNodeEnv(env) : env,
               signal: spawnOpts.signal,
-              stdio: input.stderr ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "ignore"],
+              stdio:
+                input.stderr || input.workerLaunch
+                  ? ["pipe", "pipe", "pipe"]
+                  : ["pipe", "pipe", "ignore"],
             });
+            input.workerLaunch?.observe(child);
             if (input.stderr) {
               child.stderr?.on("data", (chunk: Buffer | string) => input.stderr?.(String(chunk)));
             }

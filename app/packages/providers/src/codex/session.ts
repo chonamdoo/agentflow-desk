@@ -33,6 +33,7 @@ import { TurnStartWatch } from "./turn-start-watch";
 
 export interface CodexSessionConfig {
   executable: ResolvedCommand;
+  onWorkerStarted?: () => void;
   onModels?: (models: Model[]) => void;
   /** Reasoning efforts a model lists (from `model/list`), when known. */
   modelEfforts?: (model: string) => readonly ReasoningEffort[] | undefined;
@@ -363,6 +364,7 @@ export class CodexSession implements ProviderSession {
         cwd: this.opts.cwd,
         scope: this.opts.afScope,
         session: this.opts.sessionId,
+        onWorkerStarted: this.config.onWorkerStarted,
       },
     );
     started = rpc;

@@ -42,6 +42,7 @@ export class CodexRpc {
   constructor(
     private readonly child: ChildProcess,
     private readonly handlers: CodexRpcHandlers,
+    launchEvidence?: Promise<void>,
   ) {
     const stdout = child.stdout;
     if (!stdout || !child.stdin) throw new Error("codex app-server needs piped stdio");
@@ -50,7 +51,10 @@ export class CodexRpc {
       this.stderrTail = (this.stderrTail + d).slice(-4000);
     });
     child.stdin.on("error", () => {});
-    child.on("exit", (code) => this.onExit(code));
+    child.on("exit", (code) => {
+      if (launchEvidence) void launchEvidence.then(() => this.onExit(code));
+      else this.onExit(code);
+    });
     child.on("error", (error) => {
       this.stderrTail += `\n${error.message}`;
       this.onExit(null);

@@ -139,7 +139,7 @@ export class ClaudeAdapter implements ProviderAdapter {
     return this.refreshing;
   }
 
-  async openSession(opts: SessionOptions): Promise<ProviderSession> {
+  async openSession(opts: SessionOptions, onWorkerStarted?: () => void): Promise<ProviderSession> {
     const scoped = opts.afScope
       ? await resolveAfProvider({ ...opts, afScope: opts.afScope }, "claude", CLAUDE_MIN_VERSION)
       : undefined;
@@ -149,6 +149,7 @@ export class ClaudeAdapter implements ProviderAdapter {
     return new ClaudeSession(await withFork(this, scoped?.options ?? opts), {
       executable,
       query,
+      onWorkerStarted,
       ...(getSubagentMessages ? { getSubagentMessages } : {}),
       // Every session start reports the list of the `claude` it runs: the cheapest refresh.
       onModels: (models) => {
