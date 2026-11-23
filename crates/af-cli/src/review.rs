@@ -1719,7 +1719,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                     &cx.protect,
                                     &argv,
                                     limits,
-                                    &mut on_start,
+                                    None,
+                                    &mut |_, id| {
+                                        on_start(id.pid, Some(id.start_time));
+                                        Ok(())
+                                    },
                                 ) {
                                     crate::scope::LeafExecResult::Ran {
                                         outcome,

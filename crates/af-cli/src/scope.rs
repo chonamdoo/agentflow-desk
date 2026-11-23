@@ -1048,7 +1048,6 @@ impl ObservedPauseRequest {
 
 const SCOPE_LOCK_WAIT: Duration = Duration::from_millis(100);
 const PAUSE_REQUEST_LOCK: &str = "pause.request.lock";
-const SCOPE_CLEANUP_LOCK: &str = "scope.cleanup.lock";
 
 fn lock_scope_file(
     run_fd: &OwnedFd,
@@ -1102,14 +1101,26 @@ fn scope_run_path(common: &Path, run: &str) -> PathBuf {
     common.join("agent-flow").join("runs").join(run)
 }
 
-pub(crate) fn lock_scope_cleanup(common: &Path, run: &str, deadline: Instant) -> io::Result<File> {
-    lock_scope_file(
-        &open_run_dirfd(common, run)?,
-        &scope_run_path(common, run),
-        SCOPE_CLEANUP_LOCK,
-        deadline,
-        true,
-    )
+pub(crate) fn without_abort_intent<T>(
+    dir: &RunDir,
+    deadline: Instant,
+    mutate: impl FnOnce() -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let gate = dir.lock_cleanup_gate(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(COMMIT_GATE_TIMEOUT),
+    )?;
+    if let Some(gate) = &gate {
+        gate.verify_inode()?;
+    }
+    if dir.has_checked("abort.intent")?
+        || dir.has_checked("aborted.json")?
+        || dir.has_checked("corrupt.aborted")?
+    {
+        return Ok(None);
+    }
+    mutate().map(Some)
 }
 
 pub struct PauseRequestLock {
@@ -1489,38 +1500,17 @@ fn finish_intent_publish_post_link(
 
 fn link_abort_intent(
     run_fd: &OwnedFd,
-    run_path: &Path,
     tmp_name: &str,
     deadline: Instant,
 ) -> io::Result<(Option<crate::store::CommitGateLock>, bool)> {
-    loop {
-        let gate =
-            lock_commit_gate_in_with_budget(run_fd, COMMIT_GATE_TIMEOUT, Some(deadline), true)?;
-        if let Some(ref gate) = gate {
-            gate.verify_inode()?;
-        }
-        match lock_scope_file(run_fd, run_path, SCOPE_CLEANUP_LOCK, Instant::now(), false) {
-            Ok(cleanup_lock) => {
-                let result = linkat(run_fd, tmp_name, run_fd, "abort.intent", AtFlags::empty());
-                drop(cleanup_lock);
-                return match result {
-                    Ok(()) => Ok((gate, true)),
-                    Err(rustix::io::Errno::EXIST) => Ok((gate, false)),
-                    Err(e) => Err(e.into()),
-                };
-            }
-            Err(e) if e.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
-                drop(gate);
-                drop(lock_scope_file(
-                    run_fd,
-                    run_path,
-                    SCOPE_CLEANUP_LOCK,
-                    deadline,
-                    true,
-                )?);
-            }
-            Err(e) => return Err(e),
-        }
+    let gate = lock_commit_gate_in_with_budget(run_fd, COMMIT_GATE_TIMEOUT, Some(deadline), true)?;
+    if let Some(gate) = &gate {
+        gate.verify_inode()?;
+    }
+    match linkat(run_fd, tmp_name, run_fd, "abort.intent", AtFlags::empty()) {
+        Ok(()) => Ok((gate, true)),
+        Err(rustix::io::Errno::EXIST) => Ok((gate, false)),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1595,7 +1585,7 @@ pub fn publish_abort_intent_with_opts_status(
         return Err(e);
     }
 
-    let publication = link_abort_intent(&run_fd, &scope_run_path(common, run), &tmp_name, deadline);
+    let publication = link_abort_intent(&run_fd, &tmp_name, deadline);
     let (commit_gate, linked) = match publication {
         Ok(result) => result,
         Err(e) => {
@@ -1603,17 +1593,16 @@ pub fn publish_abort_intent_with_opts_status(
             return Err(e);
         }
     };
+    let res = finish_intent_publish_post_link(&run_fd, commit_gate, Some(&tmp_name));
     if !linked {
         let existing = read_abort_intent(common, run);
         if !matches!(existing, Ok(Some(_))) {
-            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("cannot verify existing abort.intent: {existing:?}"),
             ));
         }
     }
-    let res = finish_intent_publish_post_link(&run_fd, commit_gate, Some(&tmp_name));
     Ok(res)
 }
 
@@ -2882,9 +2871,14 @@ fn execute_gated(
                     let emptied = kill_leaf(&existing, &repo.common, req.run, Instant::now() + rem)
                         .map_err(|e| (format!("scope exec: kill orphan leaf: {e}"), 1))?;
                     let removed = if emptied {
-                        existing
-                            .remove()
+                        match without_abort_intent(dir, orphan_deadline, || existing.remove())
                             .map_err(|e| (format!("scope exec: remove orphan leaf: {e}"), 1))?
+                        {
+                            Some(removed) => removed,
+                            None => {
+                                return refuse(req.status, "run_not_live", 2, "run is aborting");
+                            }
+                        }
                     } else {
                         false
                     };
@@ -2916,9 +2910,16 @@ fn execute_gated(
                             1,
                         ));
                     }
-                    let removed = existing
-                        .remove()
-                        .map_err(|e| (format!("scope exec: remove empty orphan leaf: {e}"), 1))?;
+                    let removed =
+                        match without_abort_intent(dir, orphan_deadline, || existing.remove())
+                            .map_err(|e| {
+                                (format!("scope exec: remove empty orphan leaf: {e}"), 1)
+                            })? {
+                            Some(removed) => removed,
+                            None => {
+                                return refuse(req.status, "run_not_live", 2, "run is aborting");
+                            }
+                        };
                     if removed {
                         remove_receipt_checked(&repo.common, req.run, existing.name())
                             .map_err(|e| (format!("scope exec: remove orphan receipt: {e}"), 1))?;
@@ -3015,37 +3016,42 @@ fn execute_gated(
     struct PreparingReceiptGuard<'a> {
         common: &'a Path,
         run: &'a str,
-        leaf: &'a str,
+        dir: &'a RunDir,
+        leaf: &'a Leaf,
         sup_stamp: ProcessStamp,
         boot_id: &'a str,
         lock_slot: &'a Mutex<Option<RunLock>>,
-        disarmed: bool,
     }
     impl Drop for PreparingReceiptGuard<'_> {
         fn drop(&mut self) {
-            if self.disarmed {
+            let Ok(guard) = self.lock_slot.lock() else {
+                return;
+            };
+            if guard.is_none() {
                 return;
             }
-            if let Ok(guard) = self.lock_slot.lock()
-                && guard.is_some()
-                && let Ok(Some(r)) = read_receipt_checked(self.common, self.run, self.leaf)
-                && r.supervisor == self.sup_stamp
-                && r.boot_id == self.boot_id
+            let owned = match read_receipt_checked(self.common, self.run, self.leaf.name()) {
+                Ok(Some(r)) => r.supervisor == self.sup_stamp && r.boot_id == self.boot_id,
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if owned
+                && remove_unaborted_leaf(self.dir, self.leaf, Instant::now() + CLEANUP_LOCK_TIMEOUT)
             {
-                let _ = remove_receipt_checked(self.common, self.run, self.leaf);
+                let _ = remove_receipt_checked(self.common, self.run, self.leaf.name());
             }
         }
     }
 
     let lock_slot = Mutex::new(Some(lock));
-    let mut receipt_guard = PreparingReceiptGuard {
+    let receipt_guard = PreparingReceiptGuard {
         common: &repo.common,
         run: req.run,
-        leaf: &leaf_name,
+        dir,
+        leaf: &leaf,
         sup_stamp,
         boot_id: &boot_id,
         lock_slot: &lock_slot,
-        disarmed: false,
     };
 
     let preparing = LeafReceipt {
@@ -3063,7 +3069,6 @@ fn execute_gated(
         argv0: safe_argv.clone(),
     };
     if let Err(e) = write_receipt(&repo.common, req.run, &preparing) {
-        let _ = leaf.remove();
         return Err((
             format!("scope exec: cannot write preparing receipt: {e}"),
             1,
@@ -3245,11 +3250,8 @@ fn execute_gated(
                     Instant::now() + KILL_TIMEOUT,
                 )
                 .unwrap_or(false);
-                let removed = if emptied {
-                    leaf_ref.remove().unwrap_or(false)
-                } else {
-                    false
-                };
+                let removed = emptied
+                    && remove_unaborted_leaf(dir, leaf_ref, Instant::now() + CLEANUP_LOCK_TIMEOUT);
                 if emptied && removed {
                     let _ = remove_receipt_checked(&repo.common, req.run, leaf_ref.name());
                 }
@@ -3338,32 +3340,29 @@ fn execute_gated(
                     removed: false,
                 });
             }
-            let Ok(leaf_cleanup_lock) =
-                lock_scope_cleanup(&repo.common, req.run, Instant::now() + CLEANUP_LOCK_TIMEOUT)
-            else {
-                return Ok(LeafCleanupStatus {
-                    emptied,
-                    removed: false,
-                });
-            };
-            if dir.has_checked("abort.intent")? {
-                drop(leaf_cleanup_lock);
-                drop(cleanup_lock);
-                if !seams::disabled("sup_watch") {
-                    return Ok(drive_intent_takeover(
-                        &repo.leader,
-                        &repo.common,
-                        req.run,
-                        true,
-                    ));
-                }
-                return Ok(LeafCleanupStatus {
-                    emptied,
-                    removed: false,
-                });
-            }
-            let mut removed = leaf_ref.remove().unwrap_or(false);
-            drop(leaf_cleanup_lock);
+            let mut removed =
+                match without_abort_intent(dir, Instant::now() + CLEANUP_LOCK_TIMEOUT, || {
+                    leaf_ref.remove()
+                }) {
+                    Ok(Some(removed)) => removed,
+                    Ok(None) => {
+                        drop(cleanup_lock);
+                        if !seams::disabled("sup_watch") {
+                            return Ok(drive_intent_takeover(
+                                &repo.leader,
+                                &repo.common,
+                                req.run,
+                                true,
+                            ));
+                        }
+                        return Ok(LeafCleanupStatus {
+                            emptied,
+                            removed: false,
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => false,
+                    Err(e) => return Err(e),
+                };
             if removed && remove_receipt_checked(&repo.common, req.run, leaf_ref.name()).is_err() {
                 removed = false;
             }
@@ -3461,9 +3460,6 @@ fn execute_gated(
 
     let run_result = run_admitted_in_leaf(cmd, limits, admission, &mut admit);
 
-    if run_result.is_ok() {
-        receipt_guard.disarmed = true;
-    }
     // Drop `receipt_guard` FIRST while `lock_slot` still holds `run.lock` (removes our
     // preparing receipt on any pre-admission failure), then release `run.lock` and join watcher.
     drop(receipt_guard);
@@ -4337,6 +4333,13 @@ fn remove_leaf_strict(leaf: &Leaf) -> bool {
     }
 }
 
+fn remove_unaborted_leaf(dir: &RunDir, leaf: &Leaf, deadline: Instant) -> bool {
+    matches!(
+        without_abort_intent(dir, deadline, || Ok(remove_leaf_strict(leaf))),
+        Ok(Some(true))
+    )
+}
+
 /// RAII guard for an outside `af` process that joined `control-<pid>` (CONTRACTS.md §5.2).
 /// On drop (normal exit, refusal, or interrupt), migrates back to the original cgroup,
 /// acquires `run.lock` (unless already held), confirms `leaf.remove() == Ok(true)`, and
@@ -4384,29 +4387,29 @@ impl ControlLeafGuard {
             Duration::from_millis(500)
         };
 
-        let mut locked_ok = lock_held;
+        let dir = RunDir::open(&self.common, &self.run).ok();
         let cleanup_lock = if lock_held {
             None
         } else {
-            RunDir::open(&self.common, &self.run)
-                .ok()
-                .and_then(|d| d.lock_timeout(lock_budget).ok())
-                .inspect(|_| locked_ok = true)
+            dir.as_ref()
+                .and_then(|dir| dir.lock_timeout(lock_budget).ok())
         };
 
-        if locked_ok {
+        if let Some(dir) = dir.as_ref().filter(|_| lock_held || cleanup_lock.is_some()) {
             let deadline = Instant::now() + rmdir_budget;
-            let mut removed = false;
-            loop {
-                if remove_leaf_strict(&leaf) {
-                    removed = true;
-                    break;
+            let removed = loop {
+                match without_abort_intent(dir, deadline, || Ok(remove_leaf_strict(&leaf))) {
+                    Ok(Some(true)) => break true,
+                    Ok(None) => {
+                        self.takeover_on_drop.store(true, Ordering::Release);
+                        break false;
+                    }
+                    Ok(Some(false)) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => break false,
                 }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            };
             if removed && self.receipt_written {
                 let _ = remove_receipt_checked(&self.common, &self.run, &self.leaf_name);
                 self.receipt_written = false;
@@ -4556,7 +4559,7 @@ pub fn enter_control_scope_locked(
                 )
             })?;
             if let Err(e) = leaf.join_self() {
-                let _ = remove_leaf_strict(&leaf);
+                let _ = remove_unaborted_leaf(dir, &leaf, Instant::now() + CLEANUP_LOCK_TIMEOUT);
                 return Err((
                     format!("run_not_live: failed to join control leaf {leaf_name}: {e}"),
                     2,
@@ -4670,6 +4673,15 @@ pub enum LeafExecResult {
     },
 }
 
+type RecordLeafAdmission<'a> =
+    &'a mut (dyn FnMut(&RunLock, ProcessIdentity) -> Result<(), (String, u8)> + Send);
+
+pub(crate) struct TaskLeafAdmission<'a> {
+    pub lock: RunLock,
+    pub task: &'a str,
+    pub attempt: u64,
+}
+
 /// Run a sandboxed verify/provision/review child inside its own Grade A leaf
 /// (`verify-<seq>`, `provision-<seq>`, `review-<seq>-<n>`) following CONTRACTS.md §5.2 item 2
 /// (§5.1 steps 1–2–5–6–7, `StdioMode::Pipe`, `LeafPostCleanup::Verified`, 0.5s `abort.intent`
@@ -4691,7 +4703,8 @@ pub fn execute_in_run_leaf(
     protected_parents: &[PathBuf],
     argv: &[std::ffi::OsString],
     limits: Limits,
-    on_start: &mut (dyn FnMut(u32, Option<u64>) + Send),
+    task_admission: Option<TaskLeafAdmission<'_>>,
+    on_admit: RecordLeafAdmission<'_>,
 ) -> LeafExecResult {
     let refused_clean = |msg: String, code: u8| LeafExecResult::Refused {
         msg,
@@ -4705,15 +4718,18 @@ pub fn execute_in_run_leaf(
     };
 
     // Step 1: acquire run.lock (5s timeout -> busy 3).
-    let lock = match dir.lock_timeout(GATE_LOCK_TIMEOUT) {
-        Ok(lock) => lock,
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-            return refused_clean(
-                format!("busy: timed out waiting for run {run} lock before {role}"),
-                3,
-            );
-        }
-        Err(e) => return refused_clean(format!("run lock on {run}: {e}"), 1),
+    let (lock, task, attempt) = match task_admission {
+        Some(admission) => (admission.lock, admission.task, admission.attempt),
+        None => match dir.lock_timeout(GATE_LOCK_TIMEOUT) {
+            Ok(lock) => (lock, "", 0),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                return refused_clean(
+                    format!("busy: timed out waiting for run {run} lock before {role}"),
+                    3,
+                );
+            }
+            Err(e) => return refused_clean(format!("run lock on {run}: {e}"), 1),
+        },
     };
 
     // Step 2: check desired == live && !abort.intent && !aborted.json (only `spawn_gate` skips).
@@ -4768,6 +4784,8 @@ pub fn execute_in_run_leaf(
         Ok(s) => s,
         Err(e) => return refused_clean(format!("cannot open scope for {run}: {e}"), 1),
     };
+    let remove_leaf =
+        |leaf: &Leaf| remove_unaborted_leaf(dir, leaf, Instant::now() + CLEANUP_LOCK_TIMEOUT);
     let mut leaf = match scope.leaf(leaf_name) {
         Ok(l) => l,
         Err(e) => return refused_clean(format!("cannot create leaf {leaf_name}: {e}"), 1),
@@ -4814,7 +4832,7 @@ pub fn execute_in_run_leaf(
                     );
                 }
             };
-            if !emptied || !remove_leaf_strict(&leaf) {
+            if !emptied || !remove_leaf(&leaf) {
                 return refused_dirty(
                     format!("abandoned leaf {leaf_name} could not be emptied and removed"),
                     1,
@@ -4839,7 +4857,7 @@ pub fn execute_in_run_leaf(
         let wleaf = match leaf.try_clone() {
             Ok(l) => l,
             Err(e) => {
-                let cleaned = remove_leaf_strict(&leaf);
+                let cleaned = remove_leaf(&leaf);
                 return LeafExecResult::Refused {
                     msg: format!("cannot clone leaf handle for watcher on {leaf_name}: {e}"),
                     code: 1,
@@ -4850,7 +4868,7 @@ pub fn execute_in_run_leaf(
         let wdir = match RunDir::open(common, run) {
             Ok(d) => d,
             Err(e) => {
-                let cleaned = remove_leaf_strict(&leaf);
+                let cleaned = remove_leaf(&leaf);
                 return LeafExecResult::Refused {
                     msg: format!("cannot open run dir for watcher on {leaf_name}: {e}"),
                     code: 1,
@@ -4870,8 +4888,8 @@ pub fn execute_in_run_leaf(
         run: run.to_owned(),
         leaf: leaf_name.to_owned(),
         role: role.to_owned(),
-        task: String::new(),
-        attempt: 0,
+        task: task.to_owned(),
+        attempt,
         supervisor: my_stamp,
         boot_id: boot_id.clone(),
         created,
@@ -4879,7 +4897,7 @@ pub fn execute_in_run_leaf(
         argv0: None,
     };
     if let Err(e) = write_receipt(common, run, &preparing) {
-        let cleaned = remove_leaf_strict(&leaf);
+        let cleaned = remove_leaf(&leaf);
         return LeafExecResult::Refused {
             msg: format!("cannot write preparing receipt for {leaf_name}: {e}"),
             code: 1,
@@ -4940,8 +4958,8 @@ pub fn execute_in_run_leaf(
             run: run.to_owned(),
             leaf: leaf_name.to_owned(),
             role: role.to_owned(),
-            task: String::new(),
-            attempt: 0,
+            task: task.to_owned(),
+            attempt,
             supervisor: my_stamp,
             boot_id: boot_id.clone(),
             created,
@@ -4952,8 +4970,21 @@ pub fn execute_in_run_leaf(
             argv0: argv0_safe.clone(),
         };
         write_receipt(common, run, &admitted)?;
-        on_start(id.pid, Some(id.start_time));
-        if let Err((msg, code)) = seams::fault("verify.leaf_admitted") {
+        let guard = lock_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = guard
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing admission run lock"))?;
+        if let Err((msg, code)) = on_admit(lock, id) {
+            *refused_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((msg.clone(), code));
+            return Err(io::Error::other(msg));
+        }
+        if task.is_empty()
+            && let Err((msg, code)) = seams::fault("verify.leaf_admitted")
+        {
             *refused_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((msg.clone(), code));
@@ -5035,94 +5066,100 @@ pub fn execute_in_run_leaf(
 
     let intent_triggered_post = Arc::clone(&intent_triggered);
     let watch_err_post = Arc::clone(&watch_err_triggered);
-    let mut post_cleanup =
-        |cleanup_leaf: &Leaf, reason: PostCleanupReason| -> io::Result<LeafCleanupStatus> {
-            // Bound SIGTERM teardown strictly within 2s total across all phases (#165 M7, #163 m2).
-            let interrupt_dl = (reason == PostCleanupReason::Interrupted)
-                .then(|| Instant::now() + Duration::from_millis(800));
+    let mut post_cleanup = |cleanup_leaf: &Leaf,
+                            reason: PostCleanupReason|
+     -> io::Result<LeafCleanupStatus> {
+        let interrupt_dl = (reason == PostCleanupReason::Interrupted)
+            .then(|| Instant::now() + Duration::from_millis(800));
 
-            let has_intent = match dir.has_checked("abort.intent") {
-                Ok(true) => {
-                    intent_triggered_post.store(true, Ordering::Release);
-                    true
-                }
-                Ok(false) => false,
-                Err(_) => {
-                    // Fail closed with error code 1 (not abort code 2!) if `abort.intent` stat fails (#165 M5).
-                    watch_err_post.store(true, Ordering::Release);
-                    true
-                }
-            };
-            if has_intent {
-                let kill_dl = interrupt_dl.unwrap_or_else(|| Instant::now() + KILL_TIMEOUT);
-                let emptied = kill_leaf(cleanup_leaf, common, run, kill_dl)?;
-                let removed = if emptied {
-                    remove_leaf_strict(cleanup_leaf)
+        let has_intent = match dir.has_checked("abort.intent") {
+            Ok(true) => {
+                intent_triggered_post.store(true, Ordering::Release);
+                true
+            }
+            Ok(false) => false,
+            Err(_) => {
+                watch_err_post.store(true, Ordering::Release);
+                true
+            }
+        };
+        if has_intent {
+            let kill_dl = interrupt_dl.unwrap_or_else(|| Instant::now() + KILL_TIMEOUT);
+            let emptied = kill_leaf(cleanup_leaf, common, run, kill_dl)?;
+            return Ok(LeafCleanupStatus {
+                emptied,
+                removed: false,
+            });
+        }
+
+        let lock_wait = match interrupt_dl {
+            Some(dl) => dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(150)),
+            None => CLEANUP_LOCK_TIMEOUT,
+        };
+        let _cleanup_lock = match dir.lock_timeout(lock_wait) {
+            Ok(lock) => lock,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) =>
+            {
+                let emptied = if let Some(dl) = interrupt_dl {
+                    kill_leaf(cleanup_leaf, common, run, dl)?
                 } else {
                     false
                 };
-                if emptied && removed {
-                    let _ = remove_receipt_checked(common, run, cleanup_leaf.name());
-                    leaf_cleaned_post.store(true, Ordering::Release);
-                }
-                return Ok(LeafCleanupStatus { emptied, removed });
+                return Ok(LeafCleanupStatus {
+                    emptied,
+                    removed: false,
+                });
             }
-
-            let lock_wait = match interrupt_dl {
-                Some(dl) => dl
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(150)),
-                None => CLEANUP_LOCK_TIMEOUT,
-            };
-            let cleanup_lock = dir.lock_timeout(lock_wait).ok();
-            if cleanup_lock.is_none() {
-                if let Some(dl) = interrupt_dl {
-                    // On SIGTERM lock contention, STILL kill the leaf immediately so the gate/reviewer
-                    // ends within 2s, while leaving leaf/receipt intact (leaf_cleaned stays false, #165 M7)!
-                    let emptied = kill_leaf(cleanup_leaf, common, run, dl)?;
-                    return Ok(LeafCleanupStatus {
-                        emptied,
-                        removed: false,
-                    });
-                }
+            Err(error) => return Err(error),
+        };
+        if !seams::disabled("sup_identity") {
+            let owned_by_me = matches!(
+                read_receipt_checked(common, run, cleanup_leaf.name()),
+                Ok(Some(r)) if r.supervisor == my_stamp && r.boot_id == boot_id
+            );
+            if !owned_by_me {
                 return Ok(LeafCleanupStatus {
                     emptied: false,
                     removed: false,
                 });
             }
-            let _cleanup_lock = cleanup_lock;
-            if !seams::disabled("sup_identity") {
-                let owned_by_me = matches!(
-                    read_receipt_checked(common, run, cleanup_leaf.name()),
-                    Ok(Some(r)) if r.supervisor == my_stamp && r.boot_id == boot_id
-                );
-                if !owned_by_me {
-                    return Ok(LeafCleanupStatus {
-                        emptied: false,
-                        removed: false,
-                    });
+        }
+        let kill_dl = interrupt_dl.unwrap_or_else(|| Instant::now() + KILL_TIMEOUT);
+        let emptied = kill_leaf(cleanup_leaf, common, run, kill_dl)?;
+        let removed = if emptied {
+            let deadline = interrupt_dl.unwrap_or_else(|| Instant::now() + CLEANUP_LOCK_TIMEOUT);
+            match without_abort_intent(dir, deadline, || cleanup_leaf.remove()) {
+                Ok(Some(removed)) => removed,
+                Ok(None) => {
+                    intent_triggered_post.store(true, Ordering::Release);
+                    false
                 }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => false,
+                Err(e) => return Err(e),
             }
-            let kill_dl = interrupt_dl.unwrap_or_else(|| Instant::now() + KILL_TIMEOUT);
-            let emptied = kill_leaf(cleanup_leaf, common, run, kill_dl)?;
-            let removed = if emptied {
-                remove_leaf_strict(cleanup_leaf)
-            } else {
-                false
-            };
-            if emptied && removed {
-                let _ = remove_receipt_checked(common, run, cleanup_leaf.name());
-                leaf_cleaned_post.store(true, Ordering::Release);
-            }
-            Ok(LeafCleanupStatus { emptied, removed })
+        } else {
+            false
         };
+        if emptied && removed {
+            let _ = remove_receipt_checked(common, run, cleanup_leaf.name());
+            leaf_cleaned_post.store(true, Ordering::Release);
+        }
+        Ok(LeafCleanupStatus { emptied, removed })
+    };
 
     // `confine: false` because `verify_profile` / `reviewer_profile` already applies
     // strict allow-list Landlock confinement in `prepared.confine_in_child()`, forbidding
     // writes to `/sys/fs/cgroup`.
-    let leaf_opts = LeafAdmission::new(&leaf, StdioMode::Pipe, false, JOIN_CONFIRM_TIMEOUT)
-        .with_post_cleanup(&mut post_cleanup)
-        .with_after_admit_byte(&mut after_admit_byte);
+    let leaf_opts =
+        LeafAdmission::new(&leaf, StdioMode::Pipe, role == "task", JOIN_CONFIRM_TIMEOUT)
+            .with_post_cleanup(&mut post_cleanup)
+            .with_after_admit_byte(&mut after_admit_byte);
 
     let res = af_sandbox::execute_admitted_in_leaf(
         backend,
@@ -5160,7 +5197,7 @@ pub fn execute_in_run_leaf(
         if guard.is_some() {
             let emptied =
                 kill_leaf(&leaf, common, run, Instant::now() + KILL_TIMEOUT).unwrap_or_default();
-            if emptied && remove_leaf_strict(&leaf) {
+            if emptied && remove_leaf(&leaf) {
                 let _ = remove_receipt_checked(common, run, leaf_name);
                 leaf_cleaned.store(true, Ordering::Release);
             }
@@ -5315,7 +5352,7 @@ pub fn sweep_abandoned_verify_leaves(
             all_clear = false;
             continue;
         }
-        if remove_leaf_strict(&leaf) {
+        if remove_unaborted_leaf(dir, &leaf, Instant::now() + CLEANUP_LOCK_TIMEOUT) {
             let _ = remove_receipt_checked(common, run, &name);
         } else {
             all_clear = false;
@@ -5369,7 +5406,7 @@ pub fn sweep_abandoned_review_leaves(
             all_clear = false;
             continue;
         }
-        if remove_leaf_strict(&leaf) {
+        if remove_unaborted_leaf(dir, &leaf, Instant::now() + CLEANUP_LOCK_TIMEOUT) {
             let _ = remove_receipt_checked(common, run, &name);
         } else {
             all_clear = false;
@@ -5385,14 +5422,16 @@ mod tests {
     const SAMPLE_RUN: &str = "0194b8c0-1234-7000-8000-000000000001";
 
     #[test]
-    fn intent_publication_requires_scope_cleanup_lock() {
+    fn intent_publication_and_nonterminal_cleanup_share_commit_gate() {
         let tmp = std::env::temp_dir().join(format!(
             "af-intent-cleanup-{}-{}",
             std::process::id(),
             next_tmp_seq()
         ));
         fs::create_dir_all(scope_run_path(&tmp, SAMPLE_RUN)).unwrap();
-        let cleanup = lock_scope_cleanup(&tmp, SAMPLE_RUN, Instant::now()).unwrap();
+        let dir = RunDir::open(&tmp, SAMPLE_RUN).unwrap();
+        let run_lock = dir.lock_timeout(Duration::ZERO).unwrap();
+        let gate = dir.lock_commit_gate(Duration::ZERO).unwrap().unwrap();
         let stalled = publish_abort_intent_with_opts(
             &tmp,
             SAMPLE_RUN,
@@ -5402,32 +5441,27 @@ mod tests {
         );
         assert_eq!(stalled.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(read_abort_intent(&tmp, SAMPLE_RUN).unwrap().is_none());
-        let dir = RunDir::open(&tmp, SAMPLE_RUN).unwrap();
-        assert!(dir.lock_commit_gate(Duration::ZERO).unwrap().is_some());
+        drop(gate);
 
-        std::thread::scope(|threads| {
-            let (send, receive) = std::sync::mpsc::channel();
-            let common = &tmp;
-            threads.spawn(move || {
-                send.send(publish_abort_intent(common, SAMPLE_RUN, AbortCause::User))
-                    .unwrap();
-            });
-            assert!(matches!(
-                receive.recv_timeout(SCOPE_LOCK_WAIT * 3),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ));
-            assert!(read_abort_intent(&tmp, SAMPLE_RUN).unwrap().is_none());
-            assert!(dir.lock_commit_gate(COMMIT_GATE_TIMEOUT).unwrap().is_some());
-            drop(cleanup);
-            assert!(
-                receive
-                    .recv_timeout(Duration::from_secs(3))
-                    .unwrap()
-                    .unwrap()
-            );
-        });
+        assert_eq!(
+            without_abort_intent(&dir, Instant::now(), || {
+                #[cfg(target_os = "linux")]
+                assert!(!dir.has_checked("commit.gate.owner")?);
+                Ok(42)
+            })
+            .unwrap(),
+            Some(42)
+        );
+        assert!(publish_abort_intent(&tmp, SAMPLE_RUN, AbortCause::User).unwrap());
+        assert_eq!(
+            without_abort_intent(&dir, Instant::now(), || -> io::Result<()> {
+                panic!("cleanup ran after abort.intent publication")
+            })
+            .unwrap(),
+            None,
+        );
 
-        assert!(read_abort_intent(&tmp, SAMPLE_RUN).unwrap().is_some());
+        drop(run_lock);
         fs::remove_dir_all(tmp).unwrap();
     }
 

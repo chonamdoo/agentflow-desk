@@ -186,6 +186,11 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
             let Payload::ManagedAllocated(a) = &r.payload else {
                 continue;
             };
+            if r.task.as_deref().is_some_and(|task| {
+                crate::next::managed_unstarted_retired(records, task, a.attempt)
+            }) {
+                continue;
+            }
             let mine = |s: &&Record| s.task == r.task && s.attempt == Some(a.attempt);
             let resolved = records.iter().filter(mine).any(|s| {
                 matches!(

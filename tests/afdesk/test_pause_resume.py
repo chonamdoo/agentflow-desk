@@ -1640,7 +1640,19 @@ def test_managed_admission_refuses_if_pause_commits_after_allocation(tmp_path: P
     import test_fanout_provider_error as fanout
 
     af_bin = harness.seam_af_bin()
-    repo, body = fanout.setup(af_bin, tmp_path, "raise SystemExit(1)\n")
+    scope_root = None
+
+    def init_scope(repo):
+        nonlocal scope_root
+        scope_root = harness.scope_root(
+            home=repo.home, state_root=repo.home / ".local/state/agent-flow",
+            binary=repo.binary, cwd=repo.leader,
+        )
+
+    repo, body = fanout.setup(
+        af_bin, tmp_path, "raise SystemExit(1)\n", before_start=init_scope,
+    )
+    assert scope_root is not None
     run_id = body["run"]
     env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"}
     point = "managed.before_admission"
@@ -1649,6 +1661,7 @@ def test_managed_admission_refuses_if_pause_commits_after_allocation(tmp_path: P
         "AF_TEST_FAULT": f"{point}:hang",
         "AF_TEST_FAULT_LOG": str(fault_log),
     })
+    stale = retry = None
     try:
         _wait_stopped(branch)
         assert harness.wait_fault(fault_log, point, timeout=0).pid == branch.pid
@@ -1659,6 +1672,20 @@ def test_managed_admission_refuses_if_pause_commits_after_allocation(tmp_path: P
         claim = Path(allocated[0]["payload"]["path"]).parent / ".af-managed-task" / "launch.json"
         assert claim.parent.is_dir()
         assert not claim.exists()
+
+        stale = fanout.launch(repo, body, "t2", {
+            "AF_TEST_FAULT": f"{point}:hang",
+            "AF_TEST_FAULT_LOG": str(fault_log),
+        })
+        _wait_stopped(stale)
+        assert harness.wait_fault(fault_log, point, timeout=0, occurrence=2).pid == stale.pid
+        stale_allocation, = [
+            r for r in harness.ledger_records(repo.common, run_id)
+            if r["type"] == "managed.allocated" and r.get("task") == "t2"
+        ]
+        stale_claim = Path(stale_allocation["payload"]["path"]).parent / ".af-managed-task" / "launch.json"
+        assert stale_claim.parent.is_dir()
+        assert not stale_claim.exists(), stale_claim
 
         pause = sh.af(repo, "pause", "--run", run_id, extra_env=env)
         assert pause.returncode == 0, pause.stdout + pause.stderr
@@ -1673,9 +1700,62 @@ def test_managed_admission_refuses_if_pause_commits_after_allocation(tmp_path: P
         assert not claim.exists(), claim
         assert branch.returncode == 2, out + err
         assert err.startswith("af: run_not_live:"), err
+
+        resumed = sh.af(repo, "resume", "--run", run_id, extra_env=env)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        old_attempt = allocated[0]["attempt"]
+        resumed_records = harness.ledger_records(repo.common, run_id)
+        resumed_attempts = {
+            (r["task"], r["attempt"], r["payload"]["supersedes_attempt"])
+            for r in resumed_records[len(paused_records):]
+            if r["type"] == "attempt.reserved" and r.get("task") in {"t1", "t2"}
+            and r["payload"]["cause"] == "resume"
+        }
+        stale_attempt = stale_allocation["attempt"]
+        assert resumed_attempts == {
+            ("t1", old_attempt + 1, old_attempt),
+            ("t2", stale_attempt + 1, stale_attempt),
+        }
+
+        resumed_bytes = ledger.read_bytes()
+        stale.send_signal(signal.SIGCONT)
+        out, err = stale.communicate(timeout=10.0)
+        assert stale.returncode == 2, out + err
+        assert err.startswith("af: stale_attempt:"), err
+        assert ledger.read_bytes() == resumed_bytes, out + err
+        assert not stale_claim.exists(), stale_claim
+
+        joined = "scope.joined"
+        retry = fanout.launch(repo, body, "t1", {
+            "AF_TEST_FAULT": f"{joined}:hang",
+            "AF_TEST_FAULT_LOG": str(fault_log),
+        })
+        _wait_stopped(retry)
+        assert harness.wait_fault(fault_log, joined, timeout=0).pid == retry.pid
+        scope_dir = scope_root / f"run-{run_id}"
+        task_leaf, = scope_dir.glob("task-t1-*")
+        pid, = (task_leaf / "cgroup.procs").read_text().splitlines()
+        assert int(pid) > 0
+        assert not any(
+            r["type"] in {"managed.started", "worker.started"} and r.get("task") == "t1"
+            for r in harness.ledger_records(repo.common, run_id)
+        )
+        retry.send_signal(signal.SIGCONT)
+        out, err = retry.communicate(timeout=30.0)
+        assert retry.returncode == 2, out + err
+        assert json.loads(out.splitlines()[0])["cause"] == "crash", out + err
+        started = [r for r in harness.ledger_records(repo.common, run_id)
+                   if r["type"] == "worker.started" and r.get("task") == "t1"]
+        assert [(r["attempt"], r["payload"]["pid"]) for r in started] == [
+            (old_attempt + 1, int(pid)),
+        ]
+        assert not claim.exists(), claim
     finally:
+        _kill_proc(retry)
+        _kill_proc(stale)
         _kill_proc(branch)
         sh.af(repo, "abort", "--run", run_id, extra_env=env)
+        harness.cleanup_scope_root(scope_root)
 
 
 def test_progress_verbs_refuse_while_paused(tmp_path: Path) -> None:

@@ -3492,28 +3492,6 @@ pub(crate) fn reconcile_paused(
                 push_pending_item(pending_out, "rmdir", message);
                 return;
             }
-            let _cleanup_lock = match scope::lock_scope_cleanup(common, rid, dl) {
-                Ok(lock) => lock,
-                Err(e) => {
-                    push_pending_item(pending_out, "rmdir", e.to_string());
-                    return;
-                }
-            };
-            match dir.has_checked("abort.intent") {
-                Ok(false) => {}
-                Ok(true) => {
-                    push_pending_item(pending_out, "promote", "abort_intent_present");
-                    return;
-                }
-                Err(e) => {
-                    push_pending_item(
-                        pending_out,
-                        "intent_durability",
-                        format!("intent_check:{e}"),
-                    );
-                    return;
-                }
-            }
             if !seams::disabled("recheck_empty") {
                 match sc.populated() {
                     Ok(false) => {}
@@ -3530,9 +3508,13 @@ pub(crate) fn reconcile_paused(
             match sc.leaves() {
                 Ok(leaves) => {
                     for leaf in leaves {
-                        match leaf.remove() {
-                            Ok(true) => {}
-                            Ok(false) => {
+                        match scope::without_abort_intent(&dir, dl, || leaf.remove()) {
+                            Ok(Some(true)) => {}
+                            Ok(None) => {
+                                push_pending_item(pending_out, "promote", "abort_intent_present");
+                                return;
+                            }
+                            Ok(Some(false)) => {
                                 leaves_clean = false;
                                 push_pending_item(pending_out, "leaf", "leaf_busy_or_populated");
                             }
@@ -3550,8 +3532,12 @@ pub(crate) fn reconcile_paused(
             }
             if leaves_clean || seams::disabled("recheck_empty") {
                 match sc.frozen() {
-                    Ok(true) => match sc.thaw() {
-                        Ok(()) => push_done_once(done_out, "thaw"),
+                    Ok(true) => match scope::without_abort_intent(&dir, dl, || sc.thaw()) {
+                        Ok(Some(())) => push_done_once(done_out, "thaw"),
+                        Ok(None) => {
+                            push_pending_item(pending_out, "promote", "abort_intent_present");
+                            return;
+                        }
                         Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
                     },
                     Ok(false) => {}
@@ -4631,71 +4617,31 @@ fn reconcile_live(
                 push_pending_item(pending_out, "rmdir", format!("populated_read:{e}"));
             }
             match sc.frozen() {
-                Ok(true) => {
-                    let cleanup_lock = match scope::lock_scope_cleanup(common, rid, dl) {
-                        Ok(lock) => lock,
-                        Err(e) => {
-                            push_pending_item(pending_out, "thaw", e.to_string());
-                            return "live";
+                Ok(true) => match scope::without_abort_intent(&dir, dl, || sc.thaw()) {
+                    Ok(Some(())) => push_done_once(done_out, "thaw"),
+                    Ok(None) => {
+                        drop(lock);
+                        if Instant::now() < dl {
+                            reconcile_aborted(
+                                leader,
+                                common,
+                                rid,
+                                dl,
+                                from_guard,
+                                done_out,
+                                pending_out,
+                            );
+                        } else {
+                            push_pending_item(
+                                pending_out,
+                                "promote",
+                                "desired_changed_before_thaw",
+                            );
                         }
-                    };
-                    if !relock_disabled {
-                        let aborted_now = match dir.has_checked("aborted.json") {
-                            Ok(v) => v,
-                            Err(e) => {
-                                drop(cleanup_lock);
-                                drop(lock);
-                                push_pending_item(
-                                    pending_out,
-                                    "ledger_unreadable",
-                                    format!("aborted_check:{e}"),
-                                );
-                                return "unknown";
-                            }
-                        };
-                        let intent_now = match dir.has_checked("abort.intent") {
-                            Ok(v) => v,
-                            Err(e) => {
-                                drop(cleanup_lock);
-                                drop(lock);
-                                push_pending_item(
-                                    pending_out,
-                                    "intent_durability",
-                                    format!("intent_check:{e}"),
-                                );
-                                return "unknown";
-                            }
-                        };
-                        if aborted_now || intent_now {
-                            drop(cleanup_lock);
-                            drop(lock);
-                            if Instant::now() < dl {
-                                reconcile_aborted(
-                                    leader,
-                                    common,
-                                    rid,
-                                    dl,
-                                    from_guard,
-                                    done_out,
-                                    pending_out,
-                                );
-                            } else {
-                                push_pending_item(
-                                    pending_out,
-                                    "promote",
-                                    "desired_changed_before_thaw",
-                                );
-                            }
-                            return "aborted";
-                        }
+                        return "aborted";
                     }
-                    if let Err(e) = sc.thaw() {
-                        push_pending_item(pending_out, "thaw", format!("thaw_failed:{e}"));
-                    } else {
-                        push_done_once(done_out, "thaw");
-                    }
-                    drop(cleanup_lock);
-                }
+                    Err(e) => push_pending_item(pending_out, "thaw", format!("thaw_failed:{e}")),
+                },
                 Ok(false) => {}
                 Err(e) => {
                     push_pending_item(pending_out, "thaw", format!("frozen_read:{e}"));
@@ -4762,8 +4708,29 @@ fn reconcile_live(
                         }
                         let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
                         if scope::kill_leaf(&leaf, common, rid, wait_dl).unwrap_or(false) {
-                            match leaf.remove() {
-                                Ok(true) => {
+                            match scope::without_abort_intent(&dir, dl, || leaf.remove()) {
+                                Ok(None) => {
+                                    drop(lock);
+                                    if Instant::now() < dl {
+                                        reconcile_aborted(
+                                            leader,
+                                            common,
+                                            rid,
+                                            dl,
+                                            from_guard,
+                                            done_out,
+                                            pending_out,
+                                        );
+                                    } else {
+                                        push_pending_item(
+                                            pending_out,
+                                            "promote",
+                                            "abort_intent_present",
+                                        );
+                                    }
+                                    return "aborted";
+                                }
+                                Ok(Some(true)) => {
                                     push_done_once(done_out, format!("leaf:{lname}"));
                                     if let Err(e) =
                                         scope::remove_receipt_checked(common, rid, &lname)
@@ -4774,7 +4741,7 @@ fn reconcile_live(
                                         dead_aux_removed = true;
                                     }
                                 }
-                                Ok(false) => {
+                                Ok(Some(false)) => {
                                     if is_aux {
                                         any_live_aux = true;
                                     }

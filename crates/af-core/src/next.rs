@@ -1659,8 +1659,11 @@ impl State {
         // one is no reason to wait, and the ledger only grows.
         if self.records.iter().any(|r| {
             matches!(&r.payload, Payload::ManagedAllocated(a)
-                if a.invocation != inv.id
-                    && (!fans_out || !self.stopped_quiescent(r.task.as_deref(), a.attempt)))
+            if a.invocation != inv.id
+                && (!fans_out || !(self.stopped_quiescent(r.task.as_deref(), a.attempt)
+                    || r.task.as_deref().is_some_and(|task| {
+                        managed_unstarted_retired(&self.records, task, a.attempt)
+                    }))))
         }) {
             return Step::Block(Blocked::UnknownUnresolved);
         }
@@ -2594,6 +2597,25 @@ pub struct IntegrateJob {
     pub next: Option<(String, u64, String, String)>,
 }
 
+pub fn managed_unstarted_retired(records: &[Record], task: &str, attempt: u64) -> bool {
+    let mine = || {
+        records
+            .iter()
+            .filter(|r| r.task.as_deref() == Some(task) && r.attempt == Some(attempt))
+    };
+    records.iter().any(|r| {
+        matches!(&r.payload, Payload::AttemptReserved(a)
+            if a.task == task && a.cause == AttemptCause::Resume
+                && a.supersedes_attempt == Some(attempt))
+    }) && mine().any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+        && !mine().any(|r| {
+            matches!(
+                r.payload,
+                Payload::ManagedStarted(_) | Payload::WorkerStarted(_) | Payload::ManagedStopped(_)
+            )
+        })
+}
+
 /// A generation a SPEC revision replaced and the controller cancelled
 /// (proposal parallel-fanout §10.3 decision 2): its task has a new instance
 /// since ([`State::generation_kept`] is `Some(false)`) and its cancel is
@@ -2665,7 +2687,9 @@ impl State {
         {
             match &r.payload {
                 Payload::ManagedAllocated(a) => {
-                    launched.insert(a.attempt);
+                    if !managed_unstarted_retired(&self.records, task, a.attempt) {
+                        launched.insert(a.attempt);
+                    }
                 }
                 Payload::ManagedStopped(s) if s.quiescent => {
                     stopped.insert(s.attempt);

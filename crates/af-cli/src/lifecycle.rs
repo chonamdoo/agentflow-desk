@@ -1449,7 +1449,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     {
         observe_for_managed(&run)?;
         crate::seams::fault("continue.before_collect")?;
-        collected.extend(crate::managed::collect_for_continue(&run)?);
+        crate::managed::collect_for_continue(&run, collected)?;
         read = read_records(&dir)?;
     }
     if read.error.is_some() {
@@ -2433,16 +2433,18 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         body["render"] = render;
     }
     let mut out = line(&body);
-    if let Some(hint) = rework_hint(&records, &appended, ws.as_ref().map(|w| w.0.as_str())) {
-        eprintln!("{hint}");
-    }
-    for hint in decision_hints(
-        &records,
-        &decision,
-        &observed,
-        ws.as_ref().map(|w| w.0.as_str()),
-    ) {
-        eprintln!("{hint}");
+    if !opts.observe_only {
+        if let Some(hint) = rework_hint(&records, &appended, ws.as_ref().map(|w| w.0.as_str())) {
+            eprintln!("{hint}");
+        }
+        for hint in decision_hints(
+            &records,
+            &decision,
+            &observed,
+            ws.as_ref().map(|w| w.0.as_str()),
+        ) {
+            eprintln!("{hint}");
+        }
     }
     if let Some((name, _, _, _)) = &ws {
         let token = (principal == Principal::Human)
@@ -2451,7 +2453,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         let mut status = project::status_json(&run, name, &records, &decision, token.as_deref());
         mark_verify_running(&w.common, &mut status, &records, &run, &decision);
         out.push_str(&project::v1_lines(&status));
-        if binding == "unbound" {
+        if !opts.observe_only && binding == "unbound" {
             // §33.8 (2): a session left unbound (no hook, or a wrapped call)
             // is told here too — this needs no hook to reach it. stderr keeps
             // the v1 stdout line set closed (#291).
@@ -2466,11 +2468,12 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
             Payload::EvidenceTree(t) => Some(!t.clean),
             _ => None,
         });
-        if dirty == Some(true) && crate::managed::enabled(&records) {
+        if !opts.observe_only && dirty == Some(true) && crate::managed::enabled(&records) {
             eprintln!(
                 "tree_hint: dirty — commit the integration changes, then run af continue again"
             );
-        } else if dirty == Some(true)
+        } else if !opts.observe_only
+            && dirty == Some(true)
             && let (Some(ctl), Some((_, path, _, _))) = (ctl.as_ref(), ws.as_ref())
             && let Some(hint) = crate::verify::tree_hint(ctl, path)
         {
@@ -5175,24 +5178,13 @@ pub fn perform_pause_procedure(
     }
     scope::check_intent_under_lock(&dir, common, run, &lock)?;
     let thaw_unrecorded = |sc: &af_sandbox::cgroup::Scope| -> Result<(), (String, u8)> {
-        let rollback = || -> io::Result<bool> {
-            let _cleanup =
-                scope::lock_scope_cleanup(common, run, Instant::now() + Duration::from_secs(3))?;
-            if dir.has_checked("abort.intent")?
-                || dir.has_checked("aborted.json")?
-                || dir.has_checked("corrupt.aborted")?
-            {
-                return Ok(false);
-            }
-            sc.thaw()?;
-            Ok(true)
-        };
-        if rollback().map_err(|e| {
+        let rolled_back = scope::without_abort_intent(&dir, dl, || sc.thaw()).map_err(|e| {
             (
                 format!("cannot roll back pause freeze for run {run}: {e}"),
                 1,
             )
-        })? {
+        })?;
+        if rolled_back.is_some() {
             return Ok(());
         }
         let _ = scope::check_intent_under_lock(&dir, common, run, &lock);
@@ -5635,9 +5627,33 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     );
     reserved_rec.insert("run".into(), json!(run));
 
+    let mut resume_records = vec![resumed_rec];
+    for (branch, previous) in
+        crate::managed::unstarted_fanout_allocations(&read_for_attempt.ledger.records)
+    {
+        let attempt = previous
+            .checked_add(1)
+            .ok_or_else(|| (format!("attempt number overflow for task {branch}"), 1))?;
+        let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
+        let mut record = start::record(
+            "attempt.reserved",
+            json!({
+                "task": branch, "attempt": attempt, "nonce": nonce, "cause": "resume",
+                "supersedes_attempt": previous, "principal": principal.kind(),
+                "recorded_by": principal::recorded_by_agent(),
+            }),
+            start::controller_actor(),
+            Some(branch),
+            Some(attempt),
+        );
+        record.insert("run".into(), json!(run));
+        resume_records.push(record);
+    }
+    resume_records.push(reserved_rec);
+
     let tail_hash = read_for_attempt.ledger.tail_hash().to_owned();
     crate::seams::fault("resume.before_append")?;
-    match dir.append_batch_locked(&final_lock, vec![resumed_rec, reserved_rec], &tail_hash) {
+    match dir.append_batch_locked(&final_lock, resume_records, &tail_hash) {
         Ok(_) => {}
         Err(AppendError::AbortedIntent) => {
             let _ = scope::check_intent_under_lock(&dir, &w.common, &run, &final_lock);

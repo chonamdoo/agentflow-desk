@@ -1146,9 +1146,9 @@ pub type PostCleanupHook<'a> = &'a mut (
 /// How a Grade A supervisor tears down its leaf AFTER admission commits
 /// (admission byte `1` sent).
 ///
-/// Pre-admission errors/refusals always kill and remove the leaf directly
-/// because the caller still holds the admission gate lock (CONTRACTS.md §5.1
-/// steps 5–6). Post-admission teardown occurs after the gate lock is released,
+/// Pre-admission errors/refusals kill the leaf directly. A verified caller
+/// removes the empty leaf while it still holds the run lock. Post-admission
+/// teardown occurs after the gate lock is released,
 /// so `af scope exec` (K3) passes [`LeafPostCleanup::Verified`] to enforce
 /// CONTRACTS.md §4.5 run-lock + receipt ownership verification.
 pub enum LeafPostCleanup<'a> {
@@ -1254,8 +1254,8 @@ impl<'a> LeafAdmission<'a> {
 /// - Supervisor sets `PR_SET_PDEATHSIG(SIGTERM)` on itself (restoring prior
 ///   setting and draining any blocked pending `SIGTERM` on exit) and polls
 ///   `getppid()` for parent death.
-/// - Pre-admission failures kill & remove the leaf directly; post-admission
-///   teardown runs strictly via `opts.post_cleanup` (`Direct` or §4.5
+/// - Pre-admission failures kill the leaf directly. Verified callers remove it
+///   under their run lock. Post-admission teardown runs via `opts.post_cleanup` (`Direct` or §4.5
 ///   `Verified` hook; never signaling process groups or calling
 ///   `kill_remaining_children`).
 pub fn run_admitted_in_leaf(
@@ -1275,7 +1275,6 @@ pub fn run_admitted_in_leaf(
 /// `confine_extra` runs in the forked child between `fork()` and `exec()`
 /// (`CommandExt::pre_exec`). It MUST be async-signal-safe: it must not acquire
 /// locks, allocate on the heap, or call non-async-signal-safe libc/Rust APIs.
-#[cfg(target_os = "linux")]
 pub unsafe fn run_admitted_in_leaf_confined<F>(
     command: Command,
     limits: Limits,
@@ -1286,18 +1285,42 @@ pub unsafe fn run_admitted_in_leaf_confined<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_leaf_inner(command, limits, opts, confine_extra, admit)
+    // SAFETY: forwarding the caller's pre-exec safety contract.
+    unsafe {
+        run_admitted_in_leaf_with_confinement(command, limits, opts, confine_extra, false, admit)
+    }
 }
 
-/// # Safety
-/// Same `pre_exec` async-signal-safety requirements as the Linux implementation.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn run_admitted_in_leaf_with_confinement<F>(
+    command: Command,
+    limits: Limits,
+    opts: LeafAdmission<'_>,
+    confine_extra: F,
+    confine_before_admission: bool,
+    admit: Admission<'_>,
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_leaf_inner(
+        command,
+        limits,
+        opts,
+        confine_extra,
+        confine_before_admission,
+        admit,
+    )
+}
+
 #[cfg(not(target_os = "linux"))]
-pub unsafe fn run_admitted_in_leaf_confined<F>(
+pub(crate) unsafe fn run_admitted_in_leaf_with_confinement<F>(
     _command: Command,
     _limits: Limits,
     _opts: LeafAdmission<'_>,
     _confine_extra: F,
-    _admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
+    _confine_before_admission: bool,
+    _admit: Admission<'_>,
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
@@ -1515,16 +1538,11 @@ fn sweep_proc_self_fd() -> io::Result<()> {
     result
 }
 
-// Only async-signal-safe syscalls run on the child side of this handshake.
-fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
-    // SAFETY: these descriptors were allocated before spawn. The parent's
-    // endpoint must not survive in the child: parent death must yield EOF.
-    unsafe { libc::close(parent_fd) };
-    let pid = std::process::id().to_ne_bytes();
+fn send_child_bytes(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
     let mut written = 0;
-    while written < pid.len() {
+    while written < bytes.len() {
         // SAFETY: the remaining initialized bytes are valid for this write.
-        let n = unsafe { libc::write(fd, pid[written..].as_ptr().cast(), pid.len() - written) };
+        let n = unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
         if n < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -1535,8 +1553,16 @@ fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
         if n == 0 {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
-        written += usize::try_from(n).unwrap_or(0);
+        written += n as usize;
     }
+    Ok(())
+}
+
+// Only async-signal-safe syscalls run on the child side of this handshake.
+fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
+    // SAFETY: descriptors were allocated before spawn; EOF must detect parent death.
+    unsafe { libc::close(parent_fd) };
+    send_child_bytes(fd, &std::process::id().to_ne_bytes())?;
     let mut release = 0_u8;
     loop {
         // SAFETY: release is a writable byte; the descriptor remains open.
@@ -1917,18 +1943,14 @@ fn channel_peer_closed(fd: RawFd) -> bool {
     rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0
 }
 
-/// Read the exact 4-byte little-endian `getpid()` written by our direct child
-/// right BEFORE `leaf.join_self()` (so it arrives even when the target leaf is
-/// already frozen). Bounded strictly by `deadline`, `spawn_done`, parent death,
-/// and interrupts.
 #[cfg(target_os = "linux")]
-fn read_exact_child_pid(
+fn read_admission_bytes<const N: usize>(
     channel_fd: RawFd,
     initial_ppid: libc::pid_t,
     spawn_done: &AtomicBool,
     deadline: Instant,
-) -> io::Result<u32> {
-    let mut buf = [0u8; 4];
+) -> io::Result<[u8; N]> {
+    let mut buf = [0u8; N];
     let mut off = 0usize;
     while off < buf.len() {
         if interrupted() || current_ppid() != initial_ppid {
@@ -1938,7 +1960,7 @@ fn read_exact_child_pid(
         if now >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "timed out waiting for child pid on admission channel",
+                "timed out waiting for child on admission channel",
             ));
         }
         let rem_ms = deadline
@@ -1962,7 +1984,7 @@ fn read_exact_child_pid(
             if spawn_done.load(Ordering::Acquire) {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
-                    "child exited before reporting pid on admission channel",
+                    "child exited during admission handshake",
                 ));
             }
             continue;
@@ -1978,7 +2000,7 @@ fn read_exact_child_pid(
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
-                    "admission channel closed before 4-byte child pid completed",
+                    "admission channel closed during child handshake",
                 ));
             }
             if errno() == libc::EINTR {
@@ -1989,11 +2011,26 @@ fn read_exact_child_pid(
         if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "child exited before reporting pid on admission channel",
+                "child exited during admission handshake",
             ));
         }
     }
-    let raw = libc::pid_t::from_le_bytes(buf);
+    Ok(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn read_exact_child_pid(
+    channel_fd: RawFd,
+    initial_ppid: libc::pid_t,
+    spawn_done: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<u32> {
+    let raw = libc::pid_t::from_le_bytes(read_admission_bytes(
+        channel_fd,
+        initial_ppid,
+        spawn_done,
+        deadline,
+    )?);
     u32::try_from(raw)
         .ok()
         .filter(|&p| p > 0)
@@ -2149,6 +2186,7 @@ impl Drop for SpawnDoneGuard<'_> {
 struct PreAdmitLeafGuard<'a> {
     leaf: &'a crate::cgroup::Leaf,
     admitted: &'a AtomicBool,
+    remove_unadmitted: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -2156,7 +2194,9 @@ impl Drop for PreAdmitLeafGuard<'_> {
     fn drop(&mut self) {
         if !self.admitted.load(Ordering::Acquire) {
             let _ = self.leaf.kill(Instant::now() + KILL_REAP_LIMIT);
-            let _ = self.leaf.remove();
+            if self.remove_unadmitted {
+                let _ = self.leaf.remove();
+            }
         }
     }
 }
@@ -2539,6 +2579,7 @@ struct LeafSpawnParams<'a> {
     leaf: &'a crate::cgroup::Leaf,
     initial_ppid: libc::pid_t,
     inherit_stdio: bool,
+    confine_before_admission: bool,
     join_deadline: Instant,
     overall_deadline: Instant,
     boot_epoch: crate::epoch::BootEpoch,
@@ -2592,6 +2633,13 @@ fn spawn_admitted_in_leaf(
                     let exact_pid =
                         read_exact_child_pid(chan_fd, initial_ppid, spawn_done_ref, join_deadline)?;
                     observed_pid_ref.store(exact_pid, Ordering::Release);
+                    if params.confine_before_admission
+                        && read_admission_bytes::<1>(
+                            chan_fd, initial_ppid, spawn_done_ref, join_deadline,
+                        )? != [1]
+                    {
+                        return Err(io::Error::from_raw_os_error(libc::EPROTO));
+                    }
                     // 2. Observe that exact PID in kernel `leaf.members()`.
                     let identity = wait_exact_pid_in_leaf(
                         &params,
@@ -2747,7 +2795,6 @@ fn spawn_admitted_in_leaf(
                     if let Ok(mut child) = spawned {
                         let _ = reap_child_bounded(&mut child, Duration::from_secs(2));
                     }
-                    let _ = leaf.remove();
                 } else if let Ok(mut child) = spawned {
                     let _ = reap_child_bounded(&mut child, Duration::from_secs(2));
                 }
@@ -2776,7 +2823,6 @@ fn spawn_admitted_in_leaf(
                         let _ = post_cleanup.run_once(PostCleanupReason::SetupError, None, &mut st);
                     } else {
                         let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
-                        let _ = leaf.remove();
                     }
                     Err(SpawnFailure::Spawn(err))
                 }
@@ -2785,10 +2831,8 @@ fn spawn_admitted_in_leaf(
                 let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
                 if let Ok(mut child) = spawned {
                     let _ = reap_child_bounded(&mut child, Duration::from_secs(2));
-                    let _ = leaf.remove();
                     return Err(SpawnFailure::Admission(error));
                 }
-                let _ = leaf.remove();
                 if callback_ran && !callback_ok {
                     return Err(SpawnFailure::Admission(error));
                 }
@@ -2830,6 +2874,7 @@ fn run_leaf_inner<F>(
     limits: Limits,
     opts: LeafAdmission<'_>,
     mut confine_extra: F,
+    confine_before_admission: bool,
     admit: Admission<'_>,
 ) -> io::Result<Outcome>
 where
@@ -2862,6 +2907,7 @@ where
     let _pre_admit_guard = PreAdmitLeafGuard {
         leaf: opts.leaf,
         admitted: &admitted_flag,
+        remove_unadmitted: matches!(opts.post_cleanup, LeafPostCleanup::Direct),
     };
 
     if observed_ppid != initial_ppid {
@@ -2955,28 +3001,19 @@ where
             if check_stdio_cgroup2 {
                 check_no_cgroup2_stdio()?;
             }
-            let pid_bytes = libc::getpid().to_le_bytes();
-            let mut off = 0usize;
-            while off < pid_bytes.len() {
-                let n = libc::write(
-                    child_gate.as_raw_fd(),
-                    pid_bytes[off..].as_ptr().cast(),
-                    pid_bytes.len() - off,
-                );
-                if n > 0 {
-                    off += n as usize;
-                } else if n < 0 && errno() == libc::EINTR {
-                    continue;
-                } else {
-                    return Err(io::Error::last_os_error());
-                }
-            }
+            send_child_bytes(child_gate.as_raw_fd(), &libc::getpid().to_le_bytes())?;
             leaf_for_child.join_self()?;
             if let Some(block) = &cgroup_block {
                 block.apply_in_child()?;
             }
+            if confine_before_admission {
+                confine_extra()?;
+                send_child_bytes(child_gate.as_raw_fd(), &[1])?;
+            }
             child_wait_admit(child_gate.as_raw_fd(), parent_fd)?;
-            confine_extra()?;
+            if !confine_before_admission {
+                confine_extra()?;
+            }
             sweep.inherit_only_standard_streams()?;
             if let Some(exec_fd) = verified_exec_fd {
                 let flags = libc::fcntl(exec_fd, libc::F_GETFD);
@@ -3009,6 +3046,7 @@ where
             leaf: opts.leaf,
             initial_ppid,
             inherit_stdio: opts.stdio == StdioMode::Inherit,
+            confine_before_admission,
             join_deadline,
             overall_deadline,
             boot_epoch,
@@ -3189,10 +3227,10 @@ where
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
+            confine()?;
             if let Some(gate) = &child_gate {
                 child_admission(gate.as_raw_fd(), parent_fd.expect("admission endpoint"))?;
             }
-            confine()?;
             sweep.inherit_only_standard_streams()
         })
     };

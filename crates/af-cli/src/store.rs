@@ -98,11 +98,14 @@ pub struct CommitGateLock {
     dir: OwnedFd,
     dev: i128,
     ino: i128,
+    record_owner: bool,
 }
 
 impl Drop for CommitGateLock {
     fn drop(&mut self) {
-        let _ = unlinkat(&self.dir, COMMIT_GATE_OWNER, AtFlags::empty());
+        if self.record_owner {
+            let _ = unlinkat(&self.dir, COMMIT_GATE_OWNER, AtFlags::empty());
+        }
     }
 }
 
@@ -138,6 +141,16 @@ pub fn lock_commit_gate_in_with_budget(
     timeout: Duration,
     budget_deadline: Option<Instant>,
     allow_evict: bool,
+) -> io::Result<Option<CommitGateLock>> {
+    lock_commit_gate_inner(dir_fd, timeout, budget_deadline, allow_evict, true)
+}
+
+fn lock_commit_gate_inner(
+    dir_fd: &OwnedFd,
+    timeout: Duration,
+    budget_deadline: Option<Instant>,
+    allow_evict: bool,
+    record_owner: bool,
 ) -> io::Result<Option<CommitGateLock>> {
     if crate::seams::disabled("commit_gate") {
         return Ok(None);
@@ -176,13 +189,16 @@ pub fn lock_commit_gate_in_with_budget(
             ));
         }
         let dir_clone = dir_fd.try_clone()?;
-        let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
-        crate::control::write_owner_in_dir_best_effort(&dir_clone, COMMIT_GATE_OWNER, &verb);
+        if record_owner {
+            let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
+            crate::control::write_owner_in_dir_best_effort(&dir_clone, COMMIT_GATE_OWNER, &verb);
+        }
         Ok(CommitGateLock {
             _file: file,
             dir: dir_clone,
             dev: i128::from(held.st_dev),
             ino: i128::from(held.st_ino),
+            record_owner,
         })
     };
     let timeout_or_final_try = || -> io::Result<Option<CommitGateLock>> {
@@ -296,6 +312,13 @@ impl RunDir {
     /// Acquire `<run_dir>/commit.gate` flock (CONTRACTS.md §2.3, non-evicting).
     pub fn lock_commit_gate(&self, timeout: Duration) -> io::Result<Option<CommitGateLock>> {
         lock_commit_gate_in(&self.dir, timeout)
+    }
+
+    pub(crate) fn lock_cleanup_gate(
+        &self,
+        timeout: Duration,
+    ) -> io::Result<Option<CommitGateLock>> {
+        lock_commit_gate_inner(&self.dir, timeout, None, false, !cfg!(target_os = "linux"))
     }
 
     /// Open `<common>/agent-flow/runs/<run>/`. `NotFound` means no such run.

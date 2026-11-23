@@ -1253,7 +1253,8 @@ impl Sandbox<'_> {
                     &self.protect,
                     argv,
                     limits,
-                    &mut |_, _| {},
+                    None,
+                    &mut |_, _| Ok(()),
                 ) {
                     crate::scope::LeafExecResult::Ran {
                         outcome,

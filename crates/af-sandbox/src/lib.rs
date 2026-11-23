@@ -350,11 +350,12 @@ pub fn execute_admitted_in_leaf(
     // SAFETY: `Prepared::confine_in_child` is pre-built before `fork` and only
     // invokes async-signal-safe syscalls with zero heap allocation on success.
     unsafe {
-        supervise::run_admitted_in_leaf_confined(
+        supervise::run_admitted_in_leaf_with_confinement(
             command,
             limits,
             leaf_opts,
             move || prepared.confine_in_child(),
+            profile.kind == ProfileKind::ManagedWorker,
             admit,
         )
     }
