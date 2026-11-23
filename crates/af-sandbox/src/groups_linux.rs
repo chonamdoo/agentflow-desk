@@ -539,10 +539,8 @@ pub fn retire_group_keeper_if(
     let Some(keeper) = verified_group_keeper(group)? else {
         return Ok(false);
     };
-    // 스캔 도중 멤버가 fork하고 종료해도 새 멤버를 놓치지 않도록 재검증한다.
-    loop {
+    for pass in 0..2 {
         check_deadline(deadline)?;
-        let before = fork_count()?;
         if list_proc_stats(deadline)?.iter().any(|stat| {
             stat.pgrp == group.pgid
                 && live(stat)
@@ -559,8 +557,8 @@ pub fn retire_group_keeper_if(
                 return Ok(false);
             }
         }
-        if before == fork_count()? {
-            break;
+        if pass == 0 {
+            std::thread::yield_now();
         }
     }
     check_deadline(deadline)?;
@@ -576,14 +574,6 @@ pub fn retire_group_keeper_if(
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     Ok(true)
-}
-
-fn fork_count() -> io::Result<u64> {
-    fs::read_to_string("/proc/stat")?
-        .lines()
-        .find_map(|line| line.strip_prefix("processes "))
-        .and_then(|count| count.parse().ok())
-        .ok_or_else(|| io::Error::other("cannot read kernel fork count"))
 }
 
 pub struct PinnedProcess(OwnedFd);

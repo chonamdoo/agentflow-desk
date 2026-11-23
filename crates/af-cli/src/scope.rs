@@ -1996,7 +1996,14 @@ pub(crate) fn grade_c_group_state(
 }
 
 pub(crate) fn freeze_grade_c_run(common: &Path, run: &str, deadline: Instant) -> io::Result<()> {
-    grade_c_group_state(common, run, Some(rustix::process::Signal::STOP), deadline).map(|_| ())
+    let confirm_dl = deadline.min(Instant::now() + Duration::from_millis(200));
+    loop {
+        match grade_c_group_state(common, run, Some(rustix::process::Signal::STOP), deadline)? {
+            (false, _) | (true, true) => return Ok(()),
+            (true, false) if Instant::now() >= confirm_dl => return Ok(()),
+            (true, false) => sleep_until(confirm_dl, Duration::from_millis(10)),
+        }
+    }
 }
 
 pub(crate) fn is_grade_c_run_frozen(common: &Path, run: &str, deadline: Instant) -> bool {
@@ -2013,6 +2020,7 @@ pub(crate) fn thaw_grade_c_run(common: &Path, run: &str, deadline: Instant) -> i
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GradeCKillMode<'a> {
     Graceful,
+    PreRecordGraceful,
     Sweep { worktree: Option<&'a Path> },
     Interrupted { worktree: Option<&'a Path> },
 }
@@ -2051,7 +2059,7 @@ fn kill_grade_c_leaves(
     }
     let resolved_worktree;
     let worktree = match mode {
-        GradeCKillMode::Graceful => {
+        GradeCKillMode::Graceful | GradeCKillMode::PreRecordGraceful => {
             resolved_worktree = find_run_worktree_path(common, run);
             resolved_worktree.as_deref()
         }
@@ -2059,12 +2067,19 @@ fn kill_grade_c_leaves(
     };
     let roots = grade_c_search_roots(common, run, worktree);
     let targets = loop {
-        let targets = grade_c_targets(&receipts, &roots, deadline)?;
+        let targets = match grade_c_targets(&receipts, &roots, deadline) {
+            Ok(targets) => targets,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(false),
+            Err(e) => return Err(e),
+        };
         if !targets.members.is_empty() {
             break targets;
         }
-        if targets.retire_keepers(deadline)? {
-            return Ok(true);
+        match targets.retire_keepers(deadline) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(false),
+            Err(e) => return Err(e),
         }
         sleep_until(deadline, Duration::from_millis(25));
     };
@@ -2078,6 +2093,9 @@ fn kill_grade_c_leaves(
     for process in tracked.values() {
         check_deadline(deadline)?;
         process.signal(Signal::TERM, deadline);
+        if matches!(mode, GradeCKillMode::PreRecordGraceful) {
+            process.signal(Signal::CONT, deadline);
+        }
     }
     let now = Instant::now();
     let term_deadline = if matches!(mode, GradeCKillMode::Interrupted { .. }) {
@@ -2125,11 +2143,13 @@ fn kill_grade_c_leaves(
         match grade_c_targets(&receipts, &roots, deadline) {
             Ok(current) => {
                 pin_grade_c_targets(&current, &mut tracked, deadline)?;
-                if current.members.is_empty()
-                    && tracked.is_empty()
-                    && current.retire_keepers(deadline)?
-                {
-                    return Ok(true);
+                if current.members.is_empty() && tracked.is_empty() {
+                    match current.retire_keepers(deadline) {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {}
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(false),
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(false),
@@ -2195,7 +2215,7 @@ pub(crate) fn kill_grade_c_run_for_abort(
         eprintln!("af: cannot freeze run scope before kill: {error}");
     }
     seams::fault("abort.frozen")?;
-    if let Err(error) = kill_grade_c_run(common, run, deadline, GradeCKillMode::Graceful) {
+    if let Err(error) = kill_grade_c_run(common, run, deadline, GradeCKillMode::PreRecordGraceful) {
         eprintln!("af: cannot kill run scope before reconciliation: {error}");
     }
     Ok(())
@@ -4157,12 +4177,18 @@ fn execute_gated(
                             need_wait_for_old_sup = true;
                         } else {
                             for group in targets.keepers {
-                                let retired = retire_group_keeper_if(group, deadline, || {
+                                let retired = match retire_group_keeper_if(group, deadline, || {
                                     Ok(members_absent(&scan()?))
-                                })
-                                .map_err(|e| {
-                                    (format!("scope exec: retire old worker keeper: {e}"), 1)
-                                })?;
+                                }) {
+                                    Ok(retired) => retired,
+                                    Err(e) if e.kind() == io::ErrorKind::TimedOut => false,
+                                    Err(e) => {
+                                        return Err((
+                                            format!("scope exec: retire old worker keeper: {e}"),
+                                            1,
+                                        ));
+                                    }
+                                };
                                 if !retired {
                                     drop(lock);
                                     return refuse(

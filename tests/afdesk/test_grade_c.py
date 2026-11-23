@@ -1734,3 +1734,132 @@ def test_gate_unavailable_is_not_accepted(tmp_path: Path):
                         pass
             sc.cleanup_proc(ab_proc)
             sc.cleanup_proc(cont_d)
+
+
+def test_grade_c_abort_catches_sigterm_after_freeze(tmp_path: Path):
+    with sc.open_cell(tmp_path / "sigterm_after_freeze", grade="C") as cell:
+        run = cell.start_run(origin="card:k17-sigterm")
+        assert run.run_id is not None and run.ws_path is not None
+
+        rep_path = cell.root_dir / "worker.json"
+        marker_path = cell.root_dir / "term.marker"
+        w_script = (
+            "import json, os, pathlib, signal, time\n"
+            "def on_term(_sig, _frame):\n"
+            f"    tmp = pathlib.Path({str(marker_path)!r} + '.tmp')\n"
+            "    tmp.write_text('sigterm_handled', encoding='utf-8')\n"
+            f"    os.replace(tmp, {str(marker_path)!r})\n"
+            "    os._exit(0)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            f"tmp = pathlib.Path({str(rep_path)!r} + '.tmp')\n"
+            "tmp.write_text(json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp()}), encoding='utf-8')\n"
+            f"os.replace(tmp, {str(rep_path)!r})\n"
+            "while True:\n"
+            "    time.sleep(0.2)\n"
+        )
+        sup = cell.popen_af(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run.run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                "-c",
+                w_script,
+            ],
+            cwd=run.ws_path,
+            env={"AF_RUN": run.run_id},
+        )
+        try:
+            rep = sc.wait_report(rep_path, timeout_s=30.0)
+            _wait_worker_leaf_live(cell, run.run_id)
+            t0 = time.monotonic()
+            ab = cell.abort(column="run", run_id=run.run_id)
+            elapsed = time.monotonic() - t0
+            assert ab.returncode == 0, ab.stdout + ab.stderr
+            assert elapsed < 2.0, f"abort took {elapsed:.3f}s; SIGTERM did not wake frozen worker"
+            assert marker_path.read_text(encoding="utf-8") == "sigterm_handled"
+            sc.wait_p1_to_p3(cell, run.run_id, [rep["pid"], sup.pid], run.ws_path)
+        finally:
+            sc.cleanup_proc(sup)
+
+
+def test_grade_c_abort_retires_keeper_under_host_fork_load(tmp_path: Path):
+    with sc.open_cell(tmp_path / "fork_load", grade="C") as cell:
+        run = cell.start_run(origin="card:k17-fork-load")
+        assert run.run_id is not None and run.ws_path is not None
+
+        stop_fork = cell.root_dir / "stop-fork"
+        fork_ready = cell.root_dir / "fork-ready"
+        fork_script = (
+            "import os, pathlib\n"
+            f"pathlib.Path({str(fork_ready)!r}).write_text('ok', encoding='utf-8')\n"
+            f"stop = pathlib.Path({str(stop_fork)!r})\n"
+            "while not stop.exists():\n"
+            "    pid = os.fork()\n"
+            "    if pid == 0:\n"
+            "        os._exit(0)\n"
+            "    os.waitpid(pid, 0)\n"
+        )
+        fork_storm = subprocess.Popen(
+            [sys.executable, "-c", fork_script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            process_group=0,
+        )
+        rep_path = cell.root_dir / "worker.json"
+        w_script = (
+            "import json, os, pathlib, time\n"
+            f"tmp = pathlib.Path({str(rep_path)!r} + '.tmp')\n"
+            "tmp.write_text(json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp()}), encoding='utf-8')\n"
+            f"os.replace(tmp, {str(rep_path)!r})\n"
+            "while True:\n"
+            "    time.sleep(0.2)\n"
+        )
+        sup = cell.popen_af(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run.run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                "-c",
+                w_script,
+            ],
+            cwd=run.ws_path,
+            env={"AF_RUN": run.run_id},
+        )
+        try:
+            harness.wait_until(
+                lambda: (fork_ready.is_file(), "waiting for fork storm"), timeout_s=10.0
+            )
+            rep = sc.wait_report(rep_path, timeout_s=30.0)
+            _wait_worker_leaf_live(cell, run.run_id)
+            ab = cell.abort(column="run", run_id=run.run_id)
+            assert ab.returncode == 0, ab.stdout + ab.stderr
+            ab_doc = json.loads(ab.stdout.splitlines()[-1])
+            assert ab_doc.get("pending", []) == [], ab_doc
+            sc.wait_p1_to_p3(cell, run.run_id, [rep["pid"], sup.pid], run.ws_path)
+        finally:
+            stop_fork.touch()
+            try:
+                fork_storm.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                fork_storm.kill()
+                fork_storm.wait(timeout=5)
+            sc.cleanup_proc(sup)
