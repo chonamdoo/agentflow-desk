@@ -77,7 +77,22 @@ def test_1_to_7_and_12_reservation_batch_order_probes_reverify_and_task(af_bin: 
     vh.cont(rp, body)
     assert len([r for r in vh.of_type(rp, body, "evidence.integrity") if r["payload"]["sha"] == head2]) == 1
 
-    rp_probe = sh.setup(af_bin, tmp_path / "probe", files={"gate.py": "import pathlib, sys; sys.exit(0 if pathlib.Path('ok.txt').exists() else 1)\n"})
+    rp_probe = sh.setup(
+        af_bin,
+        tmp_path / "probe",
+        files={
+            "gate.py": vh.gate_script(
+                "import pathlib\n"
+                "cases = [('test_other', 'passed')]\n"
+                "ok = True\n"
+                "if pathlib.Path('tests/test_repro.py').exists():\n"
+                "    ok = pathlib.Path('ok.txt').exists()\n"
+                "    cases.append(('test_flag', 'passed' if ok else 'failed'))\n"
+                "junit(cases)\n"
+                "raise SystemExit(0 if ok else 1)\n"
+            )
+        },
+    )
     sh.write(
         rp_probe.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
         vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]),
@@ -173,7 +188,7 @@ def test_8_fifth_reservation_dir_fsync_failure_seam_resumes_without_duplicate(af
 
 def test_10_f9_pre_lock_barrier_writes_singleton_integrity_batch_when_members_empty(af_seam_bin: Path, tmp_path: Path):
     """원장 해당 없음 — #149 U16 (10) F9: verify job 선택 뒤 예약 lock 재독 전 다른 continue가 member를 확정하면 `members == 0`에서도 `[integrity]` 한 건 batch를 써서 `done`에 도달한다."""
-    rp, body = _setup_single(af_seam_bin, tmp_path, spec_text="# SPEC\n\n- S1: the change works (verify: manual)\n")
+    rp, body = _setup_single(af_seam_bin, tmp_path)
     run = body["run"]
     head = vh.work(rp, body, {"flag.txt": "x\n", "a.txt": "1\n"})
     barrier = tmp_path / "f9-barrier"
@@ -196,6 +211,7 @@ def test_10_f9_pre_lock_barrier_writes_singleton_integrity_batch_when_members_em
                 item["attempt"] = rec["attempt"]
             raw.append(item)
         raw.append({"ts": "2026-01-01T00:00:05Z", "actor": {"kind": "controller"}, "type": "evidence.verify", "payload": {"sha": head, "tree_hash": tree_hash, "stack_id": "default", "result": "green", "flaky": False}, "schema": lf.SCHEMA})
+        raw.append({"ts": "2026-01-01T00:00:05Z", "actor": {"kind": "controller"}, "type": "evidence.spec", "payload": {"spec_id": "S1", "spec_rev": 1, "sha": head, "verifier": {"kind": "test", "target": "test_flag"}, "met": True}, "schema": lf.SCHEMA})
         ledger.write_bytes(lf.ledger_bytes(lf.seal(run, raw)))
         (barrier / "release").write_text("go", encoding="utf-8")
 
