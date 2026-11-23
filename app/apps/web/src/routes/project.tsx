@@ -137,7 +137,7 @@ export function ProjectPage({
                     기계와 다름
                   </span>
                 )}
-                <AfKitInstallButton projectId={projectId} testId="af-kit-install" />
+                <AfKitInstallButton projectId={effectiveAfProjId} testId="af-kit-install" />
               </span>
             )}
           </span>

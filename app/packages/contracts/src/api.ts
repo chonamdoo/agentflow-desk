@@ -127,7 +127,7 @@ export type AfOperationResult = z.infer<typeof AfOperationResult>;
 export const PackageManager = z.enum(["pnpm", "npm", "yarn", "bun"]);
 export type PackageManager = z.infer<typeof PackageManager>;
 
-/** `POST /api/projects/clone`은 저장소를 복제하고 등록은 호출자에게 맡긴다. */
+/** `POST /api/projects/clone` clones a repository and leaves registration to the caller. */
 export const CloneProjectRequest = z.object({
   /** `https://github.com/owner/repo(.git)`, `git@github.com:owner/repo.git`, or `owner/repo`. */
   url: z.string().min(1),

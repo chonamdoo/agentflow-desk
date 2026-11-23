@@ -78,7 +78,7 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("project.created", z.object({ project: Project })),
   globalEvent("project.updated", z.object({ project: Project })),
   globalEvent("project.archived", z.object({ projectId: Id })),
-  /** 프로젝트 ID와 연결된 참조를 AF ID로 승계한다. 백필은 현재 경로와 `sortOrder`를 보존할 수 있다. */
+  /** Reassigns a project ID and its references to the AF ID; backfill may preserve the current path and `sortOrder`. */
   globalEvent(
     "project.rekeyed",
     z.object({
