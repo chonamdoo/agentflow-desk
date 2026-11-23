@@ -1168,17 +1168,33 @@ mod linux {
     }
 
     fn list_child_dirs(dir: &OwnedFd) -> io::Result<Vec<String>> {
+        list_child_dirs_matching(dir, "", None).map(|(names, _)| names)
+    }
+
+    fn list_child_dirs_matching(
+        dir: &OwnedFd,
+        prefix: &str,
+        deadline: Option<Instant>,
+    ) -> io::Result<(Vec<String>, bool)> {
+        let expired = || deadline.is_some_and(|dl| Instant::now() >= dl);
+        if expired() {
+            return Ok((Vec::new(), false));
+        }
         // Open an independent fd for `.` so concurrent callers sharing `&Root`
         // or `&Scope` never contend on a shared directory offset.
         let scan = openat(dir, c".", DIR_NOFOLLOW_FLAGS, Mode::empty())?;
-        let iter = Dir::new(scan)?;
+        let mut iter = Dir::new(scan)?;
         let mut names = Vec::new();
-        for entry in iter {
+        loop {
+            if expired() {
+                return Ok((names, false));
+            }
+            let Some(entry) = iter.next() else { break };
             let entry = entry?;
             let Ok(name) = entry.file_name().to_str() else {
                 continue;
             };
-            if name == "." || name == ".." {
+            if name == "." || name == ".." || !name.starts_with(prefix) {
                 continue;
             }
             let is_dir = match entry.file_type() {
@@ -1196,8 +1212,11 @@ mod linux {
                 names.push(name.to_owned());
             }
         }
+        if expired() {
+            return Ok((names, false));
+        }
         names.sort_unstable();
-        Ok(names)
+        Ok((names, !expired()))
     }
 
     fn write_scope_json(
@@ -2170,11 +2189,11 @@ mod linux {
 
         /// List `start-<id>` subdirectories under this root.
         pub fn start_scopes(&self) -> io::Result<Vec<String>> {
-            let dirs = list_child_dirs(&self.dir)?;
-            Ok(dirs
-                .into_iter()
-                .filter(|d| d.starts_with("start-"))
-                .collect())
+            list_child_dirs_matching(&self.dir, "start-", None).map(|(names, _)| names)
+        }
+
+        pub fn start_scopes_until(&self, deadline: Instant) -> io::Result<(Vec<String>, bool)> {
+            list_child_dirs_matching(&self.dir, "start-", Some(deadline))
         }
     }
 
@@ -2823,6 +2842,29 @@ mod linux {
                 parse_role_cgroup_v2("0::/user.slice/role-pm-p1.scope\n"),
                 None
             );
+        }
+
+        #[test]
+        fn start_scope_scan_respects_deadline_and_filters_root_entries() {
+            let path = std::env::temp_dir().join(format!("af-start-scan-{}", std::process::id()));
+            for name in ["start-b", "run-other", "start-a"] {
+                fs::create_dir_all(path.join(name)).unwrap();
+            }
+            let dir = open(&path, DIR_NOFOLLOW_FLAGS, Mode::empty()).unwrap();
+            assert_eq!(
+                list_child_dirs_matching(&dir, "start-", Some(Instant::now())).unwrap(),
+                (Vec::new(), false)
+            );
+            assert_eq!(
+                list_child_dirs_matching(
+                    &dir,
+                    "start-",
+                    Some(Instant::now() + Duration::from_secs(2))
+                )
+                .unwrap(),
+                (vec!["start-a".to_owned(), "start-b".to_owned()], true)
+            );
+            fs::remove_dir_all(path).unwrap();
         }
 
         #[test]
@@ -3532,6 +3574,10 @@ mod stub {
 
         pub fn start_scopes(&self) -> io::Result<Vec<String>> {
             Ok(Vec::new())
+        }
+
+        pub fn start_scopes_until(&self, _deadline: Instant) -> io::Result<(Vec<String>, bool)> {
+            Ok((Vec::new(), true))
         }
     }
 

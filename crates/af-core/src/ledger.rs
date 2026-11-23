@@ -196,41 +196,69 @@ fn read_line(
     })
 }
 
+pub fn find_line_end<E>(
+    bytes: &[u8],
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<Option<usize>, E> {
+    const CHUNK: usize = 8192;
+    for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
+        checkpoint()?;
+        if let Some(offset) = chunk.iter().position(|byte| *byte == b'\n') {
+            return Ok(Some(index * CHUNK + offset));
+        }
+    }
+    Ok(None)
+}
+
 /// Validate the ledger bytes of `run`.
 pub fn read(bytes: &[u8], run: &str) -> Read {
+    match read_interruptible(bytes, run, || Ok::<_, core::convert::Infallible>(())) {
+        Ok(read) => read,
+        Err(never) => match never {},
+    }
+}
+
+pub fn read_interruptible<E>(
+    bytes: &[u8],
+    run: &str,
+    mut checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<Read, E> {
+    checkpoint()?;
     let mut ledger = Ledger::default();
     if bytes.is_empty() {
-        return Read {
+        return Ok(Read {
             ledger,
             error: Some(corrupt(1, "empty ledger")),
-        };
+        });
     }
     let mut rest = bytes;
     let mut line = 0;
     let mut entered = BTreeSet::new();
     while !rest.is_empty() {
         line += 1;
-        let Some(end) = rest.iter().position(|b| *b == b'\n') else {
-            return Read {
+        let Some(end) = find_line_end(rest, &mut checkpoint)? else {
+            return Ok(Read {
                 ledger,
                 error: Some(corrupt(line, "last record has no line end")),
-            };
+            });
         };
-        match read_line(&rest[..end], line, run, &ledger, &mut entered) {
+        let record = read_line(&rest[..end], line, run, &ledger, &mut entered);
+        checkpoint()?;
+        match record {
             Ok(record) => ledger.records.push(record),
             Err(error) => {
-                return Read {
+                return Ok(Read {
                     ledger,
                     error: Some(error),
-                };
+                });
             }
         }
         rest = &rest[end + 1..];
     }
-    Read {
+    Ok(Read {
         ledger,
         error: None,
-    }
+    })
 }
 
 /// Seal `unsealed` (an envelope without `seq`, `prev_hash` and `hash`) as the

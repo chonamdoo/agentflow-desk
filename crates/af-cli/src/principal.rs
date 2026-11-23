@@ -21,6 +21,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use af_core::ledger::Record;
 use af_core::record::{Payload, PrincipalKind};
@@ -245,7 +246,7 @@ fn session_host() -> Option<af_host::Host> {
 ///    targeting a run pinned to root B (or clearing `AGENT_FLOW_STATE_ROOT`)
 ///    cannot escape in-scope classification (CONTRACTS.md §5.3(1)).
 pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
-    inspect_scope_detailed(common, run, false).0
+    inspect_scope_detailed(common, run, false, None).0
 }
 
 /// Classify the caller's execution scope and include any failure diagnostic detail (`#65` DC-1a).
@@ -253,7 +254,7 @@ pub(crate) fn classify_scope_detail(
     common: Option<&Path>,
     run: Option<&str>,
 ) -> (ScopeClass, Option<String>) {
-    let (cls, _, detail) = inspect_scope_detailed(common, run, false);
+    let (cls, _, detail) = inspect_scope_detailed(common, run, false, None);
     (cls, detail)
 }
 
@@ -261,14 +262,14 @@ pub(crate) fn classify_scope_with_owner(
     common: Option<&Path>,
     run: Option<&str>,
 ) -> (ScopeClass, CallerScope, Option<String>) {
-    inspect_scope_detailed(common, run, false)
+    inspect_scope_detailed(common, run, false, None)
 }
 
 /// Classify caller execution scope for `af scope init` recovery: ignores corrupt template
 /// `<state>/scope.json` when `/proc/self/cgroup` is readable and genuinely outside AF scopes,
 /// allowing outside-scope `af scope init --root <dir>` to overwrite/recover a damaged template.
 pub(crate) fn classify_scope_for_init() -> (ScopeClass, Option<String>) {
-    let (cls, _, detail) = inspect_scope_detailed(None, None, true);
+    let (cls, _, detail) = inspect_scope_detailed(None, None, true, None);
     (cls, detail)
 }
 
@@ -286,20 +287,21 @@ pub(crate) fn classify_scope_for_init_at(
         cgroup_text,
         false,
         false,
+        None,
     );
     (cls, detail)
 }
 
 /// Return both scope class and verified owning run/start identity from kernel cgroups (`#83` B4).
 pub fn caller_scope(common: Option<&Path>, run: Option<&str>) -> CallerScope {
-    inspect_scope_detailed(common, run, false).1
+    inspect_scope_detailed(common, run, false, None).1
 }
 
 pub(crate) fn caller_scope_for_replaced_run(common: Option<&Path>) -> CallerScope {
     if set("AF_SCOPE_LEAF") || set("AF_RUN") || set("AF_ROLE") || set("AF_SCOPE_ORIGIN") {
         return CallerScope::UnownedOrError;
     }
-    match inspect_scope_detailed(common, None, false) {
+    match inspect_scope_detailed(common, None, false, None) {
         (ScopeClass::Outside, CallerScope::Outside, None) => CallerScope::Outside,
         _ => CallerScope::UnownedOrError,
     }
@@ -408,6 +410,7 @@ fn inspect_scope_detailed(
     common: Option<&Path>,
     run: Option<&str>,
     ignore_corrupt_template: bool,
+    deadline: Option<Instant>,
 ) -> (ScopeClass, CallerScope, Option<String>) {
     #[cfg(target_os = "macos")]
     if let Some(inspected) = inspect_grade_d_caller(common, run) {
@@ -443,6 +446,7 @@ fn inspect_scope_detailed(
         &cgroup_text,
         crate::seams::disabled("run_scope_pin"),
         crate::seams::disabled("pin_verb_guard"),
+        deadline,
     );
     if matches!(cgroup_res.0, ScopeClass::Outside)
         && let Ok(leaf_val) = std::env::var("AF_SCOPE_LEAF")
@@ -471,6 +475,7 @@ fn inspect_scope_with_cgroup(
     cgroup_text: &str,
     run_scope_pin_disabled: bool,
     pin_verb_guard_disabled: bool,
+    deadline: Option<Instant>,
 ) -> (ScopeClass, CallerScope, Option<String>) {
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut error_detail: Option<String> = None;
@@ -590,6 +595,13 @@ fn inspect_scope_with_cgroup(
             let runs_dir = repo_common.join("agent-flow").join("runs");
             if let Ok(entries) = std::fs::read_dir(&runs_dir) {
                 for entry in entries.flatten() {
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        return (
+                            ScopeClass::Error,
+                            CallerScope::UnownedOrError,
+                            Some("scope check timed out".to_owned()),
+                        );
+                    }
                     if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                         continue;
                     }
@@ -673,6 +685,15 @@ fn classify_relative_cgroup(rel: &str) -> ScopeClass {
 /// `start-*`, CONTRACTS.md §5.3(1)).
 pub fn is_in_scope(common: Option<&Path>, run: Option<&str>) -> bool {
     !matches!(classify_scope(common, run), ScopeClass::Outside)
+}
+
+pub(crate) fn is_in_scope_until(
+    common: &Path,
+    run: Option<&str>,
+    deadline: Instant,
+) -> Option<bool> {
+    let (class, _, _) = inspect_scope_detailed(Some(common), run, false, Some(deadline));
+    (Instant::now() < deadline).then_some(!matches!(class, ScopeClass::Outside))
 }
 
 /// Whether a host session marker is set (§35 6: `start --harness` refuses it).
@@ -1069,6 +1090,7 @@ mod tests {
             &cg_worker,
             false,
             false,
+            None,
         );
         assert_eq!(cls, ScopeClass::Error);
         assert_eq!(owner, CallerScope::UnownedOrError);
@@ -1084,6 +1106,7 @@ mod tests {
             &cg_worker,
             false,
             false,
+            None,
         );
         assert_eq!(cls_run, ScopeClass::Error);
         assert_eq!(owner_run, CallerScope::UnownedOrError);
@@ -1099,6 +1122,7 @@ mod tests {
             &cg_worker,
             false,
             false,
+            None,
         );
         assert_eq!(cls_c, ScopeClass::Error);
         assert_eq!(owner_c, CallerScope::UnownedOrError);
@@ -1126,6 +1150,7 @@ mod tests {
             "0::/user.slice/session-1.scope\n",
             false,
             false,
+            None,
         );
         assert_eq!(cls_t, ScopeClass::Error);
         assert_eq!(owner_t, CallerScope::UnownedOrError);
@@ -1151,6 +1176,7 @@ mod tests {
             "0::/user.slice/session-1.scope\n",
             false,
             false,
+            None,
         );
         assert_eq!(cls_init_out, ScopeClass::Outside);
 
@@ -1164,6 +1190,7 @@ mod tests {
             &cg_worker,
             false,
             false,
+            None,
         );
         assert_eq!(cls_init_in, ScopeClass::Error);
 
@@ -1244,6 +1271,7 @@ mod tests {
             "0::/user.slice/session-1.scope\n",
             false,
             false,
+            None,
         );
         assert_eq!(cls_targeted, ScopeClass::Error);
         assert_eq!(owner_targeted, CallerScope::UnownedOrError);
@@ -1257,6 +1285,7 @@ mod tests {
             "0::/user.slice/session-1.scope\n",
             false,
             false,
+            None,
         );
         assert_eq!(
             (cls_outside, owner_outside, detail_outside),
@@ -1273,6 +1302,7 @@ mod tests {
             &cg_worker,
             false,
             false,
+            None,
         );
         assert_eq!(cls_worker, ScopeClass::Error);
         assert_eq!(owner_worker, CallerScope::UnownedOrError);

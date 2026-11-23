@@ -2592,6 +2592,8 @@ def test_timer_unit_name_uses_full_run_id(tmp_path: Path) -> None:
                     "--run",
                     run_1.run_id,
                     "--rearm",
+                    "--timeout",
+                    "1",
                 ],
                 capture_output=True,
                 text=True,
