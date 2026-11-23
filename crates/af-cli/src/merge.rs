@@ -9,8 +9,7 @@ use crate::Outcome;
 use crate::control::{self, ControlState, LockError, PrMerged, PrOpened, TimedLock};
 use crate::principal::{Principal, ScopeClass};
 use crate::publish::{
-    CmdRunError, find_gh_executable, load_done_run_sha, resolve_git_bin, resolve_origin_push_slug,
-    run_cmd_bounded, sanitize_stderr,
+    CmdRunError, find_gh_executable, load_done_run_sha, run_cmd_bounded, sanitize_stderr,
 };
 
 pub const USAGE: &str =
@@ -106,7 +105,7 @@ pub fn run(opts: &MergeOpts) -> Outcome {
     }
 
     if let Confirmation::Pending(why) =
-        merge_and_confirm_pr(&w.leader, &w.common, opts, pr, find_gh_executable)?
+        merge_and_confirm_pr(&w.leader, opts, pr, find_gh_executable)?
     {
         return pending_merge(
             opts,
@@ -121,18 +120,6 @@ pub fn run(opts: &MergeOpts) -> Outcome {
         }
         result => result,
     }
-}
-
-fn validate_origin_remote(leader: &Path, common: &Path) -> Result<(), MergeError> {
-    let git_bin = resolve_git_bin(leader, common);
-    resolve_origin_push_slug(&git_bin, leader)
-        .map(|_| ())
-        .map_err(|(msg, code)| {
-            (
-                format!("merge: {}", msg.strip_prefix("publish: ").unwrap_or(&msg)),
-                code,
-            )
-        })
 }
 
 fn enforce_merge_caller(
@@ -285,14 +272,10 @@ enum MergeRequest {
 
 fn merge_and_confirm_pr(
     leader: &Path,
-    common: &Path,
     opts: &MergeOpts,
     pr: &PrOpened,
     find_gh: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<Confirmation, MergeError> {
-    if !opts.observed {
-        validate_origin_remote(leader, common)?;
-    }
     let gh_bin =
         find_gh().ok_or_else(|| ("merge: `gh` executable not found in PATH".to_owned(), 1))?;
     if !opts.observed
@@ -1199,11 +1182,10 @@ mod tests {
     }
 
     #[test]
-    fn observed_merge_uses_recorded_url_after_origin_is_removed() {
+    fn merge_uses_recorded_url_after_origin_is_removed() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = temp_test_dir("af-merge-observed-origin");
-        let common = dir.join(".git");
+        let dir = temp_test_dir("af-merge-no-origin");
         for args in [
             &["init", "-q"][..],
             &[
@@ -1230,20 +1212,38 @@ mod tests {
             number: 42,
         };
         let gh = dir.join("gh");
-        std::fs::write(&gh, format!(
-            "#!/bin/sh\n[ \"$*\" = 'pr view {} --json state,headRefOid' ] || exit 1\nprintf '%s' '{{\"state\":\"MERGED\",\"headRefOid\":\"{SHA}\"}}'\n",
-            pr.url
-        )).unwrap();
+        let merge_call = format!("pr merge {} --merge --match-head-commit {SHA}", pr.url);
+        let view_call = format!("pr view {} --json state,headRefOid", pr.url);
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.calls"
+case "$*" in
+    '{merge_call}') exit 0 ;;
+    '{view_call}') printf '%s' '{{"state":"MERGED","headRefOid":"{SHA}"}}' ;;
+    *) exit 1 ;;
+esac
+"#
+        );
+        std::fs::write(&gh, script).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let opts = MergeOpts {
-            run: ID.to_owned(),
-            expect: None,
-            observed: true,
-        };
-        assert!(matches!(
-            merge_and_confirm_pr(&dir, &common, &opts, &pr, || Some(gh)),
-            Ok(Confirmation::Confirmed)
-        ));
+        let calls = dir.join("gh.calls");
+        for (opts, expected_calls) in [
+            (
+                parse(&["--run", ID, "--observed"]).unwrap(),
+                format!("{view_call}\n"),
+            ),
+            (
+                parse(&["--run", ID, "--expect", SHA]).unwrap(),
+                format!("{merge_call}\n{view_call}\n"),
+            ),
+        ] {
+            std::fs::write(&calls, "").unwrap();
+            assert!(matches!(
+                merge_and_confirm_pr(&dir, &opts, &pr, || Some(gh.clone())),
+                Ok(Confirmation::Confirmed)
+            ));
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected_calls);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1273,232 +1273,6 @@ mod tests {
                 "recovery": [format!("af merge --run {ID} --observed")],
             })
         );
-    }
-
-    #[test]
-    fn validate_origin_remote_rejects_missing_multi_and_invalid_urls() {
-        let dir = temp_test_dir("af-merge-origin");
-        let leader = dir.join("repo");
-        let common = leader.join(".git");
-        std::fs::create_dir_all(&leader).unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&leader)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?} -> {out:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-
-        let (why_missing, code_missing) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_missing, 1);
-        assert!(why_missing.starts_with("merge: "), "{why_missing}");
-
-        git(&[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/example/repo.git",
-        ]);
-        validate_origin_remote(&leader, &common).unwrap();
-
-        git(&[
-            "remote",
-            "set-url",
-            "--push",
-            "origin",
-            "https://github.com/example/repo.git",
-        ]);
-        git(&[
-            "remote",
-            "set-url",
-            "--add",
-            "--push",
-            "origin",
-            "https://github.com/other/repo.git",
-        ]);
-        let (why_multi, code_multi) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_multi, 1);
-        assert!(
-            why_multi.contains("multiple distinct push URLs"),
-            "{why_multi}"
-        );
-
-        git(&[
-            "config",
-            "--replace-all",
-            "remote.origin.pushurl",
-            "https://github.com/example/repo.git",
-        ]);
-        git(&[
-            "config",
-            "--add",
-            "remote.origin.pushurl",
-            "https://github.com/example/repo.git",
-        ]);
-        let (why_duplicate, code_duplicate) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_duplicate, 1);
-        assert!(
-            why_duplicate.contains("duplicate push URLs"),
-            "{why_duplicate}"
-        );
-
-        git(&["remote", "remove", "origin"]);
-        git(&[
-            "remote",
-            "add",
-            "origin",
-            "https://gitlab.example.com/org/repo.git",
-        ]);
-        let (why_invalid, code_invalid) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_invalid, 1);
-        assert!(
-            why_invalid.contains("cannot parse GitHub owner/repo"),
-            "{why_invalid}"
-        );
-
-        let local_bare = dir.join("bare.git");
-        git(&["remote", "remove", "origin"]);
-        git(&["remote", "add", "origin", local_bare.to_str().unwrap()]);
-        let (why_path, code_path) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_path, 1);
-        assert!(why_path.contains("origin"), "{why_path}");
-        std::fs::create_dir_all(&local_bare).unwrap();
-        let (why_empty_dir, code_empty_dir) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_empty_dir, 1);
-        assert!(why_empty_dir.contains("origin"), "{why_empty_dir}");
-        assert!(why_empty_dir.contains("Git repository"), "{why_empty_dir}");
-
-        let empty_subdir = leader.join("empty-subdir");
-        std::fs::create_dir_all(&empty_subdir).unwrap();
-        git(&["remote", "set-url", "origin", "empty-subdir"]);
-        let (why_subdir, code_subdir) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_subdir, 1);
-        assert!(why_subdir.contains("Git repository"), "{why_subdir}");
-
-        let empty_file_url = format!("file://{}", local_bare.display());
-        git(&["remote", "set-url", "origin", &empty_file_url]);
-        let (why_empty_file, code_empty_file) =
-            validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_empty_file, 1);
-        assert!(
-            why_empty_file.contains("Git repository"),
-            "{why_empty_file}"
-        );
-
-        git(&["init", "--bare", "-q", local_bare.to_str().unwrap()]);
-        git(&["remote", "set-url", "origin", local_bare.to_str().unwrap()]);
-        validate_origin_remote(&leader, &common).unwrap();
-        git(&["config", "remote.origin.vcs", "ext"]);
-        let (why_vcs, code_vcs) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_vcs, 1);
-        assert!(why_vcs.contains("remote.origin.vcs"), "{why_vcs}");
-        git(&["config", "--unset", "remote.origin.vcs"]);
-        validate_origin_remote(&leader, &common).unwrap();
-        let local_url = format!("file://localhost{}/%62are.git", dir.display());
-        git(&["remote", "set-url", "origin", &local_url]);
-        validate_origin_remote(&leader, &common).unwrap();
-        let encoded_path = format!("{}/%62are.git", dir.display()).replace('/', "%2F");
-        let encoded_path_url = format!("file://localhost{encoded_path}");
-        git(&["remote", "set-url", "origin", &encoded_path_url]);
-        validate_origin_remote(&leader, &common).unwrap();
-
-        let docs = leader.join("docs");
-        std::fs::create_dir(&docs).unwrap();
-        let rewrite_to_bare = format!("url.{}.insteadOf", local_bare.display());
-        git(&["config", &rewrite_to_bare, docs.to_str().unwrap()]);
-        git(&["remote", "set-url", "origin", "docs"]);
-        let (why_rewrite, code_rewrite) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_rewrite, 1);
-        assert!(why_rewrite.contains("Git repository"), "{why_rewrite}");
-
-        git(&["config", "--unset", &rewrite_to_bare]);
-        git(&["init", "--bare", "-q", "docs.git"]);
-        let (why_sibling, code_sibling) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_sibling, 1);
-        assert!(why_sibling.contains("Git repository"), "{why_sibling}");
-        let docs_file_url = format!("file://localhost{}/%64ocs", leader.display());
-        git(&["remote", "set-url", "origin", &docs_file_url]);
-        let (why_file_sibling, code_file_sibling) =
-            validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_file_sibling, 1);
-        assert!(
-            why_file_sibling.contains("Git repository"),
-            "{why_file_sibling}"
-        );
-
-        let rewrite_to_empty = format!("url.{}.insteadOf", empty_subdir.display());
-        git(&["config", &rewrite_to_empty, docs.to_str().unwrap()]);
-        git(&["init", "-q", docs.to_str().unwrap()]);
-        validate_origin_remote(&leader, &common).unwrap();
-        git(&["remote", "set-url", "origin", "docs"]);
-        validate_origin_remote(&leader, &common).unwrap();
-
-        let scp_repo = leader.join("host:repo.git");
-        let scp_nested = leader.join("host:org").join("repo.git");
-        std::fs::create_dir_all(&scp_nested).unwrap();
-        git(&["init", "--bare", "-q", scp_repo.to_str().unwrap()]);
-        git(&["init", "--bare", "-q", scp_nested.to_str().unwrap()]);
-        for remote in ["host:repo.git", "host:org/repo.git", "[::1]:repo.git"] {
-            git(&["remote", "set-url", "origin", remote]);
-            let (why_scp, code_scp) = validate_origin_remote(&leader, &common).unwrap_err();
-            assert_eq!(code_scp, 1, "{remote} -> {why_scp}");
-            assert!(
-                why_scp.contains("cannot parse GitHub owner/repo"),
-                "{remote} -> {why_scp}"
-            );
-        }
-        for local_rel in ["./host:repo.git", "./host:org/repo.git"] {
-            git(&["remote", "set-url", "origin", local_rel]);
-            validate_origin_remote(&leader, &common).unwrap();
-        }
-
-        for (raw_url, leaked) in [
-            (
-                "http://user:secret_tok@github.com/example/repo.git",
-                "secret_tok",
-            ),
-            (
-                "https://user:secret_tok@github.com/example/repo.git",
-                "secret_tok",
-            ),
-            (
-                "https://user%3Asecret_tok%40github.com/example/repo.git",
-                "secret_tok",
-            ),
-            (
-                "https://github.com/example/repo.git?access%5Ftoken=secret_val",
-                "secret_val",
-            ),
-        ] {
-            git(&["remote", "set-url", "origin", raw_url]);
-            let (why_secret, code_secret) = validate_origin_remote(&leader, &common).unwrap_err();
-            assert_eq!(code_secret, 1);
-            assert!(
-                why_secret.contains("cannot parse GitHub owner/repo"),
-                "{why_secret}"
-            );
-            assert!(!why_secret.contains(leaked), "{why_secret}");
-            assert!(!why_secret.contains("access%5Ftoken"), "{why_secret}");
-        }
-
-        let git_config_path = common.join("config");
-        let existing_cfg = std::fs::read_to_string(&git_config_path).unwrap();
-        std::fs::write(
-            &git_config_path,
-            format!(
-                "{existing_cfg}\n[remote \"origin\"]\n\turl = \"https://github.com/example/repo?access%5Ftoken=secret_val\n"
-            ),
-        )
-        .unwrap();
-        let (why_cfg, code_cfg) = validate_origin_remote(&leader, &common).unwrap_err();
-        assert_eq!(code_cfg, 1);
-        assert!(why_cfg.contains("origin"), "{why_cfg}");
-        assert!(!why_cfg.contains("secret_val"), "{why_cfg}");
-        assert!(!why_cfg.contains("access%5Ftoken"), "{why_cfg}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn seed_pr_opened(common: &Path, run_id: &str, sha: &str) -> PrOpened {

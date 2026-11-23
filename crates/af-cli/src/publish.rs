@@ -66,7 +66,7 @@ fn publish_lock_path(common: &Path) -> PathBuf {
 }
 
 /// Resolve hermetic `git` from installed `kit.json` `toolchain.git` when present (#168 m7).
-pub(crate) fn resolve_git_bin(leader: &Path, common: &Path) -> PathBuf {
+fn resolve_git_bin(leader: &Path, common: &Path) -> PathBuf {
     let layout = af_install::kitjson::Layout::new(leader, common);
     if let af_install::kitjson::Installed::Present(rec) = af_install::kitjson::read(&layout)
         && let Some(p) = rec.toolchain_path("git")
@@ -354,10 +354,7 @@ fn validate_origin_transport(git_bin: &Path, leader: &Path) -> Result<(), (Strin
 
 /// Resolve the single push target slug for `origin`. Rejects ambiguous multiple push URLs
 /// and unparseable remote URLs rather than falling back to a mismatched fetch URL (#167 M7).
-pub(crate) fn resolve_origin_push_slug(
-    git_bin: &Path,
-    leader: &Path,
-) -> Result<Option<String>, (String, u8)> {
+fn resolve_origin_push_slug(git_bin: &Path, leader: &Path) -> Result<Option<String>, (String, u8)> {
     let mut cmd = Command::new(git_bin);
     cmd.args(["remote", "get-url", "--push", "--all", "origin"])
         .current_dir(leader);
@@ -383,14 +380,9 @@ pub(crate) fn resolve_origin_push_slug(
     let Some(first) = urls.first().copied() else {
         return Err(("publish: origin remote has no push URL".to_owned(), 1));
     };
-    if urls.len() > 1 {
-        let reason = if urls.iter().any(|url| *url != first) {
-            "multiple distinct push URLs"
-        } else {
-            "duplicate push URLs"
-        };
+    if urls.iter().any(|url| *url != first) {
         return Err((
-            format!("publish: origin has {reason} (ambiguous PR target)"),
+            "publish: origin has multiple distinct push URLs (ambiguous PR target)".to_owned(),
             1,
         ));
     }
@@ -1141,6 +1133,227 @@ mod tests {
         assert_eq!(ipv6_host_len(too_long.as_bytes()), None);
         let unterminated = "https://[".repeat(4096);
         assert_ne!(sanitize_stderr(unterminated.as_bytes()), "<redacted>");
+    }
+
+    #[test]
+    fn resolve_origin_push_slug_validates_transport_and_allows_identical_urls() {
+        let dir = std::env::temp_dir().join(format!("af-pub-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let leader = dir.join("repo");
+        let common = leader.join(".git");
+        std::fs::create_dir_all(&leader).unwrap();
+        let resolve = || resolve_origin_push_slug(Path::new("git"), &leader);
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&leader)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?} -> {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+
+        let (why_missing, code_missing) = resolve().unwrap_err();
+        assert_eq!(code_missing, 1);
+        assert!(why_missing.starts_with("publish: "), "{why_missing}");
+
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ]);
+        resolve().unwrap();
+
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://github.com/example/repo.git",
+        ]);
+        git(&[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "https://github.com/other/repo.git",
+        ]);
+        let (why_multi, code_multi) = resolve().unwrap_err();
+        assert_eq!(code_multi, 1);
+        assert!(
+            why_multi.contains("multiple distinct push URLs"),
+            "{why_multi}"
+        );
+
+        git(&[
+            "config",
+            "--replace-all",
+            "remote.origin.pushurl",
+            "https://github.com/example/repo.git",
+        ]);
+        git(&[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            "https://github.com/example/repo.git",
+        ]);
+        assert_eq!(resolve().unwrap().as_deref(), Some("example/repo"));
+
+        git(&["remote", "remove", "origin"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.example.com/org/repo.git",
+        ]);
+        let (why_invalid, code_invalid) = resolve().unwrap_err();
+        assert_eq!(code_invalid, 1);
+        assert!(
+            why_invalid.contains("cannot parse GitHub owner/repo"),
+            "{why_invalid}"
+        );
+
+        let local_bare = dir.join("bare.git");
+        git(&["remote", "remove", "origin"]);
+        git(&["remote", "add", "origin", local_bare.to_str().unwrap()]);
+        let (why_path, code_path) = resolve().unwrap_err();
+        assert_eq!(code_path, 1);
+        assert!(why_path.contains("origin"), "{why_path}");
+        std::fs::create_dir_all(&local_bare).unwrap();
+        let (why_empty_dir, code_empty_dir) = resolve().unwrap_err();
+        assert_eq!(code_empty_dir, 1);
+        assert!(why_empty_dir.contains("origin"), "{why_empty_dir}");
+        assert!(why_empty_dir.contains("Git repository"), "{why_empty_dir}");
+
+        let empty_subdir = leader.join("empty-subdir");
+        std::fs::create_dir_all(&empty_subdir).unwrap();
+        git(&["remote", "set-url", "origin", "empty-subdir"]);
+        let (why_subdir, code_subdir) = resolve().unwrap_err();
+        assert_eq!(code_subdir, 1);
+        assert!(why_subdir.contains("Git repository"), "{why_subdir}");
+
+        let empty_file_url = format!("file://{}", local_bare.display());
+        git(&["remote", "set-url", "origin", &empty_file_url]);
+        let (why_empty_file, code_empty_file) = resolve().unwrap_err();
+        assert_eq!(code_empty_file, 1);
+        assert!(
+            why_empty_file.contains("Git repository"),
+            "{why_empty_file}"
+        );
+
+        git(&["init", "--bare", "-q", local_bare.to_str().unwrap()]);
+        git(&["remote", "set-url", "origin", local_bare.to_str().unwrap()]);
+        resolve().unwrap();
+        git(&["config", "remote.origin.vcs", "ext"]);
+        let (why_vcs, code_vcs) = resolve().unwrap_err();
+        assert_eq!(code_vcs, 1);
+        assert!(why_vcs.contains("remote.origin.vcs"), "{why_vcs}");
+        git(&["config", "--unset", "remote.origin.vcs"]);
+        resolve().unwrap();
+        let local_url = format!("file://localhost{}/%62are.git", dir.display());
+        git(&["remote", "set-url", "origin", &local_url]);
+        resolve().unwrap();
+        let encoded_path = format!("{}/%62are.git", dir.display()).replace('/', "%2F");
+        let encoded_path_url = format!("file://localhost{encoded_path}");
+        git(&["remote", "set-url", "origin", &encoded_path_url]);
+        resolve().unwrap();
+
+        let docs = leader.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let rewrite_to_bare = format!("url.{}.insteadOf", local_bare.display());
+        git(&["config", &rewrite_to_bare, docs.to_str().unwrap()]);
+        git(&["remote", "set-url", "origin", "docs"]);
+        let (why_rewrite, code_rewrite) = resolve().unwrap_err();
+        assert_eq!(code_rewrite, 1);
+        assert!(why_rewrite.contains("Git repository"), "{why_rewrite}");
+
+        git(&["config", "--unset", &rewrite_to_bare]);
+        git(&["init", "--bare", "-q", "docs.git"]);
+        let (why_sibling, code_sibling) = resolve().unwrap_err();
+        assert_eq!(code_sibling, 1);
+        assert!(why_sibling.contains("Git repository"), "{why_sibling}");
+        let docs_file_url = format!("file://localhost{}/%64ocs", leader.display());
+        git(&["remote", "set-url", "origin", &docs_file_url]);
+        let (why_file_sibling, code_file_sibling) = resolve().unwrap_err();
+        assert_eq!(code_file_sibling, 1);
+        assert!(
+            why_file_sibling.contains("Git repository"),
+            "{why_file_sibling}"
+        );
+
+        let rewrite_to_empty = format!("url.{}.insteadOf", empty_subdir.display());
+        git(&["config", &rewrite_to_empty, docs.to_str().unwrap()]);
+        git(&["init", "-q", docs.to_str().unwrap()]);
+        resolve().unwrap();
+        git(&["remote", "set-url", "origin", "docs"]);
+        resolve().unwrap();
+
+        let scp_repo = leader.join("host:repo.git");
+        let scp_nested = leader.join("host:org").join("repo.git");
+        std::fs::create_dir_all(&scp_nested).unwrap();
+        git(&["init", "--bare", "-q", scp_repo.to_str().unwrap()]);
+        git(&["init", "--bare", "-q", scp_nested.to_str().unwrap()]);
+        for remote in ["host:repo.git", "host:org/repo.git", "[::1]:repo.git"] {
+            git(&["remote", "set-url", "origin", remote]);
+            let (why_scp, code_scp) = resolve().unwrap_err();
+            assert_eq!(code_scp, 1, "{remote} -> {why_scp}");
+            assert!(
+                why_scp.contains("cannot parse GitHub owner/repo"),
+                "{remote} -> {why_scp}"
+            );
+        }
+        for local_rel in ["./host:repo.git", "./host:org/repo.git"] {
+            git(&["remote", "set-url", "origin", local_rel]);
+            resolve().unwrap();
+        }
+
+        for (raw_url, leaked) in [
+            (
+                "http://user:secret_tok@github.com/example/repo.git",
+                "secret_tok",
+            ),
+            (
+                "https://user:secret_tok@github.com/example/repo.git",
+                "secret_tok",
+            ),
+            (
+                "https://user%3Asecret_tok%40github.com/example/repo.git",
+                "secret_tok",
+            ),
+            (
+                "https://github.com/example/repo.git?access%5Ftoken=secret_val",
+                "secret_val",
+            ),
+        ] {
+            git(&["remote", "set-url", "origin", raw_url]);
+            let (why_secret, code_secret) = resolve().unwrap_err();
+            assert_eq!(code_secret, 1);
+            assert!(
+                why_secret.contains("cannot parse GitHub owner/repo"),
+                "{why_secret}"
+            );
+            assert!(!why_secret.contains(leaked), "{why_secret}");
+            assert!(!why_secret.contains("access%5Ftoken"), "{why_secret}");
+        }
+
+        let git_config_path = common.join("config");
+        let existing_cfg = std::fs::read_to_string(&git_config_path).unwrap();
+        std::fs::write(
+            &git_config_path,
+            format!(
+                "{existing_cfg}\n[remote \"origin\"]\n\turl = \"https://github.com/example/repo?access%5Ftoken=secret_val\n"
+            ),
+        )
+        .unwrap();
+        let (why_cfg, code_cfg) = resolve().unwrap_err();
+        assert_eq!(code_cfg, 1);
+        assert!(why_cfg.contains("origin"), "{why_cfg}");
+        assert!(!why_cfg.contains("secret_val"), "{why_cfg}");
+        assert!(!why_cfg.contains("access%5Ftoken"), "{why_cfg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
