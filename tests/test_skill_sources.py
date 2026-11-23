@@ -802,4 +802,4 @@ def test_xdg_config_and_home_git_files_do_not_override_isolated_skill_fetch(af_b
     )
     assert added["ops"][0]["id"] == "sec"
     assert added["source"]["ref"] == "main"
-    assert "sec-review" in {s["name"] for s in _json(_skill(rp, "search", "--json", env=env))["results"]}
+    assert "sec-review" in {s["name"] for s in _json(_skill(rp, "search", "sec-review", "--json", env=env))["results"]}
