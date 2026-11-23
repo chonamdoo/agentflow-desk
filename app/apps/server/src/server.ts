@@ -233,8 +233,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const runnerStatus = () => runners.status();
   const inboxServerId = randomUUID();
   let inboxRevision = 0;
+  const sentAfInboxIds = new Set<string>();
   const readInbox = () => listMergedInbox(services, { status: "open" });
   const inboxSnapshot = (items = readInbox()) => {
+    for (const item of items) {
+      if (isAfInboxId(item.id)) sentAfInboxIds.add(item.id);
+    }
     inboxRevision += 1;
     return { items, afInboxVersion: { serverId: inboxServerId, revision: inboxRevision } };
   };
@@ -312,8 +316,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const publishAfInbox = () => {
     const items = readInbox();
     const afItems = afInboxItems(items);
-    if (isDeepStrictEqual(publishedAfInbox, afItems)) return;
+    const currentIds = new Set(afItems.map(({ id }) => id));
+    const removedSinceSnapshot = [...sentAfInboxIds].some((id) => !currentIds.has(id));
+    if (!removedSinceSnapshot && isDeepStrictEqual(publishedAfInbox, afItems)) return;
     publishedAfInbox = afItems;
+    sentAfInboxIds.clear();
     hub.broadcastInbox(inboxSnapshot(items));
   };
   const stopPrObserverInbox = services.prObserver.onInboxChange(publishAfInbox);

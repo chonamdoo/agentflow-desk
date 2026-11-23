@@ -36,3 +36,30 @@ it.each([
   expect(await screen.findByRole("heading", { name: title })).toBeTruthy();
   expect(screen.getByText(body)).toBeTruthy();
 });
+
+it.each(["run_failed", "cleanup_failed"] as const)(
+  "keeps the AF %s message visible without legacy session action buttons",
+  async (kind) => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const title = `CLI problem: ${kind}`;
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...snapshot,
+      inbox: [
+        {
+          ...approvalItem(snapshot.generatedAt),
+          id: `af:p-storefront:run:1:${kind}`,
+          kind,
+          title,
+          body: "Inspect this run in AgentFlow.",
+          sessionId: null,
+        },
+      ],
+    });
+
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+    expect(await screen.findByRole("heading", { name: title })).toBeTruthy();
+    expect(screen.getByText("Inspect this run in AgentFlow.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^(dismiss|retry|try again)$/i })).toBeNull();
+  },
+);

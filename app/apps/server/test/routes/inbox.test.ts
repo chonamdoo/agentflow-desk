@@ -170,98 +170,105 @@ it("serves the current run's PR outage in inbox list, counts, detail, snapshot a
   }
 });
 
-it("removes a persisted approval from connected inboxes on the first CLI refresh", async () => {
-  vi.useFakeTimers({
-    toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
-  });
-  const dir = mkdtempSync(join(tmpdir(), "af-startup-inbox-"));
-  const token = "s".repeat(64);
-  const projectId = "project-cli";
-  const card = {
-    key: "run:run-1",
-    title: "CLI run",
-    origin: null,
-    host: null,
-    provider: null,
-    request_id: null,
-    run: "run-1",
-  };
-  const board = (cardState: string): AfBoardAllSnapshot => ({
-    schema: "af-board/1",
-    projects: [
-      {
-        id: projectId,
-        path: dir,
-        board: { runs: [], cards: [{ ...card, card_state: cardState }] },
-      },
-    ],
-  });
-  const invoker = vi.fn<(call: AfCall) => Promise<AfResult>>().mockResolvedValue({
-    code: 0,
-    stdout: JSON.stringify(board("WORKING")),
-    stderr: "",
-    timedOut: false,
-  });
-
-  try {
-    const projectionDb = ProjectionDb.forHome(dir);
-    try {
-      projectionDb.applySnapshot(board("NEEDS_YOU"));
-    } finally {
-      projectionDb.close();
-    }
-    const server = await startInProcessServer({
-      dataDir: dir,
-      port: 0,
-      token,
-      runner: false,
-      secrets: "memory",
-      checkSetupOnStart: false,
-      github: { sync: false },
-      invoker,
+it.each([
+  { state: "NEEDS_YOU", kind: "approval", delay: 0 },
+  { state: "ABORTING", kind: "cleanup_failed", delay: 31_000 },
+])(
+  "removes a $kind from connected inboxes on the first CLI refresh",
+  async ({ state, kind, delay }) => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+    });
+    const dir = mkdtempSync(join(tmpdir(), "af-startup-inbox-"));
+    const token = "s".repeat(64);
+    const projectId = "project-cli";
+    const card = {
+      key: "run:run-1",
+      title: "CLI run",
+      origin: null,
+      host: null,
+      provider: null,
+      request_id: null,
+      run: "run-1",
+    };
+    const board = (cardState: string): AfBoardAllSnapshot => ({
+      schema: "af-board/1",
+      projects: [
+        {
+          id: projectId,
+          path: dir,
+          board: { runs: [], cards: [{ ...card, card_state: cardState }] },
+        },
+      ],
+    });
+    const invoker = vi.fn<(call: AfCall) => Promise<AfResult>>().mockResolvedValue({
+      code: 0,
+      stdout: JSON.stringify(board("WORKING")),
+      stderr: "",
+      timedOut: false,
     });
 
     try {
-      const readSnapshot = async () => {
-        const res = await server.request("/api/snapshot", {
-          headers: { authorization: `Bearer ${token}` },
-        });
-        expect(res.status).toBe(200);
-        return Snapshot.parse(await res.json());
-      };
-      const ws = await server.connectWs();
-      const approval = { id: `af:${projectId}:${card.key}:approval`, kind: "approval" };
-      const initial = await readSnapshot();
-      expect(initial.inbox).toMatchObject([approval]);
-      expect(ws.messages.filter((msg) => msg.type === "inbox")).toMatchObject([
-        { items: [approval] },
-      ]);
-      expect(invoker).not.toHaveBeenCalled();
+      const projectionDb = ProjectionDb.forHome(dir);
+      try {
+        projectionDb.applySnapshot(board(state));
+      } finally {
+        projectionDb.close();
+      }
+      const server = await startInProcessServer({
+        dataDir: dir,
+        port: 0,
+        token,
+        runner: false,
+        secrets: "memory",
+        checkSetupOnStart: false,
+        github: { sync: false },
+        invoker,
+      });
 
-      await vi.advanceTimersByTimeAsync(60_000);
+      try {
+        const readSnapshot = async () => {
+          const res = await server.request("/api/snapshot", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(res.status).toBe(200);
+          return Snapshot.parse(await res.json());
+        };
+        if (delay) await vi.advanceTimersByTimeAsync(delay);
+        const ws = await server.connectWs();
+        const item = { id: `af:${projectId}:${card.key}:${kind}`, kind };
+        const initial = await readSnapshot();
+        expect(initial.inbox).toMatchObject([item]);
+        expect(ws.messages.filter((msg) => msg.type === "inbox")).toMatchObject([
+          { items: [item] },
+        ]);
+        expect(invoker).not.toHaveBeenCalled();
 
-      expect(invoker).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ argv: ["status", "--all", "--board"], kind: "read" }),
-      );
-      expect(await readSnapshot()).toMatchObject({ inbox: [], seq: initial.seq });
-      expect(ws.messages.filter((msg) => msg.type === "inbox")).toMatchObject([
-        { items: [approval] },
-        {
-          items: [],
-          afInboxVersion: {
-            serverId: initial.afInboxVersion?.serverId,
-            revision: (initial.afInboxVersion?.revision ?? 0) + 1,
+        await vi.advanceTimersByTimeAsync(60_000 - delay);
+
+        expect(invoker).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ argv: ["status", "--all", "--board"], kind: "read" }),
+        );
+        expect(await readSnapshot()).toMatchObject({ inbox: [], seq: initial.seq });
+        expect(ws.messages.filter((msg) => msg.type === "inbox")).toMatchObject([
+          { items: [item] },
+          {
+            items: [],
+            afInboxVersion: {
+              serverId: initial.afInboxVersion?.serverId,
+              revision: (initial.afInboxVersion?.revision ?? 0) + 1,
+            },
           },
-        },
-      ]);
-      ws.close();
+        ]);
+        ws.close();
+      } finally {
+        await server.close();
+      }
     } finally {
-      await server.close();
+      rmSync(dir, { recursive: true, force: true });
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  },
+);
 
 it("broadcasts live inbox updates for PR outages and CLI projection changes in default server startup", async () => {
   vi.useFakeTimers({
