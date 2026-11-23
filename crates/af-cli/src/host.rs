@@ -193,17 +193,9 @@ fn verify_claim_kit(common: &Path) -> Result<PathBuf, (String, u8)> {
             if let Err(why) = af_install::verified_kit_binary(&layout, &rec) {
                 return Err((format!("kit_damaged: repository kit is damaged: {why}"), 78));
             }
-            let matching_k12_kit = || {
-                rec.has_capability("afdesk/1")
-                    && af_install::self_exe()
-                        .and_then(fs::read)
-                        .is_ok_and(|bytes| {
-                            af_core::ledger::sha256_hex(&bytes) == rec.binary_sha256()
-                        })
-            };
-            if !rec.has_capability("afdesk/2") && !matching_k12_kit() {
+            if !rec.has_capability("afdesk/1") || !rec.has_capability("afdesk/2") {
                 return Err((
-                    "kit_too_old: host claim requires the current binary or capability afdesk/2"
+                    "kit_too_old: host claim requires capability afdesk/2 — run `af install` to upgrade"
                         .to_owned(),
                     78,
                 ));

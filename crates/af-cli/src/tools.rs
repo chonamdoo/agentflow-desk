@@ -599,14 +599,6 @@ fn read_tools_lock(path: &Path) -> std::io::Result<Vec<u8>> {
     control::read_regular_file_limited(path, MAX_TOOLS_LOCK_BYTES)
 }
 
-pub(crate) fn machine_digest(state_root: &Path) -> Option<String> {
-    let bytes = read_tools_lock(&state_root.join(TOOLS_LOCK_FILE)).ok()?;
-    let doc: Value = serde_json::from_slice(&bytes).ok()?;
-    let digest = doc["af"]["sha256"].as_str()?;
-    (doc["schema"].as_u64() == Some(TOOLS_LOCK_SCHEMA) && is_hex64(digest))
-        .then(|| digest.to_owned())
-}
-
 /// TOCTOU-free provider resolution from `<state_root>/tools.lock.json` for K3's gated
 /// `scope::run_work` (CONTRACTS.md §14, `#158 B11`).
 ///
