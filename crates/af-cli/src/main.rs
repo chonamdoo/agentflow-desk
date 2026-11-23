@@ -49,6 +49,7 @@ mod gitctl;
 mod gradle;
 mod hook;
 mod host;
+mod incident;
 mod integrate;
 mod interp;
 mod journal;
@@ -153,7 +154,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 46] = [
+const KNOWN: [&str; 47] = [
     "abort",
     "boundary",
     "cancel",
@@ -169,6 +170,7 @@ const KNOWN: [&str; 46] = [
     "handoff",
     "hook",
     "host",
+    "incident",
     "install",
     "kit",
     "merge",
@@ -205,7 +207,7 @@ const KNOWN: [&str; 46] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 14] = [
+const SELF_HANDLED: [&str; 15] = [
     "--version",
     "install",
     "uninstall",
@@ -213,6 +215,7 @@ const SELF_HANDLED: [&str; 14] = [
     "help",
     "boundary",
     "host",
+    "incident",
     "scope",
     "work",
     "abort",
@@ -279,6 +282,7 @@ enum Command {
     Hook(String, Option<String>),
     StackDetect(Vec<String>),
     Host(host::HostCommand),
+    Incident(incident::Verb),
     Stack(Vec<String>),
     Skill(Vec<String>),
     Recorder(recorder::Recorder),
@@ -382,6 +386,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["help", "sandbox", ..] => Some(Command::Help(sandbox_cmd::USAGE)),
         ["help", "install", ..] => Some(Command::Help(inst::USAGE)),
         ["help", "merge", ..] | ["merge", "--help" | "-h"] => Some(Command::Help(merge::USAGE)),
+        ["help", "incident", ..] => Some(Command::Help(incident::USAGE)),
         ["help", "uninstall", ..] => Some(Command::Help(af_install::uninstall::USAGE)),
         ["help", ..] => Some(Command::Help(USAGE)),
         ["kit", "assets", "--list"] => Some(Command::KitAssetsList),
@@ -435,6 +440,10 @@ fn parse(args: &[String]) -> Option<Command> {
             w.get(3).map(|h| (*h).to_owned()),
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
+        ["incident", ..] if incident::is_help_args(&args[1..]) => {
+            Some(Command::Help(incident::USAGE))
+        }
+        ["incident", rest @ ..] => incident::parse(rest).map(Command::Incident),
         ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
         ["doctor"] => Some(Command::Doctor(false)),
         ["doctor", "--refresh"] => Some(Command::Doctor(true)),
@@ -525,6 +534,7 @@ fn is_help_request(args: &[String]) -> bool {
         Some("merge") => matches!(args, [_, flag] if matches!(flag.as_str(), "--help" | "-h")),
         Some("skill") => skill_cmd::is_help_args(&args[1..]),
         Some("stack") => stack_staging::is_help_args(&args[1..]),
+        Some("incident") => incident::is_help_args(&args[1..]),
         _ => false,
     }
 }
@@ -563,6 +573,7 @@ fn pin_write_verb_label(args: &[String]) -> Option<&'static str> {
             Some("apply") => Some("stack apply"),
             _ => None,
         },
+        Some("incident") => incident::is_write_subcommand(eff.get(1).map(String::as_str)),
         _ => None,
     }
 }
@@ -983,6 +994,7 @@ fn run(command: &Command, global_all: bool, last_arg: Option<&OsStr>) -> Outcome
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
         Command::StackDetect(args) => stack::detect_command(args),
         Command::Host(command) => host::run(command),
+        Command::Incident(verb) => incident::run(verb.clone()),
         Command::Stack(args) => stack_staging::run(args),
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
