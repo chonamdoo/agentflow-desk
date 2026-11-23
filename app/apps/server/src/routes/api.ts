@@ -20,7 +20,7 @@ import {
   canonicalPath,
   DEFAULT_AF_LEGACY_GUARD,
 } from "../af/legacy-guard";
-import type { ProjectionDb } from "../af/projection-db";
+import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
 import type { AfCall, AfInvokeFn, AfInvokerLike } from "../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import { rowToAutomation } from "../db/rows";
@@ -65,7 +65,7 @@ export interface ApiContext {
   afGuard?: AfLegacyRouteGuard;
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   projectionStatus?: () => "pending" | "unavailable" | "ready";
-  refreshProjectDisplay?: () => Promise<void>;
+  refreshProjectDisplay?: (project?: ProjectionProjectRecord) => Promise<void>;
   getContainment?: ReturnType<typeof createContainmentReader>["cached"];
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
@@ -147,10 +147,7 @@ export function createApi(ctx: ApiContext) {
         const projection = getProjectionDb();
         const showStateRoot =
           projection?.isInitialized() || ctx.projectionStatus?.() === "unavailable";
-        const [machineStateRoot] = await Promise.all([
-          showStateRoot ? getMachineStateRoot() : null,
-          ctx.refreshProjectDisplay?.(),
-        ]);
+        const machineStateRoot = showStateRoot ? await getMachineStateRoot() : null;
         lastSnapshotTime = Math.max(lastSnapshotTime + 1, Date.now());
         return c.json(
           buildSnapshot(
@@ -183,7 +180,7 @@ export function createApi(ctx: ApiContext) {
       .route("/prs", prRoutes(s))
       .route("/github", githubRoutes(s))
       .route("/sessions", sessionGithubRoutes(s))
-      .route("/sessions", sessionRoutes(s, ctx.network.token, afGuard))
+      .route("/sessions", sessionRoutes(s, ctx.network.token, afGuard, ctx.refreshProjectDisplay))
       .route("/sessions", workbenchRoutes(s, afGuard))
       .route("/sessions", sessionBrowserRoutes(s))
       .route("/browser", browserRoutes(s))

@@ -211,10 +211,11 @@ function resolveActionCall(
       throw conflict("Action choices are not available in projection", "action_unavailable");
     }
     const matched = resolveActionChoice(input, action.choices);
-    if (!matched) {
+    const parsed = AfConditionalChoiceArgv.safeParse(matched?.argv);
+    if (!parsed.success || parsed.data[5] !== input.run || parsed.data[10] !== action.decision) {
       throw conflict("Action choice is not available in projection", "action_unavailable");
     }
-    return { argv: [...matched.argv] };
+    return { argv: parsed.data };
   }
   if (!isValidArgv(action.argv)) {
     throw conflict("Action argv is not available in projection", "action_unavailable");

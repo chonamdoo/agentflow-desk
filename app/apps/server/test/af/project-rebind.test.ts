@@ -18,6 +18,56 @@ import {
 import { sampleSession } from "../helpers";
 import { removeTree } from "../support/remove-tree";
 
+it("keeps a regular session and project settings on their AF UUIDv7 after same-path registration", () => {
+  const app = openDatabase(":memory:");
+  const projection = new ProjectionDb(":memory:");
+  const path = join(tmpdir(), "af-uuidv7-reused-path");
+  const firstId = "019aaf62-18c0-7ba3-ae5f-52fb218778f1";
+  const secondId = "019aaf63-02a0-71cd-86be-9c7ace4f1bb2";
+  const board = { cards: [], runs: [] };
+  const store = new EventStore(app.db);
+  const readStored = () => app.db.select().from(projectsTable).all().map(rowToProject);
+  try {
+    projection.applySnapshot({
+      schema: "af-board/1",
+      projects: [{ id: firstId, path, board }],
+    });
+    const project = {
+      ...afProjectDefaults({ id: firstId, path, kit: null }, []),
+      defaultBranch: "release",
+    };
+    const session = {
+      ...sampleSession,
+      projectId: firstId,
+      scope: { projectId: firstId },
+    };
+    store.append([
+      { type: "project.created", sessionId: null, payload: { project } },
+      { type: "session.created", sessionId: session.id, payload: { session } },
+    ]);
+    const seq = store.headSeq();
+    projection.applySnapshot({ schema: "af-board/1", projects: [] });
+    afProjectView(readStored(), projection, app.db).saveLinks();
+    projection.applySnapshot({
+      schema: "af-board/1",
+      projects: [{ id: secondId, path, board }],
+    });
+
+    const view = afProjectView(readStored(), projection, app.db);
+    view.saveLinks();
+    expect(store.headSeq()).toBe(seq);
+    expect(view.storageIds(secondId)).toEqual([secondId]);
+    expect(view.get(secondId)).toMatchObject({ id: secondId, defaultBranch: "main" });
+    expect(readStored()).toMatchObject([{ id: firstId, defaultBranch: "release" }]);
+    expect(snapshotSessions(app.db).map(view.publicSession)).toMatchObject([
+      { id: session.id, projectId: firstId, scope: { projectId: firstId } },
+    ]);
+  } finally {
+    projection.close();
+    app.close();
+  }
+});
+
 it("preserves session attribution and archive counts across rebind, projection.db rebuild, unregister, old-path reuse, and re-registration", async () => {
   const dir = mkdtempSync(join(tmpdir(), "codeden-af-rebind-"));
   const projPath = projectionDbPath(dir);
@@ -27,6 +77,8 @@ it("preserves session attribution and archive counts across rebind, projection.d
   const oldPath = join(dir, "old");
   const newPath = join(dir, "rebound");
   const thirdPath = join(dir, "reregistered");
+  const afA = "019aaf65-18c0-7e00-8451-55b193543a15";
+  const afB = "019aaf65-20a0-7341-a5f0-309b0e8c532e";
   const board = { cards: [], runs: [] };
   const readStored = () => app.db.select().from(projectsTable).all().map(rowToProject);
   try {
@@ -55,7 +107,7 @@ it("preserves session attribution and archive counts across rebind, projection.d
         payload: { session: archivedLegacy },
       },
     ]);
-    projection.replaceProject({ id: "af-a", path: oldPath, board });
+    projection.replaceProject({ id: afA, path: oldPath, board });
     afProjectView([project], projection, app.db).saveLinks();
 
     expect(
@@ -64,21 +116,21 @@ it("preserves session attribution and archive counts across rebind, projection.d
         .from(projectsTable)
         .all()
         .map((r) => r.id),
-    ).toEqual(["af-a"]);
+    ).toEqual([afA]);
     expect(app.db.select().from(sessionsTable).all()).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
+      { id: archivedLegacy.id, projectId: afA, scope: { projectId: afA } },
     ]);
 
     const reboundSnapshot = {
       schema: "af-board/1" as const,
       projects: [
-        { id: "af-b", path: oldPath, board },
-        { id: "af-a", path: newPath, board },
+        { id: afB, path: oldPath, board },
+        { id: afA, path: newPath, board },
       ],
     };
     projection.applySnapshot(reboundSnapshot);
     afProjectView(readStored(), projection, app.db).saveLinks();
-    expect(readStored().find((p) => p.id === "af-a")?.path).toBe(newPath);
+    expect(readStored().find((p) => p.id === afA)?.path).toBe(newPath);
 
     projection.close();
     await removeTree(projPath);
@@ -92,57 +144,57 @@ it("preserves session attribution and archive counts across rebind, projection.d
         count,
       ]),
     );
-    expect(rebuiltCounts).toEqual({ "af-a": 1 });
+    expect(rebuiltCounts).toEqual({ [afA]: 1 });
     expect(snapshotSessions(app.db).map(rebuiltView.publicSession)).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
+      { id: archivedLegacy.id, projectId: afA, scope: { projectId: afA } },
     ]);
-    expect(rebuiltView.storageIds("af-b")).toEqual(["af-b"]);
-    expect(rebuiltView.storageIds("af-a")).toEqual(["af-a"]);
+    expect(rebuiltView.storageIds(afB)).toEqual([afB]);
+    expect(rebuiltView.storageIds(afA)).toEqual([afA]);
     expect(
-      archivedSessionsPage(app.db, rebuiltView.storageIds("af-b"), { limit: 10 }).sessions,
+      archivedSessionsPage(app.db, rebuiltView.storageIds(afB), { limit: 10 }).sessions,
     ).toEqual([]);
     expect(
-      archivedSessionsPage(app.db, rebuiltView.storageIds("af-a"), { limit: 10 }).sessions,
+      archivedSessionsPage(app.db, rebuiltView.storageIds(afA), { limit: 10 }).sessions,
     ).toMatchObject([{ id: archivedLegacy.id }]);
-    expect(rebuiltView.get("af-a")).toMatchObject({ id: "af-a", path: newPath });
-    expect(rebuiltView.list().map((entry) => entry.id)).toEqual(["af-b", "af-a"]);
+    expect(rebuiltView.get(afA)).toMatchObject({ id: afA, path: newPath });
+    expect(rebuiltView.list().map((entry) => entry.id)).toEqual([afB, afA]);
 
     const reusedOldPathSnapshot = {
       schema: "af-board/1" as const,
-      projects: [{ id: "af-b", path: oldPath, board }],
+      projects: [{ id: afB, path: oldPath, board }],
     };
     rebuilt.applySnapshot(reusedOldPathSnapshot);
     const reusedView = afProjectView(readStored(), rebuilt, app.db);
     reusedView.saveLinks();
-    expect(reusedView.storageIds("af-b")).toEqual(["af-b"]);
-    expect(reusedView.storageIds("af-a")).toEqual(["af-a"]);
+    expect(reusedView.storageIds(afB)).toEqual([afB]);
+    expect(reusedView.storageIds(afA)).toEqual([afA]);
     expect(
-      archivedSessionsPage(app.db, reusedView.storageIds("af-b"), { limit: 10 }).sessions,
+      archivedSessionsPage(app.db, reusedView.storageIds(afB), { limit: 10 }).sessions,
     ).toEqual([]);
     expect(snapshotSessions(app.db).map(reusedView.publicSession)).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
+      { id: archivedLegacy.id, projectId: afA, scope: { projectId: afA } },
     ]);
 
     const reregisteredSnapshot = {
       schema: "af-board/1" as const,
       projects: [
-        { id: "af-b", path: oldPath, board },
-        { id: "af-a", path: thirdPath, board },
+        { id: afB, path: oldPath, board },
+        { id: afA, path: thirdPath, board },
       ],
     };
     rebuilt.applySnapshot(reregisteredSnapshot);
     const restoredView = afProjectView(readStored(), rebuilt, app.db);
     restoredView.saveLinks();
-    expect(readStored().find((p) => p.id === "af-a")?.path).toBe(thirdPath);
-    expect(restoredView.get("af-a")).toMatchObject({ id: "af-a", path: thirdPath });
+    expect(readStored().find((p) => p.id === afA)?.path).toBe(thirdPath);
+    expect(restoredView.get(afA)).toMatchObject({ id: afA, path: thirdPath });
     expect(
-      archivedSessionsPage(app.db, restoredView.storageIds("af-a"), { limit: 10 }).sessions,
-    ).toMatchObject([{ id: archivedLegacy.id, projectId: "af-a" }]);
+      archivedSessionsPage(app.db, restoredView.storageIds(afA), { limit: 10 }).sessions,
+    ).toMatchObject([{ id: archivedLegacy.id, projectId: afA }]);
     expect(
-      archivedSessionsPage(app.db, restoredView.storageIds("af-b"), { limit: 10 }).sessions,
+      archivedSessionsPage(app.db, restoredView.storageIds(afB), { limit: 10 }).sessions,
     ).toEqual([]);
     expect(snapshotSessions(app.db).map(restoredView.publicSession)).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
+      { id: archivedLegacy.id, projectId: afA, scope: { projectId: afA } },
     ]);
 
     const replayed = openDatabase(":memory:");
@@ -157,11 +209,11 @@ it("preserves session attribution and archive counts across rebind, projection.d
           .from(projectsTable)
           .all()
           .map((r) => ({ id: r.id, path: r.path })),
-      ).toEqual([{ id: "af-a", path: thirdPath }]);
+      ).toEqual([{ id: afA, path: thirdPath }]);
       expect(replayed.db.select().from(sessionsTable).all()).toMatchObject([
-        { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
+        { id: archivedLegacy.id, projectId: afA, scope: { projectId: afA } },
       ]);
-      expect(archivedSessionCounts(replayed.db)).toEqual({ "af-a": 1 });
+      expect(archivedSessionCounts(replayed.db)).toEqual({ [afA]: 1 });
     } finally {
       replayed.close();
     }

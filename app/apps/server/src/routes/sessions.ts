@@ -7,7 +7,6 @@ import {
   HandoffSessionRequest,
   type HandoffSessionResponse,
   ListSessionsQuery,
-  type Project,
   type QueuedMessageList,
   RespondRequest,
   ReviewSessionRequest,
@@ -27,9 +26,10 @@ import {
   isPureSlashCommand,
   isSessionTurnActive,
 } from "../af/legacy-guard";
+import type { ProjectionProjectRecord } from "../af/projection-db";
 import type { AppServices } from "../services/container";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
-import { afProjectDefaults, afProjectView } from "../services/projects/af-projects";
+import { afProjectView } from "../services/projects/af-projects";
 import { clientItemRecord } from "../services/sessions/client-items";
 import { exportSessionTranscript } from "../services/sessions/transcript-export";
 import { jsonBody, queryOf } from "./validate";
@@ -39,7 +39,12 @@ import { jsonBody, queryOf } from "./validate";
  * fork, handoff, review, export as Markdown, archive (removes the worktree, §9), unarchive and the
  * queued-message tray. `installToken` is hidden from exports wherever it appears.
  */
-export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLegacyRouteGuard) {
+export function sessionRoutes(
+  s: AppServices,
+  installToken: string,
+  guard?: AfLegacyRouteGuard,
+  refreshProjectDisplay?: (project: ProjectionProjectRecord) => Promise<void>,
+) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const projectView = () =>
     afProjectView(
@@ -59,17 +64,15 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
       .post("/", jsonBody(StartSessionRequest), async (c) => {
         const req = c.req.valid("json");
         let projectPath: string | null = null;
-        let projectToMaterialize: Project | null = null;
+        let projectToMaterialize: ProjectionProjectRecord | undefined;
         if (req.projectId) {
-          const storedProjects = s.projects.list({ includeArchived: true });
-          const db = typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb;
-          const view = afProjectView(storedProjects, db, s.db, s.store);
+          const view = projectView();
           const af = view.projected(req.projectId);
           if (af) {
             projectPath = af.path;
             const stored = view.storageProject(req.projectId);
             req.projectId = stored?.id ?? af.id;
-            if (!stored) projectToMaterialize = afProjectDefaults(af, storedProjects);
+            if (!stored) projectToMaterialize = af;
           } else {
             try {
               projectPath = s.projects.get(req.projectId).path;
@@ -85,13 +88,22 @@ export function sessionRoutes(s: AppServices, installToken: string, guard?: AfLe
           if (joinTarget) afGuard.assertAfSessionLive(joinTarget, "messages");
         }
         if (projectToMaterialize) {
-          s.store.append([
-            {
-              type: "project.created",
-              sessionId: null,
-              payload: { project: projectToMaterialize },
-            },
-          ]);
+          const id = projectToMaterialize.id;
+          let view = projectView();
+          if (view.get(id)?.kind !== "github" && refreshProjectDisplay) {
+            await refreshProjectDisplay(projectToMaterialize);
+            view = projectView();
+            const current = view.projected(id);
+            if (!current) throw notFound(`No project ${id}`, "project_not_found");
+            afGuard.assertCreateSessionAllowed(req, current.path);
+          }
+          const stored = view.storageProject(id);
+          if (stored) req.projectId = stored.id;
+          else {
+            const project = view.get(id);
+            if (!project) throw notFound(`No project ${id}`, "project_not_found");
+            s.store.append([{ type: "project.created", sessionId: null, payload: { project } }]);
+          }
         }
         const result = await s.sessions.start(req);
         if (result.status !== "conflict") {

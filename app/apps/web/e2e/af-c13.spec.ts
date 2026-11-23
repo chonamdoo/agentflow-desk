@@ -417,7 +417,18 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     const repo = server.repo;
     const decisionWorktree = join(repo, "wt", "decision");
     const approveArgv = ["continue", "--run", "run-app", "--approve", "approval-e2e"];
-    const choiceArgv = ["decision", "answer", "--worktree", decisionWorktree, "safe"];
+    const choicePrefix = [
+      "decision",
+      "answer",
+      "--worktree",
+      decisionWorktree,
+      "--run",
+      "run-decision",
+      "--option",
+    ];
+    const legacyChoiceArgv = [...choicePrefix, "1", "--", "decision-e2e"];
+    const choiceArgv = [...choicePrefix, "2", "--if-unanswered", "--", "decision-e2e"];
+    const decisionId = "af:proj-inbox:card-needs-decision:question:0";
 
     seedE2eSnapshot({
       schema: "af-board/1",
@@ -467,6 +478,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                     op: "approve",
                     label: "작업 승인하기",
                     approval_id: "approval-e2e",
+                    question: `승인 필요 작업\n${"승인 요청의 검토 내용\n".repeat(40)}`,
                     argv: approveArgv,
                   },
                 ],
@@ -493,7 +505,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                       {
                         label: "빠르게 실행",
                         value: "fast",
-                        argv: ["decision", "answer", "--worktree", decisionWorktree, "fast"],
+                        argv: legacyChoiceArgv,
                       },
                       { label: "안전하게 실행", value: "safe", argv: choiceArgv },
                     ],
@@ -506,6 +518,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       ],
     });
 
+    await page.setViewportSize({ width: 1100, height: 600 });
     await openPage(page, "/inbox");
     const inboxEntry = page.getByTestId(
       "af-inbox-entry-af:proj-inbox:card-needs-approval:approval:0",
@@ -513,11 +526,23 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(inboxEntry).toBeVisible();
     await expect(inboxEntry.getByText("승인 필요 작업")).toBeVisible();
 
-    const decisionEntry = page.getByTestId(
-      "af-inbox-entry-af:proj-inbox:card-needs-decision:question:0",
-    );
+    const decisionEntry = page.getByTestId(`af-inbox-entry-${decisionId}`);
     await expect(decisionEntry).toBeVisible();
+    await expect(decisionEntry).not.toBeInViewport();
     await expect(decisionEntry.getByText("실행 방식을 선택하세요")).toBeVisible();
+    const snapshotGate = Promise.withResolvers<void>();
+    await page.route("**/api/snapshot", async (route) => {
+      await snapshotGate.promise;
+      await route.continue();
+    });
+    try {
+      await page.goto(new URL(`/inbox?item=${encodeURIComponent(decisionId)}`, page.url()).href);
+      await expect(page.getByRole("status", { name: "Loading the inbox" })).toBeVisible();
+    } finally {
+      snapshotGate.resolve();
+    }
+    await expect(page.locator('[data-focused="true"]')).toContainText("실행 방식을 선택하세요");
+    await expect(decisionEntry).toBeInViewport();
 
     const approveBtn = inboxEntry.getByTestId("af-inbox-approve");
     await expect(approveBtn).toBeVisible();
@@ -533,12 +558,35 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(inboxEntry).toHaveCount(0);
     await expect(decisionEntry).toBeVisible();
 
+    const [legacyRes] = await Promise.all([
+      page.waitForResponse((res) => new URL(res.url()).pathname === "/api/af/act"),
+      decisionEntry.getByRole("button", { name: "빠르게 실행" }).click(),
+    ]);
+    expect(legacyRes.status()).toBe(409);
+    expect(await legacyRes.json()).toMatchObject({ error: { code: "action_unavailable" } });
+    expect(
+      readAfCalls().filter((call) => call.kind === "write" && call.argv[0] === "decision"),
+    ).toEqual([]);
+    await expect(decisionEntry).toBeVisible();
+
     const [decisionRes] = await Promise.all([
       page.waitForResponse((res) => res.url().includes("/api/af/act") && res.status() === 200),
       decisionEntry.getByRole("button", { name: "안전하게 실행" }).click(),
     ]);
     expect(decisionRes.status()).toBe(200);
+    expect(decisionRes.request().postDataJSON()).toEqual({
+      project: "proj-inbox",
+      run: "run-decision",
+      op: "decide",
+      index: 0,
+      action_key: expect.any(String),
+      choice: "안전하게 실행",
+      choice_key: expect.any(String),
+    });
     await expectHumanCall(choiceArgv);
+    expect(
+      readAfCalls().filter((call) => call.kind === "write" && call.argv[0] === "decision"),
+    ).toHaveLength(1);
     await expect(decisionEntry).toHaveCount(0);
   });
 });

@@ -10,7 +10,7 @@ import { createContainmentReader } from "./containment";
 import { createAfInvoker } from "./invoke";
 import { canonicalPath, createAfLegacyRouteGuard } from "./legacy-guard";
 import { createLiveAfLegacyGuard } from "./live-legacy-guard";
-import { ProjectionDb, projectionDbPath } from "./projection-db";
+import { ProjectionDb, type ProjectionProjectRecord, projectionDbPath } from "./projection-db";
 import { projectionSnapshot } from "./projection-snapshot";
 import { Projector } from "./projector";
 import type { AfInvokeFn, AfInvokerLike } from "./routes-table";
@@ -61,33 +61,46 @@ function openProjection(
   }
 }
 
-function githubDisplayRefresh(projection: ProjectionDb, callbacks: AfServerCallbacks) {
+function githubDisplayRefresh(
+  projection: ProjectionDb,
+  callbacks: AfServerCallbacks,
+  notifyDisplayUpdated: () => void,
+  signal: AbortSignal,
+) {
   const inFlight = new Map<string, Promise<void>>();
-  return async () => {
-    if (!projection.isInitialized()) return;
-    await Promise.all(
-      projection.getProjects().map((project) => {
-        if (!isAbsolute(project.path)) return undefined;
-        const path = canonicalPath(project.path);
-        if (!projection.needsGithubDisplayRefresh(project.id, path)) return undefined;
-        const key = JSON.stringify([project.id, project.path, path]);
-        const pending = inFlight.get(key);
-        if (pending) return pending;
-        const probe = callbacks
-          .detectRegisteredGithub(project.path)
-          .then((display) => {
-            if (canonicalPath(project.path) === path) {
-              projection.rememberGithubDisplay(project, path, display);
-            }
-          })
-          .catch((error) => {
-            callbacks.log(`Failed to refresh registered GitHub display: ${errorMessage(error)}`);
-          })
-          .finally(() => inFlight.delete(key));
-        inFlight.set(key, probe);
-        return probe;
-      }),
-    );
+  const refreshOne = (project: ProjectionProjectRecord, retryUncached = false) => {
+    if (!isAbsolute(project.path)) return;
+    const path = canonicalPath(project.path);
+    if (
+      !projection.needsGithubDisplayRefresh(project.id, path) &&
+      (!retryUncached || projection.getGithubDisplay(project.id, path))
+    ) {
+      return;
+    }
+    const key = JSON.stringify([project.id, project.path, path]);
+    const pending = inFlight.get(key);
+    if (pending) return pending;
+    const probe = callbacks
+      .detectRegisteredGithub(project.path)
+      .then((display) => {
+        if (signal.aborted || canonicalPath(project.path) !== path) return;
+        projection.rememberGithubDisplay(project, path, display);
+        notifyDisplayUpdated();
+      })
+      .catch((error) => {
+        callbacks.log(`Failed to refresh registered GitHub display: ${errorMessage(error)}`);
+      })
+      .finally(() => inFlight.delete(key));
+    inFlight.set(key, probe);
+    return probe;
+  };
+  return async (project?: ProjectionProjectRecord) => {
+    if (signal.aborted || !projection.isInitialized()) return;
+    if (project) {
+      await refreshOne(project, true);
+      return;
+    }
+    await Promise.all(projection.getProjects().map((entry) => refreshOne(entry)));
   };
 }
 
@@ -99,7 +112,6 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
   const projectionDb = openProjection(home, opts.projectionDb, callbacks.log);
   const shutdown = new AbortController();
   const containment = createContainmentReader(invoke);
-  const refreshGithubDisplay = projectionDb && githubDisplayRefresh(projectionDb, callbacks);
   const displayJson = (projection: ProjectionDb) =>
     JSON.stringify({
       github: callbacks.projectView(projection).githubDisplay(),
@@ -113,11 +125,13 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     lastDisplayJson = json;
     callbacks.onProjectionUpdated();
   };
-  const refreshProjectDisplay = async () => {
+  const refreshGithubDisplay =
+    projectionDb &&
+    githubDisplayRefresh(projectionDb, callbacks, notifyDisplayUpdated, shutdown.signal);
+  const refreshProjectDisplay = async (project?: ProjectionProjectRecord) => {
     if (projectionStatus() !== "ready") return;
     try {
-      await refreshGithubDisplay?.();
-      notifyDisplayUpdated();
+      await refreshGithubDisplay?.(project);
     } catch (error) {
       callbacks.log(`Failed to refresh registered GitHub display: ${errorMessage(error)}`);
     }

@@ -111,17 +111,19 @@ it.each(["folder", "clone", "clone then AF rejection", "clone then snapshot fail
         expect(invoke.mock.calls.filter(([call]) => call.argv[0] === "project")).toHaveLength(2);
         await wiring.projector?.refresh();
       }
-      expect((await readSnapshot()).projects).toMatchObject([
-        source === "folder"
-          ? { id: "af-new", path, kind: "local" }
-          : {
-              id: "af-new",
-              path,
-              kind: "github",
-              defaultBranch: "release",
-              github: { owner: "Owner", repo: "Repo", defaultBranch: "release" },
-            },
-      ]);
+      await expect
+        .poll(async () => (await readSnapshot()).projects)
+        .toMatchObject([
+          source === "folder"
+            ? { id: "af-new", path, kind: "local" }
+            : {
+                id: "af-new",
+                path,
+                kind: "github",
+                defaultBranch: "release",
+                github: { owner: "Owner", repo: "Repo", defaultBranch: "release" },
+              },
+        ]);
       for (const resource of ["files", "checks", "sessions/archived"]) {
         const response = await app.request(`/api/projects/af-new/${resource}`);
         expect(response.status).toBe(200);
@@ -144,7 +146,99 @@ const doctorResult = {
   timedOut: false,
 };
 
-it("rebuilds terminal-registered GitHub display from git, including the first cold snapshot", async () => {
+it.each(["cold", "cached"] as const)(
+  "starts the first regular session with %s GitHub metadata for a CLI-registered repository",
+  async (cache) => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-af-first-session-"));
+    const db = openDatabase(":memory:");
+    const projection = new ProjectionDb(":memory:");
+    const path = join(home, "registered");
+    const otherPath = join(home, "other");
+    const id = "019aaf64-11c0-7f13-8232-e9269531468b";
+    const board: AfBoardAllSnapshot = {
+      schema: "af-board/1",
+      projects: [
+        { id, path, board: { cards: [], runs: [] } },
+        {
+          id: "019aaf64-33c0-7e11-9012-b39cff7551ac",
+          path: otherPath,
+          board: { cards: [], runs: [] },
+        },
+      ],
+    };
+    const gitPending = Promise.withResolvers<Awaited<ReturnType<Exec>>>();
+    const exec = vi.fn<Exec>((command, args, opts) =>
+      args[1] === otherPath ? gitPending.promise : runTool(command, args, opts),
+    );
+    const { app, wiring, services } = mountAfApi(
+      { home, db, projection, exec },
+      async ({ argv }) => {
+        if (argv.includes("--watch")) return new Promise<never>(() => {});
+        if (argv[0] === "doctor") return doctorResult;
+        return { code: 0, stdout: JSON.stringify(board), stderr: "", timedOut: false };
+      },
+    );
+    try {
+      mkdirSync(path);
+      mkdirSync(otherPath);
+      execFileSync("git", ["init", "-q", "--initial-branch=feature"], { cwd: path });
+      const remoteUrl = "git@github.com:Owner/Repo.git";
+      execFileSync("git", ["remote", "add", "origin", remoteUrl], { cwd: path });
+      execFileSync(
+        "git",
+        ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"],
+        { cwd: path },
+      );
+      if (cache === "cached") {
+        projection.applySnapshot(board);
+        const project = projection.getProjects()[0];
+        if (!project) throw new Error("Missing registered project");
+        projection.rememberGithubDisplay(
+          project,
+          path,
+          await services.projects.detectRegisteredGithub(path),
+        );
+        exec.mockClear();
+      }
+      wiring.start();
+      await wiring.projector?.refresh();
+      expect(services.projects.list({ includeArchived: true })).toEqual([]);
+
+      const atStart = vi.fn();
+      const start = vi.spyOn(services.sessions, "start").mockImplementation(async (request) => {
+        atStart(services.projects.get(request.projectId ?? ""));
+        return { status: "skipped" };
+      });
+      const response = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectId: id, provider: "fake", workspace: { mode: "worktree" } }),
+      });
+      const expected = {
+        id,
+        path,
+        kind: "github",
+        defaultBranch: "release",
+        github: { owner: "Owner", repo: "Repo", defaultBranch: "release", remoteUrl },
+      };
+      expect(response.status).toBe(200);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(atStart).toHaveBeenCalledWith(expect.objectContaining(expected));
+      expect(services.projects.get(id)).toMatchObject(expected);
+      expect(
+        exec.mock.calls.filter(([, args]) => args[1] === path && args[2] === "rev-parse"),
+      ).toHaveLength(cache === "cold" ? 1 : 0);
+    } finally {
+      wiring.stop();
+      gitPending.resolve({ ...doctorResult, code: 128, notFound: false, path: "git" });
+      projection.close();
+      db.close();
+      await removeTree(home);
+    }
+  },
+);
+
+it("rebuilds terminal-registered GitHub display from git and publishes it to snapshots", async () => {
   const home = mkdtempSync(join(tmpdir(), "codeden-af-project-display-"));
   const db = openDatabase(":memory:");
   const projectionPath = join(home, "projection.db");
@@ -194,6 +288,7 @@ it("rebuilds terminal-registered GitHub display from git, including the first co
     await mounted.wiring.projector?.refresh();
     expect(projection.getStats().rebuildCount).toBe(1);
     expect(mounted.onProjectionUpdated).toHaveBeenCalledTimes(updatesBeforeRebuild + 1);
+    expect(await (await mounted.app.request("/api/projects")).json()).toMatchObject([expected]);
     const rebuilt = Snapshot.parse(await (await mounted.app.request("/api/snapshot")).json());
     expect(rebuilt.projects).toMatchObject([expected]);
 
@@ -205,12 +300,8 @@ it("rebuilds terminal-registered GitHub display from git, including the first co
     mounted = mountAfApi({ home, db, projection, exec }, invoke);
     mounted.wiring.start();
     await mounted.wiring.projector?.refresh();
-    const responses = await Promise.all([
-      mounted.app.request("/api/snapshot"),
-      mounted.app.request("/api/projects"),
-    ]);
-    const [snapshotResponse, projectsResponse] = responses;
-    const snapshot = Snapshot.parse(await snapshotResponse.json());
+    const projectsResponse = await mounted.app.request("/api/projects");
+    const snapshot = Snapshot.parse(await (await mounted.app.request("/api/snapshot")).json());
     expect(snapshot.projects).toMatchObject([expected]);
     expect(await projectsResponse.json()).toMatchObject([expected]);
     expect(JSON.stringify(projection.dumpSnapshot())).not.toContain("fixture-secret");

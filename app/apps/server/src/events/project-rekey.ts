@@ -27,7 +27,8 @@ import {
 import type { Tx } from "./projection-db";
 import type { EventStore } from "./store";
 
-export const LEGACY_PROJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const LEGACY_PROJECT_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function replaceJsonProjectId<T extends object>(value: T, oldId: string, newId: string): T {
   return "projectId" in value && (value as { projectId?: unknown }).projectId === oldId

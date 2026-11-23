@@ -1563,20 +1563,22 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       "3",
     ];
     const specConfirmArgv = ["spec", "confirm", "--worktree", "/tmp/af-repos/proj-1/int-run"];
-    const choice0Argv = [
+    const choiceArgv = (run: string, option: string) => [
       "decision",
       "answer",
       "--worktree",
       "/tmp/af-repos/proj-1/int-run",
-      "opt-0",
+      "--run",
+      run,
+      "--option",
+      option,
+      "--if-unanswered",
+      "--",
+      "d1",
     ];
-    const choice1Argv = [
-      "decision",
-      "answer",
-      "--worktree",
-      "/tmp/af-repos/proj-1/int-run",
-      "opt-1",
-    ];
+    const choice0Argv = choiceArgv("run-act", "1");
+    const choice1Argv = choiceArgv("run-act", "2");
+    const choice0C4Argv = choiceArgv("run-c4", "1");
 
     const parsedActions: BoardAction[] = [
       { op: "approve", label: "Approve", argv: approveArgv },
@@ -1603,7 +1605,19 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
           origin: "card:c4",
           card_state: "NEEDS_YOU",
           desired: "live",
-          row: { actions: parsedActions },
+          row: {
+            actions: parsedActions.map((action) =>
+              action.op === "decide"
+                ? {
+                    ...action,
+                    choices: [
+                      { label: "Fast", argv: choice0C4Argv },
+                      { label: "Safe", argv: choiceArgv("run-c4", "2") },
+                    ],
+                  }
+                : action,
+            ),
+          },
         },
       },
     });
@@ -1646,8 +1660,8 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       },
       {
         body: { project: "proj-1", run: "run-c4", op: "decide", index: 3, choice: 0 },
-        expectedArgv: choice0Argv,
-        choiceKey: afActionChoiceKey({ label: "Fast", argv: choice0Argv }),
+        expectedArgv: choice0C4Argv,
+        choiceKey: afActionChoiceKey({ label: "Fast", argv: choice0C4Argv }),
       },
     ];
 
@@ -1715,27 +1729,39 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       label: "Approve",
       argv: ["continue", "--run", run, "--approve", token],
     });
-    const choice = (value: string) => ({
+    const choice = (id: string, option: string) => ({
       label: "Continue",
-      argv: ["decision", "answer", "--worktree", "/wt", value],
+      argv: [
+        "decision",
+        "answer",
+        "--worktree",
+        "/wt",
+        "--run",
+        run,
+        "--option",
+        option,
+        "--if-unanswered",
+        "--",
+        id,
+      ],
     });
-    const decision = (id: string, value: string) => ({
+    const decision = (id: string, option: string) => ({
       op: "decide",
       decision: id,
       question: "Proceed?",
-      choices: [choice(value)],
+      choices: [choice(id, option)],
     });
     const cases = [
       { rendered: approval("old"), projected: approval("new"), selection: {} },
       {
-        rendered: decision("d1", "continue"),
-        projected: decision("d2", "continue"),
-        selection: { choice: 0, choice_key: afActionChoiceKey(choice("continue")) },
+        rendered: decision("d1", "1"),
+        projected: decision("d2", "1"),
+        selection: { choice: 0, choice_key: afActionChoiceKey(choice("d1", "1")) },
       },
       {
-        rendered: decision("d1", "old"),
-        projected: decision("d1", "new"),
-        selection: { choice: "Continue", choice_key: afActionChoiceKey(choice("old")) },
+        rendered: decision("d1", "1"),
+        projected: decision("d1", "2"),
+        selection: { choice: "Continue", choice_key: afActionChoiceKey(choice("d1", "1")) },
       },
     ];
     for (const { rendered, projected, selection } of cases) {
@@ -1843,11 +1869,10 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         choice: 0,
         choice_key: afActionChoiceKey(option),
       }),
-    ).toMatchObject({ status: 200, json: { code: 2, stderr: alreadyAnswered } });
-    expect(h.calls.slice(-2).map((call) => [call.argv, call.stdin])).toEqual([
-      [approval.argv, undefined],
-      [option.argv, undefined],
-    ]);
+    ).toMatchObject({ status: 409, json: { error: { code: "action_unavailable" } } });
+    expect(h.calls).toHaveLength(7);
+    expect(h.calls.at(-1)).toMatchObject({ argv: approval.argv });
+    expect(h.calls.at(-1)?.stdin).toBeUndefined();
     h.calls.length = 0;
 
     for (const invalid of [
@@ -1860,6 +1885,32 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
       expect(rejected.status).toBe(409);
       expect(rejected.json).toMatchObject({ error: { code: "action_unavailable" } });
     }
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("rejects a conditionless legacy board choice without invoking af", async () => {
+    const h = createHarness();
+    const project = "proj-1";
+    const run = "run-legacy-choice";
+    const choice = {
+      label: "Safe",
+      argv: ["decision", "answer", "--worktree", "/wt", "--run", run, "--option", "2", "--", "d1"],
+    };
+    const action = { op: "decide", decision: "d1", choices: [choice] };
+    h.setRun(project, run, { project, run, actions: [action] });
+    const response = await postOp(h.app, "act", {
+      project,
+      run,
+      op: "decide",
+      index: 0,
+      action_key: afActionKey(action),
+      choice: 0,
+      choice_key: afActionChoiceKey(choice),
+    });
+    expect(response).toMatchObject({
+      status: 409,
+      json: { error: { code: "action_unavailable" } },
+    });
     expect(h.calls).toHaveLength(0);
   });
 

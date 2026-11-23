@@ -167,7 +167,7 @@ it.each(["github", "origin", "doctor", "both"] as const)(
   },
 );
 
-it("serves cards and inbox during a hung doctor and resyncs Git before the scan ends", async () => {
+it("serves cards and inbox during hung Git and doctor, then resyncs each independently", async () => {
   const home = mkdtempSync(join(tmpdir(), "af-projection-doctor-hung-"));
   const db = openDatabase(":memory:");
   const projection = new ProjectionDb(":memory:");
@@ -179,13 +179,17 @@ it("serves cards and inbox during a hung doctor and resyncs Git before the scan 
   board.projects.push({ id: "second", path: fallback, board: { cards: [], runs: [] } });
   const ok: AfResult = { code: 0, stdout: "", stderr: "", timedOut: false };
   const gitProbe = Promise.withResolvers<Awaited<ReturnType<Exec>>>();
+  const startedGit = vi.fn();
   const hungDoctor = Promise.withResolvers<AfResult>();
   const doctorSignals: AbortSignal[] = [];
   const exec: Exec = async (_, args) => {
     const git = { ...ok, notFound: false, path: "git" };
     if (args[1] === fallback) return { ...git, code: 128 };
     if (args[2] === "rev-parse") return { ...git, stdout: repo };
-    if (args[2] === "remote") return gitProbe.promise;
+    if (args[2] === "remote") {
+      startedGit();
+      return gitProbe.promise;
+    }
     return { ...git, stdout: args.at(-1) === "HEAD" ? "feature" : "origin/release" };
   };
   const invoke = vi.fn<AfInvokeFn>(async (call) => {
@@ -206,23 +210,24 @@ it("serves cards and inbox during a hung doctor and resyncs Git before the scan 
     wiring.start();
     await vi.advanceTimersByTimeAsync(0);
     expect(doctorSignals).toHaveLength(1);
+    expect(startedGit).toHaveBeenCalledTimes(1);
     expect(onProjectionUpdated).toHaveBeenCalledTimes(1);
 
-    gitProbe.resolve({
-      ...ok,
-      path: "git",
-      notFound: false,
-      stdout: "git@github.com:Owner/Repo.git",
-    });
     const initialSnapshot = vi.fn();
     void readSnapshot().then(initialSnapshot);
+    const inboxItems = vi.fn();
+    void Promise.resolve(app.request("/api/inbox"))
+      .then(async (response) => ({ status: response.status, items: await response.json() }))
+      .then(inboxItems);
     await vi.advanceTimersByTimeAsync(0);
     expect(doctorSignals[0]?.aborted).toBe(false);
+    expect(inboxItems).toHaveBeenCalledWith({
+      status: 200,
+      items: expect.arrayContaining([expect.objectContaining({ kind: "approval" })]),
+    });
     expect(initialSnapshot).toHaveBeenCalledWith(
       expect.objectContaining({
-        projects: expect.arrayContaining([
-          expect.objectContaining({ id: "p1", kind: "github", defaultBranch: "release" }),
-        ]),
+        projects: expect.arrayContaining([expect.objectContaining({ id: "p1", kind: "local" })]),
         af: expect.objectContaining({
           cards: expect.arrayContaining([
             expect.objectContaining({ key: "card-1", card_state: "NEEDS_YOU" }),
@@ -233,6 +238,21 @@ it("serves cards and inbox during a hung doctor and resyncs Git before the scan 
     );
     const beforeDoctor = initialSnapshot.mock.calls[0]?.[0] as Snapshot;
     expect(beforeDoctor.af?.projects[0]?.scope?.containment).toBeUndefined();
+    expect(onProjectionUpdated).toHaveBeenCalledTimes(1);
+
+    gitProbe.resolve({
+      ...ok,
+      path: "git",
+      notFound: false,
+      stdout: "git@github.com:Owner/Repo.git",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(doctorSignals[0]?.aborted).toBe(false);
+    expect((await readSnapshot()).projects[0]).toMatchObject({
+      id: "p1",
+      kind: "github",
+      defaultBranch: "release",
+    });
     expect(onProjectionUpdated).toHaveBeenCalledTimes(2);
 
     await vi.advanceTimersByTimeAsync(5_000);
