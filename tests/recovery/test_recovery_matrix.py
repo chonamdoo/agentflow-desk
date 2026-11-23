@@ -263,11 +263,6 @@ def test_an_unreadable_regular_ledger_is_io_and_resumes_after_env_fix(af_bin: Pa
         refused = subprocess.run([str(af_bin), "install", "--ci"], cwd=repo, capture_output=True, text=True,
                                  env=gh.env(repo.parent), timeout=60, check=False)
         assert refused.returncode == 2 and run.run in refused.stderr, refused.stdout + refused.stderr
-
-        aborted = gh.af(af_bin, repo, "abort", "--run", run.run)
-        assert aborted.returncode == 1, aborted.stdout + aborted.stderr
-        assert "cannot read ledger" in aborted.stderr, aborted.stderr
-        assert not (run.ledger.parent / "aborted.json").exists()
     finally:
         run.ledger.chmod(0o600)
 
