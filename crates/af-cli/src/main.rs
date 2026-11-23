@@ -29,6 +29,7 @@
 
 mod abort_request;
 mod board;
+mod capacity;
 mod claim;
 mod compose;
 mod conformance;
@@ -274,6 +275,7 @@ enum Command {
     Publish(publish::PublishOpts),
     Merge(merge::MergeOpts),
     Tools(tools::ToolsCommand),
+    ProjectSet(capacity::ProjectSetOpts),
     Reconcile(Vec<String>),
     Schema(&'static str),
     PlanSubmit(plan::PlanOpts),
@@ -423,6 +425,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["publish", rest @ ..] => publish::parse(rest).map(Command::Publish),
         ["merge", rest @ ..] => merge::parse(rest).map(Command::Merge),
         ["tools", rest @ ..] => tools::parse_tools(rest).map(Command::Tools),
+        ["project", "set", ..] => capacity::parse_project(&words[1..]).map(Command::ProjectSet),
         ["reconcile", ..] => Some(Command::Reconcile(args[1..].to_vec())),
         ["spec", rest @ ..] => recorder::parse_spec(rest).map(Command::Recorder),
         ["policy", rest @ ..] => recorder::parse_policy(rest).map(Command::Recorder),
@@ -990,6 +993,7 @@ fn run(
         Command::Publish(opts) => publish::run(opts),
         Command::Merge(opts) => merge::run(opts),
         Command::Tools(cmd) => tools::run(cmd),
+        Command::ProjectSet(opts) => capacity::run_project_set(opts),
         Command::Reconcile(args) => reconcile::run_cmd(args, global_all),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
