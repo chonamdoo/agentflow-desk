@@ -307,9 +307,28 @@ pub fn shell_quote(word: &str) -> String {
 /// Split a command string into shell words (quotes and backslashes; no
 /// expansion). `None` for unterminated quotes.
 pub fn shell_words(command: &str) -> Option<Vec<String>> {
+    Some(
+        shell_words_with_home_prefix(command)?
+            .into_iter()
+            .map(|(word, _)| word)
+            .collect(),
+    )
+}
+
+fn has_unquoted_home_prefix(rest: &str) -> bool {
+    !rest.starts_with("-/")
+        && rest
+            .bytes()
+            .take(256)
+            .find(|byte| !byte.is_ascii_alphanumeric() && !b"_.-".contains(byte))
+            == Some(b'/')
+}
+
+pub fn shell_words_with_home_prefix(command: &str) -> Option<Vec<(String, bool)>> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut in_word = false;
+    let mut home_prefix = false;
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
         match c {
@@ -344,18 +363,22 @@ pub fn shell_words(command: &str) -> Option<Vec<String>> {
             }
             c if c.is_whitespace() => {
                 if in_word {
-                    words.push(std::mem::take(&mut current));
+                    words.push((std::mem::take(&mut current), home_prefix));
                     in_word = false;
+                    home_prefix = false;
                 }
             }
             other => {
+                if !in_word && other == '~' {
+                    home_prefix = has_unquoted_home_prefix(chars.as_str());
+                }
                 in_word = true;
                 current.push(other);
             }
         }
     }
     if in_word {
-        words.push(current);
+        words.push((current, home_prefix));
     }
     Some(words)
 }
