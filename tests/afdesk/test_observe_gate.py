@@ -48,7 +48,7 @@ def _profile_yaml(
 def _setup_run(
     tmp_path: Path,
     *,
-    gates: list[dict],
+    gates: list[dict] | None,
     gate_files: dict[str, str],
     binary: Path,
     subdir: str = "case",
@@ -59,15 +59,15 @@ def _setup_run(
 ) -> tuple[harness.RepoContext, harness.RunResult, Path]:
     base = tmp_path / subdir
     base.mkdir(parents=True, exist_ok=True)
+    files = {".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  verify: {rerun_on_fail: 1}\n"}
+    if gates is not None:
+        files[f".agent-flow/profiles/{pid}.yaml"] = _profile_yaml(gates, pid=pid, provision=provision)
     ctx = harness.new_repo(
         base / "repo",
         binary=binary,
         state_root=base / "state",
         home=base / "home",
-        files={
-            ".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  verify: {rerun_on_fail: 1}\n",
-            f".agent-flow/profiles/{pid}.yaml": _profile_yaml(gates, pid=pid, provision=provision),
-        },
+        files=files,
         install_args=install_args,
     )
     return _prepare_run(
@@ -96,7 +96,8 @@ def _prepare_run(
     if (ws / spec_rel).is_file():
         harness.run_git(ws, "add", "-f", "--", spec_rel)
         harness.run_git(
-            ws, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "spec"
+            ws, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "spec",
+            commit_date=harness.DETERMINISTIC_COMMIT_DATE,
         )
     r1 = harness.run_af_env(
         ["continue", "--run", started.run_id],
@@ -151,7 +152,8 @@ def _prepare_run(
             p.chmod(0o755)
     harness.run_git(ws, "add", "-A", "-f", "--", *sorted(gate_files.keys()))
     harness.run_git(
-        ws, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "work"
+        ws, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "work",
+        commit_date=harness.DETERMINISTIC_COMMIT_DATE,
     )
     head = harness.run_git(ws, "rev-parse", "HEAD").stdout.strip()
 
@@ -1238,6 +1240,49 @@ def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path, entrypoint: 
         assert receipt["provisioning"]["kind"] == "uv_lock"
 
 
+@pytest.mark.parametrize("node_args", [
+    ["-r", "node:path", "-e"],
+    ["--require", "node:path", "--eval"],
+    ["--input-type=commonjs", "--require=node:path", "--eval="],
+    ["-r", "node:path", "-pe"],
+])
+def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str]):
+    af = harness.default_af_bin()
+    node = shutil.which("node")
+    uv = shutil.which("uv")
+    assert node and uv, "Node and uv are required"
+    source = (
+        "require('node:child_process').execFileSync('python', ['-c', "
+        "'import os, sys; assert os.environ[\"VIRTUAL_ENV\"] == sys.prefix != sys.base_prefix; "
+        "print(\"locked-python\")'], {stdio: 'inherit'}); 'node-finished'"
+    )
+    args = [*node_args, source]
+    if node_args[-1] == "--eval=":
+        args[-2:] = [f"--eval={source}"]
+    ctx, started, _ = _setup_run(
+        tmp_path, binary=af, gates=[{"id": "lint", "command": ["node", *args], "mode": "observe"}],
+        gate_files={
+            "pyproject.toml": '[project]\nname = "k30-observed"\nversion = "0.0.0"\n'
+            'requires-python = ">=3.11"\n\n[tool.uv]\npackage = false\n',
+            "uv.lock": 'version = 1\nrevision = 3\nrequires-python = ">=3.11"\n\n'
+            '[[package]]\nname = "k30-observed"\nversion = "0.0.0"\nsource = { virtual = "." }\n',
+        },
+        install_args=("--ci", "--toolchain", f"node={node}", "--toolchain", f"uv={uv}"),
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green" and receipt["provisioning"]["kind"] == "none", receipt
+    [lint] = receipt["gates"]
+    assert (lint["id"], lint["mode"], lint["outcome"]) == ("lint", "observe", "green"), lint
+    assert lint["provisioning"] == {"kind": "uv_lock", "result": "ok", "detail": None}
+    expected_stdout = ["locked-python", "node-finished"] if node_args[-1] == "-pe" else ["locked-python"]
+    assert lint["stdout"].splitlines() == expected_stdout
+
+
 @pytest.mark.parametrize("with_observe", [False, True])
 def test_enforce_wrapper_keeps_java_home(tmp_path: Path, with_observe: bool):
     af = harness.default_af_bin()
@@ -1575,6 +1620,123 @@ def test_enforce_is_default(tmp_path: Path):
     assert (g_opt["outcome"], g_opt["reason"]) == ("fail", "signal_9")
     assert (g_opt["exit_code"], g_opt["signal"], g_opt["timed_out"]) == (None, signal.SIGKILL, False)
     assert g_opt["junit_source"] is None
+
+
+@pytest.mark.parametrize("scenario", ["multiple-gates", "generic-uv-ok", "generic-uv-error"])
+def test_enforce_verify_matches_pre_k30(tmp_path: Path, scenario: str):
+    baseline = os.environ.get("AF_K30_BASELINE_BIN")
+    assert baseline, "set AF_K30_BASELINE_BIN to the af binary built from 1383c435"
+    old_af = harness._require_executable(baseline, "AF_K30_BASELINE_BIN")
+    af = harness.default_af_bin()
+    assert hashlib.sha256(old_af.read_bytes()).digest() != hashlib.sha256(af.read_bytes()).digest()
+    pid = PROFILE_ID
+    provision = None
+    install_args = ("--ci",)
+    if scenario == "multiple-gates":
+        gates = [
+            {"id": "lint", "command": ["python3", "lint.py"], "required": False},
+            *[
+                {"id": name, "command": ["python3", "-m", "pytest", name], "required": True}
+                for name in ("valid", "unreadable", "malformed")
+            ],
+        ]
+        gate_files = {
+            "lint.py": (
+                "import os\nfrom pathlib import Path\n"
+                "path = Path(os.environ['AF_VERIFY_JUNIT'])\n"
+                "path.mkdir()\npath.with_name('2.xml').mkdir()\n"
+            ),
+            "pytest/__init__.py": "",
+            "pytest/__main__.py": (
+                "import os, sys\nfrom pathlib import Path\n"
+                "path = Path(os.environ['AF_VERIFY_JUNIT'])\n"
+                "if sys.argv[1] == 'unreadable':\n    assert path.is_dir()\n"
+                "elif sys.argv[1] == 'malformed':\n    path.write_text('<testsuite')\n"
+                "else:\n    path.write_text('<testsuite><testcase name=\"test_flag\"/></testsuite>')\n"
+            ),
+        }
+        provision = {"packages": ["pytest"]}
+    else:
+        gates = None
+        pid = "generic"
+        uv = tmp_path / "uv"
+        uv.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = --version ]; then echo 'uv fixture'; exit 0; fi\n"
+            "[ \"$#\" = 2 ] && [ \"$1\" = sync ] && [ \"$2\" = --frozen ] && [ -f uv.lock ] || exit 99\n"
+            + ("/bin/mkdir -p .venv/bin && printf provisioned > .venv/bin/fixture\n"
+               if scenario == "generic-uv-ok" else "echo fixture-sync-failed >&2\nexit 41\n"),
+            encoding="utf-8",
+        )
+        uv.chmod(0o755)
+        gate_files = {"uv.lock": "version = 1\n"}
+        install_args += ("--toolchain", f"uv={uv}")
+
+    def verify(binary: Path, subdir: str) -> tuple[int, list[tuple[dict, bytes]]]:
+        ctx, started, _ = _setup_run(
+            tmp_path, binary=binary, subdir=subdir, pid=pid, gates=gates, gate_files=gate_files,
+            provision=provision, install_args=install_args,
+        )
+        result = harness.run_af_env(
+            ["continue", "--run", started.run_id], cwd=ctx.path, binary=binary,
+            home=ctx.home, state_root=ctx.state_root,
+        )
+        assert result.returncode in (0, 2), result.stdout + result.stderr
+        run_dir = ctx.common / "agent-flow" / "runs" / started.run_id
+        entries = []
+        for record in harness.ledger_records(ctx.common, started.run_id):
+            if record["type"] == "evidence.verify" and record["payload"]["result"] != "incomplete":
+                body = (run_dir / "verify" / f"{record['seq']}.json").read_bytes()
+                payload = record["payload"]
+                assert payload["receipt"] == {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+                entries.append((payload, body))
+        assert entries, result.stdout + result.stderr
+        return result.returncode, entries
+
+    legacy = verify(old_af, "legacy")
+    receipt = json.loads(legacy[1][-1][1])
+    if scenario == "multiple-gates":
+        assert (receipt["result"], receipt["reason"]) == ("error", "gate_error"), receipt
+        assert [(gate["id"], gate["outcome"], gate["reason"], gate["junit_source"]) for gate in receipt["gates"]] == [
+            ("lint", "green", "exit_0", None),
+            ("valid", "green", "exit_0", "af_verify_junit"),
+            ("unreadable", "error", "no_receipt", None),
+            ("malformed", "error", "receipt_damaged", "af_verify_junit"),
+        ]
+    else:
+        assert receipt["stack_id"] == "default" and receipt["gates"] == [], receipt
+        provisioning = receipt["provisioning"]
+        assert provisioning["kind"] == "uv_lock", receipt
+        if scenario == "generic-uv-ok":
+            assert (provisioning["result"], provisioning["detail"]) == ("ok", None), receipt
+            assert receipt["tree_hash"] != legacy[1][-1][0]["tree_hash"], receipt
+        else:
+            assert provisioning["result"] == "failed", receipt
+            assert "fixture-sync-failed" in provisioning["detail"], receipt
+    assert verify(af, "current") == legacy
+
+
+def test_non_test_enforce_ignores_malformed_junit(tmp_path: Path):
+    af = harness.default_af_bin()
+    ctx, started, _ = _setup_run(
+        tmp_path, binary=af,
+        gates=[
+            {"id": "build", "command": ["python3", "gate.py"], "mode": "enforce", "required": True},
+            {"id": "lint", "command": ["python3", "gate.py"], "mode": "observe"},
+        ],
+        gate_files={"gate.py": "import os\nwith open(os.environ['AF_VERIFY_JUNIT'], 'w') as f: f.write('<testsuite')\n"},
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green", receipt
+    assert [(gate["id"], gate["outcome"], gate["reason"], gate["junit_source"]) for gate in receipt["gates"]] == [
+        ("build", "green", "exit_0", None),
+        ("lint", "error", "receipt_damaged", "af_verify_junit"),
+    ]
 
 
 def test_observe_gate_killed_by_cancel(tmp_path: Path):
