@@ -1759,7 +1759,12 @@ mod tests {
     #[test]
     fn the_ledger_name_kind_is_read_without_following_or_opening_it() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = std::env::temp_dir().join(format!("af-store-kind-{}", std::process::id()));
+        let base_tmp = if cfg!(target_os = "macos") {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base_tmp.join(format!("af-store-kind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let run = "0192f3a4-5b6c-7000-8000-000000000004";
         let run_path = root.join("agent-flow/runs").join(run);

@@ -22,6 +22,7 @@ pub const SCOPE_SCHEMA: u32 = 1;
 /// Execution scope grade (M0 supports Grade A only; CONTRACTS.md §4.1).
 pub const GRADE_A: &str = "A";
 pub const GRADE_C: &str = "C";
+pub const GRADE_D: &str = "D";
 
 /// Parsed representation of `<state>/scope.json` and `<run_dir>/scope.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,7 +194,7 @@ pub fn read_scope_json_in_dir(
             format!("unsupported scope.json schema {}", cfg.schema),
         ));
     }
-    if cfg.grade != GRADE_A && cfg.grade != GRADE_C {
+    if cfg.grade != GRADE_A && cfg.grade != GRADE_C && cfg.grade != GRADE_D {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("unsupported scope grade {:?}", cfg.grade),
@@ -3071,11 +3072,17 @@ mod linux {
 
 #[cfg(not(target_os = "linux"))]
 mod stub {
-    use std::io;
+    use std::fs;
+    use std::io::{self, Write};
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use super::{InitError, read_scope_json_validated};
+    use serde_json::json;
+
+    use super::{
+        GRADE_C, GRADE_D, InitError, SCOPE_SCHEMA, read_scope_json_validated,
+        validate_abs_no_parent,
+    };
 
     #[derive(Debug)]
     pub struct Root {
@@ -3124,19 +3131,40 @@ mod stub {
         pub fn from_run(run_dir: &Path) -> io::Result<Option<Root>> {
             match read_scope_json_validated(run_dir, false, true)? {
                 None => Ok(None),
-                Some(_) => unsupported(),
+                Some(cfg) => {
+                    if cfg.grade == GRADE_D || cfg.grade == GRADE_C {
+                        Ok(Some(Root {
+                            path: cfg.root,
+                            grade: cfg.grade,
+                        }))
+                    } else {
+                        unsupported()
+                    }
+                }
             }
         }
 
         pub fn from_template(state: &Path) -> io::Result<Option<Root>> {
             match read_scope_json_validated(state, true, false)? {
                 None => Ok(None),
-                Some(_) => unsupported(),
+                Some(cfg) => {
+                    if cfg.grade == GRADE_D || cfg.grade == GRADE_C {
+                        Ok(Some(Root {
+                            path: cfg.root,
+                            grade: cfg.grade,
+                        }))
+                    } else {
+                        unsupported()
+                    }
+                }
             }
         }
 
-        pub fn open_existing_path(_path: &Path) -> io::Result<Option<Root>> {
-            Ok(None)
+        pub fn open_existing_path(path: &Path) -> io::Result<Option<Root>> {
+            Ok(Some(Root {
+                path: path.to_path_buf(),
+                grade: GRADE_D.to_owned(),
+            }))
         }
 
         pub fn ensure_from_run(run_dir: &Path) -> Result<Option<Root>, InitError> {
@@ -3149,9 +3177,18 @@ mod stub {
             })?;
             match res {
                 None => Ok(None),
-                Some(_) => Err(InitError::NoScope(
-                    "cgroups v2 are only supported on Linux".to_owned(),
-                )),
+                Some(cfg) => {
+                    if cfg.grade == GRADE_D || cfg.grade == GRADE_C {
+                        Ok(Some(Root {
+                            path: cfg.root,
+                            grade: cfg.grade,
+                        }))
+                    } else {
+                        Err(InitError::NoScope(
+                            "Grade A requires cgroups v2 on Linux".to_owned(),
+                        ))
+                    }
+                }
             }
         }
 
@@ -3159,10 +3196,66 @@ mod stub {
             Self::init_checked(state, root).map_err(io::Error::from)
         }
 
-        pub fn init_checked(_state: &Path, _root: Option<&Path>) -> Result<Root, InitError> {
-            Err(InitError::NoScope(
-                "cgroups v2 are only supported on Linux".to_owned(),
-            ))
+        pub fn init_checked(state: &Path, root: Option<&Path>) -> Result<Root, InitError> {
+            Self::init_checked_with_grade(state, root, None)
+        }
+
+        pub fn init_checked_with_grade(
+            state: &Path,
+            root: Option<&Path>,
+            grade_opt: Option<&str>,
+        ) -> Result<Root, InitError> {
+            let grade = grade_opt.unwrap_or(GRADE_D);
+            if grade != GRADE_D {
+                return Err(InitError::NoScope(format!(
+                    "macOS supports Grade D execution scope only (requested {grade:?})"
+                )));
+            }
+            let target = match root {
+                Some(r) => {
+                    validate_abs_no_parent(r, "root").map_err(InitError::Io)?;
+                    fs::create_dir_all(r).map_err(InitError::Io)?;
+                    r.to_path_buf()
+                }
+                None => {
+                    let d = state.join("afdesk");
+                    fs::create_dir_all(&d).map_err(InitError::Io)?;
+                    d
+                }
+            };
+            fs::create_dir_all(state).map_err(InitError::Io)?;
+            let dir_fd = super::open_dir_nofollow(state).map_err(InitError::Io)?;
+            let payload = json!({
+                "schema": SCOPE_SCHEMA,
+                "root": target,
+                "grade": GRADE_D,
+            });
+            let mut bytes = serde_json::to_vec_pretty(&payload)
+                .map_err(|e| InitError::Io(io::Error::other(e)))?;
+            bytes.push(b'\n');
+            let tmp_name = format!(".scope.json.tmp-{}", std::process::id());
+            let fd = rustix::fs::openat(
+                &dir_fd,
+                &tmp_name,
+                rustix::fs::OFlags::WRONLY
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::TRUNC
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )
+            .map_err(|e| InitError::Io(e.into()))?;
+            let mut file = fs::File::from(fd);
+            file.write_all(&bytes).map_err(InitError::Io)?;
+            file.sync_all().map_err(InitError::Io)?;
+            drop(file);
+            rustix::fs::renameat(&dir_fd, &tmp_name, &dir_fd, "scope.json")
+                .map_err(|e| InitError::Io(e.into()))?;
+            rustix::fs::fsync(&dir_fd).map_err(|e| InitError::Io(e.into()))?;
+            Ok(Root {
+                path: target,
+                grade: GRADE_D.to_owned(),
+            })
         }
 
         pub fn init_grade_c(
@@ -3189,44 +3282,52 @@ mod stub {
             })
         }
 
-        pub fn scope(&self, _run: &str) -> io::Result<Scope> {
-            unsupported()
+        pub fn scope(&self, run: &str) -> io::Result<Scope> {
+            #[cfg(target_os = "macos")]
+            if self.grade != GRADE_D {
+                return unsupported();
+            }
+            Ok(Scope {
+                run: run.to_owned(),
+            })
         }
 
         pub fn open_scope(&self, _run: &str) -> io::Result<Option<Scope>> {
-            unsupported()
+            Ok(None)
         }
 
         pub fn scopes(&self) -> io::Result<Vec<String>> {
-            unsupported()
+            Ok(Vec::new())
         }
 
-        pub fn start_scope(&self, _request_id: &str) -> io::Result<Leaf> {
-            unsupported()
+        pub fn start_scope(&self, request_id: &str) -> io::Result<Leaf> {
+            Ok(Leaf {
+                name: format!("start-{request_id}"),
+            })
         }
 
         pub fn start_scope_with_prefix(
             &self,
-            _request_id: &str,
+            request_id: &str,
             _legacy_prefix_12: bool,
         ) -> io::Result<Leaf> {
-            unsupported()
+            self.start_scope(request_id)
         }
 
         pub fn open_start_scope(&self, _request_id: &str) -> io::Result<Option<Leaf>> {
-            unsupported()
+            Ok(None)
         }
 
         pub fn open_start_scope_with_prefix(
             &self,
-            _request_id: &str,
+            request_id: &str,
             _legacy_prefix_12: bool,
         ) -> io::Result<Option<Leaf>> {
-            unsupported()
+            self.open_start_scope(request_id)
         }
 
         pub fn start_scopes(&self) -> io::Result<Vec<String>> {
-            unsupported()
+            Ok(Vec::new())
         }
     }
 
@@ -3241,52 +3342,54 @@ mod stub {
             })
         }
 
-        pub fn leaf(&self, _name: &str) -> io::Result<Leaf> {
-            unsupported()
+        pub fn leaf(&self, name: &str) -> io::Result<Leaf> {
+            Ok(Leaf {
+                name: name.to_owned(),
+            })
         }
 
         pub fn open_leaf(&self, _name: &str) -> io::Result<Option<Leaf>> {
-            unsupported()
+            Ok(None)
         }
 
         pub fn leaves(&self) -> io::Result<Vec<Leaf>> {
-            unsupported()
+            Ok(Vec::new())
         }
 
         pub fn members(&self) -> io::Result<Vec<u32>> {
-            unsupported()
+            Ok(Vec::new())
         }
 
         pub fn populated(&self) -> io::Result<bool> {
-            unsupported()
+            Ok(false)
         }
 
         pub fn freeze_nowait(&self) -> io::Result<()> {
-            unsupported()
+            Ok(())
         }
 
         pub fn wait_frozen(&self, _deadline: Instant) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
 
         pub fn thaw(&self) -> io::Result<()> {
-            unsupported()
+            Ok(())
         }
 
         pub fn frozen(&self) -> io::Result<bool> {
-            unsupported()
+            Ok(false)
         }
 
         pub fn kill(&self, _deadline: Instant) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
 
         pub fn remove(&self) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
 
         pub fn remove_until(&self, _deadline: Instant) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
     }
 
@@ -3296,7 +3399,7 @@ mod stub {
         }
 
         pub fn is_gone(&self) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
 
         pub fn try_clone(&self) -> io::Result<Leaf> {
@@ -3306,27 +3409,27 @@ mod stub {
         }
 
         pub fn join_self(&self) -> io::Result<()> {
-            unsupported()
+            Ok(())
         }
 
         pub fn members(&self) -> io::Result<Vec<u32>> {
-            unsupported()
+            Ok(Vec::new())
         }
 
         pub fn populated(&self) -> io::Result<bool> {
-            unsupported()
+            Ok(false)
         }
 
         pub fn kill(&self, _deadline: Instant) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
 
         pub fn remove(&self) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
 
         pub fn remove_until(&self, _deadline: Instant) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
     }
 

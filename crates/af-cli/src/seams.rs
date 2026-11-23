@@ -108,6 +108,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "reexec",
     "worker_env",
     "fixed_root",
+    "worker_dedicated_pgrp",
     "surface_neutral",
     "state_root_pin",
     "auto_register",
@@ -686,8 +687,10 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 55);
-        assert_eq!(devices.len(), 41);
+        assert_eq!(devices.len(), 42);
+        assert!(devices.contains("worker_dedicated_pgrp"));
         assert!(devices.contains("guard_parallel_reconcile"));
+        assert!(devices.contains("start_common_checks"));
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(points.contains("cleanup.prepared_unlinked"));

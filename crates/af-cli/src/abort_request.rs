@@ -24,6 +24,8 @@ pub fn run_with_deadline(
     opts: &AbortOpts,
     budget_deadline: Instant,
 ) -> Result<(String, u8), (String, u8)> {
+    #[cfg(target_os = "macos")]
+    principal::refuse_joined_control_abort()?;
     let w = crate::lifecycle::here()?;
     let common = w.common.clone();
     let leader = w.leader.clone();
@@ -69,7 +71,7 @@ pub fn run_with_deadline(
         LockError::Io(ioe) => (format!("control lock: {ioe}"), 1),
     })?;
 
-    let ctl_state = match control::read(&common) {
+    let ctl_state = match control::read_control_records(&common) {
         Ok(Some(s)) => s,
         Ok(None) => {
             return Err((
@@ -218,13 +220,15 @@ pub fn run_with_deadline(
     // if present (#125 B2). In-scope or scope-check-error callers stop here with rc 4 and
     // NEVER open or modify cgroup files (#114 #5).
     let run_dir = common.join("agent-flow").join("runs").join(&req.run);
-    let is_best_effort = matches!(
-        crate::scope::lookup_run_scope(&common, &req.run),
-        crate::scope::RunScopeLookup::ActiveGradeC { .. }
-    ) || state_dir
-        .as_deref()
-        .and_then(|s| af_sandbox::cgroup::read_scope_json(s).ok().flatten())
-        .is_some_and(|sj| sj.grade != af_sandbox::cgroup::GRADE_A);
+    let is_best_effort = crate::scope::run_is_best_effort(&common, Some(&req.run))
+        || matches!(
+            crate::scope::lookup_run_scope(&common, &req.run),
+            crate::scope::RunScopeLookup::ActiveGradeC { .. }
+        )
+        || state_dir
+            .as_deref()
+            .and_then(|s| af_sandbox::cgroup::read_scope_json(s).ok().flatten())
+            .is_some_and(|sj| sj.grade != af_sandbox::cgroup::GRADE_A);
     let scope_after = control::self_in_scope_checked(
         Some(&run_dir),
         state_dir.as_deref(),

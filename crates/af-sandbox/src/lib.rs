@@ -46,7 +46,7 @@ pub use supervise::{
 };
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13.
-#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
 const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "sweep",
     "guard",
@@ -81,13 +81,15 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "reexec",
     "worker_env",
     "fixed_root",
+    "worker_dedicated_pgrp",
     "surface_neutral",
     "state_root_pin",
     "auto_register",
+    "guard_parallel_reconcile",
     "start_common_checks",
 ];
 
-#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
 fn parse_disable_spec(spec: Option<&str>, device: &str) -> std::io::Result<bool> {
     if !KNOWN_DISABLE_DEVICES.contains(&device) {
         return Err(std::io::Error::new(
@@ -124,7 +126,7 @@ fn parse_disable_spec(spec: Option<&str>, device: &str) -> std::io::Result<bool>
 /// completely in default builds so no new `AF_TEST_*` strings exist in release
 /// binaries. Validates device names against CONTRACTS.md §13 so typos fail
 /// loudly rather than silently returning `false`.
-#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
 pub(crate) fn seam_disabled_checked(device: &str) -> std::io::Result<bool> {
     let Some(raw) = std::env::var_os("AF_TEST_DISABLE") else {
         return parse_disable_spec(None, device);
@@ -138,7 +140,7 @@ pub(crate) fn seam_disabled_checked(device: &str) -> std::io::Result<bool> {
     parse_disable_spec(Some(&spec), device)
 }
 
-#[cfg(all(target_os = "linux", not(feature = "test-seams")))]
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams")))]
 #[inline]
 pub(crate) fn seam_disabled_checked(_device: &str) -> std::io::Result<bool> {
     Ok(false)
@@ -678,7 +680,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "test-seams"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
     #[test]
     fn seam_disable_parser_validates_known_devices() {
         assert!(!parse_disable_spec(None, "landlock").unwrap());
@@ -821,6 +823,7 @@ mod tests {
     /// An isolated profile runs in a network namespace of its own, or not at
     /// all (§32.x feat/1b-network-gates). Where this host cannot isolate the
     /// child reports the isolation errno instead of running.
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_isolated_profile_gets_its_own_network_namespace_or_does_not_run() {
         let backend = backend::probe();

@@ -39,7 +39,8 @@ def _guarded_pin_files(cell: sc.MatrixCell, run_id: str | None = None) -> list[P
         cell.repo.path / ".agent-flow" / "stacks.local.yaml",
     ]
     if run_id is not None:
-        files.append(cell.repo.common / "agent-flow" / "runs" / run_id / "ledger.jsonl")
+        run_dir = cell.repo.common / "agent-flow" / "runs" / run_id
+        files.extend((run_dir / "ledger.jsonl", run_dir / "scope.json"))
     return files
 
 
@@ -219,12 +220,30 @@ def test_x43_run_intent_fsync_order_and_eio(tmp_path: Path):
     cells.run_x43(tmp_path / "x43", column="run")
 
 
+def _assert_x47_grade_d_worker(status_file: Path, run_id: str, reported: dict) -> None:
+    admitted = json.loads(status_file.read_text(encoding="utf-8"))
+    assert admitted["scope"] == "admitted", admitted
+    assert admitted["run"] == run_id == reported["run"], (admitted, reported)
+    assert admitted["leaf"] == reported["leaf"] == "worker-1", (admitted, reported)
+    assert admitted["pid"] == reported["pid"] == reported["pgid"], (admitted, reported)
+
+
 def test_x47_inscope_pin_verbs_and_apply_guard(tmp_path: Path):
     """X47 (#65 DC-1a): 14 write pin verbs refused (rc 2 forbidden_in_leaf), 9 read verbs allowed, scope error fail-closed, apply != Human."""
     run_x47(tmp_path)
 
 
 def run_x47(tmp_path: Path, *, grade: str = "A"):
+    darwin = sys.platform == "darwin" and grade == "A"
+    if darwin:
+        from afdesk.test_grade_d import open_grade_d_cell
+
+        def _open_cell(path: Path, **kwargs):
+            return open_grade_d_cell(path, **kwargs)
+    else:
+        def _open_cell(path: Path, **kwargs):
+            return sc.open_cell(path, grade=grade, **kwargs)
+
     pin_files = {
         "pyproject.toml": '[project]\nname = "x47-pin"\n',
         "package.json": '{"dependencies": {"next": "14"}}\n',
@@ -234,7 +253,7 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
         ),
     }
 
-    with sc.open_cell(tmp_path / "verbs", done_capable=True, extra_files=pin_files, grade=grade) as cell:
+    with _open_cell(tmp_path / "verbs", done_capable=True, extra_files=pin_files) as cell:
         run = cell.start_run(origin="card:x47-verbs")
         assert run.run_id is not None
         guarded = _guarded_pin_files(cell, run.run_id)
@@ -284,12 +303,15 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
             ["stack", "detect", "--json"],
         ]
         out_file = cell.root_dir / "x47-verbs-out.json"
+        status_file = cell.root_dir / "x47-verbs.status"
+        roles = ["role-pm-x47", "role-orchestrator-x47"] if darwin else []
         worker_script = (
             "import fcntl, json, os, pathlib, pty, select, subprocess, termios\n"
             f"af_bin = {str(cell.seam_bin)!r}\n"
             f"cwd = {str(cell.repo.path)!r}\n"
             f"write_cmds = {write_cmds!r}\n"
             f"read_cmds = {read_cmds!r}\n"
+            f"roles = {roles!r}\n"
             "env = os.environ.copy()\n"
             "env['AF_HUMAN_SURFACE'] = '1'\n"
             "env['CLAUDECODE'] = '1'\n"
@@ -320,19 +342,27 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
             "    finally:\n"
             "        os.close(m_fd)\n"
             "    return p.returncode, out_b.decode('utf-8', errors='replace'), buf.decode('utf-8', errors='replace')\n"
-            "wrows = []\n"
-            "for argv in write_cmds:\n"
-            "    if argv == ['skill']:\n"
-            "        rc, out_s, err_s = run_pty_pick()\n"
-            "        wrows.append({'argv': argv, 'rc': rc, 'stdout': out_s, 'stderr': err_s})\n"
-            "    else:\n"
-            "        r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)\n"
-            "        wrows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
+            "def write_rows():\n"
+            "    rows = []\n"
+            "    for argv in write_cmds:\n"
+            "        if argv == ['skill']:\n"
+            "            rc, out, err = run_pty_pick()\n"
+            "        else:\n"
+            "            r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)\n"
+            "            rc, out, err = r.returncode, r.stdout, r.stderr\n"
+            "        rows.append({'argv': argv, 'rc': rc, 'stdout': out, 'stderr': err})\n"
+            "    return rows\n"
+            "wrows = write_rows()\n"
             "rrows = []\n"
             "for argv in read_cmds:\n"
             "    r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)\n"
             "    rrows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
-            f"pathlib.Path({str(out_file)!r}).write_text(json.dumps({{'writes': wrows, 'reads': rrows}}), encoding='utf-8')\n"
+            "scope = {'pid': os.getpid(), 'pgid': os.getpgid(0), 'run': env.get('AF_RUN'), 'leaf': env.get('AF_SCOPE_LEAF')}\n"
+            "role_rows = {}\n"
+            "for role in roles:\n"
+            "    env['AF_SCOPE_LEAF'] = role\n"
+            "    role_rows[role] = write_rows()\n"
+            f"pathlib.Path({str(out_file)!r}).write_text(json.dumps({{'scope': scope, 'writes': wrows, 'reads': rrows, 'roles': role_rows}}), encoding='utf-8')\n"
         )
         res = cell.run_af(
             [
@@ -346,6 +376,8 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
                 "1",
                 "--stdio",
                 "pipe",
+                "--status-file",
+                str(status_file),
                 "--",
                 sys.executable,
                 "-c",
@@ -355,6 +387,16 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
         )
         assert res.returncode == 0, res.stdout + res.stderr
         payload = json.loads(out_file.read_text(encoding="utf-8"))
+        if darwin:
+            _assert_x47_grade_d_worker(status_file, run.run_id, payload["scope"])
+        assert [row["argv"] for row in payload["writes"]] == write_cmds
+        assert [row["argv"] for row in payload["reads"]] == read_cmds
+        assert list(payload["roles"]) == roles
+        for role in roles:
+            assert [row["argv"] for row in payload["roles"][role]] == write_cmds
+            for row in payload["roles"][role]:
+                assert row["rc"] == 2 and row["stdout"] == "", row
+                assert _first_err_line(row["stderr"]).startswith("af: forbidden_role:"), row
         for row in payload["writes"]:
             assert row["rc"] == 2, row
             assert _first_err_line(row["stderr"]).startswith("af: forbidden_in_leaf:"), row
@@ -365,9 +407,13 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
         assert _snapshot_files(guarded) == before_files
         assert harness.ledger_records(cell.repo.common, run.run_id) == before_ledger
 
-    with sc.open_cell(tmp_path / "scope_err", done_capable=True, extra_files=pin_files, grade=grade) as cell:
+    with _open_cell(tmp_path / "scope_err", done_capable=True, extra_files=pin_files) as cell:
         run = cell.start_run(origin="card:x47-err")
         assert run.run_id is not None
+        if darwin:
+            run_pin = cell.repo.common / "agent-flow" / "runs" / run.run_id / "scope.json"
+            pin = json.loads(run_pin.read_text(encoding="utf-8"))
+            assert pin["grade"] == "D" and Path(pin["state_root"]).resolve() == cell.state_root.resolve(), pin
         empty_state = cell.root_dir / "empty-state"
         empty_state.mkdir(parents=True, exist_ok=True)
         corrupt_state = cell.root_dir / "corrupt-state"
@@ -375,12 +421,14 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
         guarded = _guarded_pin_files(cell, run.run_id)
         before_files = _snapshot_files(guarded)
         out_err = cell.root_dir / "x47-err.json"
+        status_file = cell.root_dir / "x47-err.status"
         err_script = (
             "import json, os, pathlib, subprocess\n"
             f"af_bin = {str(cell.seam_bin)!r}\n"
             f"cwd = {str(cell.repo.path)!r}\n"
             "cmds = [['skill', 'attach', 'house-rules', '--node', 'work'], ['stack', 'set', 'default', '--profile', 'fixture', '--root', '.', '--gates-always']]\n"
             "rows = []\n"
+            "scope = {'pid': os.getpid(), 'pgid': os.getpgid(0), 'run': os.environ.get('AF_RUN'), 'leaf': os.environ.get('AF_SCOPE_LEAF')}\n"
             f"for sr in ({str(empty_state)!r}, {str(corrupt_state)!r}):\n"
             "    env = os.environ.copy()\n"
             "    env['AGENT_FLOW_STATE_ROOT'] = sr\n"
@@ -390,7 +438,7 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
             "    for argv in cmds:\n"
             "        r = subprocess.run([af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=15)\n"
             "        rows.append({'sr': sr, 'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
-            f"pathlib.Path({str(out_err)!r}).write_text(json.dumps(rows), encoding='utf-8')\n"
+            f"pathlib.Path({str(out_err)!r}).write_text(json.dumps({{'scope': scope, 'rows': rows}}), encoding='utf-8')\n"
         )
         res = cell.run_af(
             [
@@ -404,6 +452,8 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
                 "1",
                 "--stdio",
                 "pipe",
+                "--status-file",
+                str(status_file),
                 "--",
                 sys.executable,
                 "-c",
@@ -412,14 +462,72 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
             env={"AF_TEST_DISABLE": "run_scope_pin"},
         )
         assert res.returncode == 0, res.stdout + res.stderr
-        for row in json.loads(out_err.read_text(encoding="utf-8")):
+        payload = json.loads(out_err.read_text(encoding="utf-8"))
+        if darwin:
+            _assert_x47_grade_d_worker(status_file, run.run_id, payload["scope"])
+        assert [row["sr"] for row in payload["rows"]] == [str(empty_state)] * 2 + [str(corrupt_state)] * 2
+        for row in payload["rows"]:
             assert row["rc"] == 2, row
             assert _first_err_line(row["stderr"]).startswith("af: forbidden_in_leaf:"), row
             assert "scope classification failed" in row["stderr"], row
             assert row["stdout"] == "", row
         assert _snapshot_files(guarded) == before_files
+        if darwin:
+            denied_out = cell.root_dir / "x47-pin-denied.json"
+            denied_status = cell.root_dir / "x47-pin-denied.status"
+            profile = '(version 1) (allow default) (deny file-read* (literal (param "RUN_PIN")))'
+            denied_script = (
+                "import json, os, pathlib, subprocess\n"
+                f"af_bin = {str(cell.default_bin)!r}\n"
+                f"cwd = {str(cell.repo.path)!r}\n"
+                f"pin = {str(run_pin.resolve(strict=True))!r}\n"
+                f"prof = {profile!r}\n"
+                f"sr = {str(empty_state)!r}\n"
+                "cmds = [['skill', 'attach', 'house-rules', '--node', 'work'], ['stack', 'set', 'default', '--profile', 'fixture', '--root', '.', '--gates-always']]\n"
+                "rows = []\n"
+                "env = os.environ.copy()\n"
+                "env['AGENT_FLOW_STATE_ROOT'] = sr\n"
+                "env['AF_HUMAN_SURFACE'] = '1'\n"
+                "env['CLAUDECODE'] = '1'\n"
+                "env.pop('AF_TEST_DISABLE', None)\n"
+                "for argv in cmds:\n"
+                "    r = subprocess.run(['/usr/bin/sandbox-exec', '-D', f'RUN_PIN={pin}', '-p', prof, '--', af_bin, *argv], cwd=cwd, env=env, capture_output=True, text=True, timeout=15)\n"
+                "    rows.append({'argv': argv, 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})\n"
+                f"pathlib.Path({str(denied_out)!r}).write_text(json.dumps(rows), encoding='utf-8')\n"
+            )
+            res_denied = cell.run_af(
+                [
+                    "scope",
+                    "exec",
+                    "--run",
+                    run.run_id,
+                    "--role",
+                    "worker",
+                    "--attempt",
+                    "1",
+                    "--stdio",
+                    "pipe",
+                    "--status-file",
+                    str(denied_status),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    denied_script,
+                ],
+                binary=cell.default_bin,
+            )
+            assert res_denied.returncode == 0, res_denied.stdout + res_denied.stderr
+            denied_rows = json.loads(denied_out.read_text(encoding="utf-8"))
+            for row in denied_rows:
+                assert row["rc"] == 2, row
+                assert _first_err_line(row["stderr"]).startswith("af: forbidden_in_leaf:"), row
+                assert row["stdout"] == "", row
+            assert _snapshot_files(guarded) == before_files
 
-    with sc.open_cell(tmp_path / "apply_human", done_capable=True, extra_files=pin_files, grade=grade) as cell:
+    apply_kit = {"binary": harness.seam_af_bin()} if darwin else {}
+    with _open_cell(
+        tmp_path / "apply_human", done_capable=True, extra_files=pin_files, **apply_kit,
+    ) as cell:
         run = cell.start_run(origin="card:x47-apply")
         assert run.run_id is not None and run.ws_path is not None
         ready_f = cell.root_dir / "x47-ready"
@@ -472,6 +580,7 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
                 state_root=cell.state_root,
                 home=cell.home,
             )
+            assert harness.ledger_records(cell.repo.common, run.run_id)[-1]["type"] == "run.done"
             assert cell.run_af(["skill", "attach", "house-rules", "--node", "work"]).returncode == 0
             assert cell.run_af(["stack", "set", "default", "--profile", "fixture", "--root", ".", "--gates-always"]).returncode == 0
             guarded = _guarded_pin_files(cell, run.run_id)
@@ -479,7 +588,9 @@ def run_x47(tmp_path: Path, *, grade: str = "A"):
             go_f.write_text("GO", encoding="utf-8")
             out_s, err_s = sup.communicate(timeout=30.0)
             assert sup.returncode == 0, out_s + err_s
-            for row in json.loads(out_f.read_text(encoding="utf-8")):
+            rows = json.loads(out_f.read_text(encoding="utf-8"))
+            assert [row["argv"] for row in rows] == [["skill", "apply"], ["stack", "apply"]]
+            for row in rows:
                 assert row["rc"] == 2, row
                 assert _first_err_line(row["stderr"]).startswith("af: forbidden_in_leaf:"), row
                 assert "refused for non-human principal (worker)" in row["stderr"], row

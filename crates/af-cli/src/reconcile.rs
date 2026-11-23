@@ -447,7 +447,7 @@ fn worktree_reowned_by_other_live_run(
     Ok(false)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn path_bytes_under(candidate: &Path, root: &Path) -> bool {
     let cb = normalize_path(candidate);
     let rb = normalize_path(root);
@@ -463,7 +463,7 @@ fn path_bytes_under(candidate: &Path, root: &Path) -> bool {
     c.len() > r_trimmed.len() && c.starts_with(r_trimmed) && c.get(r_trimmed.len()) == Some(&b'/')
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn matches_any_target_with_canon(candidate: &Path, targets: &[PathBuf]) -> bool {
     // Canonicalize FIRST without lexically collapsing `..` so symlinks before `..` resolve accurately (#189 B3).
     if let Ok(canon) = fs::canonicalize(candidate) {
@@ -481,9 +481,13 @@ fn matches_any_target_with_canon(candidate: &Path, targets: &[PathBuf]) -> bool 
                 combined.push(comp);
             }
             let norm = normalize_path(&combined);
-            return targets
+            if targets
                 .iter()
-                .any(|t| !t.as_os_str().is_empty() && path_bytes_under(&norm, t));
+                .any(|t| !t.as_os_str().is_empty() && path_bytes_under(&norm, t))
+            {
+                return true;
+            }
+            break;
         }
         let Some(name) = probe.file_name().map(OsStr::to_os_string) else {
             break;
@@ -499,7 +503,7 @@ fn matches_any_target_with_canon(candidate: &Path, targets: &[PathBuf]) -> bool 
         .any(|t| !t.as_os_str().is_empty() && path_bytes_under(&norm, t))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn resolve_arg_path_bytes(raw: &[u8], base_cwd: Option<&Path>) -> PathBuf {
     let p = Path::new(OsStr::from_bytes(raw));
     if p.is_absolute() {
@@ -515,7 +519,7 @@ fn resolve_arg_path_bytes(raw: &[u8], base_cwd: Option<&Path>) -> PathBuf {
 /// Handles both:
 /// - absolute `-C` and subsequent chained `-C` (without double-applying relative `-C` onto already-moved `/proc/<pid>/cwd`, #189 B3);
 /// - relative `--git-dir` / `--work-tree` against `/proc/<pid>/cwd` and active `chained_cwd`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn cmdline_bytes_reference_targets(
     args: &[&[u8]],
     proc_cwd: Option<&Path>,
@@ -600,7 +604,7 @@ fn cmdline_bytes_reference_targets(
     false
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn environ_bytes_reference_targets(
     env_bytes: &[u8],
     cwd: Option<&Path>,
@@ -631,6 +635,38 @@ fn is_process_gone_err(e: &io::Error) -> bool {
             if code == rustix::io::Errno::NOENT.raw_os_error()
                 || code == rustix::io::Errno::SRCH.raw_os_error()
     )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_git_args_reference_targets(
+    args_and_env: Option<af_sandbox::groups::ProcessArguments>,
+    cwd: Option<&Path>,
+    targets: &[PathBuf],
+    process_gone: impl FnOnce() -> bool,
+) -> Result<bool, &'static str> {
+    let Some(args_and_env) = args_and_env else {
+        return if process_gone() {
+            Ok(false)
+        } else {
+            Err("proc_git_args_env_unreadable")
+        };
+    };
+    let arg_slices: Vec<&[u8]> = args_and_env.argv.iter().map(Vec::as_slice).collect();
+    if cmdline_bytes_reference_targets(&arg_slices, cwd, targets) {
+        return Ok(true);
+    }
+    let mut env_bytes = Vec::new();
+    for entry in args_and_env.env {
+        env_bytes.extend_from_slice(&entry);
+        env_bytes.push(0);
+    }
+    if environ_bytes_reference_targets(&env_bytes, cwd, targets) {
+        return Ok(true);
+    }
+    if cwd.is_none() && !process_gone() {
+        return Err("proc_git_cwd_unreadable");
+    }
+    Ok(false)
 }
 
 /// Fail-closed CONTRACTS.md §6.2 condition (b):
@@ -715,7 +751,55 @@ pub(crate) fn outside_git_using_worktree_checked(
         }
         Ok(false)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut targets: Vec<PathBuf> = Vec::new();
+        for p in [ws_path, git_dir] {
+            let norm = normalize_path(p);
+            if !norm.as_os_str().is_empty() {
+                targets.push(norm.clone());
+            }
+            if let Ok(canon) = fs::canonicalize(p)
+                && canon.as_os_str().as_bytes() != norm.as_os_str().as_bytes()
+            {
+                targets.push(canon);
+            }
+        }
+        let my_pid = i32::try_from(std::process::id()).unwrap_or(0);
+        for pid in
+            af_sandbox::groups::proc_list_all_pids().map_err(|e| format!("proc_listpids: {e}"))?
+        {
+            if pid <= 0 || pid == my_pid {
+                continue;
+            }
+            let Some(comm) = af_sandbox::groups::proc_comm(pid) else {
+                continue;
+            };
+            if !comm.starts_with("git") {
+                continue;
+            }
+            let cwd = af_sandbox::groups::proc_cwd(pid);
+            if let Some(ref c) = cwd
+                && matches_any_target_with_canon(c, &targets)
+            {
+                return Ok(true);
+            }
+            if macos_git_args_reference_targets(
+                af_sandbox::groups::proc_args_and_env_bytes(pid),
+                cwd.as_deref(),
+                &targets,
+                || {
+                    rustix::process::Pid::from_raw(pid).is_some_and(|pid| {
+                        rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+                    })
+                },
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (ws_path, git_dir);
         Err("proc_unsupported_platform".to_owned())
@@ -932,7 +1016,11 @@ fn pid_exists_fallback(pid: u32) -> bool {
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        i32::try_from(pid).is_ok_and(af_sandbox::groups::proc_is_alive_preserve_stopped)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         false
@@ -1080,14 +1168,31 @@ fn cleanup_owner_files_in_dirfd(
                             Some(pid) => !holders.contains(&pid),
                             None => holders.is_empty(),
                         },
-                        Err(e)
-                            if e.kind() == io::ErrorKind::Unsupported
-                                || af_sandbox::cgroup::read_scope_json_in_dir(dir_fd, true)
-                                    .is_ok_and(|cfg| {
-                                        cfg.is_some_and(|cfg| {
-                                            cfg.grade == af_sandbox::cgroup::GRADE_C
+                        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                            match lfile.try_lock() {
+                                Ok(()) => {
+                                    drop(lfile);
+                                    true
+                                }
+                                Err(std::fs::TryLockError::WouldBlock) => {
+                                    serde_json::from_slice::<crate::control::LockOwner>(&bytes)
+                                        .is_ok_and(|o| {
+                                            let boot = current_boot_id();
+                                            (!boot.is_empty()
+                                                && !o.boot_id.is_empty()
+                                                && o.boot_id != boot)
+                                                || o.pid == 0
+                                                || !pid_exists_fallback(o.pid)
                                         })
-                                    }) =>
+                                }
+                                Err(_) => false,
+                            }
+                        }
+                        Err(_)
+                            if af_sandbox::cgroup::read_scope_json_in_dir(dir_fd, true)
+                                .is_ok_and(|cfg| {
+                                    cfg.is_some_and(|cfg| cfg.grade == af_sandbox::cgroup::GRADE_C)
+                                }) =>
                         {
                             serde_json::from_slice::<crate::control::LockOwner>(&bytes).is_ok_and(
                                 |o| {
@@ -2308,6 +2413,33 @@ pub(crate) fn cleanup_recovery_actors_on_converged_abort(
                         }
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if let Ok(pid) = i32::try_from(meta.pid)
+                    && !spawner_actively_running(&meta)
+                    && Instant::now() < guard_dl
+                    && af_sandbox::groups::signal_process_at_start(
+                        pid,
+                        meta.start_time,
+                        rustix::process::Signal::KILL,
+                    )
+                    .is_ok()
+                {
+                    let wait_dl = guard_dl.min(Instant::now() + Duration::from_millis(500));
+                    while Instant::now() < wait_dl {
+                        if matches!(
+                            af_sandbox::groups::process_alive_at_start(pid, meta.start_time),
+                            Ok(false)
+                        ) {
+                            guard_killed = true;
+                            break;
+                        }
+                        std::thread::sleep(
+                            wait_dl
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(25)),
+                        );
+                    }
+                }
             }
             if Instant::now() < guard_dl
                 && statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok()
@@ -3261,7 +3393,36 @@ fn cleanup_orphaned_dead_receipts_locked(
             continue;
         }
         let should_remove = match scope::read_receipt_at(&scope_fd, rid, lname) {
-            Ok(Some(receipt)) => !scope::receipt_supervisor_alive(&receipt),
+            Ok(Some(receipt)) if !scope::receipt_supervisor_alive(&receipt) => {
+                #[cfg(target_os = "macos")]
+                {
+                    match scope::grade_d_leaf_members(&receipt) {
+                        Ok(members) if members.is_empty() => true,
+                        Ok(_) => {
+                            push_pending_item(
+                                pending_out,
+                                format!("leaf:{lname}"),
+                                "scope_not_empty",
+                            );
+                            false
+                        }
+                        Err(err) => {
+                            push_pending_item(
+                                pending_out,
+                                format!("leaf:{lname}"),
+                                format!("{err}"),
+                            );
+                            false
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = &receipt;
+                    true
+                }
+            }
+            Ok(Some(_)) => false,
             Ok(None) => lease.is_some(),
             Err(err) => {
                 push_pending_item(
@@ -3495,39 +3656,50 @@ fn reconcile_one_run_with_actor_cleanup(
             }
         }
         let scope_lookup = scope::lookup_run_scope(common, rid);
-        if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
-            match scope::kill_scope(sc, common, rid, dl) {
-                Ok(true) => match sc.remove() {
-                    Ok(true) => push_done_once(done_out, "rmdir"),
-                    Ok(false) => push_pending_item(pending_out, "rmdir", "scope_not_empty"),
-                    Err(e) => push_pending_item(pending_out, "rmdir", format!("{e}")),
-                },
-                Ok(false) => push_pending_item(pending_out, "rmdir", "wait_empty_timeout"),
-                Err(e) => push_pending_item(pending_out, "rmdir", format!("{e}")),
-            }
-        }
-        let grade_c_empty = if let RunScopeLookup::Error(why) = &scope_lookup {
-            push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
-            false
-        } else if matches!(scope_lookup, RunScopeLookup::ActiveGradeC { .. }) {
-            match scope::kill_grade_c_run(common, rid, dl, grade_c_mode) {
-                Ok(true) => {
-                    push_done_once(done_out, "rmdir");
-                    true
-                }
-                Ok(false) => {
-                    push_pending_item(pending_out, "rmdir", "wait_empty_timeout");
-                    false
-                }
-                Err(e) => {
-                    push_pending_item(pending_out, "rmdir", format!("{e}"));
-                    false
+        let empty = match &scope_lookup {
+            RunScopeLookup::Active { scope: sc, .. } => {
+                match scope::kill_scope(sc, common, rid, dl) {
+                    Ok(true) => {
+                        match sc.remove() {
+                            Ok(true) => push_done_once(done_out, "rmdir"),
+                            Ok(false) => push_pending_item(pending_out, "rmdir", "scope_not_empty"),
+                            Err(e) => push_pending_item(pending_out, "rmdir", format!("{e}")),
+                        }
+                        true
+                    }
+                    Ok(false) => {
+                        push_pending_item(pending_out, "rmdir", "wait_empty_timeout");
+                        false
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "rmdir", format!("{e}"));
+                        false
+                    }
                 }
             }
-        } else {
-            true
+            RunScopeLookup::ActiveGradeC { .. } => {
+                match scope::kill_grade_c_run(common, rid, dl, grade_c_mode) {
+                    Ok(true) => {
+                        push_done_once(done_out, "rmdir");
+                        true
+                    }
+                    Ok(false) => {
+                        push_pending_item(pending_out, "rmdir", "wait_empty_timeout");
+                        false
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "rmdir", format!("{e}"));
+                        false
+                    }
+                }
+            }
+            RunScopeLookup::Error(why) => {
+                push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
+                false
+            }
+            RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => true,
         };
-        if grade_c_empty {
+        if empty {
             if let Err(e) = scope::remove_run_caches_only(
                 common,
                 rid,
@@ -3620,12 +3792,26 @@ fn reconcile_one_run_with_actor_cleanup(
     final_desired
 }
 
+#[cfg(target_os = "macos")]
+fn scope_frozen_checked(
+    sc: &af_sandbox::cgroup::Scope,
+    common: &Path,
+    rid: &str,
+) -> io::Result<bool> {
+    Ok(scope::scope_is_frozen(sc, common, rid))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn scope_frozen_checked(sc: &af_sandbox::cgroup::Scope, _: &Path, _: &str) -> io::Result<bool> {
+    sc.frozen()
+}
+
 /// Snapshot leaf names whose owners appear dead before lock acquisition (for `relock_recheck`).
 fn snapshot_dead_leaves_ro(common: &Path, rid: &str, deadline: Instant) -> BTreeSet<String> {
     let mut dead = BTreeSet::new();
     match scope::lookup_run_scope(common, rid) {
         RunScopeLookup::Active { scope: sc, .. } => {
-            if let Ok(leaves) = sc.leaves() {
+            if let Ok(leaves) = scope::scope_leaves_for_run_ro(common, rid, &sc) {
                 for leaf in leaves {
                     if matches!(leaf_owner_alive_checked(common, rid, &leaf), Ok(false)) {
                         dead.insert(leaf.name().to_owned());
@@ -3792,10 +3978,12 @@ fn finish_aborted_post_lock_with_guard(
         }
 
         // Step 6: 3-condition `index.lock` cleanup.
-        let grade_a_empty = matches!(
-            scope_lookup,
-            RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
-        );
+        let grade_a_empty = !cfg!(target_os = "macos")
+            && matches!(
+                scope_lookup,
+                RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
+            )
+            && !scope::run_is_best_effort(common, Some(rid));
         if Instant::now() >= dl {
             if let Some((_, wt_path, _, _)) = runsel::integration_ws(ledger_records)
                 && let Ok(Some((wt_dirfd, _))) = open_registered_worktree_dirfd(common, &wt_path)
@@ -3884,14 +4072,11 @@ fn reconcile_aborted(
     if !seams::disabled("pre_record_kill") {
         match scope::lookup_run_scope(common, rid) {
             RunScopeLookup::Active { scope: pre_sc, .. } => {
-                let leaf_names: Vec<String> = pre_sc
-                    .leaves()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|l| l.name().to_owned())
-                    .collect();
-                let had_members = pre_sc.populated().unwrap_or(true);
-                let _ = pre_sc.freeze_nowait();
+                let leaf_names =
+                    scope::scope_leaf_names_for_run(common, rid, &pre_sc).unwrap_or_default();
+                let had_members =
+                    scope::scope_populated_for_run(common, rid, &pre_sc).unwrap_or(true);
+                let _ = scope::freeze_scope(&pre_sc, common, rid);
                 let kill_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
                 let ok = scope::kill_scope(&pre_sc, common, rid, kill_dl).unwrap_or(false);
                 if ok && had_members {
@@ -4609,9 +4794,11 @@ fn reconcile_done(
     let mut active_leaf_names: Vec<String> = Vec::new();
     match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
-            match sc.frozen() {
+            match scope_frozen_checked(sc, common, rid) {
                 Ok(true) => {
-                    match crate::store::check_cleanup_deadline(Some(dl)).and_then(|()| sc.thaw()) {
+                    match crate::store::check_cleanup_deadline(Some(dl))
+                        .and_then(|()| scope::thaw_scope(sc, common, rid))
+                    {
                         Ok(()) => push_done_once(done_out, "thaw"),
                         Err(e) => push_pending_item(pending_out, "thaw", e.to_string()),
                     }
@@ -4621,7 +4808,7 @@ fn reconcile_done(
                     push_pending_item(pending_out, "thaw", format!("frozen_read:{e}"));
                 }
             }
-            match sc.leaves() {
+            match scope::scope_leaves_for_run_ro(common, rid, sc) {
                 Ok(leaves) => {
                     for leaf in leaves {
                         let lname = leaf.name().to_owned();
@@ -4839,10 +5026,12 @@ fn reconcile_done(
 
         reconcile_start_journal(leader, common, rid, dl, Some(&dir), done_out, pending_out);
 
-        let grade_a_empty = matches!(
-            scope_lookup,
-            RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
-        );
+        let grade_a_empty = !cfg!(target_os = "macos")
+            && matches!(
+                scope_lookup,
+                RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
+            )
+            && !scope::run_is_best_effort(common, Some(rid));
         let _ = cleanup_index_lock_3cond(
             common,
             rid,
@@ -5111,7 +5300,7 @@ fn reconcile_live(
             // (a) Thaw unrecorded freeze — serialized against `commit.gate` (#189 B1) so
             // `publish_abort_intent` cannot race between our intent check and `thaw()`;
             // fails closed on stat errors (NEVER `.unwrap_or(true)`!).
-            match sc.frozen() {
+            match scope_frozen_checked(sc, common, rid) {
                 Ok(true) => {
                     let gate_wait = dl
                         .saturating_duration_since(Instant::now())
@@ -5187,7 +5376,7 @@ fn reconcile_live(
                         push_pending_item(pending_out, "thaw", "budget_expired");
                         return "live";
                     }
-                    if let Err(e) = sc.thaw() {
+                    if let Err(e) = scope::thaw_scope(sc, common, rid) {
                         push_pending_item(pending_out, "thaw", format!("thaw_failed:{e}"));
                     } else {
                         push_done_once(done_out, "thaw");
@@ -5211,7 +5400,7 @@ fn reconcile_live(
                     _ => None,
                 })
                 .collect();
-            match sc.leaves() {
+            match scope::scope_leaves_for_run_ro(common, rid, sc) {
                 Ok(leaves) => {
                     for leaf in leaves {
                         let lname = leaf.name().to_owned();
@@ -6375,6 +6564,46 @@ mod k5_reconcile_unit_tests {
             None,
             &targets,
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_git_args_scan_keeps_lock_when_live_process_cannot_be_inspected() {
+        use af_sandbox::groups::ProcessArguments;
+
+        let targets = [PathBuf::from("/tmp/repo/ws")];
+        let outside = Some(Path::new("/tmp/other-repo"));
+        assert_eq!(
+            macos_git_args_reference_targets(None, outside, &targets, || false),
+            Err("proc_git_args_env_unreadable")
+        );
+        assert_eq!(
+            macos_git_args_reference_targets(None, outside, &targets, || true),
+            Ok(false)
+        );
+        let args_and_env = |env: Vec<Vec<u8>>| {
+            Some(ProcessArguments {
+                argv: vec![b"git".to_vec()],
+                env,
+            })
+        };
+        assert_eq!(
+            macos_git_args_reference_targets(args_and_env(vec![]), None, &targets, || false),
+            Err("proc_git_cwd_unreadable")
+        );
+        assert_eq!(
+            macos_git_args_reference_targets(args_and_env(vec![]), outside, &targets, || false),
+            Ok(false)
+        );
+        assert_eq!(
+            macos_git_args_reference_targets(
+                args_and_env(vec![b"GIT_WORK_TREE=/tmp/repo/ws".to_vec()]),
+                None,
+                &targets,
+                || false,
+            ),
+            Ok(true)
+        );
     }
 
     #[test]

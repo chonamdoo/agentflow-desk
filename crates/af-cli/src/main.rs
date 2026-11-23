@@ -1502,6 +1502,99 @@ fn team_min_version(cwd: &std::path::Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn x47_grade_d_pin_verbs_refuse_when_run_pin_is_missing_or_invalid() {
+        use af_sandbox::cgroup::{GRADE_D, SCOPE_SCHEMA, ScopeJson, read_scope_json};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        const RUN: &str = "0194b8c0-1234-7000-8000-000000000047";
+        if std::env::var("AF_RUN").as_deref() == Ok(RUN) {
+            let common = af_git::common_dir(&std::env::current_dir().unwrap()).unwrap();
+            assert_eq!(
+                principal::caller_scope(Some(&common), Some(RUN)),
+                principal::CallerScope::Run(RUN.to_owned())
+            );
+            for args in [
+                ["skill", "attach", "house-rules"],
+                ["stack", "set", "default"],
+            ] {
+                let (code, text) = gate_pin_verb(&args.map(str::to_owned), || {
+                    principal::classify_scope_detail(None, None)
+                })
+                .unwrap();
+                assert_eq!(code, 2);
+                assert!(text.starts_with("forbidden_in_leaf:"), "{text}");
+            }
+            return;
+        }
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!("af-x47-pin-{suffix}"));
+        let common = repo.join(".git");
+        std::fs::create_dir_all(common.join("objects")).unwrap();
+        std::fs::write(common.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let dir = crate::store::RunDir::create(&common, RUN).unwrap();
+        let lock = dir.lock().unwrap();
+        let run_dir = common.join("agent-flow/runs").join(RUN);
+        let cfg = ScopeJson {
+            schema: SCOPE_SCHEMA,
+            grade: GRADE_D.to_owned(),
+            delegated: false,
+            root: common.join("scope"),
+            state_root: Some(common.join("state")),
+            path_env: None,
+        };
+        dir.write_sidecar(&lock, "scope.json", &serde_json::to_vec(&cfg).unwrap())
+            .unwrap();
+        drop(lock);
+        assert_eq!(read_scope_json(&run_dir).unwrap(), Some(cfg));
+        let assert_refusal = || {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::x47_grade_d_pin_verbs_refuse_when_run_pin_is_missing_or_invalid",
+                ])
+                .current_dir(&repo)
+                .env("AF_SCOPE_LEAF", "worker-1")
+                .env("AF_RUN", RUN)
+                .env("AGENT_FLOW_STATE_ROOT", common.join("state"))
+                .env_remove("AF_TEST_DISABLE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+        };
+        assert_refusal();
+
+        let renamed = common.join("displaced-pin");
+        std::fs::rename(run_dir.join("scope.json"), &renamed).unwrap();
+        assert!(read_scope_json(&run_dir).unwrap().is_none());
+        assert_refusal();
+
+        std::fs::create_dir(run_dir.join("scope.json")).unwrap();
+        let invalid = read_scope_json(&run_dir).unwrap_err();
+        assert_eq!(invalid.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            invalid.to_string().contains("not a regular file"),
+            "{invalid}"
+        );
+        assert_refusal();
+        assert!(run_dir.join("scope.json").is_dir());
+        std::fs::remove_dir(run_dir.join("scope.json")).unwrap();
+        std::fs::write(run_dir.join("scope.json"), b"{corrupt-pin").unwrap();
+        assert!(read_scope_json(&run_dir).is_err());
+        assert_refusal();
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }

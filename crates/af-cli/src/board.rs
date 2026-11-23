@@ -234,6 +234,7 @@ struct LeafInfo {
     name: String,
     members: usize,
     populated: bool,
+    membership_complete: bool,
     supervisor_alive: bool,
     owner_alive: bool,
 }
@@ -243,32 +244,45 @@ struct RunScopeView {
     leaves: Vec<LeafInfo>,
     scope_exists: bool,
     scope_error: bool,
+    membership_complete: bool,
     unscoped: bool,
     has_members: bool,
     state_root: Option<PathBuf>,
     grade: Option<String>,
+    is_grade_d: bool,
+}
+
+enum ScopeInspection {
+    Board,
+    Cleanup,
 }
 
 fn inspect_run_scope_ro(
     common: &Path,
     run_dir: &Path,
     run_id: &str,
+    inspection: ScopeInspection,
     worktree: Option<&Path>,
     deadline: Instant,
 ) -> RunScopeView {
+    #[cfg(not(target_os = "macos"))]
+    let _ = inspection;
     let mut view = RunScopeView {
         frozen: false,
         leaves: Vec::new(),
         scope_exists: false,
         scope_error: false,
+        membership_complete: true,
         unscoped: false,
         has_members: false,
         state_root: None,
         grade: None,
+        is_grade_d: false,
     };
     let mut no_scope_json = false;
     match scope::read_run_scope_json(common, run_id) {
         Ok(Some(sj)) => {
+            view.is_grade_d = cfg!(target_os = "macos") && sj.grade == af_sandbox::cgroup::GRADE_D;
             view.grade = Some(sj.grade.clone());
             if let Some(sr) = sj.state_root
                 && !sr.as_os_str().is_empty()
@@ -299,6 +313,7 @@ fn inspect_run_scope_ro(
                         name: lname,
                         members,
                         populated,
+                        membership_complete: true,
                         supervisor_alive,
                         owner_alive: supervisor_alive,
                     });
@@ -318,6 +333,66 @@ fn inspect_run_scope_ro(
             view.scope_error = true;
             return view;
         }
+    }
+    #[cfg(target_os = "macos")]
+    if view.is_grade_d {
+        let Ok(leaf_names) = scope::list_receipt_names(common, run_id) else {
+            view.scope_error = true;
+            return view;
+        };
+        let allow_partial = matches!(inspection, ScopeInspection::Board);
+        let mut all_frozen = true;
+        for leaf_name in leaf_names {
+            match scope::read_receipt_checked(common, run_id, &leaf_name) {
+                Ok(Some(r)) => {
+                    let observation = if allow_partial {
+                        scope::observe_grade_d_leaf_members_ro(&r)
+                    } else {
+                        scope::grade_d_leaf_members(&r).map(|members| (members, true))
+                    };
+                    let Ok((members_vec, membership_complete)) = observation else {
+                        view.scope_error = true;
+                        if !allow_partial {
+                            return view;
+                        }
+                        continue;
+                    };
+                    view.membership_complete &= membership_complete;
+                    let members = members_vec.len();
+                    let populated = !members_vec.is_empty();
+                    if populated {
+                        view.has_members = true;
+                        if r.role != "control"
+                            && !members_vec
+                                .iter()
+                                .all(|&pid| af_sandbox::groups::proc_is_stopped(pid))
+                        {
+                            all_frozen = false;
+                        }
+                    }
+                    let supervisor_alive = leaf_supervisor_alive_ro(common, run_id, &leaf_name);
+                    let owner_alive = scope::receipt_supervisor_alive(&r);
+                    view.leaves.push(LeafInfo {
+                        name: leaf_name,
+                        members,
+                        populated,
+                        membership_complete,
+                        supervisor_alive,
+                        owner_alive,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    view.scope_error = true;
+                }
+            }
+        }
+        view.scope_exists = !view.leaves.is_empty();
+        view.frozen = view.has_members
+            && all_frozen
+            && view.membership_complete
+            && (!allow_partial || !view.scope_error);
+        return view;
     }
     let root = match Root::from_run(run_dir) {
         Ok(Some(r)) => r,
@@ -365,6 +440,7 @@ fn inspect_run_scope_ro(
             name,
             members,
             populated,
+            membership_complete: true,
             supervisor_alive,
             owner_alive,
         });
@@ -723,12 +799,12 @@ fn run_cleanup_ro(
             }
             let mut any_populated_leaf = false;
             for leaf in &scope_view.leaves {
-                if leaf.populated {
+                if leaf.populated || !leaf.membership_complete {
                     any_populated_leaf = true;
                     pending.push(format!("leaf:{}", leaf.name));
                 }
             }
-            if scope_view.scope_exists && !any_populated_leaf {
+            if scope_view.scope_exists && !any_populated_leaf && !scope_view.is_grade_d {
                 pending.push("rmdir".to_owned());
             }
             if !matches!(crate::claim::exists_checked(leader, run_id), Ok(false)) {
@@ -766,7 +842,8 @@ fn run_cleanup_ro(
                 }
             }
             if force_all {
-                if scope_view.scope_exists && scope_view.leaves.is_empty() {
+                if scope_view.scope_exists && scope_view.leaves.is_empty() && !scope_view.is_grade_d
+                {
                     pending.push("rmdir".to_owned());
                 }
                 if run_verify_dir_or_cache_exists(common, run_id, scope_view) {
@@ -963,7 +1040,14 @@ pub(crate) fn pending_run_cleanup_row<R: AsRef<[Record]>>(
     let worktree = recs
         .and_then(runsel::integration_ws)
         .map(|(_, path, _, _)| path);
-    let scope_view = inspect_run_scope_ro(common, &run_dir, run_id, worktree.as_deref(), deadline);
+    let scope_view = inspect_run_scope_ro(
+        common,
+        &run_dir,
+        run_id,
+        ScopeInspection::Cleanup,
+        worktree.as_deref(),
+        deadline,
+    );
     let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
     let (pending, recovery) = run_cleanup_ro(
         leader,
@@ -1246,6 +1330,7 @@ fn project_board_with_self<'a>(
             common,
             &run_dir,
             run_id,
+            ScopeInspection::Board,
             worktree.as_deref(),
             Instant::now() + Duration::from_secs(5),
         );
@@ -1308,26 +1393,37 @@ fn project_board_with_self<'a>(
                 .leaves
                 .iter()
                 .map(|l| {
-                    json!({
+                    let mut leaf = json!({
                         "leaf": l.name,
                         "members": l.members,
                         "supervisor_alive": l.supervisor_alive,
-                    })
+                    });
+                    if scope_view.is_grade_d {
+                        leaf["membership_complete"] = json!(l.membership_complete);
+                    }
+                    leaf
                 })
                 .collect();
             let mut run_scope = json!({
                 "frozen": scope_view.frozen,
                 "leaves": leaves_json,
             });
+            if scope_view.is_grade_d {
+                run_scope["membership_complete"] =
+                    json!(scope_view.membership_complete && !scope_view.scope_error);
+            }
+            if let Some(ref g) = scope_view.grade {
+                run_scope["grade"] = json!(g);
+            }
             let is_best_effort = scope_view
                 .grade
                 .as_deref()
-                .map(|g| g != "A")
+                .map(|g| g != af_sandbox::cgroup::GRADE_A)
                 .unwrap_or_else(|| {
                     template_scope_ro()
                         .get("grade")
                         .and_then(Value::as_str)
-                        .map(|g| g != "A")
+                        .map(|g| g != af_sandbox::cgroup::GRADE_A)
                         .unwrap_or(false)
                 });
             if is_best_effort {
@@ -1808,6 +1904,7 @@ pub(crate) fn count_capacity_runs(
             common,
             &run_dir,
             run_id,
+            ScopeInspection::Board,
             worktree.as_deref(),
             Instant::now() + Duration::from_secs(5),
         );
@@ -1919,6 +2016,7 @@ mod tests {
             &common,
             &dir,
             run,
+            ScopeInspection::Cleanup,
             None,
             Instant::now() + Duration::from_secs(1),
         );
@@ -2013,15 +2111,18 @@ mod tests {
                 name: "worker-1".to_owned(),
                 members: 1,
                 populated: true,
+                membership_complete: true,
                 supervisor_alive: true,
                 owner_alive: true,
             }],
             scope_exists: true,
             scope_error: false,
+            membership_complete: true,
             unscoped: false,
             has_members: true,
             state_root: None,
             grade: None,
+            is_grade_d: false,
         };
         let (pending, _) = run_cleanup_ro(
             &leader,
