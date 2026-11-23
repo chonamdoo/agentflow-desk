@@ -108,6 +108,7 @@ export interface AfBoardCardRow {
   request_id: string | null;
   run: string | null;
   card_state: string;
+  exec_args?: string[];
 }
 
 export interface AfBoardPrRow {
@@ -185,6 +186,7 @@ export interface ProjectionCardRecord {
   request_id: string | null;
   run: string | null;
   card_state: string;
+  exec_args?: string[];
 }
 
 export interface ProjectionProjectBoardMeta {

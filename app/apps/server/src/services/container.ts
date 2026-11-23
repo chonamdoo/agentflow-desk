@@ -536,6 +536,7 @@ export function createServices(opts: ServicesOptions): AppServices {
           tokens: mcpTokens,
           launcher,
           repo: sessionRepo,
+          exec,
           log: opts.log,
         })
       : undefined,

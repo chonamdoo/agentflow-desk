@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { InboxItem, RunnerEvent, Session } from "@codeden/contracts";
+import type {
+  AutonomyLevel,
+  InboxItem,
+  ReasoningEffort,
+  RunnerEvent,
+  Session,
+} from "@codeden/contracts";
 import { readScopeStatus } from "@codeden/providers";
 import type { McpTokenStore } from "../mcp/tokens";
 import { errorMessage } from "../services/errors";
@@ -75,6 +81,71 @@ export interface ListInboxQuery {
   readonly status?: string | string[];
   readonly projectId?: string | null;
   readonly sessionId?: string | null;
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  return value.every((item) => typeof item === "string" && item.length > 0) ? value : undefined;
+}
+
+function resolveCardExecArgs(
+  db: ProjectionDb,
+  card: ProjectionCardRecord,
+  runRecord: { row: Record<string, unknown> } | null,
+): string[] | undefined {
+  const fromRun = asStringArray(runRecord?.row?.exec_args);
+  if (fromRun) return fromRun;
+  const boardMeta = db.getBoardMeta(card.project);
+  const matchingReq = boardMeta?.requests?.find(
+    (r) =>
+      (card.request_id && r.request_id === card.request_id) || (card.run && r.run === card.run),
+  );
+  const fromReq = asStringArray(matchingReq?.exec_args);
+  if (fromReq) return fromReq;
+  return asStringArray(card.exec_args);
+}
+
+function deriveOptionsFromExecArgs(execArgs: readonly string[] | undefined): {
+  model?: string;
+  effort?: ReasoningEffort;
+  autonomy?: AutonomyLevel;
+} {
+  if (!execArgs || execArgs.length === 0) return {};
+  let model: string | undefined;
+  let effort: ReasoningEffort | undefined;
+  let autonomy: AutonomyLevel | undefined;
+  const efforts = new Set<string>(["minimal", "low", "medium", "high", "xhigh", "max"]);
+
+  for (let i = 0; i < execArgs.length; i += 1) {
+    const token = execArgs[i];
+    if (!token) continue;
+    const next = execArgs[i + 1];
+    if ((token === "--model" || token === "-m") && next) {
+      model = next;
+      i += 1;
+    } else if (token.startsWith("--model=")) {
+      model = token.slice("--model=".length);
+    } else if (token === "--effort" && next && efforts.has(next)) {
+      effort = next as ReasoningEffort;
+      i += 1;
+    } else if (token.startsWith("--effort=")) {
+      const val = token.slice("--effort=".length);
+      if (efforts.has(val)) effort = val as ReasoningEffort;
+    } else if ((token === "--permission-mode" && next) || token.startsWith("--permission-mode=")) {
+      const mode = token.startsWith("--permission-mode=")
+        ? token.slice("--permission-mode=".length)
+        : next;
+      if (token === "--permission-mode") i += 1;
+      if (mode === "acceptEdits") autonomy = "auto";
+      else if (mode === "bypassPermissions") autonomy = "full";
+      else if (mode === "default") autonomy = "supervised";
+    }
+  }
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(autonomy ? { autonomy } : {}),
+  };
 }
 
 export class AfAttachLoop {
@@ -419,17 +490,22 @@ export class AfAttachLoop {
       taskStr = (rawAttempt as { task: string }).task;
     }
 
+    const execArgs = resolveCardExecArgs(this.deps.db, card, runRecord);
+    const derived = deriveOptionsFromExecArgs(execArgs);
+
     const afScope = {
       run: (runId ?? card.key) as string,
       task: taskStr,
       attempt: attemptNum,
       statusFile,
       afPath: tools.afPath,
+      ...(execArgs && execArgs.length > 0 ? { execArgs } : {}),
     };
 
     const rawProvider = runRecord?.row?.provider ?? card.provider;
     const providerId = typeof rawProvider === "string" && rawProvider ? rawProvider : "claude";
     const nowIso = new Date(this.now()).toISOString();
+    const rowModel = typeof runRecord?.row?.model === "string" ? runRecord.row.model : null;
 
     const session: Session = {
       id: sessionId,
@@ -451,9 +527,9 @@ export class AfAttachLoop {
       baseBranch: null,
       projectId: card.project,
       provider: providerId,
-      model: typeof runRecord?.row?.model === "string" ? runRecord.row.model : null,
-      effort: null,
-      autonomy: "supervised",
+      model: derived.model ?? rowModel,
+      effort: derived.effort ?? null,
+      autonomy: derived.autonomy ?? "supervised",
       planMode: false,
       resumeToken: null,
       runnerId: this.deps.runner.runnerId() ?? null,

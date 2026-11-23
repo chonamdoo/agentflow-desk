@@ -38,7 +38,7 @@ export async function startAppServer(
     opts.scope && opts.onWorkerStarted ? new ScopedWorkerLaunch(opts.onWorkerStarted) : undefined;
   const child = spawnResolved(
     exe,
-    ["app-server"],
+    [...(opts.scope?.execArgs ?? []), "app-server"],
     {
       stdio: ["pipe", "pipe", "pipe"],
       env,

@@ -301,6 +301,7 @@ function buildSnapshot(
       listMergedInbox(s, { status: "open" }, inboxProjectionDb, {
         state: ctx.inboxState,
         attachLoop: s.afRuntime?.attachLoop,
+        conflictTracker: s.afRuntime?.conflictTracker,
       }),
     ...(liveInbox?.afInboxVersion ? { afInboxVersion: liveInbox.afInboxVersion } : {}),
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
@@ -342,6 +343,7 @@ function buildActivity(
   const mergedCounts = getMergedInboxCounts(s, inboxProjectionDb, {
     state: ctx.inboxState,
     attachLoop: s.afRuntime?.attachLoop,
+    conflictTracker: s.afRuntime?.conflictTracker,
   });
   const open = Array.from({ length: mergedCounts.open }, () => ({
     status: "open" as const,

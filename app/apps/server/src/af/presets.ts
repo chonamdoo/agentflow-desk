@@ -1,0 +1,174 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { AutonomyLevel, ReasoningEffort } from "@codeden/contracts";
+import { z } from "zod";
+import { badRequest } from "../services/errors";
+
+export type ResolvedProviderId = "claude" | "codex";
+
+export interface ResolvedProviderPreset {
+  readonly provider: ResolvedProviderId;
+  readonly execArgs: readonly string[];
+}
+
+const RESERVED_PROVIDERS = new Set<string>(["claude", "codex"]);
+
+const SafeModelSchema = z
+  .string()
+  .refine((v) => v.length > 0 && !v.startsWith("-") && !/[\0\p{Cc}]/u.test(v));
+
+const SafeExecArgSchema = z.string().refine((v) => v.length > 0 && !/[\0\r\n]/u.test(v));
+
+const PresetNameSchema = z
+  .string()
+  .refine(
+    (v) =>
+      v.length > 0 && !v.startsWith("-") && !RESERVED_PROVIDERS.has(v) && !/[\s\0\p{Cc}]/u.test(v),
+  );
+
+const PresetEntrySchema = z
+  .object({
+    provider: z.enum(["claude", "codex"]),
+    model: SafeModelSchema.optional(),
+    effort: ReasoningEffort.optional(),
+    autonomy: AutonomyLevel.optional(),
+    exec_args: z.array(SafeExecArgSchema).optional(),
+  })
+  .strict();
+
+type PresetEntry = z.infer<typeof PresetEntrySchema>;
+
+const PresetsRecordSchema = z.record(PresetNameSchema, PresetEntrySchema);
+
+const WrappedPresetsSchema = z
+  .object({
+    presets: PresetsRecordSchema,
+  })
+  .strict();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateModelForProvider(provider: ResolvedProviderId, model: string): void {
+  const slashIdx = model.indexOf("/");
+  if (slashIdx > 0) {
+    const prefix = model.slice(0, slashIdx).toLowerCase();
+    if (
+      (provider === "claude" && prefix !== "claude" && prefix !== "anthropic") ||
+      (provider === "codex" && prefix !== "codex" && prefix !== "openai")
+    ) {
+      throw badRequest(`Model "${model}" does not belong to provider "${provider}"`);
+    }
+  }
+  const lower = model.toLowerCase();
+  if (provider === "claude" && /^(gpt-|o[134]($|-)|codex$)/.test(lower)) {
+    throw badRequest(`Model "${model}" does not belong to provider "claude"`);
+  }
+  if (provider === "codex" && /^claude(-|\[|$)/.test(lower)) {
+    throw badRequest(`Model "${model}" does not belong to provider "codex"`);
+  }
+}
+
+function expandPresetToExecArgs(entry: PresetEntry): string[] {
+  const args: string[] = [];
+  const custom = entry.exec_args ?? [];
+  const hasFlag = (flags: readonly string[]) =>
+    custom.some((arg) => flags.includes(arg) || flags.some((f) => arg.startsWith(`${f}=`)));
+
+  if (entry.model !== undefined) {
+    validateModelForProvider(entry.provider, entry.model);
+    if (!hasFlag(["--model", "-m"])) {
+      args.push("--model", entry.model);
+    }
+  }
+
+  if (entry.provider === "claude") {
+    if (entry.effort !== undefined && !hasFlag(["--effort"])) {
+      args.push("--effort", entry.effort === "minimal" ? "low" : entry.effort);
+    }
+    if (entry.autonomy !== undefined && !hasFlag(["--permission-mode"])) {
+      const modeMap: Record<z.infer<typeof AutonomyLevel>, string> = {
+        read_only: "default",
+        supervised: "default",
+        auto: "acceptEdits",
+        full: "bypassPermissions",
+      };
+      args.push("--permission-mode", modeMap[entry.autonomy]);
+      if (entry.autonomy === "full" && !custom.includes("--dangerously-skip-permissions")) {
+        args.push("--dangerously-skip-permissions");
+      }
+    }
+  } else {
+    if (entry.effort !== undefined) {
+      args.push("-c", `model_reasoning_effort="${entry.effort}"`);
+    }
+    if (entry.autonomy !== undefined && !hasFlag(["--ask-for-approval", "-a", "--sandbox", "-s"])) {
+      const approval =
+        entry.autonomy === "read_only"
+          ? "never"
+          : entry.autonomy === "supervised"
+            ? "untrusted"
+            : "on-request";
+      const sandbox = entry.autonomy === "read_only" ? "read-only" : "workspace-write";
+      args.push("--ask-for-approval", approval, "--sandbox", sandbox);
+      if (entry.autonomy === "full") {
+        args.push("-c", "sandbox_workspace_write.network_access=true");
+      }
+    }
+  }
+
+  args.push(...custom);
+  return args;
+}
+
+export function loadPresetsFile(homeDir: string): Record<string, PresetEntry> {
+  const filePath = join(homeDir, "presets.json");
+  if (!existsSync(filePath)) return {};
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(filePath, "utf8"));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw badRequest(`Invalid presets.json: ${msg}`);
+  }
+
+  if (isRecord(raw) && "presets" in raw && isRecord(raw.presets) && !("provider" in raw.presets)) {
+    const parsed = WrappedPresetsSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw badRequest(`Malformed presets.json: ${z.prettifyError(parsed.error)}`);
+    }
+    return parsed.data.presets;
+  }
+
+  const parsed = PresetsRecordSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw badRequest(`Malformed presets.json: ${z.prettifyError(parsed.error)}`);
+  }
+  return parsed.data;
+}
+
+export function resolveStartProvider(
+  providerInput: string,
+  homeDir?: string,
+): ResolvedProviderPreset {
+  if (providerInput === "claude" || providerInput === "codex") {
+    return { provider: providerInput, execArgs: [] };
+  }
+  if (!homeDir) {
+    throw badRequest(`Unknown provider or preset: ${providerInput}`);
+  }
+  const presets = loadPresetsFile(homeDir);
+  if (!Object.hasOwn(presets, providerInput)) {
+    throw badRequest(`Unknown provider or preset: ${providerInput}`);
+  }
+  const entry = presets[providerInput];
+  if (!entry) {
+    throw badRequest(`Unknown provider or preset: ${providerInput}`);
+  }
+  return {
+    provider: entry.provider,
+    execArgs: expandPresetToExecArgs(entry),
+  };
+}
