@@ -80,13 +80,14 @@ export interface ApiContext {
 export function createApi(ctx: ApiContext) {
   const s = ctx.services;
   const afGuard = ctx.afGuard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
-  const getProjectionDb = (): ProjectionDb | null | undefined => {
-    if (ctx.projectionStatus && ctx.projectionStatus() !== "ready") return null;
+  const getConfiguredProjectionDb = (): ProjectionDb | null | undefined => {
     if (typeof ctx.projectionDb === "function") return ctx.projectionDb();
     if (ctx.projectionDb !== undefined) return ctx.projectionDb;
     if (typeof s.projectionDb === "function") return s.projectionDb();
     return s.projectionDb;
   };
+  const getProjectionDb = (): ProjectionDb | null | undefined =>
+    ctx.projectionStatus && ctx.projectionStatus() !== "ready" ? null : getConfiguredProjectionDb();
   const projectView = () =>
     afProjectView(s.projects.list({ includeArchived: true }), getProjectionDb(), s.db, s.store);
   let lastSnapshotTime = Number.NEGATIVE_INFINITY;
@@ -124,6 +125,12 @@ export function createApi(ctx: ApiContext) {
     homeDir: s.paths.home,
     testMode: ctx.testMode ?? process.env.AFDESK_TEST === "1",
     onAfterOp: ctx.onAfterOp,
+    onProjectRegistration: async ({ id, path }) => {
+      const projection = getConfiguredProjectionDb();
+      if (!projection) return;
+      const github = await s.projects.detectRegisteredGithub(path);
+      projection.rememberGithubDisplay(id, canonicalPath(path), github);
+    },
     log: ctx.log,
   };
 
@@ -140,9 +147,9 @@ export function createApi(ctx: ApiContext) {
         return c.json(body);
       })
       .get("/snapshot", async (c) => {
-        const machineStateRoot = getProjectionDb()?.isInitialized()
-          ? await getMachineStateRoot()
-          : null;
+        const showStateRoot =
+          getProjectionDb()?.isInitialized() || ctx.projectionStatus?.() === "unavailable";
+        const machineStateRoot = showStateRoot ? await getMachineStateRoot() : null;
         lastSnapshotTime = Math.max(lastSnapshotTime + 1, Date.now());
         return c.json(
           buildSnapshot(
@@ -389,7 +396,10 @@ function buildSnapshot(
       ? s.orchestration.automation.listScheduledRuns(null, 20)
       : [],
     roleSessions: s.orchestration.roles.refs(),
-    af: projects.active ? buildAfState(projectionDb, machineStateRoot, ctx.log) : undefined,
+    af:
+      projects.active || machineStateRoot !== null
+        ? buildAfState(projectionDb, machineStateRoot, ctx.log)
+        : undefined,
     ...ctx.runnerStatus(),
   };
 }

@@ -1,6 +1,7 @@
 import { AfActionChoice, type AfRun, afActionChoiceKey, afActionKey } from "@codeden/contracts";
 import { Check, CheckCircle2, HelpCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { AfTextDecision } from "./af-text-decision";
 
 export type ExecuteAf = (
   op: string,
@@ -60,6 +61,16 @@ export function AfCardActions({
     if (actOp === "decide") {
       const choices = Array.isArray(act.choices) ? act.choices : [];
       const question = typeof act.question === "string" ? act.question : undefined;
+      if (act.input === "text") {
+        return (
+          <AfTextDecision
+            key={actionKey}
+            question={question || "답변"}
+            busy={busy}
+            onAnswer={(text) => executeAf("act", { ...body, text }, "답변이 전달되었습니다.")}
+          />
+        );
+      }
       return (
         <div key={actionKey} className="flex flex-col gap-1.5 w-full pt-1">
           {question && <span className="text-2xs font-medium text-foreground">{question}</span>}

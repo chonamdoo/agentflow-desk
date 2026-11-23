@@ -1771,6 +1771,45 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     expect(h.calls).toHaveLength(0);
   });
 
+  it("passes free text only to stdin for the current projected action", async () => {
+    const h = createHarness();
+    const project = "proj-1";
+    const run = "run-text";
+    const argv = [
+      "decision",
+      "answer",
+      "--worktree",
+      "/tmp/af-repos/proj-1/run-text",
+      "--run",
+      run,
+      "--id",
+      "d1",
+      "--text-stdin",
+    ];
+    const action: BoardAction = { op: "decide", decision: "d1", input: "text", argv, choices: [] };
+    const text = "  --literal\n한글 answer  \n";
+    const body = { project, run, op: "decide", index: 0, action_key: afActionKey(action), text };
+    h.setRun(project, run, { project, run, actions: [action] });
+
+    const result = await postOp(h.app, "act", body);
+    expect(result.status).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]).toMatchObject({ argv, stdin: text, human: true });
+    h.calls.length = 0;
+
+    for (const invalid of [
+      { ...action, decision: "new", argv: argv.map((value) => (value === "d1" ? "new" : value)) },
+      { ...action, argv: [...argv.slice(0, -1), "--text"] },
+      { ...action, input: undefined, choices: [{ label: text, argv }] },
+    ]) {
+      h.setRun(project, run, { project, run, actions: [invalid] });
+      const rejected = await postOp(h.app, "act", body);
+      expect(rejected.status).toBe(409);
+      expect(rejected.json).toMatchObject({ error: { code: "action_unavailable" } });
+    }
+    expect(h.calls).toHaveLength(0);
+  });
+
   it("act without action is 409", async () => {
     const approval = {
       op: "approve",

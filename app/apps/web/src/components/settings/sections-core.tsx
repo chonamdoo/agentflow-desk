@@ -158,7 +158,7 @@ export function GeneralSettings() {
           <input
             readOnly
             data-testid="af-state-root"
-            value={afState?.state_root ?? "설정되지 않음"}
+            value={afState?.state_root ?? afState?.host_state_root ?? "설정되지 않음"}
             className="w-full rounded-md border border-border bg-muted px-3 py-1.5 font-mono text-xs text-muted-foreground outline-none"
           />
         </SettingRow>

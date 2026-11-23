@@ -7,8 +7,11 @@ import type { Tx } from "./projection-db";
 import type { EventStore } from "./store";
 
 export function backfillLegacyProjectRekeys(db: Db, store: EventStore): void {
-  const current = db.select({ id: projects.id, path: projects.path }).from(projects).all();
-  const paths = new Map(current.map(({ id, path }) => [id, path]));
+  const current = db
+    .select({ id: projects.id, path: projects.path, sortOrder: projects.sortOrder })
+    .from(projects)
+    .all();
+  const currentById = new Map(current.map((project) => [project.id, project]));
   if (current.every(({ id }) => LEGACY_PROJECT_ID.test(id))) return;
   const logged = readProjectRekeyMap(db);
   const originalId = sql<string>`json_extract(${events.payload}, '$.project.id')`;
@@ -81,7 +84,7 @@ export function backfillLegacyProjectRekeys(db: Db, store: EventStore): void {
   const targets = new Map<string, Set<string>>();
   for (const { fromId, toId } of [...matchingProjects, ...matchingSessions, ...matchingPathMoves]) {
     if (!LEGACY_PROJECT_ID.test(fromId) || LEGACY_PROJECT_ID.test(toId)) continue;
-    if (logged.has(fromId) || paths.has(fromId)) continue;
+    if (logged.has(fromId) || currentById.has(fromId)) continue;
     const ids = targets.get(fromId) ?? new Set<string>();
     ids.add(toId);
     targets.set(fromId, ids);
@@ -91,13 +94,14 @@ export function backfillLegacyProjectRekeys(db: Db, store: EventStore): void {
     if (ids.size !== 1) continue;
     const toId = ids.values().next().value;
     if (toId === undefined) continue;
-    const path = paths.get(toId);
-    if (!path) continue;
+    const target = currentById.get(toId);
+    if (!target?.path) continue;
+    const { path, sortOrder } = target;
     const last = lastLoggedProjects.get(toId);
     const payload =
       last?.type === "project.updated" && last.path === path
-        ? { fromId, toId }
-        : { fromId, toId, path };
+        ? { fromId, toId, sortOrder }
+        : { fromId, toId, path, sortOrder };
     missing.push({ type: "project.rekeyed", sessionId: null, payload });
   }
   store.append(missing);

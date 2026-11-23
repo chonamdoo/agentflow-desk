@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { snapshotKey } from "@/lib/queries";
 import { afPendingMessage } from "./af-feedback";
+import { AfTextDecision } from "./af-text-decision";
 
 export function AfInboxCard({ item }: { item: InboxItem }) {
   const client = useClient();
@@ -20,17 +21,19 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
   const choices = Array.isArray(action?.choices) ? action.choices : [];
 
   const handleAction = async (overrideBody?: Record<string, unknown>) => {
-    if (!op || !body) return;
+    if (!op || !body) return false;
     setBusy(true);
     try {
       const result = await client.afOp(op, overrideBody ?? body);
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
       if (result.code === 4) toast.info(afPendingMessage(op));
       else toast.success("처리가 완료되었습니다.");
+      return true;
     } catch (err) {
       toast.error("처리 실패", {
         description: err instanceof Error ? err.message : String(err),
       });
+      return false;
     } finally {
       setBusy(false);
     }
@@ -102,35 +105,49 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
             </Button>
           )}
 
-          {op === "act" && action?.op === "decide" && choices.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {choices.map((value, index) => {
-                const choice = AfActionChoice.safeParse(value);
-                if (!choice.success) return null;
-                const { label } = choice.data;
-                const choiceKey = afActionChoiceKey(choice.data);
-                return (
-                  <Button
-                    key={choiceKey}
-                    size="sm"
-                    variant="outline"
-                    disabled={busy}
-                    data-testid={`af-inbox-decide-${index}`}
-                    onClick={() =>
-                      void handleAction({
-                        ...body,
-                        choice: label,
-                        choice_key: choiceKey,
-                      })
-                    }
-                  >
-                    <HelpCircle className="mr-1.5 size-3.5" />
-                    {label}
-                  </Button>
-                );
-              })}
-            </div>
+          {op === "act" && action?.op === "decide" && action.input === "text" && (
+            <AfTextDecision
+              key={String(body.action_key)}
+              question={
+                typeof action.question === "string" && !item.body ? action.question : "답변"
+              }
+              busy={busy}
+              onAnswer={(text) => handleAction({ ...body, text })}
+            />
           )}
+
+          {op === "act" &&
+            action?.op === "decide" &&
+            action.input !== "text" &&
+            choices.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {choices.map((value, index) => {
+                  const choice = AfActionChoice.safeParse(value);
+                  if (!choice.success) return null;
+                  const { label } = choice.data;
+                  const choiceKey = afActionChoiceKey(choice.data);
+                  return (
+                    <Button
+                      key={choiceKey}
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      data-testid={`af-inbox-decide-${index}`}
+                      onClick={() =>
+                        void handleAction({
+                          ...body,
+                          choice: label,
+                          choice_key: choiceKey,
+                        })
+                      }
+                    >
+                      <HelpCircle className="mr-1.5 size-3.5" />
+                      {label}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
 
           {(op === "abort" || op === "abort-run") && (
             <Button

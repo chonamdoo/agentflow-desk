@@ -435,7 +435,13 @@ it.each([false, true])("hides an incomplete initial WORKING board (cached=%s)", 
     expect(snapshotRes.status).toBe(200);
     const snapJson = (await snapshotRes.json()) as { projects: unknown[]; af?: unknown };
     expect(snapJson.projects).toEqual([]);
-    expect(snapJson.af).toBeUndefined();
+    expect(snapJson.af).toMatchObject({
+      state_root: null,
+      host_state_root: join(home, "machine"),
+      projects: [],
+      cards: [],
+      runs: [],
+    });
 
     const afStateRes = await app.request("/api/af/state");
     expect(afStateRes.status).toBe(200);
@@ -511,5 +517,7 @@ it.each([false, true])("hides an incomplete initial WORKING board (cached=%s)", 
   currentBoard = makeMixedBoard(undefined);
   await wiring.projector?.refresh();
   stateRoot.resolve(join(home, "machine"));
-  expect(await (await snapshotWhileRefreshing).json()).not.toHaveProperty("af");
+  expect(await (await snapshotWhileRefreshing).json()).toMatchObject({
+    af: { host_state_root: join(home, "machine"), projects: [], cards: [], runs: [] },
+  });
 });

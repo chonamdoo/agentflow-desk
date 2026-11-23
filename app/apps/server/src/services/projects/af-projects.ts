@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { type NewEvent, Project, type Session } from "@codeden/contracts";
+import { type GitHubRepo, type NewEvent, Project, type Session } from "@codeden/contracts";
 import { and, isNotNull } from "drizzle-orm";
 import { canonicalPath } from "../../af/legacy-guard";
 import type { ProjectionDb, ProjectionProjectRecord } from "../../af/projection-db";
@@ -16,7 +16,11 @@ import {
 import { EventStore } from "../../events/store";
 import { slugify } from "./project-service";
 
-export function afProjectDefaults(af: ProjectionProjectRecord, storedProjects: Project[]): Project {
+export function afProjectDefaults(
+  af: ProjectionProjectRecord,
+  storedProjects: Project[],
+  github?: GitHubRepo,
+): Project {
   const name = basename(af.path) || af.id;
   const baseSlug = slugify(name);
   const taken = new Set(storedProjects.map((project) => project.slug));
@@ -27,13 +31,13 @@ export function afProjectDefaults(af: ProjectionProjectRecord, storedProjects: P
   }
   const now = new Date().toISOString();
   return Project.parse({
-    kind: "local",
+    ...(github ? { kind: "github", github } : { kind: "local" }),
     id: af.id,
     name,
     slug,
     path: af.path,
     isGitRepo: true,
-    defaultBranch: "main",
+    defaultBranch: github?.defaultBranch ?? "main",
     defaultProvider: null,
     defaultModel: null,
     defaultEffort: null,
@@ -154,7 +158,7 @@ export function afProjectView(
     const existing = storedForAf.get(af.id)?.project;
     return existing
       ? { ...existing, id: af.id, path: af.path, archivedAt: null }
-      : afProjectDefaults(af, stored);
+      : afProjectDefaults(af, stored, db?.getGithubDisplay(af.id, canonicalPath(af.path)));
   };
 
   return {

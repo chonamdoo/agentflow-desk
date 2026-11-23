@@ -8,6 +8,7 @@ import { presentAfDomainEvents } from "../../src/af/realtime";
 import { openDatabase } from "../../src/db/client";
 import { rowToProject } from "../../src/db/rows";
 import { projects, sessions } from "../../src/db/schema";
+import { backfillLegacyProjectRekeys } from "../../src/events/legacy-project-rekeys";
 import { canonicalizeProjectInTx } from "../../src/events/project-rekey";
 import { applyProjection } from "../../src/events/projector";
 import { EventStore } from "../../src/events/store";
@@ -15,6 +16,49 @@ import { afProjectDefaults, afProjectView } from "../../src/services/projects/af
 import { archivedSessionCounts } from "../../src/services/sessions/archived";
 import { sampleSession } from "../helpers";
 import { removeTree } from "../support/remove-tree";
+
+it("replays order recorded after R12 changed the project ID without logging the rekey", () => {
+  const live = openDatabase(":memory:");
+  const replay = openDatabase(":memory:");
+  try {
+    const oldId = "33333333-3333-4333-8333-333333333333";
+    const path = "/repo/old";
+    const legacy = { ...afProjectDefaults({ id: oldId, path, kit: null }, []), sortOrder: 2 };
+    const other = afProjectDefaults({ id: "af-b", path: "/repo/b", kit: null }, [legacy]);
+    const store = new EventStore(live.db);
+    store.append([
+      { type: "project.created", sessionId: null, payload: { project: legacy } },
+      { type: "project.created", sessionId: null, payload: { project: other } },
+    ]);
+    live.db.transaction((tx) => canonicalizeProjectInTx(tx, oldId, "af-a", path, legacy.updatedAt));
+    store.append([
+      { type: "projects.reordered", sessionId: null, payload: { projectIds: ["af-a", "af-b"] } },
+    ]);
+
+    backfillLegacyProjectRekeys(live.db, store);
+    backfillLegacyProjectRekeys(live.db, store);
+    const history = store.listAfter(0).map((event) => EventEnvelope.parse(event));
+    expect(history.filter((event) => event.type === "project.rekeyed")).toMatchObject([
+      { payload: { fromId: oldId, toId: "af-a", sortOrder: 0 } },
+    ]);
+    replay.db.transaction((tx) => {
+      for (const event of history) applyProjection(tx, event);
+    });
+    for (const db of [live.db, replay.db]) {
+      expect(
+        db.select({ id: projects.id, sortOrder: projects.sortOrder }).from(projects).all(),
+      ).toEqual(
+        expect.arrayContaining([
+          { id: "af-a", sortOrder: 0 },
+          { id: "af-b", sortOrder: 1 },
+        ]),
+      );
+    }
+  } finally {
+    replay.close();
+    live.close();
+  }
+});
 
 it.each([
   { update: "none", targetExists: false, hasSession: true },

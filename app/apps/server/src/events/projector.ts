@@ -62,9 +62,14 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
         .where(eq(projects.id, e.payload.projectId))
         .run();
       return [];
-    case "project.rekeyed":
-      canonicalizeProjectInTx(tx, e.payload.fromId, e.payload.toId, e.payload.path, e.ts);
+    case "project.rekeyed": {
+      const { fromId, toId, path, sortOrder } = e.payload;
+      canonicalizeProjectInTx(tx, fromId, toId, path, e.ts);
+      if (sortOrder !== undefined) {
+        tx.update(projects).set({ sortOrder }).where(eq(projects.id, toId)).run();
+      }
       return [];
+    }
     case "projects.reordered":
       e.payload.projectIds.forEach((id, index) => {
         tx.update(projects).set({ sortOrder: index }).where(eq(projects.id, id)).run();

@@ -1,6 +1,7 @@
 import {
   AfActionChoice,
   type AfOperationResult,
+  AfTextDecisionArgv,
   afActionChoiceKey,
   afActionKey,
 } from "@codeden/contracts";
@@ -30,6 +31,7 @@ export interface AfCall {
   human?: boolean;
   onLine?: (line: string) => void;
   signal?: AbortSignal;
+  stdin?: string;
 }
 
 export interface AfResult {
@@ -61,6 +63,7 @@ export interface BoardAction {
   delta?: string;
   decision?: string;
   question?: string;
+  input?: string;
   argv?: readonly string[];
   choices?: readonly BoardActionChoice[];
 }
@@ -180,12 +183,29 @@ function resolveActionChoice(
   }
 }
 
-function resolveActionArgv(input: ActInput, actions: readonly BoardAction[]): string[] {
+function resolveActionCall(
+  input: ActInput,
+  actions: readonly BoardAction[],
+): Pick<AfCall, "argv" | "stdin"> {
   const action = actions[input.index];
   if (!action || action.op !== input.op || afActionKey(action) !== input.action_key) {
     throw conflict("Action is not available in projection", "action_unavailable");
   }
   if (input.op === "decide") {
+    if (action.input === "text") {
+      const parsed = AfTextDecisionArgv.safeParse(action.argv);
+      if (
+        input.text === undefined ||
+        input.choice_key !== undefined ||
+        !parsed.success ||
+        !isValidArgv(parsed.data) ||
+        parsed.data[5] !== input.run ||
+        parsed.data[7] !== action.decision
+      ) {
+        throw conflict("Text action is not available in projection", "action_unavailable");
+      }
+      return { argv: parsed.data, stdin: input.text };
+    }
     if (!Array.isArray(action.choices)) {
       throw conflict("Action choices are not available in projection", "action_unavailable");
     }
@@ -193,12 +213,12 @@ function resolveActionArgv(input: ActInput, actions: readonly BoardAction[]): st
     if (!matched) {
       throw conflict("Action choice is not available in projection", "action_unavailable");
     }
-    return [...matched.argv];
+    return { argv: [...matched.argv] };
   }
   if (!isValidArgv(action.argv)) {
     throw conflict("Action argv is not available in projection", "action_unavailable");
   }
-  return [...action.argv];
+  return { argv: [...action.argv] };
 }
 
 function defineRoute<TSchema extends z.ZodType>(entry: {
@@ -302,7 +322,7 @@ const ROUTE_DEFINITIONS = {
     buildCall: async (input, ctx) => {
       const actions = await ctx.readRunActions(input.project, input.run);
       return {
-        argv: resolveActionArgv(input, actions),
+        ...resolveActionCall(input, actions),
         cwd: ctx.cwd,
         kind: "write",
         timeoutMs: AF_WRITE_TIMEOUT_MS,

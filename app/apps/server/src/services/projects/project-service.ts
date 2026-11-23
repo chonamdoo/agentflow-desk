@@ -100,6 +100,11 @@ export class ProjectService {
     return rowToProject(row);
   }
 
+  async detectRegisteredGithub(path: string) {
+    const detected = await detectProject(this.deps.exec, path);
+    return detected.gitRoot && sameRealPath(detected.gitRoot, path) ? detected.github : null;
+  }
+
   async create(req: CreateProjectRequest): Promise<CreateProjectResponse> {
     const folder =
       req.source.type === "local" ? resolve(req.source.path) : await this.clone(req.source);

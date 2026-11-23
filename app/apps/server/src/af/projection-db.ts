@@ -1,6 +1,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { GitHubRepo } from "@codeden/contracts";
 
 export interface AfBoardSelf {
   exe: string;
@@ -49,6 +50,7 @@ export type AfBoardAction =
       decision: string;
       question: string;
       choices: AfBoardActionChoice[];
+      input?: "text";
       argv?: string[];
     }
   | {
@@ -738,6 +740,33 @@ export class ProjectionDb {
         | undefined;
       return row ? row.v : null;
     });
+  }
+
+  rememberGithubDisplay(id: string, path: string, github: GitHubRepo | null): void {
+    this.withRecovery(() => {
+      const key = `github_display:${id}`;
+      if (github) {
+        this.client
+          .prepare(
+            "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+          )
+          .run(key, JSON.stringify({ path, github }));
+      } else {
+        this.client.prepare("DELETE FROM meta WHERE k = ?").run(key);
+      }
+    });
+  }
+
+  getGithubDisplay(id: string, path: string): GitHubRepo | undefined {
+    const raw = this.getMeta(`github_display:${id}`);
+    if (!raw) return undefined;
+    try {
+      const saved = JSON.parse(raw);
+      const parsed = GitHubRepo.safeParse(saved?.github);
+      return saved?.path === path && parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   getBoardMeta(projectId: string): ProjectionProjectBoardMeta | null {

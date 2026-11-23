@@ -24,7 +24,11 @@ it.each(["folder", "clone", "clone then AF rejection", "clone then snapshot fail
       if (args[0] === "clone") mkdirSync(join(path, ".git"), { recursive: true });
       else if (args[2] === "rev-parse") stdout = path;
       else if (args[2] === "config") stdout = "git@github.com:Owner/Repo.git\0";
-      else throw new Error(`Unexpected git args: ${args.join(" ")}`);
+      else if (args[2] === "remote")
+        stdout = source === "folder" ? "" : "git@github.com:Owner/Repo.git";
+      else if (args[2] === "symbolic-ref") {
+        stdout = args.at(-1) === "refs/remotes/origin/HEAD" ? "origin/release" : "feature";
+      } else throw new Error(`Unexpected git args: ${args.join(" ")}`);
       return { code: 0, stdout, stderr: "", notFound: false, timedOut: false, path: "git" };
     });
     const invoke = vi.fn(async ({ argv }: { argv: string[] }) => {
@@ -105,7 +109,17 @@ it.each(["folder", "clone", "clone then AF rejection", "clone then snapshot fail
         expect(invoke.mock.calls.filter(([call]) => call.argv[0] === "project")).toHaveLength(2);
         await wiring.projector?.refresh();
       }
-      expect((await readSnapshot()).projects).toMatchObject([{ id: "af-new", path }]);
+      expect((await readSnapshot()).projects).toMatchObject([
+        source === "folder"
+          ? { id: "af-new", path, kind: "local" }
+          : {
+              id: "af-new",
+              path,
+              kind: "github",
+              defaultBranch: "release",
+              github: { owner: "Owner", repo: "Repo", defaultBranch: "release" },
+            },
+      ]);
       for (const resource of ["files", "checks", "sessions/archived"]) {
         const response = await app.request(`/api/projects/af-new/${resource}`);
         expect(response.status).toBe(200);

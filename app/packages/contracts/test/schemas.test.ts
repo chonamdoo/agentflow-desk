@@ -205,7 +205,7 @@ describe("persisted events", () => {
       {
         type: "project.rekeyed",
         sessionId: null,
-        payload: { fromId: "legacy-id", toId: "af-a", path: "/repos/a" },
+        payload: { fromId: "legacy-id", toId: "af-a", path: "/repos/a", sortOrder: 0 },
       },
       {
         type: "project.rekeyed",

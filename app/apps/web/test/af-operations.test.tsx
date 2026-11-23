@@ -347,6 +347,53 @@ describe("AgentFlow UI operations", () => {
     },
   );
 
+  it.each(["card", "inbox"] as const)("sends a free-text answer from the %s", async (surface) => {
+    const text = "  --literal\n한글 답변  ";
+    const action = {
+      op: "decide",
+      decision: "d1",
+      question: "How should we proceed?",
+      input: "text",
+      argv: [
+        "decision",
+        "answer",
+        "--worktree",
+        "/tmp/worktree",
+        "--run",
+        run,
+        "--id",
+        "d1",
+        "--text-stdin",
+      ],
+      choices: [],
+    };
+    const snapshot = await snapshotResponse({
+      ...projectState,
+      cards: [{ key: "card:task", run, card_state: "NEEDS_YOU", title: "Decision test" }],
+      runs: [{ run, card_state: "NEEDS_YOU", actions: [action] }],
+    });
+    const body = { project, run, op: "decide", index: 0, action_key: afActionKey(action) };
+    const item = inboxItem("question", { af: { op: "act", body, action } });
+    const act = vi.fn((_body: unknown) => Response.json(cliSuccess));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        expect(url).toBe("http://desk/api/af/act");
+        return act(JSON.parse(String(init.body)));
+      }),
+    );
+    renderWithClient(
+      surface === "card" ? <AfCardList projectId={project} /> : <AfInboxCard item={item} />,
+      createHttpClient("http://desk"),
+    );
+    const input = await screen.findByRole("textbox");
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "답변 전달" }));
+    await waitFor(() => expect(act).toHaveBeenCalledExactlyOnceWith({ ...body, text }));
+    await waitFor(() => expect((input as HTMLTextAreaElement).value).toBe(""));
+  });
+
   it.each([
     {
       label: "non-zero exit 502",

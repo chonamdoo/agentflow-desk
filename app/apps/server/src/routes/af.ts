@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { type AfOperationResult, AfStartReceipt } from "@codeden/contracts";
+import {
+  type AfOperationResult,
+  type AfProjectRegistration,
+  AfStartReceipt,
+} from "@codeden/contracts";
 import { Hono } from "hono";
 import { z } from "zod";
 import { canonicalPath } from "../af/legacy-guard";
@@ -33,6 +37,7 @@ export interface AfRouteDeps {
   newCardId?: () => string;
   onBackgroundError?: (op: string, error: unknown) => void;
   onAfterOp?: (op: string) => void;
+  onProjectRegistration?: (project: AfProjectRegistration["project"]) => Promise<void>;
   log?: AfLogger;
 }
 
@@ -347,7 +352,15 @@ export function afRoutes(deps: AfRouteDeps) {
       if (executed.status !== 200) {
         return c.json(executed.body, executed.status);
       }
+      const body = entry.mapResult?.(executed.body) ?? executed.body;
+      if (body.registration && body.registration.kit.action !== "blocked") {
+        try {
+          await deps.onProjectRegistration?.(body.registration.project);
+        } catch (error) {
+          notifyBackgroundError(deps, op, error);
+        }
+      }
       deps.onAfterOp?.(op);
-      return c.json(entry.mapResult?.(executed.body) ?? executed.body, 200);
+      return c.json(body, 200);
     });
 }

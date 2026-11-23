@@ -21,6 +21,7 @@ export interface AfCall {
   human?: boolean;
   onLine?: (line: string) => void;
   signal?: AbortSignal;
+  stdin?: string;
 }
 
 export interface AfResult {
@@ -447,6 +448,7 @@ function spawnAfProcess(
     let lineBuffer = "";
     let timedOut = false;
     let aborted = false;
+    let stdinFailed = false;
     let childExited = false;
     let settled = false;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
@@ -509,6 +511,15 @@ function spawnAfProcess(
         safeEmitLine(call.onLine, lineBuffer);
         lineBuffer = "";
       }
+      if (code === 0 && stdinFailed) {
+        resolve({
+          code: 1,
+          stdout,
+          stderr: appendBounded(stderr, "af stdin write failed\n", maxChars),
+          timedOut,
+        });
+        return;
+      }
       resolve({ code, stdout, stderr, timedOut });
     };
 
@@ -516,7 +527,7 @@ function spawnAfProcess(
       child = spawn(exe, call.argv, {
         cwd: call.cwd,
         env,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [call.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       });
     } catch (error) {
       stderr = error instanceof Error ? error.message : String(error);
@@ -585,6 +596,13 @@ function spawnAfProcess(
       const code = exitCode !== null ? exitCode : signalExitCode(signal);
       finish(code);
     });
+
+    if (call.stdin !== undefined) {
+      child.stdin?.on("error", () => {
+        stdinFailed = true;
+      });
+      child.stdin?.end(call.stdin, "utf8");
+    }
   });
 }
 

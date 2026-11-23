@@ -114,6 +114,7 @@ function buildActionResolution(
   }
   if (typeof rawAction.decision === "string") payloadAction.decision = rawAction.decision;
   if (typeof rawAction.question === "string") payloadAction.question = rawAction.question;
+  if (rawAction.input === "text") payloadAction.input = rawAction.input;
   if (typeof rawAction.rev === "number") payloadAction.rev = rawAction.rev;
   if (typeof rawAction.delta === "string") payloadAction.delta = rawAction.delta;
 
