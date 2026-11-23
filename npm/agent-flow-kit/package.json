@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/chonamdoo/agentFlow.git"
+    "url": "git+https://github.com/chonamdoo/agentflow-core.git"
   },
   "bin": {
     "agent-flow-kit": "bin/agent-flow-kit.js"

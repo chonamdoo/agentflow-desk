@@ -11,7 +11,7 @@
 # the release is `af --version`. There is no "latest": the version is required.
 set -eu
 
-DEFAULT_BASE="https://github.com/chonamdoo/agentFlow/releases/download"
+DEFAULT_BASE="https://github.com/chonamdoo/agentflow-core/releases/download"
 
 usage() {
     echo "usage: install.sh [--prefix DIR] [--base-url URL] VERSION" >&2

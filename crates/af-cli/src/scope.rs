@@ -3954,7 +3954,26 @@ pub fn enter_control_scope_locked(
     lock: &RunLock,
     emit_verify_joined: bool,
 ) -> Result<WorkScopeContext, (String, u8)> {
-    let cls = principal::classify_scope(Some(common), Some(run));
+    enter_control_scope_locked_for_caller(
+        dir,
+        leader,
+        common,
+        run,
+        lock,
+        emit_verify_joined,
+        principal::classify_scope_with_owner(Some(common), Some(run)),
+    )
+}
+
+fn enter_control_scope_locked_for_caller(
+    dir: &RunDir,
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    lock: &RunLock,
+    emit_verify_joined: bool,
+    (cls, owner): (principal::ScopeClass, principal::CallerScope),
+) -> Result<WorkScopeContext, (String, u8)> {
     match cls {
         principal::ScopeClass::Error => Err((
             "scope_error: failed to inspect cgroup scope; refusing to proceed".to_owned(),
@@ -3963,6 +3982,25 @@ pub fn enter_control_scope_locked(
         principal::ScopeClass::WorkerLeaf
         | principal::ScopeClass::RoleScope
         | principal::ScopeClass::StartScope => {
+            match owner {
+                principal::CallerScope::Run(caller_run) if caller_run == run => {}
+                principal::CallerScope::Run(caller_run) => {
+                    return Err((
+                        format!(
+                            "forbidden_in_leaf: cross-run scope reuse denied for caller run {caller_run} and target run {run}"
+                        ),
+                        2,
+                    ));
+                }
+                _ => {
+                    return Err((
+                        format!(
+                            "forbidden_in_leaf: caller scope cannot prove ownership of run {run}"
+                        ),
+                        2,
+                    ));
+                }
+            }
             check_intent_under_lock(dir, common, run, lock)?;
             Ok(WorkScopeContext::InWorkerLeaf)
         }
@@ -4875,6 +4913,37 @@ mod tests {
     use super::*;
 
     const SAMPLE_RUN: &str = "0194b8c0-1234-7000-8000-000000000001";
+
+    #[test]
+    fn worker_leaf_reuse_requires_the_target_run_owner() {
+        let other_run = "0194b8c0-1234-7000-8000-000000000002";
+        let common =
+            std::env::temp_dir().join(format!("af-scope-leaf-owner-{}", std::process::id()));
+        let enter = |run, caller| {
+            fs::create_dir_all(common.join("agent-flow").join("runs").join(run)).unwrap();
+            let dir = RunDir::open(&common, run).unwrap();
+            let lock = dir.lock().unwrap();
+            enter_control_scope_locked_for_caller(&dir, &common, &common, run, &lock, false, caller)
+        };
+        let worker = (
+            principal::ScopeClass::WorkerLeaf,
+            principal::CallerScope::Run(SAMPLE_RUN.to_owned()),
+        );
+
+        let same_run = enter(SAMPLE_RUN, worker.clone());
+        let cross_run = enter(other_run, worker);
+        let _ = fs::remove_dir_all(&common);
+
+        assert!(matches!(same_run, Ok(WorkScopeContext::InWorkerLeaf)));
+        let (message, code) = cross_run
+            .err()
+            .expect("cross-run worker leaf must be refused");
+        assert_eq!(code, 2);
+        assert!(message.starts_with("forbidden_in_leaf:"));
+        assert!(message.contains("cross-run"));
+        assert!(message.contains(SAMPLE_RUN));
+        assert!(message.contains(other_run));
+    }
 
     #[test]
     fn parse_scope_init_variants() {
