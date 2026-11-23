@@ -20,8 +20,10 @@ import {
   collectReceiptPids,
   discoverRegisteredRepoPaths,
   findUnsupportedCapabilities,
+  isLinuxStatZombie,
   listInstalledAfVersions,
   parseDoctorProjects,
+  parseMacPsStateAndComm,
   pruneOldAfVersions,
   readCurrentVersionDirName,
   rollbackMachineAfVersion,
@@ -252,9 +254,32 @@ if (ARGS[0] === "doctor" && ARGS.includes("--all")) {
     });
   }
   appendLog({ event: "doctor", projectCount: projects.length });
+  process.stdout.write(JSON.stringify({ projects }) + "\\n");
+  process.exit(0);
+}
+
+if (ARGS[0] === "status" && ARGS.includes("--all") && ARGS.includes("--board")) {
+  const sr = stateRoot();
+  const projects = [];
+  for (const [id, repoPath] of readControlProjects(sr).entries()) {
+    const meta = readKitMeta(repoPath);
+    projects.push({
+      id,
+      path: repoPath,
+      kit: meta
+        ? {
+            version: meta.version,
+            digest: meta.digest,
+            capabilities: meta.capabilities,
+            differs_from_machine: meta.digest !== SELF_SHA,
+          }
+        : null,
+    });
+  }
+  appendLog({ event: "status.board", projectCount: projects.length });
   process.stdout.write(
     JSON.stringify({
-      self: { version: VERSION, sha256: SELF_SHA, capabilities: CAPABILITIES },
+      self: { exe: SELF_BIN, sha256: SELF_SHA, version: VERSION },
       projects,
     }) + "\\n",
   );
@@ -538,13 +563,23 @@ describe("M5 C28 two-layer machine update, pruning, kit compatibility, and rollb
     expect((contBefore.json?.self as { sha256?: string })?.sha256).toBe(repoKitShaBefore);
 
     const fakeSupervisorPid = 424242;
+    const scopeDir = join(repoPath, ".git", "agent-flow", "runs", "run-1", "scope");
+    mkdirSync(scopeDir, { recursive: true });
     writeFileSync(
-      join(repoPath, ".git", "agent-flow", "runs", "run-1", "supervisor.receipt.json"),
-      JSON.stringify({ supervisor: fakeSupervisorPid, run: "run-1" }),
+      join(scopeDir, "worker-1.json"),
+      JSON.stringify({
+        supervisor: { pid: fakeSupervisorPid, start_time: 12345 },
+        run: "run-1",
+        unrelated_counts: [777, 888],
+      }),
       "utf8",
     );
     expect(discoverRegisteredRepoPaths(stateRoot)).toEqual([repoPath]);
-    expect(collectReceiptPids(stateRoot)).toContain(fakeSupervisorPid);
+    const discoveredPids = collectReceiptPids(stateRoot);
+    expect(discoveredPids).toContain(fakeSupervisorPid);
+    expect(discoveredPids).not.toContain(12345);
+    expect(discoveredPids).not.toContain(777);
+    expect(discoveredPids).not.toContain(888);
 
     let supervisorAlive = true;
     const inspectProcess = (pid: number) =>
@@ -1117,6 +1152,16 @@ describe("M5 C28 two-layer machine update, pruning, kit compatibility, and rollb
     expect(findUnsupportedCapabilities(["afdesk/1", "afdesk/3"], ["afdesk/1", "afdesk/2"])).toEqual(
       ["afdesk/3"],
     );
+    expect(isLinuxStatZombie("4242 (af worker) Z 1 4242 4242 0 -1")).toBe(true);
+    expect(isLinuxStatZombie("4242 (af worker) S 1 4242 4242 0 -1")).toBe(false);
+    expect(parseMacPsStateAndComm("Z+   /tmp/install/1.0.0-abcdef01/af\n")).toEqual({
+      alive: false,
+      exePath: null,
+    });
+    expect(parseMacPsStateAndComm("S+   /tmp/AgentFlow Desk/install/1.0.0-abcdef01/af\n")).toEqual({
+      alive: true,
+      exePath: "/tmp/AgentFlow Desk/install/1.0.0-abcdef01/af",
+    });
 
     const root = createTempDir("c28-edge-");
     const homeDir = join(root, "home");
@@ -1171,6 +1216,30 @@ describe("M5 C28 two-layer machine update, pruning, kit compatibility, and rollb
     expect(prune.kept).toContainEqual({ dirName: v1DirName, reason: "tools_lock", pids: [] });
     expect(prune.removed).toEqual([]);
 
+    const unresolvedPid = 717171;
+    const rolesDir = join(stateRoot, "roles");
+    mkdirSync(rolesDir, { recursive: true });
+    writeFileSync(
+      join(rolesDir, "pm.json"),
+      JSON.stringify({ supervisor: unresolvedPid, role: "pm" }),
+      "utf8",
+    );
+    expect(collectReceiptPids(stateRoot)).toContain(unresolvedPid);
+    rmSync(join(stateRoot, "tools.lock.json"), { force: true });
+    const failSafePrune = pruneOldAfVersions({
+      stateRoot,
+      currentDirName: v2DirName,
+      inspectProcess: (pid) =>
+        pid === unresolvedPid ? { alive: true, exePath: null } : { alive: false, exePath: null },
+    });
+    expect(failSafePrune.removed).toEqual([]);
+    expect(failSafePrune.kept).toContainEqual({
+      dirName: v1DirName,
+      reason: "active_process",
+      pids: [unresolvedPid],
+    });
+    expect(existsSync(join(stateRoot, "install", v1DirName))).toBe(true);
+
     expect(() => switchCurrentAfLink(stateRoot, "../escape")).toThrow(/Invalid installed version/);
     const missingRollback = await checkRollbackAllowed({
       stateRoot,
@@ -1191,5 +1260,80 @@ describe("M5 C28 two-layer machine update, pruning, kit compatibility, and rollb
     if (!doctorFailRollback.ok) {
       expect(doctorFailRollback.code).toBe("doctor_failed");
     }
+    const unknownTargetCapsRollback = await checkRollbackAllowed({
+      stateRoot,
+      targetDirName: v1DirName,
+      env,
+      runAf: async ({ argv }) => {
+        if (argv[0] === "doctor") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              projects: [
+                {
+                  id: "p1",
+                  path: "/tmp/p1",
+                  kit: { version: "2.0.0", capabilities: ["afdesk/3"], differs_from_machine: true },
+                },
+              ],
+            }),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            self: { exe: "/tmp/v1/af", sha256: "a".repeat(64), version: "1.0.0" },
+            projects: [
+              {
+                id: "p1",
+                path: "/tmp/p1",
+                kit: { version: "2.0.0", capabilities: ["afdesk/3"], differs_from_machine: true },
+              },
+            ],
+          }),
+          stderr: "",
+          timedOut: false,
+        };
+      },
+    });
+    expect(unknownTargetCapsRollback.ok).toBe(false);
+    if (!unknownTargetCapsRollback.ok) {
+      expect(unknownTargetCapsRollback.code).toBe("doctor_failed");
+    }
+    const statusSelfCapsRollback = await checkRollbackAllowed({
+      stateRoot,
+      targetDirName: v1DirName,
+      env,
+      runAf: async ({ argv }) => {
+        if (argv[0] === "doctor") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              projects: [
+                {
+                  id: "p1",
+                  path: "/tmp/p1",
+                  kit: { version: "1.0.0", capabilities: ["afdesk/1"], differs_from_machine: true },
+                },
+              ],
+            }),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            self: { version: "1.0.0", capabilities: ["afdesk/1", "afdesk/2"] },
+            projects: [],
+          }),
+          stderr: "",
+          timedOut: false,
+        };
+      },
+    });
+    expect(statusSelfCapsRollback.ok).toBe(true);
   });
 });

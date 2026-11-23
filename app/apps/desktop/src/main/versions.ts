@@ -219,6 +219,25 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+export function isLinuxStatZombie(statLine: string): boolean {
+  const closeParen = statLine.lastIndexOf(")");
+  if (closeParen < 0) return false;
+  const rest = statLine.slice(closeParen + 1).trim();
+  return rest.startsWith("Z");
+}
+
+export function parseMacPsStateAndComm(output: string): ProcessInspection {
+  const line = output.trim();
+  if (!line) return { alive: false, exePath: null };
+  const match = /^(\S+)(?:\s+(.*))?$/.exec(line);
+  if (!match?.[1]) return { alive: true, exePath: null };
+  if (match[1].startsWith("Z")) {
+    return { alive: false, exePath: null };
+  }
+  const comm = (match[2] ?? "").trim();
+  return { alive: true, exePath: comm || null };
+}
+
 export function defaultProcessInspector(
   pid: number,
   platform: NodeJS.Platform = process.platform,
@@ -228,6 +247,12 @@ export function defaultProcessInspector(
   }
   if (platform === "linux") {
     try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      if (isLinuxStatZombie(stat)) {
+        return { alive: false, exePath: null };
+      }
+    } catch {}
+    try {
       const raw = readlinkSync(`/proc/${pid}/exe`);
       return { alive: true, exePath: raw.replace(/ \(deleted\)$/, "") };
     } catch {
@@ -236,11 +261,13 @@ export function defaultProcessInspector(
   }
   if (platform === "darwin") {
     try {
-      const comm = execFileSync("ps", ["-p", String(pid), "-o", "comm="], {
+      const out = execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "state=,comm="], {
         encoding: "utf8",
+        env: { ...process.env, LC_ALL: "C" },
         stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-      return { alive: true, exePath: comm || null };
+        timeout: 2_000,
+      });
+      return parseMacPsStateAndComm(out);
     } catch {
       return { alive: true, exePath: null };
     }
@@ -248,32 +275,36 @@ export function defaultProcessInspector(
   return { alive: true, exePath: null };
 }
 
-function extractPidsFromUnknown(value: unknown, out: Set<number>): void {
-  if (typeof value === "number" && Number.isInteger(value) && value > 1) {
-    out.add(value);
+const PID_KEYS = new Set(["supervisor", "supervisor_pid", "guard", "guard_pid", "pid", "pids"]);
+
+function extractPidsFromUnknown(value: unknown, out: Set<number>, insidePidKey = false): void {
+  if (typeof value === "number") {
+    if (insidePidKey && Number.isInteger(value) && value > 1) {
+      out.add(value);
+    }
     return;
   }
-  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
-    const n = Number(value.trim());
-    if (Number.isInteger(n) && n > 1) out.add(n);
+  if (typeof value === "string") {
+    if (insidePidKey && /^\d+$/.test(value.trim())) {
+      const n = Number(value.trim());
+      if (Number.isInteger(n) && n > 1) out.add(n);
+    }
     return;
   }
   if (Array.isArray(value)) {
-    for (const item of value) extractPidsFromUnknown(item, out);
+    for (const item of value) extractPidsFromUnknown(item, out, insidePidKey);
     return;
   }
   if (value && typeof value === "object") {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (
-        k === "supervisor" ||
-        k === "supervisor_pid" ||
-        k === "guard_pid" ||
-        k === "guard" ||
-        k === "pid"
-      ) {
-        extractPidsFromUnknown(v, out);
+      if (PID_KEYS.has(k)) {
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          extractPidsFromUnknown(v, out, false);
+        } else {
+          extractPidsFromUnknown(v, out, true);
+        }
       } else if (v && typeof v === "object") {
-        extractPidsFromUnknown(v, out);
+        extractPidsFromUnknown(v, out, false);
       }
     }
   }
@@ -340,7 +371,14 @@ export function discoverRegisteredRepoPaths(stateRoot: string): string[] {
   return [...new Set(byId.values())];
 }
 
-function scanReceiptDirForPids(dir: string, out: Set<number>, depth = 0): void {
+const RECEIPT_SUBDIRS = new Set(["scope", "receipts", "roles"]);
+
+function scanReceiptDirForPids(
+  dir: string,
+  out: Set<number>,
+  depth = 0,
+  inReceiptSubdir = false,
+): void {
   if (depth > 5 || !existsSync(dir)) return;
   let entries: Dirent[];
   try {
@@ -360,7 +398,12 @@ function scanReceiptDirForPids(dir: string, out: Set<number>, depth = 0): void {
     }
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
-      scanReceiptDirForPids(full, out, depth + 1);
+      scanReceiptDirForPids(
+        full,
+        out,
+        depth + 1,
+        inReceiptSubdir || RECEIPT_SUBDIRS.has(entry.name),
+      );
       continue;
     }
     if (!entry.isFile()) continue;
@@ -368,16 +411,17 @@ function scanReceiptDirForPids(dir: string, out: Set<number>, depth = 0): void {
       try {
         const raw = readFileSync(full, "utf8").trim();
         if (raw.startsWith("{")) {
-          extractPidsFromUnknown(JSON.parse(raw), out);
+          extractPidsFromUnknown(JSON.parse(raw), out, false);
         } else {
-          extractPidsFromUnknown(raw, out);
+          extractPidsFromUnknown(raw, out, true);
         }
       } catch {}
       continue;
     }
     if (
       entry.name.endsWith(".json") &&
-      (entry.name.includes("receipt") ||
+      (inReceiptSubdir ||
+        entry.name.includes("receipt") ||
         entry.name.includes("supervisor") ||
         entry.name.includes("guard") ||
         entry.name.includes("role") ||
@@ -428,9 +472,14 @@ export function pruneOldAfVersions(opts: {
   const candidatePids = collectReceiptPids(opts.stateRoot, opts.repoPaths);
 
   const liveByDir = new Map<string, number[]>();
+  const unresolvedAlivePids: number[] = [];
   for (const pid of candidatePids) {
     const info = inspect(pid);
-    if (!info.alive || !info.exePath) continue;
+    if (!info.alive) continue;
+    if (!info.exePath) {
+      unresolvedAlivePids.push(pid);
+      continue;
+    }
     for (const v of versions) {
       if (exeBelongsToVersionDir(info.exePath, v.dirPath)) {
         const list = liveByDir.get(v.dirName) ?? [];
@@ -458,6 +507,13 @@ export function pruneOldAfVersions(opts: {
       kept.push({ dirName: v.dirName, reason: "active_process", pids: activePids });
       opts.log?.(
         `versions: keeping old install ${v.dirName} (active supervisor/guard pids: ${activePids.join(",")})`,
+      );
+      continue;
+    }
+    if (unresolvedAlivePids.length > 0) {
+      kept.push({ dirName: v.dirName, reason: "active_process", pids: [...unresolvedAlivePids] });
+      opts.log?.(
+        `versions: keeping old install ${v.dirName} (unresolved live supervisor/guard pids: ${unresolvedAlivePids.join(",")})`,
       );
       continue;
     }
@@ -539,34 +595,62 @@ export function findUnsupportedCapabilities(
   });
 }
 
-async function discoverTargetCapabilities(
-  targetBinary: string,
-  env: NodeJS.ProcessEnv,
-  runAf: AfBootstrapRunner,
-): Promise<string[] | null> {
-  const res = await runAf({
-    executable: targetBinary,
-    argv: ["doctor", "--all"],
-    env,
-    timeoutMs: 15_000,
-  });
-  if (res.timedOut || (res.code !== 0 && res.code !== 1)) return null;
+function extractCapabilitiesFromJson(stdout: string): string[] {
   try {
-    const parsed = JSON.parse(res.stdout) as {
+    const parsed = JSON.parse(stdout) as {
       self?: { capabilities?: unknown };
-      doctor?: { self?: { capabilities?: unknown }; capabilities?: unknown };
+      doctor?: { self?: { capabilities?: unknown }; capabilities?: unknown; projects?: unknown };
       capabilities?: unknown;
+      projects?: unknown;
     };
-    const caps = parseCapabilities(
+    const direct = parseCapabilities(
       parsed.self?.capabilities ??
         parsed.doctor?.self?.capabilities ??
         parsed.doctor?.capabilities ??
         parsed.capabilities,
     );
-    return caps.length > 0 ? caps : null;
+    if (direct.length > 0) return direct;
+    const projects = Array.isArray(parsed.projects)
+      ? parsed.projects
+      : Array.isArray(parsed.doctor?.projects)
+        ? parsed.doctor.projects
+        : [];
+    for (const entry of projects) {
+      if (!entry || typeof entry !== "object") continue;
+      const kit = (entry as { kit?: { differs_from_machine?: unknown; capabilities?: unknown } })
+        .kit;
+      if (kit?.differs_from_machine === false) {
+        const caps = parseCapabilities(kit.capabilities);
+        if (caps.length > 0) return caps;
+      }
+    }
+    return [];
   } catch {
-    return null;
+    return [];
   }
+}
+
+async function discoverTargetCapabilities(
+  targetBinary: string,
+  env: NodeJS.ProcessEnv,
+  runAf: AfBootstrapRunner,
+): Promise<string[] | null> {
+  const candidates: string[][] = [
+    ["status", "--all", "--board"],
+    ["doctor", "--all"],
+  ];
+  for (const argv of candidates) {
+    const res = await runAf({
+      executable: targetBinary,
+      argv,
+      env,
+      timeoutMs: 15_000,
+    });
+    if (res.timedOut || (res.code !== 0 && res.code !== 1)) continue;
+    const caps = extractCapabilitiesFromJson(res.stdout);
+    if (caps.length > 0) return caps;
+  }
+  return null;
 }
 
 export async function checkRollbackAllowed(opts: {
