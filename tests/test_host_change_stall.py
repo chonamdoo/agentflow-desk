@@ -1051,6 +1051,9 @@ def test_fanout_lone_refused_receipt_surfaces_abort_only_and_abort_closes_run(
     """Issue #148 (INV-9): a lone kept fan-out branch holding a quiescent collector-refused receipt surfaces abort_only in af status, continue leaves it unclosed, and af abort closes the run cleanly."""
     rp, body = fan_stopped(af_bin, tmp_path, ERR + "own()\nfinish()\n")
     edit_stop(rp, body, **refusal)
+    sh.cont(rp, body["run"])
+    expect_no_close(rp, body)
+
     status_res = sh.af(rp, "status")
     need(status_res.returncode == 0, f"status exit {status_res.returncode}")
     rows = sh.report(status_res)["runs"]
@@ -1058,7 +1061,7 @@ def test_fanout_lone_refused_receipt_surfaces_abort_only_and_abort_closes_run(
     need(row["active"] is True, "run must be active before abort")
     need(
         row["decision"] == {"decision": "blocked", "reason": "unknown_unresolved"},
-        f"unexpected decision {row['decision'].get('reason')}",
+        f"unexpected decision {row['decision']}",
     )
     need(row["recovery"]["class"] == "abort_only", f"expected abort_only, got {row['recovery'].get('class')}")
     need(row["recovery"]["exits"] == ["abort"], f"expected [abort], got {row['recovery'].get('exits')}")
