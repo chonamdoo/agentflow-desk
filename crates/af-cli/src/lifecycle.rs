@@ -2602,7 +2602,8 @@ pub fn summary_cmd(opts: &StatusOpts) -> Outcome {
             2,
         )
     })?;
-    match crate::summary::card(&run, records) {
+    let dir = crate::store::RunDir::open(&w.common, &run).ok();
+    match crate::summary::card_with_dir(&run, records, dir.as_ref()) {
         Some(card) => Ok((crate::line(&card), 0)),
         None => Err((
             format!(

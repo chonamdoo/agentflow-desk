@@ -732,7 +732,10 @@ fn wrapped_gradle_checks(profile: &Value, out: &mut Vec<Check>) {
                 .flat_map(|a| a.split_whitespace())
                 .any(|w| is_gradle(w.trim_matches(|c| c == '"' || c == '\'')));
         if wrapped {
-            let id = gate["id"].as_str().unwrap_or("?");
+            let id = af_decl::profile::gate_display_id(
+                gate["id"].as_str().unwrap_or("?"),
+                gate["mode"] == "observe",
+            );
             out.push(check(
                 "gate.gradle_wrapped",
                 Warning,
@@ -1213,6 +1216,22 @@ fn line(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_gradle_check_redacts_observe_gate_id() {
+        let id = "token=k30-synthetic-doctor";
+        let mut checks = Vec::new();
+        wrapped_gradle_checks(
+            &json!({"gates": [{"id": id, "mode": "observe", "command": ["sh", "-c", "./gradlew test"]}]}),
+            &mut checks,
+        );
+        let [check] = checks.as_slice() else {
+            panic!("expected one wrapped Gradle check");
+        };
+        assert_eq!(check.subject, "<redacted:secret_shaped>");
+        assert!(check.message.contains(&check.subject));
+        assert!(!check.message.contains(id));
+    }
 
     #[test]
     fn the_retirement_window_is_thirty_days_and_inclusive() {
