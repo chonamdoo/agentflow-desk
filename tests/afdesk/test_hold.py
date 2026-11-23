@@ -2445,7 +2445,7 @@ def test_unscoped_running_verify_stopped_and_pending_on_hold_pause(
         binary,
         tmp_path,
         [vh.gate("slow", ["python3", "gate.py"], timeout_s=60)],
-        files={"gate.py": "import time\ntime.sleep(30)\n"},
+        files={"gate.py": "import os, pathlib, time\npathlib.Path(os.environ['TMPDIR'], 'gate.ready').write_text('ok')\ntime.sleep(30)\n"},
     )
     rid = body["run"]
     assert not (rp.common / "agent-flow" / "runs" / rid / "scope.json").exists()
@@ -2464,9 +2464,10 @@ def test_unscoped_running_verify_stopped_and_pending_on_hold_pause(
         def _verify_started() -> tuple[bool, str]:
             if cont.poll() is not None:
                 return True, f"cont exited early rc={cont.returncode}"
+            ready = list((sh.state_root(rp) / "verify").glob(f"*/{rid}/**/gate.ready"))
             files = list((sh.state_root(rp) / "verify").glob(f"*/{rid}/*/ctl/verify-*"))
-            if not files:
-                return False, "waiting for ctl/verify-*"
+            if not ready or not files:
+                return False, f"waiting for gate.ready & ctl/verify-* ({ready=}, {files=})"
             return True, str(files)
 
         harness.wait_until(_verify_started, timeout_s=20.0)
