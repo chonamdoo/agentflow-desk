@@ -477,25 +477,43 @@ fn ssh_command_for_alias(git_bin: &Path, ssh_bin: &Path, leader: &Path) -> Optio
     Some(cmd)
 }
 
+fn decode_ssh_uri(uri: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(uri.len());
+    let mut bytes = uri.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            decoded.push((high * 16 + low) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 fn resolve_github_ssh_alias(
     git_bin: &Path,
     ssh_bin: &Path,
     leader: &Path,
     url: &str,
 ) -> Option<String> {
-    let (destination, port, path, absolute_path) = if let Some(uri) = url.strip_prefix("ssh://") {
-        let (authority, path) = uri.split_once('/')?;
+    let decoded;
+    let (destination, port, path) = if let Some(uri) = url.strip_prefix("ssh://") {
+        decoded = decode_ssh_uri(uri)?;
+        let (authority, path) = decoded.split_at(decoded.find('/')?);
         let (destination, port) = match authority.split_once(':') {
-            Some((destination, port)) => (
+            Some((destination, port)) if port.bytes().all(|b| b.is_ascii_digit()) => (
                 destination,
                 Some(port.parse::<std::num::NonZeroU16>().ok()?),
             ),
+            Some(_) => return None,
             None => (authority, None),
         };
-        (destination, port, path, "/")
+        (destination, port, path)
     } else {
         let (destination, path) = url.split_once(':')?;
-        (destination, None, path, "")
+        (destination, None, path)
     };
     let host = destination.strip_prefix("git@").unwrap_or(destination);
     if !host.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -505,8 +523,8 @@ fn resolve_github_ssh_alias(
     {
         return None;
     }
-    let slug = parse_repo_slug(path.trim_end_matches('/'))?;
-    let receive_pack = format!("git-receive-pack '{absolute_path}{path}'");
+    let slug = parse_repo_slug(path.strip_prefix('/').unwrap_or(path).trim_end_matches('/'))?;
+    let receive_pack = format!("git-receive-pack '{path}'");
     let mut ssh = ssh_command_for_alias(git_bin, ssh_bin, leader)?;
     if let Some(port) = port {
         ssh.args(["-p", &port.to_string()]);
@@ -2472,7 +2490,8 @@ awk -v host="${1#git@}" -v port_arg="$port_arg" '
         ]);
         assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
 
-        for (uri, destination, port) in [
+        for (url, destination, port) in [
+            ("git@github-work:/example/repo.git", "git@github-work", None),
             (
                 "ssh://git@github-work/example/repo.git",
                 "git@github-work",
@@ -2488,16 +2507,52 @@ awk -v host="${1#git@}" -v port_arg="$port_arg" '
                 "git@github-443",
                 Some("443"),
             ),
+            (
+                "ssh://g%69t%40github%2Dwork%3A%32%32/exampl%65%2Frepo%2Egit",
+                "git@github-work",
+                Some("22"),
+            ),
+            (
+                "ssh://github-443:%34%34%33%2Fexample/repo.git",
+                "github-443",
+                Some("443"),
+            ),
         ] {
-            git(&["remote", "set-url", "--push", "origin", uri]);
-            assert_eq!(resolve(), Ok(Some("example/repo".to_owned())), "{uri}");
+            git(&["remote", "set-url", "--push", "origin", url]);
+            assert_eq!(resolve(), Ok(Some("example/repo".to_owned())), "{url}");
             let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
             let mut expected = vec!["-G"];
             if let Some(port) = port {
                 expected.extend(["-p", port]);
             }
             expected.extend(["--", destination, "git-receive-pack '/example/repo.git'"]);
-            assert_eq!(argv.lines().collect::<Vec<_>>(), expected, "{uri}");
+            assert_eq!(argv.lines().collect::<Vec<_>>(), expected, "{url}");
+        }
+        for url in [
+            "github-work://example/repo.git",
+            "github-work:example%2Frepo.git",
+            "ssh://github-work/%2Fexample/repo.git",
+            "ssh://github-work/example/%2e%2e",
+            "ssh://github-work/example%2Frepo%2Fextra",
+            "ssh://github-work/example/repo%0A.git",
+            "ssh://github-work/example/repo%00.git",
+            "ssh://github-work/example/repo%252F.git",
+            "ssh://github-work/example/repo%2.git",
+            "ssh://github-work/example/repo%ZZ.git",
+            "ssh://github-work/example/repo%FF.git",
+            "ssh://github-work/example/repo%27.git",
+            "ssh://git%40%2Dgithub-work/example/repo.git",
+            "ssh://git%40github%0D-work/example/repo.git",
+            "ssh://other%40github-work/example/repo.git",
+            "ssh://github-work:%2B22/example/repo.git",
+            "ssh://github-work:%32%32%09/example/repo.git",
+            "ssh://github-work:0/example/repo.git",
+            "ssh://github-work:65536/example/repo.git",
+        ] {
+            let before = std::fs::read(&calls).unwrap();
+            git(&["remote", "set-url", "--push", "origin", url]);
+            assert!(resolve().is_err(), "{url}");
+            assert_eq!(std::fs::read(&calls).unwrap(), before, "{url}");
         }
         git(&[
             "remote",

@@ -66,9 +66,10 @@ pub struct Outcome {
     /// Descendants that had left the group were found (and killed) after it
     /// was gone — the command did not end with its own process group.
     pub escaped: bool,
-    /// The supervisor was interrupted (SIGINT·SIGTERM·SIGHUP with
-    /// [`interrupt_handlers`] installed) and ended the command itself.
+    /// The supervisor ended the command after interruption or controller exit.
     pub interrupted: bool,
+    /// A descendant still held an output pipe after the main process exited.
+    pub leftover_output_pipes: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -454,6 +455,31 @@ struct Group {
 }
 
 impl Group {
+    fn exited_unreaped(&self) -> io::Result<bool> {
+        // Keep the exited leader's PID reserved until the helper has sent its
+        // final group signal.
+        // SAFETY: waitid observes only our child, and writes into valid siginfo.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                self.pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) == 0
+            {
+                Ok(info.si_pid() != 0)
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     /// Reap every exited member of the group (the child itself and
     /// descendants re-parented to this subreaper).
     fn reap(&mut self) {
@@ -1063,7 +1089,26 @@ pub fn run_observed<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner(command, limits, confine, on_start, None, true)
+    run_inner(command, limits, confine, on_start, None, true, None)
+}
+
+/// Supervise a command in a helper that must stop its owned descendants if
+/// its controller exits. The helper stays alive to complete bounded cleanup.
+/// As with [`run`], the helper must have no other children.
+pub fn run_for_parent(
+    command: Command,
+    limits: Limits,
+    parent: rustix::process::Pid,
+) -> io::Result<Outcome> {
+    run_inner(
+        command,
+        limits,
+        || Ok(()),
+        &mut |_, _| {},
+        None,
+        true,
+        Some(parent),
+    )
 }
 
 /// Grade A in-worker-leaf execution (CONTRACTS.md §4.3(3)): runs `command` in
@@ -1078,7 +1123,7 @@ pub fn run_observed_pgid_only<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner(command, limits, confine, on_start, None, false)
+    run_inner(command, limits, confine, on_start, None, false, None)
 }
 
 /// An identified child waiting before confinement and exec.
@@ -1118,7 +1163,15 @@ pub fn run_admitted<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner(command, limits, confine, &mut |_, _| {}, Some(admit), true)
+    run_inner(
+        command,
+        limits,
+        confine,
+        &mut |_, _| {},
+        Some(admit),
+        true,
+        None,
+    )
 }
 
 /// Standard stream handling for Grade A leaf admission (CONTRACTS.md §4.5, M0 K2).
@@ -3143,6 +3196,7 @@ where
         unreaped: !cleanup_status.emptied,
         escaped: false,
         interrupted: was_interrupted,
+        leftover_output_pipes: false,
         quiescent: cleanup_status.emptied && cleanup_status.removed && child_status.is_some(),
         stdout: out.kept,
         stderr: err.kept,
@@ -3156,6 +3210,7 @@ fn run_inner<F>(
     on_start: &mut dyn FnMut(u32, Option<u64>),
     admit: Option<Admission<'_>>,
     use_subreaper: bool,
+    controller: Option<rustix::process::Pid>,
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
@@ -3202,6 +3257,13 @@ where
         })
     };
 
+    let parent_exited = || controller.is_some_and(|pid| rustix::process::getppid() != Some(pid));
+    if parent_exited() {
+        return Ok(Outcome {
+            interrupted: true,
+            ..Outcome::default()
+        });
+    }
     let spawned = if let Some(admit) = admit {
         spawn_admitted(
             command,
@@ -3233,8 +3295,14 @@ where
     let mut out = Stream::new(child.stdout.take().map(OwnedFd::from));
     let mut err = Stream::new(child.stderr.take().map(OwnedFd::from));
     for stream in [&out, &err] {
-        if let Some(fd) = &stream.fd {
-            set_nonblocking(fd.as_raw_fd())?;
+        if let Some(fd) = &stream.fd
+            && let Err(error) = set_nonblocking(fd.as_raw_fd())
+        {
+            if controller.is_some() {
+                kill_pgrp(pid);
+                let _ = kill_remaining_children(KILL_REAP_LIMIT);
+            }
+            return Err(error);
         }
     }
     let mut group = Group {
@@ -3245,12 +3313,41 @@ where
     let mut timed_out = false;
     let mut was_interrupted = false;
     let mut unreaped = false;
+    let mut leftover_output_pipes = false;
     let mut phase = Phase::Running;
     loop {
         out.drain(limits.output_limit);
         err.drain(limits.output_limit);
-        group.reap();
         let now = Instant::now();
+        if controller.is_some() && matches!(phase, Phase::Running) {
+            let exited = match group.exited_unreaped() {
+                Ok(exited) => exited,
+                Err(error) => {
+                    if error.raw_os_error() != Some(libc::ECHILD) {
+                        kill_pgrp(pid);
+                    }
+                    let _ = kill_remaining_children(KILL_REAP_LIMIT);
+                    return Err(error);
+                }
+            };
+            was_interrupted = parent_exited();
+            timed_out = !exited && now.duration_since(started) >= limits.timeout;
+            if !exited && !was_interrupted && !timed_out {
+                wait_readable(&[&out, &err], POLL_INTERVAL_MS);
+                continue;
+            }
+            if exited {
+                out.drain(limits.output_limit);
+                err.drain(limits.output_limit);
+                leftover_output_pipes = out.fd.is_some() || err.fd.is_some();
+            }
+            signal_group(group.pgid, libc::SIGKILL);
+            phase = Phase::Terminating {
+                term_at: now,
+                kill_at: Some(now),
+            };
+        }
+        group.reap();
         match phase {
             Phase::Running => {
                 if interrupted() && group.status.is_none() {
@@ -3326,6 +3423,7 @@ where
         unreaped,
         escaped,
         interrupted: was_interrupted,
+        leftover_output_pipes,
         quiescent: gone && group.status.is_some() && (!use_subreaper || no_children()),
         stdout: out.kept,
         stderr: err.kept,

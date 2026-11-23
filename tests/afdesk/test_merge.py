@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import uuid
@@ -371,6 +373,19 @@ if args[:2] == ["pr", "merge"]:
         sys.exit("head commit does not match")
     if pr["state"] != "OPEN":
         sys.exit("PR is already merged")
+    if os.environ.get("GH_MERGE_MODE") == "interrupted_controller":
+        import fcntl
+        import subprocess
+
+        with path.with_suffix(".owned").open("w") as owned:
+            fcntl.flock(owned, fcntl.LOCK_EX)
+            subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(45)"],
+                pass_fds=(owned.fileno(),),
+            )
+            path.with_suffix(".sent").touch()
+            time.sleep(45)
+        sys.exit("fixture was not stopped")
     pr["state"] = "MERGED"
     path.write_text(json.dumps(pr), encoding="utf-8")
     mode = os.environ.get("GH_MERGE_MODE")
@@ -656,6 +671,80 @@ def test_parallel_active_merge_sends_one_request(tmp_path: Path):
     assert second_result.returncode == 3, second_result.stdout + second_result.stderr
     assert second_result.stderr.startswith("af: busy:")
     assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call()]
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
+
+
+@pytest.mark.parametrize("interrupt", [signal.SIGINT, signal.SIGTERM, signal.SIGKILL])
+def test_interrupted_local_controller_reconciles_without_resending(tmp_path: Path, interrupt: int):
+    repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
+    _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
+    gh_dir = tmp_path / "gh-bin"
+    pr = _create_fake_gh(gh_dir, done_sha)
+    env = {
+        "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "AF_HUMAN_SURFACE": "1",
+    }
+    options = dict(cwd=repo.path, binary=af, state_root=state, home=home)
+    base = ["merge", "--run", run.run_id]
+    expect = [*base, "--expect", done_sha]
+    observe = [*base, "--observed"]
+
+    with harness.popen_af_env(
+        expect, env={**env, "GH_MERGE_MODE": "interrupted_controller"}, **options
+    ) as controller:
+        try:
+            harness.wait_until(lambda: (pr.with_suffix(".sent").exists(), "merge request not sent"))
+            receipt = repo.common / "agent-flow" / "runs" / run.run_id / "merge.request.json"
+            assert json.loads(receipt.read_text(encoding="utf-8")) == {
+                "run": run.run_id, "sha": done_sha, "url": PR_URL, "number": 42,
+            }
+            controller.send_signal(interrupt)
+            assert controller.wait(timeout=5) == -interrupt
+            retry = harness.run_af_env(expect, env=env, timeout=5, **options)
+            assert retry.returncode in (3, 4), retry.stdout + retry.stderr
+            assert _read_pr(pr)["calls"] == [_merge_call(done_sha)]
+            controller.communicate(timeout=8)
+        finally:
+            if controller.poll() is None:
+                controller.kill()
+
+    def owned_children_stopped():
+        with pr.with_suffix(".owned").open() as owned:
+            try:
+                fcntl.flock(owned, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False, "merge helper still owns a live fixture process"
+        return True, ""
+
+    harness.wait_until(owned_children_stopped, timeout_s=8)
+
+    pending = None
+
+    def observe_after_cleanup():
+        nonlocal pending
+        pending = harness.run_af_env(observe, env=env, timeout=5, **options)
+        return pending.returncode != 3, pending.stderr
+
+    harness.wait_until(observe_after_cleanup, timeout_s=8)
+    assert pending is not None
+    assert pending.returncode == 4, pending.stdout + pending.stderr
+    assert "OPEN" in pending.stderr
+    assert json.loads(pending.stdout)["recovery"] == [f"af merge --run {run.run_id} --observed"]
+    retry = harness.run_af_env(expect, env=env, **options)
+    assert retry.returncode == 4, retry.stdout + retry.stderr
+    assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call()]
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
+
+    remote = _read_pr(pr)
+    remote["state"] = "MERGED"
+    pr.write_text(json.dumps(remote), encoding="utf-8")
+    observed = harness.run_af_env(observe, env=env, **options)
+    assert observed.returncode == 0, observed.stdout + observed.stderr
+    assert json.loads(observed.stdout) == {"run": run.run_id, "sha": done_sha, "observed": True}
+    result = harness.run_af_env(expect, env=env, **options)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["already_merged"]
+    assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call(), _view_call()]
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
 
 

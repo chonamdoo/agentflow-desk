@@ -856,8 +856,8 @@ fn run(command: &Command) -> Outcome {
             | Command::Stack(_)
             | Command::Skill(_)
             | Command::Publish(_)
-            | Command::Merge(_)
-    ) {
+    ) || matches!(command, Command::Merge(opts) if !opts.is_helper())
+    {
         reconcile::sweep_current_repo();
     }
     match command {

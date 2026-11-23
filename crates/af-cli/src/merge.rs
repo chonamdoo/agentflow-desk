@@ -1,24 +1,28 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, fsync, unlinkat};
+use rustix::process::{Pid, getpid, getppid};
 use serde_json::{Value, json};
 
 use crate::Outcome;
 use crate::control::{self, ControlState, LockError, PrMerged, PrOpened, TimedLock};
 use crate::principal::{Principal, ScopeClass};
-use crate::publish::{
-    CmdRunError, find_gh_executable, load_done_run_sha, run_cmd_bounded, sanitize_stderr,
-};
+use crate::publish::{find_gh_executable, load_done_run_sha, run_cmd_bounded, sanitize_stderr};
 
-pub const USAGE: &str =
-    "usage: af merge --run <run> --expect <sha>\n       af merge --run <run> --observed";
+pub const USAGE: &str = "usage: af merge --run <run> --expect <sha>\n       af merge --run <run> --observed\n\n\
+     After an interrupted or uncertain request, use --observed to confirm the merge.\n\
+     An OPEN pull request does not resolve an outstanding request.";
 
 const MERGE_LOCK_TIMEOUT: Duration = Duration::from_secs(control::DEFAULT_LOCK_SECS);
 const NETWORK_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_RECEIPT: &str = "merge.request.json";
+const MAX_REQUEST_RECEIPT_BYTES: u64 = 8192;
 const QUEUE_PREFLIGHT_PAGE_SIZE: usize = 100;
 const MAX_QUEUE_PREFLIGHT_BRANCH_BYTES: usize = 512;
 const MAX_QUEUE_PREFLIGHT_CURSOR_BYTES: usize = 1024;
@@ -31,12 +35,20 @@ pub struct MergeOpts {
     pub run: String,
     pub expect: Option<String>,
     pub observed: bool,
+    controller: Option<Pid>,
+}
+
+impl MergeOpts {
+    pub(crate) fn is_helper(&self) -> bool {
+        self.controller.is_some()
+    }
 }
 
 pub fn parse(args: &[&str]) -> Option<MergeOpts> {
     let mut run = None;
     let mut expect = None;
     let mut observed = false;
+    let mut controller = None;
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
         match flag {
@@ -55,16 +67,20 @@ pub fn parse(args: &[&str]) -> Option<MergeOpts> {
                 expect = Some(sha.to_owned());
             }
             "--observed" if !observed => observed = true,
+            "--internal-controller" if controller.is_none() => {
+                controller = Some(Pid::from_raw(args.next()?.parse().ok()?)?);
+            }
             _ => return None,
         }
     }
-    if expect.is_some() && observed {
+    if (expect.is_some() && observed) || (controller.is_some() && expect.is_none()) {
         return None;
     }
     Some(MergeOpts {
         run: run?,
         expect,
         observed,
+        controller,
     })
 }
 
@@ -79,11 +95,13 @@ pub fn run(opts: &MergeOpts) -> Outcome {
         crate::principal::derive_scoped(Some(&w.common), Some(&opts.run))
     })?;
     let done_sha = load_done_sha(&w.common, opts)?;
-    let _merge_lock = if opts.observed {
-        None
-    } else {
-        Some(lock_merge(&w.common, &opts.run)?)
-    };
+    if !opts.observed && opts.controller.is_none() {
+        return supervise_merge(opts, &done_sha);
+    }
+    if opts.controller.is_some_and(|pid| getppid() != Some(pid)) {
+        return Err(("merge: local merge controller is absent".to_owned(), 1));
+    }
+    let merge_lock = lock_merge(&w.common, &opts.run)?;
     let missing_pr = || {
         (
             format!("merge: no pr.opened record for run {}", opts.run),
@@ -110,9 +128,23 @@ pub fn run(opts: &MergeOpts) -> Outcome {
         return handle_already_merged(&w.common, &lock, &merged, &done_sha);
     }
 
-    if let Confirmation::Pending(why) =
-        merge_and_confirm_pr(&w.leader, opts, pr, find_gh_executable)?
-    {
+    let outstanding = read_request_receipt(&merge_lock, pr)?;
+    if outstanding && !opts.observed {
+        return pending_merge(
+            opts,
+            &done_sha,
+            &["confirm_pr_merged", "record_pr_merged"],
+            "merge: previous merge request is unresolved; use --observed",
+        );
+    }
+    if let Confirmation::Pending(why) = merge_and_confirm_pr(
+        &w.leader,
+        opts,
+        pr,
+        &merge_lock,
+        outstanding,
+        find_gh_executable,
+    )? {
         return pending_merge(
             opts,
             &done_sha,
@@ -121,10 +153,42 @@ pub fn run(opts: &MergeOpts) -> Outcome {
         );
     }
     match record_pr_merged(&w.common, opts, pr, &done_sha) {
-        Err((why, _)) if !opts.observed => {
+        Err((why, _)) if !opts.observed || outstanding => {
             pending_merge(opts, &done_sha, &["record_pr_merged"], &why)
         }
         result => result,
+    }
+}
+
+fn supervise_merge(opts: &MergeOpts, done_sha: &str) -> Outcome {
+    let exe = std::env::current_exe()
+        .map_err(|e| (format!("merge: cannot locate local merge helper: {e}"), 1))?;
+    let output = Command::new(exe)
+        .args([
+            "merge",
+            "--run",
+            &opts.run,
+            "--expect",
+            done_sha,
+            "--internal-controller",
+            &getpid().as_raw_nonzero().to_string(),
+        ])
+        .process_group(0)
+        .stdin(Stdio::inherit())
+        .output()
+        .map_err(|e| (format!("merge: cannot run local merge helper: {e}"), 1))?;
+    let _ = io::stderr().lock().write_all(&output.stderr);
+    match output.status.code() {
+        Some(code) => Ok((
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            code as u8,
+        )),
+        None => pending_merge(
+            opts,
+            done_sha,
+            &["confirm_pr_merged", "record_pr_merged"],
+            "merge: local merge helper terminated by a signal; remote merge status is uncertain",
+        ),
     }
 }
 
@@ -222,6 +286,45 @@ fn lock_control_with_timeout(common: &Path, timeout: Duration) -> Result<TimedLo
     .map_err(map_control_lock_error)
 }
 
+fn request_receipt_error(err: impl std::fmt::Display) -> MergeError {
+    (format!("merge: request receipt: {err}"), 1)
+}
+
+fn read_request_receipt(lock: &TimedLock, pr: &PrOpened) -> Result<bool, MergeError> {
+    let bytes = match crate::reconcile::read_regular_in_dirfd(
+        lock.dir_fd(),
+        REQUEST_RECEIPT,
+        MAX_REQUEST_RECEIPT_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(request_receipt_error(err)),
+    };
+    let recorded: PrOpened = serde_json::from_slice(&bytes).map_err(request_receipt_error)?;
+    if recorded != *pr {
+        return Err(request_receipt_error(
+            "recorded PR does not match pr.opened",
+        ));
+    }
+    Ok(true)
+}
+
+fn write_request_receipt(lock: &TimedLock, pr: &PrOpened) -> Result<(), MergeError> {
+    lock.verify_lock_inode().map_err(request_receipt_error)?;
+    let bytes = serde_json::to_vec(pr).map_err(request_receipt_error)?;
+    if bytes.len() as u64 > MAX_REQUEST_RECEIPT_BYTES {
+        return Err(request_receipt_error("recorded PR exceeds size limit"));
+    }
+    control::write_file_in_dirfd_atomic(lock.dir_fd(), REQUEST_RECEIPT, &bytes)
+        .map_err(request_receipt_error)?;
+    fsync(lock.dir_fd()).map_err(request_receipt_error)
+}
+
+fn clear_request_receipt(lock: &TimedLock) -> Result<(), MergeError> {
+    unlinkat(lock.dir_fd(), REQUEST_RECEIPT, AtFlags::empty()).map_err(request_receipt_error)?;
+    fsync(lock.dir_fd()).map_err(request_receipt_error)
+}
+
 fn recheck_pr(
     common: &Path,
     _lock: &TimedLock,
@@ -280,20 +383,46 @@ fn merge_and_confirm_pr(
     leader: &Path,
     opts: &MergeOpts,
     pr: &PrOpened,
+    lock: &TimedLock,
+    outstanding: bool,
     find_gh: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<Confirmation, MergeError> {
-    let gh_bin =
-        find_gh().ok_or_else(|| ("merge: `gh` executable not found in PATH".to_owned(), 1))?;
-    if !opts.observed {
+    let Some(gh_bin) = find_gh() else {
+        let why = "merge: `gh` executable not found in PATH".to_owned();
+        return if outstanding {
+            Ok(Confirmation::Pending(why))
+        } else {
+            Err((why, 1))
+        };
+    };
+    if let Some(controller) = opts.controller {
         require_direct_merge_branch(&gh_bin, leader, pr)?;
-        if let MergeRequest::Uncertain(why) = request_pr_merge_with_timeout(
+        if getppid() != Some(controller) {
+            return Err((
+                "merge: local merge controller exited before request".to_owned(),
+                1,
+            ));
+        }
+        write_request_receipt(lock, pr)?;
+        match request_pr_merge_with_timeout(
             Command::new(&gh_bin),
             leader,
             &pr.url,
             &pr.sha,
             NETWORK_CMD_TIMEOUT,
-        )? {
-            return Ok(Confirmation::Pending(why));
+            controller,
+        ) {
+            Ok(MergeRequest::Merged) if getppid() == Some(controller) => {}
+            Ok(MergeRequest::Merged) => {
+                return Ok(Confirmation::Pending(
+                    "merge: local controller exited before confirmation; use --observed".to_owned(),
+                ));
+            }
+            Ok(MergeRequest::Uncertain(why)) => return Ok(Confirmation::Pending(why)),
+            Err(err) => {
+                clear_request_receipt(lock)?;
+                return Err(err);
+            }
         }
     }
     match confirm_pr_with_timeout(
@@ -307,6 +436,11 @@ fn merge_and_confirm_pr(
         Err((why, _)) if !opts.observed => Ok(Confirmation::Pending(format!(
             "merge: post-merge confirmation failed: {why}"
         ))),
+        Err((why, _)) if outstanding && !why.starts_with("sha_mismatch:") => {
+            Ok(Confirmation::Pending(format!(
+                "merge: previous merge request is unresolved: {why}"
+            )))
+        }
         Err(err) => Err(err),
     }
 }
@@ -754,6 +888,7 @@ fn request_pr_merge_with_timeout(
     pr_url: &str,
     done_sha: &str,
     timeout: Duration,
+    controller: Pid,
 ) -> Result<MergeRequest, MergeError> {
     gh.args([
         "pr",
@@ -763,12 +898,28 @@ fn request_pr_merge_with_timeout(
         "--match-head-commit",
         done_sha,
     ])
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GH_PROMPT_DISABLED", "1")
     .current_dir(leader);
-    match run_cmd_bounded(gh, timeout) {
-        Err(CmdRunError::Spawn(e)) => Err((format!("merge: failed to invoke gh pr merge: {e}"), 1)),
-        Err(CmdRunError::Wait(e)) => Ok(MergeRequest::Uncertain(format!(
-            "merge: gh pr merge failed after launch ({e}); remote merge status is uncertain"
+    let limits = af_sandbox::supervise::Limits {
+        timeout,
+        grace: Duration::ZERO,
+        output_limit: 2 * 1024 * 1024,
+    };
+    match af_sandbox::supervise::run_for_parent(gh, limits, controller) {
+        Err(e) => Ok(MergeRequest::Uncertain(format!(
+            "merge: gh pr merge supervision failed ({e}); remote merge status is uncertain"
         ))),
+        Ok(out) if out.interrupted => Ok(MergeRequest::Uncertain(
+            "merge: local controller interrupted; remote merge status is uncertain".to_owned(),
+        )),
+        Ok(out) if let Some(errno) = out.spawn_errno => Err((
+            format!(
+                "merge: failed to invoke gh pr merge: {}",
+                io::Error::from_raw_os_error(errno)
+            ),
+            1,
+        )),
         Ok(out) if out.timed_out => Ok(MergeRequest::Uncertain(format!(
             "merge: gh pr merge timed out after {}s; remote merge status is uncertain",
             timeout.as_secs()
@@ -777,7 +928,13 @@ fn request_pr_merge_with_timeout(
             "merge: gh pr merge terminated by a signal; remote merge status is uncertain"
                 .to_owned(),
         )),
-        Ok(out) if out.success() => Ok(MergeRequest::Merged),
+        Ok(out) if out.unreaped || out.escaped || out.output_truncated || out.leftover_output_pipes => {
+            Ok(MergeRequest::Uncertain(
+                "merge: gh pr merge cleanup or output pipe incomplete; remote merge status is uncertain"
+                    .to_owned(),
+            ))
+        }
+        Ok(out) if out.exit_code == Some(0) => Ok(MergeRequest::Merged),
         Ok(out) => {
             let detail = sanitize_stderr(&out.stderr);
             if is_definite_merge_refusal(&out.stderr) {
@@ -888,6 +1045,25 @@ mod tests {
         dir
     }
 
+    fn in_isolated_supervisor(test: &str) -> bool {
+        const FIXTURE: &str = "AF_MERGE_SUPERVISOR_TEST";
+        if std::env::var(FIXTURE).as_deref() == Ok(test) {
+            return true;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(FIXTURE, test)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
     #[test]
     fn parse_merge_flags() {
         let p = parse(&["--run", ID, "--expect", SHA]).unwrap();
@@ -995,6 +1171,11 @@ mod tests {
 
     #[test]
     fn request_pr_merge_distinguishes_refusal_timeout_ambiguity_and_spawn() {
+        if !in_isolated_supervisor(
+            "merge::tests::request_pr_merge_distinguishes_refusal_timeout_ambiguity_and_spawn",
+        ) {
+            return;
+        }
         let dir = temp_test_dir("af-merge-req");
 
         let mut refuse_cmd = Command::new("sh");
@@ -1005,6 +1186,7 @@ mod tests {
             "https://github.com/example/repo/pull/42",
             SHA,
             Duration::from_secs(5),
+            getppid().unwrap(),
         )
         .unwrap_err();
         assert_eq!(code_refuse, 2);
@@ -1018,6 +1200,7 @@ mod tests {
             "https://github.com/example/repo/pull/42",
             SHA,
             Duration::from_millis(100),
+            getppid().unwrap(),
         )
         .unwrap();
         match timeout_res {
@@ -1036,6 +1219,7 @@ mod tests {
             "https://github.com/example/repo/pull/42",
             SHA,
             Duration::from_secs(5),
+            getppid().unwrap(),
         )
         .unwrap();
         match ambig_res {
@@ -1050,6 +1234,7 @@ mod tests {
             "https://github.com/example/repo/pull/42",
             SHA,
             Duration::from_secs(5),
+            getppid().unwrap(),
         )
         .unwrap_err();
         assert_eq!(code_spawn, 1);
@@ -1165,6 +1350,11 @@ mod tests {
 
     #[test]
     fn request_pr_merge_treats_post_launch_failures_as_uncertain() {
+        if !in_isolated_supervisor(
+            "merge::tests::request_pr_merge_treats_post_launch_failures_as_uncertain",
+        ) {
+            return;
+        }
         let dir = temp_test_dir("af-merge-uncertain");
         for (script, message) in [
             (
@@ -1218,6 +1408,7 @@ mod tests {
                 "https://github.com/example/repo/pull/42",
                 SHA,
                 Duration::from_secs(5),
+                getppid().unwrap(),
             );
             assert!(
                 matches!(&result, Ok(MergeRequest::Uncertain(why)) if why.contains(message)),
@@ -1229,6 +1420,11 @@ mod tests {
 
     #[test]
     fn request_pr_merge_distinguishes_clear_refusal_reasons() {
+        if !in_isolated_supervisor(
+            "merge::tests::request_pr_merge_distinguishes_clear_refusal_reasons",
+        ) {
+            return;
+        }
         let dir = temp_test_dir("af-merge-refusal");
         for (exit_code, stderr) in [
             (1, "head commit does not match"),
@@ -1354,6 +1550,7 @@ mod tests {
                 "https://github.com/example/repo/pull/42",
                 SHA,
                 Duration::from_secs(5),
+                getppid().unwrap(),
             )
             .unwrap_err();
             assert_eq!(code, 2, "{stderr} -> {why}");
@@ -1528,6 +1725,10 @@ esac
 
     #[test]
     fn merge_uses_recorded_url_after_origin_is_removed() {
+        if !in_isolated_supervisor("merge::tests::merge_uses_recorded_url_after_origin_is_removed")
+        {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_test_dir("af-merge-no-origin");
@@ -1589,7 +1790,9 @@ esac
             );
             assert!(!calls.exists(), "{repo}");
         }
-        for (opts, expected_calls) in [
+        std::fs::create_dir_all(dir.join("agent-flow/runs").join(ID)).unwrap();
+        let lock = lock_merge(&dir, ID).unwrap();
+        for (mut opts, expected_calls) in [
             (
                 parse(&["--run", ID, "--observed"]).unwrap(),
                 format!("{view_call}\n"),
@@ -1600,8 +1803,11 @@ esac
             ),
         ] {
             std::fs::write(&calls, "").unwrap();
+            if !opts.observed {
+                opts.controller = getppid();
+            }
             assert!(matches!(
-                merge_and_confirm_pr(&dir, &opts, &pr, || Some(gh.clone())),
+                merge_and_confirm_pr(&dir, &opts, &pr, &lock, false, || Some(gh.clone())),
                 Ok(Confirmation::Confirmed)
             ));
             let calls = std::fs::read_to_string(&calls).unwrap();
@@ -1629,6 +1835,7 @@ esac
             run: ID.to_owned(),
             expect: Some(SHA.to_owned()),
             observed: false,
+            controller: None,
         };
         let (out, code) = pending_merge(
             &opts,
@@ -1697,6 +1904,7 @@ esac
             run: ID.to_owned(),
             expect: Some(SHA.to_owned()),
             observed: false,
+            controller: None,
         };
         let (out1, code1) = record_pr_merged(&common, &active_opts, &pr1, SHA).unwrap();
         assert_eq!(code1, 0);
@@ -1718,6 +1926,7 @@ esac
             run: ID.to_owned(),
             expect: None,
             observed: true,
+            controller: None,
         };
         for dup_opts in [&obs_opts, &active_opts] {
             let (out_dup, code_dup) = record_pr_merged(&common, dup_opts, &pr1, SHA).unwrap();
@@ -1749,11 +1958,13 @@ esac
             run: id2.to_owned(),
             expect: None,
             observed: true,
+            controller: None,
         };
         let active2_opts = MergeOpts {
             run: id2.to_owned(),
             expect: Some(SHA.to_owned()),
             observed: false,
+            controller: None,
         };
         let (out2, code2) = record_pr_merged(&common, &obs2_opts, &pr2, SHA).unwrap();
         assert_eq!(code2, 0);
@@ -1798,6 +2009,7 @@ esac
                 run: ID.to_owned(),
                 expect: Some(SHA.to_owned()),
                 observed: false,
+                controller: None,
             };
             b1.wait();
             record_pr_merged(&c1, &opts, &p1, SHA).unwrap()
@@ -1811,6 +2023,7 @@ esac
                 run: ID.to_owned(),
                 expect: None,
                 observed: true,
+                controller: None,
             };
             b2.wait();
             record_pr_merged(&c2, &opts, &p2, SHA).unwrap()
