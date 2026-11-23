@@ -86,7 +86,7 @@ function hostReadiness(
 
 type AfServerOptions = Pick<
   StartServerOptions,
-  "afInvoker" | "projectionDb" | "afLegacyGuard" | "hostId" | "testMode" | "userHome"
+  "afInvoker" | "invoker" | "projectionDb" | "afLegacyGuard" | "hostId" | "testMode" | "userHome"
 >;
 
 interface AfServerCallbacks {
@@ -94,6 +94,7 @@ interface AfServerCallbacks {
   projectView: (projection: ProjectionDb) => ReturnType<typeof afProjectView>;
   detectRegisteredProjectGit: (path: string) => Promise<RegisteredProjectGit | undefined>;
   onProjectionUpdated: () => void;
+  onInboxReady?: () => void;
   workerIsActive: (session: Session) => Promise<boolean>;
   getAttachLoop?: () => AfAttachLoop | undefined;
 }
@@ -148,12 +149,13 @@ function projectGitRefresh(
 
 export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfServerCallbacks) {
   const scopedInvoker = createAfInvoker({ home, userHome: opts.userHome });
-  const afInvoker: AfInvokerLike = opts.afInvoker ?? scopedInvoker;
+  const afInvoker: AfInvokerLike = opts.afInvoker ?? opts.invoker ?? scopedInvoker;
   const invoke: AfInvokeFn =
     typeof afInvoker === "function" ? afInvoker : (call) => afInvoker.af(call);
   const projectionDb = openProjection(home, opts.projectionDb, callbacks.log);
   const inboxState = createAfInboxState();
   const shutdown = new AbortController();
+  let hasEverBeenReady = false;
   const containment = createContainmentReader(invoke);
   const displayJson = (projection: ProjectionDb) =>
     JSON.stringify({
@@ -201,7 +203,9 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
           const boardChanged = json !== lastSnapshotJson || status !== lastProjectionStatus;
           const projectionChanged = boardChanged || rebuildCount !== lastRebuildCount;
           let cleanupFailedChanged = false;
+          const becameReady = status === "ready" && !hasEverBeenReady;
           if (status === "ready") {
+            hasEverBeenReady = true;
             if (boardChanged) callbacks.projectView(projectionDb).saveLinks();
             if (projectionChanged) lastDisplayJson = displayJson(projectionDb);
             const cleanupFailedJson = JSON.stringify(
@@ -219,10 +223,11 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
                 callbacks.log(`Failed to refresh containment display: ${errorMessage(error)}`),
               );
           }
-          if (!projectionChanged && !cleanupFailedChanged) return;
+          if (!projectionChanged && !cleanupFailedChanged && !becameReady) return;
           lastSnapshotJson = json;
           lastProjectionStatus = status;
           lastRebuildCount = rebuildCount;
+          if (becameReady) callbacks.onInboxReady?.();
           callbacks.onProjectionUpdated();
         },
         onError: (error) => {
@@ -278,6 +283,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     prepareHost: host.start,
     getMachineStateRoot,
     projectionStatus,
+    isInboxReady: () => hasEverBeenReady,
     refreshProjectDisplay,
     prepareProjectGit,
     getContainment: containment.cached,

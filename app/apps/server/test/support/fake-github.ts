@@ -287,6 +287,9 @@ export class FakeGithub {
     if (m && method === "PUT") {
       const issue = this.issues.get(Number(m[1]));
       if (!issue?.pr) return notFound;
+      if (b.sha !== undefined && b.sha !== issue.pr.headSha) {
+        return ok({ message: "Head commit changed" }, 409);
+      }
       this.touch(issue.number, (i) => {
         if (!i.pr) return;
         i.pr.merged = true;

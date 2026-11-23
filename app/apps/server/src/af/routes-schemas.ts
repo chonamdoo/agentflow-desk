@@ -139,3 +139,13 @@ export const ActSchema = z
 export type StartInput = z.infer<typeof StartSchema>;
 export type ActInput = z.infer<typeof ActSchema>;
 export type HoldMode = z.infer<typeof HoldModeSchema>;
+
+export const MergeSchema = z
+  .object({
+    project: SafeIdSchema,
+    run: SafeIdSchema,
+    expect: SafeNonFlagTextSchema,
+  })
+  .strict();
+
+export type MergeInput = z.infer<typeof MergeSchema>;

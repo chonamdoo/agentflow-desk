@@ -21,6 +21,8 @@ import {
   type TriageIssueRequest,
   type TriageIssueResult,
 } from "@codeden/contracts";
+import { assertGenericPrMergeAllowed, requireGenericPrHeadSha } from "../../af/pr-merge-guard";
+import type { AfInvokerLike } from "../../af/routes-table";
 import type { Db } from "../../db/client";
 import type { EventStore } from "../../events/store";
 import type { ArtifactService } from "../artifacts";
@@ -58,6 +60,8 @@ export interface GithubServiceDeps extends RunnerDeps {
   inbox: InboxService;
   exec: Exec;
   secrets: SecretStore;
+  invoker: AfInvokerLike;
+  afGlobalCwd: string;
   /** CodeDen's data directory: its credential files are never attached as evidence (§15). */
   home?: string;
   /** Brokers push credentials for runners that don't share this disk (§9.2). */
@@ -283,18 +287,25 @@ export class GithubService {
   /** Merge a PR (squash by default); the merge follow-up runs from the `pr.merged` event. */
   async mergePr(prId: string, req: MergePrRequest): Promise<MergePrResponse> {
     const { projectId, number } = this.parsePrId(prId);
-    const repo = this.githubRepo(projectId);
-    const res = await this.client.run((octokit) =>
-      octokit.rest.pulls.merge({
-        owner: repo.owner,
-        repo: repo.repo,
-        pull_number: number,
+    const project = this.githubProject(projectId);
+    const { github: repo } = project;
+    const res = await this.client.run(async (octokit) => {
+      await assertGenericPrMergeAllowed(
+        this.deps.invoker,
+        { globalCwd: this.deps.afGlobalCwd, checkout: project.path },
+        { ...repo, number },
+      );
+      const target = { owner: repo.owner, repo: repo.repo, pull_number: number };
+      const { data } = await octokit.rest.pulls.get(target);
+      const headSha = requireGenericPrHeadSha(data?.head);
+      return octokit.rest.pulls.merge({
+        ...target,
         merge_method: req.method,
-        ...(req.sha ? { sha: req.sha } : {}),
+        sha: req.sha || headSha,
         ...(req.commitTitle ? { commit_title: req.commitTitle } : {}),
         ...(req.commitMessage ? { commit_message: req.commitMessage } : {}),
-      }),
-    );
+      });
+    });
     await refreshPr(this.prDeps(), projectId, repo, number).catch((error: unknown) =>
       this.deps.log?.(`github: refresh after merge: ${errorMessage(error)}`),
     );
@@ -394,6 +405,10 @@ export class GithubService {
 
   /** The GitHub coordinates of a project, or a 409 for local-only projects. */
   githubRepo(projectId: string | null): GitHubRepo {
+    return this.githubProject(projectId).github;
+  }
+
+  private githubProject(projectId: string | null): Extract<Project, { kind: "github" }> {
     if (!projectId) throw conflict("This session has no project", "no_project");
     const project: Project = this.deps.projects.get(projectId);
     if (project.kind !== "github") {
@@ -402,7 +417,7 @@ export class GithubService {
         "not_a_github_project",
       );
     }
-    return project.github;
+    return project;
   }
 
   private repoOrNull(projectId: string): GitHubRepo | null {

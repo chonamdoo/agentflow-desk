@@ -8,6 +8,7 @@ import { QuestionCard } from "@/components/thread/cards/question-card";
 import { Markdown } from "@/components/thread/markdown";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ago } from "@/lib/format";
+import { isAfInboxItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
 import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reducer";
@@ -82,8 +83,7 @@ export const FOCUSED_ENTRY =
 export function InboxEntry({ item, focused = false }: { item: InboxItem; focused?: boolean }) {
   const project = useProject(item.projectId);
   const resolved = item.status !== "open";
-  const isAfItem =
-    item.id.startsWith("af:") || Boolean((item.resolution as unknown as { af?: unknown })?.af);
+  const isAfItem = isAfInboxItem(item);
   const mirrors = item.kind === "approval" || item.kind === "question";
   return (
     <article
@@ -156,7 +156,7 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
               </p>
             ))}
           {item.kind === "pr_review" && !resolved && <PrReviewStatus item={item} />}
-          {!resolved && (
+          {!resolved && !mirrors && !isAfItem && (
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
               <InboxActions item={item} />
             </div>

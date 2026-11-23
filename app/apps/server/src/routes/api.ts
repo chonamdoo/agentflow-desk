@@ -20,6 +20,7 @@ import type { AfCall, AfInvokeFn, AfInvokerLike } from "../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
+import type { InboxSnapshot } from "../realtime/hub";
 import type { AppServices } from "../services/container";
 import { badRequest } from "../services/errors";
 import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
@@ -52,6 +53,9 @@ export interface ApiContext {
   services: AppServices;
   /** The home runner's connection and every runner (`RunnerHub.status`). */
   runnerStatus: () => Pick<Snapshot, "runner" | "runners">;
+  inboxSnapshot?: () => InboxSnapshot;
+  afInboxCount?: () => number;
+  isInboxReady?: () => boolean;
   startedAt: number;
   /** Stop the server (and optionally the runner) after the response is sent. */
   shutdown: (opts: { stopRunner: boolean }) => void;
@@ -84,11 +88,16 @@ export function createApi(ctx: ApiContext) {
   const getConfiguredProjectionDb = (): ProjectionDb | null | undefined => {
     if (typeof ctx.projectionDb === "function") return ctx.projectionDb();
     if (ctx.projectionDb !== undefined) return ctx.projectionDb;
-    if (typeof s.projectionDb === "function") return s.projectionDb();
     return s.projectionDb;
   };
   const getProjectionDb = (): ProjectionDb | null | undefined =>
     ctx.projectionStatus && ctx.projectionStatus() !== "ready" ? null : getConfiguredProjectionDb();
+  const inboxProjectionDb = (): ProjectionDb | null | undefined =>
+    ctx.isInboxReady
+      ? ctx.isInboxReady()
+        ? getConfiguredProjectionDb()
+        : null
+      : getProjectionDb();
   const projectView = () =>
     afProjectView(s.projects.list({ includeArchived: true }), getProjectionDb(), s.db, s.store);
   let lastSnapshotTime = Number.NEGATIVE_INFINITY;
@@ -154,11 +163,12 @@ export function createApi(ctx: ApiContext) {
             new Date(lastSnapshotTime).toISOString(),
             machineStateRoot,
             ctx.getContainment?.(),
+            inboxProjectionDb,
             ctx.getDoctorScope?.(),
           ),
         );
       })
-      .get("/activity", (c) => c.json(buildActivity(s, getProjectionDb(), ctx.inboxState)))
+      .get("/activity", (c) => c.json(buildActivity(ctx, inboxProjectionDb)))
       .route("/", afRoutes(afDeps))
       .get("/af/state", async (c) => {
         const machineStateRoot = await getMachineStateRoot();
@@ -209,7 +219,7 @@ export function createApi(ctx: ApiContext) {
       .route(
         "/inbox",
         inboxRoutes(s, afGuard, {
-          projectionDb: () => getProjectionDb() ?? undefined,
+          projectionDb: () => inboxProjectionDb() ?? undefined,
           computeOptions: { state: ctx.inboxState },
         }),
       )
@@ -260,11 +270,13 @@ function buildSnapshot(
   generatedAt: string,
   machineStateRoot: string | null,
   containment: string | undefined,
+  inboxProjectionDb: () => ProjectionDb | null | undefined,
   doctorScope?: DoctorScopeSnapshot,
 ): Snapshot {
   const s = ctx.services;
   // Read the head first: anything appended later arrives through the WebSocket.
   const seq = s.store.headSeq();
+  const liveInbox = ctx.inboxSnapshot?.();
   const projects = afProjectView(
     s.projects.list({ includeArchived: true }),
     projectionDb,
@@ -284,10 +296,13 @@ function buildSnapshot(
     projects: projects.active ? projects.list() : s.projects.list(),
     sessions: snapshotSessions(s.db).map(projects.publicSession),
     archivedSessionCounts: mappedArchivedCounts,
-    inbox: listMergedInbox(s, { status: "open" }, () => projectionDb, {
-      state: ctx.inboxState,
-      attachLoop: s.afRuntime?.attachLoop,
-    }),
+    inbox:
+      liveInbox?.items ??
+      listMergedInbox(s, { status: "open" }, inboxProjectionDb, {
+        state: ctx.inboxState,
+        attachLoop: s.afRuntime?.attachLoop,
+      }),
+    ...(liveInbox?.afInboxVersion ? { afInboxVersion: liveInbox.afInboxVersion } : {}),
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
       ? s.db.select().from(automations).all().map(rowToAutomation)
       : [],
@@ -312,17 +327,20 @@ function buildSnapshot(
 
 /** Running and waiting sessions and open inbox items, for the desktop tray and badge (§17). */
 function buildActivity(
-  s: AppServices,
-  projectionDb?: ProjectionDb | null,
-  inboxState?: AfInboxState,
+  ctx: ApiContext,
+  inboxProjectionDb: () => ProjectionDb | null | undefined,
 ): ActivitySummary {
+  const s = ctx.services;
   const active = s.db
     .select({ status: sessions.status })
     .from(sessions)
     .where(inArray(sessions.status, ["starting", "running", "waiting"]))
     .all() as Array<{ status: Session["status"] }>;
-  const mergedCounts = getMergedInboxCounts(s, () => projectionDb, {
-    state: inboxState,
+  if (ctx.afInboxCount) {
+    return { ...summarizeActivity(active, []), inbox: s.inbox.countOpen() + ctx.afInboxCount() };
+  }
+  const mergedCounts = getMergedInboxCounts(s, inboxProjectionDb, {
+    state: ctx.inboxState,
     attachLoop: s.afRuntime?.attachLoop,
   });
   const open = Array.from({ length: mergedCounts.open }, () => ({

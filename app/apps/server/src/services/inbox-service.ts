@@ -67,6 +67,15 @@ export class InboxService {
     return { open: open.length, byProject, byKind };
   }
 
+  countOpen(): number {
+    const row = this.db
+      .select({ n: count() })
+      .from(inboxItems)
+      .where(eq(inboxItems.status, "open"))
+      .get();
+    return row?.n ?? 0;
+  }
+
   get(id: string): InboxItem {
     const item = this.find(id);
     if (!item) throw notFound(`No inbox item ${id}`, "inbox_not_found");

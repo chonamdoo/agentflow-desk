@@ -14,6 +14,15 @@ export {
   setDefaultAfHome,
 } from "./af/invoke";
 export {
+  AfPrObserver,
+  type AfPrObserverDeps,
+  type AfPrObserverOptions,
+  getPrUnreachableInboxItems,
+  type PrObserverTickResult,
+  type PrPollState,
+  resolvePrApiUrl,
+} from "./af/pr-observer";
+export {
   type AfBoardAllSnapshot,
   type AfBoardProjectEntry,
   ProjectionDb,

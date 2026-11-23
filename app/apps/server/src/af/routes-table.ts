@@ -14,6 +14,7 @@ import {
   CardScopedSchema,
   type HoldMode,
   HoldSchema,
+  MergeSchema,
   ProjectAddSchema,
   ProjectRemoveSchema,
   ProjectScopedSchema,
@@ -46,6 +47,14 @@ export type AfInvokeFn = (call: AfCall) => Promise<AfResult>;
 export type AfInvokerLike =
   | AfInvokeFn
   | { readonly af: AfInvokeFn; readonly resolveStateRoot?: () => Promise<string> };
+
+export function toAfInvokeFn(invoker: AfInvokerLike): AfInvokeFn {
+  return typeof invoker === "function" ? invoker : (call) => invoker.af(call);
+}
+
+export function invokeAf(invoker: AfInvokerLike, call: AfCall): Promise<AfResult> {
+  return typeof invoker === "function" ? invoker(call) : invoker.af(call);
+}
 
 export interface ProjectedProject {
   id: string;
@@ -402,6 +411,17 @@ const ROUTE_DEFINITIONS = {
     responseMode: "exit",
     buildCall: (input, ctx) => ({
       argv: ["install", "--project", input.project],
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  }),
+  merge: defineRoute({
+    schema: MergeSchema,
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv: ["merge", "--run", input.run, "--expect", input.expect],
       cwd: ctx.cwd,
       kind: "write",
       timeoutMs: AF_WRITE_TIMEOUT_MS,

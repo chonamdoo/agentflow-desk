@@ -16,6 +16,7 @@ import {
   type AfStartTarget,
   extractRunActions,
   type ProjectionReader,
+  toAfInvokeFn,
 } from "../af/routes-table";
 import { badRequest, notFound, ServiceError } from "../services/errors";
 import { errorResponse } from "./validate";
@@ -25,7 +26,8 @@ export type AfLogger = ((message: string) => void) | { readonly error: (message:
 export interface AfRouteDeps {
   af: AfInvokerLike;
   projection: ProjectionReader;
-  hostId: string | (() => string | Promise<string>);
+  hostId?: string | (() => string | Promise<string>);
+  enabledOps?: ReadonlySet<AfOp>;
   homeDir: string;
   resolveProjectPath?: (projectId: string) => string | undefined | Promise<string | undefined>;
   testMode?: boolean;
@@ -282,17 +284,14 @@ const RESPONSE_EXECUTORS: Readonly<
 });
 
 export function afRoutes(deps: AfRouteDeps) {
-  const invokeFn: AfInvokeFn =
-    typeof deps.af === "function"
-      ? deps.af
-      : (call) => (deps.af as { readonly af: AfInvokeFn }).af(call);
+  const invokeFn = toAfInvokeFn(deps.af);
   const logFn = deps.log ? (message: string) => writeLog(deps.log, message) : undefined;
 
   return new Hono()
     .onError((error, c) => errorResponse(error, c, logFn))
     .post("/af/:op", async (c) => {
       const op = c.req.param("op");
-      if (!Object.hasOwn(AF_ROUTES, op)) {
+      if (!Object.hasOwn(AF_ROUTES, op) || (deps.enabledOps && !deps.enabledOps.has(op as AfOp))) {
         throw notFound(`Unknown af operation: ${op}`, "unknown_af_op");
       }
       const entry = AF_ROUTES[op as AfOp];
@@ -309,7 +308,8 @@ export function afRoutes(deps: AfRouteDeps) {
       let expectedStartTarget: AfStartTarget | undefined;
       const ctx: AfBuildContext = {
         cwd,
-        getHostId: async () => (typeof deps.hostId === "function" ? deps.hostId() : deps.hostId),
+        getHostId: async () =>
+          typeof deps.hostId === "function" ? deps.hostId() : (deps.hostId ?? ""),
         resolveStartTarget: (candidate, card) => {
           let resolved: string;
           if (deps.testMode === true && candidate !== undefined) {

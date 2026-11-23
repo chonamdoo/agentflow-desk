@@ -38,6 +38,12 @@ export const SNAPSHOT_ARCHIVED_SESSIONS_DAYS = 7;
 /** ...and at most this many of them, the most recently archived. */
 export const SNAPSHOT_ARCHIVED_SESSIONS_MAX = 100;
 
+/** Server-scoped monotonic version tracking HTTP and WS `af:` inbox visibility ordering. */
+const AfInboxVersion = z.object({
+  serverId: z.string().min(1),
+  revision: z.int().positive(),
+});
+
 export const AfHoldMode = z.enum(["pause", "cancel"]);
 export type AfHoldMode = z.infer<typeof AfHoldMode>;
 
@@ -189,6 +195,8 @@ export const Snapshot = z.object({
    */
   archivedSessionCounts: z.record(Id, z.int().nonnegative()).default({}),
   inbox: z.array(InboxItem),
+  /** Monotonic version identifying when this snapshot's `af:` inbox slice was computed. */
+  afInboxVersion: AfInboxVersion.optional(),
   automations: z.array(Automation),
   /** Upcoming scheduled runs across projects (§8.4 Now / Next). */
   scheduled: z.array(ScheduledRun).default([]),
@@ -278,6 +286,13 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
   }),
   /** Update check or self-update progress changed (ephemeral; not in the event log, §16). */
   z.object({ type: z.literal("update"), update: UpdateStatus }),
+  /** Up to 1,000 open DB inbox items merged with live computed `af:` items (`[]` when empty). */
+  z.object({
+    type: z.literal("inbox"),
+    items: z.array(InboxItem),
+    /** Monotonic version identifying when this broadcast's `af:` inbox slice was computed. */
+    afInboxVersion: AfInboxVersion.optional(),
+  }),
   z.object({ type: z.literal("pong"), id: z.string() }),
   z.object({ type: z.literal("error"), error: ErrorInfo }),
 ]);

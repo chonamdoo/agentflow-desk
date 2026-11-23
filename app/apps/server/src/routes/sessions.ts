@@ -47,12 +47,7 @@ export function sessionRoutes(
 ) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const projectView = () =>
-    afProjectView(
-      s.projects.list({ includeArchived: true }),
-      typeof s.projectionDb === "function" ? s.projectionDb() : s.projectionDb,
-      s.db,
-      s.store,
-    );
+    afProjectView(s.projects.list({ includeArchived: true }), s.projectionDb, s.db, s.store);
   return (
     new Hono()
       .get("/", queryOf(ListSessionsQuery), (c) => {

@@ -41,7 +41,7 @@ export class GithubAuth {
   }
 
   /** Forget the cached token (after a 401); `rejected` is the token that failed. */
-  invalidate(rejected?: GithubToken): void {
+  invalidate(rejected?: Pick<GithubToken, "value">): void {
     if (!rejected || this.cached?.value === rejected.value) this.cached = null;
     this.missAt = 0;
   }

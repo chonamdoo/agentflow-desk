@@ -152,7 +152,7 @@ describe("GitHub notices for the PM (§8.2)", () => {
   it("notifies on pr.opened and pr.merged with linked issues", async () => {
     env.gh.addIssue({ title: "Bug" });
     await env.service.syncNow(P);
-    env.gh.addPr("feature/fix", { body: "Fixes #1" });
+    env.gh.addPr("feature/fix", { body: "Fixes #1" }, { headSha: "a".repeat(40) });
     let mark = env.events.length;
     await env.service.syncNow(P);
     const opened = deriveGithubNotices(env.events.slice(mark), session);
@@ -175,7 +175,7 @@ describe("pr_review inbox items", () => {
     const owner = env.addSession({ branch: "codeden/ready" });
     env.service.start({ sync: false });
     await env.service.syncNow(P);
-    env.gh.addPr("codeden/ready", {}, { draft: true });
+    env.gh.addPr("codeden/ready", {}, { draft: true, headSha: "a".repeat(40) });
     await env.service.syncNow(P);
     await waitTick();
     const inbox = new InboxService(env.db.db, env.store, () => async () => {});

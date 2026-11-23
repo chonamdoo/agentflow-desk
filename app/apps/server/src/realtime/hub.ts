@@ -36,14 +36,19 @@ interface Client {
   pending: RawEventEnvelope[];
   watches: Map<string, Watch>;
   timer: NodeJS.Timeout | undefined;
+  inboxPending: boolean;
   lastProjectionEpoch?: number;
 }
+
+export type InboxSnapshot = Omit<Extract<UiServerMessage, { type: "inbox" }>, "type">;
 
 export interface WsHubOptions {
   /** Live updates are batched for this long (default 40ms). */
   flushMs?: number;
   /** The update status sent to each client on connect (§16). */
   updateStatus?: () => UpdateStatus;
+  inboxSnapshot?: () => InboxSnapshot;
+  onInboxSnapshotError?: (error: unknown) => void;
   /**
    * Maps image paths in user messages back to their artifacts (`clientItemRecord`). Without
    * it, such paths are cut down to their file name.
@@ -91,6 +96,7 @@ export class WsHub {
           pending: [],
           watches: new Map(),
           timer: undefined,
+          inboxPending: false,
         };
         this.clients.add(client);
         send(ws, {
@@ -102,6 +108,7 @@ export class WsHub {
         send(ws, { type: "runner", ...this.runnerStatus() });
         const update = this.opts.updateStatus?.();
         if (update) send(ws, { type: "update", update });
+        this.sendInbox(client);
       },
       onMessage: (event, ws) => {
         if (!client) return;
@@ -146,6 +153,15 @@ export class WsHub {
   /** Push an update check or self-update change to every client (§16). */
   broadcastUpdate(update: UpdateStatus): void {
     for (const client of this.clients) send(client.ws, { type: "update", update });
+  }
+
+  broadcastInbox(snapshot: () => InboxSnapshot, pendingOnly = false): void {
+    let inbox = pendingOnly ? undefined : snapshot();
+    for (const client of this.clients) {
+      if (pendingOnly && !client.inboxPending) continue;
+      inbox ??= snapshot();
+      this.deliverInbox(client, inbox);
+    }
   }
 
   broadcastResync(
@@ -202,10 +218,26 @@ export class WsHub {
       if (batch.length < BATCH) break;
     }
     client.lastSent = Math.max(cursor, head);
+    this.sendInbox(client);
     if (this.projectionEpoch > (client.lastProjectionEpoch ?? 0)) {
       client.lastProjectionEpoch = this.projectionEpoch;
       send(client.ws, { type: "resync", reason: "projection_updated", seq: head });
     }
+  }
+
+  private sendInbox(client: Client): void {
+    try {
+      const inbox = this.opts.inboxSnapshot?.();
+      if (inbox) this.deliverInbox(client, inbox);
+    } catch (error) {
+      client.inboxPending = true;
+      this.opts.onInboxSnapshotError?.(error);
+    }
+  }
+
+  private deliverInbox(client: Client, inbox: InboxSnapshot): void {
+    send(client.ws, { type: "inbox", ...inbox });
+    client.inboxPending = false;
   }
 
   private watch(client: Client, sessionId: string, fromSeq: number, threadIds?: string[]): void {

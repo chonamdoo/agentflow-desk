@@ -4,17 +4,16 @@ import {
   type RunnerConnectionStatus,
   Session,
   type Snapshot,
-  type UiServerMessage,
 } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { useConnectionStore } from "@/stores/connection";
+import { liveClient } from "./support/realtime";
 
 let stop: (() => void) | undefined;
 afterEach(() => stop?.());
@@ -62,22 +61,6 @@ it.each([false, true])("unarchives once across a rekey (recent session=%s)", asy
   expect(rekeyed.archivedSessionCounts).toEqual({ [toId]: 2 });
   expect(rekeyed.sessions).toMatchObject([{ id: session.id, projectId: toId, archivedAt: null }]);
 });
-
-/** A client with a real snapshot whose live messages the test sends. */
-async function liveClient() {
-  const snapshot = await createMockClient().getSnapshot();
-  let push: (msg: UiServerMessage) => void = () => {};
-  const client = {
-    getSnapshot: async () => snapshot,
-    subscribe: (_fromSeq: number, onMessage: (msg: UiServerMessage) => void) => {
-      push = onMessage;
-      return () => {};
-    },
-    onConnectionChange: () => () => {},
-  } as unknown as CodeDenClient;
-  return { snapshot, client, push: (msg: UiServerMessage) => push(msg) };
-}
-
 describe("realtime runner status", () => {
   it("applies a live runner update to the snapshot the pickers read", async () => {
     const { snapshot, client, push } = await liveClient();

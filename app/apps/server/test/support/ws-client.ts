@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import type { UiClientMessage, UiServerMessage } from "@codeden/contracts";
 import WebSocket from "ws";
 
@@ -17,11 +18,12 @@ export class TestWsClient {
     const ws = new WebSocket(`${url.replace("http", "ws")}/ws`, {
       headers: { authorization: `Bearer ${token}` },
     });
+    const client = new TestWsClient(ws);
     await new Promise<void>((resolve, reject) => {
       ws.once("open", () => resolve());
       ws.once("error", reject);
     });
-    return new TestWsClient(ws);
+    return client;
   }
 
   send(msg: UiClientMessage | Record<string, unknown>): void {
@@ -58,5 +60,12 @@ export class TestWsClient {
 
   close(): void {
     this.ws.close();
+  }
+
+  async disconnect(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) return;
+    const closed = once(this.ws, "close");
+    this.close();
+    await closed;
   }
 }

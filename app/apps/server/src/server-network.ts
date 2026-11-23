@@ -1,0 +1,115 @@
+import type { Server } from "node:http";
+import { HOME_RUNNER_ID } from "@codeden/contracts";
+import { createAdaptorServer } from "@hono/node-server";
+import { Hono } from "hono";
+import { WebSocketServer } from "ws";
+import { type AfdeskFlags, isAfdeskFeatureEnabled } from "./afdesk-flags";
+import { contentSecurityPolicy } from "./content-security";
+import type { EventStore } from "./events/store";
+import { NetworkAccess } from "./network/access";
+import { HttpListener } from "./network/listener";
+import { RemoteAccessStore } from "./network/store";
+import type { HomePaths } from "./paths";
+import { BROWSER_LOOPBACK_ONLY_PATHS } from "./realtime/browser-routes";
+import type { RunnerClient } from "./runner/client";
+import type { RunnerHub } from "./runner/hub";
+import { defaultRunnerLaunch } from "./runner/launcher";
+import { securityMiddleware } from "./security";
+import type { StartServerOptions } from "./server-types";
+import type { Exec } from "./services/exec";
+import { FILE_RESET_NOTICES, reportFileReset } from "./services/file-reset-notice";
+
+export function createServerHttpHost(opts: {
+  serverOpts: StartServerOptions;
+  flags: Readonly<AfdeskFlags>;
+  paths: HomePaths;
+  store: EventStore;
+  log: (message: string) => void;
+  getPort: () => number;
+  getBaseOrigins: () => Set<string>;
+}) {
+  const { serverOpts, flags, paths, store, log, getPort, getBaseOrigins } = opts;
+  const app = new Hono();
+  const wss = new WebSocketServer({ noServer: true });
+  const httpServer = createAdaptorServer({ fetch: app.fetch, websocket: { server: wss } });
+  const listener = new HttpListener(
+    httpServer as Server,
+    isAfdeskFeatureEnabled(flags, "remoteAccess"),
+  );
+  const network = new NetworkAccess({
+    store: new RemoteAccessStore(paths.remoteAccess, Date.now, (reset) =>
+      reportFileReset(reset, FILE_RESET_NOTICES.remoteAccess, { store, log }),
+    ),
+    listener,
+    interfaces: serverOpts.networkInterfaces,
+    securityLogFile: paths.remoteAccessLog,
+    enabled: isAfdeskFeatureEnabled(flags, "remoteAccess"),
+    log,
+  });
+  const sessionCookie = () => `codeden_session_${getPort()}`;
+  const tokenCookie = () => `codeden_token_${getPort()}`;
+  const allowedOrigins = () => {
+    const own = [...network.ownHosts()].map((h) => `http://${h}:${getPort()}`);
+    return own.length === 0 ? getBaseOrigins() : new Set([...getBaseOrigins(), ...own]);
+  };
+  app.use("*", contentSecurityPolicy());
+  app.use(
+    "*",
+    securityMiddleware({
+      token: serverOpts.token,
+      cookieName: tokenCookie,
+      allowedOrigins,
+      publicPaths: new Set(["/api/health", "/mcp"]),
+      loopbackOnlyPaths: new Set(["/mcp", ...BROWSER_LOOPBACK_ONLY_PATHS]),
+      remote: {
+        enabled: () => network.enabled,
+        ownHosts: () => network.ownHosts(),
+        port: getPort,
+        sessionCookieName: sessionCookie,
+        verifySession: (token) => network.store.verifySession(token),
+      },
+    }),
+  );
+  return { app, wss, httpServer, listener, network, sessionCookie, tokenCookie };
+}
+
+export async function startHomeRunner(opts: {
+  serverOpts: StartServerOptions;
+  builtin: boolean;
+  paths: HomePaths;
+  runners: RunnerHub;
+  log: (message: string) => void;
+}): Promise<RunnerClient | undefined> {
+  const { serverOpts, builtin, paths, runners, log } = opts;
+  if (serverOpts.runner === false) return undefined;
+  const args = [
+    ...(serverOpts.enableFakeProvider ? ["--fake"] : []),
+    ...(builtin ? [] : ["--no-builtin"]),
+    ...(serverOpts.openCodeExecutable ? ["--opencode", serverOpts.openCodeExecutable] : []),
+  ];
+  const launch = serverOpts.runner ?? defaultRunnerLaunch(args) ?? null;
+  const runner = runners.add({
+    id: HOME_RUNNER_ID,
+    backend: "local",
+    home: true,
+    dir: paths.home,
+    lockFile: paths.runnerLock,
+    launch,
+    startTimeouts: serverOpts.runnerStartTimeouts,
+  });
+  const started = runner.start();
+  if (serverOpts.waitForRunner) await started;
+  else started.catch((error: unknown) => log(`runner: ${String(error)}`));
+  return runner;
+}
+
+/** The user's git name and email on this machine, for commits made in sandboxes. */
+export async function gitIdentity(
+  exec: Exec,
+): Promise<{ name: string | null; email: string | null }> {
+  const read = async (key: string) => {
+    const result = await exec("git", ["config", "--get", key], { timeoutMs: 5_000 });
+    return result.code === 0 ? result.stdout.trim() || null : null;
+  };
+  return { name: await read("user.name"), email: await read("user.email") };
+}

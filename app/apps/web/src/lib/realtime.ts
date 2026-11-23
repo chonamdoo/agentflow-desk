@@ -9,10 +9,18 @@ import type { QueryClient } from "@tanstack/react-query";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import type { CodeDenClient } from "./api/client";
+import { ApiRequestError } from "./api/http";
 import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
 import { invalidateFactory } from "./factory";
-import { newerSnapshot, snapshotKey } from "./snapshot-query";
+import {
+  advanceSnapshotEpoch,
+  applyLiveInbox,
+  mergeGuardedSnapshot,
+  snapshotKey,
+  snapshotQueryOptions,
+  snapshotReadGuard,
+} from "./snapshot-inbox";
 import { applyDomainEvent } from "./snapshot-reducer";
 import { updatesKey } from "./updates";
 
@@ -61,6 +69,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const conn = useConnectionStore.getState;
   let unsubscribe: (() => void) | undefined;
   let stopped = false;
+  let snapshotRetry: ReturnType<typeof setTimeout> | undefined;
+  let startupRetryDelay = 1000;
+  let inFlight: ReturnType<typeof load> | undefined;
+  let restartInProgress = false;
+  let generation = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryDelay = 500;
+  let projectionPending = false;
+  let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let projectionRetryDelay = 500;
+
   conn().setSocket("connecting");
   const offState = client.onConnectionChange((state) => conn().setSocket(state));
 
@@ -83,15 +102,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     for (const l of listeners) l(env);
   };
 
-  let inFlight: ReturnType<typeof load> | undefined;
-  let restartInProgress = false;
-  let generation = 0;
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let retryDelay = 500;
-  let projectionPending = false;
-  let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  let projectionRetryDelay = 500;
-
   const resetProjectionRetry = () => {
     clearTimeout(projectionRetryTimer);
     projectionRetryTimer = undefined;
@@ -103,33 +113,50 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   const load = async () => {
     const requestedGeneration = generation;
+    const read = snapshotReadGuard(queryClient);
     const snap = await client.getSnapshot();
     if (stopped || requestedGeneration !== generation || restartInProgress) {
       return { snap, stale: false };
     }
     let stale = false;
     const cached = queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
-      const next = newerSnapshot(current, snap);
-      stale = next !== snap;
-      return next;
+      stale =
+        !!current &&
+        (current.seq > snap.seq ||
+          (current.seq === snap.seq && current.generatedAt > snap.generatedAt));
+      return mergeGuardedSnapshot(current, snap, queryClient, read);
     });
     return { snap: cached ?? snap, stale };
   };
 
+  const loadInitial = async () => {
+    const snap = await queryClient.fetchQuery({
+      ...snapshotQueryOptions(client, queryClient),
+      staleTime: 0,
+    });
+    return queryClient.getQueryData<Snapshot>(snapshotKey) ?? snap;
+  };
+
   const recoverRestart = async () => {
+    const read = snapshotReadGuard(queryClient);
     try {
       const snap = await client.getSnapshot();
       if (stopped) return;
-      await queryClient.cancelQueries({ queryKey: snapshotKey }, { revert: false, silent: true });
-      if (stopped) return;
-      queryClient.getQueryCache().find({ queryKey: snapshotKey, exact: true })?.reset();
-      queryClient.setQueryData(snapshotKey, snap);
+      const next = mergeGuardedSnapshot(
+        queryClient.getQueryData<Snapshot>(snapshotKey),
+        snap,
+        queryClient,
+        read,
+        true,
+      );
+      advanceSnapshotEpoch(queryClient);
+      queryClient.setQueryData(snapshotKey, next);
       restartInProgress = false;
       retryDelay = 500;
-      conn().setSeq(snap.seq);
-      conn().setRunner(snap.runner, snap.runners);
+      conn().setSeq(next.seq);
+      conn().setRunner(next.runner, next.runners);
       invalidateOtherQueries();
-      connect(snap.seq);
+      connect(next.seq);
     } catch {
       if (stopped) return;
       retryTimer = setTimeout(() => void recoverRestart(), retryDelay);
@@ -189,8 +216,21 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       });
   };
 
+  const retrySnapshot = (error: unknown, retry: () => void) => {
+    if (stopped) return;
+    if (error instanceof ApiRequestError && error.status >= 400 && error.status < 500) {
+      conn().setSocket("closed");
+      return;
+    }
+    snapshotRetry = setTimeout(() => {
+      snapshotRetry = undefined;
+      retry();
+    }, startupRetryDelay);
+    startupRetryDelay = Math.min(startupRetryDelay * 2, 10_000);
+  };
+
   const connect = (fromSeq: number) => {
-    unsubscribe?.();
+    const previousSubscription = unsubscribe;
     unsubscribe = client.subscribe(fromSeq, (msg) => {
       switch (msg.type) {
         case "runner":
@@ -202,6 +242,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           break;
         case "update":
           queryClient.setQueryData(updatesKey, msg.update);
+          break;
+        case "inbox":
+          applyLiveInbox(queryClient, msg);
           break;
         case "events":
           if (!restartInProgress) for (const e of msg.events) apply(e);
@@ -215,10 +258,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
               inFlight = undefined;
               projectionPending = false;
               resetProjectionRetry();
-              void queryClient.cancelQueries(
-                { queryKey: snapshotKey },
-                { revert: false, silent: true },
-              );
               void recoverRestart();
             }
           } else {
@@ -229,20 +268,27 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           break;
       }
     });
+    previousSubscription?.();
   };
 
-  load()
-    .then(({ snap }) => {
+  const start = async () => {
+    try {
+      const snap = await loadInitial();
       if (stopped) return;
+      startupRetryDelay = 1000;
       conn().setAuth("ok");
       conn().setSeq(snap.seq);
       conn().setRunner(snap.runner, snap.runners);
       connect(snap.seq);
-    })
-    .catch(() => conn().setSocket("closed"));
+    } catch (error) {
+      retrySnapshot(error, () => void start());
+    }
+  };
+  void start();
 
   return () => {
     stopped = true;
+    clearTimeout(snapshotRetry);
     clearTimeout(retryTimer);
     resetProjectionRetry();
     offState();

@@ -1,36 +1,30 @@
 import { rmSync } from "node:fs";
-import { CODEDEN_VERSION, HOME_RUNNER_ID, type ServerLock } from "@codeden/contracts";
+import { CODEDEN_VERSION, type ServerLock } from "@codeden/contracts";
 import { ImageEngineRegistry } from "@codeden/providers";
-import { createAdaptorServer, upgradeWebSocket } from "@hono/node-server";
-import { Hono } from "hono";
-import { WebSocketServer } from "ws";
+import { upgradeWebSocket } from "@hono/node-server";
 import { presentAfDomainEvents } from "./af/realtime";
+import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
 import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
-import { contentSecurityPolicy } from "./content-security";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
 import { SandboxService } from "./execution/sandboxes";
 import { writeJsonFile } from "./json-file";
 import { createMcpHandler } from "./mcp/endpoint";
-import { NetworkAccess } from "./network/access";
-import { HttpListener } from "./network/listener";
-import { RemoteAccessStore } from "./network/store";
 import { ensureHome } from "./paths";
-import { BROWSER_LOOPBACK_ONLY_PATHS, mountBrowserSockets } from "./realtime/browser-routes";
+import { mountBrowserSockets } from "./realtime/browser-routes";
 import { WsHub } from "./realtime/hub";
 import { mountTerminalSocket } from "./realtime/terminal-routes";
 import { TerminalBridge } from "./realtime/terminals";
 import { createApi } from "./routes/api";
 import { findWebDir, mountWeb } from "./routes/static";
-import type { RunnerClient } from "./runner/client";
 import { RunnerHub } from "./runner/hub";
-import { defaultRunnerLaunch } from "./runner/launcher";
-import { loopbackOrigins, securityMiddleware } from "./security";
+import { loopbackOrigins } from "./security";
+import { createServerHttpHost, gitIdentity, startHomeRunner } from "./server-network";
 import type { RunningServer, StartServerOptions } from "./server-types";
 import { createServices } from "./services/container";
-import { type Exec, runTool } from "./services/exec";
+import { runTool } from "./services/exec";
 import { FILE_RESET_NOTICES, reportFileReset } from "./services/file-reset-notice";
 import { afProjectView } from "./services/projects/af-projects";
 import { runnerHasLiveAfWorker } from "./services/runner-port";
@@ -56,7 +50,6 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   if (settings.reset) reportFileReset(settings.reset, FILE_RESET_NOTICES.settings, { store, log });
   const startedAt = Date.now();
   let port = opts.port;
-  let runner: RunnerClient | undefined;
   let closing: Promise<void> | undefined;
 
   // Runners call back into the terminal and browser bridges and session recovery, which exist
@@ -83,9 +76,15 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     log,
   });
   const runnerStatus = () => runners.status();
+  let afInbox!: ReturnType<typeof createAfInboxBridge>;
   const hub = new WsHub(store, database.db, runnerStatus, {
     flushMs: opts.realtimeFlushMs,
     updateStatus: () => services.updates.snapshot(),
+    inboxSnapshot: () => afInbox.snapshot(),
+    onInboxSnapshotError: (error) => {
+      services.prObserver.queueInboxChange(afInbox.publish);
+      log(`WS inbox snapshot failed: ${String(error)}`);
+    },
     artifacts: { artifactForPath: (path) => services.artifacts.artifactForPath(path) },
     presentDomainEvents: (events) =>
       presentAfDomainEvents(
@@ -125,6 +124,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         store,
       ),
     onProjectionUpdated: () => hub.broadcastResync("projection_updated"),
+    onInboxReady: () => {
+      try {
+        afInbox?.publish();
+      } catch (error) {
+        services.prObserver.queueInboxChange(() => afInbox?.publish());
+        log(`Initial AF inbox publication failed: ${String(error)}`);
+      }
+    },
     workerIsActive: (session) => runnerHasLiveAfWorker(runners.forSession(session.id), session.id),
     getAttachLoop: () => services.afRuntime?.attachLoop,
   });
@@ -162,6 +169,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     afLegacyGuard: afGuard,
     projectionDb: projectionDb ?? undefined,
     afInvoker,
+    prObserver: opts.prObserver,
+    refreshBoard: projector ? (signal) => projector.refresh(undefined, signal) : undefined,
     afRuntime:
       opts.runner !== false && projectionDb
         ? {
@@ -183,6 +192,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // A folder may have gained a git checkout or a GitHub remote while CodeDen was away.
   services.redetector.start();
   services.usage.start();
+  afInbox = createAfInboxBridge({
+    services,
+    broadcastInbox: (snapshot, unchanged) => hub.broadcastInbox(snapshot, unchanged),
+    observePr: Boolean(services.afRuntime || opts.prObserver || opts.afInvoker || opts.invoker),
+    log,
+    inboxState: af.inboxState,
+    isInboxReady: af.isInboxReady,
+  });
   if (isAfdeskFeatureEnabled(flags, "automations")) services.automations.start();
   if (isAfdeskFeatureEnabled(flags, "factory")) services.factory.start();
   services.worktreeCleanup.start();
@@ -198,55 +215,22 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   if (isAfdeskFeatureEnabled(flags, "selfUpdate")) services.updates.start();
 
   let baseOrigins = new Set<string>();
-  const app = new Hono();
-  const wss = new WebSocketServer({ noServer: true });
-  // The HTTP server never listens itself: `HttpListener` hands it connections, so network
-  // access can move between 127.0.0.1 and 0.0.0.0 without touching open connections.
-  const httpServer = createAdaptorServer({ fetch: app.fetch, websocket: { server: wss } });
-  const listener = new HttpListener(
-    httpServer as import("node:http").Server,
-    isAfdeskFeatureEnabled(flags, "remoteAccess"),
-  );
-  const network = new NetworkAccess({
-    store: new RemoteAccessStore(paths.remoteAccess, Date.now, (reset) =>
-      reportFileReset(reset, FILE_RESET_NOTICES.remoteAccess, { store, log }),
-    ),
-    listener,
-    interfaces: opts.networkInterfaces,
-    securityLogFile: paths.remoteAccessLog,
-    enabled: isAfdeskFeatureEnabled(flags, "remoteAccess"),
-    log,
-  });
-  const sessionCookie = () => `codeden_session_${port}`;
-  const tokenCookie = () => `codeden_token_${port}`;
-  const allowedOrigins = () => {
-    const own = [...network.ownHosts()].map((h) => `http://${h}:${port}`);
-    return own.length === 0 ? baseOrigins : new Set([...baseOrigins, ...own]);
-  };
-  // First, so the "locked" and "forbidden" answers carry the policy too.
-  app.use("*", contentSecurityPolicy());
-  app.use(
-    "*",
-    securityMiddleware({
-      token: opts.token,
-      cookieName: tokenCookie,
-      allowedOrigins,
-      // `/mcp` authenticates agents with per-session tokens instead of the install token.
-      publicPaths: new Set(["/api/health", "/mcp"]),
-      // Agents and the desktop app only: never reachable from another device.
-      loopbackOnlyPaths: new Set(["/mcp", ...BROWSER_LOOPBACK_ONLY_PATHS]),
-      remote: {
-        enabled: () => network.enabled,
-        ownHosts: () => network.ownHosts(),
-        port: () => port,
-        sessionCookieName: sessionCookie,
-        verifySession: (token) => network.store.verifySession(token),
-      },
-    }),
-  );
+  const { app, wss, httpServer, listener, network, sessionCookie, tokenCookie } =
+    createServerHttpHost({
+      serverOpts: opts,
+      flags,
+      paths,
+      store,
+      log,
+      getPort: () => port,
+      getBaseOrigins: () => baseOrigins,
+    });
   const api = createApi({
     services,
     runnerStatus,
+    inboxSnapshot: afInbox.httpSnapshot,
+    afInboxCount: afInbox.httpCount,
+    isInboxReady: af.isInboxReady,
     startedAt,
     network: { network, sessionCookie, tokenCookie, token: opts.token },
     log,
@@ -327,26 +311,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       .catch((error: unknown) => log(`setup: ${String(error)}`));
   }
 
-  if (opts.runner !== false) {
-    const args = [
-      ...(opts.enableFakeProvider ? ["--fake"] : []),
-      ...(builtin ? [] : ["--no-builtin"]),
-      ...(opts.openCodeExecutable ? ["--opencode", opts.openCodeExecutable] : []),
-    ];
-    const launch = opts.runner ?? defaultRunnerLaunch(args) ?? null;
-    runner = runners.add({
-      id: HOME_RUNNER_ID,
-      backend: "local",
-      home: true,
-      dir: paths.home,
-      lockFile: paths.runnerLock,
-      launch,
-      startTimeouts: opts.runnerStartTimeouts,
-    });
-    const started = runner.start();
-    if (opts.waitForRunner) await started;
-    else started.catch((error: unknown) => log(`runner: ${String(error)}`));
-  }
+  const runner = await startHomeRunner({ serverOpts: opts, builtin, paths, runners, log });
 
   void services.afRuntime?.start(afStarted);
 
@@ -372,6 +337,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       services.autoRetry.stop();
       services.checksLoop.stop();
       services.inboxSettler.stop();
+      afInbox.stop();
+      const prObserverStopped = services.prObserver.stop();
       services.updates.stop();
       await searchBackfill.stop();
       await services.localStt.stop();
@@ -384,6 +351,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       wss.close();
       await listener.close();
       if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
+      await prObserverStopped;
+      if (!opts.projectionDb && services.projectionDb !== projectionDb) {
+        services.projectionDb.close();
+      }
       af.close();
       database.close();
       rmSync(paths.serverLock, { force: true });
@@ -416,12 +387,3 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
 
 /** Type of the HTTP API for the Hono RPC client (`hc<AppType>(baseUrl + "/api")`). */
 export type AppType = ReturnType<typeof createApi>;
-
-/** The user's git name and email on this machine, for commits made in sandboxes. */
-async function gitIdentity(exec: Exec): Promise<{ name: string | null; email: string | null }> {
-  const read = async (key: string) => {
-    const result = await exec("git", ["config", "--get", key], { timeoutMs: 5_000 });
-    return result.code === 0 ? result.stdout.trim() || null : null;
-  };
-  return { name: await read("user.name"), email: await read("user.email") };
-}

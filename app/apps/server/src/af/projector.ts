@@ -254,7 +254,7 @@ export class Projector {
     }
   }
 
-  refresh(expectedEpoch?: number): Promise<void> {
+  refresh(expectedEpoch?: number, signal?: AbortSignal): Promise<void> {
     const epoch = expectedEpoch ?? this.lifecycleEpoch;
     if (this.stopped || this.lifecycleEpoch !== epoch) {
       return Promise.resolve();
@@ -268,7 +268,7 @@ export class Projector {
 
     const token = Symbol("refresh");
     this.refreshToken = token;
-    const loopPromise = this.executeRefreshLoop(epoch, token);
+    const loopPromise = this.executeRefreshLoop(epoch, token, signal);
     if (this.refreshToken === token) {
       this.inFlightRefresh = loopPromise;
     }
@@ -357,13 +357,17 @@ export class Projector {
     }
   }
 
-  private async executeRefreshLoop(epoch: number, token: symbol): Promise<void> {
+  private async executeRefreshLoop(
+    epoch: number,
+    token: symbol,
+    signal?: AbortSignal,
+  ): Promise<void> {
     try {
       while (!this.stopped && this.lifecycleEpoch === epoch) {
         this.pendingRefresh = false;
         const waitersForThisPass = this.nextRefreshWaiters.splice(0);
         try {
-          await this.executeSingleBoardRefresh(epoch);
+          await this.executeSingleBoardRefresh(epoch, signal);
         } finally {
           for (const resolve of waitersForThisPass) {
             resolve();
@@ -385,8 +389,8 @@ export class Projector {
     }
   }
 
-  private async executeSingleBoardRefresh(epoch: number): Promise<void> {
-    if (this.stopped || this.lifecycleEpoch !== epoch) return;
+  private async executeSingleBoardRefresh(epoch: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || this.stopped || this.lifecycleEpoch !== epoch) return;
     this.refreshCount += 1;
     try {
       const result = await this.invoke({
@@ -394,8 +398,9 @@ export class Projector {
         cwd: this.cwd,
         kind: "read",
         human: false,
+        ...(signal ? { signal } : {}),
       });
-      if (this.stopped || this.lifecycleEpoch !== epoch) return;
+      if (signal?.aborted || this.stopped || this.lifecycleEpoch !== epoch) return;
       if (result.timedOut || result.code !== 0) {
         this.boardStatus = "unavailable";
         this.safeReportError(
@@ -421,7 +426,7 @@ export class Projector {
         this.safeReportError(applyErr);
       }
     } catch (err) {
-      if (!this.stopped && this.lifecycleEpoch === epoch) {
+      if (!signal?.aborted && !this.stopped && this.lifecycleEpoch === epoch) {
         this.boardStatus = "unavailable";
         this.safeReportError(err);
       }

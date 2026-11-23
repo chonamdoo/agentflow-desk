@@ -12,18 +12,23 @@ import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient } from "./api";
 import { sessionLoader } from "./session-batch";
-import { snapshotQuery } from "./snapshot-query";
+import { snapshotQueryOptions } from "./snapshot-inbox";
 import {
   hasEarlierTurns,
   type TranscriptState,
   transcriptFromSnapshot,
 } from "./transcript/reducer";
 
-export { snapshotKey } from "./snapshot-query";
+export { snapshotKey } from "./snapshot-inbox";
 
 /** The app snapshot (projects, sessions, inbox, automations, settings), kept live by realtime. */
 export function useSnapshot() {
-  return useQuery(snapshotQuery(useClient()));
+  const client = useClient();
+  const queryClient = useQueryClient();
+  return useQuery({
+    ...snapshotQueryOptions(client, queryClient),
+    staleTime: Infinity,
+  });
 }
 
 /**

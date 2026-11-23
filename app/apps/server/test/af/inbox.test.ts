@@ -737,6 +737,8 @@ describe("C12 computed af INBOX module", () => {
       c.key === "card:10" ? { ...c, card_state: "BLOCKED" } : c,
     );
     const mockDb = {
+      canReadProjectSnapshot: (project: string) => projDb.canReadProjectSnapshot(project),
+      hasAuthoritativeProject: (project: string) => projDb.hasAuthoritativeProject(project),
       getCards: () => mutatedCards,
       getRun: (p: string, r: string) => {
         const actual = projDb.getRun(p, r);
@@ -780,6 +782,13 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
       hostId: "test-host",
       afInvoker: {
         af: async (call) => {
+          if (call.argv.includes("--watch")) return new Promise(() => {});
+          if (call.argv[0] === "host" && call.argv[1] === "id") {
+            return { code: 0, stdout: "host-1\n", stderr: "", timedOut: false };
+          }
+          if (call.argv[0] === "doctor") {
+            return { code: 0, stdout: '{"doctor":{"scope":{}}}', stderr: "", timedOut: false };
+          }
           if (!call.argv.includes("--board")) return new Promise(() => {});
           return { code: 0, stdout: JSON.stringify(testSnapshot), stderr: "", timedOut: false };
         },
@@ -815,7 +824,7 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
   };
 
   it("HTTP integration: /api/inbox routes without explicit state map track PATH_INBOX_STATES across requests", async () => {
-    let mockTimeMs = 1_000;
+    let mockTimeMs = Date.now();
     const testApp = new Hono().route(
       "/api/inbox",
       inboxRoutes(server.services, {
@@ -831,7 +840,7 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
     const cleanupFailed0 = items0.filter((i) => i.kind === "cleanup_failed");
     expect(cleanupFailed0.length).toBe(0);
 
-    mockTimeMs = 32_000;
+    mockTimeMs += 31_000;
     const res31 = await testApp.request("/api/inbox");
     expect(res31.status).toBe(200);
     const items31 = (await res31.json()) as InboxItem[];

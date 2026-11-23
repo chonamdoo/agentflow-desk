@@ -5,6 +5,7 @@ import { DismissView, UNDO_MS } from "@/components/inbox/bulk-dismiss";
 import { createMockClient } from "@/lib/api/mock";
 import { startRealtime } from "@/lib/realtime";
 import { InboxPage } from "@/routes/inbox";
+import { approvalItem } from "./support/realtime";
 import { renderWithClient } from "./utils";
 
 /**
@@ -115,6 +116,45 @@ describe("dismiss the inbox view (#407)", () => {
       stop();
     }
   });
+
+  it.each([false, true])(
+    "keeps a projected PR when ordinary notices are present: %s",
+    async (mixed) => {
+      const client = createMockClient();
+      const snapshot = await client.getSnapshot();
+      const notice = snapshot.inbox.find((item) => item.id === "ib-pr");
+      if (!notice) throw new Error("Expected a dismissable PR notice");
+      const ready: InboxItem = {
+        ...approvalItem(snapshot.generatedAt),
+        id: "af:p-storefront:c2:pr_review",
+        kind: "pr_review",
+        priority: "normal",
+        title: "Ready to merge: CLI changes",
+        body: "CLI changes",
+        resolution: { af: { op: "publish", project: "p-storefront", run: "run-2" } },
+      };
+      vi.spyOn(client, "getSnapshot").mockResolvedValue({
+        ...snapshot,
+        inbox: mixed ? [ready, notice] : [ready],
+      });
+      const dismiss = vi.spyOn(client, "dismissInbox");
+      renderWithClient(<InboxPage />, client, { withRouter: true });
+
+      await tab(/^Reviews/);
+      expect(await screen.findByRole("heading", { name: ready.title })).toBeTruthy();
+      if (!mixed) {
+        expect(dismissButton()).toBeNull();
+        return;
+      }
+      const button = screen.getByRole("button", { name: "Dismiss 1" });
+      fireEvent.click(button);
+      const dialog = await screen.findByRole("alertdialog");
+      const staying = within(dialog).getByTestId("dismiss-staying");
+      expect(within(staying).getByText(ready.title)).toBeTruthy();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Dismiss 1" }));
+      await waitFor(() => expect(dismiss).toHaveBeenCalledExactlyOnceWith([notice.id]));
+    },
+  );
 
   it("dismisses nothing when the confirmation is cancelled", async () => {
     const client = createMockClient();

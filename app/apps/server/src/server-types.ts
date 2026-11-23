@@ -1,5 +1,6 @@
 import type { ImageEngineRegistry } from "@codeden/providers";
 import type { AfLegacyRouteGuard } from "./af/legacy-guard";
+import type { AfPrObserver } from "./af/pr-observer";
 import type { AfBoardAllSnapshot, ProjectionDb } from "./af/projection-db";
 import type { Projector } from "./af/projector";
 import type { AfInvokerLike } from "./af/routes-table";
@@ -10,6 +11,7 @@ import type { ExecutionBackend } from "./execution/backend";
 import type { NetworkAccess } from "./network/access";
 import type { InterfaceMap } from "./network/addresses";
 import type { HomePaths } from "./paths";
+import type { createApi } from "./routes/api";
 import type { RunnerClient } from "./runner/client";
 import type { RunnerHub } from "./runner/hub";
 import type { RunnerLaunchConfig, RunnerStartTimeouts } from "./runner/launcher";
@@ -131,7 +133,9 @@ export interface StartServerOptions {
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
   afInvoker?: AfInvokerLike;
+  invoker?: AfInvokerLike;
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
+  prObserver?: AfPrObserver;
   hostId?: string | (() => string | Promise<string>);
   testMode?: boolean;
   log?: (message: string) => void;
@@ -164,3 +168,6 @@ export interface RunningServer {
   /** Stop listening and disconnect from the runner (which keeps running). */
   close(opts?: { stopRunner?: boolean }): Promise<void>;
 }
+
+/** Type of the HTTP API for the Hono RPC client (`hc<AppType>(baseUrl + "/api")`). */
+export type AppType = ReturnType<typeof createApi>;
