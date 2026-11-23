@@ -80,6 +80,49 @@ fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+fn checked_path(name: &str, choice: &Path, excluded: &Excluded) -> Result<PathBuf, String> {
+    let real = fs::canonicalize(choice)
+        .map_err(|e| format!("--toolchain {name}={}: {e}", choice.display()))?;
+    if let Some(root) = excluded.contains(&real) {
+        return Err(format!(
+            "--toolchain {name}={} is inside {} (target or managed root)",
+            choice.display(),
+            root.display()
+        ));
+    }
+    let why = if DIR_TOOLCHAIN.contains(&name) {
+        if !real.is_dir() {
+            Some("is not a directory")
+        } else if name == "java" && !executable(&real.join("bin/java")) {
+            Some("is not a JAVA_HOME (no executable bin/java)")
+        } else {
+            None
+        }
+    } else {
+        (!executable(&real)).then_some("is not executable")
+    };
+    match why {
+        Some(why) => Err(format!("--toolchain {name}={} {why}", choice.display())),
+        None => Ok(real),
+    }
+}
+
+pub(crate) fn install_choices(
+    explicit: &BTreeMap<String, PathBuf>,
+    inherited: &BTreeMap<String, PathBuf>,
+    excluded: &Excluded,
+) -> BTreeMap<String, PathBuf> {
+    let mut choices = explicit.clone();
+    for (name, path) in inherited {
+        if !choices.contains_key(name)
+            && let Ok(real) = checked_path(name, path, excluded)
+        {
+            choices.insert(name.clone(), real);
+        }
+    }
+    choices
+}
+
 /// First line of `<path> --version` (stdout, else stderr), bounded in time.
 fn probe_version(path: &Path) -> Option<String> {
     probe_version_command(&mut Command::new(path))

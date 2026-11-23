@@ -28,12 +28,19 @@ const ENTRY_KEYS: [&str; 5] = ["id", "ends_in", "use_when", "gate", "wrong_choic
 
 /// The routing table's bytes (`af composition list --routing`).
 pub(crate) fn table_bytes() -> Option<&'static [u8]> {
+    if crate::seams::disabled("embedded_routing_table") {
+        return None;
+    }
     af_install::asset_bytes(TABLE)
 }
 
 /// The ids (`<id>@<version>`) of the routing table, in table order.
 pub(crate) fn table_ids() -> Result<Vec<String>, String> {
     let bytes = table_bytes().ok_or_else(|| format!("{TABLE} is not embedded"))?;
+    table_ids_from_bytes(bytes)
+}
+
+pub(crate) fn table_ids_from_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
     let doc = yaml::load(bytes, &format!("kit:{TABLE}"), 0)
         .map_err(|e| e.to_string())?
         .to_json();

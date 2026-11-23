@@ -51,6 +51,9 @@ pub fn verify_binary(record: &KitRecord) -> Result<File, String> {
     if meta.uid() != rustix::process::geteuid().as_raw() {
         return Err(format!("{shown} is not owned by this user"));
     }
+    if meta.mode() & 0o100 == 0 {
+        return Err(format!("{} is not executable by its owner", path.display()));
+    }
     if meta.mode() & 0o022 != 0 {
         return Err(format!("{shown} is group- or world-writable"));
     }
