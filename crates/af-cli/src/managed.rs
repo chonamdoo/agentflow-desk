@@ -183,13 +183,8 @@ fn resolved(records: &[Record], task: &str, attempt: u64) -> bool {
         })
 }
 fn allocated(records: &[Record]) -> Option<(&str, &ManagedAllocated)> {
-    records.iter().rev().find_map(|r| {
-        let Payload::ManagedAllocated(a) = &r.payload else {
-            return None;
-        };
-        let task = r.task.as_deref()?;
-        af_core::next::is_unretired_managed_allocation(records, r).then_some((task, a))
-    })
+    let (record, allocation) = af_core::next::serial_managed_allocation(records)?;
+    Some((record.task.as_deref()?, allocation))
 }
 fn applied(records: &[Record]) -> bool {
     records
@@ -441,8 +436,9 @@ pub(crate) fn serial_resume_safe(records: &[Record]) -> bool {
         };
         !af_core::next::is_unretired_managed_allocation(records, r)
             || af_core::next::managed_stopped_during_pause(records, r)
-            || af_core::next::managed_generation_stop(records, r)
-                .is_some_and(|(_, _, stop)| stop.serial_result_collectible())
+            || (af_core::next::serial_managed_result(records, r).is_some()
+                && (applied(records)
+                    || check_current(records, task, a, ManagedAction::Collect).is_ok()))
             || (current.is_some_and(|attempt| attempt.task == task && attempt.attempt == a.attempt)
                 && !cancelled(records, task, a.attempt)
                 && allocation_never_admitted(records, task, a))
@@ -544,9 +540,11 @@ fn check_current(
     }
     if runsel::ended(records)
         || cancelled(records, task, a.attempt)
-        || records
-            .iter()
-            .any(|r| r.attempt == Some(a.attempt) && matches!(r.payload, Payload::TaskFailed(_)))
+        || records.iter().any(|r| {
+            r.task.as_deref() == Some(task)
+                && r.attempt == Some(a.attempt)
+                && matches!(r.payload, Payload::TaskFailed(_))
+        })
     {
         return Err(unknown());
     }
@@ -1254,7 +1252,8 @@ fn invalid_output(
 fn collect(cx: &Context) -> Outcome {
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     let records = cx.read()?;
-    let (task, a) = allocated(&records).ok_or_else(unknown)?;
+    let (allocation, a) = af_core::next::serial_managed_allocation(&records).ok_or_else(unknown)?;
+    let task = allocation.task.as_deref().ok_or_else(unknown)?;
     if applied(&records) {
         return Ok((
             line(&json!({"run": cx.run, "result": "already_applied"})),
@@ -1263,7 +1262,9 @@ fn collect(cx: &Context) -> Outcome {
     }
     if !parallel(&records)
         && let Some(cause) = records.iter().rev().find_map(|r| match &r.payload {
-            Payload::TaskFailed(f) if r.attempt == Some(a.attempt) => {
+            Payload::TaskFailed(f)
+                if r.task.as_deref() == Some(task) && r.attempt == Some(a.attempt) =>
+            {
                 serde_json::to_value(f.cause).ok()
             }
             _ => None,
@@ -1286,47 +1287,12 @@ fn collect(cx: &Context) -> Outcome {
             "managed result withheld by current run observations; use status/continue",
         ));
     }
-    let stopped = records
-        .iter()
-        .rev()
-        .find_map(|r| match &r.payload {
-            Payload::ManagedStopped(s)
-                if r.task.as_deref() == Some(task)
-                    && r.attempt == Some(a.attempt)
-                    && s.generation == a.generation
-                    && s.invocation == a.invocation
-                    && s.attempt == a.attempt =>
-            {
-                Some(s)
-            }
-            _ => None,
-        })
-        .ok_or_else(unknown)?;
-    if !stopped.serial_result_collectible() {
-        return Err(unknown());
-    }
-    let started = records
-        .iter()
-        .find_map(|r| match &r.payload {
-            Payload::ManagedStarted(s)
-                if r.task.as_deref() == Some(task)
-                    && s.generation == a.generation
-                    && s.invocation == a.invocation
-                    && s.attempt == a.attempt =>
-            {
-                Some(s)
-            }
-            _ => None,
-        })
-        .ok_or_else(unknown)?;
+    let started = af_core::next::serial_managed_result(&records, allocation).ok_or_else(unknown)?;
     // A changed boot gives no authority to read the generation: a clean exit 0
     // stop without a worker provider error is closed by the ledger alone
     // (`task.failed{unknown}`, nothing read); another PID namespace of the same
     // boot closes nothing.
     let host = host_change(started)?;
-    if records.iter().any(|r| matches!(&r.payload, Payload::ProviderError(p) if p.kind == af_core::taxonomy::ProviderKind::Worker) && r.attempt == Some(a.attempt)) {
-        return Err(unknown());
-    }
     if matches!(host, Host::NamespaceChanged) {
         return Err(namespace_changed());
     }
@@ -2955,20 +2921,26 @@ pub(crate) fn has_collectible(records: &[Record]) -> bool {
     if parallel(records) {
         return !collectible_branches(records).is_empty();
     }
-    let Some((_, a)) = allocated(records) else {
+    let Some((task, a)) = allocated(records) else {
         return false;
     };
     // An attempt a collector already closed (`task.failed`, also the
     // invalid_output close) is not collected again: `continue` reports the
     // run's Decision.
-    let closed = records
-        .iter()
-        .any(|r| r.attempt == Some(a.attempt) && matches!(r.payload, Payload::TaskFailed(_)));
+    let closed = records.iter().any(|r| {
+        r.task.as_deref() == Some(task)
+            && r.attempt == Some(a.attempt)
+            && matches!(r.payload, Payload::TaskFailed(_))
+    });
     !closed
         && !applied(records)
-        && records.iter().any(
-            |r| matches!(&r.payload, Payload::ManagedStopped(s) if s.serial_result_collectible()),
-        )
+        && records.iter().any(|r| {
+            r.task.as_deref() == Some(task)
+                && r.attempt == Some(a.attempt)
+                && matches!(&r.payload, Payload::ManagedStopped(s)
+                    if s.attempt == a.attempt && s.generation == a.generation
+                        && s.invocation == a.invocation && s.serial_result_collectible())
+        })
 }
 
 /// One branch's collection as a report row: `closed`/`closed_unknown` (a
@@ -3536,6 +3508,53 @@ mod tests {
         paused.push(pause);
         paused.push(stopped_record);
         assert!(super::serial_resume_safe(&paused));
+        let mut clean = paused.clone();
+        let mut entered = fact(
+            0,
+            "node.entered",
+            Payload::NodeEntered(
+                serde_json::from_value(serde_json::json!({
+                    "invocation": "i1", "path": "work", "kind": "agent_step",
+                    "scope": "task", "cause": "start", "inputs": {},
+                }))
+                .unwrap(),
+            ),
+        );
+        entered.task = None;
+        entered.attempt = None;
+        clean[4].payload = Payload::ManagedStopped(stopped(Some(0), None, false));
+        clean.swap(3, 4);
+        clean.insert(0, entered);
+        let worker_error = Payload::ProviderError(
+            serde_json::from_value(serde_json::json!({
+                "call_id": "fixture", "kind": "worker", "category": "overloaded",
+                "observed_from": "result", "observed_at": "2026-11-23T00:00:00Z",
+            }))
+            .unwrap(),
+        );
+        clean.insert(4, fact(0, "provider.error", worker_error));
+        for (index, record) in clean.iter_mut().enumerate() {
+            record.seq = index as u64 + 1;
+        }
+        assert!(!super::serial_resume_safe(&clean));
+        assert!(af_core::recovery::managed_unknown_unproven(&clean));
+        clean[4].attempt = Some(2);
+        assert!(super::serial_resume_safe(&clean));
+        assert!(!af_core::recovery::managed_unknown_unproven(&clean));
+        clean[4].attempt = Some(1);
+        clean[4].task = Some("other".into());
+        assert!(super::serial_resume_safe(&clean));
+        assert!(!af_core::recovery::managed_unknown_unproven(&clean));
+        clean[4].task = Some("t1".into());
+        let Payload::ProviderError(error) = &mut clean[4].payload else {
+            unreachable!();
+        };
+        error.kind = af_core::taxonomy::ProviderKind::Reviewer;
+        assert!(super::serial_resume_safe(&clean));
+        assert!(!af_core::recovery::managed_unknown_unproven(&clean));
+        clean[2].task = None;
+        assert!(!super::serial_resume_safe(&clean));
+        assert!(af_core::recovery::managed_unknown_unproven(&clean));
         stop.timed_out = true;
         paused[4].payload = Payload::ManagedStopped(stop.clone());
         assert!(super::serial_resume_safe(&paused));

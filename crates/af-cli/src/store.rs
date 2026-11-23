@@ -1142,6 +1142,7 @@ impl RunDir {
                 "injected dir fsync EIO",
             )));
         }
+        #[cfg(feature = "test-seams")]
         if target == LEDGER
             && std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename")
         {
@@ -1383,6 +1384,7 @@ impl RunDir {
 
     /// A fresh resolver confirms the visible ledger's durability under lock.
     pub fn confirm_durable(&self, _lock: &RunLock) -> io::Result<()> {
+        #[cfg(feature = "test-seams")]
         if std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename") {
             return Err(io::Error::other("command durability remains unknown"));
         }

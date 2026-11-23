@@ -43,8 +43,9 @@ use crate::graph::{self, BLOCKED, Class, Expanded, Kind};
 use crate::ledger::{Read, ReadError, Record, read};
 use crate::policy::{Limits, Policy};
 use crate::record::{
-    AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, Payload, ReviewVerdict, Seq,
-    SpecCheckResult, SpecItem, UnknownReason, VerifierKind, VerifyResult,
+    AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, ManagedAllocated, ManagedStarted,
+    ManagedStopped, Payload, ReviewVerdict, Seq, SpecCheckResult, SpecItem, UnknownReason,
+    VerifierKind, VerifyResult,
 };
 use crate::stacks::affected;
 use crate::taxonomy::{PlanRejectedReason, ProviderCategory, ProviderKind, WorkerExitCause};
@@ -2603,6 +2604,15 @@ pub fn is_unretired_managed_allocation(records: &[Record], record: &Record) -> b
     }))
 }
 
+pub fn serial_managed_allocation(records: &[Record]) -> Option<(&Record, &ManagedAllocated)> {
+    records.iter().rev().find_map(|r| {
+        let Payload::ManagedAllocated(a) = &r.payload else {
+            return None;
+        };
+        is_unretired_managed_allocation(records, r).then_some((r, a))
+    })
+}
+
 fn managed_pause_retired(
     records: &[Record],
     allocation: &Record,
@@ -2645,7 +2655,7 @@ pub fn managed_stopped_during_pause(records: &[Record], allocation: &Record) -> 
     else {
         return false;
     };
-    managed_generation_stop(records, allocation).is_some_and(|(started_at, stopped_at, stop)| {
+    managed_generation_stop(records, allocation).is_some_and(|(started_at, _, stopped_at, stop)| {
         started_at < pause.seq
             && pause.seq < stopped_at
             && stop.quiescent
@@ -2657,10 +2667,26 @@ pub fn managed_stopped_during_pause(records: &[Record], allocation: &Record) -> 
     })
 }
 
-pub fn managed_generation_stop<'a>(
+pub fn serial_managed_result<'a>(
     records: &'a [Record],
     allocation: &Record,
-) -> Option<(Seq, Seq, &'a crate::record::ManagedStopped)> {
+) -> Option<&'a ManagedStarted> {
+    let (_, started, _, stopped) = managed_generation_stop(records, allocation)?;
+    let invalidated = records.iter().any(|r| {
+        matches!(&r.payload, Payload::AttemptCancelled(c)
+            if Some(c.task.as_str()) == allocation.task.as_deref() && Some(c.attempt) == allocation.attempt)
+            || (r.task == allocation.task
+                && r.attempt == allocation.attempt
+                && (matches!(r.payload, Payload::TaskFailed(_))
+                    || matches!(&r.payload, Payload::ProviderError(p) if p.kind == ProviderKind::Worker)))
+    });
+    (stopped.serial_result_collectible() && !invalidated).then_some(started)
+}
+
+fn managed_generation_stop<'a>(
+    records: &'a [Record],
+    allocation: &Record,
+) -> Option<(Seq, &'a ManagedStarted, Seq, &'a ManagedStopped)> {
     let Payload::ManagedAllocated(a) = &allocation.payload else {
         return None;
     };
@@ -2678,8 +2704,12 @@ pub fn managed_generation_stop<'a>(
             )
     });
     let started = facts.next()?;
-    if !matches!(&started.payload, Payload::ManagedStarted(s)
-        if s.attempt == a.attempt && s.generation == a.generation && s.invocation == a.invocation)
+    let Payload::ManagedStarted(start) = &started.payload else {
+        return None;
+    };
+    if start.attempt != a.attempt
+        || start.generation != a.generation
+        || start.invocation != a.invocation
     {
         return None;
     }
@@ -2690,7 +2720,7 @@ pub fn managed_generation_stop<'a>(
                 && s.generation == a.generation
                 && s.invocation == a.invocation =>
         {
-            Some((started.seq, stopped.seq, s))
+            Some((started.seq, start, stopped.seq, s))
         }
         _ => None,
     }

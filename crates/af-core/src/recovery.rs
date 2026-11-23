@@ -266,38 +266,21 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
         }
         return exempt && refused && !collectible;
     }
-    let allocation = records
+    let Some((allocation, managed)) = crate::next::serial_managed_allocation(records) else {
+        return false;
+    };
+    let pending = !records
         .iter()
-        .find(|r| crate::next::is_unretired_managed_allocation(records, r));
-    let pending = allocation.is_some()
-        && !records
-            .iter()
-            .any(|r| matches!(r.payload, Payload::ManagedApplied(_)));
-    let invalidated = records.iter().any(|r| {
-        matches!(
-            r.payload,
-            Payload::AttemptCancelled(_) | Payload::ProviderError(_) | Payload::TaskFailed(_)
-        )
+        .any(|r| matches!(r.payload, Payload::ManagedApplied(_)));
+    let state = crate::next::fold(records);
+    let exhausted = state.active().is_some_and(|inv| {
+        inv.id != managed.invocation
+            && state
+                .graph()
+                .and_then(|g| g.node(&inv.path).map(|n| n.kind))
+                == Some(crate::graph::Kind::AgentStep)
     });
-    let stopped = records
-        .iter()
-        .any(|r| matches!(&r.payload, Payload::ManagedStopped(s) if s.serial_result_collectible()));
-    let exhausted = allocation
-        .and_then(|r| match &r.payload {
-            Payload::ManagedAllocated(a) => Some(a),
-            _ => None,
-        })
-        .is_some_and(|a| {
-            let state = crate::next::fold(records);
-            state.active().is_some_and(|inv| {
-                inv.id != a.invocation
-                    && state
-                        .graph()
-                        .and_then(|g| g.node(&inv.path).map(|n| n.kind))
-                        == Some(crate::graph::Kind::AgentStep)
-            })
-        });
-    pending && (invalidated || !stopped) || exhausted
+    (pending && crate::next::serial_managed_result(records, allocation).is_none()) || exhausted
 }
 
 /// The recovery of a run's Decision: `None` when it is not blocked.
