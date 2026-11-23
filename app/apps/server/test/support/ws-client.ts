@@ -18,11 +18,12 @@ export class TestWsClient {
     const ws = new WebSocket(`${url.replace("http", "ws")}/ws`, {
       headers: { authorization: `Bearer ${token}` },
     });
+    const client = new TestWsClient(ws);
     await new Promise<void>((resolve, reject) => {
       ws.once("open", () => resolve());
       ws.once("error", reject);
     });
-    return new TestWsClient(ws);
+    return client;
   }
 
   send(msg: UiClientMessage | Record<string, unknown>): void {
