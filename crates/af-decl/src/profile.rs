@@ -111,6 +111,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "execution",
     "gates",
     "pr",
+    "provision",
     "review_angles",
     "test_paths",
     "test_config_paths",
@@ -1140,6 +1141,46 @@ mod tests {
         assert_eq!(
             resolved.local_override_digest,
             Some(canonical_digest(&resolved.profile))
+        );
+    }
+
+    #[test]
+    fn overrides_allow_provision_section() {
+        let src = |label: &str, text: &str| Source {
+            label: label.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let resolved = resolve(
+            "spring",
+            Some(src("spring.yaml", "id: spring\ngates: [{id: test, command: [./gradlew, test]}]\n")),
+            None,
+            Some(src(
+                "spring.local.yaml",
+                "provision:\n  gradle:\n    ro_dep_cache: ~/.gradle/caches\n    wrapper_dists: ~/.gradle/wrapper/dists\n",
+            )),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.profile["provision"]["gradle"]["ro_dep_cache"],
+            "~/.gradle/caches"
+        );
+        assert_eq!(
+            resolved.profile["provision"]["gradle"]["wrapper_dists"],
+            "~/.gradle/wrapper/dists"
+        );
+        assert!(
+            resolve(
+                "spring",
+                Some(src("spring.yaml", "id: spring\n")),
+                None,
+                Some(src(
+                    "spring.local.yaml",
+                    "provision:\n  gradle: {bogus: /x}\n"
+                )),
+                None,
+            )
+            .is_err()
         );
     }
 

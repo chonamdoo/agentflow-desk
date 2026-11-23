@@ -76,6 +76,20 @@ if (afBuildDir != null) {\n\
         def rel = p.path == ':' ? '_root' : p.path.substring(1).replace(':', '/')\n\
         p.layout.buildDirectory.set(new File(afBuildDir, rel))\n\
     }\n\
+}\n\
+allprojects { p ->\n\
+    p.tasks.withType(Test).configureEach { t ->\n\
+        t.doFirst {\n\
+            if (!t.jvmArgs.any { it.contains('byte-buddy-agent') }) {\n\
+                def agent = t.classpath.files.find {\n\
+                    it.name.startsWith('byte-buddy-agent-') && it.name.endsWith('.jar')\n\
+                }\n\
+                if (agent != null) {\n\
+                    t.jvmArgs(\"-javaagent:${agent.absolutePath}\")\n\
+                }\n\
+            }\n\
+        }\n\
+    }\n\
 }\n";
 const OUTPUT_LIMIT: usize = 1 << 20;
 /// Bytes of each stream kept in the receipt.
@@ -173,7 +187,9 @@ pub fn is_gradle_test_gate(argv: &[String]) -> bool {
             continue;
         }
         let task = arg.rsplit(':').next().unwrap_or(arg);
-        if task == "test" || (task.starts_with("test") && task.ends_with("UnitTest")) {
+        if matches!(task, "test" | "e2eTest" | "screenTest")
+            || (task.starts_with("test") && task.ends_with("UnitTest"))
+        {
             return true;
         }
     }
