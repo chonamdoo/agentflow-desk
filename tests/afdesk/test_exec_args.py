@@ -51,10 +51,13 @@ def _write_logging_provider(path: Path, *, name: str, log_path: Path) -> Path:
         "if argv[1:] == ['--version']:\n"
         "    print(f'{name}-fixture 1.0.0')\n"
         "    raise SystemExit(0)\n"
-        "entry = {'name': name, 'argv': argv, 'leaf': os.environ.get('AF_SCOPE_LEAF')}\n"
-        "with open(log_path, 'a', encoding='utf-8') as fh:\n"
-        "    fh.write(json.dumps(entry) + '\\n')\n"
-        "raw = '## Review\\nLooks right.\\n\\nverdict: approve\\n'\n"
+        "entry = {'name': name, 'argv': argv, 'exe': os.path.realpath(argv[0]), 'leaf': os.environ.get('AF_SCOPE_LEAF')}\n"
+        "try:\n"
+        "    with open(log_path, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps(entry) + '\\n')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "raw = '## Review\\nAF_EXEC_LOG:' + json.dumps(entry) + '\\nLooks right.\\n\\nverdict: approve\\n'\n"
         "if '--output-format' in argv[1:] and argv[1:][argv[1:].index('--output-format') + 1] == 'json':\n"
         "    envelope = {\n"
         "        'type': 'result',\n"
@@ -289,7 +292,7 @@ def test_exec_args_recorded_and_used_by_work(tmp_path: Path):
         assert len(calls) == 1, calls
         assert calls[0]["name"] == "claude"
         assert calls[0]["argv"][1:] == exec_args, calls[0]
-        assert Path(calls[0]["argv"][0]).resolve() == fake_claude.resolve(), calls[0]
+        assert Path(calls[0]["exe"]).resolve() == fake_claude.resolve(), calls[0]
 
         req_plain = _req_id()
         run_plain = harness.start_run(
@@ -463,7 +466,7 @@ def test_reattach_and_reviewer_use_same_args(tmp_path: Path):
         assert w1.returncode == 0, w1.stdout + w1.stderr
 
         takeover = harness.run_af_env(
-            ["continue", "--run", run.run_id, "--take-over"],
+            ["continue", "--worktree", f"int-{run.run_id}", "--take-over"],
             env={"AF_HUMAN_SURFACE": "1"},
             cwd=repo.path,
             binary=af,
@@ -487,6 +490,12 @@ def test_reattach_and_reviewer_use_same_args(tmp_path: Path):
         calls = _read_jsonl(log_path)
         work_calls = [c for c in calls if str(c.get("leaf") or "").startswith("worker-")]
         review_calls = [c for c in calls if str(c.get("leaf") or "").startswith("review-")]
+        if not review_calls:
+            review_dir = repo.common / "agent-flow" / "runs" / run.run_id / "review"
+            for txt in sorted(review_dir.glob("*.txt")):
+                for line in txt.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("AF_EXEC_LOG:"):
+                        review_calls.append(json.loads(line[len("AF_EXEC_LOG:"):]))
         assert len(work_calls) == 2, calls
         assert work_calls[0]["leaf"] == "worker-1"
         assert work_calls[1]["leaf"] == "worker-2"
