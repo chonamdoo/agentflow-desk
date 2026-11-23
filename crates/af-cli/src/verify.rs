@@ -2233,6 +2233,63 @@ fn declared_dir(raw: &str, refuse: &RoRefuse, key: &str) -> Result<PathBuf, Stri
     Ok(real)
 }
 
+fn attach_playwright_browsers_cache_with(
+    inherited: &[(String, String)],
+    ro_refuse: &RoRefuse,
+    npm_provisioned: bool,
+    env: &mut Vec<(String, String)>,
+    read_dirs: &mut Vec<PathBuf>,
+) {
+    if !npm_provisioned {
+        return;
+    }
+    let Some((_, raw)) = inherited
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PLAYWRIGHT_BROWSERS_PATH")
+    else {
+        return;
+    };
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw == "0"
+        || secret_shaped(raw).is_some()
+        || secret_shaped(&format!("PLAYWRIGHT_BROWSERS_PATH={raw}")).is_some()
+        || !(Path::new(raw).is_absolute() || raw.starts_with("~/"))
+    {
+        return;
+    }
+    let Ok(real) = declared_dir(raw, ro_refuse, "playwright_browsers") else {
+        return;
+    };
+    if fs::symlink_metadata(real.join(".git")).is_ok()
+        || CREDENTIAL_FILES
+            .iter()
+            .any(|f| fs::symlink_metadata(real.join(f)).is_ok())
+    {
+        return;
+    }
+    if !read_dirs.contains(&real) {
+        read_dirs.push(real.clone());
+    }
+    venv::put(env, "PLAYWRIGHT_BROWSERS_PATH", path_str(&real));
+}
+
+fn attach_playwright_browsers_cache(
+    job: &Job<'_>,
+    prov: &Provisioned,
+    env: &mut Vec<(String, String)>,
+    read_dirs: &mut Vec<PathBuf>,
+) {
+    attach_playwright_browsers_cache_with(
+        job.inherited,
+        &job.ro_refuse,
+        prov.node_bin.is_some() && job.tools.npm.is_some(),
+        env,
+        read_dirs,
+    );
+}
+
 /// `path` as a real directory: a symlink or a file there is removed first
 /// (a gate may have replaced it — the run cache is writable to gates).
 fn real_dir(path: &Path) -> io::Result<()> {
@@ -2939,6 +2996,7 @@ fn run_stack(
     // An npm-provisioned stack reads the npm package of the node pin.
     if let (Some(_), Some(npm)) = (&prov.node_bin, &job.tools.npm) {
         read_dirs.push(npm.package.clone());
+        attach_playwright_browsers_cache(job, &prov, &mut base_env, &mut read_dirs);
     }
     let decl = stack.gradle.as_ref().filter(|_| enforce_setup);
     let (probe_receipt, mut toolchain_unreadable, gradle_build) = prepare_jvm(
@@ -3460,6 +3518,7 @@ fn run_observe_gate(
     let mut prov = provisioned(lock.as_ref(), stack);
     if let (Some(_), Some(npm)) = (&prov.node_bin, &job.tools.npm) {
         read_dirs.push(npm.package.clone());
+        attach_playwright_browsers_cache(job, &prov, &mut env, &mut read_dirs);
     }
     let decl = stack.gradle.as_ref().filter(|_| {
         gate_may_use_jvm(g, &layout.checkout, &stack.pin.root)
@@ -7634,5 +7693,111 @@ mod k30_r4_tests {
             &["pytest"],
             GateMode::Observe
         )));
+    }
+
+    #[test]
+    fn playwright_browsers_cache_validates_external_dir_and_refuses_unsafe_inputs() {
+        let root = std::env::temp_dir().join(format!("af-pw-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let leader = root.join("repo");
+        let common = leader.join(".git");
+        let state = root.join("state");
+        let valid_cache = home.join(".cache").join("ms-playwright");
+        let git_cache = root.join("with-git");
+        let cred_cache = root.join("with-cred");
+        let parent_of_leader = root.join("wrap");
+        let nested_leader = parent_of_leader.join("inner-repo");
+        for dir in [
+            &home,
+            &common,
+            &state,
+            &valid_cache,
+            &cred_cache,
+            &nested_leader,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::create_dir_all(git_cache.join(".git")).unwrap();
+        fs::write(cred_cache.join("settings.xml"), "<settings/>").unwrap();
+
+        let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let ro_refuse = RoRefuse {
+            inside: vec![canonical(&leader), canonical(&common), canonical(&state)],
+            above: vec![
+                canonical(&leader),
+                canonical(&common),
+                canonical(&state),
+                canonical(&nested_leader),
+                canonical(&home),
+            ],
+            home: Some(home.clone()),
+        };
+
+        let run = |inherited: &[(&str, &str)], npm_provisioned: bool| {
+            let inh: Vec<(String, String)> = inherited
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let mut env = Vec::new();
+            let mut read_dirs = Vec::new();
+            attach_playwright_browsers_cache_with(
+                &inh,
+                &ro_refuse,
+                npm_provisioned,
+                &mut env,
+                &mut read_dirs,
+            );
+            (env, read_dirs)
+        };
+
+        let valid_real = canonical(&valid_cache);
+        let valid_str = valid_cache.to_string_lossy().into_owned();
+        let (env, read_dirs) = run(&[("PLAYWRIGHT_BROWSERS_PATH", &valid_str)], true);
+        assert_eq!(read_dirs, vec![valid_real.clone()]);
+        assert_eq!(
+            env,
+            vec![("PLAYWRIGHT_BROWSERS_PATH".to_owned(), path_str(&valid_real))]
+        );
+
+        let (env_tilde, dirs_tilde) = run(
+            &[("PLAYWRIGHT_BROWSERS_PATH", "~/.cache/ms-playwright")],
+            true,
+        );
+        assert_eq!(dirs_tilde, vec![valid_real.clone()]);
+        assert_eq!(
+            env_tilde,
+            vec![("PLAYWRIGHT_BROWSERS_PATH".to_owned(), path_str(&valid_real))]
+        );
+
+        let (env_non_npm, dirs_non_npm) = run(&[("PLAYWRIGHT_BROWSERS_PATH", &valid_str)], false);
+        assert!(env_non_npm.is_empty());
+        assert!(dirs_non_npm.is_empty());
+
+        let secret = format!("ghp_{}", "a1b2c3d4e5".repeat(4));
+        let cases = [
+            String::new(),
+            "0".to_owned(),
+            "relative/path".to_owned(),
+            root.join("missing").to_string_lossy().into_owned(),
+            secret,
+            home.to_string_lossy().into_owned(),
+            leader.to_string_lossy().into_owned(),
+            common.to_string_lossy().into_owned(),
+            state.to_string_lossy().into_owned(),
+            parent_of_leader.to_string_lossy().into_owned(),
+            git_cache.to_string_lossy().into_owned(),
+            cred_cache.to_string_lossy().into_owned(),
+        ];
+        for bad in cases {
+            let (e, d) = run(&[("PLAYWRIGHT_BROWSERS_PATH", &bad)], true);
+            assert!(e.is_empty(), "{bad:?} leaked env {e:?}");
+            assert!(d.is_empty(), "{bad:?} leaked read_dirs {d:?}");
+        }
+        let (e_unset, d_unset) = run(&[], true);
+        assert!(e_unset.is_empty());
+        assert!(d_unset.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
