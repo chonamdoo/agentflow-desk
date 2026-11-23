@@ -41,8 +41,8 @@ pub const GATE_KEYS: &[&str] = &[
 pub const GATE_MODES: &[&str] = &["enforce", "observe"];
 pub const DEFAULT_GATE_MODE: &str = "enforce";
 
-pub fn gate_is_required(gate: &J) -> bool {
-    gate.get("mode").and_then(J::as_str) != Some("observe")
+pub fn gate_is_required(gate: &J, observe_enabled: bool) -> bool {
+    (!observe_enabled || gate.get("mode").and_then(J::as_str) != Some("observe"))
         && gate["required"].as_bool().unwrap_or(true)
 }
 
@@ -51,7 +51,7 @@ pub fn required_gate_count(profile: &J) -> usize {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|gate| gate_is_required(gate))
+        .filter(|gate| gate_is_required(gate, true))
         .count()
 }
 
@@ -992,6 +992,8 @@ mod tests {
         let v = validate(&cx, &node, Some("p")).unwrap();
         assert_eq!(v["gates"][0]["mode"], "observe");
         assert!(uses_gate_mode(&v));
+        assert!(!gate_is_required(&v["gates"][0], true));
+        assert!(gate_is_required(&v["gates"][0], false));
         assert_eq!(cx.warnings().len(), 1);
         assert!(cx.warnings()[0].contains("has mode: observe but required is also set"));
 
@@ -1010,6 +1012,7 @@ mod tests {
         let v_enf = validate(&cx_enf, &node_enf, Some("p")).unwrap();
         assert_eq!(v_enf["gates"][0]["mode"], "enforce");
         assert!(uses_gate_mode(&v_enf));
+        assert!(gate_is_required(&v_enf["gates"][0], true));
         assert!(cx_enf.warnings().is_empty());
 
         assert!(check("id: p\ngates:\n  - {id: t, command: [pytest], mode: warn}\n").is_err());

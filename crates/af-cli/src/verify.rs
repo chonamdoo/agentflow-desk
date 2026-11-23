@@ -47,7 +47,7 @@ use std::time::Duration;
 
 use af_core::ledger::{Record, sha256_hex};
 use af_core::record::{ObservedGateResult, Payload, StackPin, VerifyNetwork, VerifyResult};
-use af_decl::profile::gate_display_id;
+use af_decl::profile::{gate_display_id, gate_is_required};
 use af_evidence::gate::{self, GateMode, Observed, Outcome, Receipt};
 use af_evidence::{changed, env as venv, junit, relativize, spec};
 use af_install::kitjson::KitRecord;
@@ -695,26 +695,20 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
             .unwrap_or_default()
     };
     let uses_mode = resolved.uses_gate_mode;
+    let observe_enabled = !crate::seams::disabled("observe_mode");
     let gates = p["gates"]
         .as_array()
         .map(|a| {
             a.iter()
                 .map(|g| {
                     let mode = match g.get("mode").and_then(Value::as_str) {
-                        Some("observe") if !crate::seams::disabled("observe_mode") => {
-                            GateMode::Observe
-                        }
+                        Some("observe") if observe_enabled => GateMode::Observe,
                         _ => GateMode::Enforce,
-                    };
-                    let required = if mode == GateMode::Observe {
-                        false
-                    } else {
-                        g["required"].as_bool().unwrap_or(true)
                     };
                     Gate {
                         id: g["id"].as_str().unwrap_or("").to_owned(),
                         argv: strings(&g["command"]),
-                        required,
+                        required: gate_is_required(g, observe_enabled),
                         phase: g["phase"].as_str().unwrap_or("pre-commit").to_owned(),
                         execution: g["execution"].as_str().unwrap_or("local").to_owned(),
                         timeout_s: g["timeout_s"].as_u64().unwrap_or(DEFAULT_TIMEOUT_S),
@@ -1685,8 +1679,11 @@ impl LockNeeds {
                     npm: source.npm || preloads.npm,
                 }
             }
-            NodeInvocation::File => Self::BOTH,
-            NodeInvocation::Other => Self::NPM,
+            NodeInvocation::PotentialWrapper => Self::BOTH,
+            NodeInvocation::Other(preloads) => Self {
+                uv: preloads.uv,
+                ..Self::NPM
+            },
         }
     }
 
@@ -5884,20 +5881,24 @@ fn python_source_needs_uv(source: &str) -> bool {
 enum NodeInvocation<'a> {
     Version,
     Inline(&'a str, LockNeeds),
-    File,
-    Other,
+    PotentialWrapper,
+    Other(LockNeeds),
 }
 
 fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
     let mut args = args.iter().skip(1).map(String::as_str).peekable();
     let mut source = None;
     let mut preloads = LockNeeds::default();
+    let mut check_only = false;
     let mut test_runner = false;
     while let Some(arg) = args.next() {
         if arg == "--" || !arg.starts_with('-') || arg == "-" {
             let entry = if arg == "--" { args.next() } else { Some(arg) };
-            if source.is_none() && entry.is_some_and(|v| !v.is_empty() && v != "-") {
-                return NodeInvocation::File;
+            if source.is_none()
+                && (!check_only || test_runner)
+                && entry.is_some_and(|v| !v.is_empty() && v != "-")
+            {
+                return NodeInvocation::PotentialWrapper;
             }
             break;
         }
@@ -5921,6 +5922,8 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
         };
         match (flag, value) {
             ("-v", None) | ("--version", _) => return NodeInvocation::Version,
+            ("-c", None) | ("--check", _) => check_only = true,
+            ("--no-check", _) => check_only = false,
             ("--test", _) => test_runner = true,
             ("--no-test", _) => test_runner = false,
             ("--inspect", None) => {}
@@ -5931,6 +5934,9 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
                 | "--stack-trace-limit",
                 Some(v),
             ) if !v.is_empty() => {}
+            ("--max-old-space-size" | "--max-semi-space-size" | "--stack-trace-limit", _) => {
+                return NodeInvocation::Other(preloads);
+            }
             ("-C", None)
             | (
                 "--conditions"
@@ -5943,7 +5949,7 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
                 _,
             ) => {
                 if option_value().is_none() {
-                    return NodeInvocation::Other;
+                    return NodeInvocation::Other(preloads);
                 }
             }
             ("--input-type", _) => {
@@ -5951,7 +5957,7 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
                     option_value(),
                     Some("module" | "commonjs" | "module-typescript" | "commonjs-typescript")
                 ) {
-                    return NodeInvocation::Other;
+                    return NodeInvocation::Other(preloads);
                 }
             }
             ("-p", None) | ("--print", _) => {
@@ -5961,13 +5967,13 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
             }
             ("-e" | "-pe", None) | ("--eval", _) => {
                 let Some(code) = option_value() else {
-                    return NodeInvocation::Other;
+                    return NodeInvocation::Other(preloads);
                 };
                 source = Some(code);
             }
             ("-r", None) | ("--require" | "--import" | "--loader" | "--experimental-loader", _) => {
                 let Some(module) = option_value().filter(|v| !v.is_empty()) else {
-                    return NodeInvocation::Other;
+                    return NodeInvocation::Other(preloads);
                 };
                 preloads.add_node_module(module);
             }
@@ -5993,12 +5999,13 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
                 )
             ) => {}
             (_, None) if matches!(boolean_name, Some("expose-gc" | "jitless")) => {}
-            _ => return NodeInvocation::Other,
+            _ => return NodeInvocation::PotentialWrapper,
         }
     }
     match source {
-        Some(code) if !test_runner => NodeInvocation::Inline(code, preloads),
-        _ => NodeInvocation::Other,
+        None if test_runner => NodeInvocation::PotentialWrapper,
+        Some(code) if !test_runner && !check_only => NodeInvocation::Inline(code, preloads),
+        _ => NodeInvocation::Other(preloads),
     }
 }
 
@@ -7212,18 +7219,6 @@ mod k30_r4_tests {
                 "-e",
                 "require('playwright'); require('node:child_process').execFileSync('ruff')",
             ],
-        ] {
-            assert_eq!(check(&argv), LockNeeds::BOTH, "{argv:?}");
-        }
-        for argv in [
-            vec!["node", "-e", "require('playwright')"],
-            vec!["node", "-e", "require('./local')"],
-            vec!["node", "-e", "require('test')"],
-            vec!["node", "-e", "import { test } from 'vitest'"],
-            vec!["node", "-r", "dotenv/config", "-e", "process.exit(0)"],
-            vec!["node", "-e", "process.exit(0)", "-r", "dotenv/config"],
-            vec!["node", "--eval=process.exit(0)", "-r", "dotenv/config"],
-            vec!["node", "--title=k30", "-e", "require('playwright')"],
             vec![
                 "node",
                 "--run=lint",
@@ -7240,6 +7235,18 @@ mod k30_r4_tests {
                 "--experimental-sea-config=sea-config.json",
                 "--eval=require('node:child_process').execFileSync('ruff')",
             ],
+        ] {
+            assert_eq!(check(&argv), LockNeeds::BOTH, "{argv:?}");
+        }
+        for argv in [
+            vec!["node", "-e", "require('playwright')"],
+            vec!["node", "-e", "require('./local')"],
+            vec!["node", "-e", "require('test')"],
+            vec!["node", "-e", "import { test } from 'vitest'"],
+            vec!["node", "-r", "dotenv/config", "-e", "process.exit(0)"],
+            vec!["node", "-e", "process.exit(0)", "-r", "dotenv/config"],
+            vec!["node", "--eval=process.exit(0)", "-r", "dotenv/config"],
+            vec!["node", "--title=k30", "-e", "require('playwright')"],
         ] {
             assert_eq!(
                 check(&argv),
@@ -7301,7 +7308,13 @@ mod k30_r4_tests {
                 &["--no-preserve_symlinks_main", "--test", "gate.cjs"],
                 LockNeeds::BOTH,
             ),
-            (&["--preserve-symlinks", "--test"], LockNeeds::NPM),
+            (&["--test"], LockNeeds::BOTH),
+            (&["--preserve-symlinks", "--test"], LockNeeds::BOTH),
+            (
+                &["--test", "--no-test", "-e", builtin],
+                LockNeeds::default(),
+            ),
+            (&["--test", "--version"], LockNeeds::default()),
             (
                 &["--preserve-symlinks-main=true", "--version"],
                 LockNeeds::default(),
@@ -7334,15 +7347,31 @@ mod k30_r4_tests {
             (&["--title", "", "-e", python], LockNeeds::BOTH),
             (&["--title=", "-e", python], LockNeeds::NPM),
             (&["-c", "gate.cjs"], LockNeeds::NPM),
-            (&["--watch-path", "src", "gate.cjs"], LockNeeds::NPM),
-            (&["--build-snapshot", "--", "gate.cjs"], LockNeeds::NPM),
+            (
+                &["--check", "--require", "node:child_process", "gate.cjs"],
+                LockNeeds::BOTH,
+            ),
+            (&["--watch-path", "src", "gate.cjs"], LockNeeds::BOTH),
+            (&["--build-snapshot", "--", "gate.cjs"], LockNeeds::BOTH),
             (&["--test", "-e", python], LockNeeds::NPM),
             (
                 &["--experimental-default-config-file", "-e", python],
-                LockNeeds::NPM,
+                LockNeeds::BOTH,
             ),
-            (&["--unknown-mode=config", "-e", python], LockNeeds::NPM),
-            (&["--unknown-mode", "config", "-e", python], LockNeeds::NPM),
+            (
+                &["--experimental-sea-config=sea-config.json", "-e", builtin],
+                LockNeeds::BOTH,
+            ),
+            (&["--trace-sigint", "-e", builtin], LockNeeds::BOTH),
+            (&["--experimental-vm-modules", "gate.cjs"], LockNeeds::BOTH),
+            (&["--no-strip-types", "--", "gate.cjs"], LockNeeds::BOTH),
+            (&["--unknown-mode=config", "-e", builtin], LockNeeds::BOTH),
+            (
+                &["--unknown-mode", "config", "-e", builtin],
+                LockNeeds::BOTH,
+            ),
+            (&["--unknown-mode", "--version"], LockNeeds::BOTH),
+            (&["--version", "--unknown-mode"], LockNeeds::default()),
             (&["--title", "--", "gate.cjs"], LockNeeds::NPM),
             (
                 &["--max-old-space-size", "128", "-e", python],
@@ -7361,19 +7390,17 @@ mod k30_r4_tests {
 
     #[test]
     fn shell_node_option_prefix_keeps_observe_lock_projection() {
-        let gate = test_gate(
-            "observe",
-            &[
-                "sh",
-                "-ec",
-                "node --trace-exit --title k30 -e 'require(\"node:child_process\").execFileSync(\"python\")'",
-            ],
-            GateMode::Observe,
-        );
-        assert_eq!(
-            LockNeeds::for_gate_in_checkout(&gate, Path::new("."), ".", &BTreeSet::new()),
-            LockNeeds::BOTH
-        );
+        for command in [
+            "node --trace-exit --title k30 -e 'require(\"node:child_process\").execFileSync(\"python\")'",
+            "node --preserve-symlinks --test",
+        ] {
+            let gate = test_gate("observe", &["sh", "-ec", command], GateMode::Observe);
+            assert_eq!(
+                LockNeeds::for_gate_in_checkout(&gate, Path::new("."), ".", &BTreeSet::new()),
+                LockNeeds::BOTH,
+                "{command}"
+            );
+        }
     }
 
     #[test]

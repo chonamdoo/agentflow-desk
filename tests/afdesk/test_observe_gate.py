@@ -1261,6 +1261,12 @@ def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path, entrypoint: 
     ["--preserve-symlinks-main", "--require=node:path", "{file}"],
     ["--no-global-search-paths", "--require=node:path", "-e"],
     ["--no-global-search-paths", "--require=node:path", "{file}"],
+    ["--trace-sigint", "--title", "k30-observe", "--require=node:path", "-e"],
+    ["--experimental-vm-modules", "--require", "node:path", "{file}"],
+    ["--no-strip-types", "--input-type=commonjs", "--eval="],
+    ["--trace-sigint", "--experimental-vm-modules", "--no-strip-types", "--", "{file}"],
+    ["--test"],
+    ["--preserve-symlinks", "--test"],
 ])
 def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str]):
     af = harness.default_af_bin()
@@ -1279,7 +1285,13 @@ def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str])
         "uv.lock": 'version = 1\nrevision = 3\nrequires-python = ">=3.11"\n\n'
         '[[package]]\nname = "k30-observed"\nversion = "0.0.0"\nsource = { virtual = "." }\n',
     }
-    if node_args[-1] == "{file}":
+    discovery = node_args[-1] == "--test"
+    if discovery:
+        gate_files["test/locked-python.test.cjs"] = (
+            f"require('node:test')('locked python discovery', () => {{ {source}; }});"
+        )
+        args = node_args
+    elif node_args[-1] == "{file}":
         gate_files["gate.cjs"] = source
         args = [*node_args[:-1], "gate.cjs"]
     elif "{source}" in node_args:
@@ -1303,8 +1315,16 @@ def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str])
     [lint] = receipt["gates"]
     assert (lint["id"], lint["mode"], lint["outcome"]) == ("lint", "observe", "green"), lint
     assert lint["provisioning"] == {"kind": "uv_lock", "result": "ok", "detail": None}
-    expected_stdout = ["locked-python", "node-finished"] if node_args[-1] == "-pe" else ["locked-python"]
-    assert lint["stdout"].splitlines() == expected_stdout
+    stdout = lint["stdout"].splitlines()
+    if discovery:
+        assert lint["exit_code"] == 0
+        assert {"locked-python", "tests 1", "pass 1"} <= {
+            line.removeprefix("# ").removeprefix("ℹ ") for line in stdout
+        }
+        assert any(line.startswith(("ok 1 - locked python discovery", "✔ locked python discovery (")) for line in stdout)
+    else:
+        expected_stdout = ["locked-python", "node-finished"] if node_args[-1] == "-pe" else ["locked-python"]
+        assert stdout == expected_stdout
 
 
 @pytest.mark.parametrize("with_observe", [False, True])

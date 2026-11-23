@@ -3729,7 +3729,7 @@ fn plan(
             .map(|gates| {
                 gates
                     .iter()
-                    .filter(|g| gate_is_required(g))
+                    .filter(|g| gate_is_required(g, true))
                     .filter(|g| {
                         let argv: Vec<String> = g["command"]
                             .as_array()
