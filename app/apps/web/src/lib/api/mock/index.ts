@@ -11,6 +11,7 @@ import {
 import { providerAvailability } from "@/components/composer/model-picker/logic";
 import type { CodeDenClient } from "../client";
 import { ApiRequestError } from "../http";
+import { mockIncidentsApi } from "../incidents-api";
 import { startAmbient } from "./ambient";
 import { mockArchivedPage } from "./archived";
 import { mockAutomationsApi } from "./automations";
@@ -566,6 +567,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     async toggleAfDiagnostics(enabled) {
       return { enabled };
     },
+    incidents: mockIncidentsApi(),
     ...workbenchApi(world),
     ...mockFeatureApis(world),
     ...mockOrchestration(world, {

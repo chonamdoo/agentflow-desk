@@ -14,6 +14,10 @@ import { buildAfState } from "../af/af-state";
 import type { createContainmentReader, DoctorScopeSnapshot } from "../af/containment";
 import { AfDiagnosticsTracker } from "../af/diagnostics";
 import { type AfInboxState, getMergedInboxCounts, listMergedInbox } from "../af/inbox";
+import {
+  FileIncidentTrackingStore,
+  type IncidentTrackingStore,
+} from "../af/incident-tracking-store";
 import { af } from "../af/invoke";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
 import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
@@ -29,6 +33,7 @@ import { archivedSessionCounts, snapshotSessions } from "../services/sessions/ar
 import { sessionSnapshot } from "../services/sessions/snapshot";
 import { type AfRouteDeps, afRoutes } from "./af";
 import { afDiagnosticsRoutes } from "./af-diagnostics";
+import { afIncidentsRoutes } from "./af-incidents";
 import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
@@ -75,6 +80,7 @@ export interface ApiContext {
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
   diagnostics?: AfDiagnosticsTracker;
+  incidentTrackingStore?: IncidentTrackingStore;
   onAfterOp?: (op: string) => void;
   testMode?: boolean;
   log?: (message: string) => void;
@@ -115,6 +121,8 @@ export function createApi(ctx: ApiContext) {
   };
 
   const diagnostics = ctx.diagnostics ?? new AfDiagnosticsTracker();
+  const incidentTrackingStore =
+    ctx.incidentTrackingStore ?? new FileIncidentTrackingStore(s.paths.home);
   const afDeps: AfRouteDeps = {
     af: afInvokeFn,
     projection: {
@@ -192,6 +200,16 @@ export function createApi(ctx: ApiContext) {
           af: afInvokeFn,
           homeDir: s.paths.home,
           getProjectionDb: getConfiguredProjectionDb,
+          log: ctx.log,
+        }),
+      )
+      .route(
+        "/af/incidents",
+        afIncidentsRoutes({
+          af: afInvokeFn,
+          homeDir: s.paths.home,
+          diagnostics,
+          trackingStore: incidentTrackingStore,
           log: ctx.log,
         }),
       )
