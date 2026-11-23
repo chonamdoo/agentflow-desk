@@ -650,7 +650,7 @@ fn protected_git_trust_config(git_bin: &Path, leader: &Path) -> Option<Vec<u8>> 
         "--show-origin",
         "--null",
         "--get-regexp",
-        r"^(safe\.directory|include\.path|includeif\.hasconfig:remote\.\*\.url:.*\.path)$",
+        r"^(safe\.directory|include\.path)$",
     ]);
     let out = run_cmd_bounded(git, Duration::from_secs(10)).ok()?;
     match out.exit_code {
@@ -2188,6 +2188,22 @@ mod tests {
             "conditional include from protected configuration"
         );
         assert!(!shared(&other));
+        std::fs::write(
+            &global,
+            format!(
+                "{match_target}[includeIf \"hasconfig:remote.*.url:https://inactive.invalid/**\"]\n path = bridge.cfg/not-a-directory\n[includeIf \"hasconfig:remote.*.url:https://active.invalid/**\"]\n path = ../reset.cfg\n"
+            ),
+        )
+        .unwrap();
+        assert!(shared(&target), "inactive conditional include path");
+        std::fs::write(
+            dir.join("system.cfg"),
+            "[remote \"fixture\"]\n url = https://active.invalid/project\n",
+        )
+        .unwrap();
+        assert!(!shared(&target), "active conditional include resets trust");
+        std::fs::write(dir.join("reset.cfg"), "invalid syntax!\n").unwrap();
+        assert!(!shared(&target), "malformed active conditional include");
         let pattern = dir.join("fixtures");
         std::fs::create_dir_all(&pattern).unwrap();
         let child = pattern.join("child.git");
