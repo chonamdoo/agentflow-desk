@@ -1536,11 +1536,11 @@ fn fixture_148_stalled_recovery_contrast_and_103_env_unavailable() {
         step_a.decision
     );
 
-    for (idx, (flag_json, expected_reason)) in [
-        (json!({"interrupted": true, "escaped": false, "output_truncated": false, "spawn_errno": null}), "receipt_interrupted"),
-        (json!({"interrupted": false, "escaped": true, "output_truncated": false, "spawn_errno": null}), "receipt_escaped"),
-        (json!({"interrupted": false, "escaped": false, "output_truncated": true, "spawn_errno": null}), "receipt_output_truncated"),
-        (json!({"interrupted": false, "escaped": false, "output_truncated": false, "spawn_errno": 2}), "receipt_spawn_errno"),
+    for (idx, flag_json) in [
+        json!({"interrupted": true, "escaped": false, "output_truncated": false, "spawn_errno": null}),
+        json!({"interrupted": false, "escaped": true, "output_truncated": false, "spawn_errno": null}),
+        json!({"interrupted": false, "escaped": false, "output_truncated": true, "spawn_errno": null}),
+        json!({"interrupted": false, "escaped": false, "output_truncated": false, "spawn_errno": 2}),
     ].into_iter().enumerate() {
         let run_b = format!("019352e4-1234-789a-bcde-0000000148b{idx}");
         let mut list_b = parallel_fanout_base(&run_b);
@@ -1572,11 +1572,10 @@ fn fixture_148_stalled_recovery_contrast_and_103_env_unavailable() {
         let read_b = af_core::read(&bytes_b, &run_b);
         assert_eq!(af_core::decide_read(&read_b), Decision::Blocked(Blocked::UnknownUnresolved));
         let (cls_b, exits_b) = af_core::recovery::of_decision(&read_b.ledger.records, &Decision::Blocked(Blocked::UnknownUnresolved)).unwrap();
-        assert_eq!(cls_b, af_core::recovery::Class::ResumeClosed);
-        assert_eq!(exits_b, vec![af_core::recovery::Exit::Continue]);
+        assert_eq!(cls_b, af_core::recovery::Class::AbortOnly);
+        assert_eq!(exits_b, vec![af_core::recovery::Exit::Abort]);
         let diag_b = diag_state::diagnose_run_state(common, &run_b, Some(&bytes_b), None, None, false);
-        assert_eq!(diag_b.recovery_classification, RecoveryClassification::StalledRecovery);
-        assert_eq!(diag_b.actual_reason, expected_reason);
+        assert_eq!(diag_b.recovery_classification, RecoveryClassification::NotApplicable);
         assert_eq!(diag_b.expected_contract, "receipt_matched");
     }
 

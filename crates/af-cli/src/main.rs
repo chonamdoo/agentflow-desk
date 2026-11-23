@@ -1759,6 +1759,17 @@ fn main() -> ExitCode {
         std::env::current_dir().ok().and_then(|cwd| {
             let common = af_git::common_dir(&cwd).ok()?;
             let leader = af_install::target::leader_of(&common)?;
+            if let Some(af_install::kitjson::Installed::Present(record)) =
+                af_install::self_installation()
+            {
+                let own_common = record
+                    .str_at("root", "common_dir")
+                    .and_then(|cp| std::fs::canonicalize(cp).ok());
+                let cwd_common = std::fs::canonicalize(&common).ok();
+                if own_common.is_some() && own_common != cwd_common {
+                    return None;
+                }
+            }
             Some((cwd, common, leader))
         })
     } else {

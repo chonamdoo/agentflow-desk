@@ -189,6 +189,7 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
         Err(_) => return Relay::Unverified("managed task registration cannot be verified; use the controller workspace for status or recovery".into()),
         Ok(None) => {}
     }
+    let mut foreign_installed_self = false;
     if let Some(own) = self_installation() {
         match own {
             // One fd: the file verify_binary() opened and checked must be the
@@ -236,6 +237,7 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
                         }
                         return Relay::Here;
                     }
+                    foreign_installed_self = true;
                     // Foreign cwd repository: fall through to target repo relay + capability check.
                 }
                 Ok(_) => {
@@ -261,6 +263,7 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
     };
     let layout = Layout::new(&leader, &common);
     match kitjson::read(&layout) {
+        Installed::Missing if foreign_installed_self => Relay::Here,
         Installed::Missing => Relay::NotFound(format!("no installation in {}", leader.display())),
         Installed::Damaged(why) => Relay::Unverified(why),
         Installed::Present(record) => match verified_kit_binary(&layout, &record) {

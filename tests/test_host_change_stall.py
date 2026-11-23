@@ -959,7 +959,7 @@ def test_fanout_continue_error_path_survives_a_failing_stdout(af_bin: Path, tmp_
     need(result.returncode == 2, f"the original error exit code is kept: exit {result.returncode}")
     need("--clear-stale-lock runs inside the run's integration workspace" in result.stderr,
          "the original location error is still on stderr: False")
-    warnings = result.stderr.count("could not write the collected report")
+    warnings = result.stderr.count("could not write the continue report to stdout")
     need(warnings == 1, f"the failed collected write is reported exactly once (the write path ran): {warnings}")
 
 
