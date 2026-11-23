@@ -4177,6 +4177,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
             (format!("cannot publish abort.intent: {e}"), 1)
         }
     };
+    let replaced = af_install::active::replaced(&w.common.join("agent-flow"), &run);
     let caller_by = principal::derive_scoped(Some(&w.common), Some(&run))
         .kind()
         .to_owned();
@@ -4188,7 +4189,12 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     // CONTRACTS.md §3.5, §4.3, §5.3, INV-8: check caller owning run via kernel cgroups BEFORE
     // any host recovery or `abort.intent` publish (`#83` B4). Cross-run, role, unowned, or
     // unresolvable scopes MUST refuse with exit 2 and ZERO writes.
-    let in_scope_owned = match principal::caller_scope(Some(&w.common), Some(&run)) {
+    let caller = if replaced.is_some() {
+        principal::caller_scope_for_replaced_run(Some(&w.common))
+    } else {
+        principal::caller_scope(Some(&w.common), Some(&run))
+    };
+    let in_scope_owned = match caller {
         principal::CallerScope::Outside => false,
         principal::CallerScope::Run(caller_run) => {
             if caller_run != run {
@@ -4251,7 +4257,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     }
 
     // A replaced path component (G44): never followed, never locked.
-    if let Some(replaced) = af_install::active::replaced(&w.common.join("agent-flow"), &run) {
+    if let Some(replaced) = replaced {
         if w.location.linked {
             return foreign();
         }

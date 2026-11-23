@@ -138,6 +138,16 @@ pub fn caller_scope(common: Option<&Path>, run: Option<&str>) -> CallerScope {
     inspect_scope_detailed(common, run, false).1
 }
 
+pub(crate) fn caller_scope_for_replaced_run(common: Option<&Path>) -> CallerScope {
+    if set("AF_SCOPE_LEAF") || set("AF_RUN") || set("AF_ROLE") || set("AF_SCOPE_ORIGIN") {
+        return CallerScope::UnownedOrError;
+    }
+    match inspect_scope_detailed(common, None, false) {
+        (ScopeClass::Outside, CallerScope::Outside, None) => CallerScope::Outside,
+        _ => CallerScope::UnownedOrError,
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_text_has_af_scope_shape(text: &str) -> bool {
     crate::control::parse_cgroup_v2_path(text)
@@ -1022,5 +1032,97 @@ mod tests {
         assert!(
             check_apply_principal_with("stack", Principal::Ci, ScopeClass::Outside, false).is_err()
         );
+    }
+
+    #[test]
+    fn replaced_run_scope_check_allows_outside_and_fails_closed_for_in_scope() {
+        const CHILD: &str = "AF_PRINCIPAL_REPLACED_ENV_TEST";
+        if set(CHILD) {
+            assert_eq!(
+                caller_scope_for_replaced_run(None),
+                CallerScope::UnownedOrError
+            );
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("af-principal-repl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let run = "0194b8c0-1234-7000-8000-000000000088";
+        let common = tmp.join("repo-git");
+        let runs_dir = common.join("agent-flow").join("runs");
+        let target = tmp.join("moved-target");
+        let state_empty = tmp.join("state-empty");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&state_empty).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, runs_dir.join(run)).unwrap();
+
+        let (cls_targeted, owner_targeted, _) = inspect_scope_with_cgroup(
+            Some(&common),
+            Some(run),
+            Some(&state_empty),
+            false,
+            false,
+            "0::/user.slice/session-1.scope\n",
+            false,
+            false,
+        );
+        assert_eq!(cls_targeted, ScopeClass::Error);
+        assert_eq!(owner_targeted, CallerScope::UnownedOrError);
+
+        let (cls_outside, owner_outside, detail_outside) = inspect_scope_with_cgroup(
+            Some(&common),
+            None,
+            Some(&state_empty),
+            false,
+            false,
+            "0::/user.slice/session-1.scope\n",
+            false,
+            false,
+        );
+        assert_eq!(
+            (cls_outside, owner_outside, detail_outside),
+            (ScopeClass::Outside, CallerScope::Outside, None)
+        );
+
+        let cg_worker = format!("0::/afdesk-dev/run-{run}/worker-1\n");
+        let (cls_worker, owner_worker, _) = inspect_scope_with_cgroup(
+            Some(&common),
+            None,
+            Some(&state_empty),
+            false,
+            false,
+            &cg_worker,
+            false,
+            false,
+        );
+        assert_eq!(cls_worker, ScopeClass::Error);
+        assert_eq!(owner_worker, CallerScope::UnownedOrError);
+
+        for (k, v) in [
+            ("AF_SCOPE_LEAF", "worker-1"),
+            ("AF_RUN", run),
+            ("AF_ROLE", "pm"),
+            ("AF_SCOPE_ORIGIN", "card:1"),
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "principal::tests::replaced_run_scope_check_allows_outside_and_fails_closed_for_in_scope",
+                ])
+                .env(CHILD, "1")
+                .env(k, v)
+                .env("AGENT_FLOW_STATE_ROOT", &state_empty)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{k}={v}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
