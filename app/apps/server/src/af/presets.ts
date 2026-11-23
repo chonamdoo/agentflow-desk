@@ -76,6 +76,17 @@ function expandPresetToExecArgs(entry: PresetEntry): string[] {
   const hasFlag = (flags: readonly string[]) =>
     custom.some((arg) => flags.includes(arg) || flags.some((f) => arg.startsWith(`${f}=`)));
 
+  const hasConfigKey = (key: string) =>
+    custom.some((arg) => {
+      const normalized = arg.startsWith("--config=")
+        ? arg.slice("--config=".length)
+        : arg.startsWith("-c=")
+          ? arg.slice("-c=".length)
+          : arg;
+      const eq = normalized.indexOf("=");
+      return eq > 0 && normalized.slice(0, eq).trim() === key;
+    });
+
   if (entry.model !== undefined) {
     validateModelForProvider(entry.provider, entry.model);
     if (!hasFlag(["--model", "-m"])) {
@@ -100,7 +111,7 @@ function expandPresetToExecArgs(entry: PresetEntry): string[] {
       }
     }
   } else {
-    if (entry.effort !== undefined) {
+    if (entry.effort !== undefined && !hasConfigKey("model_reasoning_effort")) {
       args.push("-c", `model_reasoning_effort="${entry.effort}"`);
     }
     if (entry.autonomy !== undefined && !hasFlag(["--ask-for-approval", "-a", "--sandbox", "-s"])) {
@@ -112,7 +123,7 @@ function expandPresetToExecArgs(entry: PresetEntry): string[] {
             : "on-request";
       const sandbox = entry.autonomy === "read_only" ? "read-only" : "workspace-write";
       args.push("--ask-for-approval", approval, "--sandbox", sandbox);
-      if (entry.autonomy === "full") {
+      if (entry.autonomy === "full" && !hasConfigKey("sandbox_workspace_write.network_access")) {
         args.push("-c", "sandbox_workspace_write.network_access=true");
       }
     }

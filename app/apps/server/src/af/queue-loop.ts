@@ -22,6 +22,24 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function isSafeCliArgToken(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    !value.startsWith("-") &&
+    !/[\s\0\p{Cc}]/u.test(value)
+  );
+}
+
+function validateStartArgs(raw: unknown): readonly string[] | null {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) return null;
+  for (const item of raw) {
+    if (typeof item !== "string" || item.includes("\0")) return null;
+  }
+  return raw as readonly string[];
+}
+
 export class AfQueueLoop {
   private readonly shutdown = new AbortController();
   private readonly inFlightRequests = new Set<string>();
@@ -41,12 +59,13 @@ export class AfQueueLoop {
     void this.tick();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
     this.shutdown.abort();
+    await this.inFlightTick?.catch(() => undefined);
   }
 
   async tick(): Promise<AfQueueTickResult> {
@@ -77,7 +96,7 @@ export class AfQueueLoop {
     }
 
     const hostId = await this.resolveLocalHostId();
-    if (!hostId || this.shutdown.signal.aborted) {
+    if (!isSafeCliArgToken(hostId) || this.shutdown.signal.aborted) {
       return { startedRequestIds, atCapacityRequestIds, busyRequestIds, skippedRequestIds };
     }
 
@@ -88,14 +107,14 @@ export class AfQueueLoop {
       const requests = boardMeta?.requests ?? [];
       for (const req of requests) {
         if (this.shutdown.signal.aborted) break;
+        const startArgs = validateStartArgs(req.start_args);
         if (
           req.state !== "queued" ||
           req.refused ||
           req.host !== hostId ||
-          typeof req.request_id !== "string" ||
-          req.request_id.length === 0 ||
-          typeof req.origin !== "string" ||
-          req.origin.length === 0
+          !isSafeCliArgToken(req.request_id) ||
+          !isSafeCliArgToken(req.origin) ||
+          !startArgs
         ) {
           continue;
         }
@@ -106,7 +125,6 @@ export class AfQueueLoop {
 
         this.inFlightRequests.add(req.request_id);
         try {
-          const startArgs = Array.isArray(req.start_args) ? req.start_args : [];
           const res = await this.deps.invoker.af({
             argv: [
               "start",

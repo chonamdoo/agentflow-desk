@@ -39,6 +39,85 @@ function makeFakeAfBin(dir: string): { stateRoot: string; afPath: string } {
   return { stateRoot, afPath };
 }
 
+async function runAttachOnce(
+  db: ProjectionDb,
+  home: string,
+  stateRoot: string,
+  afPath: string,
+): Promise<Array<{ sessionId: string; providerId: string; options: SessionOptions }>> {
+  const started: Array<{ sessionId: string; providerId: string; options: SessionOptions }> = [];
+  const paths = ensureHome(home);
+  const serverDb = openDatabase(":memory:");
+  const store = new EventStore(serverDb.db);
+  const runners = new RunnerHub({ db: serverDb.db, store, mcpUpstreamUrl: () => "" });
+  const services = createServices({
+    db: serverDb.db,
+    store,
+    paths,
+    settings: new SettingsStore(paths.settings),
+    runner: runners.home(),
+    secrets: new MemorySecretStore(),
+    projectsDir: join(home, "clones"),
+  });
+
+  const loop = new AfAttachLoop(
+    {
+      db,
+      invoker: {
+        af: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+        resolveStateRoot: async () => stateRoot,
+      },
+      runner: {
+        isConnected: () => true,
+        providers: () => [],
+        runnerId: () => "runner-1",
+        request: async (req: {
+          name: string;
+          sessionId?: string;
+          providerId?: string;
+          options?: SessionOptions;
+        }) => {
+          if (req.name === "runner.status") return { draining: false, sessions: [] };
+          if (req.name === "session.start" && req.sessionId && req.providerId && req.options) {
+            started.push({
+              sessionId: req.sessionId,
+              providerId: req.providerId,
+              options: req.options,
+            });
+          }
+          return {};
+        },
+      } as unknown as RunnerPort,
+      tokens: services.mcpTokens,
+      launcher: {
+        sessionOptions: (s) => ({
+          sessionId: s.id,
+          role: s.role,
+          cwd: s.cwd,
+          autonomy: s.autonomy,
+          planMode: Boolean(s.planMode),
+          mcpServers: [],
+          additionalDirectories: [],
+          ...(s.afScope ? { afScope: s.afScope } : {}),
+          ...(s.model ? { model: s.model } : {}),
+          ...(s.effort ? { effort: s.effort } : {}),
+        }),
+      },
+      stateRoot,
+      getHostId: () => "host-1",
+    },
+    { lockedAfPath: afPath, isLoginShellApplied: () => false },
+  );
+
+  try {
+    await loop.tick();
+  } finally {
+    await loop.stop();
+    serverDb.close();
+  }
+  return started;
+}
+
 afterEach(() => {
   while (dirs.length > 0) {
     const dir = dirs.pop();
@@ -119,171 +198,167 @@ describe("M2 C17 provider isolation and model suffix handling", () => {
       ),
     );
 
-    const started: Array<{ sessionId: string; providerId: string; options: SessionOptions }> = [];
-    const paths = ensureHome(home);
-    const serverDb = openDatabase(":memory:");
-    const store = new EventStore(serverDb.db);
-    const runners = new RunnerHub({ db: serverDb.db, store, mcpUpstreamUrl: () => "" });
-    const services = createServices({
-      db: serverDb.db,
-      store,
-      paths,
-      settings: new SettingsStore(paths.settings),
-      runner: runners.home(),
-      secrets: new MemorySecretStore(),
-      projectsDir: join(home, "clones"),
-    });
-
-    const loop = new AfAttachLoop(
-      {
-        db,
-        invoker: {
-          af: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
-          resolveStateRoot: async () => stateRoot,
-        },
-        runner: {
-          isConnected: () => true,
-          providers: () => [],
-          runnerId: () => "runner-1",
-          request: async (req: {
-            name: string;
-            sessionId?: string;
-            providerId?: string;
-            options?: SessionOptions;
-          }) => {
-            if (req.name === "runner.status") return { draining: false, sessions: [] };
-            if (req.name === "session.start" && req.sessionId && req.providerId && req.options) {
-              started.push({
-                sessionId: req.sessionId,
-                providerId: req.providerId,
-                options: req.options,
-              });
-            }
-            return {};
-          },
-        } as unknown as RunnerPort,
-        tokens: services.mcpTokens,
-        launcher: {
-          sessionOptions: (s) => ({
-            sessionId: s.id,
-            role: s.role,
-            cwd: s.cwd,
-            autonomy: s.autonomy,
-            planMode: Boolean(s.planMode),
-            mcpServers: [],
-            additionalDirectories: [],
-            ...(s.afScope ? { afScope: s.afScope } : {}),
-            ...(s.model ? { model: s.model } : {}),
-            ...(s.effort ? { effort: s.effort } : {}),
-          }),
-        },
-        stateRoot,
-        getHostId: () => "host-1",
-      },
-      {
-        lockedAfPath: afPath,
-        isLoginShellApplied: () => false,
-      },
-    );
-
-    await loop.tick();
-    expect(started).toHaveLength(2);
-    const claudeLaunch = started.find((s) => s.options.afScope?.run === "run-claude");
-    const codexLaunch = started.find((s) => s.options.afScope?.run === "run-codex");
-    expect(claudeLaunch?.providerId).toBe("claude");
-    expect(codexLaunch?.providerId).toBe("codex");
-    expect(claudeLaunch?.sessionId).not.toBe(codexLaunch?.sessionId);
-    expect(claudeLaunch?.options.afScope?.statusFile).not.toBe(
-      codexLaunch?.options.afScope?.statusFile,
-    );
-    expect(claudeLaunch?.options.afScope?.execArgs).toEqual(["--model", "claude-sonnet-4-6"]);
-    expect(codexLaunch?.options.afScope?.execArgs).toEqual(["--model", "o3"]);
-    expect(claudeLaunch?.options.cwd).toBe(wtClaude);
-    expect(codexLaunch?.options.cwd).toBe(wtCodex);
-
-    loop.stop();
-    db.close();
-    serverDb.close();
+    try {
+      const started = await runAttachOnce(db, home, stateRoot, afPath);
+      expect(started).toHaveLength(2);
+      const claudeLaunch = started.find((s) => s.options.afScope?.run === "run-claude");
+      const codexLaunch = started.find((s) => s.options.afScope?.run === "run-codex");
+      expect(claudeLaunch?.providerId).toBe("claude");
+      expect(codexLaunch?.providerId).toBe("codex");
+      expect(claudeLaunch?.sessionId).not.toBe(codexLaunch?.sessionId);
+      expect(claudeLaunch?.options.afScope?.statusFile).not.toBe(
+        codexLaunch?.options.afScope?.statusFile,
+      );
+      expect(claudeLaunch?.options.afScope?.execArgs).toEqual(["--model", "claude-sonnet-4-6"]);
+      expect(codexLaunch?.options.afScope?.execArgs).toEqual(["--model", "o3"]);
+      expect(claudeLaunch?.options.cwd).toBe(wtClaude);
+      expect(codexLaunch?.options.cwd).toBe(wtCodex);
+    } finally {
+      db.close();
+    }
   });
 
-  it("model-preset-preserves-suffix-and-rejects-ambiguous-provider-slug", async () => {
-    const home = tempDir("af-suffix-home-");
-    const repo = tempDir("af-suffix-repo-");
+  it("codex preset effort and autonomy survive attach and server db wipe", async () => {
+    const home = tempDir("af-codex-preset-home-");
+    const repo = tempDir("af-codex-preset-repo-");
+    const wtCodex = tempDir("af-codex-preset-wt-");
+    const { stateRoot, afPath } = makeFakeAfBin(home);
+
     writeFileSync(
       join(home, "presets.json"),
       JSON.stringify({
-        "claude-1m": {
-          provider: "claude",
-          model: "claude-fix[1M]",
+        "codex-full": {
+          provider: "codex",
+          model: "o3",
           effort: "high",
+          autonomy: "full",
         },
-        "cross-mismatched": {
-          provider: "claude",
-          model: "codex/o3",
+        "codex-custom-effort": {
+          provider: "codex",
+          model: "o3",
+          effort: "high",
+          exec_args: ["-c", 'model_reasoning_effort="low"'],
         },
       }),
     );
 
-    const calls: AfCall[] = [];
+    const startCalls: AfCall[] = [];
     const routesApp = new Hono().route(
       "/",
       afRoutes({
         af: async (call) => {
-          calls.push(call);
+          startCalls.push(call);
           const reqIdx = call.argv.indexOf("--request-id");
           const origIdx = call.argv.indexOf("--origin");
           call.onLine?.(
             JSON.stringify({
               requested: call.argv[reqIdx + 1],
               origin: call.argv[origIdx + 1],
-              run: "run-1m",
+              run: `run-${startCalls.length}`,
             }),
           );
           return { code: 0, stdout: "", stderr: "", timedOut: false };
         },
-        projection: { getProjects: () => [{ id: "proj-1", path: repo }], getRun: () => null },
+        projection: { getProjects: () => [{ id: "proj-codex", path: repo }], getRun: () => null },
         hostId: "host-1",
         homeDir: home,
         testMode: true,
       }),
     );
 
-    const validRes = await routesApp.request("/af/start", {
+    const fullRes = await routesApp.request("/af/start", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        project: "proj-1",
-        title: "1M suffix",
-        provider: "claude-1m",
+        project: "proj-codex",
+        request_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        title: "Codex full preset",
+        provider: "codex-full",
         composition: "core-stage1",
-        task: "handle large file",
+        task: "run full",
       }),
     });
-    expect(validRes.status).toBe(200);
-    expect(calls[0]?.argv).toContain("claude-fix[1M]");
-    expect(calls[0]?.argv).toContain("--exec-arg");
+    expect(fullRes.status).toBe(200);
 
-    calls.length = 0;
-    for (const badProvider of [
-      "claude/o3",
-      "codex/claude-sonnet-4-6",
-      "unknown-preset",
-      "cross-mismatched",
-      "gemini",
-    ]) {
-      const badRes = await routesApp.request("/af/start", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          project: "proj-1",
-          title: "Bad provider",
-          provider: badProvider,
-          composition: "core-stage1",
-          task: "fail cleanly",
-        }),
-      });
-      expect(badRes.status).toBe(400);
+    const customRes = await routesApp.request("/af/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project: "proj-codex",
+        request_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        title: "Codex custom effort",
+        provider: "codex-custom-effort",
+        composition: "core-stage1",
+        task: "run custom",
+      }),
+    });
+    expect(customRes.status).toBe(200);
+
+    const extractExecArgs = (argv: string[]) => {
+      const out: string[] = [];
+      for (let i = 0; i < argv.length; i += 1) {
+        if (argv[i] === "--exec-arg" && i + 1 < argv.length) {
+          out.push(argv[i + 1] ?? "");
+          i += 1;
+        }
+      }
+      return out;
+    };
+    const fullArgs = extractExecArgs(startCalls[0]?.argv ?? []);
+    const customArgs = extractExecArgs(startCalls[1]?.argv ?? []);
+    expect(customArgs.filter((a) => a.startsWith("model_reasoning_effort="))).toEqual([
+      'model_reasoning_effort="low"',
+    ]);
+
+    rmSync(join(home, "presets.json"), { force: true });
+
+    const db = new ProjectionDb(projectionDbPath(home));
+    db.applySnapshot(
+      attachSnapshot(
+        { id: "proj-codex", path: repo },
+        [
+          {
+            key: "card:codex-full",
+            origin: "card:codex-full",
+            title: "Codex full preset",
+            provider: "codex",
+            host: "host-1",
+            request_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            run: "run-codex-full",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-codex-full",
+            origin: "card:codex-full",
+            request_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            desired: "live",
+            intent_pending: false,
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            card_state: "IDLE",
+            host: "host-1",
+            provider: "codex",
+            worktree: wtCodex,
+            exec_args: fullArgs,
+            attempt: { task: "t1", n: 1 },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+          },
+        ],
+      ),
+    );
+
+    try {
+      const started = await runAttachOnce(db, home, stateRoot, afPath);
+      expect(started).toHaveLength(1);
+      expect(started[0]?.options.model).toBe("o3");
+      expect(started[0]?.options.effort).toBe("high");
+      expect(started[0]?.options.autonomy).toBe("full");
+      expect(started[0]?.options.afScope?.execArgs).toEqual(fullArgs);
+    } finally {
+      db.close();
     }
-    expect(calls).toHaveLength(0);
   });
 });

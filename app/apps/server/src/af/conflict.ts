@@ -16,22 +16,36 @@ export interface AfWorktreeOverlap {
 export interface AfConflictTrackerDeps {
   readonly db: ProjectionDb;
   readonly exec: Exec;
+  readonly intervalMs?: number;
   readonly onUpdated?: () => void;
   readonly log?: (message: string) => void;
 }
 
 const LIVE_CONFLICT_STATES = new Set(["WORKING", "IDLE", "PAUSED", "NEEDS_YOU"]);
 
-function resolveRunBase(run: ProjectionRunRecord, projectPath: string, db: ProjectionDb): string {
+function isSafeGitRef(value: string): boolean {
+  return (
+    value.length > 0 &&
+    !value.startsWith("-") &&
+    !value.includes("..") &&
+    !/[\s\0\p{Cc}]/u.test(value)
+  );
+}
+
+function resolveRunBase(
+  run: ProjectionRunRecord,
+  projectPath: string,
+  db: ProjectionDb,
+): string | null {
+  let candidate: string | undefined;
   if (typeof run.row.base === "string" && run.row.base.length > 0) {
-    return run.row.base;
+    candidate = run.row.base;
+  } else if (typeof run.row.base_branch === "string" && run.row.base_branch.length > 0) {
+    candidate = run.row.base_branch;
+  } else {
+    candidate = db.getProjectGit(run.project, projectPath)?.defaultBranch ?? "main";
   }
-  if (typeof run.row.base_branch === "string" && run.row.base_branch.length > 0) {
-    return run.row.base_branch;
-  }
-  const git = db.getProjectGit(run.project, projectPath);
-  if (git?.defaultBranch) return git.defaultBranch;
-  return "main";
+  return isSafeGitRef(candidate) ? candidate : null;
 }
 
 function parseChangedFiles(stdout: string): string[] {
@@ -53,11 +67,26 @@ export class AfConflictTracker {
   private overlaps: AfWorktreeOverlap[] = [];
   private inFlight: Promise<AfWorktreeOverlap[]> | undefined;
   private rerunPending = false;
+  private timer: ReturnType<typeof setInterval> | undefined;
 
   constructor(private readonly deps: AfConflictTrackerDeps) {}
 
-  stop(): void {
+  start(intervalMs = this.deps.intervalMs ?? 15_000): void {
+    if (this.timer || this.shutdown.signal.aborted) return;
+    this.timer = setInterval(() => {
+      void this.refresh();
+    }, intervalMs);
+    this.timer.unref?.();
+    void this.refresh();
+  }
+
+  async stop(): Promise<void> {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
     this.shutdown.abort();
+    await this.inFlight?.catch(() => undefined);
   }
 
   getOverlaps(projectId?: string): readonly AfWorktreeOverlap[] {
@@ -134,11 +163,17 @@ export class AfConflictTracker {
         const worktree = run.row.worktree;
         if (!isValidWorktreePath(worktree)) continue;
         const base = resolveRunBase(run, project.path, this.deps.db);
+        if (!base) continue;
         try {
-          const gitRes = await this.deps.exec("git", ["diff", "--name-only", `${base}..HEAD`], {
-            cwd: worktree,
-            timeoutMs: 10_000,
-          });
+          const gitRes = await this.deps.exec(
+            "git",
+            ["diff", "--no-ext-diff", "--no-textconv", "--name-only", `${base}..HEAD`, "--"],
+            {
+              cwd: worktree,
+              timeoutMs: 10_000,
+              signal: this.shutdown.signal,
+            },
+          );
           if (gitRes.code === 0) {
             const files = parseChangedFiles(gitRes.stdout);
             if (files.length > 0) changedByRun.set(run.run, files);

@@ -8,6 +8,7 @@ export type CreateAfRuntimeOptions = AfAttachLoopDeps &
     readonly exec?: Exec;
     readonly localHostId?: string;
     readonly queueIntervalMs?: number;
+    readonly conflictIntervalMs?: number;
     readonly onConflictsUpdated?: () => void;
     readonly userHome?: string;
   };
@@ -16,6 +17,7 @@ export function createAfRuntime(options: CreateAfRuntimeOptions) {
   const {
     exec,
     queueIntervalMs,
+    conflictIntervalMs,
     onConflictsUpdated,
     localHostId,
     userHome: _userHome,
@@ -33,6 +35,7 @@ export function createAfRuntime(options: CreateAfRuntimeOptions) {
   const conflictTracker = new AfConflictTracker({
     db: options.db,
     exec: exec ?? runTool,
+    intervalMs: conflictIntervalMs,
     onUpdated: onConflictsUpdated ?? options.onBackoffChanged,
     log: options.log,
   });
@@ -46,12 +49,10 @@ export function createAfRuntime(options: CreateAfRuntimeOptions) {
       await projectionStarted;
       attachLoop.start();
       queueLoop.start();
-      void conflictTracker.refresh();
+      conflictTracker.start();
     },
-    stop() {
-      queueLoop.stop();
-      conflictTracker.stop();
-      return attachLoop.stop();
+    async stop() {
+      await Promise.allSettled([queueLoop.stop(), conflictTracker.stop(), attachLoop.stop()]);
     },
   };
 }

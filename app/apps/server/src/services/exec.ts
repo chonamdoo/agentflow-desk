@@ -22,6 +22,7 @@ export interface ExecOptions {
   env?: NodeJS.ProcessEnv;
   /** Max bytes kept per stream (default 1 MiB). */
   maxOutput?: number;
+  signal?: AbortSignal;
 }
 
 /** Runs a named tool; injectable so detection logic can be tested without real CLIs. */
@@ -127,7 +128,9 @@ export const runTool: Exec = (command, args, opts = {}) => {
   const env = mergeEnv(process.env, opts.env);
   const resolved = resolveTool(command, env);
   const empty = { stdout: "", stderr: "", timedOut: false };
-  if (!resolved) return Promise.resolve({ ...empty, code: null, notFound: true, path: null });
+  if (!resolved || opts.signal?.aborted) {
+    return Promise.resolve({ ...empty, code: null, notFound: !resolved, path: resolved });
+  }
 
   const isShim = isWindows && /\.(cmd|bat)$/i.test(resolved);
   const file = isShim ? comspec() : resolved;
@@ -165,8 +168,14 @@ export const runTool: Exec = (command, args, opts = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
       resolve({ code, stdout, stderr, notFound: false, timedOut, path: resolved });
     };
+    const onAbort = () => {
+      killTree(child.pid);
+      finish(null);
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
       timedOut = true;
       killTree(child.pid);

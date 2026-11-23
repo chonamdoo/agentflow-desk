@@ -96,13 +96,45 @@ function resolveCardExecArgs(
   const fromRun = asStringArray(runRecord?.row?.exec_args);
   if (fromRun) return fromRun;
   const boardMeta = db.getBoardMeta(card.project);
-  const matchingReq = boardMeta?.requests?.find(
-    (r) =>
-      (card.request_id && r.request_id === card.request_id) || (card.run && r.run === card.run),
-  );
+  const matchingReq = boardMeta?.requests?.find((r) => {
+    const reqId =
+      typeof r.request_id === "string" ? r.request_id : typeof r.id === "string" ? r.id : undefined;
+    return (card.request_id && reqId === card.request_id) || (card.run && r.run === card.run);
+  });
   const fromReq = asStringArray(matchingReq?.exec_args);
   if (fromReq) return fromReq;
   return asStringArray(card.exec_args);
+}
+
+function readFlagValue(
+  execArgs: readonly string[],
+  index: number,
+  names: readonly string[],
+): { value: string; nextIndex: number } | null {
+  const token = execArgs[index];
+  if (!token) return null;
+  for (const name of names) {
+    if (token === name) {
+      const next = execArgs[index + 1];
+      return next !== undefined ? { value: next, nextIndex: index + 1 } : null;
+    }
+    if (token.startsWith(`${name}=`)) {
+      return { value: token.slice(name.length + 1), nextIndex: index };
+    }
+  }
+  return null;
+}
+
+function unquoteTomlString(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
 }
 
 function deriveOptionsFromExecArgs(execArgs: readonly string[] | undefined): {
@@ -114,33 +146,72 @@ function deriveOptionsFromExecArgs(execArgs: readonly string[] | undefined): {
   let model: string | undefined;
   let effort: ReasoningEffort | undefined;
   let autonomy: AutonomyLevel | undefined;
+  let codexApproval: string | undefined;
+  let codexSandbox: string | undefined;
+  let codexNetworkAccess: boolean | undefined;
   const efforts = new Set<string>(["minimal", "low", "medium", "high", "xhigh", "max"]);
 
   for (let i = 0; i < execArgs.length; i += 1) {
-    const token = execArgs[i];
-    if (!token) continue;
-    const next = execArgs[i + 1];
-    if ((token === "--model" || token === "-m") && next) {
-      model = next;
-      i += 1;
-    } else if (token.startsWith("--model=")) {
-      model = token.slice("--model=".length);
-    } else if (token === "--effort" && next && efforts.has(next)) {
-      effort = next as ReasoningEffort;
-      i += 1;
-    } else if (token.startsWith("--effort=")) {
-      const val = token.slice("--effort=".length);
-      if (efforts.has(val)) effort = val as ReasoningEffort;
-    } else if ((token === "--permission-mode" && next) || token.startsWith("--permission-mode=")) {
-      const mode = token.startsWith("--permission-mode=")
-        ? token.slice("--permission-mode=".length)
-        : next;
-      if (token === "--permission-mode") i += 1;
-      if (mode === "acceptEdits") autonomy = "auto";
-      else if (mode === "bypassPermissions") autonomy = "full";
-      else if (mode === "default") autonomy = "supervised";
+    const modelArg = readFlagValue(execArgs, i, ["--model", "-m"]);
+    if (modelArg) {
+      model = modelArg.value;
+      i = modelArg.nextIndex;
+      continue;
+    }
+    const effortArg = readFlagValue(execArgs, i, ["--effort"]);
+    if (effortArg) {
+      if (efforts.has(effortArg.value)) effort = effortArg.value as ReasoningEffort;
+      i = effortArg.nextIndex;
+      continue;
+    }
+    const permArg = readFlagValue(execArgs, i, ["--permission-mode"]);
+    if (permArg) {
+      if (permArg.value === "acceptEdits") autonomy = "auto";
+      else if (permArg.value === "bypassPermissions") autonomy = "full";
+      else if (permArg.value === "default") autonomy = "supervised";
+      i = permArg.nextIndex;
+      continue;
+    }
+    const approvalArg = readFlagValue(execArgs, i, ["--ask-for-approval", "-a"]);
+    if (approvalArg) {
+      codexApproval = approvalArg.value;
+      i = approvalArg.nextIndex;
+      continue;
+    }
+    const sandboxArg = readFlagValue(execArgs, i, ["--sandbox", "-s"]);
+    if (sandboxArg) {
+      codexSandbox = sandboxArg.value;
+      i = sandboxArg.nextIndex;
+      continue;
+    }
+    const configArg = readFlagValue(execArgs, i, ["--config", "-c"]);
+    if (configArg) {
+      i = configArg.nextIndex;
+      const kv = configArg.value;
+      const eqIdx = kv.indexOf("=");
+      if (eqIdx > 0) {
+        const key = kv.slice(0, eqIdx).trim();
+        const val = unquoteTomlString(kv.slice(eqIdx + 1));
+        if (key === "model_reasoning_effort" && efforts.has(val)) {
+          effort = val as ReasoningEffort;
+        } else if (key === "sandbox_workspace_write.network_access") {
+          if (val === "true") codexNetworkAccess = true;
+          else if (val === "false") codexNetworkAccess = false;
+        }
+      }
     }
   }
+
+  if (autonomy === undefined && (codexApproval !== undefined || codexSandbox !== undefined)) {
+    if (codexSandbox === "read-only" || codexApproval === "never") {
+      autonomy = "read_only";
+    } else if (codexApproval === "untrusted") {
+      autonomy = "supervised";
+    } else if (codexApproval === "on-request" || codexSandbox === "workspace-write") {
+      autonomy = codexNetworkAccess ? "full" : "auto";
+    }
+  }
+
   return {
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),

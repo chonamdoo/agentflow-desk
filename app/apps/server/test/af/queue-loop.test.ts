@@ -345,8 +345,51 @@ describe("M2 C17 AfQueueLoop and conflict detection", () => {
       await loop.tick();
       await loop.tick();
       expect(invoke).not.toHaveBeenCalled();
+
+      db.applySnapshot(
+        boardWithQueue(repo, [
+          {
+            request_id: "--inject-flag",
+            origin: "card:bad-req",
+            run: null,
+            title: "Bad request id",
+            provider: "claude",
+            state: "queued",
+            cleanup: { pending: [], recovery: [] },
+            host: "host-1",
+            start_args: ["--title", "Bad", "--provider", "claude", "task"],
+            refused: null,
+          },
+          {
+            request_id: "77777777-7777-4777-8777-777777777777",
+            origin: "--inject-origin",
+            run: null,
+            title: "Bad origin",
+            provider: "claude",
+            state: "queued",
+            cleanup: { pending: [], recovery: [] },
+            host: "host-1",
+            start_args: ["--title", "Bad2", "--provider", "claude", "task"],
+            refused: null,
+          },
+          {
+            request_id: "88888888-8888-4888-8888-888888888888",
+            origin: "card:nul-arg",
+            run: null,
+            title: "NUL arg",
+            provider: "claude",
+            state: "queued",
+            cleanup: { pending: [], recovery: [] },
+            host: "host-1",
+            start_args: ["--title", "Bad\0arg", "--provider", "claude", "task"],
+            refused: null,
+          },
+        ]),
+      );
+      await loop.tick();
+      expect(invoke).not.toHaveBeenCalled();
     } finally {
-      loop.stop();
+      await loop.stop();
       db.close();
     }
   });
