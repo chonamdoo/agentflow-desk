@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
-import type { InboxCounts, InboxItem, ListInboxQuery } from "@codeden/contracts";
+import type { InboxCounts, InboxItem, JsonValue, ListInboxQuery } from "@codeden/contracts";
 import type { AppServices } from "../services/container";
 import type { AfAttachLoop } from "./attach-loop";
 import { getAttachFailedInboxItems } from "./attach-loop";
+import type { AfConflictTracker } from "./conflict";
 import { type AfInboxState, collectCardInboxItems, getOrCreateInboxState } from "./inbox-cards";
 import { type AfPrObserver, getPrUnreachableInboxItems } from "./pr-observer";
 import { ProjectionDb, projectionDbPath } from "./projection-db";
@@ -22,6 +23,7 @@ export interface AfInboxComputeOptions {
   readonly abortThresholdSec?: number;
   readonly attachLoop?: AfAttachLoop;
   readonly prObserver?: AfPrObserver;
+  readonly conflictTracker?: AfConflictTracker;
 }
 
 export function isAfInboxId(id: string): boolean {
@@ -47,6 +49,7 @@ export function computeAfInboxItems(
     return [];
   }
   const nowMs = typeof options?.now === "function" ? options.now() : (options?.now ?? Date.now());
+  const nowIso = new Date(nowMs).toISOString();
   const cards = db.getCards(query?.projectId);
   const items = options?.attachLoop
     ? getAttachFailedInboxItems(options.attachLoop, db, undefined, nowMs, query)
@@ -59,6 +62,49 @@ export function computeAfInboxItems(
     options?.abortThresholdSec ?? 30,
     items,
   );
+
+  if (options?.conflictTracker) {
+    for (const overlap of options.conflictTracker.getOverlaps(query?.projectId ?? undefined)) {
+      const id = `af:${overlap.project}:${overlap.runA}:${overlap.runB}:conflict`;
+      activeItemIds.add(id);
+      let seen = state.itemFirstSeenAt.get(id);
+      if (!seen) {
+        seen = { project: overlap.project, firstSeenAt: nowIso };
+        state.itemFirstSeenAt.set(id, seen);
+      }
+      const labelA = overlap.titleA ?? overlap.runA;
+      const labelB = overlap.titleB ?? overlap.runB;
+      items.push({
+        id,
+        kind: "conflict",
+        status: "open",
+        priority: "high",
+        notify: "needs_you",
+        title: `File conflict: ${labelA} vs ${labelB}`,
+        body: `Overlapping modified files: ${overlap.files.join(", ")}`,
+        projectId: overlap.project,
+        sessionId: null,
+        threadId: null,
+        itemId: null,
+        requestId: null,
+        issue: null,
+        pr: null,
+        automationRunId: null,
+        attempts: 1,
+        createdAt: seen.firstSeenAt,
+        updatedAt: seen.firstSeenAt,
+        resolvedAt: null,
+        resolution: {
+          af: {
+            project: overlap.project,
+            runs: [overlap.runA, overlap.runB],
+            keys: [overlap.keyA, overlap.keyB],
+            files: [...overlap.files],
+          },
+        } as JsonValue,
+      });
+    }
+  }
 
   for (const [key, entry] of state.abortingSince) {
     if (query?.projectId && entry.project !== query.projectId) continue;
@@ -132,6 +178,7 @@ export function computeMergedAfInbox(
     computeAfInboxItems(db, query, {
       attachLoop: s.afRuntime?.attachLoop,
       prObserver: s.prObserver,
+      conflictTracker: s.afRuntime?.conflictTracker,
       ...options,
     }),
   );

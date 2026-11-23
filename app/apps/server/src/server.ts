@@ -123,7 +123,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         database.db,
         store,
       ),
-    onProjectionUpdated: () => hub.broadcastResync("projection_updated"),
+    onProjectionUpdated: () => {
+      void services.afRuntime?.conflictTracker.refresh();
+      hub.broadcastResync("projection_updated");
+    },
     onInboxReady: () => {
       try {
         afInbox?.publish();

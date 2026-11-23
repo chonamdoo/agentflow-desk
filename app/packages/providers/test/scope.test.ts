@@ -300,4 +300,41 @@ describe("AfScope contract and worker wrapping", () => {
       else process.env.AFDESK_TEST = previousTest;
     }
   });
+
+  it("wrapperScript injects scope.execArgs after executable and preserves suffix tokens verbatim", async () => {
+    const fakeAfPath = join(testDir, "fake-af.sh");
+    writeFileSync(fakeAfPath, pinningAf);
+    chmodSync(fakeAfPath, 0o755);
+    const echoArgs = join(testDir, "echo-args.sh");
+    writeFileSync(echoArgs, '#!/bin/sh\nprintf "%s\\n" "$@"\n');
+    chmodSync(echoArgs, 0o755);
+
+    const scope: AfScope = {
+      run: "run-exec-args",
+      task: "t1",
+      attempt: 1,
+      statusFile: join(testDir, "status.json"),
+      afPath: fakeAfPath,
+      execArgs: ["--model", "claude-fix[1M]", "--effort", "high"],
+    };
+
+    const script = wrapperScript(scope, echoArgs);
+    expect(script).toContain("'--model' 'claude-fix[1M]' '--effort' 'high' \"$@\"");
+
+    const scriptPath = join(testDir, "wrap.sh");
+    writeFileSync(scriptPath, script, { mode: 0o755 });
+    chmodSync(scriptPath, 0o755);
+
+    const { spawnSync } = await import("node:child_process");
+    const result = spawnSync(scriptPath, ["--sdk-flag", "val"], { encoding: "utf8" });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim().split("\n")).toEqual([
+      "--model",
+      "claude-fix[1M]",
+      "--effort",
+      "high",
+      "--sdk-flag",
+      "val",
+    ]);
+  });
 });

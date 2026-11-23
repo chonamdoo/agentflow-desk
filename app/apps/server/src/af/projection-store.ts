@@ -2,7 +2,9 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   DISPLAY_PROJECT_LINK_PREFIX,
   GITHUB_DISPLAY_PREFIX,
+  mapCardRow,
   PROJECT_BOARD_PREFIX,
+  type RawCardRow,
   readCardsFromDb,
   readProjectsFromDb,
   readRunsFromDb,
@@ -54,10 +56,10 @@ export function readCardFromDb(
 ): ProjectionCardRecord | null {
   const row = client
     .prepare(
-      "SELECT project, key, origin, title, provider, host, request_id, run, card_state FROM cards WHERE project = ? AND key = ?",
+      "SELECT project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json FROM cards WHERE project = ? AND key = ?",
     )
-    .get(projectId, key) as unknown as ProjectionCardRecord | undefined;
-  return row ?? null;
+    .get(projectId, key) as RawCardRow | undefined;
+  return row ? mapCardRow(row) : null;
 }
 
 export function readBoardMetaFromDb(
@@ -145,7 +147,7 @@ export function writeProjectToDb(
 
   client.prepare("DELETE FROM cards WHERE project = ?").run(entry.id);
   const insertCard = client.prepare(
-    "INSERT INTO cards (project, key, origin, title, provider, host, request_id, run, card_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO cards (project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   for (const cardRow of entry.board.cards) {
     insertCard.run(
@@ -158,6 +160,9 @@ export function writeProjectToDb(
       cardRow.request_id ?? null,
       cardRow.run ?? null,
       cardRow.card_state,
+      Array.isArray(cardRow.exec_args) && cardRow.exec_args.length > 0
+        ? JSON.stringify(cardRow.exec_args)
+        : null,
     );
   }
 

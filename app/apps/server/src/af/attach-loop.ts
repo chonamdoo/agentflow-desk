@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { InboxItem, RunnerEvent, Session } from "@codeden/contracts";
+import type {
+  AutonomyLevel,
+  InboxItem,
+  ReasoningEffort,
+  RunnerEvent,
+  Session,
+} from "@codeden/contracts";
 import { readScopeStatus } from "@codeden/providers";
 import type { McpTokenStore } from "../mcp/tokens";
 import { errorMessage } from "../services/errors";
@@ -75,6 +81,142 @@ export interface ListInboxQuery {
   readonly status?: string | string[];
   readonly projectId?: string | null;
   readonly sessionId?: string | null;
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  return value.every((item) => typeof item === "string" && item.length > 0) ? value : undefined;
+}
+
+function resolveCardExecArgs(
+  db: ProjectionDb,
+  card: ProjectionCardRecord,
+  runRecord: { row: Record<string, unknown> } | null,
+): string[] | undefined {
+  const fromRun = asStringArray(runRecord?.row?.exec_args);
+  if (fromRun) return fromRun;
+  const boardMeta = db.getBoardMeta(card.project);
+  const matchingReq = boardMeta?.requests?.find((r) => {
+    const reqId =
+      typeof r.request_id === "string" ? r.request_id : typeof r.id === "string" ? r.id : undefined;
+    return (card.request_id && reqId === card.request_id) || (card.run && r.run === card.run);
+  });
+  const fromReq = asStringArray(matchingReq?.exec_args);
+  if (fromReq) return fromReq;
+  return asStringArray(card.exec_args);
+}
+
+function readFlagValue(
+  execArgs: readonly string[],
+  index: number,
+  names: readonly string[],
+): { value: string; nextIndex: number } | null {
+  const token = execArgs[index];
+  if (!token) return null;
+  for (const name of names) {
+    if (token === name) {
+      const next = execArgs[index + 1];
+      return next !== undefined ? { value: next, nextIndex: index + 1 } : null;
+    }
+    if (token.startsWith(`${name}=`)) {
+      return { value: token.slice(name.length + 1), nextIndex: index };
+    }
+  }
+  return null;
+}
+
+function unquoteTomlString(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function deriveOptionsFromExecArgs(execArgs: readonly string[] | undefined): {
+  model?: string;
+  effort?: ReasoningEffort;
+  autonomy?: AutonomyLevel;
+} {
+  if (!execArgs || execArgs.length === 0) return {};
+  let model: string | undefined;
+  let effort: ReasoningEffort | undefined;
+  let autonomy: AutonomyLevel | undefined;
+  let codexApproval: string | undefined;
+  let codexSandbox: string | undefined;
+  let codexNetworkAccess: boolean | undefined;
+  const efforts = new Set<string>(["minimal", "low", "medium", "high", "xhigh", "max"]);
+
+  for (let i = 0; i < execArgs.length; i += 1) {
+    const modelArg = readFlagValue(execArgs, i, ["--model", "-m"]);
+    if (modelArg) {
+      model = modelArg.value;
+      i = modelArg.nextIndex;
+      continue;
+    }
+    const effortArg = readFlagValue(execArgs, i, ["--effort"]);
+    if (effortArg) {
+      if (efforts.has(effortArg.value)) effort = effortArg.value as ReasoningEffort;
+      i = effortArg.nextIndex;
+      continue;
+    }
+    const permArg = readFlagValue(execArgs, i, ["--permission-mode"]);
+    if (permArg) {
+      if (permArg.value === "acceptEdits") autonomy = "auto";
+      else if (permArg.value === "bypassPermissions") autonomy = "full";
+      else if (permArg.value === "default") autonomy = "supervised";
+      i = permArg.nextIndex;
+      continue;
+    }
+    const approvalArg = readFlagValue(execArgs, i, ["--ask-for-approval", "-a"]);
+    if (approvalArg) {
+      codexApproval = approvalArg.value;
+      i = approvalArg.nextIndex;
+      continue;
+    }
+    const sandboxArg = readFlagValue(execArgs, i, ["--sandbox", "-s"]);
+    if (sandboxArg) {
+      codexSandbox = sandboxArg.value;
+      i = sandboxArg.nextIndex;
+      continue;
+    }
+    const configArg = readFlagValue(execArgs, i, ["--config", "-c"]);
+    if (configArg) {
+      i = configArg.nextIndex;
+      const kv = configArg.value;
+      const eqIdx = kv.indexOf("=");
+      if (eqIdx > 0) {
+        const key = kv.slice(0, eqIdx).trim();
+        const val = unquoteTomlString(kv.slice(eqIdx + 1));
+        if (key === "model_reasoning_effort" && efforts.has(val)) {
+          effort = val as ReasoningEffort;
+        } else if (key === "sandbox_workspace_write.network_access") {
+          if (val === "true") codexNetworkAccess = true;
+          else if (val === "false") codexNetworkAccess = false;
+        }
+      }
+    }
+  }
+
+  if (autonomy === undefined && (codexApproval !== undefined || codexSandbox !== undefined)) {
+    if (codexSandbox === "read-only" || codexApproval === "never") {
+      autonomy = "read_only";
+    } else if (codexApproval === "untrusted") {
+      autonomy = "supervised";
+    } else if (codexApproval === "on-request" || codexSandbox === "workspace-write") {
+      autonomy = codexNetworkAccess ? "full" : "auto";
+    }
+  }
+
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(autonomy ? { autonomy } : {}),
+  };
 }
 
 export class AfAttachLoop {
@@ -419,17 +561,22 @@ export class AfAttachLoop {
       taskStr = (rawAttempt as { task: string }).task;
     }
 
+    const execArgs = resolveCardExecArgs(this.deps.db, card, runRecord);
+    const derived = deriveOptionsFromExecArgs(execArgs);
+
     const afScope = {
       run: (runId ?? card.key) as string,
       task: taskStr,
       attempt: attemptNum,
       statusFile,
       afPath: tools.afPath,
+      ...(execArgs && execArgs.length > 0 ? { execArgs } : {}),
     };
 
     const rawProvider = runRecord?.row?.provider ?? card.provider;
     const providerId = typeof rawProvider === "string" && rawProvider ? rawProvider : "claude";
     const nowIso = new Date(this.now()).toISOString();
+    const rowModel = typeof runRecord?.row?.model === "string" ? runRecord.row.model : null;
 
     const session: Session = {
       id: sessionId,
@@ -451,9 +598,9 @@ export class AfAttachLoop {
       baseBranch: null,
       projectId: card.project,
       provider: providerId,
-      model: typeof runRecord?.row?.model === "string" ? runRecord.row.model : null,
-      effort: null,
-      autonomy: "supervised",
+      model: derived.model ?? rowModel,
+      effort: derived.effort ?? null,
+      autonomy: derived.autonomy ?? "supervised",
       planMode: false,
       resumeToken: null,
       runnerId: this.deps.runner.runnerId() ?? null,
