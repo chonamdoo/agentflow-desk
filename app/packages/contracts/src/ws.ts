@@ -129,12 +129,37 @@ export const AfRunSchema = z.object({
 });
 export type AfRun = z.infer<typeof AfRunSchema>;
 
+export const AfPrSchema = z.object({
+  run: z.string(),
+  sha: z.string(),
+  url: z.string(),
+  merged: z.boolean(),
+});
+export type AfPr = z.infer<typeof AfPrSchema>;
+
+export const AfCapacitySchema = z.object({
+  max_live_runs: z.number().int().nonnegative(),
+  counted: z.number().int().nonnegative(),
+});
+export type AfCapacity = z.infer<typeof AfCapacitySchema>;
+
+export const AfPresetSummarySchema = z.object({
+  name: z.string(),
+  provider: z.enum(["claude", "codex"]),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  autonomy: z.string().optional(),
+});
+export type AfPresetSummary = z.infer<typeof AfPresetSummarySchema>;
+
 export const AfProjectStateSchema = z.object({
   id: z.string(),
   path: z.string(),
   kit: AfBoardKitSchema.nullable().optional(),
   cards: z.array(AfCardSchema).default([]),
   runs: z.array(AfRunSchema).default([]),
+  prs: z.array(AfPrSchema).optional(),
+  capacity: AfCapacitySchema.nullable().optional(),
   hold: AfHoldStateSchema.nullable().optional(),
   scope: z
     .object({
@@ -168,6 +193,7 @@ export const AfStateSchema = z.object({
     .optional(),
   /** Host recovery timer availability reported by `af doctor`. */
   recovery: z.object({ timer: z.boolean() }).nullable().optional(),
+  presets: z.array(AfPresetSummarySchema).optional(),
   projects: z.array(AfProjectStateSchema).default([]),
   cards: z.array(AfCardSchema).default([]),
   runs: z.array(AfRunSchema).default([]),
