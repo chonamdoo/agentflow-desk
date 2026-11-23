@@ -12,9 +12,9 @@
 //! (#295).
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use af_core::ledger::Record;
 use af_core::record::Payload;
@@ -52,6 +52,13 @@ pub struct Check {
     pub fix: Option<String>,
 }
 
+impl Check {
+    fn row(&self) -> Value {
+        json!({"id": self.id, "severity": self.severity.name(), "subject": self.subject,
+               "message": self.message, "fix": self.fix})
+    }
+}
+
 fn check(
     id: &'static str,
     severity: Severity,
@@ -79,13 +86,7 @@ pub fn body(installed: bool, conformance: Vec<Value>, mut checks: Vec<Check>) ->
         .filter(|c| c.severity == Warning)
         .map(|c| c.message.as_str())
         .collect();
-    let rows: Vec<Value> = checks
-        .iter()
-        .map(|c| {
-            json!({"id": c.id, "severity": c.severity.name(), "subject": c.subject,
-                   "message": c.message, "fix": c.fix})
-        })
-        .collect();
+    let rows: Vec<Value> = checks.iter().map(Check::row).collect();
     let code = if warnings.is_empty() { 0 } else { 1 };
     let body = json!({"doctor": {
         "kit_version": crate::VERSION,
@@ -153,20 +154,7 @@ fn kit_checks(layout: &Layout, record: &KitRecord, out: &mut Vec<Check>) {
         }
     }
     if let Some((installed, here)) = af_install::stale_origin(record) {
-        out.push(check(
-            "kit.stale_origin",
-            Warning,
-            "kit",
-            format!(
-                "stale installation — this repository runs agent-flow {} ({}) but this agent-flow-kit is {} ({}); \
-                 the stack and skill checks are this kit's view — `.agent-flow/bin/af doctor` shows the installed one",
-                record.version(),
-                &installed[..installed.len().min(12)],
-                env!("CARGO_PKG_VERSION"),
-                &here[..here.len().min(12)],
-            ),
-            "agent-flow-kit install",
-        ));
+        out.push(stale_origin_check(record.version(), &installed, &here));
     }
     if std::fs::symlink_metadata(layout.leader.join(af_install::install::RECOVER)).is_ok() {
         out.push(check(
@@ -208,6 +196,90 @@ fn kit_checks(layout: &Layout, record: &KitRecord, out: &mut Vec<Check>) {
             "af install --recover",
         )),
     }
+}
+
+fn stale_origin_check(installed_version: &str, installed: &str, machine_sha: &str) -> Check {
+    check(
+        "kit.stale_origin",
+        Warning,
+        "kit",
+        format!(
+            "stale installation — this repository runs agent-flow {} ({}) but this agent-flow-kit is {} ({})",
+            installed_version,
+            &installed[..installed.len().min(12)],
+            crate::VERSION,
+            &machine_sha[..machine_sha.len().min(12)],
+        ),
+        "agent-flow-kit install",
+    )
+}
+
+pub fn annotate_relayed_report(
+    stdout: &[u8],
+    machine_sha: &str,
+) -> io::Result<Option<(String, u8)>> {
+    let mut body: Value = serde_json::from_slice(stdout)?;
+    let Some(doctor) = body.get_mut("doctor").and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
+    if doctor
+        .get("self")
+        .and_then(|s| s.get("sha256"))
+        .and_then(Value::as_str)
+        == Some(machine_sha)
+        && doctor.contains_key("kit")
+        && doctor.contains_key("project")
+        && doctor.contains_key("state_root")
+    {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir()?;
+    let common = af_git::common_dir(&cwd).map_err(|e| io::Error::other(e.to_string()))?;
+    let leader = af_install::target::leader_of(&common)
+        .ok_or_else(|| io::Error::other("repository has no leader checkout"))?;
+    let kit = crate::registry::doctor_kit(&common, &leader, machine_sha)
+        .map_err(|(why, _)| io::Error::other(why))?;
+    let (state_root, project) = doctor_state_root_and_project(&leader, &common);
+    let mut code = 0;
+    if let (Some(digest), Some(version)) = (kit["digest"].as_str(), kit["version"].as_str())
+        && digest != machine_sha
+        && let Some(checks) = doctor.get_mut("checks").and_then(Value::as_array_mut)
+    {
+        let stale = stale_origin_check(version, digest, machine_sha);
+        let index = checks.partition_point(|row| row["id"].as_str() < Some(stale.id));
+        if checks.get(index).and_then(|row| row["id"].as_str()) != Some(stale.id) {
+            checks.insert(index, stale.row());
+        }
+        let warnings: Vec<String> = checks
+            .iter()
+            .filter(|row| row["severity"] == "warning")
+            .filter_map(|row| row["message"].as_str().map(str::to_owned))
+            .collect();
+        let summary = json!({"warning": warnings.len(), "info": checks.len() - warnings.len()});
+        doctor.insert("warnings".to_owned(), json!(warnings));
+        doctor.insert("summary".to_owned(), summary);
+        code = 1;
+    }
+    if !doctor.contains_key("self")
+        && let Installed::Present(rec) = af_install::kitjson::read(&Layout::new(&leader, &common))
+    {
+        doctor.insert(
+            "self".to_owned(),
+            json!({
+                "exe": rec.binary_path().display().to_string(),
+                "sha256": rec.binary_sha256(),
+                "version": rec.version(),
+            }),
+        );
+    }
+    if !doctor.contains_key("state_root") {
+        doctor.insert("state_root".to_owned(), state_root);
+    }
+    if !doctor.contains_key("project") {
+        doctor.insert("project".to_owned(), project);
+    }
+    doctor.insert("kit".to_owned(), kit);
+    Ok(Some((crate::line(&body), code)))
 }
 
 /// The receipt's managed assets against the bytes on disk.
@@ -1230,8 +1302,10 @@ pub fn doctor_all() -> Outcome {
     let (sr, source) = af_install::state_root::state_root_and_source(&env)
         .map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = crate::registry::active_projects(&sr)?;
-    let machine_digest = crate::tools::machine_digest(&sr);
 
+    let self_info = crate::control::self_info_json();
+    let machine_sha =
+        crate::registry::machine_sha(self_info["sha256"].as_str().unwrap_or_default());
     let mut projects_json = Vec::new();
     for (id, registration) in crate::registry::resolve_registrations(&sr, &projects) {
         let proj = &projects[&id];
@@ -1251,19 +1325,35 @@ pub fn doctor_all() -> Outcome {
                 }
                 p_entries.extend(pending_run_cleanup_entries(&leader, &common));
 
-                let pj = crate::registry::read_project_json(&common).ok().flatten();
-                let pin_info = if let Some(ref p) = pj {
-                    let active_canon = fs::canonicalize(&sr).unwrap_or(sr.clone());
-                    let pinned_canon =
-                        fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
-                    (
-                        Some(p.state_root.display().to_string()),
-                        active_canon != pinned_canon,
-                    )
-                } else {
-                    (None, false)
+                let pin_info = match crate::registry::read_project_json(&common) {
+                    Ok(Some(p)) => {
+                        let active_canon = fs::canonicalize(&sr).unwrap_or(sr.clone());
+                        let pinned_canon =
+                            fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
+                        (
+                            Some(p.state_root.display().to_string()),
+                            active_canon != pinned_canon,
+                        )
+                    }
+                    Ok(None) => (None, false),
+                    Err((error, _)) => {
+                        p_entries.push(json!({"pending": ["project_pin"], "error": error}));
+                        (None, false)
+                    }
                 };
-                let kit = crate::registry::kit_summary(&common, &leader, machine_digest.as_deref());
+                let kit = match crate::registry::doctor_kit(&common, &leader, &machine_sha) {
+                    Ok(kit) => kit,
+                    Err((error, _)) => {
+                        p_entries.push(json!({"pending": ["kit"], "error": error}));
+                        json!({
+                            "version": Value::Null,
+                            "digest": Value::Null,
+                            "capabilities": [],
+                            "differs_from_machine": true,
+                            "upgradable": false,
+                        })
+                    }
+                };
                 (p_entries, pin_info.0, pin_info.1, kit)
             }
             Ok(None) => continue,
@@ -1274,12 +1364,19 @@ pub fn doctor_all() -> Outcome {
                 })],
                 None,
                 false,
-                Value::Null,
+                json!({
+                    "version": Value::Null,
+                    "digest": Value::Null,
+                    "capabilities": [],
+                    "differs_from_machine": true,
+                    "upgradable": false,
+                }),
             ),
         };
         projects_json.push(json!({
             "id": proj.id,
             "path": crate::registry::display_registry_path(&proj.path),
+            "project": {"id": proj.id, "registered": true},
             "pending_cleanup": pending,
             "kit": kit,
             "state_root": {
@@ -1291,6 +1388,7 @@ pub fn doctor_all() -> Outcome {
         }));
     }
     let body = json!({
+        "self": self_info,
         "projects": projects_json,
     });
     Ok((crate::line(&body), 0))
@@ -1369,7 +1467,7 @@ pub fn run(refresh: bool) -> Outcome {
             pending_cleanup,
             gate_openers,
             (state_root_json, project_json),
-        );
+        )?;
         return Ok((line(&body), code));
     };
     kit_checks(&layout, &record, &mut checks);
@@ -1434,7 +1532,7 @@ pub fn run(refresh: bool) -> Outcome {
         pending_cleanup,
         gate_openers,
         (state_root_json, project_json),
-    );
+    )?;
     Ok((line(&body), code))
 }
 
@@ -1496,6 +1594,11 @@ fn project_registration_checks(
     let (active_sr, source) = af_install::state_root::state_root_and_source(&env)
         .unwrap_or_else(|_| (PathBuf::new(), "unknown"));
     project_registration_checks_with_active(leader, common, &active_sr, source, checks)
+}
+
+fn doctor_state_root_and_project(leader: &Path, common: &Path) -> (Value, Value) {
+    let mut ignored = Vec::new();
+    project_registration_checks(leader, common, &mut ignored)
 }
 
 fn project_registration_checks_with_active(
@@ -1583,11 +1686,14 @@ fn attach_scope_fields(
     mut req_pending: Vec<Value>,
     gate_openers: Vec<Value>,
     (state_root_json, project_json): (Value, Value),
-) {
+) -> Result<(), (String, u8)> {
     let leader = &layout.leader;
     let common = &layout.common;
     let scope = crate::scope::doctor_scope_json(leader, common, cwd);
     let self_info = crate::scope::doctor_self_json();
+    let machine_sha =
+        crate::registry::machine_sha(self_info["sha256"].as_str().unwrap_or_default());
+    let kit = crate::registry::doctor_kit(common, leader, &machine_sha)?;
     // Union board & scope pending entries per run ID so neither hides the other (#158 M10).
     let mut by_run: BTreeMap<
         String,
@@ -1640,6 +1746,7 @@ fn attach_scope_fields(
         doc.insert("scope".to_owned(), scope);
         doc.insert("recovery".to_owned(), recovery);
         doc.insert("self".to_owned(), self_info);
+        doc.insert("kit".to_owned(), kit);
         doc.insert("limits".to_owned(), limits);
         doc.insert("pending_cleanup".to_owned(), pending);
         #[cfg(target_os = "macos")]
@@ -1649,6 +1756,7 @@ fn attach_scope_fields(
         doc.insert("state_root".to_owned(), state_root_json);
         doc.insert("project".to_owned(), project_json);
     }
+    Ok(())
 }
 
 // --- v1 residue (§32.x feat/1b-uninstall-v1) ------------------------------------------------

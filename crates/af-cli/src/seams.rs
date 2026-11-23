@@ -78,6 +78,8 @@ pub const FAULT_POINTS: &[&str] = &[
     "project.pin_write",
     "global_control.corrupt_on_read",
     "watch.ledger_read",
+    "kit.checked",
+    "kit.recover_selected",
 ];
 
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
@@ -126,6 +128,8 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "state_root_pin",
     "auto_register",
     "start_common_checks",
+    "kit_check",
+    "embedded_routing_table",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -754,8 +758,8 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 66);
-        assert_eq!(devices.len(), 44);
+        assert_eq!(points.len(), 68);
+        assert_eq!(devices.len(), 46);
         assert!(devices.contains("worker_dedicated_pgrp"));
         assert!(devices.contains("guard_parallel_reconcile"));
         assert!(devices.contains("start_common_checks"));
@@ -771,6 +775,8 @@ mod tests {
         assert!(points.contains("cleanup.before_sync"));
         assert!(points.contains("project.added"));
         assert!(points.contains("start.at_capacity"));
+        assert!(points.contains("kit.checked"));
+        assert!(points.contains("kit.recover_selected"));
         assert!(devices.contains("origin_single_run"));
         assert!(devices.contains("start_scope_unique"));
         assert!(devices.contains("pin_verb_guard"));
@@ -784,6 +790,8 @@ mod tests {
         assert!(devices.contains("state_root_pin"));
         assert!(devices.contains("auto_register"));
         assert!(devices.contains("start_common_checks"));
+        assert!(devices.contains("kit_check"));
+        assert!(devices.contains("embedded_routing_table"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

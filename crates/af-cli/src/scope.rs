@@ -3827,13 +3827,21 @@ pub(crate) fn has_residual_cache(
     run: &str,
     pinned_state_root: Option<&Path>,
 ) -> bool {
-    if common.join("agent-flow").join("cache").join(run).exists() {
+    if common
+        .join("agent-flow")
+        .join("cache")
+        .join(run)
+        .try_exists()
+        .unwrap_or(true)
+    {
         return true;
     }
-    resolved_state_roots(pinned_state_root)
-        .unwrap_or_default()
+    let Ok(roots) = resolved_state_roots(pinned_state_root) else {
+        return true;
+    };
+    roots
         .into_iter()
-        .any(|sr| sr.join("cache").join(run).exists())
+        .any(|sr| sr.join("cache").join(run).try_exists().unwrap_or(true))
 }
 
 pub(crate) fn has_residual_verify_or_cache(
@@ -3846,13 +3854,27 @@ pub(crate) fn has_residual_verify_or_cache(
 }
 
 pub(crate) fn has_residual_verify(run: &str, pinned_state_root: Option<&Path>) -> bool {
-    for sr in resolved_state_roots(pinned_state_root).unwrap_or_default() {
-        let verify_base = sr.join("verify");
-        if let Ok(repos) = fs::read_dir(&verify_base) {
-            for repo in repos.flatten() {
-                if repo.file_type().is_ok_and(|t| t.is_dir()) && repo.path().join(run).exists() {
-                    return true;
+    let Ok(roots) = resolved_state_roots(pinned_state_root) else {
+        return true;
+    };
+    for sr in roots {
+        let repos = match fs::read_dir(sr.join("verify")) {
+            Ok(repos) => repos,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        for repo in repos {
+            let Ok(repo) = repo else {
+                return true;
+            };
+            match repo.file_type() {
+                Ok(kind) if kind.is_dir() => {
+                    if repo.path().join(run).try_exists().unwrap_or(true) {
+                        return true;
+                    }
                 }
+                Ok(_) => {}
+                Err(_) => return true,
             }
         }
     }
@@ -6751,8 +6773,7 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
         });
     }
     let sj = pinned_sj.or_else(|| {
-        let env = af_install::state_root::Env::from_process();
-        let state = af_install::state_root::state_root(&env).ok()?;
+        let state = crate::registry::project_state_root(common).ok()?;
         read_scope_json(&state).ok().flatten()
     });
 

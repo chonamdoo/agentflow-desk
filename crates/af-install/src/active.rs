@@ -104,8 +104,11 @@ impl RunState {
         if self.replaced.is_some() {
             return true;
         }
+        if self.abort_marker {
+            return false;
+        }
         if self.damaged || self.io_error.is_some() {
-            return !self.abort_marker;
+            return true;
         }
         match self.tail.as_deref() {
             Some("run.done" | "run.aborted") => false,
@@ -184,7 +187,8 @@ fn runs_with_reader(
         if let Some(replaced) = replaced(runtime, &run) {
             state.replaced = Some(replaced);
         } else if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            state.abort_marker = fs::symlink_metadata(dir.join("aborted.json")).is_ok();
+            state.abort_marker =
+                fs::symlink_metadata(dir.join("aborted.json")).is_ok_and(|meta| meta.is_file());
             match read_ledger(&dir.join("ledger.jsonl")) {
                 crate::fsutil::RegularRead::Bytes(bytes) => {
                     apply_ledger_bytes(&mut state, &bytes, &run);
@@ -242,6 +246,7 @@ mod tests {
         assert!(!state(false, Some("run.done"), false, false).active());
         assert!(state(false, Some("run.created"), true, false).active());
         assert!(!state(false, Some(""), true, true).active());
+        assert!(!state(false, Some("run.created"), false, true).active());
         assert!(state(true, None, false, false).active());
     }
 

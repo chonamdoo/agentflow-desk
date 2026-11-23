@@ -121,6 +121,46 @@ pub fn state_root_and_source(env: &Env) -> Result<(PathBuf, &'static str), Strin
     state_root_and_source_with(env, process_passwd_home)
 }
 
+pub fn check_repo_alias(state: &std::path::Path, common: &std::path::Path) -> Result<(), String> {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
+        match fs::canonicalize(path) {
+            Ok(path) => Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                    return Err(e);
+                };
+                Ok(resolved_path(parent)?.join(name))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn same_inode(a: &Path, b: &Path) -> bool {
+        fs::metadata(a)
+            .ok()
+            .zip(fs::metadata(b).ok())
+            .is_some_and(|(a, b)| (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+
+    let runtime = common.join("agent-flow");
+    let error = |e| format!("state root: {e}");
+    if resolved_path(state).map_err(error)? == resolved_path(&runtime).map_err(error)?
+        || same_inode(state, &runtime)
+        || same_inode(&state.join("control.lock"), &runtime.join("control.lock"))
+    {
+        return Err(format!(
+            "state_root_alias: {} aliases repository runtime {}; choose a separate AGENT_FLOW_STATE_ROOT",
+            state.display(),
+            runtime.display()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

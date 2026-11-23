@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::fsutil;
 
 pub const SCHEMA: u64 = 2;
+pub const CURRENT_CAPABILITIES: &[&str] = &["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"];
 
 /// Paths of one repository's runtime root `<common>/agent-flow/`.
 #[derive(Clone, Debug)]

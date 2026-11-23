@@ -82,16 +82,42 @@ pub struct Options {
     origin: Option<String>,
     title: Option<String>,
     provider: Option<String>,
-    host: Option<String>,
+    pub(crate) host: Option<String>,
     task: Option<String>,
     start_args: Vec<String>,
     pub(crate) exec_args: Vec<String>,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
+    parse_with_start_args(args).map(|(opts, _)| opts)
+}
+
+pub fn takes_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--composition"
+            | "--route"
+            | "--flow"
+            | "--reason"
+            | "--spec"
+            | "--profile"
+            | "--model"
+            | "--budget"
+            | "--request-id"
+            | "--origin"
+            | "--title"
+            | "--provider"
+            | "--host"
+            | "--exec-arg"
+    )
+}
+
+fn parse_with_start_args(args: &[String]) -> Result<(Options, Vec<String>), String> {
+    let mut start_args = Vec::new();
     let mut o = Options::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        let flag_index = args.len() - it.len() - 1;
         let mut value = |flag: &str| -> Result<String, String> {
             it.next()
                 .cloned()
@@ -131,6 +157,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             _ => return Err("unexpected argument".to_owned()),
         }
+        if !matches!(arg.as_str(), "--request-id" | "--origin" | "--host") {
+            start_args.extend_from_slice(&args[flag_index..args.len() - it.len()]);
+        }
     }
     if o.flow.is_some() || o.reason.is_some() {
         if o.flow.is_none() || o.reason.is_none() {
@@ -141,7 +170,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         }
         o.composition = o.flow.clone();
     }
-    Ok(o)
+    Ok((o, start_args))
 }
 
 fn usd_number(raw: &str) -> Option<f64> {
@@ -248,12 +277,16 @@ impl From<StartInputError> for Refusal {
 
 /// `--route <file>` (proposal work-type-router §3.1·§3.4): the file read once
 /// (at most 64 KiB) and checked against the kit routing table.
-fn read_route(ctx: &Ctx, path: &str) -> Result<Value, StartInputError> {
+fn read_route_at(
+    opened: Option<&OpenedStartCheckout>,
+    cwd: &Path,
+    path: &str,
+    ids: &[String],
+) -> Result<Value, StartInputError> {
     const MAX: u64 = 64 * 1024;
-    let full = ctx.cwd.join(path);
+    let full = cwd.join(path);
     let invalid = |why: String| refuse("route_invalid", format!("--route {path}: {why}"));
-    let file = open_start_input(ctx.opened_checkout.as_ref(), &full)
-        .map_err(|e| StartInputError::read(e, invalid))?;
+    let file = open_start_input(opened, &full).map_err(|e| StartInputError::read(e, invalid))?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(invalid("not a regular file".into()).into());
     }
@@ -264,15 +297,14 @@ fn read_route(ctx: &Ctx, path: &str) -> Result<Value, StartInputError> {
     if bytes.len() as u64 > MAX {
         return Err(invalid(format!("larger than {MAX} bytes")).into());
     }
-    let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-    crate::routing::read(&format!("--route {path}"), &bytes, &ids)
+    crate::routing::read(&format!("--route {path}"), &bytes, ids)
         .map_err(|error| route_refusal(error).into())
 }
 
 /// `--flow <id>@<v> --reason <text>`: the route record `start` builds itself,
 /// checked by the same path as a `--route` file (closed shape, 512-byte
 /// reason, routing table, secret check at append).
-fn flow_route(flow: &str, reason: &str) -> R<Value> {
+fn flow_route(flow: &str, reason: &str, ids: &[String]) -> R<Value> {
     let doc = json!({
         "schema": 1,
         "choice": flow,
@@ -280,8 +312,7 @@ fn flow_route(flow: &str, reason: &str) -> R<Value> {
         "reason": reason,
         "supersedes": null,
     });
-    let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-    crate::routing::read("--flow/--reason", doc.to_string().as_bytes(), &ids).map_err(route_refusal)
+    crate::routing::read("--flow/--reason", doc.to_string().as_bytes(), ids).map_err(route_refusal)
 }
 
 /// The C0 spec path: the one file a start may exempt from its dirty check.
@@ -618,6 +649,7 @@ struct Ctx {
 }
 
 fn context(opts: &Options) -> R<Ctx> {
+    let principal = start_principal(opts)?;
     let cwd =
         std::env::current_dir().map_err(|e| refuse("cwd", format!("working directory: {e}")))?;
     let location = af_git::locate(&cwd).map_err(|e| refuse("repository", e.to_string()))?;
@@ -649,29 +681,6 @@ fn context(opts: &Options) -> R<Ctx> {
             ),
         ));
     }
-    // D10 (§13 v2.10.10): `--no-approval` is for a CI principal only.
-    let derived = principal::derive();
-    if opts.no_approval && derived == Principal::Human {
-        return Err(refuse(
-            "no_approval",
-            "--no-approval is for a CI principal (D10); this call comes from a host session or a terminal \
-             — start without it (the human approves at the chat)",
-        ));
-    }
-    // §35 6: `--harness` is the scenario harness, never a host session.
-    if opts.harness && principal::session_marker() {
-        return Err(refuse(
-            "harness",
-            "--harness is for the scenario harness; this call comes from a host session — start without it",
-        ));
-    }
-    let principal = if opts.no_approval {
-        Principal::Ci
-    } else if opts.harness {
-        Principal::Harness
-    } else {
-        derived
-    };
     let ctl = Ctl::from_record(&record, &location.common).ok_or_else(|| {
         refuse(
             "installation",
@@ -690,6 +699,32 @@ fn context(opts: &Options) -> R<Ctx> {
         registration: crate::registry::StartRegistration::default(),
         reuse_checkout: None,
         opened_checkout: None,
+    })
+}
+
+fn start_principal(opts: &Options) -> R<Principal> {
+    // D10 (§13 v2.10.10): `--no-approval` is for a CI principal only.
+    let derived = principal::derive();
+    if opts.no_approval && derived == Principal::Human {
+        return Err(refuse(
+            "no_approval",
+            "--no-approval is for a CI principal (D10); this call comes from a host session or a terminal \
+             — start without it (the human approves at the chat)",
+        ));
+    }
+    // §35 6: `--harness` is the scenario harness, never a host session.
+    if opts.harness && principal::session_marker() {
+        return Err(refuse(
+            "harness",
+            "--harness is for the scenario harness; this call comes from a host session — start without it",
+        ));
+    }
+    Ok(if opts.no_approval {
+        Principal::Ci
+    } else if opts.harness {
+        Principal::Harness
+    } else {
+        derived
     })
 }
 
@@ -847,8 +882,14 @@ pub(crate) struct Composition {
 }
 
 pub(crate) fn kit_compositions() -> BTreeMap<String, Vec<u64>> {
+    kit_compositions_from(af_install::asset_paths().iter().map(String::as_str))
+}
+
+fn kit_compositions_from<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<String, Vec<u64>> {
     let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for path in af_install::asset_paths() {
+    for path in paths {
         let parts: Vec<&str> = path.split('/').collect();
         if let ["compositions", id, file] = parts.as_slice()
             && let Some(Ok(version)) = file.strip_suffix(".yaml").map(str::parse::<u64>)
@@ -872,65 +913,76 @@ pub(crate) fn opt_in(id: &str, version: u64) -> bool {
     OPT_IN.contains(&(id, version))
 }
 
+fn composition_request(opts: &Options, decls: &Decls) -> Option<(String, &'static str)> {
+    if let Some(wanted) = &opts.composition {
+        return Some((wanted.clone(), "explicit"));
+    }
+    let pin = decls.team.as_ref()?.json.get("composition")?;
+    Some((
+        format!(
+            "{}@{}",
+            pin.get("id")?.as_str()?,
+            pin.get("version")?.as_u64()?
+        ),
+        "team_pin",
+    ))
+}
+
+fn composition_selector(wanted: &str) -> (&str, Option<u64>) {
+    match wanted.split_once('@') {
+        Some((id, version)) => (id, version.parse().ok()),
+        None => (wanted, None),
+    }
+}
+
 pub(crate) fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
     let kit = kit_compositions();
+    let (id, version, selected_by) = resolve_composition(opts, decls, &kit, OPT_IN)?;
+    let dir = if kit.contains_key(&id) {
+        format!("compositions/{id}")
+    } else {
+        crate::compose::asset_dir(&id)
+    };
+    let bytes = af_install::asset_bytes(&format!("{dir}/{version}.yaml")).expect("listed asset");
+    Ok(Composition {
+        id,
+        version,
+        bytes,
+        selected_by,
+    })
+}
+
+fn resolve_composition(
+    opts: &Options,
+    decls: &Decls,
+    kit: &BTreeMap<String, Vec<u64>>,
+    available_opt_in: &[(&str, u64)],
+) -> R<(String, u64, &'static str)> {
     if let Some(wanted) = &opts.composition {
-        let (id, version) = match wanted.split_once('@') {
-            Some((id, v)) => (id, v.parse::<u64>().ok()),
-            None => (wanted.as_str(), None),
-        };
-        if let Some((id, version)) = OPT_IN
+        let (id, version) = composition_selector(wanted);
+        if let Some((id, version)) = available_opt_in
             .iter()
             .find(|(i, v)| *i == id && version.is_none_or(|w| w == *v))
             && !kit.contains_key(*id)
         {
-            let bytes = af_install::asset_bytes(&format!(
-                "{}/{version}.yaml",
-                crate::compose::asset_dir(id)
-            ))
-            .expect("embedded opt-in asset");
-            return Ok(Composition {
-                id: (*id).to_owned(),
-                version: *version,
-                bytes,
-                selected_by: "explicit",
-            });
+            return Ok(((*id).to_owned(), *version, "explicit"));
         }
     }
-    let team_pin = decls
-        .team
-        .as_ref()
-        .and_then(|t| t.json.get("composition"))
-        .filter(|c| c.get("id").is_some());
-    let (wanted, selected_by) = match (&opts.composition, team_pin) {
-        (Some(c), _) => (c.clone(), "explicit"),
-        (None, Some(pin)) => (
+    let Some((wanted, selected_by)) = composition_request(opts, decls) else {
+        let mut r = refuse(
+            "composition_required",
             format!(
-                "{}@{}",
-                pin["id"].as_str().unwrap_or(""),
-                pin["version"].as_u64().unwrap_or(0)
+                "--composition is required while no composition is the default (§10.6); \
+                 available: {}",
+                kit.keys().cloned().collect::<Vec<_>>().join(", ")
             ),
-            "team_pin",
-        ),
-        (None, None) => {
-            let mut r = refuse(
-                "composition_required",
-                format!(
-                    "--composition is required while no composition is the default (§10.6); \
-                     available: {}",
-                    kit.keys().cloned().collect::<Vec<_>>().join(", ")
-                ),
-            );
-            r.extra
-                .insert("available".into(), json!(kit.keys().collect::<Vec<_>>()));
-            return Err(r);
-        }
+        );
+        r.extra
+            .insert("available".into(), json!(kit.keys().collect::<Vec<_>>()));
+        return Err(r);
     };
-    let (id, version) = match wanted.split_once('@') {
-        Some((id, v)) => (id.to_owned(), v.parse::<u64>().ok()),
-        None => (wanted.clone(), None),
-    };
-    let Some(versions) = kit.get(&id) else {
+    let (id, version) = composition_selector(&wanted);
+    let Some(versions) = kit.get(id) else {
         let mut r = refuse("unknown_composition", format!("no composition {wanted:?}"));
         r.extra
             .insert("available".into(), json!(kit.keys().collect::<Vec<_>>()));
@@ -946,14 +998,7 @@ pub(crate) fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
         }
         None => *versions.last().expect("listed"),
     };
-    let bytes = af_install::asset_bytes(&format!("compositions/{id}/{version}.yaml"))
-        .expect("listed asset");
-    Ok(Composition {
-        id,
-        version,
-        bytes,
-        selected_by,
-    })
+    Ok((id.to_owned(), version, selected_by))
 }
 
 // --- stacks (R15 selection order) ---------------------------------------------------------
@@ -3514,18 +3559,25 @@ fn reuse_spec_banner(
     ))
 }
 
-fn plan_inputs(opts: &Options, ctx: &Ctx, decls: &Decls, route: Option<&Value>) -> R<Composition> {
-    // Composition and declarations.
-    // Proposal work-type-router §3.1·§3.4: the agent's route is checked
-    // before the composition resolves (the routing table, V19 (a)), then
-    // bound to it (choice = --composition, the team pin wins, supersedes an
-    // aborted run). It changes only `selected_by` and adds `route.recorded`.
-    if let Some(route) = route
-        && opts.composition.is_none()
-    {
-        return Err(route_refusal(crate::routing::without_composition(route)));
+fn start_route_at(opts: &Options, cwd: &Path, ids: &[String]) -> R<Option<Value>> {
+    match (&opts.route, &opts.flow, &opts.reason) {
+        (Some(path), _, _) => read_route_at(None, cwd, path, ids)
+            .map(Some)
+            .map_err(Refusal::from),
+        (None, Some(flow), Some(reason)) => flow_route(flow, reason, ids).map(Some),
+        _ => Ok(None),
     }
-    let mut comp = composition(opts, decls)?;
+}
+
+fn validate_composition_selection(
+    opts: &Options,
+    decls: &Decls,
+    route: Option<&Value>,
+    leader: &Path,
+    common: &Path,
+    (id, version): (&str, u64),
+    ids: &[String],
+) -> R<()> {
     // Design §6 `start` (a composition mismatch is rc 2), proposal
     // work-type-router §1: the team pin wins over an explicit --composition,
     // an opt-in graph included. With --route, `routing::bind` makes the same
@@ -3533,7 +3585,7 @@ fn plan_inputs(opts: &Options, ctx: &Ctx, decls: &Decls, route: Option<&Value>) 
     if route.is_none()
         && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
     {
-        let resolved = format!("{}@{}", comp.id, comp.version);
+        let resolved = format!("{id}@{version}");
         let pinned = crate::routing::pin_label(pin);
         if pinned != resolved {
             let hint = if pin.get("id").is_some() {
@@ -3550,49 +3602,100 @@ fn plan_inputs(opts: &Options, ctx: &Ctx, decls: &Decls, route: Option<&Value>) 
                      --composition asked for {resolved}{hint} — nothing was written"
                 ),
             );
-            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
             r.extra
-                .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
+                .insert("team_pin".into(), crate::routing::team_pin_value(pin, ids));
             return Err(r);
         }
     }
     // A fan-out branch is a managed worker only (proposal parallel-fanout §8):
     // no host session ever owns a branch.
-    if opt_in(&comp.id, comp.version) && !opts.managed {
+    if opt_in(id, version) && !opts.managed {
         return Err(refuse(
             "managed_required",
             format!(
-                "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
-                comp.id, comp.version
+                "{id}@{version} runs its branches as managed workers only: start it with --managed — nothing was written"
             ),
         ));
     }
     if let Some(route) = route {
         let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
-        let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
         crate::routing::bind(
             route,
             opts.composition.as_deref(),
-            &format!("{}@{}", comp.id, comp.version),
+            &format!("{id}@{version}"),
             team_pin,
-            &ids,
+            ids,
         )
         .map_err(|r| {
             let mut refusal = route_refusal(r);
             pin_guidance(&mut refusal, opts);
             refusal
         })?;
-        crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
+        crate::routing::check_supersedes(route, &crate::runsel::all(leader, common))
             .map_err(route_refusal)?;
+    }
+    Ok(())
+}
+
+fn plan_inputs(opts: &Options, ctx: &Ctx, decls: &Decls, route: Option<&Value>) -> R<Composition> {
+    if let Some(route) = route
+        && opts.composition.is_none()
+    {
+        return Err(route_refusal(crate::routing::without_composition(route)));
+    }
+    let mut comp = composition(opts, decls)?;
+    let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+    validate_composition_selection(
+        opts,
+        decls,
+        route,
+        &ctx.leader,
+        &ctx.common,
+        (&comp.id, comp.version),
+        &ids,
+    )?;
+    if route.is_some() {
+        comp.selected_by = "agent";
+    }
+    Ok(comp)
+}
+
+fn start_composition(
+    opts: &Options,
+    decls: &Decls,
+    route: Option<&Value>,
+    leader: &Path,
+    common: &Path,
+    ids: &[String],
+) -> R<Composition> {
+    if let Some(route) = route
+        && opts.composition.is_none()
+    {
+        return Err(route_refusal(crate::routing::without_composition(route)));
+    }
+    let mut comp = composition(opts, decls)?;
+    validate_composition_selection(
+        opts,
+        decls,
+        route,
+        leader,
+        common,
+        (&comp.id, comp.version),
+        ids,
+    )?;
+    if route.is_some() {
         comp.selected_by = "agent";
     }
     Ok(comp)
 }
 
 fn start_route(opts: &Options, ctx: &Ctx) -> Result<Option<Value>, StartInputError> {
+    let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
     match (&opts.route, &opts.flow, &opts.reason) {
-        (Some(path), _, _) => read_route(ctx, path).map(Some),
-        (None, Some(flow), Some(reason)) => Ok(Some(flow_route(flow, reason)?)),
+        (Some(path), _, _) => {
+            read_route_at(ctx.opened_checkout.as_ref(), &ctx.cwd, path, &ids).map(Some)
+        }
+        (None, Some(flow), Some(reason)) => Ok(Some(flow_route(flow, reason, &ids)?)),
         _ => Ok(None),
     }
 }
@@ -3960,72 +4063,19 @@ fn plan(
     // Spec, models, skills.
     let spec = match &opts.spec {
         None => None,
-        Some(path) => {
-            // An exempted spec is the bytes read once at the dirty check (the
-            // path was never resolved a second time).
+        Some(spec) => {
             let (path, bytes) = match exempt_spec.take() {
                 Some(bytes) => (ctx.leader.join(C0_SPEC), bytes),
                 None => read_step0_spec(
                     &ctx.leader,
                     &ctx.cwd,
-                    path,
+                    spec,
                     opts.allow_dirty,
                     ctx.opened_checkout.as_ref(),
                 )?,
             };
-            let text = String::from_utf8(bytes.clone())
-                .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
-            let doc = parse_spec_doc(&text)
-                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-            let items = doc.items;
-            for (i, item) in items.iter().enumerate() {
-                if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
-                    .is_some()
-                {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove \
-                             the credential from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
-                }
-            }
-            // §5 2026-10-29: the C0 trace is an enumerated free string too.
-            let trace = doc
-                .assumptions
-                .iter()
-                .enumerate()
-                .flat_map(|(i, a)| {
-                    [
-                        (
-                            format!("assumptions[{i}].text"),
-                            a["text"].as_str().unwrap_or(""),
-                        ),
-                        (
-                            format!("assumptions[{i}].source"),
-                            a["source"].as_str().unwrap_or(""),
-                        ),
-                    ]
-                })
-                .chain(
-                    doc.decision_sources
-                        .iter()
-                        .enumerate()
-                        .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
-                );
-            for (field, text) in trace {
-                if af_core::secret::secret_shaped(text).is_some() {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.{field} is secret-shaped; remove the credential \
-                             from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
-                }
-            }
-            Some((bytes, items, doc.assumptions, doc.decision_sources))
+            let doc = validate_spec(&path, &bytes)?;
+            Some((bytes, doc.items, doc.assumptions, doc.decision_sources))
         }
     };
     let providers = providers(opts)?;
@@ -4037,13 +4087,7 @@ fn plan(
     }
     // The graph (V01–V21 on the kit asset, V19 built-in only) and the attach
     // overlay's node paths (V25·V26), before anything is written.
-    let mut policy_pinned = policy_pinned(&decls)?;
-    let mut limits: af_core::policy::Limits = serde_json::from_value(policy_pinned.clone())
-        .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
-    let ineffective_budget_request = pin_controller_budget(opts, &mut limits)?;
-    if let Some(budget) = &limits.controller_budget {
-        policy_pinned["controller_budget"] = serde_json::to_value(budget).expect("serialises");
-    }
+    let (mut policy_pinned, mut limits, ineffective_budget_request) = start_policy(opts, &decls)?;
     let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
         .map_err(|e| refuse("bundle_invalid", e))?;
     // `policy.max_parallel` (proposal parallel-fanout §3.5): pinned for a
@@ -4880,8 +4924,368 @@ fn seam_fault(point: &str) -> R<()> {
     })
 }
 
+fn start_policy(opts: &Options, decls: &Decls) -> R<(Value, af_core::policy::Limits, Option<f64>)> {
+    let mut policy_pinned = policy_pinned(decls)?;
+    let mut limits: af_core::policy::Limits = serde_json::from_value(policy_pinned.clone())
+        .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
+    let ineffective_budget_request = pin_controller_budget(opts, &mut limits)?;
+    if let Some(budget) = &limits.controller_budget {
+        policy_pinned["controller_budget"] = serde_json::to_value(budget).expect("serialises");
+    }
+    Ok((policy_pinned, limits, ineffective_budget_request))
+}
+
+enum StartCatalog<'a> {
+    Embedded { defer_unknown_composition: bool },
+    Installed(&'a InstalledStartCatalog),
+}
+
+#[derive(Debug)]
+pub struct InstalledStartCatalog {
+    route_ids: Vec<String>,
+    compositions: BTreeMap<String, Vec<u64>>,
+    opt_in: Vec<(&'static str, u64)>,
+}
+
+impl InstalledStartCatalog {
+    fn read(mut run: impl FnMut(&[&str]) -> io::Result<std::process::Output>) -> R<Self> {
+        let mut read = |args: &[&str]| {
+            let output = run(args).map_err(|error| fail("kit_catalog", error.to_string()))?;
+            if !output.status.success() {
+                return Err(fail(
+                    "kit_catalog",
+                    format!("cannot read the installed kit's {}", args.join(" ")),
+                ));
+            }
+            Ok(output.stdout)
+        };
+        let routing = read(&["composition", "list", "--routing"])?;
+        let route_ids = crate::routing::table_ids_from_bytes(&routing)
+            .map_err(|error| fail("kit_catalog", error))?;
+        let assets = read(&["kit", "assets", "--list"])?;
+        let assets =
+            std::str::from_utf8(&assets).map_err(|error| fail("kit_catalog", error.to_string()))?;
+        let compositions = kit_compositions_from(assets.lines());
+        let opt_in = OPT_IN
+            .iter()
+            .copied()
+            .filter(|(id, version)| {
+                let path = format!("{}/{version}.yaml", crate::compose::asset_dir(id));
+                assets.lines().any(|asset| asset == path)
+            })
+            .collect();
+        Ok(Self {
+            route_ids,
+            compositions,
+            opt_in,
+        })
+    }
+}
+
 /// Step 0 (CONTRACTS.md §3.4): validate ALL text, request, route, model, spec, and policy
 /// arguments BEFORE sweep and BEFORE touching `control.jsonl` (#83 #10, #85 #3, Design Change #62).
+fn validate_prestart(
+    opts: &Options,
+    cwd: &Path,
+    leader: &Path,
+    common: &Path,
+    before_install: bool,
+) -> R<()> {
+    validate_prestart_with_catalog(
+        opts,
+        cwd,
+        leader,
+        common,
+        StartCatalog::Embedded {
+            defer_unknown_composition: before_install,
+        },
+    )
+}
+
+fn validate_prestart_with_catalog(
+    opts: &Options,
+    cwd: &Path,
+    leader: &Path,
+    common: &Path,
+    catalog: StartCatalog<'_>,
+) -> R<()> {
+    if let Err((msg, code)) = crate::registry::check_state_root_pin(common, "start", &[]) {
+        return Err(Refusal {
+            rc: code,
+            code: "state_root_mismatch",
+            message: msg,
+            extra: Map::new(),
+        });
+    }
+    let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
+    if k7_mode {
+        validate_spec_arg(cwd, leader, opts)?;
+    }
+    let decls = declarations_at(leader, common).map_err(decl_refusal)?;
+    let route_and_composition = (|| -> R<Option<Value>> {
+        let embedded;
+        let ids = match catalog {
+            StartCatalog::Embedded { .. } => {
+                embedded = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+                &embedded
+            }
+            StartCatalog::Installed(catalog) => &catalog.route_ids,
+        };
+        let route = start_route_at(opts, cwd, ids)?;
+        if k7_mode {
+            validate_deferred_secrets(opts, route.as_ref())?;
+        }
+        match catalog {
+            StartCatalog::Installed(catalog) => {
+                let (id, version, _) =
+                    resolve_composition(opts, &decls, &catalog.compositions, &catalog.opt_in)?;
+                validate_composition_selection(
+                    opts,
+                    &decls,
+                    route.as_ref(),
+                    leader,
+                    common,
+                    (&id, version),
+                    ids,
+                )?;
+            }
+            StartCatalog::Embedded {
+                defer_unknown_composition,
+            } => {
+                if let Err(r) = start_composition(opts, &decls, route.as_ref(), leader, common, ids)
+                    && !(defer_unknown_composition && r.code == "unknown_composition")
+                {
+                    return Err(r);
+                }
+            }
+        }
+        Ok(route)
+    })();
+    let route_and_composition = match route_and_composition {
+        Err(r)
+            if !k7_mode
+                && matches!(
+                    r.code,
+                    "route_conflicts_team_pin" | "composition_conflicts_team_pin"
+                ) =>
+        {
+            return Err(r);
+        }
+        result => result,
+    };
+    if !k7_mode {
+        validate_spec_arg(cwd, leader, opts)?;
+    }
+    let route = route_and_composition?;
+    if !k7_mode {
+        validate_deferred_secrets(opts, route.as_ref())?;
+    }
+    if let Some(profile) = &opts.profile {
+        explicit_stack(profile)?;
+    }
+    providers(opts)?;
+    start_policy(opts, &decls)?;
+    Ok(())
+}
+
+fn validate_spec(path: &Path, bytes: &[u8]) -> R<SpecDoc> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
+    let doc = parse_spec_doc(text)
+        .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+    for (i, item) in doc.items.iter().enumerate() {
+        if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or("")).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                format!(
+                    "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove \
+                     the credential from the SPEC and start again — nothing was recorded"
+                ),
+            ));
+        }
+    }
+    let trace = doc
+        .assumptions
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| {
+            [
+                (
+                    format!("assumptions[{i}].text"),
+                    a["text"].as_str().unwrap_or(""),
+                ),
+                (
+                    format!("assumptions[{i}].source"),
+                    a["source"].as_str().unwrap_or(""),
+                ),
+            ]
+        })
+        .chain(
+            doc.decision_sources
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
+        );
+    for (field, text) in trace {
+        if af_core::secret::secret_shaped(text).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                format!(
+                    "spec.baselined.payload.{field} is secret-shaped; remove the credential \
+                     from the SPEC and start again — nothing was recorded"
+                ),
+            ));
+        }
+    }
+    Ok(doc)
+}
+
+fn validate_deferred_secrets(opts: &Options, route: Option<&Value>) -> R<()> {
+    if let Some(reason) = route.and_then(|route| route["reason"].as_str())
+        && af_core::secret::secret_shaped(reason).is_some()
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "route.recorded.payload.reason is secret-shaped — nothing was recorded",
+        ));
+    }
+    if let Some(reason) = &opts.reason
+        && af_core::secret::secret_shaped(reason).is_some()
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "--reason is secret-shaped — nothing was recorded",
+        ));
+    }
+    for model in &opts.models {
+        if af_core::secret::secret_shaped(model).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                "--model is secret-shaped — nothing was recorded",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_start_args(opts: &mut Options) -> R<()> {
+    if let Some(req_id) = opts.request_id.take() {
+        let Some(canon) = crate::control::canonicalize_uuid(&req_id) else {
+            return Err(refuse(
+                "invalid_request_id",
+                format!(
+                    "--request-id {req_id:?} is not a valid RFC 9562 36-char UUID — nothing was recorded"
+                ),
+            ));
+        };
+        opts.request_id = Some(canon);
+    }
+    if let Some(origin) = &opts.origin
+        && !crate::control::valid_origin(origin)
+    {
+        return Err(refuse(
+            "invalid_origin",
+            format!(
+                "--origin {origin:?} must match ^[a-z]+:[A-Za-z0-9_-]{{1,64}}$ — nothing was recorded"
+            ),
+        ));
+    }
+    if let Some(provider) = &opts.provider
+        && !crate::control::valid_provider(provider)
+    {
+        return Err(refuse(
+            "invalid_provider",
+            format!("--provider {provider:?} must be `claude` or `codex` — nothing was recorded"),
+        ));
+    }
+    if let Some(title) = &opts.title
+        && af_core::secret::secret_shaped(title).is_some()
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "--title is secret-shaped — nothing was recorded",
+        ));
+    }
+    let early_text_fields: [(&str, Option<&str>); 7] = [
+        ("--origin", opts.origin.as_deref()),
+        ("--flow", opts.flow.as_deref()),
+        ("--composition", opts.composition.as_deref()),
+        ("--profile", opts.profile.as_deref()),
+        ("--spec", opts.spec.as_deref()),
+        ("--route", opts.route.as_deref()),
+        ("--host", opts.host.as_deref()),
+    ];
+    for (flag, val) in early_text_fields {
+        if let Some(text) = val
+            && af_core::secret::secret_shaped(text).is_some()
+        {
+            return Err(refuse(
+                "secret_shaped",
+                format!("{flag} is secret-shaped — nothing was recorded"),
+            ));
+        }
+    }
+    if opts
+        .exec_args
+        .iter()
+        .any(|arg| af_core::secret::secret_shaped(arg).is_some())
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "--exec-arg is secret-shaped — nothing was recorded",
+        ));
+    }
+    if opts.request_id.is_some() || opts.origin.is_some() {
+        validate_deferred_secrets(opts, None)?;
+    }
+    start_principal(opts).map(|_| ())
+}
+
+fn read_spec_arg(
+    cwd: &Path,
+    leader: &Path,
+    spec: &str,
+    allow_dirty: bool,
+    exempt: Option<Vec<u8>>,
+) -> Result<(PathBuf, Vec<u8>), StartInputError> {
+    if !is_lexical_c0_spec(leader, cwd, spec) {
+        let path = cwd.join(spec);
+        let bytes = open_start_input(None, &path).and_then(|mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let bytes = bytes.map_err(|e| {
+            StartInputError::read(e, |why| {
+                refuse("spec_invalid", format!("{}: {why}", path.display()))
+            })
+        })?;
+        return Ok((path, bytes));
+    }
+    let path = leader.join(C0_SPEC);
+    let bytes = match exempt {
+        Some(bytes) => bytes,
+        None => read_nofollow(leader, C0_SPEC, SPEC_EXEMPT_MAX).map_err(|e| {
+            let code =
+                if !allow_dirty && e.to_string().contains("larger than the exempt spec limit") {
+                    "dirty_leader"
+                } else {
+                    "spec_invalid"
+                };
+            StartInputError::read(e, |why| refuse(code, format!("{}: {why}", path.display())))
+        })?,
+    };
+    Ok((path, bytes))
+}
+
+fn validate_spec_arg(cwd: &Path, leader: &Path, opts: &Options) -> R<()> {
+    if let Some(spec) = &opts.spec {
+        let (path, bytes) = read_spec_arg(cwd, leader, spec, opts.allow_dirty, None)?;
+        validate_spec(&path, &bytes)?;
+    }
+    Ok(())
+}
+
 fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
     validate_text_args_step0(opts)?;
     // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
@@ -4909,6 +5313,17 @@ fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
             )
             .into());
         }
+    }
+    if opts
+        .exec_args
+        .iter()
+        .any(|arg| af_core::secret::secret_shaped(arg).is_some())
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "--exec-arg is secret-shaped — nothing was recorded",
+        )
+        .into());
     }
     let delayed_secret = if opts
         .reason
@@ -4970,6 +5385,39 @@ fn matches_saved_start_args(opts: &Options, request: &crate::control::StartReque
         .as_ref()
         .is_none_or(|origin| *origin == request.origin)
         && request.start_args.as_deref() == Some(opts.start_args.as_slice())
+}
+
+fn ensure_current_kit(ctx: &Ctx) -> R<()> {
+    crate::registry::check_state_root_pin(&ctx.common, "start", &[]).map_err(|(message, rc)| {
+        Refusal {
+            rc,
+            code: "state_root_mismatch",
+            message,
+            extra: Map::new(),
+        }
+    })?;
+
+    let installed =
+        crate::registry::read_start_kit(&ctx.common, &ctx.leader).map_err(|(message, rc)| {
+            Refusal {
+                rc,
+                code: "kit_check",
+                message,
+                extra: Map::new(),
+            }
+        })?;
+    if matches!(installed, Installed::Present(record)
+        if record.binary_sha256() == ctx.record.binary_sha256()
+            && af_install::launcher::running_installed(&record))
+    {
+        return Ok(());
+    }
+    Err(Refusal {
+        rc: 3,
+        code: "busy",
+        message: "the kit changed during start; run af start again".to_owned(),
+        extra: Map::new(),
+    })
 }
 
 fn saved_start_replay(
@@ -5333,28 +5781,30 @@ fn read_step0_spec(
     leader: &Path,
     cwd: &Path,
     spec_arg: &str,
-    allow_dirty: bool,
+    _allow_dirty: bool,
     opened: Option<&OpenedStartCheckout>,
 ) -> Result<(PathBuf, Vec<u8>), StartInputError> {
-    let (path, bytes) = if !allow_dirty && is_lexical_c0_spec(leader, cwd, spec_arg) {
-        (
-            leader.join(C0_SPEC),
-            read_nofollow_limited(leader, C0_SPEC, None),
-        )
-    } else {
-        let path = cwd.join(spec_arg);
-        let bytes = open_start_input(opened, &path).and_then(|mut file| {
+    if is_lexical_c0_spec(leader, cwd, spec_arg) {
+        let path = leader.join(C0_SPEC);
+        let bytes = read_nofollow_limited(leader, C0_SPEC, None).map_err(|e| {
+            StartInputError::read(e, |why| {
+                refuse("spec_invalid", format!("{}: {why}", path.display()))
+            })
+        })?;
+        return Ok((path, bytes));
+    }
+    let path = cwd.join(spec_arg);
+    let bytes = open_start_input(opened, &path)
+        .and_then(|mut file| {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
             Ok(bytes)
-        });
-        (path, bytes)
-    };
-    let bytes = bytes.map_err(|e| {
-        StartInputError::read(e, |why| {
-            refuse("spec_invalid", format!("{}: {why}", path.display()))
         })
-    })?;
+        .map_err(|e| {
+            StartInputError::read(e, |why| {
+                refuse("spec_invalid", format!("{}: {why}", path.display()))
+            })
+        })?;
     Ok((path, bytes))
 }
 
@@ -5638,6 +6088,7 @@ fn prepare_request(
     })?;
 
     verify_registration(ctx)?;
+    ensure_current_kit(ctx)?;
     let ctl_state = crate::control::read(&ctx.common)
         .map_err(|e| fail("io", format!("{e}")))?
         .unwrap_or_default();
@@ -5919,6 +6370,7 @@ fn existing_run_report(ctx: &Ctx, run: &str) -> R<(String, u8)> {
         "ws": ws_json,
         "decision": serde_json::to_value(&decision).expect("serialises"),
         "idempotent": true,
+        "self": crate::control::self_info_json(),
     });
     let status = project::status_json(run, &ws_name, &read.ledger.records, &decision, None);
     let mut out = crate::line(&report);
@@ -6270,6 +6722,7 @@ fn write_journaled(
         crate::control::LockError::Io(ioe) => io_fail("control.lock", ioe),
     })?;
     verify_registration(ctx)?;
+    ensure_current_kit(ctx)?;
     let ctl_state = crate::control::read(common)
         .map_err(|e| fail("io", format!("{e}")))?
         .unwrap_or_default();
@@ -6531,6 +6984,126 @@ fn parse_error(args: &[String], error: &str) -> (String, u8) {
     (format!("{prefix}: {error}\n{USAGE}"), 2)
 }
 
+pub fn validate_before_install(
+    args: &[String],
+    cwd: &Path,
+    leader: &Path,
+    common: &Path,
+    read_catalog: Option<impl FnMut(&[&str]) -> io::Result<std::process::Output>>,
+) -> Result<Option<InstalledStartCatalog>, (String, u8)> {
+    let (mut opts, start_args) = parse_start_args(args)?;
+    opts.start_args = start_args;
+    let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
+    let outcome = (|| {
+        validate_start_args(&mut opts)?;
+        if saved_start_replay(&opts, common)?.is_some() {
+            return Ok(None);
+        }
+        let Some(read_catalog) = read_catalog else {
+            validate_prestart(&opts, cwd, leader, common, true)?;
+            return Ok(None);
+        };
+        let catalog = InstalledStartCatalog::read(read_catalog)?;
+        validate_prestart_with_catalog(
+            &opts,
+            cwd,
+            leader,
+            common,
+            StartCatalog::Installed(&catalog),
+        )?;
+        Ok(Some(catalog))
+    })();
+    report_outcome(outcome, k7_mode)
+}
+
+pub fn validate_installed_start(
+    args: &[String],
+    cwd: &Path,
+    leader: &Path,
+    common: &Path,
+    catalog: &InstalledStartCatalog,
+) -> Result<(), (String, u8)> {
+    let (opts, _) = parse_start_args(args)?;
+    report_outcome(
+        validate_prestart_with_catalog(
+            &opts,
+            cwd,
+            leader,
+            common,
+            StartCatalog::Installed(catalog),
+        ),
+        opts.request_id.is_some() || opts.origin.is_some(),
+    )
+}
+
+pub fn validate_machine_composition(
+    args: &[String],
+    cwd: &Path,
+    leader: &Path,
+    common: &Path,
+) -> Result<(), (String, u8)> {
+    let (mut opts, start_args) = parse_start_args(args)?;
+    opts.start_args = start_args;
+    let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
+    let outcome = (|| {
+        validate_start_args(&mut opts)?;
+        if saved_start_replay(&opts, common)?.is_some() {
+            return Ok(());
+        }
+        validate_prestart(&opts, cwd, leader, common, false)
+    })();
+    report_outcome(outcome, k7_mode)
+}
+
+pub fn rewrite_legacy_c0_spec(
+    raw_args: &[std::ffi::OsString],
+    cwd: &Path,
+    leader: &Path,
+) -> Vec<std::ffi::OsString> {
+    let mut out = raw_args.to_vec();
+    let mut i = 1;
+    while i < out.len() {
+        let token = out[i].to_string_lossy().into_owned();
+        if token == "--spec" && i + 1 < out.len() {
+            let spec_val = out[i + 1].to_string_lossy().into_owned();
+            if is_lexical_c0_spec(leader, cwd, &spec_val) {
+                out[i + 1] = if lexical(cwd) == lexical(leader) {
+                    std::ffi::OsString::from(C0_SPEC)
+                } else {
+                    leader.join(C0_SPEC).into_os_string()
+                };
+            }
+            i += 2;
+        } else if takes_value(&token) && i + 1 < out.len() {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn start_kit_requirements(args: &[String]) -> Result<&'static str, (String, u8)> {
+    let (opts, _) = parse_start_args(args)?;
+    let capability = if !opts.exec_args.is_empty() {
+        "afdesk/3"
+    } else if opts.host.is_some() {
+        "afdesk/2"
+    } else {
+        "afdesk/1"
+    };
+    Ok(capability)
+}
+
+fn parse_start_args(args: &[String]) -> Result<(Options, Vec<String>), (String, u8)> {
+    let (opts, start_args) =
+        parse_with_start_args(args).map_err(|error| parse_error(args, &error))?;
+    if !start_args_fit(&start_args) {
+        return Err(("start: start_args exceeds 64 KiB cap".to_owned(), 2));
+    }
+    Ok((opts, start_args))
+}
+
 pub(crate) fn validate_relay_task(
     args: &[String],
     last_arg: Option<&OsStr>,
@@ -6614,7 +7187,6 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
                 .flatten()
                 .any(|path| Path::new(path).is_relative()))
         .then(|| opts.start_args.clone());
-        // Step 0: validate ALL args (and canonicalize request_id) before sweep and control.jsonl.
         let missing_input = match validate_step0(&opts, &ctx) {
             Ok(()) => None,
             Err(StartInputError::Missing(refusal)) if replay => Some(refusal),
@@ -6632,6 +7204,9 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
             resolve_replay_paths(&mut opts, &ctx.cwd, &ctx.leader)?;
         }
         let state = state_root()?;
+        if let Some(why) = unsafe_dir(&state) {
+            return Err(refuse("state_root", why));
+        }
         let repo_id = match af_install::repoid::read(&ctx.common) {
             Ok(id) => Some(id),
             Err(e)
@@ -6647,7 +7222,6 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
         check_state_root(&state, repo_id.as_deref())?;
         ctx.registration = crate::registry::auto_register(&ctx.common, ctx.principal)
             .map_err(registration_refusal)?;
-        // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
         crate::reconcile::sweep_repo_until_with_request(
             &ctx.leader,
             &ctx.common,
@@ -6721,6 +7295,7 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
                 }
                 if journal::exists(&ctx.common, rid) {
                     let rb_lock = acquire_create_lock()?;
+                    ensure_current_kit(&ctx)?;
                     // S5 (#125 B1): hold `control.lock` under `worktree-create.lock` while verifying
                     // absence of tombstone and executing `rollback_request()`.
                     let rb_ctl_lock = crate::control::TimedLock::acquire(
@@ -6844,8 +7419,6 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
             }
         };
 
-        // Step 6: acquire worktree-create.lock (60s + .owner + >60s holder kill per §6.5(c)),
-        // re-check tombstone/genesis, roll back any dead starter's journal, then write.
         let create_lock = acquire_create_lock()?;
         {
             // S5 (#125 B1): hold `control.lock` under `worktree-create.lock` across tombstone check
@@ -6983,6 +7556,7 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
         }
         let mut report = plan.report.clone();
         report["setup"] = setup;
+        report["self"] = crate::control::self_info_json();
         let read = af_core::read(&genesis, &plan.run);
         let decision = af_core::decide_read(&read);
         let kit = match af_install::self_installation() {
@@ -7020,6 +7594,10 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
         Ok(out) => Ok(out),
         Err(r) => Err(report_refusal(r, k7_mode)),
     }
+}
+
+fn report_outcome<T>(outcome: R<T>, k7_mode: bool) -> Result<T, (String, u8)> {
+    outcome.map_err(|r| report_refusal(r, k7_mode))
 }
 
 fn report_refusal(mut r: Refusal, k7_mode: bool) -> (String, u8) {
@@ -7212,6 +7790,52 @@ mod tests {
         for reuse in [true, false] {
             let refusal = recorded_reuse_checkout(reuse, &request).unwrap_err();
             assert_eq!((refusal.code, refusal.rc), ("reuse_checkout_unverified", 2));
+        }
+    }
+
+    #[test]
+    fn legacy_start_checks_the_installed_catalog_before_registration() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let root = scratch("legacy-catalog");
+        let leader = root.join("leader");
+        let common = leader.join(".git");
+        fs::create_dir_all(&common).unwrap();
+        let catalog = |args: &[&str]| {
+            let bytes: &[u8] = match args {
+                ["composition", "list", "--routing"] => {
+                    b"schema: 1\nentries:\n  - {id: legacy@1, ends_in: pr}\n"
+                }
+                ["kit", "assets", "--list"] => b"compositions/legacy/1.yaml\n",
+                _ => panic!("unexpected catalog request: {args:?}"),
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: bytes.to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+        for name in ["legacy", "legacy@1"] {
+            validate_before_install(
+                &args(&["--composition", name]),
+                &leader,
+                &leader,
+                &common,
+                Some(catalog),
+            )
+            .unwrap();
+        }
+        for name in ["legacy@2", "core-stage1@1"] {
+            let (message, code) = validate_before_install(
+                &args(&["--composition", name]),
+                &leader,
+                &leader,
+                &common,
+                Some(catalog),
+            )
+            .unwrap_err();
+            assert_eq!(code, 2);
+            assert!(message.contains("no composition"));
         }
     }
 
@@ -8090,11 +8714,8 @@ mod tests {
             leader_spec
         );
         assert_eq!(
-            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", true, None)
-                .map_err(Refusal::from)
-                .unwrap_err()
-                .code,
-            "spec_invalid"
+            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", true, None).unwrap(),
+            (leader.join(C0_SPEC), leader_spec.to_vec())
         );
         assert_eq!(
             read_step0_spec(&leader, &leader, "./x/../docs/real.md", false, None)
@@ -8298,5 +8919,444 @@ mod tests {
         assert_eq!(err.code, "secret_shaped");
         assert_eq!(err.rc, 2);
         assert!(!err.message.contains(&secret));
+    }
+
+    #[test]
+    fn tombstone_refused_request_records_valid_start_cancelled() {
+        let root = scratch("tombstone-refused");
+        let common = root.join("git-common");
+        fs::create_dir_all(&common).unwrap();
+        let req_id = "0192f3a4-5b6c-7000-8000-000000000001";
+        let run_id = uuidv7().unwrap();
+        {
+            let lock = crate::control::TimedLock::acquire(
+                &crate::control::control_lock_path(&common),
+                "test-setup",
+                std::time::Duration::from_secs(5),
+                crate::control::HolderKillPolicy::Never,
+            )
+            .unwrap();
+            crate::control::append_under_lock(
+                &common,
+                &lock,
+                "start.requested",
+                json!({
+                    "request_id": req_id,
+                    "origin": "card:refused",
+                    "run": run_id,
+                    "by": "human",
+                }),
+            )
+            .unwrap();
+        }
+        let record = KitRecord::parse(
+            json!({
+                "schema": af_install::kitjson::SCHEMA,
+                "generation": 1,
+                "kit": {"version": "test", "target": "test", "artifact_digest": "0".repeat(64)},
+                "root": {"leader": &root, "common_dir": &common},
+                "binary": {"path": "/usr/bin/true", "sha256": "0".repeat(64)},
+                "toolchain": {"git": {"path": "/usr/bin/git", "sha256": "0".repeat(64)}},
+                "hooks": {},
+                "managed_hooks": {},
+                "host_registrations": {},
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let ctl = Ctl::from_record(&record, &common).unwrap();
+        let ctx = Ctx {
+            cwd: root.clone(),
+            top: root.clone(),
+            linked: false,
+            leader: root.clone(),
+            common: common.clone(),
+            record,
+            ctl,
+            principal: Principal::Human,
+            registration: crate::registry::StartRegistration::default(),
+            reuse_checkout: None,
+            opened_checkout: None,
+        };
+        tombstone_refused_request(&ctx, req_id, "dirty_leader").unwrap();
+        let ctl = crate::control::read(&common).unwrap().unwrap();
+        let cancelled = ctl.cancellation(req_id).unwrap();
+        assert_eq!(cancelled.request_id, req_id);
+        assert_eq!(cancelled.cause, "refused:dirty_leader");
+        assert_eq!(cancelled.by.as_deref(), Some("human"));
+        let count_after_first = ctl.records.len();
+
+        tombstone_refused_request(&ctx, req_id, "dirty_leader").unwrap();
+        let ctl2 = crate::control::read(&common).unwrap().unwrap();
+        assert_eq!(ctl2.records.len(), count_after_first);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step0_validates_spec_and_secrets_before_composition_required() {
+        let root = scratch("step0-order");
+        let leader = root.join("leader");
+        let common = leader.join(".git");
+        fs::create_dir_all(&common).unwrap();
+        let secret = format!("ghp_{}", "x".repeat(36));
+
+        let (mut opts, _) = parse_start_args(&args(&["--spec", "missing.md"])).unwrap();
+        validate_start_args(&mut opts).unwrap();
+        let err = validate_prestart(&opts, &leader, &leader, &common, true).unwrap_err();
+        assert_eq!(err.code, "spec_invalid");
+        assert!(err.message.contains("missing.md"), "{}", err.message);
+
+        let (mut opts, _) = parse_start_args(&args(&["--title", &secret])).unwrap();
+        let err = validate_start_args(&mut opts).unwrap_err();
+        assert_eq!(err.code, "secret_shaped");
+        assert!(!err.message.contains(&secret));
+
+        let (mut opts, _) = parse_start_args(&args(&["--spec", &secret])).unwrap();
+        let err = validate_start_args(&mut opts).unwrap_err();
+        assert_eq!(err.code, "secret_shaped");
+        assert!(!err.message.contains(&secret));
+
+        let huge = "x".repeat(65537);
+        let (msg, code) = parse_start_args(&args(&["--title", &huge])).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(msg.contains("64 KiB cap"), "{msg}");
+
+        let (mut opts, _) =
+            parse_start_args(&args(&["--flow", "bugfix@1", "--reason", &secret])).unwrap();
+        validate_start_args(&mut opts).unwrap();
+        let err = validate_prestart(&opts, &leader, &leader, &common, true).unwrap_err();
+        assert_eq!(err.code, "secret_shaped");
+        assert!(err.message.contains("secret-shaped"), "{}", err.message);
+        assert!(!err.message.contains(&secret));
+
+        let (mut opts, _) =
+            parse_start_args(&args(&["--flow", "missing-flow@99", "--reason", "test"])).unwrap();
+        validate_start_args(&mut opts).unwrap();
+        let err = validate_prestart(&opts, &leader, &leader, &common, true).unwrap_err();
+        assert_eq!(err.code, "route_not_in_table");
+        assert!(
+            err.message.contains("not in the kit routing table"),
+            "{}",
+            err.message
+        );
+
+        let spec_path = root.join("spec.md");
+        fs::write(&spec_path, "- S1: ok (verify: manual)\n").unwrap();
+        let spec_str = spec_path.to_str().unwrap();
+        let (mut opts, _) =
+            parse_start_args(&args(&["--composition", "core-stage1", "--spec", spec_str])).unwrap();
+        validate_start_args(&mut opts).unwrap();
+        validate_prestart(&opts, &leader, &leader, &common, true).unwrap();
+
+        fs::create_dir_all(leader.join(".agent-flow")).unwrap();
+        fs::write(leader.join(C0_SPEC), "- S1: ok (verify: manual)\n").unwrap();
+        let (mut opts, _) = parse_start_args(&args(&[
+            "--flow",
+            "bugfix@1",
+            "--reason",
+            "why",
+            "--spec",
+            "./x/../.agent-flow/spec.md",
+        ]))
+        .unwrap();
+        validate_start_args(&mut opts).unwrap();
+        validate_prestart(&opts, &leader, &leader, &common, true).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step0_checks_flow_and_route_against_installed_catalog() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let root = scratch("step0-installed-catalog");
+        let common = root.join(".git");
+        fs::create_dir_all(&common).unwrap();
+        let route = root.join("route.json");
+        fs::write(
+            &route,
+            json!({
+            "schema": 1, "choice": "parallel@7", "considered": ["legacy-other@1"],
+                "reason": "why", "supersedes": null,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let read_catalog = |args: &[&str]| {
+            let bytes: &[u8] = match args {
+                ["composition", "list", "--routing"] => b"schema: 1\nentries:\n  - {id: legacy-only@7, ends_in: pr}\n  - {id: legacy-other@1, ends_in: report}\n  - {id: parallel@7, ends_in: pr}\n",
+                ["kit", "assets", "--list"] => b"compositions/core-stage1/2.yaml\ncompositions/legacy-only/7.yaml\ncompositions/parallel/7.yaml\n",
+                _ => panic!("unexpected catalog request: {args:?}"),
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: bytes.to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+        for argv in [
+            args(&["--flow", "legacy-only@7", "--reason", "why"]),
+            args(&[
+                "--composition",
+                "parallel",
+                "--route",
+                route.to_str().unwrap(),
+            ]),
+        ] {
+            let (opts, _) = parse_start_args(&argv).unwrap();
+            assert_eq!(
+                validate_prestart(&opts, &root, &root, &common, true)
+                    .unwrap_err()
+                    .code,
+                "route_not_in_table"
+            );
+            validate_before_install(&argv, &root, &root, &common, Some(read_catalog)).unwrap();
+        }
+        let (message, code) = validate_before_install(
+            &args(&["--flow", "bugfix@1", "--reason", "why"]),
+            &root,
+            &root,
+            &common,
+            Some(read_catalog),
+        )
+        .unwrap_err();
+        assert_eq!(code, 2);
+        assert!(
+            message.contains("not in the kit routing table"),
+            "{message}"
+        );
+        fs::create_dir(root.join(".agent-flow")).unwrap();
+        fs::write(
+            root.join(".agent-flow/team.yaml"),
+            "schema: 1\ncomposition: {id: core-stage1, version: 2}\n",
+        )
+        .unwrap();
+        let argv = args(&["--composition", "core-stage1"]);
+        let (opts, _) = parse_start_args(&argv).unwrap();
+        assert_eq!(
+            validate_prestart(&opts, &root, &root, &common, true)
+                .unwrap_err()
+                .code,
+            "composition_conflicts_team_pin"
+        );
+        validate_before_install(&argv, &root, &root, &common, Some(read_catalog)).unwrap();
+        assert!(!common.join("agent-flow").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step0_preserves_team_pin_conflict_priority_for_legacy_starts() {
+        let root = scratch("step0-team-pin");
+        let leader = root.join("leader");
+        let common = leader.join(".git");
+        fs::create_dir_all(&common).unwrap();
+        fs::create_dir_all(leader.join(".agent-flow")).unwrap();
+        fs::write(
+            leader.join(".agent-flow/team.yaml"),
+            "schema: 1\ncomposition: {id: core-stage1, version: 1}\n",
+        )
+        .unwrap();
+        fs::write(leader.join(C0_SPEC), "- S1: ok (verify: manual)\n").unwrap();
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+
+        let reason_with_secret = format!("token {secret}");
+        let (mut opts, _) = parse_start_args(&args(&[
+            "--flow",
+            "bugfix@1",
+            "--reason",
+            &reason_with_secret,
+            "--spec",
+            C0_SPEC,
+        ]))
+        .unwrap();
+        validate_start_args(&mut opts).unwrap();
+        let err = validate_prestart(&opts, &leader, &leader, &common, true).unwrap_err();
+        assert_eq!(err.code, "route_conflicts_team_pin");
+        assert!(!err.extra.contains_key("retry") && !err.extra.contains_key("ask"));
+        assert!(!err.message.contains(&secret));
+
+        let model_with_secret = format!("worker=codex:{secret}");
+        let (mut opts, _) = parse_start_args(&args(&[
+            "--flow",
+            "bugfix@1",
+            "--reason",
+            "why",
+            "--spec",
+            C0_SPEC,
+            "--model",
+            &model_with_secret,
+        ]))
+        .unwrap();
+        validate_start_args(&mut opts).unwrap();
+        let err = validate_prestart(&opts, &leader, &leader, &common, true).unwrap_err();
+        assert_eq!(err.code, "route_conflicts_team_pin");
+        assert!(!err.extra.contains_key("retry") && !err.extra.contains_key("ask"));
+
+        let (opts, _) = parse_start_args(&args(&[
+            "--flow",
+            "bugfix@1",
+            "--reason",
+            "why",
+            "--spec",
+            "missing.md",
+        ]))
+        .unwrap();
+        for before_install in [true, false] {
+            let err =
+                validate_prestart(&opts, &leader, &leader, &common, before_install).unwrap_err();
+            assert_eq!(err.code, "route_conflicts_team_pin");
+        }
+
+        let (opts, _) = parse_start_args(&args(&["--spec", "missing.md"])).unwrap();
+        let err = validate_prestart(&opts, &leader, &leader, &common, true).unwrap_err();
+        assert_eq!(err.code, "spec_invalid");
+
+        let (mut opts, _) = parse_start_args(&args(&[
+            "--request-id",
+            "0192f3a4-5b6c-7000-8000-000000000001",
+            "--origin",
+            "card:x",
+            "--flow",
+            "bugfix@1",
+            "--reason",
+            &reason_with_secret,
+            "--spec",
+            C0_SPEC,
+        ]))
+        .unwrap();
+        let err = validate_start_args(&mut opts).unwrap_err();
+        assert_eq!(err.code, "secret_shaped");
+        assert!(!err.message.contains(&secret));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_legacy_c0_spec_canonicalizes_exempt_path_only() {
+        let root = scratch("rewrite-c0-spec");
+        let leader = root.join("leader");
+        let sub = leader.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+
+        let to_os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+
+        assert_eq!(
+            rewrite_legacy_c0_spec(
+                &to_os(&[
+                    "start",
+                    "--allow-dirty",
+                    "--spec",
+                    "./x/../.agent-flow/spec.md"
+                ]),
+                &leader,
+                &leader,
+            ),
+            to_os(&["start", "--allow-dirty", "--spec", C0_SPEC])
+        );
+        assert_eq!(
+            rewrite_legacy_c0_spec(
+                &to_os(&[
+                    "start",
+                    "--spec",
+                    "../x/../.agent-flow/spec.md",
+                    "--composition",
+                    "core-stage1"
+                ]),
+                &sub,
+                &leader,
+            ),
+            vec![
+                std::ffi::OsString::from("start"),
+                std::ffi::OsString::from("--spec"),
+                leader.join(C0_SPEC).into_os_string(),
+                std::ffi::OsString::from("--composition"),
+                std::ffi::OsString::from("core-stage1"),
+            ]
+        );
+        assert_eq!(
+            rewrite_legacy_c0_spec(
+                &to_os(&[
+                    "start",
+                    "--reason",
+                    "--spec",
+                    "--spec",
+                    "./x/../.agent-flow/spec.md"
+                ]),
+                &leader,
+                &leader,
+            ),
+            to_os(&["start", "--reason", "--spec", "--spec", C0_SPEC])
+        );
+        assert_eq!(
+            rewrite_legacy_c0_spec(&to_os(&["start", "--spec", "other.md"]), &leader, &leader,),
+            to_os(&["start", "--spec", "other.md"])
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step0_validates_profile_syntax_and_defers_unknown_composition_before_relay() {
+        let root = scratch("step0-profile-comp");
+        let leader = root.join("leader");
+        let common = leader.join(".git");
+        fs::create_dir_all(&common).unwrap();
+
+        for extra in [
+            vec![],
+            vec![
+                "--request-id",
+                "0192f3a4-5b6c-7000-8000-000000000001",
+                "--origin",
+                "card:prof",
+            ],
+        ] {
+            let mut argv = vec!["--composition", "core-stage1", "--profile", ":bad"];
+            argv.extend(extra);
+            let (mut opts, _) = parse_start_args(&args(&argv)).unwrap();
+            validate_start_args(&mut opts).unwrap();
+            for before_install in [true, false] {
+                let err = validate_prestart(&opts, &leader, &leader, &common, before_install)
+                    .unwrap_err();
+                assert_eq!(err.code, "unknown_profile", "{argv:?} {before_install}");
+            }
+        }
+
+        let (mut opts, _) = parse_start_args(&args(&["--composition", "kit-only@1"])).unwrap();
+        validate_start_args(&mut opts).unwrap();
+        validate_prestart(&opts, &leader, &leader, &common, true).unwrap();
+        let err = validate_prestart(&opts, &leader, &leader, &common, false).unwrap_err();
+        assert_eq!(err.code, "unknown_composition");
+
+        let (mut opts, _) = parse_start_args(&args(&["--profile", ":bad"])).unwrap();
+        validate_start_args(&mut opts).unwrap();
+        let err = validate_prestart(&opts, &leader, &leader, &common, true).unwrap_err();
+        assert_eq!(err.code, "composition_required");
+
+        fs::create_dir_all(leader.join(".agent-flow")).unwrap();
+        fs::write(
+            leader.join(".agent-flow/team.yaml"),
+            "schema: 1\ncomposition: {id: core-stage1, version: 1}\n",
+        )
+        .unwrap();
+        let (mut opts, _) = parse_start_args(&args(&[
+            "--composition",
+            "bugfix@1",
+            "--spec",
+            "missing.md",
+            "--profile",
+            ":bad",
+        ]))
+        .unwrap();
+        validate_start_args(&mut opts).unwrap();
+        let err = validate_prestart(&opts, &leader, &leader, &common, true).unwrap_err();
+        assert_eq!(err.code, "composition_conflicts_team_pin");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

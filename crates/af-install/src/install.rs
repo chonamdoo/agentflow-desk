@@ -104,7 +104,7 @@ pub const GITCONFIG: &str = "\
 
 /// Paths below the leader (the runtime root is `<leader>/.git/agent-flow`).
 pub const BINARY: &str = ".git/agent-flow/kit/bin/af";
-pub(crate) const KIT: &str = ".git/agent-flow/kit";
+pub const KIT: &str = ".git/agent-flow/kit";
 pub(crate) const KIT_JSON: &str = ".git/agent-flow/kit/kit.json";
 pub(crate) const RECEIPT: &str = ".git/agent-flow/kit/kit-assets.json";
 pub const JOURNAL: &str = ".git/agent-flow/kit/install.journal.json";
@@ -176,6 +176,7 @@ pub struct Options {
     pub hooks: bool,
     pub ci: bool,
     pub toolchain: BTreeMap<String, PathBuf>,
+    pub inherited_toolchain: BTreeMap<String, PathBuf>,
     pub replace_binary: bool,
     pub recover: bool,
     /// §32.x 1b-install-maint: user edits of recorded assets are backed up
@@ -1173,6 +1174,27 @@ pub fn install_with_pin_check(
     origin: &Origin<'_>,
     check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
 ) -> Outcome {
+    install_inner(opts, cwd, env, origin, check_state_root, false)
+}
+
+pub fn install_under_create_lock(
+    opts: &Options,
+    cwd: &Path,
+    env: &state_root::Env,
+    origin: &Origin<'_>,
+    check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
+) -> Outcome {
+    install_inner(opts, cwd, env, origin, check_state_root, true)
+}
+
+fn install_inner(
+    opts: &Options,
+    cwd: &Path,
+    env: &state_root::Env,
+    origin: &Origin<'_>,
+    check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
+    create_lock_held: bool,
+) -> Outcome {
     let mut out = Outcome::default();
     let home = state_root::home(env);
     let target = match target::resolve(opts.root.as_deref(), cwd, home.as_deref().ok()) {
@@ -1359,18 +1381,22 @@ pub fn install_with_pin_check(
         }
     };
     // A recovery whose generation already committed only lacks its cleanup.
-    let recovery = recovery.filter(|r| {
-        let committed = previous
-            .as_ref()
-            .is_some_and(|p| p.generation() == r.generation)
-            && journal
+    let recovery = match recovery {
+        Some(r)
+            if previous
                 .as_ref()
-                .is_some_and(|j| j.committed && j.generation == r.generation);
-        if committed {
-            let _ = root.remove(Path::new(RECOVER));
+                .is_some_and(|p| p.generation() == r.generation)
+                && journal
+                    .as_ref()
+                    .is_some_and(|j| j.committed && j.generation == r.generation) =>
+        {
+            if let Err(e) = root.remove(Path::new(RECOVER)) {
+                return out.fail(format!("cannot remove recover.json: {e}"));
+            }
+            None
         }
-        !committed
-    });
+        pending => pending,
+    };
     if !opts.recover && (recovery.is_some() || !damaged.is_empty()) {
         let why = match &recovery {
             Some(r) => format!("a recovery (generation {}) did not finish", r.generation),
@@ -1508,9 +1534,11 @@ pub fn install_with_pin_check(
     };
     let binary_planned = binary_current.as_deref().map(fsutil::sha256_hex);
     // Owner and mode are part of the binary's integrity (verify_binary).
-    let binary_bad_meta = std::fs::symlink_metadata(layout.binary()).is_ok_and(|m| {
+    let binary_meta = std::fs::symlink_metadata(layout.binary()).ok();
+    let binary_bad_meta = binary_meta.as_ref().is_some_and(|m| {
         !m.is_file() || m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o022 != 0
     });
+    let binary_missing_exec = binary_meta.is_some_and(|m| m.mode() & 0o100 == 0);
     let mut binary_backup: Option<Vec<u8>> = None;
     if binary_unreadable || binary_current.is_some() {
         let recorded = previous.as_ref().map(|p| p.binary_sha256().to_owned());
@@ -1544,7 +1572,8 @@ pub fn install_with_pin_check(
     // The controller git (host toolchain) for the tracked-file check.
     let excluded = excluded_roots(&layout, env);
     let path_var = env.path.clone();
-    let git = match probe_git(&opts.toolchain, env, &excluded) {
+    let choices = toolchain::install_choices(&opts.toolchain, &opts.inherited_toolchain, &excluded);
+    let git = match probe_git(&choices, env, &excluded) {
         Ok(g) => g,
         Err(e) => return out.refuse(e),
     };
@@ -2099,7 +2128,7 @@ pub fn install_with_pin_check(
     let mut tools = match toolchain::probe(
         &toolchain::TOOLCHAIN,
         path_var.as_deref(),
-        &opts.toolchain,
+        &choices,
         &excluded,
     ) {
         Ok(v) => v,
@@ -2113,7 +2142,7 @@ pub fn install_with_pin_check(
         );
     }
     // Explicit-only executables (`curl`, §32.x feat/1b-skill-sources).
-    match toolchain::probe_explicit(&opts.toolchain, &excluded) {
+    match toolchain::probe_explicit(&choices, &excluded) {
         Ok(pins) => {
             if let Some(map) = tools.as_object_mut() {
                 map.extend(pins);
@@ -2122,7 +2151,7 @@ pub fn install_with_pin_check(
         Err(e) => return out.refuse(e),
     }
     // Directory pins (`java`, `android-sdk`): explicit only (§32.x).
-    match toolchain::probe_dirs(&opts.toolchain, &excluded) {
+    match toolchain::probe_dirs(&choices, &excluded) {
         Ok(pins) => {
             if let Some(map) = tools.as_object_mut() {
                 map.extend(pins);
@@ -2133,7 +2162,7 @@ pub fn install_with_pin_check(
     let providers = match toolchain::probe(
         &toolchain::PROVIDERS,
         path_var.as_deref(),
-        &opts.toolchain,
+        &choices,
         &excluded,
     ) {
         Ok(v) => v,
@@ -2190,7 +2219,8 @@ pub fn install_with_pin_check(
             lines.push(format!("backup: {rel}"));
         }
         // Same bytes but a wrong owner or mode is rewritten too (verify_binary).
-        if binary_current.as_deref() != Some(origin.bytes) || binary_bad_meta {
+        if binary_current.as_deref() != Some(origin.bytes) || binary_bad_meta || binary_missing_exec
+        {
             writer.write(BINARY, origin.bytes, 0o755, Some(binary_planned.as_deref()))?;
         }
         // Sibling `afx -> af` inside kit/bin (CONTRACTS.md §14, M0 K20).
@@ -2532,7 +2562,7 @@ pub fn install_with_pin_check(
                 "version": origin.version,
                 "target": target_triple(),
                 "artifact_digest": origin_digest,
-                "capabilities": ["afdesk/1", "afdesk/3", "afdesk/4"],
+                "capabilities": kitjson::CURRENT_CAPABILITIES,
                 "build": build_provenance(),
             },
             "kit_origin": {
@@ -2572,11 +2602,7 @@ pub fn install_with_pin_check(
             .map_err(|e| io::Error::other(format!("the installed binary does not verify: {e}")))?;
         writer.write(KIT_JSON, &fsutil::json_bytes(&record), 0o600, None)?;
         writer.journal.committed = true;
-        writer.save_journal()?;
-        if recovered_generation.is_some() {
-            root.remove(Path::new(RECOVER))?;
-        }
-        Ok(())
+        writer.save_journal()
     })();
     if let Err(e) = result {
         let message = e.to_string();
@@ -2592,11 +2618,21 @@ pub fn install_with_pin_check(
              (the previous record stays readable; run `af install` again to resume)"
         ));
     }
+    if recovered_generation.is_some()
+        && let Err(e) = root.remove(Path::new(RECOVER))
+    {
+        return out.fail(format!("cannot remove recover.json: {e}"));
+    }
 
     // Self-verification (§5.1 (8)): violations are reported, not rolled back.
     let mut violations = Vec::new();
     // The repository id (§3 v2.10.11): created, or a damaged one restored.
-    if let Err(e) = crate::repoid::ensure_for_install(&layout.common) {
+    let repo_id_res = if create_lock_held {
+        crate::repoid::resolve_under_lock(&layout.common)
+    } else {
+        crate::repoid::ensure_for_install(&layout.common)
+    };
+    if let Err(e) = repo_id_res {
         violations.push(format!("repo-id: {e}"));
     }
     match root.read(Path::new(BINARY)) {

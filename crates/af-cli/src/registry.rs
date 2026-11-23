@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::Outcome;
 use crate::control::{self, TimedLock};
+pub(crate) use crate::kit::*;
 
 pub const PROJECT_JSON: &str = "project.json";
 const PROJECT_PENDING_JSON: &str = "project-pending.json";
@@ -306,6 +307,25 @@ fn project_id_for_canonical_path(common: &Path) -> String {
 
 pub fn read_project_json(common: &Path) -> Result<Option<ProjectJson>, (String, u8)> {
     read_project_binding(common, None).map(|(pin, _)| pin)
+}
+
+pub fn project_state_root(common: &Path) -> Result<PathBuf, String> {
+    match read_project_pin(common) {
+        Ok(Some(pin)) => match effective_project_pin(common, &pin) {
+            Ok(effective) => Ok(effective.state_root),
+            Err(_) => Ok(pin.state_root),
+        },
+        Ok(None) => {
+            if let Ok(Some(pin)) = read_pending_pin(common, None) {
+                return Ok(pin.state_root);
+            }
+            af_install::state_root::state_root(&af_install::state_root::Env::from_process())
+        }
+        Err(ProjectPinError::Read(why)) => Err(why),
+        Err(ProjectPinError::Invalid(_)) => {
+            af_install::state_root::state_root(&af_install::state_root::Env::from_process())
+        }
+    }
 }
 
 fn read_project_binding(
@@ -672,10 +692,11 @@ fn read_optional_fd(fd: rustix::io::Result<OwnedFd>) -> io::Result<Option<Vec<u8
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let mut file = File::from(fd);
-    if !file.metadata()?.is_file() {
+    let st = rustix::fs::fstat(&fd)?;
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
         return Err(io::Error::other("not a regular file"));
     }
+    let mut file = File::from(fd);
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
@@ -1177,7 +1198,7 @@ fn acquire_global_lock(state_root: &Path) -> Result<TimedLock, (String, u8)> {
     .map_err(|e| (format!("cannot acquire global control.lock: {e}"), 3))
 }
 
-fn acquire_repo_lock(common: &Path, verb: &str) -> Result<TimedLock, (String, u8)> {
+pub(crate) fn acquire_repo_lock(common: &Path, verb: &str) -> Result<TimedLock, (String, u8)> {
     TimedLock::acquire(
         &control::control_lock_path(common),
         verb,
@@ -1224,7 +1245,7 @@ fn project_moved(project: &RegisteredProject) -> (String, u8) {
     )
 }
 
-fn repo_leader(common: &Path) -> Result<PathBuf, (String, u8)> {
+pub(crate) fn repo_leader(common: &Path) -> Result<PathBuf, (String, u8)> {
     af_install::target::leader_of(common).ok_or_else(|| {
         (
             format!("cannot resolve leader checkout for {}", common.display()),
@@ -1321,6 +1342,104 @@ pub(crate) fn kit_summary(common: &Path, leader: &Path, machine_digest: Option<&
     }
 }
 
+struct ProjectAddPin {
+    existing_pin: Option<ProjectJson>,
+    has_pin: bool,
+    targets: Vec<PendingProject>,
+    current: Option<ProjectJson>,
+}
+
+fn validate_project_add_pin(
+    common: &Path,
+    id: &str,
+    leader: &Path,
+    sr: &Path,
+    rebind: bool,
+) -> Result<ProjectAddPin, (String, u8)> {
+    let (existing_pin, has_pin) = read_recorded_binding(common, None)?;
+    let targets = read_rebind_targets(common)?;
+    let repository = if rebind {
+        RepositoryMatch::ExplicitLegacyMove
+    } else {
+        RepositoryMatch::Path
+    };
+    let current = match &existing_pin {
+        Some(pin) if has_pin => rebind_binding(common, pin, &targets, repository)?,
+        _ => existing_pin.clone(),
+    };
+    if !rebind && existing_pin.is_some() {
+        let current = current.as_ref().ok_or_else(unverified_rebind)?;
+        if !same_state_root(&current.state_root, sr) {
+            return Err(state_root_mismatch(&current.state_root, sr));
+        }
+        if current.id != id {
+            return Err(moved_pin(current, leader));
+        }
+    }
+    Ok(ProjectAddPin {
+        existing_pin,
+        has_pin,
+        targets,
+        current,
+    })
+}
+
+fn ensure_project_add_kit(
+    common: &Path,
+    leader: &Path,
+    id: &str,
+    sr: &Path,
+    rebind: bool,
+) -> Result<Result<&'static str, Value>, (String, u8)> {
+    let install_locks = acquire_install_locks(common, "project add")?;
+    validate_project_add_pin(common, id, leader, sr, rebind)?;
+    if !rebind
+        && let Some(project) = active_projects(sr)?.get(id)
+        && project.path != leader
+    {
+        return Err(project_moved(project));
+    }
+    let installed = read_start_kit(common, leader)?;
+    let layout = af_install::kitjson::Layout::new(leader, common);
+    let moved_kit = matches!(
+        &installed,
+        af_install::kitjson::Installed::Present(record) if record.moved_from(&layout).is_some()
+    );
+    let (kit_version, kit_caps, usable) = match &installed {
+        af_install::kitjson::Installed::Present(record) => (
+            Some(record.version()),
+            record.capabilities(),
+            kit_is_usable(common, record),
+        ),
+        _ => (None, Vec::new(), false),
+    };
+    if (usable && kit_caps.contains(&"afdesk/1") && kit_caps.contains(&"afdesk/2"))
+        || (rebind && moved_kit)
+    {
+        drop(install_locks);
+        return Ok(Ok(if moved_kit { "blocked" } else { "current" }));
+    }
+    let unfinished = unfinished_runs(common, leader)?;
+    let result = if unfinished.is_empty() {
+        auto_install_for_repo(leader, common, &installed, install_locks, !rebind)
+    } else {
+        drop(install_locks);
+        Err((kit_upgrade_blocked(&unfinished), 78))
+    };
+    match result {
+        Ok(action) => Ok(Ok(action)),
+        Err((why, 78)) => {
+            let _ = writeln!(io::stderr().lock(), "af: {why}");
+            Ok(Err(json!({
+                "project": {"id": id, "path": leader.display().to_string()},
+                "added": false,
+                "kit": {"action": "blocked", "version": kit_version, "capabilities": kit_caps},
+            })))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
     let cwd = std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
     let repo_dir = path_arg.map(|path| cwd.join(path)).unwrap_or(cwd);
@@ -1331,29 +1450,31 @@ pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
     let env = af_install::state_root::Env::from_process();
     let sr =
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
+    af_install::state_root::check_repo_alias(&sr, &common).map_err(|e| (e, 78))?;
 
+    let _relay_lock = acquire_start_relay_lock(&common)?;
     crate::reconcile::sweep_repo(&leader, &common);
+    let kit_action = if crate::seams::disabled("kit_check") {
+        None
+    } else {
+        match ensure_project_add_kit(&common, &leader, &id, &sr, rebind)? {
+            Ok(action) => Some(action),
+            Err(blocked) => return Ok((crate::line(&blocked), 78)),
+        }
+    };
+
     let _repo_lock = acquire_repo_lock(&common, "project-add")?;
-    let (existing_pin, has_pin) = read_recorded_binding(&common, None)?;
-    let mut targets = read_rebind_targets(&common)?;
     let repository = if rebind {
         RepositoryMatch::ExplicitLegacyMove
     } else {
         RepositoryMatch::Path
     };
-    let current = match &existing_pin {
-        Some(pin) if has_pin => rebind_binding(&common, pin, &targets, repository)?,
-        _ => existing_pin.clone(),
-    };
-    if !rebind && existing_pin.is_some() {
-        let current = current.as_ref().ok_or_else(unverified_rebind)?;
-        if !same_state_root(&current.state_root, &sr) {
-            return Err(state_root_mismatch(&current.state_root, &sr));
-        }
-        if current.id != id {
-            return Err(moved_pin(current, &leader));
-        }
-    }
+    let ProjectAddPin {
+        existing_pin,
+        has_pin,
+        mut targets,
+        current,
+    } = validate_project_add_pin(&common, &id, &leader, &sr, rebind)?;
     let target = ProjectJson {
         schema: 1,
         id: id.clone(),
@@ -1472,13 +1593,14 @@ pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
     drop(_global_locks);
     drop(_repo_lock);
 
-    let machine_digest = crate::tools::machine_digest(&sr);
-    let mut kit = kit_summary(&common, &leader, machine_digest.as_deref());
+    let machine_digest = machine_sha(&control::self_sha256());
+    let mut kit = kit_summary(&common, &leader, Some(machine_digest.as_str()));
     let ready = kit["error"].is_null()
         && kit["capabilities"]
             .as_array()
             .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("afdesk/1")));
-    kit["action"] = json!(if ready { "current" } else { "blocked" });
+    let action = kit_action.unwrap_or(if ready { "current" } else { "blocked" });
+    kit["action"] = json!(action);
     let resp = json!({
         "project": {
             "id": id,
@@ -1769,6 +1891,10 @@ pub(crate) fn auto_register(
     Ok(StartRegistration::Registered)
 }
 
+pub(crate) fn auto_register_legacy(common: &Path, _leader: &Path) -> Result<(), (String, u8)> {
+    auto_register(common, crate::principal::derive()).map(|_| ())
+}
+
 pub(crate) fn verify_start_registration(
     common: &Path,
     registration: StartRegistration,
@@ -1999,13 +2125,13 @@ pub fn project_list() -> Outcome {
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = active_projects(&sr)?;
 
-    let machine_digest = crate::tools::machine_digest(&sr);
+    let machine_digest = machine_sha(&control::self_sha256());
     let mut items = Vec::new();
     for (id, registration) in resolve_registrations(&sr, &projects) {
         let p = &projects[&id];
         let kit = match p.registration_for_display(registration) {
             Ok(Some(common)) => match repo_leader(&common) {
-                Ok(leader) => kit_summary(&common, &leader, machine_digest.as_deref()),
+                Ok(leader) => kit_summary(&common, &leader, Some(machine_digest.as_str())),
                 Err((error, _)) => json!({"error": error}),
             },
             Ok(None) => continue,
@@ -2050,10 +2176,42 @@ pub fn check_state_root_pin(
         Err(error) => return Err(error),
     };
     let is_allowed = recovery || verb == "work" || is_scope_exec;
+    if !is_allowed {
+        let current_id = project_id(common)
+            .map_err(|e| (format!("project.json: cannot resolve project id: {e}"), 78))?;
+        if pj.id != current_id {
+            return Err((
+                format!(
+                    "project.json: repository moved (pinned id {} != {}); run `af project add --rebind`",
+                    pj.id, current_id
+                ),
+                78,
+            ));
+        }
+    }
 
     match active {
         Ok(active) if same_state_root(&pj.state_root, &active) => Ok(None),
-        _ if is_allowed => Ok(Some(pj.state_root)),
+        Ok(active) if is_allowed => {
+            if recovery {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af: warning: using registered state root {} instead of {}",
+                    pj.state_root.display(),
+                    active.display()
+                );
+            }
+            Ok(Some(pj.state_root))
+        }
+        Err(error) if is_allowed => {
+            if recovery {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af: warning: using registered state root ({error})"
+                );
+            }
+            Ok(Some(pj.state_root))
+        }
         Ok(active) => Err(state_root_mismatch(&pj.state_root, &active)),
         Err(error) => Err((format!("state root: {error}"), 78)),
     }

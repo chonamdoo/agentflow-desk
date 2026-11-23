@@ -1033,3 +1033,47 @@ def test_single_a_boot_change_close_never_reads_the_generation_even_when_it_is_u
 def single_expect_no_close_other_than_failed(rp, body) -> None:
     for kind in ("managed.collected", "managed.applied"):
         need(count(rp, body, kind, None) == 0, f"{count(rp, body, kind, None)} {kind} records, expected 0")
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        {"interrupted": True},
+        {"escaped": True},
+        {"output_truncated": True},
+        {"spawn_errno": 2},
+    ],
+    ids=["interrupted", "escaped", "output_truncated", "spawn_errno"],
+)
+def test_fanout_lone_refused_receipt_surfaces_abort_only_and_abort_closes_run(
+    af_bin: Path, tmp_path: Path, refusal: dict
+):
+    """Issue #148 (INV-9): a lone kept fan-out branch holding a quiescent collector-refused receipt surfaces abort_only in af status, continue leaves it unclosed, and af abort closes the run cleanly."""
+    rp, body = fan_stopped(af_bin, tmp_path, ERR + "own()\nfinish()\n")
+    edit_stop(rp, body, **refusal)
+    sh.cont(rp, body["run"])
+    expect_no_close(rp, body)
+
+    status_res = sh.af(rp, "status")
+    need(status_res.returncode == 0, f"status exit {status_res.returncode}")
+    rows = sh.report(status_res)["runs"]
+    [row] = [r for r in rows if r["run"] == body["run"]]
+    need(row["active"] is True, "run must be active before abort")
+    need(
+        row["decision"] == {"decision": "blocked", "reason": "unknown_unresolved"},
+        f"unexpected decision {row['decision']}",
+    )
+    need(row["recovery"]["class"] == "abort_only", f"expected abort_only, got {row['recovery'].get('class')}")
+    need(row["recovery"]["exits"] == ["abort"], f"expected [abort], got {row['recovery'].get('exits')}")
+    need(row["recovery"]["state"] == "managed_unknown", f"expected managed_unknown, got {row['recovery'].get('state')}")
+
+    sh.cont(rp, body["run"])
+    expect_no_close(rp, body)
+
+    aborted = sh.af(rp, "abort", "--run", body["run"])
+    need(aborted.returncode == 0, f"abort exit {aborted.returncode}")
+    after_res = sh.af(rp, "status")
+    need(after_res.returncode == 0, f"post-abort status exit {after_res.returncode}")
+    after_rows = sh.report(after_res)["runs"]
+    [after_row] = [r for r in after_rows if r["run"] == body["run"]]
+    need(after_row["active"] is False, "run must be inactive after abort")

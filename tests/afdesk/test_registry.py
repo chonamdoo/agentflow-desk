@@ -60,7 +60,7 @@ def _repo_with_synthetic_kit(path, af, state, home, *, files=None, git_path=None
     (kit / "kit.json").write_text(json.dumps({
         "schema": 2,
         "generation": 1,
-        "kit": {"version": "test", "target": "test", "artifact_digest": digest, "capabilities": ["afdesk/1"]},
+        "kit": {"version": "test", "target": "test", "artifact_digest": digest, "capabilities": ["afdesk/1", "afdesk/2"]},
         "root": {"leader": str(repo.path), "common_dir": str(repo.common)},
         "binary": {"path": str(binary), "sha256": digest},
         "toolchain": {"git": {"path": str(Path(git).resolve())}},
@@ -154,7 +154,7 @@ def test_start_and_board_relay_to_installed_afdesk_1_kit(tmp_path: Path):
     repo = harness.new_repo(tmp_path / "repo", binary=kit_af, state_root=state, home=home)
     kit_path = repo.common / "agent-flow/kit/kit.json"
     kit = json.loads(kit_path.read_text())
-    assert kit["kit"]["capabilities"] == ["afdesk/1", "afdesk/3", "afdesk/4"]
+    assert kit["kit"]["capabilities"] == ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"]
 
     run = harness.start_run(repo, binary=af, env=_with_outer_disable())
     board = harness.run_af_env(
@@ -2015,6 +2015,7 @@ def test_project_selectors_and_uninstall_respect_state_root_pin(tmp_path: Path):
     repo = harness.new_repo(tmp_path / " repo ", binary=af, state_root=s1, home=home, install=False)
     added = harness.run_af_env(["project", "add"], cwd=repo.path, state_root=s1, home=home, binary=af)
     assert added.returncode == 0, added.stderr
+    kit_before = (repo.common / "agent-flow" / "kit" / "kit.json").read_bytes()
     project_id = _repo_id(repo.common)
 
     for selector in (" repo ", str(repo.path), project_id):
@@ -2039,7 +2040,7 @@ def test_project_selectors_and_uninstall_respect_state_root_pin(tmp_path: Path):
         assert "state_root_mismatch" in result.stderr
         assert str(s1.resolve()) in result.stderr and str(s2.resolve()) in result.stderr
     assert not (s2 / "archive").exists()
-    assert not (repo.common / "agent-flow" / "kit" / "kit.json").exists()
+    assert (repo.common / "agent-flow" / "kit" / "kit.json").read_bytes() == kit_before
 
 
 def test_machine_version_ignores_repository_state_root_pin(tmp_path: Path):
@@ -3013,7 +3014,7 @@ def test_host_claim_rechecks_pin_after_waiting_for_rebind(tmp_path: Path):
     (kit / "kit.json").write_text(json.dumps({
         "schema": 2,
         "generation": 1,
-        "kit": {"version": "test", "target": "test", "artifact_digest": digest, "capabilities": ["afdesk/1"]},
+        "kit": {"version": "test", "target": "test", "artifact_digest": digest, "capabilities": ["afdesk/1", "afdesk/2"]},
         "root": {"leader": str(repo.path), "common_dir": str(repo.common)},
         "binary": {"path": str(binary), "sha256": digest},
         "hooks": {},

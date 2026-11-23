@@ -445,6 +445,10 @@ pub fn resolve(common: &Path) -> io::Result<String> {
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
     }
+    resolve_under_lock(common)
+}
+
+pub fn resolve_under_lock(common: &Path) -> io::Result<String> {
     let damaged = match read(common) {
         Ok(id) => return Ok(id),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
