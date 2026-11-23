@@ -25,6 +25,8 @@ describe("ProjectSourcePicker", () => {
       let getSnapshotCalls = 0;
       const client: CodeDenClient = {
         ...mockClient,
+        kind: "http",
+        cloneProject: vi.fn(async () => ({ path: createdProj.path })),
         afOp: vi.fn(async () => ({
           code: 0,
           stdout: "",
@@ -112,6 +114,12 @@ describe("ProjectSourcePicker", () => {
         expect(onCreated).toHaveBeenCalledWith("p-delayed");
       });
       expect(getSnapshotCalls).toBeGreaterThanOrEqual(2);
+      expect(client.createProject).not.toHaveBeenCalled();
+      if (source === "clone") {
+        expect(client.cloneProject).toHaveBeenCalledExactlyOnceWith({ url: "owner/repo" });
+      } else {
+        expect(client.cloneProject).not.toHaveBeenCalled();
+      }
       expect(client.afOp).toHaveBeenCalledWith("project-add", { path: createdProj.path });
       expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.projects).toEqual([createdProj]);
     },

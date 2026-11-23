@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  type CloneProjectRequest,
   type CreateProjectRequest,
   type CreateProjectResponse,
   DEFAULT_VISION_PATH,
@@ -346,7 +347,7 @@ export class ProjectService {
     }
   }
 
-  private async clone(source: Extract<CreateProjectRequest["source"], { type: "clone" }>) {
+  async clone(source: CloneProjectRequest): Promise<string> {
     const { url, name } = normalizeCloneUrl(source.url);
     const dest = resolve(source.path ?? join(source.parentDir ?? this.deps.projectsDir, name));
     if (existsSync(dest) && readdirSync(dest).length > 0) {

@@ -1,4 +1,4 @@
-import type { CreateProjectRequest, Snapshot } from "@codeden/contracts";
+import type { ProjectSource, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { FolderOpen, GitBranch } from "lucide-react";
@@ -15,7 +15,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
-import { ApiRequestError } from "@/lib/api/http";
 import { platform } from "@/lib/platform";
 import { snapshotKey, snapshotQuery } from "@/lib/snapshot-query";
 import { cn } from "@/lib/utils";
@@ -37,10 +36,9 @@ export function ProjectSourcePicker({
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const create = useMutation({
-    mutationFn: async (input: CreateProjectRequest) => {
-      const cloned = input.source.type === "clone" ? await client.createProject(input) : undefined;
-      const path = input.source.type === "local" ? input.source.path : cloned?.project.path;
-      if (!path) throw new Error("The cloned project has no path");
+    mutationFn: async (input: ProjectSource) => {
+      const path =
+        input.type === "local" ? input.path : (await client.cloneProject({ url: input.url })).path;
       const { registration } = await client.afOp("project-add", { path });
       if (!registration) throw new Error("AgentFlow did not return project registration");
       const { project: registered, kit } = registration;
@@ -48,39 +46,20 @@ export function ProjectSourcePicker({
         throw new Error("Kit upgrade is blocked: unresolved runs exist");
       }
       toast.info(`Kit: ${kit.action}`);
-      let detected = cloned?.detected;
-      if (input.source.type === "local" && client.kind === "http") {
-        try {
-          detected = (await client.createProject(input)).detected;
-        } catch (error) {
-          if (!(error instanceof ApiRequestError && error.code === "project_exists")) throw error;
-        }
-      }
-
       const deadline = Date.now() + 5000;
       while (Date.now() < deadline) {
         await queryClient.fetchQuery({ ...snapshotQuery(client), staleTime: 0 });
         const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
         const project = snapshot?.projects.find((entry) => entry.id === registered.id);
         if (project && snapshot?.af?.projects.some((entry) => entry.id === registered.id)) {
-          return { project, detected };
+          return project;
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       throw new Error("Project was registered but not found in server snapshot");
     },
-    onSuccess: ({ project, detected }) => {
-      const facts = [
-        detected?.github ? `GitHub ${detected.github.owner}/${detected.github.repo}` : null,
-        detected?.packageManager ? `Detected ${detected.packageManager}` : null,
-        detected?.suggestedSetupCommands.length
-          ? `suggested setup: ${detected.suggestedSetupCommands.join(" && ")}`
-          : null,
-      ].filter(Boolean);
-      toast.success(`Added ${project.name}`, {
-        description: facts.length ? facts.join(" · ") : undefined,
-      });
-      // Known before its live event arrives, so the page `onCreated` opens never says "not found".
+    onSuccess: (project) => {
+      toast.success(`Added ${project.name}`);
       onCreated(project.id);
     },
     onError: (e) => toast.error("Couldn't add the project", { description: e.message }),
@@ -95,12 +74,7 @@ export function ProjectSourcePicker({
       <div className="grid grid-cols-2 gap-2">
         {(
           [
-            [
-              "folder",
-              FolderOpen,
-              "Local folder",
-              "Any folder; GitHub features turn on when it has a GitHub remote.",
-            ],
+            ["folder", FolderOpen, "Local folder", "Choose a repository on this machine."],
             [
               "clone",
               GitBranch,
@@ -153,8 +127,8 @@ export function ProjectSourcePicker({
           onClick={() =>
             create.mutate(
               source === "folder"
-                ? { source: { type: "local", path: folder ?? "" } }
-                : { source: { type: "clone", url: url.trim() } },
+                ? { type: "local", path: folder ?? "" }
+                : { type: "clone", url: url.trim() },
             )
           }
         >

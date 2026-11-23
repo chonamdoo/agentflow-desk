@@ -63,6 +63,7 @@ export interface ApiContext {
   network: NetworkRouteContext;
   afGuard?: AfLegacyRouteGuard;
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
+  projectionStatus?: () => "pending" | "unavailable" | "ready";
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
@@ -80,6 +81,7 @@ export function createApi(ctx: ApiContext) {
   const s = ctx.services;
   const afGuard = ctx.afGuard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const getProjectionDb = (): ProjectionDb | null | undefined => {
+    if (ctx.projectionStatus && ctx.projectionStatus() !== "ready") return null;
     if (typeof ctx.projectionDb === "function") return ctx.projectionDb();
     if (ctx.projectionDb !== undefined) return ctx.projectionDb;
     if (typeof s.projectionDb === "function") return s.projectionDb();
@@ -101,7 +103,10 @@ export function createApi(ctx: ApiContext) {
   const afDeps: AfRouteDeps = {
     af: afInvokeFn,
     projection: {
-      isReady: () => Boolean(getProjectionDb()?.isInitialized()),
+      isReady: () =>
+        ctx.projectionStatus?.() === "pending"
+          ? "pending"
+          : Boolean(getProjectionDb()?.isInitialized()),
       getProjects: async () => {
         const pdb = getProjectionDb();
         return pdb?.isInitialized() ? pdb.getProjects() : [];
@@ -135,13 +140,14 @@ export function createApi(ctx: ApiContext) {
         return c.json(body);
       })
       .get("/snapshot", async (c) => {
-        const projectionDb = getProjectionDb();
-        const machineStateRoot = projectionDb?.isInitialized() ? await getMachineStateRoot() : null;
+        const machineStateRoot = getProjectionDb()?.isInitialized()
+          ? await getMachineStateRoot()
+          : null;
         lastSnapshotTime = Math.max(lastSnapshotTime + 1, Date.now());
         return c.json(
           buildSnapshot(
             ctx,
-            projectionDb,
+            getProjectionDb(),
             new Date(lastSnapshotTime).toISOString(),
             machineStateRoot,
           ),
@@ -369,7 +375,7 @@ function buildSnapshot(
     projects: projects.active ? projects.list() : s.projects.list(),
     sessions: snapshotSessions(s.db).map(projects.publicSession),
     archivedSessionCounts: mappedArchivedCounts,
-    inbox: listMergedInbox(s, { status: "open" }, projectionDb ?? undefined),
+    inbox: listMergedInbox(s, { status: "open" }, () => projectionDb),
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
       ? s.db.select().from(automations).all().map(rowToAutomation)
       : [],
@@ -389,7 +395,7 @@ function buildActivity(s: AppServices, projectionDb?: ProjectionDb | null): Acti
     .from(sessions)
     .where(inArray(sessions.status, ["starting", "running", "waiting"]))
     .all() as Array<{ status: Session["status"] }>;
-  const mergedCounts = getMergedInboxCounts(s, projectionDb ?? undefined);
+  const mergedCounts = getMergedInboxCounts(s, () => projectionDb);
   const open = Array.from({ length: mergedCounts.open }, () => ({
     status: "open" as const,
   }));

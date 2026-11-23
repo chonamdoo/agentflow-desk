@@ -7,7 +7,7 @@ import type { ProjectionDb } from "./projection-db";
 export function presentAfDomainEvents(
   events: RawEventEnvelope[],
   projectionDb: ProjectionDb | null,
-  services: AppServices,
+  services: Pick<AppServices, "db" | "store"> & { projects: Pick<AppServices["projects"], "list"> },
 ): RawEventEnvelope[] {
   const rekeyMap = readProjectRekeyMap(services.db);
   if (!projectionDb?.isInitialized() && rekeyMap.size === 0) return events;
@@ -32,9 +32,15 @@ export function presentAfDomainEvents(
     if (!parsed.success) return event;
     const env = parsed.data;
     if (env.type === "session.created" || env.type === "session.updated") {
+      const original = env.payload.session;
+      const session = projects.publicSession(original);
+      const originalProjectId =
+        env.type === "session.updated" && original.projectId !== session.projectId
+          ? original.projectId
+          : null;
       return {
         ...event,
-        payload: { ...env.payload, session: projects.publicSession(env.payload.session) },
+        payload: { session, ...(originalProjectId ? { originalProjectId } : {}) },
       };
     }
     if (env.type === "project.created" || env.type === "project.updated") {

@@ -86,7 +86,9 @@ async function resolveProjectTarget(
   if (typeof project !== "string" || project.length === 0) {
     throw badRequest("Missing project");
   }
-  if (deps.projection.isReady && !(await deps.projection.isReady())) {
+  const ready = await deps.projection.isReady?.();
+  if (ready === "pending") throw notFound(`Unknown project: ${project}`, "project_not_found");
+  if (ready === false) {
     throw new ServiceError(503, "projection_unavailable", "af board projection is unavailable");
   }
   const projects = await deps.projection.getProjects();

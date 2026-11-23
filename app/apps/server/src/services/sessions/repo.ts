@@ -36,6 +36,7 @@ import type { Db } from "../../db/client";
 import { rowToItemRecord, rowToSession, rowToTurn } from "../../db/rows";
 import { automationRuns, checkpoints, items, sessions, turns } from "../../db/schema";
 import { turnsOldestFirst } from "../../db/turn-order";
+import { readProjectRekeyMap, resolveRekeyId } from "../../events/project-rekey";
 import type { EventStore } from "../../events/store";
 import { notFound } from "../errors";
 import { ACTIVE_RUN_STATUSES, ACTIVE_SESSION_STATUSES } from "./conflicts";
@@ -137,13 +138,26 @@ export class SessionRepo {
 
   /** Insert a new session (and its start metadata) in one transaction. */
   create(session: Session, startMeta: StoredStartMeta): void {
+    const rekeys = readProjectRekeyMap(this.db);
+    const projectId = session.projectId === null ? null : resolveRekeyId(rekeys, session.projectId);
+    const scopeProjectId = session.scope.projectId;
+    const scope =
+      scopeProjectId === null
+        ? session.scope
+        : { ...session.scope, projectId: resolveRekeyId(rekeys, scopeProjectId) };
     const fullMeta: StoredStartMeta = {
       ...startMeta,
       ...(session.afScope ? { afScope: session.afScope } : {}),
       ...(session.af_run ? { af_run: session.af_run } : {}),
     };
     this.store.append(
-      [{ type: "session.created", sessionId: session.id, payload: { session } }],
+      [
+        {
+          type: "session.created",
+          sessionId: session.id,
+          payload: { session: { ...session, projectId, scope } },
+        },
+      ],
       (tx) => {
         tx.update(sessions).set({ startMeta: fullMeta }).where(eq(sessions.id, session.id)).run();
       },

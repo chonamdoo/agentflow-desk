@@ -78,7 +78,7 @@ export interface ProjectedRun {
 }
 
 export interface ProjectionReader {
-  isReady?(): boolean | Promise<boolean>;
+  isReady?(): boolean | "pending" | Promise<boolean | "pending">;
   getProjects(): readonly ProjectedProject[] | Promise<readonly ProjectedProject[]>;
   getRun(
     projectId: string,

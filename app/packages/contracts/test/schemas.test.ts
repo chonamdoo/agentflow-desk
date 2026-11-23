@@ -7,6 +7,8 @@ import {
   agentEventToNewEvent,
   ClaudeSdkStatus,
   ClientToServerMessage,
+  CloneProjectRequest,
+  CloneProjectResponse,
   CODEDEN_VERSION,
   compareProjects,
   defaultSettings,
@@ -46,6 +48,13 @@ function roundTrip<T>(schema: { parse: (v: unknown) => T }, value: unknown): T {
   expect(second).toEqual(first);
   return second;
 }
+
+it("round-trips standalone project cloning without a project ID", () => {
+  const request = { url: "owner/repo" };
+  const response = { path: "/work/repo" };
+  expect(roundTrip(CloneProjectRequest, request)).toEqual(request);
+  expect(roundTrip(CloneProjectResponse, response)).toEqual(response);
+});
 
 describe("agent events", () => {
   it("round-trips one of every event type", () => {
@@ -205,6 +214,11 @@ describe("persisted events", () => {
       },
       { type: "projects.reordered", sessionId: null, payload: { projectIds: ["p2", "p1"] } },
       { type: "session.created", sessionId: "s1", payload: { session: sampleSession } },
+      {
+        type: "session.updated",
+        sessionId: "s1",
+        payload: { session: sampleSession, originalProjectId: "pre-rekey-project" },
+      },
       { type: "inbox.created", sessionId: "s1", payload: { item: sampleInboxItem } },
       { type: "automation.saved", sessionId: null, payload: { automation: sampleAutomation } },
       {

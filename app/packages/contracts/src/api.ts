@@ -100,20 +100,25 @@ export type AfOperationResult = z.infer<typeof AfOperationResult>;
 export const PackageManager = z.enum(["pnpm", "npm", "yarn", "bun"]);
 export type PackageManager = z.infer<typeof PackageManager>;
 
+/** `POST /api/projects/clone`은 저장소를 복제하고 등록은 호출자에게 맡긴다. */
+export const CloneProjectRequest = z.object({
+  /** `https://github.com/owner/repo(.git)`, `git@github.com:owner/repo.git`, or `owner/repo`. */
+  url: z.string().min(1),
+  /**
+   * Exact target folder. When omitted the repo is cloned into `<parentDir>/<repo>`, with
+   * `parentDir` defaulting to `~/codeden-projects`.
+   */
+  path: z.string().min(1).optional(),
+  parentDir: z.string().min(1).optional(),
+});
+export type CloneProjectRequest = z.infer<typeof CloneProjectRequest>;
+export const CloneProjectResponse = z.object({ path: z.string().min(1) });
+export type CloneProjectResponse = z.infer<typeof CloneProjectResponse>;
+
 /** Where a new project comes from: an existing folder, or a git URL to clone. */
 export const ProjectSource = z.discriminatedUnion("type", [
   z.object({ type: z.literal("local"), path: z.string().min(1) }),
-  z.object({
-    type: z.literal("clone"),
-    /** `https://github.com/owner/repo(.git)`, `git@github.com:owner/repo.git`, or `owner/repo`. */
-    url: z.string().min(1),
-    /**
-     * Exact target folder. When omitted the repo is cloned into `<parentDir>/<repo>`, with
-     * `parentDir` defaulting to `~/codeden-projects`.
-     */
-    path: z.string().min(1).optional(),
-    parentDir: z.string().min(1).optional(),
-  }),
+  CloneProjectRequest.extend({ type: z.literal("clone") }),
 ]);
 export type ProjectSource = z.infer<typeof ProjectSource>;
 

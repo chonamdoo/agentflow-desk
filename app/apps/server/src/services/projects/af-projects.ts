@@ -1,12 +1,13 @@
 import { basename } from "node:path";
 import { type NewEvent, Project, type Session } from "@codeden/contracts";
-import { isNotNull } from "drizzle-orm";
+import { and, isNotNull } from "drizzle-orm";
 import { canonicalPath } from "../../af/legacy-guard";
 import type { ProjectionDb, ProjectionProjectRecord } from "../../af/projection-db";
 import type { Db } from "../../db/client";
 import { rowToProject } from "../../db/rows";
 import { projects, sessions } from "../../db/schema";
 import {
+  LEGACY_PROJECT_ID,
   migrateLegacyAfProjectBindings,
   readLegacyAppDbProjectBindings,
   readProjectRekeyMap,
@@ -14,8 +15,6 @@ import {
 } from "../../events/project-rekey";
 import { EventStore } from "../../events/store";
 import { slugify } from "./project-service";
-
-const CODEDEN_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function afProjectDefaults(af: ProjectionProjectRecord, storedProjects: Project[]): Project {
   const name = basename(af.path) || af.id;
@@ -49,11 +48,10 @@ export function afProjectDefaults(af: ProjectionProjectRecord, storedProjects: P
 function readAfSessionProjectIds(appDb: Db): Set<string> {
   return new Set(
     appDb
-      .select({ projectId: sessions.projectId, startMeta: sessions.startMeta })
+      .select({ projectId: sessions.projectId })
       .from(sessions)
-      .where(isNotNull(sessions.projectId))
+      .where(and(isNotNull(sessions.projectId), isNotNull(sessions.afRun)))
       .all()
-      .filter((row) => Boolean(row.startMeta?.af_run || row.startMeta?.afScope))
       .map((row) => row.projectId as string),
   );
 }
@@ -80,7 +78,7 @@ export function afProjectView(
   const resolveId = (id: string): string => resolveRekeyId(rekeyMap, id);
 
   const canLinkByPath = (project: Project): boolean =>
-    CODEDEN_UUID_RE.test(project.id) &&
+    LEGACY_PROJECT_ID.test(project.id) &&
     !afSessionProjectIds.has(project.id) &&
     !legacyAppBindings.has(project.id) &&
     !legacyAppTargetIds.has(project.id) &&
@@ -216,7 +214,7 @@ export function afProjectView(
           continue;
         }
         const canLinkCurrent =
-          CODEDEN_UUID_RE.test(project.id) &&
+          LEGACY_PROJECT_ID.test(project.id) &&
           !currentAfSessionIds.has(project.id) &&
           !currentRekeySources.has(project.id) &&
           !currentRekeyTargets.has(project.id) &&

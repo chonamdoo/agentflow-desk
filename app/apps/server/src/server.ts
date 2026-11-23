@@ -84,7 +84,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     flushMs: opts.realtimeFlushMs,
     updateStatus: () => services.updates.snapshot(),
     artifacts: { artifactForPath: (path) => services.artifacts.artifactForPath(path) },
-    presentDomainEvents: (events) => presentAfDomainEvents(events, projectionDb, services),
+    presentDomainEvents: (events) =>
+      presentAfDomainEvents(
+        events,
+        af.projectionStatus() === "ready" ? projectionDb : null,
+        services,
+      ),
   });
   const secrets =
     opts.secrets === "memory"
@@ -240,6 +245,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     afInvoker,
     hostId: af.hostId,
     getMachineStateRoot: af.getMachineStateRoot,
+    projectionStatus: af.projectionStatus,
     onAfterOp: () => {
       void projector?.refresh();
     },

@@ -24,13 +24,13 @@ function upsertProject(list: Project[], project: Project): Project[] {
 /** Move a project's archived agent session count by `delta`; projects at zero are left out. */
 function shiftArchivedCount(
   counts: Record<string, number>,
-  session: Session,
+  projectId: string | null,
   delta: number,
 ): Record<string, number> {
-  if (delta === 0 || session.role !== "agent" || !session.projectId) return counts;
-  const { [session.projectId]: current = 0, ...rest } = counts;
+  if (delta === 0 || !projectId) return counts;
+  const { [projectId]: current = 0, ...rest } = counts;
   const next = Math.max(0, current + delta);
-  return next > 0 ? { ...rest, [session.projectId]: next } : rest;
+  return next > 0 ? { ...rest, [projectId]: next } : rest;
 }
 
 /**
@@ -42,6 +42,7 @@ function applySession(
   snap: Snapshot,
   session: Session,
   created: boolean,
+  originalProjectId?: string,
 ): Pick<Snapshot, "sessions" | "archivedSessionCounts"> {
   const prev = snap.sessions.find((s) => s.id === session.id);
   if (!prev && !created && session.archivedAt) {
@@ -49,9 +50,22 @@ function applySession(
   }
   const wasArchived = prev ? Boolean(prev.archivedAt) : !created;
   const delta = Number(Boolean(session.archivedAt)) - Number(wasArchived);
+  const counts = snap.archivedSessionCounts;
+  const archivedProjectId =
+    prev?.projectId ??
+    (originalProjectId && Object.hasOwn(counts, originalProjectId)
+      ? originalProjectId
+      : session.projectId);
+  const nextSession =
+    originalProjectId && prev?.archivedAt && session.archivedAt
+      ? { ...session, projectId: prev.projectId }
+      : session;
   return {
-    sessions: upsert(snap.sessions, session),
-    archivedSessionCounts: shiftArchivedCount(snap.archivedSessionCounts, session, delta),
+    sessions: upsert(snap.sessions, nextSession),
+    archivedSessionCounts:
+      session.role === "agent"
+        ? shiftArchivedCount(counts, delta < 0 ? archivedProjectId : session.projectId, delta)
+        : counts,
   };
 }
 
@@ -153,7 +167,12 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
     }
     case "session.created":
     case "session.updated": {
-      const applied = applySession(snap, env.payload.session, env.type === "session.created");
+      const applied = applySession(
+        snap,
+        env.payload.session,
+        env.type === "session.created",
+        env.type === "session.updated" ? env.payload.originalProjectId : undefined,
+      );
       next.sessions = applied.sessions;
       next.archivedSessionCounts = applied.archivedSessionCounts;
       break;

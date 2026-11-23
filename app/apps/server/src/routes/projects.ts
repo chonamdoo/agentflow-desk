@@ -1,5 +1,6 @@
 import {
   ArchivedSessionsQuery,
+  CloneProjectRequest,
   CreateProjectRequest,
   checksOf,
   type ProjectChecksResponse,
@@ -62,6 +63,9 @@ export function projectRoutes(
           : created.project;
       return c.json({ ...created, project }, 201);
     })
+    .post("/clone", jsonBody(CloneProjectRequest), async (c) =>
+      c.json({ path: await s.projects.clone(c.req.valid("json")) }, 201),
+    )
     .put("/order", jsonBody(ReorderProjectsRequest), (c) =>
       c.json({ projects: s.projects.reorder(c.req.valid("json").projectIds) }),
     )

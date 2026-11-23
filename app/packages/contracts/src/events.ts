@@ -78,6 +78,7 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("project.created", z.object({ project: Project })),
   globalEvent("project.updated", z.object({ project: Project })),
   globalEvent("project.archived", z.object({ projectId: Id })),
+  /** 프로젝트 ID와 연결된 참조를 AF ID로 승계하고, `path`가 있으면 경로도 갱신한다. */
   globalEvent(
     "project.rekeyed",
     z.object({
@@ -93,7 +94,7 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("projects.reordered", z.object({ projectIds: z.array(Id) })),
   globalEvent("session.created", z.object({ session: Session })),
   /** Any change to a session row, including status transitions. */
-  globalEvent("session.updated", z.object({ session: Session })),
+  globalEvent("session.updated", z.object({ session: Session, originalProjectId: Id.optional() })),
   globalEvent("inbox.created", z.object({ item: InboxItem })),
   globalEvent("inbox.updated", z.object({ item: InboxItem })),
   globalEvent("automation.saved", z.object({ automation: Automation })),

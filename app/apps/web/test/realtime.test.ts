@@ -1,8 +1,10 @@
-import type {
-  Project,
-  RunnerConnectionStatus,
-  Snapshot,
-  UiServerMessage,
+import {
+  EventEnvelope,
+  type Project,
+  type RunnerConnectionStatus,
+  Session,
+  type Snapshot,
+  type UiServerMessage,
 } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +18,50 @@ import { useConnectionStore } from "@/stores/connection";
 
 let stop: (() => void) | undefined;
 afterEach(() => stop?.());
+
+it.each([false, true])("unarchives once across a rekey (recent session=%s)", async (recent) => {
+  const snapshot = await createMockClient().getSnapshot();
+  const fromId = "legacy-project";
+  const toId = "af-a";
+  const archivedAt = "2026-11-07T10:00:00.000Z";
+  const session = Session.parse({
+    ...snapshot.sessions[0],
+    role: "agent",
+    projectId: fromId,
+    archivedAt,
+  });
+  const initial: Snapshot = {
+    ...snapshot,
+    sessions: recent ? [session] : [],
+    archivedSessionCounts: { [fromId]: 1, [toId]: 2 },
+  };
+  const unarchived = applyDomainEvent(
+    initial,
+    EventEnvelope.parse({
+      seq: initial.seq + 1,
+      ts: archivedAt,
+      sessionId: session.id,
+      type: "session.updated",
+      payload: {
+        session: { ...session, projectId: toId, archivedAt: null },
+        originalProjectId: fromId,
+      },
+    }),
+  );
+  expect(unarchived.archivedSessionCounts).toEqual({ [toId]: 2 });
+  const rekeyed = applyDomainEvent(
+    unarchived,
+    EventEnvelope.parse({
+      seq: initial.seq + 2,
+      ts: archivedAt,
+      sessionId: null,
+      type: "project.rekeyed",
+      payload: { fromId, toId },
+    }),
+  );
+  expect(rekeyed.archivedSessionCounts).toEqual({ [toId]: 2 });
+  expect(rekeyed.sessions).toMatchObject([{ id: session.id, projectId: toId, archivedAt: null }]);
+});
 
 /** A client with a real snapshot whose live messages the test sends. */
 async function liveClient() {

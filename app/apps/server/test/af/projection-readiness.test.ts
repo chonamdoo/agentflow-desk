@@ -1,26 +1,12 @@
 import { mkdtempSync } from "node:fs";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Hono } from "hono";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
 import type { AfInvokeFn, AfResult } from "../../src/af/routes-table";
-import { wireAfServer } from "../../src/af/server-wiring";
+import type { wireAfServer } from "../../src/af/server-wiring";
 import { type Database, openDatabase } from "../../src/db/client";
-import { EventStore } from "../../src/events/store";
-import { NetworkAccess } from "../../src/network/access";
-import { HttpListener } from "../../src/network/listener";
-import { RemoteAccessStore } from "../../src/network/store";
-import { ensureHome } from "../../src/paths";
-import { mountTerminalSocket } from "../../src/realtime/terminal-routes";
-import { TerminalBridge } from "../../src/realtime/terminals";
-import { createApi } from "../../src/routes/api";
-import { RunnerHub } from "../../src/runner/hub";
-import { type AppServices, createServices } from "../../src/services/container";
-import { afProjectView } from "../../src/services/projects/af-projects";
-import { MemorySecretStore } from "../../src/services/secrets";
-import { SettingsStore } from "../../src/settings-store";
+import { mountAfApi } from "../support/af-api";
 import { removeTree } from "../support/remove-tree";
 
 let home: string;
@@ -42,60 +28,10 @@ afterEach(async () => {
   await removeTree(home);
 });
 
-function mount(invoke: AfInvokeFn, resolveStateRoot = async () => join(home, "machine")) {
-  const paths = ensureHome(home);
-  const store = new EventStore(db.db);
-  const runners = new RunnerHub({ db: db.db, store, mcpUpstreamUrl: () => "" });
-  let services: AppServices;
-  const log = vi.fn();
-  const wiring = wireAfServer(
-    { projectionDb: projection, afInvoker: { af: invoke, resolveStateRoot } },
-    home,
-    {
-      log,
-      projectView: (current) =>
-        afProjectView(services.projects.list({ includeArchived: true }), current, db.db, store),
-      onProjectionUpdated: () => {},
-      workerIsActive: async () => false,
-    },
-  );
-  af = wiring;
-  services = createServices({
-    db: db.db,
-    store,
-    paths,
-    settings: new SettingsStore(paths.settings),
-    runner: runners.home(),
-    secrets: new MemorySecretStore(),
-    afLegacyGuard: wiring.afGuard,
-    projectionDb: projection,
-    afInvoker: wiring.afInvoker,
-  });
-  const api = createApi({
-    services,
-    runnerStatus: () => runners.status(),
-    startedAt: Date.now(),
-    shutdown: () => {},
-    network: {
-      network: new NetworkAccess({
-        listener: new HttpListener(createServer()),
-        store: new RemoteAccessStore(paths.remoteAccess),
-      }),
-      token: "test-token",
-      sessionCookie: () => "session-cookie",
-      tokenCookie: () => "token-cookie",
-    },
-    getMachineStateRoot: wiring.getMachineStateRoot,
-    log,
-  });
-  const app = new Hono().route("/api", api);
-  const terminals = new TerminalBridge({
-    runner: services.runner,
-    cwdFor: () => home,
-    legacyGuard: wiring.afGuard,
-  });
-  mountTerminalSocket(app, terminals, services, wiring.afGuard);
-  return { app, wiring, services, log };
+function mount(invoke: AfInvokeFn, resolveStateRoot?: () => Promise<string>) {
+  const mounted = mountAfApi({ home, db, projection }, invoke, resolveStateRoot);
+  af = mounted.wiring;
+  return mounted;
 }
 
 function board(worktree?: string): AfBoardAllSnapshot {
@@ -350,7 +286,7 @@ it("fails closed on WORKING runs missing a valid absolute worktree and blocks on
   }
 });
 
-it("keeps initial projectionDb uninitialized when a valid project is mixed with an invalid WORKING run", async () => {
+it.each([false, true])("hides an incomplete initial WORKING board (cached=%s)", async (cached) => {
   const validPath = join(home, "valid-repo");
   const invalidPath = join(home, "invalid-repo");
   const validWorktree = join(home, "wt", "run-valid-2");
@@ -390,15 +326,25 @@ it("keeps initial projectionDb uninitialized when a valid project is mixed with 
     ],
   });
 
+  if (cached) projection.applySnapshot(board());
   let currentBoard = makeMixedBoard(undefined);
+  let pendingStateRoot: Promise<string> | undefined;
+  const stateRootRead = Promise.withResolvers<void>();
   const invokeCalls: string[][] = [];
-  const { app, wiring, services } = mount(async (call) => {
-    invokeCalls.push(call.argv);
-    if (call.argv.includes("--board")) return boardResult(currentBoard);
-    if (call.argv[0] === "hold")
-      return { code: 0, stdout: '{"ok":true}\n', stderr: "", timedOut: false };
-    return new Promise(() => {});
-  });
+  const { app, wiring, services } = mount(
+    async (call) => {
+      invokeCalls.push(call.argv);
+      if (call.argv.includes("--board")) return boardResult(currentBoard);
+      if (call.argv[0] === "hold")
+        return { code: 0, stdout: '{"ok":true}\n', stderr: "", timedOut: false };
+      return new Promise(() => {});
+    },
+    async () => {
+      if (!pendingStateRoot) return join(home, "machine");
+      stateRootRead.resolve();
+      return pendingStateRoot;
+    },
+  );
   app.notFound((c) => c.body(null, 204));
   const start = vi.spyOn(services.sessions, "start").mockResolvedValue({ status: "skipped" });
 
@@ -408,7 +354,8 @@ it("keeps initial projectionDb uninitialized when a valid project is mixed with 
   for (const invalidWt of [undefined, null, "relative/wt"]) {
     currentBoard = makeMixedBoard(invalidWt);
     await wiring.projector?.refresh();
-    expect(projection.isInitialized()).toBe(false);
+    expect(projection.isInitialized()).toBe(cached);
+    expect(wiring.getProjectionSnapshot()).toBeNull();
     expect(wiring.projector?.isWorktreeProjectionReady()).toBe(false);
 
     const projectsRes = await app.request("/api/projects");
@@ -487,4 +434,13 @@ it("keeps initial projectionDb uninitialized when a valid project is mixed with 
   expect(
     (await app.request(`/ws/pty?ptyId=pty-mixed&cwd=${encodeURIComponent(outsidePath)}`)).status,
   ).toBe(204);
+
+  const stateRoot = Promise.withResolvers<string>();
+  pendingStateRoot = stateRoot.promise;
+  const snapshotWhileRefreshing = app.request("/api/snapshot");
+  await stateRootRead.promise;
+  currentBoard = makeMixedBoard(undefined);
+  await wiring.projector?.refresh();
+  stateRoot.resolve(join(home, "machine"));
+  expect(await (await snapshotWhileRefreshing).json()).not.toHaveProperty("af");
 });

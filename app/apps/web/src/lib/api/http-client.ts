@@ -4,6 +4,7 @@ import {
   type AfState,
   ArchivedSessionsPage,
   ClaudeSdkStatus,
+  CloneProjectResponse,
   CompactSessionResponse,
   CreateProjectResponse,
   DiffResult,
@@ -180,6 +181,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     restoreInbox: (ids) => post("/inbox/restore", { ids }, (v) => RestoreInboxResponse.parse(v)),
 
     createProject: (input) => post("/projects", input, (v) => CreateProjectResponse.parse(v)),
+    cloneProject: (input) => post("/projects/clone", input, (v) => CloneProjectResponse.parse(v)),
     updateProject: (id, patch) =>
       call("PATCH", `/projects/${enc(id)}`, patch, (v) => Project.parse(v)),
     executionBackends: ({ projectId, refresh } = {}) => {

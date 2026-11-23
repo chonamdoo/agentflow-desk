@@ -178,6 +178,7 @@ export class Projector {
     this.started = true;
     this.stopped = false;
     this.worktreeProjectionReady = false;
+    this.lastRefreshAt = null;
     this.watchStatus = "idle";
     this.consecutiveErrors = 0;
     this.inboxAlert = false;

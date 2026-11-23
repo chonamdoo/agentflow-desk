@@ -5,6 +5,8 @@ import type {
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
   ClaudeSdkStatus,
+  CloneProjectRequest,
+  CloneProjectResponse,
   CompactSessionResponse,
   ConflictRecord,
   CreateProjectRequest,
@@ -227,6 +229,7 @@ export interface CodeDenClient {
 
   // Projects, automations (§10), factory.
   createProject(input: CreateProjectRequest): Promise<CreateProjectResponse>;
+  cloneProject(input: CloneProjectRequest): Promise<CloneProjectResponse>;
   /** Rename, change defaults, or pin and unpin a project (§13). */
   updateProject(projectId: string, patch: UpdateProjectRequest): Promise<Project>;
   /**

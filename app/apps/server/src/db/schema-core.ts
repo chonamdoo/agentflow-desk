@@ -133,6 +133,9 @@ export const sessions = sqliteTable(
     usage: json<Usage>("usage"),
     /** How the session was started (workspace fallback, forced conflict reason, queue). */
     startMeta: json<StoredStartMeta>("start_meta"),
+    afRun: text("af_run"),
+    afTask: text("af_task"),
+    afAttempt: integer("af_attempt"),
     /** Structured result from the agent's `finish` tool. */
     result: json<SessionResult>("result"),
     /** Why the provider last refused to open the session (`Session.startError`). */

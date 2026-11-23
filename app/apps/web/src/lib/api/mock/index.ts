@@ -21,7 +21,7 @@ import { setupChecks } from "./fixtures/ops";
 import { mockInboxBulkApi } from "./inbox-bulk";
 import { type Script, scriptedTurn, uid } from "./live";
 import { mockOrchestration } from "./orchestration";
-import { mockProjectApi } from "./projects";
+import { mockProjectApi, mockProjectAtPath } from "./projects";
 import { MockQueue } from "./queue";
 import { respond } from "./responses";
 import { mockSearch } from "./search";
@@ -447,8 +447,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       const existing =
         world.addedProjects.get(path) ??
         world.snapshot.projects.find((project) => project.path === path);
-      const project =
-        existing ?? (await client.createProject({ source: { type: "local", path } })).project;
+      const project = existing ?? mockProjectAtPath(world, path);
       const kit = { action: "current" as const, version: "0.2.0", capabilities: [] };
       const projection = world.snapshot.af ?? {
         projects: world.snapshot.projects

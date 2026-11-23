@@ -112,6 +112,11 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     }
   };
 
+  const projectionStatus = (): "pending" | "unavailable" | "ready" => {
+    if (projector?.isWorktreeProjectionReady()) return "ready";
+    return projector?.getStats().lastRefreshAt === null ? "pending" : "unavailable";
+  };
+
   return {
     afInvoker,
     projectionDb,
@@ -119,6 +124,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     afGuard,
     hostId,
     getMachineStateRoot,
+    projectionStatus,
     testMode: opts.testMode ?? process.env.AFDESK_TEST === "1",
     start() {
       if (projectionDb) callbacks.projectView(projectionDb).migrateLegacyLinks();
@@ -129,6 +135,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
       projector?.stop();
       if (!opts.projectionDb) projectionDb?.close();
     },
-    getProjectionSnapshot: () => projectionSnapshot(projectionDb, callbacks.log),
+    getProjectionSnapshot: () =>
+      projectionSnapshot(projectionStatus() === "ready" ? projectionDb : null, callbacks.log),
   };
 }

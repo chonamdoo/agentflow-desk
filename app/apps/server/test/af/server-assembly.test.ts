@@ -3,35 +3,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CreateProjectResponse,
-  EventEnvelope,
   SessionSnapshot,
   Snapshot,
   UiServerMessage,
 } from "@codeden/contracts";
-import type { WSContext } from "hono/ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
-import { createLiveAfLegacyGuard, type RunningServer, startServer } from "../../src";
+import { type RunningServer, startServer } from "../../src";
 import { ProjectionDb, projectionDbPath } from "../../src/af/projection-db";
-import { presentAfDomainEvents } from "../../src/af/realtime";
+import { projectionSnapshot } from "../../src/af/projection-snapshot";
 import type { AfCall, AfResult } from "../../src/af/routes-table";
-import { type Db, openDatabase } from "../../src/db/client";
-import { rowToProject } from "../../src/db/rows";
-import { projects as projectsTable, sessions as sessionsTable } from "../../src/db/schema";
-import { applyProjection } from "../../src/events/projector";
-import { EventStore } from "../../src/events/store";
-import { WsHub } from "../../src/realtime/hub";
-import { afProjectDefaults, afProjectView } from "../../src/services/projects/af-projects";
-import {
-  archivedSessionCounts,
-  archivedSessionsPage,
-  snapshotSessions,
-} from "../../src/services/sessions/archived";
 import { sampleSession } from "../helpers";
+import { afAssemblyBoard } from "../support/af-assembly-board";
 import { removeTree } from "../support/remove-tree";
 
 const TOKEN = "a".repeat(64);
 const auth = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+
+function boardResult(db: ProjectionDb): AfResult {
+  return {
+    code: 0,
+    stdout: JSON.stringify(projectionSnapshot(db, () => {})),
+    stderr: "",
+    timedOut: false,
+  };
+}
 
 describe("server af assembly and integration", () => {
   let home: string;
@@ -42,6 +38,10 @@ describe("server af assembly and integration", () => {
 
   const fakeInvoker = async (call: AfCall): Promise<AfResult> => {
     calls.push(call);
+    if (call.argv[0] === "status" && call.argv.includes("--board")) {
+      return boardResult(projectionDb);
+    }
+    if (call.argv.includes("--watch")) return new Promise(() => {});
     if (incompleteCleanup && (call.argv[0] === "abort" || call.argv.includes("--end-workers"))) {
       return { code: 4, stdout: '{"pending":["workers"]}', stderr: "", timedOut: false };
     }
@@ -95,90 +95,7 @@ describe("server af assembly and integration", () => {
 
     const dbPath = projectionDbPath(home);
     projectionDb = new ProjectionDb(dbPath);
-    projectionDb.applySnapshot({
-      schema: "af-board/1",
-      state_root: "/var/af/state",
-      projects: [
-        {
-          id: "p1",
-          path: projectDir,
-          kit: {
-            version: "0.1.0",
-            digest: "sha256-test",
-            capabilities: ["run"],
-            differs_from_machine: true,
-          },
-          board: {
-            cards: [
-              {
-                key: "card-1",
-                origin: "card:card-1",
-                title: "Test Card 1",
-                provider: "claude",
-                host: "host-1",
-                request_id: "req-1",
-                run: "run-1",
-                card_state: "NEEDS_YOU",
-              },
-              {
-                key: "run:run-orphan",
-                origin: null,
-                title: "Terminal Run",
-                provider: "codex",
-                host: "host-1",
-                request_id: null,
-                run: "run-orphan",
-                card_state: "WORKING",
-              },
-            ],
-            runs: [
-              {
-                run: "run-1",
-                desired: "live",
-                intent_pending: false,
-                origin: "card:card-1",
-                request_id: "req-1",
-                attempt: { task: "t1", n: 1 },
-                waiting_on: "human_approval",
-                scope: { frozen: false, leaves: [] },
-                cleanup: { pending: [], recovery: [] },
-                lock: { held: true, pid: 1234, verb: "test" },
-                card_state: "NEEDS_YOU",
-                actions: [
-                  {
-                    op: "approve",
-                    label: "승인",
-                    argv: ["approve", "--run", "run-1"],
-                  },
-                ],
-              },
-              {
-                run: "run-orphan",
-                worktree: join(projectDir, "wt", "run-orphan"),
-                desired: "live",
-                intent_pending: false,
-                origin: null,
-                request_id: null,
-                attempt: null,
-                waiting_on: "none",
-                scope: {
-                  frozen: false,
-                  leaves: [{ leaf: "leaf-1", members: 1, supervisor_alive: true }],
-                },
-                cleanup: { pending: [], recovery: [] },
-                lock: { held: false },
-                card_state: "WORKING",
-              },
-            ],
-            scope: { grade: "A", containment: "landlock", root: projectDir },
-            control: { hold: null },
-          },
-        },
-      ],
-      global: {
-        hold: { gen: 1, mode: "pause", scope: "global" },
-      },
-    });
+    projectionDb.applySnapshot(afAssemblyBoard(projectDir));
 
     server = await startServer({
       port: 0,
@@ -191,6 +108,7 @@ describe("server af assembly and integration", () => {
       afInvoker: fakeInvoker,
       testMode: true,
     });
+    await vi.waitFor(() => expect(server.getProjectionSnapshot?.()).not.toBeNull());
   });
 
   afterEach(async () => {
@@ -427,59 +345,6 @@ describe("server af assembly and integration", () => {
     expect(snap?.projects[0]?.id).toBe("p1");
   });
 
-  it("resyncs projection_updated on reconnect subscribe even when headSeq is unchanged", () => {
-    const store = {
-      headSeq: () => 42,
-      subscribe: () => () => {},
-      listAfter: () => [],
-    } as unknown as EventStore;
-    const db = {} as Db;
-    const hub = new WsHub(store, db, () => ({
-      runner: {
-        state: "disconnected",
-        runnerId: null,
-        version: null,
-        providers: [],
-        lastError: null,
-      },
-      runners: [],
-    }));
-
-    const sent1: string[] = [];
-    const ws1 = {
-      readyState: 1,
-      send: (data: string) => sent1.push(data),
-      close: () => {},
-    } as unknown as WSContext;
-
-    const handlers = hub.handlers();
-    handlers.onOpen?.({} as never, ws1);
-    handlers.onMessage?.(
-      { data: JSON.stringify({ type: "subscribe", fromSeq: 42 }) } as never,
-      ws1,
-    );
-
-    hub.broadcastResync("projection_updated");
-    expect(sent1.some((msg) => msg.includes('"projection_updated"'))).toBe(true);
-
-    const sent2: string[] = [];
-    const ws2 = {
-      readyState: 1,
-      send: (data: string) => sent2.push(data),
-      close: () => {},
-    } as unknown as WSContext;
-
-    const reconnectHandlers = hub.handlers();
-    reconnectHandlers.onOpen?.({} as never, ws2);
-    reconnectHandlers.onMessage?.(
-      { data: JSON.stringify({ type: "subscribe", fromSeq: 42 }) } as never,
-      ws2,
-    );
-
-    expect(sent2.some((msg) => msg.includes('"projection_updated"'))).toBe(true);
-    hub.close();
-  });
-
   it("differentiates hold.scope === 'global' from per-project hold in /api/af/state", async () => {
     const customDb = new ProjectionDb(join(home, "custom-projection.db"));
     customDb.applySnapshot({
@@ -530,10 +395,13 @@ describe("server af assembly and integration", () => {
       secrets: "memory",
       checkSetupOnStart: false,
       projectionDb: customDb,
+      afInvoker: async (call) =>
+        call.argv.includes("--board") ? boardResult(customDb) : new Promise(() => {}),
       testMode: true,
     });
 
     try {
+      await vi.waitFor(() => expect(s.getProjectionSnapshot?.()).not.toBeNull());
       const res = await fetch(`${s.url}/api/af/state`, { headers: auth });
       expect(res.status).toBe(200);
       const state = (await res.json()) as {
@@ -550,597 +418,4 @@ describe("server af assembly and integration", () => {
       customDb.close();
     }
   });
-});
-
-it("verifies createLiveAfLegacyGuard checks a hosted worker and ignores diagnostic leaves", async () => {
-  const customDb = new ProjectionDb(":memory:");
-  customDb.applySnapshot({
-    schema: "af-board/1",
-    state_root: "/var/af/state",
-    projects: [
-      {
-        id: "p-guard",
-        path: "/work/p-guard",
-        kit: { version: "0.2.0", digest: "test", capabilities: [], differs_from_machine: false },
-        board: {
-          cards: [
-            {
-              key: "run:run-control-only",
-              origin: null,
-              title: "Run Control Only",
-              provider: "codex",
-              host: "host-1",
-              request_id: null,
-              run: "run-control-only",
-              card_state: "WORKING",
-            },
-            {
-              key: "run:run-control-pid",
-              origin: null,
-              title: "Run Control PID",
-              provider: "codex",
-              host: "host-1",
-              request_id: null,
-              run: "run-control-pid",
-              card_state: "WORKING",
-            },
-            {
-              key: "run:run-with-worker",
-              origin: null,
-              title: "Run With Worker",
-              provider: "codex",
-              host: "host-1",
-              request_id: null,
-              run: "run-with-worker",
-              card_state: "WORKING",
-            },
-          ],
-          runs: [
-            {
-              run: "run-control-only",
-              worktree: "/tmp/p1/wt/run-control-only",
-              desired: "live",
-              intent_pending: false,
-              origin: null,
-              request_id: null,
-              attempt: null,
-              waiting_on: "none",
-              card_state: "WORKING",
-              scope: {
-                frozen: false,
-                leaves: [{ leaf: "control", members: 1, supervisor_alive: true }],
-              },
-              cleanup: { pending: [], recovery: [] },
-              lock: { held: false },
-            },
-            {
-              run: "run-control-pid",
-              worktree: "/tmp/p1/wt/run-control-pid",
-              desired: "live",
-              intent_pending: false,
-              origin: null,
-              request_id: null,
-              attempt: null,
-              waiting_on: "none",
-              card_state: "WORKING",
-              scope: {
-                frozen: false,
-                leaves: [
-                  { leaf: "control-4321", members: 1, supervisor_alive: true },
-                  { leaf: "verify-1", members: 1, supervisor_alive: true },
-                ],
-              },
-              cleanup: { pending: [], recovery: [] },
-              lock: { held: false },
-            },
-            {
-              run: "run-with-worker",
-              worktree: "/tmp/p1/wt/run-with-worker",
-              desired: "live",
-              intent_pending: false,
-              origin: null,
-              request_id: null,
-              attempt: null,
-              waiting_on: "none",
-              card_state: "WORKING",
-              scope: {
-                frozen: false,
-                leaves: [
-                  { leaf: "control", members: 1, supervisor_alive: true },
-                  { leaf: "verify-2", members: 1, supervisor_alive: true },
-                ],
-              },
-              cleanup: { pending: [], recovery: [] },
-              lock: { held: false },
-            },
-          ],
-        },
-      },
-    ],
-    global: { hold: null },
-  });
-
-  try {
-    const guard = createLiveAfLegacyGuard(
-      customDb,
-      async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
-      "/",
-      async (session) => session.id === "hosted-worker",
-    );
-    const session = (id: string, run: string) =>
-      ({
-        id,
-        af_run: run,
-        status: "running",
-      }) as Parameters<typeof guard.canAutoDeliverQueue>[0];
-
-    expect(await guard.canAutoDeliverQueue(session("control", "run-control-only"))).toBe(false);
-    expect(await guard.canAutoDeliverQueue(session("verify", "run-control-pid"))).toBe(false);
-    expect(await guard.canAutoDeliverQueue(session("hosted-worker", "run-with-worker"))).toBe(true);
-    expect(await guard.canAutoDeliverQueue(session("stale-worker", "run-with-worker"))).toBe(false);
-  } finally {
-    customDb.close();
-  }
-});
-
-it("preserves session attribution and archive counts across rebind, projection.db rebuild, unregister, old-path reuse, and re-registration", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "codeden-af-rebind-"));
-  const projPath = projectionDbPath(dir);
-  const projection = new ProjectionDb(projPath);
-  let rebuilt: ProjectionDb | undefined;
-  const app = openDatabase(":memory:");
-  const oldPath = join(dir, "old");
-  const newPath = join(dir, "rebound");
-  const thirdPath = join(dir, "reregistered");
-  const board = { cards: [], runs: [] };
-  const readStored = () => app.db.select().from(projectsTable).all().map(rowToProject);
-  try {
-    expect(
-      app.client
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'af_project_bindings'",
-        )
-        .get(),
-    ).toBeUndefined();
-
-    const legacyUuid = "11111111-1111-4111-8111-111111111111";
-    const project = afProjectDefaults({ id: legacyUuid, path: oldPath, kit: null }, []);
-    const archivedLegacy = {
-      ...sampleSession,
-      id: "sess-legacy-1",
-      projectId: project.id,
-      scope: { projectId: project.id },
-      archivedAt: new Date().toISOString(),
-    };
-    new EventStore(app.db).append([
-      { type: "project.created", sessionId: null, payload: { project } },
-      {
-        type: "session.created",
-        sessionId: archivedLegacy.id,
-        payload: { session: archivedLegacy },
-      },
-    ]);
-    projection.replaceProject({ id: "af-a", path: oldPath, board });
-    afProjectView([project], projection, app.db).saveLinks();
-
-    expect(
-      app.db
-        .select()
-        .from(projectsTable)
-        .all()
-        .map((r) => r.id),
-    ).toEqual(["af-a"]);
-    expect(app.db.select().from(sessionsTable).all()).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
-    ]);
-
-    const reboundSnapshot = {
-      schema: "af-board/1" as const,
-      projects: [
-        { id: "af-b", path: oldPath, board },
-        { id: "af-a", path: newPath, board },
-      ],
-    };
-    projection.applySnapshot(reboundSnapshot);
-    afProjectView(readStored(), projection, app.db).saveLinks();
-    expect(readStored().find((p) => p.id === "af-a")?.path).toBe(newPath);
-
-    projection.close();
-    await removeTree(projPath);
-    rebuilt = new ProjectionDb(projPath);
-    rebuilt.applySnapshot(reboundSnapshot);
-
-    const rebuiltView = afProjectView(readStored(), rebuilt, app.db);
-    const rebuiltCounts = Object.fromEntries(
-      Object.entries(archivedSessionCounts(app.db)).map(([id, count]) => [
-        rebuiltView.publicId(id),
-        count,
-      ]),
-    );
-    expect(rebuiltCounts).toEqual({ "af-a": 1 });
-    expect(snapshotSessions(app.db).map(rebuiltView.publicSession)).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
-    ]);
-    expect(rebuiltView.storageIds("af-b")).toEqual(["af-b"]);
-    expect(rebuiltView.storageIds("af-a")).toEqual(["af-a"]);
-    expect(
-      archivedSessionsPage(app.db, rebuiltView.storageIds("af-b"), { limit: 10 }).sessions,
-    ).toEqual([]);
-    expect(
-      archivedSessionsPage(app.db, rebuiltView.storageIds("af-a"), { limit: 10 }).sessions,
-    ).toMatchObject([{ id: archivedLegacy.id }]);
-    expect(rebuiltView.get("af-a")).toMatchObject({ id: "af-a", path: newPath });
-    expect(rebuiltView.list().map((entry) => entry.id)).toEqual(["af-b", "af-a"]);
-
-    const reusedOldPathSnapshot = {
-      schema: "af-board/1" as const,
-      projects: [{ id: "af-b", path: oldPath, board }],
-    };
-    rebuilt.applySnapshot(reusedOldPathSnapshot);
-    const reusedView = afProjectView(readStored(), rebuilt, app.db);
-    reusedView.saveLinks();
-    expect(reusedView.storageIds("af-b")).toEqual(["af-b"]);
-    expect(reusedView.storageIds("af-a")).toEqual(["af-a"]);
-    expect(
-      archivedSessionsPage(app.db, reusedView.storageIds("af-b"), { limit: 10 }).sessions,
-    ).toEqual([]);
-    expect(snapshotSessions(app.db).map(reusedView.publicSession)).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
-    ]);
-
-    const reregisteredSnapshot = {
-      schema: "af-board/1" as const,
-      projects: [
-        { id: "af-b", path: oldPath, board },
-        { id: "af-a", path: thirdPath, board },
-      ],
-    };
-    rebuilt.applySnapshot(reregisteredSnapshot);
-    const restoredView = afProjectView(readStored(), rebuilt, app.db);
-    restoredView.saveLinks();
-    expect(readStored().find((p) => p.id === "af-a")?.path).toBe(thirdPath);
-    expect(restoredView.get("af-a")).toMatchObject({ id: "af-a", path: thirdPath });
-    expect(
-      archivedSessionsPage(app.db, restoredView.storageIds("af-a"), { limit: 10 }).sessions,
-    ).toMatchObject([{ id: archivedLegacy.id, projectId: "af-a" }]);
-    expect(
-      archivedSessionsPage(app.db, restoredView.storageIds("af-b"), { limit: 10 }).sessions,
-    ).toEqual([]);
-    expect(snapshotSessions(app.db).map(restoredView.publicSession)).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
-    ]);
-
-    const replayed = openDatabase(":memory:");
-    try {
-      const log = new EventStore(app.db).listAfter(0, 10_000);
-      replayed.db.transaction((tx) => {
-        for (const raw of log) applyProjection(tx, EventEnvelope.parse(raw));
-      });
-      expect(
-        replayed.db
-          .select()
-          .from(projectsTable)
-          .all()
-          .map((r) => ({ id: r.id, path: r.path })),
-      ).toEqual([{ id: "af-a", path: thirdPath }]);
-      expect(replayed.db.select().from(sessionsTable).all()).toMatchObject([
-        { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
-      ]);
-      expect(archivedSessionCounts(replayed.db)).toEqual({ "af-a": 1 });
-    } finally {
-      replayed.close();
-    }
-  } finally {
-    app.close();
-    rebuilt?.close();
-    projection.close();
-    await removeTree(dir);
-  }
-});
-
-it("upgrades R11 af_project_bindings without schema drift, preserves af-a across empty rebuild/unregister/replay, and canonicalizes WS replay", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "codeden-af-r11-upgrade-"));
-  const projPath = projectionDbPath(dir);
-  const emptyProjection = new ProjectionDb(projPath);
-  let rebuilt: ProjectionDb | undefined;
-  let rebuiltEmpty: ProjectionDb | undefined;
-  const app = openDatabase(":memory:");
-  const directSaveApp = openDatabase(":memory:");
-  const replayed = openDatabase(":memory:");
-  const oldPath = join(dir, "old");
-  const newPath = join(dir, "moved");
-  const thirdPath = join(dir, "restored");
-  const board = { cards: [], runs: [] };
-  const legacyUuid = "22222222-2222-4222-8222-222222222222";
-  const readStored = (db: Db) => db.select().from(projectsTable).all().map(rowToProject);
-
-  try {
-    const project = afProjectDefaults({ id: legacyUuid, path: oldPath, kit: null }, []);
-    const legacyNamed = { ...project, name: "Legacy Alpha" };
-    const archivedLegacy = {
-      ...sampleSession,
-      id: "sess-r11-1",
-      projectId: legacyUuid,
-      scope: { projectId: legacyUuid },
-      archivedAt: new Date().toISOString(),
-    };
-    const store = new EventStore(app.db);
-    store.append([
-      { type: "project.created", sessionId: null, payload: { project: legacyNamed } },
-      {
-        type: "session.created",
-        sessionId: archivedLegacy.id,
-        payload: { session: archivedLegacy },
-      },
-    ]);
-
-    app.client.exec(
-      "CREATE TABLE `af_project_bindings` (`stored_project_id` text PRIMARY KEY, `af_project_id` text NOT NULL);",
-    );
-    app.client
-      .prepare("INSERT INTO af_project_bindings (stored_project_id, af_project_id) VALUES (?, ?)")
-      .run(legacyUuid, "af-a");
-    app.client
-      .prepare(
-        "INSERT INTO __drizzle_migrations (hash, created_at, name) VALUES ('r11-hash', 1, '20261122163108_af_project_bindings')",
-      )
-      .run();
-
-    const preMigrationMoved = new ProjectionDb(":memory:");
-    try {
-      preMigrationMoved.applySnapshot({
-        schema: "af-board/1",
-        projects: [
-          { id: "af-b", path: oldPath, board },
-          { id: "af-a", path: newPath, board },
-        ],
-      });
-      const preView = afProjectView(readStored(app.db), preMigrationMoved, app.db, store);
-      expect(preView.publicId(legacyUuid)).toBe("af-a");
-      expect(preView.storageIds("af-b")).toEqual(["af-b"]);
-      expect(preView.storageIds("af-a")).toContain(legacyUuid);
-    } finally {
-      preMigrationMoved.close();
-    }
-
-    afProjectView(readStored(app.db), emptyProjection, app.db, store).migrateLegacyLinks();
-    expect(
-      app.client
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'af_project_bindings'",
-        )
-        .get(),
-    ).toBeUndefined();
-    expect(
-      app.client
-        .prepare(
-          "SELECT name FROM __drizzle_migrations WHERE name = '20261122163108_af_project_bindings'",
-        )
-        .get(),
-    ).toBeUndefined();
-    expect(readStored(app.db).map((p) => p.id)).toEqual(["af-a"]);
-    expect(archivedSessionCounts(app.db)).toEqual({ "af-a": 1 });
-
-    new EventStore(directSaveApp.db).append([
-      { type: "project.created", sessionId: null, payload: { project: legacyNamed } },
-      {
-        type: "session.created",
-        sessionId: archivedLegacy.id,
-        payload: { session: archivedLegacy },
-      },
-    ]);
-    directSaveApp.client.exec(
-      "CREATE TABLE `af_project_bindings` (`stored_project_id` text PRIMARY KEY, `af_project_id` text NOT NULL);",
-    );
-    directSaveApp.client
-      .prepare("INSERT INTO af_project_bindings (stored_project_id, af_project_id) VALUES (?, ?)")
-      .run(legacyUuid, "af-a");
-    afProjectView(readStored(directSaveApp.db), emptyProjection, directSaveApp.db).saveLinks();
-    expect(
-      directSaveApp.client
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'af_project_bindings'",
-        )
-        .get(),
-    ).toBeUndefined();
-    expect(readStored(directSaveApp.db).map((p) => p.id)).toEqual(["af-a"]);
-
-    emptyProjection.close();
-    await removeTree(projPath);
-    rebuilt = new ProjectionDb(projPath);
-    rebuilt.applySnapshot({
-      schema: "af-board/1",
-      projects: [
-        { id: "af-b", path: oldPath, board },
-        { id: "af-a", path: newPath, board },
-      ],
-    });
-    const movedView = afProjectView(readStored(app.db), rebuilt, app.db, store);
-    movedView.saveLinks();
-    expect(readStored(app.db).find((p) => p.id === "af-a")?.path).toBe(newPath);
-    expect(archivedSessionCounts(app.db)).toEqual({ "af-a": 1 });
-    expect(
-      archivedSessionsPage(app.db, movedView.storageIds("af-b"), { limit: 10 }).sessions,
-    ).toEqual([]);
-    expect(
-      archivedSessionsPage(app.db, movedView.storageIds("af-a"), { limit: 10 }).sessions,
-    ).toMatchObject([{ id: archivedLegacy.id, projectId: "af-a" }]);
-
-    rebuilt.close();
-    await removeTree(projPath);
-    rebuiltEmpty = new ProjectionDb(projPath);
-    rebuiltEmpty.applySnapshot({
-      schema: "af-board/1",
-      projects: [{ id: "af-b", path: oldPath, board }],
-    });
-    const unregisteredView = afProjectView(readStored(app.db), rebuiltEmpty, app.db, store);
-    unregisteredView.saveLinks();
-    expect(archivedSessionCounts(app.db)).toEqual({ "af-a": 1 });
-    expect(
-      archivedSessionsPage(app.db, unregisteredView.storageIds("af-b"), { limit: 10 }).sessions,
-    ).toEqual([]);
-    expect(snapshotSessions(app.db).map(unregisteredView.publicSession)).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
-    ]);
-
-    const presentedReplay = presentAfDomainEvents(store.listAfter(0, 10_000), rebuiltEmpty, {
-      db: app.db,
-      store,
-      projects: { list: () => readStored(app.db) },
-    } as never);
-    const replayedCreated = presentedReplay.find((e) => e.type === "project.created");
-    const replayedSession = presentedReplay.find((e) => e.type === "session.created");
-    expect(replayedCreated).toMatchObject({
-      payload: { project: { id: "af-a", path: newPath } },
-    });
-    expect(replayedSession).toMatchObject({
-      payload: {
-        session: { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
-      },
-    });
-
-    const replayHub = new WsHub(
-      store,
-      app.db,
-      () => ({
-        runner: {
-          state: "disconnected",
-          runnerId: null,
-          version: null,
-          providers: [],
-          lastError: null,
-        },
-        runners: [],
-      }),
-      {
-        presentDomainEvents: (evts) =>
-          presentAfDomainEvents(evts, rebuiltEmpty ?? null, {
-            db: app.db,
-            store,
-            projects: { list: () => readStored(app.db) },
-          } as never),
-      },
-    );
-    const wsSent: string[] = [];
-    const replayWs = {
-      readyState: 1,
-      send: (data: string) => wsSent.push(data),
-      close: () => {},
-    } as unknown as WSContext;
-    const replayHandlers = replayHub.handlers();
-    replayHandlers.onOpen?.({} as never, replayWs);
-    replayHandlers.onMessage?.(
-      { data: JSON.stringify({ type: "subscribe", fromSeq: 0 }) } as never,
-      replayWs,
-    );
-    replayHub.close();
-    const wsCatchupEvents = wsSent
-      .map((raw) => UiServerMessage.parse(JSON.parse(raw)))
-      .filter((m): m is Extract<UiServerMessage, { type: "events" }> => m.type === "events")
-      .flatMap((m) => m.events);
-    expect(wsCatchupEvents.find((e) => e.type === "project.created")).toMatchObject({
-      payload: { project: { id: "af-a", path: newPath } },
-    });
-    expect(wsCatchupEvents.find((e) => e.type === "session.created")).toMatchObject({
-      payload: {
-        session: { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
-      },
-    });
-
-    rebuiltEmpty.applySnapshot({
-      schema: "af-board/1",
-      projects: [
-        { id: "af-b", path: oldPath, board },
-        { id: "af-a", path: thirdPath, board },
-      ],
-    });
-    const restoredView = afProjectView(readStored(app.db), rebuiltEmpty, app.db, store);
-    restoredView.saveLinks();
-    expect(readStored(app.db).find((p) => p.id === "af-a")?.path).toBe(thirdPath);
-    expect(restoredView.get("af-a")).toMatchObject({ id: "af-a", path: thirdPath });
-    expect(archivedSessionCounts(app.db)).toEqual({ "af-a": 1 });
-
-    const log = store.listAfter(0, 10_000);
-    replayed.db.transaction((tx) => {
-      for (const raw of log) applyProjection(tx, EventEnvelope.parse(raw));
-    });
-    expect(readStored(replayed.db).map((p) => ({ id: p.id, path: p.path }))).toEqual([
-      { id: "af-a", path: thirdPath },
-    ]);
-    expect(replayed.db.select().from(sessionsTable).all()).toMatchObject([
-      { id: archivedLegacy.id, projectId: "af-a", scope: { projectId: "af-a" } },
-    ]);
-    expect(archivedSessionCounts(replayed.db)).toEqual({ "af-a": 1 });
-  } finally {
-    app.close();
-    directSaveApp.close();
-    replayed.close();
-    rebuilt?.close();
-    rebuiltEmpty?.close();
-    emptyProjection.close();
-    await removeTree(dir);
-  }
-});
-
-it("fails closed with 503 and zero CLI calls on hold before initial AF projection completes", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "codeden-af-preinit-hold-"));
-  const oldPath = join(dir, "old-repo");
-  mkdirSync(oldPath, { recursive: true });
-  const unreadyProjection = new ProjectionDb(projectionDbPath(dir));
-  const invokedCalls: AfCall[] = [];
-  const srv = await startServer({
-    port: 0,
-    dataDir: dir,
-    token: TOKEN,
-    runner: false,
-    secrets: "memory",
-    checkSetupOnStart: false,
-    projectionDb: unreadyProjection,
-    afInvoker: async (call) => {
-      invokedCalls.push(call);
-      if (call.argv[0] === "host" && call.argv[1] === "id") {
-        return { code: 0, stdout: "host-preinit\n", stderr: "", timedOut: false };
-      }
-      if (call.argv[0] === "status" && call.argv.includes("--board")) {
-        return { code: 1, stdout: "", stderr: "board unavailable", timedOut: false };
-      }
-      return { code: 0, stdout: '{"ok":true}\n', stderr: "", timedOut: false };
-    },
-    testMode: true,
-  });
-
-  try {
-    const legacyAfA = { ...afProjectDefaults({ id: "af-a", path: oldPath, kit: null }, []) };
-    srv.store.append([
-      { type: "project.created", sessionId: null, payload: { project: legacyAfA } },
-    ]);
-    expect(unreadyProjection.isInitialized()).toBe(false);
-
-    invokedCalls.length = 0;
-    const preInitHold = await fetch(`${srv.url}/api/af/hold`, {
-      method: "POST",
-      headers: auth,
-      body: JSON.stringify({ project: "af-a", mode: "pause" }),
-    });
-    expect(preInitHold.status).toBe(503);
-    expect(await preInitHold.json()).toMatchObject({ error: { code: "projection_unavailable" } });
-    expect(invokedCalls.filter((c) => c.argv[0] === "hold")).toHaveLength(0);
-
-    unreadyProjection.applySnapshot({
-      schema: "af-board/1",
-      projects: [{ id: "af-b", path: oldPath, board: { cards: [], runs: [] } }],
-    });
-    const postInitHold = await fetch(`${srv.url}/api/af/hold`, {
-      method: "POST",
-      headers: auth,
-      body: JSON.stringify({ project: "af-a", mode: "pause" }),
-    });
-    expect(postInitHold.status).toBe(404);
-    expect(await postInitHold.json()).toMatchObject({ error: { code: "project_not_found" } });
-    expect(invokedCalls.filter((c) => c.argv[0] === "hold")).toHaveLength(0);
-  } finally {
-    await srv.close();
-    unreadyProjection.close();
-    await removeTree(dir);
-  }
 });
