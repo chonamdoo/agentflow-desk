@@ -2785,6 +2785,9 @@ def test_reconcile_paused_cleans_stale_files_and_board_projects_stale_files(tmp_
     run = started.run_id
     assert run
     run_dir = ctx.common / "agent-flow" / "runs" / run
+    report = tmp_path / "worker.json"
+    wstatus = tmp_path / "worker.status"
+    sup = None
 
     def board_row() -> dict:
         board = harness.run_af_env(
@@ -2801,6 +2804,15 @@ def test_reconcile_paused_cleans_stale_files_and_board_projects_stale_files(tmp_
         return row
 
     try:
+        sup = _spawn_worker(
+            ctx,
+            run,
+            binary=binary,
+            worker_args=["--ignore-term", "--report", str(report)],
+            status_file=wstatus,
+        )
+        _wait_worker_report(report, sup)
+
         paused = harness.run_af_env(
             ["pause", "--run", run],
             cwd=ctx.path,
@@ -2811,6 +2823,8 @@ def test_reconcile_paused_cleans_stale_files_and_board_projects_stale_files(tmp_
             timeout=25.0,
         )
         assert paused.returncode == 0, paused.stdout + paused.stderr
+        _kill_proc(sup)
+        sup = None
 
         rec_dead = harness.run_af_env(
             ["reconcile", "--run", run],
@@ -2853,5 +2867,6 @@ def test_reconcile_paused_cleans_stale_files_and_board_projects_stale_files(tmp_
         after = board_row()
         assert after["cleanup"]["pending"] == [], after
     finally:
+        _kill_proc(sup)
         _teardown_run(ctx, run, binary)
         harness.cleanup_scope_root(root)
