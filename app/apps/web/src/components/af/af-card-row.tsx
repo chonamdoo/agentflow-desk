@@ -1,6 +1,7 @@
-import type { AfCard, AfRecordUiRenderRequest, AfRun } from "@codeden/contracts";
+import type { AfCapacity, AfCard, AfPr, AfRecordUiRenderRequest, AfRun } from "@codeden/contracts";
 import {
   AlertTriangle,
+  GitMerge,
   GitPullRequest,
   Pause,
   Pin,
@@ -47,6 +48,8 @@ export function AfCardRow({
   projectId,
   card,
   matchingRun,
+  matchingPr,
+  capacity,
   grade,
   containment,
   selectedRunId,
@@ -60,6 +63,8 @@ export function AfCardRow({
   projectId: string;
   card: AfCard;
   matchingRun?: AfRun;
+  matchingPr?: AfPr;
+  capacity?: AfCapacity | null;
   grade?: string;
   containment?: string;
   selectedRunId?: string | null;
@@ -198,6 +203,33 @@ export function AfCardRow({
         {matchingRun?.worktree && (
           <span className="truncate font-mono">경로: {matchingRun.worktree}</span>
         )}
+        {card.card_state === "QUEUED" && (
+          <span data-testid="af-card-queued-note" className="text-amber-500">
+            동시 실행 상한 대기 중
+            {capacity && capacity.max_live_runs > 0
+              ? ` (${capacity.counted}/${capacity.max_live_runs})`
+              : ""}
+          </span>
+        )}
+        {matchingPr &&
+          (card.card_state === "PR_OPEN" || card.card_state === "MERGED") &&
+          (/^https?:\/\//.test(matchingPr.url) ? (
+            <a
+              data-testid="af-card-pr-link"
+              href={matchingPr.url}
+              target="_blank"
+              rel="noreferrer"
+              className="font-mono text-emerald-500 hover:underline"
+            >
+              PR{matchingPr.merged || card.card_state === "MERGED" ? " 병합됨" : ""}
+              {matchingPr.sha ? ` (${matchingPr.sha.slice(0, 7)})` : ""}
+            </a>
+          ) : (
+            <span data-testid="af-card-pr-link" className="font-mono text-emerald-500">
+              PR{matchingPr.merged || card.card_state === "MERGED" ? " 병합됨" : ""}
+              {matchingPr.sha ? ` (${matchingPr.sha.slice(0, 7)})` : ""}
+            </span>
+          ))}
       </div>
 
       {isAborting && abortingSlow && (
@@ -317,6 +349,29 @@ export function AfCardRow({
             PR 만들기
           </Button>
         )}
+
+        {card.run &&
+          card.card_state === "PR_OPEN" &&
+          matchingPr &&
+          !matchingPr.merged &&
+          matchingPr.sha && (
+            <Button
+              size="sm"
+              variant="default"
+              disabled={busy}
+              data-testid="af-action-merge"
+              onClick={() =>
+                void executeAf(
+                  "merge",
+                  { project: projectId, run: card.run, expect: matchingPr.sha },
+                  "병합을 요청했습니다.",
+                )
+              }
+            >
+              <GitMerge className="mr-1 size-3" />
+              병합
+            </Button>
+          )}
 
         {(card.run || (card.request_id && cleanupPending.length > 0)) && (
           <Button

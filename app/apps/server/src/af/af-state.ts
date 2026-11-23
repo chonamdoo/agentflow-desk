@@ -2,6 +2,7 @@ import type { AfHoldState, AfState } from "@codeden/contracts";
 import type { DoctorScopeSnapshot } from "./containment";
 import type { AfInboxState } from "./inbox";
 import { canonicalPath } from "./legacy-guard";
+import { listPresetSummaries } from "./presets";
 import type { ProjectionDb } from "./projection-db";
 
 function enrichAfCard(
@@ -31,7 +32,9 @@ export function buildAfState(
   log?: (message: string) => void,
   doctorScope?: DoctorScopeSnapshot,
   inboxState?: AfInboxState,
+  homeDir?: string,
 ): AfState {
+  const presets = listPresetSummaries(homeDir);
   if (!projectionDb?.isInitialized()) {
     return {
       state_root: null,
@@ -39,6 +42,7 @@ export function buildAfState(
       state_root_mismatch: false,
       state_root_warning: null,
       hold: null,
+      ...(presets.length > 0 ? { presets } : {}),
       projects: [],
       cards: [],
       runs: [],
@@ -93,12 +97,16 @@ export function buildAfState(
       .filter((c) => c.project === p.id)
       .map((c) => enrichAfCard(c, boardMeta, inboxState));
     const runs = dump.runs.filter((r) => r.project === p.id).map((r) => r.row);
+    const prs = boardMeta?.prs ?? [];
+    const capacity = boardMeta?.capacity ?? null;
     return {
       id: p.id,
       path: p.path,
       kit: p.kit,
       cards,
       runs,
+      ...(prs.length > 0 ? { prs } : {}),
+      ...(capacity !== null ? { capacity } : {}),
       hold,
       scope,
       ...(doctorRecovery ? { recovery: doctorRecovery } : {}),
@@ -142,6 +150,7 @@ export function buildAfState(
     hold: globalHold,
     ...(doctorTopScope ? { scope: doctorTopScope } : {}),
     ...(doctorRecovery ? { recovery: doctorRecovery } : {}),
+    ...(presets.length > 0 ? { presets } : {}),
     projects,
     cards: allCards,
     runs: allRuns,

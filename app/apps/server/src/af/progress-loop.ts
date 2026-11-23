@@ -115,6 +115,7 @@ export class AfProgressLoop {
   private readonly shutdown = new AbortController();
   private readonly inFlightRuns = new Map<string, Promise<void>>();
   private readonly attemptedRetries = new Map<string, string>();
+  private readonly suppressedControllers = new Map<string, string>();
   private lastDeadlineSignature = "";
   private inFlightTick: Promise<AfProgressTickResult> | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -226,6 +227,7 @@ export class AfProgressLoop {
     const retryCapEnabled = !bOff && cfg.maxRetries > 0;
     const nowMs = this.now();
     const seenLiveBackoffKeys = new Set<string>();
+    const seenLiveControllerKeys = new Set<string>();
 
     for (const project of this.deps.db.getProjects()) {
       if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) break;
@@ -244,6 +246,7 @@ export class AfProgressLoop {
 
         if (row.desired !== "live" || row.intent_pending === true) {
           this.attemptedRetries.delete(compositeKey);
+          this.suppressedControllers.delete(compositeKey);
           continue;
         }
 
@@ -257,10 +260,12 @@ export class AfProgressLoop {
 
         if (!waiting) {
           this.attemptedRetries.delete(compositeKey);
+          this.suppressedControllers.delete(compositeKey);
           continue;
         }
 
         if (waiting.kind === "controller") {
+          seenLiveControllerKeys.add(compositeKey);
           this.attemptedRetries.delete(compositeKey);
           if (this.inFlightRuns.has(compositeKey)) {
             skippedRuns.push(compositeKey);
@@ -271,10 +276,17 @@ export class AfProgressLoop {
             skippedRuns.push(compositeKey);
             continue;
           }
-          this.launchAfCall(compositeKey, project.path, argv);
+          const controllerToken = `${waiting.since}:${argv.join("\0")}`;
+          if (this.suppressedControllers.get(compositeKey) === controllerToken) {
+            skippedRuns.push(compositeKey);
+            continue;
+          }
+          this.launchAfCall(compositeKey, project.path, argv, { controllerToken });
           startedControllerRuns.push(compositeKey);
           continue;
         }
+
+        this.suppressedControllers.delete(compositeKey);
 
         if (waiting.kind === "provider_backoff") {
           seenLiveBackoffKeys.add(compositeKey);
@@ -314,7 +326,7 @@ export class AfProgressLoop {
             continue;
           }
           this.attemptedRetries.set(compositeKey, retryToken);
-          this.launchAfCall(compositeKey, project.path, argv, retryToken);
+          this.launchAfCall(compositeKey, project.path, argv, { retryToken });
           startedRetryRuns.push(compositeKey);
           continue;
         }
@@ -325,6 +337,9 @@ export class AfProgressLoop {
 
     for (const key of this.attemptedRetries.keys()) {
       if (!seenLiveBackoffKeys.has(key)) this.attemptedRetries.delete(key);
+    }
+    for (const key of this.suppressedControllers.keys()) {
+      if (!seenLiveControllerKeys.has(key)) this.suppressedControllers.delete(key);
     }
 
     if (this.deps.onDeadlineChanged) {
@@ -345,9 +360,11 @@ export class AfProgressLoop {
     compositeKey: string,
     cwd: string,
     argv: string[],
-    retryToken?: string,
+    tokens?: { retryToken?: string; controllerToken?: string },
   ): void {
     const timeoutMs = this.options.controllerTimeoutMs ?? DEFAULT_CONTROLLER_TIMEOUT_MS;
+    const retryToken = tokens?.retryToken;
+    const controllerToken = tokens?.controllerToken;
     const task = (async () => {
       try {
         const res = await this.deps.invoker.af({
@@ -365,12 +382,22 @@ export class AfProgressLoop {
         ) {
           this.attemptedRetries.delete(compositeKey);
         }
+        if (controllerToken) {
+          if (res.code !== 0 && res.code !== 3 && !this.shutdown.signal.aborted) {
+            this.suppressedControllers.set(compositeKey, controllerToken);
+          } else if (this.suppressedControllers.get(compositeKey) === controllerToken) {
+            this.suppressedControllers.delete(compositeKey);
+          }
+        }
         if (res.code !== 0 && res.code !== 2 && res.code !== 3 && !this.shutdown.signal.aborted) {
           this.deps.log?.(
             `progress loop: ${compositeKey} (${argv[0] ?? "af"}) exited ${res.code}${res.stderr ? `: ${res.stderr.trim()}` : ""}`,
           );
         }
       } catch (error) {
+        if (controllerToken && !this.shutdown.signal.aborted) {
+          this.suppressedControllers.set(compositeKey, controllerToken);
+        }
         if (!this.shutdown.signal.aborted) {
           this.deps.log?.(`progress loop: ${compositeKey} failed: ${errorMessage(error)}`);
         }

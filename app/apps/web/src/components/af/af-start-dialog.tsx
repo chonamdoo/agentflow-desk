@@ -1,4 +1,4 @@
-import type { AfCard } from "@codeden/contracts";
+import type { AfCard, AfPresetSummary } from "@codeden/contracts";
 import { ShieldAlert } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -18,6 +18,7 @@ import { BEST_EFFORT_NOTICE } from "./af-scope-badge";
 export function AfStartDialog({
   projectId,
   card: startTargetCard,
+  presets = [],
   busy,
   bestEffortNotice = false,
   onOpenChange,
@@ -25,6 +26,7 @@ export function AfStartDialog({
 }: {
   projectId: string;
   card: AfCard | null;
+  presets?: AfPresetSummary[];
   busy: boolean;
   bestEffortNotice?: boolean;
   onOpenChange: (open: boolean) => void;
@@ -34,9 +36,13 @@ export function AfStartDialog({
     startTargetCard?.title || startTargetCard?.key || "",
   );
   const [startTask, setStartTask] = useState(startTargetCard?.title || startTargetCard?.key || "");
-  const [startProvider, setStartProvider] = useState<"claude" | "codex">(
-    startTargetCard?.provider === "codex" ? "codex" : "claude",
-  );
+  const initialProvider = (() => {
+    const p = startTargetCard?.provider;
+    if (p === "claude" || p === "codex") return p;
+    if (p && presets.some((preset) => preset.name === p)) return p;
+    return "claude";
+  })();
+  const [startProvider, setStartProvider] = useState<string>(initialProvider);
 
   const onStartSubmit = async () => {
     if (!startTitle.trim()) {
@@ -110,17 +116,28 @@ export function AfStartDialog({
           </div>
           <div className="space-y-1">
             <label htmlFor="af-task-provider" className="text-xs font-medium text-foreground">
-              모델 제공자
+              모델 제공자 / 프리셋
             </label>
             <select
               id="af-task-provider"
               data-testid="af-task-provider-select"
               value={startProvider}
-              onChange={(e) => setStartProvider(e.target.value as "claude" | "codex")}
+              onChange={(e) => setStartProvider(e.target.value)}
               className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground"
             >
               <option value="claude">Claude</option>
               <option value="codex">Codex</option>
+              {presets.length > 0 && (
+                <optgroup label="프리셋">
+                  {presets.map((preset) => (
+                    <option key={preset.name} value={preset.name}>
+                      {preset.name} ({preset.provider}
+                      {preset.model ? ` · ${preset.model}` : ""}
+                      {preset.effort ? ` · ${preset.effort}` : ""})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
           </div>
         </div>

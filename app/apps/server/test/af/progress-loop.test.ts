@@ -931,4 +931,67 @@ describe("AfProgressLoop (M2 C19)", () => {
     expect(third.startedRetryRuns).toEqual([]);
     expect(calls).toHaveLength(2);
   });
+
+  it("suppresses controller re-launch on non-zero non-3 exit until waiting.since changes while retrying on busy (3)", async () => {
+    const t0 = Math.floor(simulatedNow / 1_000);
+    const exitCodes = [3, 2, 0];
+    const invoker: AfInvoker = {
+      af: async (call) => {
+        calls.push(call);
+        const code = exitCodes.shift() ?? 0;
+        return { code, stdout: "", stderr: code === 2 ? "on_hold" : "", timedOut: false };
+      },
+      resolveStateRoot: async () => env.dir,
+    };
+
+    const setController = (since: number) => {
+      db.applySnapshot(
+        makeSnapshot(
+          env.githubProject,
+          [makeCard("run-ctrl-backoff")],
+          [
+            makeRun("run-ctrl-backoff", {
+              waiting: {
+                kind: "controller",
+                since,
+                retry_at: null,
+                retries: 0,
+                argv: ["continue", "--run", "run-ctrl-backoff"],
+              },
+            }),
+          ],
+        ),
+      );
+    };
+
+    setController(t0);
+    const loop = new AfProgressLoop(
+      { db, invoker, localHostId: localHost },
+      { now: () => simulatedNow },
+    );
+
+    const first = await loop.tick();
+    await loop.waitForInFlight();
+    expect(first.startedControllerRuns).toEqual([`${env.githubProject.id}:run-ctrl-backoff`]);
+    expect(calls).toHaveLength(1);
+
+    const afterBusy = await loop.tick();
+    await loop.waitForInFlight();
+    expect(afterBusy.startedControllerRuns).toEqual([`${env.githubProject.id}:run-ctrl-backoff`]);
+    expect(calls).toHaveLength(2);
+
+    const suppressed = await loop.tick();
+    await loop.waitForInFlight();
+    expect(suppressed.startedControllerRuns).toEqual([]);
+    expect(suppressed.skippedRuns).toEqual([`${env.githubProject.id}:run-ctrl-backoff`]);
+    expect(calls).toHaveLength(2);
+
+    setController(t0 + 10);
+    const afterSinceChanged = await loop.tick();
+    await loop.waitForInFlight();
+    expect(afterSinceChanged.startedControllerRuns).toEqual([
+      `${env.githubProject.id}:run-ctrl-backoff`,
+    ]);
+    expect(calls).toHaveLength(3);
+  });
 });

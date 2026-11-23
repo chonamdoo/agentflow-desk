@@ -50,6 +50,9 @@ export function AfCardList({
   const cards = project?.cards ?? afState?.cards.filter((card) => card.project === projectId) ?? [];
   const runs = project?.runs ?? afState?.runs.filter((run) => run.project === projectId) ?? [];
   const runMap = new Map(runs.map((run) => [run.run, run]));
+  const prMap = new Map((project?.prs ?? []).map((pr) => [pr.run, pr]));
+  const capacity = project?.capacity ?? null;
+  const queuedCount = cards.filter((card) => card.card_state === "QUEUED").length;
   const empty = cards.length === 0 && runs.length === 0;
   const scopeGrade =
     project?.scope?.grade ??
@@ -123,6 +126,17 @@ export function AfCardList({
     </Button>
   );
 
+  const capacityBadge = capacity ? (
+    <span
+      data-testid="af-capacity-badge"
+      className="inline-flex items-center rounded border border-border bg-secondary/50 px-2 py-0.5 font-mono text-2xs text-muted-foreground"
+    >
+      동시 실행: {capacity.counted} /{" "}
+      {capacity.max_live_runs === 0 ? "무제한" : capacity.max_live_runs}
+      {queuedCount > 0 ? ` · 대기 ${queuedCount}` : ""}
+    </span>
+  ) : null;
+
   return (
     <>
       {bestEffortNotice && (
@@ -153,16 +167,21 @@ export function AfCardList({
           className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-xs text-muted-foreground space-y-3"
         >
           <p>등록된 AgentFlow 작업(카드)이 없습니다.</p>
+          {capacityBadge && <div className="flex justify-center">{capacityBadge}</div>}
           {startButton}
         </div>
       ) : (
         <div className="space-y-3" data-testid="af-card-list">
           <div className="flex items-center justify-between pb-1">
-            <span className="text-xs font-medium text-muted-foreground">작업 카드 목록</span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-muted-foreground">작업 카드 목록</span>
+              {capacityBadge}
+            </div>
             {startButton}
           </div>
           {cards.map((card) => {
             const run = card.run ? runMap.get(card.run) : undefined;
+            const pr = card.run ? prMap.get(card.run) : undefined;
             const cancelTarget = card.request_id
               ? `req:${card.request_id}`
               : card.run
@@ -177,6 +196,8 @@ export function AfCardList({
                 projectId={projectId}
                 card={card}
                 matchingRun={run}
+                matchingPr={pr}
+                capacity={capacity}
                 grade={run?.scope?.grade ?? project?.scope?.grade ?? afState?.scope?.grade}
                 containment={project?.scope?.containment ?? afState?.scope?.containment}
                 selectedRunId={selectedRunId}
@@ -195,6 +216,7 @@ export function AfCardList({
         <AfStartDialog
           projectId={projectId}
           card={startCard}
+          presets={afState?.presets}
           busy={pending.has(startKey)}
           bestEffortNotice={bestEffortEnv && !hasShownStartNotice}
           executeAf={executeAf(startKey)}

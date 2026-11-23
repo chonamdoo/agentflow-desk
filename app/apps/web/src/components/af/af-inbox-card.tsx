@@ -78,6 +78,8 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         return "정리 실패";
       case "attach_failed":
         return "세션 연결 실패";
+      case "conflict":
+        return "파일 충돌";
       default:
         return item.kind;
     }
@@ -100,6 +102,26 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
           {item.body}
         </p>
       )}
+
+      {item.kind === "conflict" &&
+        Array.isArray(afPayload?.files) &&
+        afPayload.files.length > 0 && (
+          <div
+            data-testid="af-inbox-conflict-files"
+            className="flex flex-wrap gap-1.5 font-mono text-3xs text-amber-500"
+          >
+            {afPayload.files
+              .filter((f): f is string => typeof f === "string")
+              .map((file) => (
+                <span
+                  key={file}
+                  className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5"
+                >
+                  {file}
+                </span>
+              ))}
+          </div>
+        )}
 
       {bestEffortNotice && (
         <div

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { AutonomyLevel, ReasoningEffort } from "@codeden/contracts";
+import { type AfPresetSummary, AutonomyLevel, ReasoningEffort } from "@codeden/contracts";
 import { z } from "zod";
 import { badRequest } from "../services/errors";
 
@@ -182,4 +182,22 @@ export function resolveStartProvider(
     provider: entry.provider,
     execArgs: expandPresetToExecArgs(entry),
   };
+}
+
+export function listPresetSummaries(homeDir?: string): AfPresetSummary[] {
+  if (!homeDir) return [];
+  try {
+    const entries = loadPresetsFile(homeDir);
+    return Object.entries(entries)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, entry]) => ({
+        name,
+        provider: entry.provider,
+        ...(entry.model !== undefined ? { model: entry.model } : {}),
+        ...(entry.effort !== undefined ? { effort: entry.effort } : {}),
+        ...(entry.autonomy !== undefined ? { autonomy: entry.autonomy } : {}),
+      }));
+  } catch {
+    return [];
+  }
 }

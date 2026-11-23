@@ -195,6 +195,7 @@ export function createApi(ctx: ApiContext) {
             ctx.log,
             ctx.getDoctorScope?.(),
             ctx.inboxState,
+            s.paths.home,
           ),
         );
       })
@@ -341,6 +342,7 @@ function buildSnapshot(
             ctx.log,
             doctorScope,
             ctx.inboxState,
+            s.paths.home,
           )
         : undefined,
     ...ctx.runnerStatus(),
