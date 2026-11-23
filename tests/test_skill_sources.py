@@ -751,48 +751,55 @@ def _net_children_env_keys(af_bin: Path, tmp_path: Path, caller: dict[str, str])
 
 
 # The caller sets every variable below; ``NET_ENV`` decides which of them the children keep.
-NET_CALLER = {**NET_KEPT, **NET_LEAKS, "XDG_CONFIG_HOME": "/nonexistent-xdg", "USER": "someone"}
-# Variables ``NET_ENV`` lists although its comment claims "nothing else of the caller's" (#150).
-NET_COMMENT_VIOLATIONS = {"XDG_CONFIG_HOME", "USER"}
+NET_CALLER = {
+    **{k: f"val-{k}" for k in NET_ENV},
+    **NET_LEAKS,
+    "HOME": "/nonexistent-home",
+}
 
 
 @pytest.fixture(scope="module")
 def net_children_keys(af_bin: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, set[str]]:
-    """Env keys of the git and curl children for ``NET_CALLER``.
-
-    A failure to collect them must not look like the expected #150 failure: pytest applies an xfail mark to setup
-    errors too, and the xfail below expects ``AssertionError``, so this fixture raises ``RuntimeError`` instead.
-    """
-    try:
-        return _net_children_env_keys(af_bin, tmp_path_factory.mktemp("net-env"), NET_CALLER)
-    except AssertionError as error:
-        raise RuntimeError(f"the network-tool environment probe failed: {error}") from error
+    """Env keys of the git and curl children for ``NET_CALLER``."""
+    return _net_children_env_keys(af_bin, tmp_path_factory.mktemp("net-env"), NET_CALLER)
 
 
 def test_network_tools_do_not_inherit_git_curl_or_unlisted_caller_variables(net_children_keys: dict[str, set[str]]):
-    """원장 해당 없음 — #150·설계 §32.x `feat/1b-skill-sources`(`skill_source.rs` `NET_ENV`): 네트워크 git·curl 자식은 호출자 환경에서 프록시·CA·ssh agent 목록만 물려받는다 — `GIT_DIR`·`CURL_HOME`·임의 변수는 자식에 닿지 않는다(양성 대조: 허용 목록의 변수는 닿는다)."""
+    """원장 해당 없음 — #150·설계 §32.x `feat/1b-skill-sources`(`skill_source.rs` `NET_ENV`): 네트워크 git·curl 자식은 허용된 고정 키와 `NET_ENV`만 물려받는다 — `GIT_DIR`·`CURL_HOME`·임의 변수는 자식에 닿지 않는다."""
     for tool, keys in net_children_keys.items():
         assert not keys & set(NET_LEAKS), (tool, sorted(keys & set(NET_LEAKS)))
-        assert set(NET_KEPT) <= keys, (tool, "the probe does not see the proxy/CA/agent variables the child keeps", sorted(keys))
+        assert set(NET_KEPT) <= keys, (tool, sorted(keys))
         assert {"PATH", "LC_ALL"} <= keys
         assert keys <= NET_ALLOWED[tool] | NET_ENV, (tool, sorted(keys - NET_ALLOWED[tool] - NET_ENV))
 
 
-def test_network_tools_carry_exactly_the_kept_caller_variables_plus_xdg_config_home_and_user_today(
-        net_children_keys: dict[str, set[str]]):
-    """원장 해당 없음 — #150·설계 §32.x `feat/1b-skill-sources`: 오늘의 동작을 그대로 고정한다 — 네트워크 자식의 환경 키는 호출자가 준 것 중 `NET_KEPT`에 `XDG_CONFIG_HOME`·`USER`를 더한 집합이고(그 밖의 호출자 변수는 없다), 나머지는 제어기가 고정한 변수뿐이다. 둘이 사라지면 이 시험이 RED가 되어 아래 strict xfail과 함께 #150 결정을 알린다."""
-    caller_keys = set(NET_CALLER)
-    for tool, keys in net_children_keys.items():
-        assert keys & caller_keys == set(NET_KEPT) | NET_COMMENT_VIOLATIONS, (tool, sorted(keys & caller_keys))
-        assert keys - caller_keys <= NET_ALLOWED[tool], (tool, sorted(keys - caller_keys - NET_ALLOWED[tool]))
+def test_network_tools_carry_exact_union_of_fixed_keys_and_net_env(net_children_keys: dict[str, set[str]]):
+    """원장 해당 없음 — #150·설계 §32.x `feat/1b-skill-sources`: 네트워크 git·curl 자식의 환경 키는 고정 키(`NET_ALLOWED`)와 `NET_ENV` 17개의 합집합과 정확히 같고, curl은 `HOME`을 받지 않는다."""
+    assert net_children_keys["git"] == NET_ALLOWED["git"] | NET_ENV
+    assert net_children_keys["curl"] == NET_ALLOWED["curl"] | NET_ENV
+    assert "HOME" not in net_children_keys["curl"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#150: NET_ENV itself lists XDG_CONFIG_HOME and USER, "
-                   "so the network tools inherit them although the comment says 'nothing else of the caller's'; "
-                   "XPASSes only when NET_ENV stops passing them (then correct the comment or shrink the list, "
-                   "and drop this xfail)")
-def test_network_tools_inherit_nothing_beyond_proxy_ca_and_agent_as_the_comment_claims(
-        net_children_keys: dict[str, set[str]]):
-    """원장 해당 없음 — #150·설계 §32.x `feat/1b-skill-sources`(`NET_ENV` 주석 "the proxy, the CA bundle and the ssh agent — nothing else of the caller's"): 주석 문언대로 `XDG_CONFIG_HOME`·`USER`는 자식에 닿지 않아야 한다. 지금은 `NET_ENV` 목록이 둘을 포함해 닿으므로 strict xfail이다 — 자식 환경 수집(fixture)과 그 밖의 모든 단언은 위 일반 시험이 맡고, 여기서 실패할 수 있는 것은 아래 두 키 단언 하나뿐이며, `NET_ENV`가 두 키를 더 이상 넘기지 않을 때만 XPASS(strict라 실패로 보고)된다. 주석을 읽는 시험이 아니다."""
-    for tool, keys in net_children_keys.items():
-        assert not keys & NET_COMMENT_VIOLATIONS, (tool, sorted(keys & NET_COMMENT_VIOLATIONS))
+def test_xdg_config_and_home_git_files_do_not_override_isolated_skill_fetch(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — #150·설계 §32.x `feat/1b-skill-sources`: 임시 `XDG_CONFIG_HOME`(`git/config`·`git/attributes`·`git/ignore`)과 `HOME`(`.gitconfig`·`.ssh/config`)을 둔 상태에서 loopback `file://` git source fetch가 `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_NOSYSTEM` 격리로 정상 완료되고 `SKILL.md`가 그대로 수집된다."""
+    upstream = _upstream(tmp_path)
+    rp = sh.setup(af_bin, tmp_path)
+    xdg = tmp_path / "xdg"
+    home = tmp_path / "custom-home"
+    (xdg / "git").mkdir(parents=True)
+    (home / ".ssh").mkdir(parents=True)
+    (xdg / "git" / "config").write_text(
+        '[url "https://blocked.invalid/"]\n\tinsteadOf = file://\n', encoding="utf-8"
+    )
+    (xdg / "git" / "attributes").write_text("* filter=poison\n", encoding="utf-8")
+    (xdg / "git" / "ignore").write_text("*\n*.md\n", encoding="utf-8")
+    (home / ".gitconfig").write_text(
+        '[url "https://home-blocked.invalid/"]\n\tinsteadOf = file://\n', encoding="utf-8"
+    )
+    (home / ".ssh" / "config").write_text("Host af-test-ssh\n  Hostname 127.0.0.1\n  Port 1\n", encoding="utf-8")
+    env = {**HOST, "XDG_CONFIG_HOME": str(xdg), "HOME": str(home)}
+    added = _json(
+        _skill(rp, "source", "add", "sec", "--kind", "git", "--url", f"file://{upstream}", "--ref", "main", env=env)
+    )
+    assert added["source"]["id"] == "sec"
+    assert "sec-review" in {s["name"] for s in _json(_skill(rp, "search", "--json", env=env))["results"]}
