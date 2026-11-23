@@ -4,10 +4,12 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -265,13 +267,68 @@ def _run_login(argv: list[str], env: dict, cwd: Path, *, timeout: float = 45):
         return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr), unit
 
 
-def _pam_login(argv: list[str], env: dict, cwd: Path):
-    remote = shlex.join(["/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()), *argv])
-    command = [
-        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-        "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "StrictHostKeyChecking=yes",
-        "localhost", f"cd {shlex.quote(str(cwd))} && exec {remote}",
-    ]
+@contextmanager
+def _isolated_login_server(tmp_path: Path):
+    sshd = Path(shutil.which("sshd") or "/usr/sbin/sshd")
+    assert os.access(sshd, os.X_OK), "OpenSSH sshd is required for isolated PAM login tests"
+    owner = pwd.getpwuid(os.getuid()).pw_name
+    key_dir = tmp_path / "isolated-ssh"
+    key_dir.mkdir(mode=0o700)
+    host = key_dir / "host_ed25519"
+    client = key_dir / "client_ed25519"
+    for key in (host, client):
+        _assert_ok(_run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)]))
+
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    config = key_dir / "sshd.conf"
+    config.write_text(
+        f"Port {port}\nListenAddress 127.0.0.1\nHostKey {json.dumps(str(host))}\n"
+        f"AuthorizedKeysFile {json.dumps(str(client.with_suffix('.pub')))}\n"
+        f"AllowUsers {owner}\n"
+        "UsePAM yes\nStrictModes no\nAuthenticationMethods publickey\n"
+        "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+        "PubkeyAuthentication yes\nPermitRootLogin no\nUseDNS no\n",
+        encoding="utf-8",
+    )
+    hosts = key_dir / "known_hosts"
+    public = host.with_suffix(".pub").read_text(encoding="utf-8").strip()
+    hosts.write_text(f"[127.0.0.1]:{port} {public}\n", encoding="utf-8")
+    unit = f"afdesk-k16-login-{uuid.uuid4().hex}.service"
+    _assert_ok(_run_cmd(["sudo", "-n", str(sshd), "-t", "-f", str(config)]))
+    _assert_ok(_run_cmd([
+        "sudo", "-n", "systemd-run", "--system", "--quiet", "--collect", f"--unit={unit}",
+        "--property=Type=exec", "--property=RuntimeMaxSec=5min", "--",
+        str(sshd), "-D", "-e", "-f", str(config),
+    ]))
+    try:
+        def listening():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    return True, ""
+            except OSError as error:
+                return False, str(error)
+
+        harness.wait_until(listening, timeout_s=5.0, interval_s=0.05)
+        yield [
+            "ssh", "-F", "/dev/null", "-T", "-p", str(port), "-i", str(client),
+            "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", f"UserKnownHostsFile={hosts}", f"{owner}@127.0.0.1",
+        ]
+    finally:
+        try:
+            _assert_ok(_run_cmd(["sudo", "-n", "systemctl", "stop", unit]))
+        finally:
+            shutil.rmtree(key_dir)
+
+
+def _pam_login(ssh_command: list[str], argv: list[str], env: dict, cwd: Path):
+    launch_env = shlex.join(["/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items())])
+    remote = f'{launch_env} XDG_SESSION_ID="$XDG_SESSION_ID" {shlex.join(argv)}'
+    command = [*ssh_command, f"cd {shlex.quote(str(cwd))} && exec {remote}"]
     return _running_command(command, None, cwd)
 
 
@@ -335,7 +392,7 @@ def test_init_delegate_writes_fixed_root(tmp_path: Path):
     assert scope_info["containment"] == "landlock"
 
 
-def _cross_session_run(tmp_path: Path, af_bin: Path, *, disable: bool):
+def _cross_session_run(tmp_path: Path, af_bin: Path, ssh_command: list[str], *, disable: bool):
     state_root, home, env = _delegate_env(tmp_path)
     if disable:
         env["AF_TEST_DISABLE"] = "fixed_root"
@@ -356,12 +413,12 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, *, disable: bool):
         f"board = json.loads(subprocess.check_output({[str(af_bin), 'status', '--board']!r}, text=True))\n"
         f"started = [json.loads(line) for line in subprocess.check_output({start!r}, text=True).splitlines() if line.strip().startswith('{{')][-1]\n"
         "run = started['run']\n"
-        "data = dict(pid=os.getpid(), group=pathlib.Path('/proc/self/cgroup').read_text(), root=config['root'], board=board, started=started)\n"
+        "data = dict(pid=os.getpid(), session=os.environ['XDG_SESSION_ID'], group=pathlib.Path('/proc/self/cgroup').read_text(), root=config['root'], board=board, started=started)\n"
         f"pathlib.Path({str(report)!r}).write_text(json.dumps(data))\n"
         f"argv = {[str(af_bin), 'work', '--run']!r} + [run] + {['--', sys.executable, str(FAKE_WORKER), '--report', str(worker_report), '--setsid-children', '2', '--hold-index-lock', '--exit-after', '90']!r}\n"
         "os.execv(argv[0], argv)\n"
     )
-    with _pam_login([sys.executable, "-c", first_script], env, repo.path) as (proc, _):
+    with _pam_login(ssh_command, [sys.executable, "-c", first_script], env, repo.path) as (proc, _):
         try:
             first = scenario.wait_report(report)
         except AssertionError:
@@ -387,11 +444,11 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, *, disable: bool):
             probe = "import pathlib; print(pathlib.Path('/proc/self/cgroup').read_text().strip())"
             second_worker = _scope_exec(af_bin, "SECOND_RUN", sys.executable, "-c", probe)
             second_script = (
-                "import json, pathlib, subprocess\n"
+                "import json, os, pathlib, subprocess\n"
                 f"config = json.loads(subprocess.check_output({init!r}, text=True))\n"
                 f"board = json.loads(subprocess.check_output({board_args!r}, text=True))\n"
                 f"abort = subprocess.run({abort_args!r}, capture_output=True, text=True)\n"
-                "data = dict(group=pathlib.Path('/proc/self/cgroup').read_text(), board=board, "
+                "data = dict(session=os.environ['XDG_SESSION_ID'], group=pathlib.Path('/proc/self/cgroup').read_text(), board=board, "
                 "rc=abort.returncode, stdout=abort.stdout, stderr=abort.stderr)\n"
                 f"if abort.returncode == 0 and config['root'] == {str(root)!r}:\n"
                 f"    started = [json.loads(line) for line in subprocess.check_output({second_start!r}, text=True).splitlines() if line.strip().startswith('{{')][-1]\n"
@@ -404,7 +461,7 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, *, disable: bool):
                 f"        subprocess.run({abort_args[:-1]!r} + [run], check=True, stdout=subprocess.DEVNULL)\n"
                 "print(json.dumps(data))\n"
             )
-            with _pam_login([sys.executable, "-c", second_script], env, repo.path) as (second_proc, _):
+            with _pam_login(ssh_command, [sys.executable, "-c", second_script], env, repo.path) as (second_proc, _):
                 stdout, stderr = second_proc.communicate(timeout=45)
                 assert second_proc.returncode == 0, f"ssh localhost login failed: {stdout}{stderr}"
             second = json.loads(stdout)
@@ -412,8 +469,9 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, *, disable: bool):
                 Path(data["group"].strip().removeprefix("0::")) for data in (first, second)
             ]
             user_slice = Path(f"/user.slice/user-{os.getuid()}.slice")
-            for group in (first_group, second_group):
-                assert group.parent == user_slice and re.fullmatch(r"session-.+\.scope", group.name), group
+            for data, group in zip((first, second), (first_group, second_group)):
+                assert data["session"] and group == user_slice / f"session-{data['session']}.scope", data
+            assert first["session"] != second["session"]
             assert first_group != second_group
             assert second["rc"] == 0, second
             proc.wait(timeout=10)
@@ -438,9 +496,10 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, *, disable: bool):
 
 def test_two_login_sessions_same_root(tmp_path: Path):
     assert os.getuid() != 0, "K16 sessions must run as a regular user"
-    _cross_session_run(tmp_path / "fixed", harness.default_af_bin(), disable=False)
-    with pytest.raises(AssertionError, match="different roots across login sessions"):
-        _cross_session_run(tmp_path / "unfixed", harness.seam_af_bin(), disable=True)
+    with _isolated_login_server(tmp_path) as ssh_command:
+        _cross_session_run(tmp_path / "fixed", harness.default_af_bin(), ssh_command, disable=False)
+        with pytest.raises(AssertionError, match="different roots across login sessions"):
+            _cross_session_run(tmp_path / "unfixed", harness.seam_af_bin(), ssh_command, disable=True)
 
 
 def test_worker_joins_from_login_shell(tmp_path: Path):
