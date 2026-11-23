@@ -2164,6 +2164,9 @@ pub fn check_state_root_pin(
     if crate::seams::disabled("state_root_pin") {
         return Ok(None);
     }
+    if af_install::active::replaced_runtime(&common.join("agent-flow")).is_some() {
+        return Ok(None);
+    }
     let is_scope_exec = verb == "scope" && args.get(1).is_some_and(|arg| arg == "exec");
     let recovery = is_pin_recovery_verb(verb, args);
     let env = af_install::state_root::Env::from_process();
