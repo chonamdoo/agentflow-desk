@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type {
@@ -8,6 +8,11 @@ import type {
   ToolCallItem,
   UserInput,
 } from "@codeden/contracts";
+import {
+  isTextAttachment,
+  isUtf8File,
+  omittedNonUtf8Placeholder,
+} from "../util/attachment-encoding";
 import { num, shorten, str, toJson, toolOutput } from "../util/text";
 import type { AcpContentBlock, AcpToolCall, AcpToolContent } from "./protocol";
 
@@ -296,6 +301,15 @@ export function promptBlocks(input: UserInput, images: boolean): AcpContentBlock
       throw new Error("Artifact attachments must be resolved to a path or base64 before sending");
     }
     if (attachment.type === "file") {
+      if (
+        isTextAttachment(attachment.path, attachment.mediaType) &&
+        existsSync(attachment.path) &&
+        !isUtf8File(attachment.path)
+      ) {
+        const displayName = attachment.name ?? path.basename(attachment.path);
+        blocks.push({ type: "text", text: omittedNonUtf8Placeholder(displayName) });
+        continue;
+      }
       blocks.push(link(attachment.path, attachment.name, attachment.mediaType));
       continue;
     }

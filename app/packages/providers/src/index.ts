@@ -26,6 +26,12 @@ export {
 export * from "./registry";
 export * from "./replay";
 export { agentEnv } from "./util/agent-env";
+export {
+  isTextAttachment,
+  isUtf8File,
+  omittedNonUtf8Placeholder,
+  validateOrDecodeTextBytes,
+} from "./util/attachment-encoding";
 export { brokenInstallMessage } from "./util/detect-exe";
 export { type DiskStat, DiskWorkspace, tempPathFor } from "./util/disk-workspace";
 export {

@@ -167,6 +167,7 @@ export class RunnerClient {
   private runnerId: string | undefined;
   private lastAckedSeq = 0;
   private proxyUrl: string | null = null;
+  private mcpProxyWaiters: Array<(url: string | null) => void> = [];
   private runnerPid: number | undefined;
   private where: RunnerHostInfo | null = null;
   private current: RunnerConnectionStatus = {
@@ -191,6 +192,34 @@ export class RunnerClient {
   /** Agent-facing MCP proxy URL on the runner, once configured. */
   get mcpProxyUrl(): string | null {
     return this.proxyUrl;
+  }
+
+  waitForMcpProxy(timeoutMs: number): Promise<string | null> {
+    if (this.proxyUrl !== null) return Promise.resolve(this.proxyUrl);
+    if (this.current.state !== "connected") return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let settled = false;
+      const waiter = (url: string | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(url);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.mcpProxyWaiters = this.mcpProxyWaiters.filter((w) => w !== waiter);
+        resolve(this.proxyUrl);
+      }, timeoutMs);
+      timer.unref?.();
+      this.mcpProxyWaiters.push(waiter);
+    });
+  }
+
+  private resolveMcpProxyWaiters(url: string | null): void {
+    const waiters = this.mcpProxyWaiters;
+    this.mcpProxyWaiters = [];
+    for (const waiter of waiters) waiter(url);
   }
 
   /** Where the runner runs, from its last `welcome`; null before one (or from older runners). */
@@ -567,9 +596,13 @@ export class RunnerClient {
           })
             .then((r) => {
               this.proxyUrl = r.mcpProxyUrl;
+              this.resolveMcpProxyWaiters(this.proxyUrl);
             })
-            .catch((error: unknown) => log?.(`runner: configure failed: ${String(error)}`))
-        : Promise.resolve();
+            .catch((error: unknown) => {
+              log?.(`runner: configure failed: ${String(error)}`);
+              this.resolveMcpProxyWaiters(null);
+            })
+        : Promise.resolve().then(() => this.resolveMcpProxyWaiters(null));
     if (!mismatch && !msg.draining) {
       void configured.then(() => {
         if (this.runnerId === msg.runnerId && this.current.state === "connected") {
@@ -667,6 +700,8 @@ export class RunnerClient {
   }
 
   private failPending(reason: string): void {
+    this.proxyUrl = null;
+    this.resolveMcpProxyWaiters(null);
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
       pending.reject(this.unavailable(reason));

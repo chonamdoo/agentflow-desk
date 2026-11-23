@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, extname, resolve } from "node:path";
+import { dirname, extname, isAbsolute, resolve } from "node:path";
 import {
   type Artifact,
   type ArtifactKind,
@@ -10,6 +10,12 @@ import {
   type NewEvent,
   type UserInput,
 } from "@codeden/contracts";
+import {
+  isTextAttachment,
+  isUtf8File,
+  omittedNonUtf8Placeholder,
+  validateOrDecodeTextBytes,
+} from "@codeden/providers";
 import { and, desc, eq, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { rowToArtifact } from "../db/rows";
@@ -65,9 +71,6 @@ function artifactCreated(artifact: Artifact): ArtifactCreated {
 
 /** True for an attachment whose bytes came inline and still need storing. */
 const hasInlineBytes = (a: Attachment) => a.source?.type === "base64";
-
-/** True for an attachment that refers to a stored artifact the runner needs as a path. */
-const hasArtifact = (a: Attachment) => a.source?.type === "artifact";
 
 /** Files under `<home>/artifacts` (§6): screenshots, uploads and full tool outputs. */
 export class ArtifactService {
@@ -246,7 +249,14 @@ export class ArtifactService {
       const mediaType = a.mediaType || "application/octet-stream";
       if (a.type === "file") {
         const name = lastSegment(a.name || a.path) || "attachment";
-        return { bytes, name, mediaType, kind: "file", fileName: name, ...owner };
+        let normalizedBytes = bytes;
+        if (isTextAttachment(name, mediaType)) {
+          const checked = validateOrDecodeTextBytes(bytes, name);
+          if (checked.ok && checked.encoding !== "utf-8") {
+            normalizedBytes = checked.bytes;
+          }
+        }
+        return { bytes: normalizedBytes, name, mediaType, kind: "file", fileName: name, ...owner };
       }
       const name = a.name ?? `pasted${EXTENSIONS.get(mediaType) ?? ""}`;
       return { bytes, name, mediaType, kind: a.type, ...owner };
@@ -292,12 +302,26 @@ export class ArtifactService {
     ownerOrPrepared?: { sessionId: string; projectId: string | null } | ArtifactCreated[],
     prepared: ArtifactCreated[] = [],
   ): UserInput {
-    if (!input.attachments.some(hasArtifact)) return input;
+    if (input.attachments.length === 0) return input;
     const owner = Array.isArray(ownerOrPrepared) ? undefined : ownerOrPrepared;
     const stagedList = Array.isArray(ownerOrPrepared) ? ownerOrPrepared : prepared;
     const staged = new Map(stagedList.map(({ payload: { artifact } }) => [artifact.id, artifact]));
-    const attachments = input.attachments.map((a): Attachment => {
-      if (a.source?.type !== "artifact") return a;
+    const omittedNotes: string[] = [];
+    const attachments: Attachment[] = [];
+    for (const a of input.attachments) {
+      if (a.source?.type !== "artifact") {
+        if (
+          a.type === "file" &&
+          isAbsolute(a.path) &&
+          isTextAttachment(a.name ?? a.path, a.mediaType) &&
+          !isUtf8File(a.path)
+        ) {
+          omittedNotes.push(omittedNonUtf8Placeholder(a.name ?? lastSegment(a.path)));
+          continue;
+        }
+        attachments.push(a);
+        continue;
+      }
       const id = a.source.artifactId;
       const artifact = staged.get(id) ?? this.find(id);
       const owned =
@@ -308,11 +332,22 @@ export class ArtifactService {
         throw badRequest(`No artifact ${id}`, "unknown_artifact");
       }
       const path = this.filePath(artifact);
-      if (a.type === "image") return { ...a, source: { type: "path" as const, path } };
+      if (a.type === "image") {
+        attachments.push({ ...a, source: { type: "path" as const, path } });
+        continue;
+      }
+      if (isTextAttachment(artifact.name, artifact.mediaType) && !isUtf8File(path)) {
+        omittedNotes.push(omittedNonUtf8Placeholder(artifact.name));
+        continue;
+      }
       const { source: _stored, ...file } = a;
-      return { ...file, path };
-    });
-    return { ...input, attachments };
+      attachments.push({ ...file, path });
+    }
+    const text =
+      omittedNotes.length > 0
+        ? `${input.text}${input.text ? "\n\n" : ""}${omittedNotes.join("\n")}`
+        : input.text;
+    return { ...input, text, attachments };
   }
 
   private attachmentArtifact(id: string): Artifact {

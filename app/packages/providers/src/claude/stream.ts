@@ -20,7 +20,7 @@ export interface StreamDeps {
   /** Root thread context, opening an implicit turn if needed. */
   rootCtx: () => ThreadCtx;
   emit: (event: AgentEvent) => void;
-  item: (ctx: ThreadCtx, phase: "item.started", item: Item) => void;
+  item: (ctx: ThreadCtx, phase: "item.started" | "item.completed", item: Item) => void;
   tools: ToolTracker;
   newId: () => string;
 }
@@ -38,6 +38,10 @@ export class StreamAssembler {
   onEvent(event: Raw): void {
     const index = typeof event.index === "number" ? event.index : -1;
     if (event.type === "message_start") {
+      if (this.blocks.size > 0) {
+        const ctx = this.deps.rootCtx();
+        this.finish("completed", (item) => this.deps.item(ctx, "item.completed", item));
+      }
       this.messageId = str(event.message, "id") ?? this.deps.newId();
       this.blocks = new Map();
     } else if (event.type === "content_block_start") {
