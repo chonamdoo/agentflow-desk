@@ -129,7 +129,7 @@ fn reconcile_confirms_published_resume_without_replacing_its_reservation() {
     assert_eq!(report["accepted"], true);
     assert_eq!(report["attempt"], next_attempt);
     assert_eq!(report["pending"][0]["what"], "resume_durability");
-    assert_eq!(report["recovery"], json!(["reconcile"]));
+    assert_eq!(report["recovery"], json!(["next_af_call", "reconcile"]));
     assert!(
         report["pending"][0]["why"]
             .as_str()
