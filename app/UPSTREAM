@@ -1,0 +1,8 @@
+upstream-repo: https://github.com/leonvanzyl/codeden
+upstream-commit: 911551159b30ae44367c1cea5f2ba3fa9f755346
+upstream-license: app/LICENSE (MIT)
+upstream-unmerged: #559 @548a9970bf03acd61297797a04699370dc326c82
+upstream-unmerged: #578 @b46192e5fed24ed0131fef8a78fc8f5e962d17f5
+upstream-unmerged: #580 @ac1e963fa0958631508277030e6b3554f74e2246
+upstream-unmerged: #584 @982550edd68cbf8b42e7d5dad2b380ee469e0930
+note-584: applied; 100% conflict-free with #559/#578/#580 and causes zero line-number shift on M1.md C6/C7 cited files (claude/options.ts, codex/process.ts, launcher.ts, lifecycle.ts, codex/session.ts, one-shot.ts, session-host.ts, terminal-host.ts, browser/launcher.ts, recovery.ts, auto-retry.ts, checks-loop.ts, commands.ts, setup.ts, routes/sessions.ts, routes/inbox.ts)
