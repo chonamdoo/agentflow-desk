@@ -1220,6 +1220,58 @@ def test_plain_start_respects_hold(tmp_path: Path) -> None:
         _cleanup_sroot(sroot)
 
 
+@pytest.mark.parametrize("requested", [False, True], ids=["plain", "request"])
+def test_start_validates_step0_before_hold(af_bin: Path, tmp_path: Path, requested: bool) -> None:
+    rp = sh.setup(af_bin, tmp_path, install_args=("--ci",))
+    spec = sh.spec_file(rp)
+    existing, _ = sh.ok_start(rp, "--spec", str(spec))
+    run = existing["run"]
+    route = sh.write(tmp_path / "route.json", json.dumps({
+        "schema": 1, "choice": f"{sh.COMPOSITION}@1", "considered": [],
+        "reason": "replace the existing run", "supersedes": run,
+    }))
+    malformed_spec = sh.write(tmp_path / "malformed.md", "- S1: missing verifier\n")
+    fifo_spec = tmp_path / "spec.fifo"
+    os.mkfifo(fifo_spec)
+    synthetic_secret = "ghp_" + uuid.uuid4().hex + uuid.uuid4().hex[:4]
+    secret_spec = sh.write(tmp_path / "secret.md", f"- S1: works (verify: test {synthetic_secret})\n")
+    paused = sh.af(rp, "hold", "--pause", extra_env=HUMAN_ENV)
+    assert paused.returncode == 0, (paused.stdout, paused.stderr)
+
+    runtime = rp.common / "agent-flow"
+    control = runtime / "control.jsonl"
+    control_before = control.read_bytes()
+    ledger = sh.ledger_path(rp, run)
+    ledger_before = ledger.read_bytes()
+    residue_before = sh.residue(rp)
+    journals_before = sorted((runtime / "starts").glob("*.json"))
+    mode = ["--request-id", _uuid(), "--origin", "card:held-start"] if requested else []
+    failures = []
+    for expected, spec_path, options in (
+        ("route_supersedes_not_aborted", spec, ["--route", str(route)]),
+        ("route_supersedes_not_aborted", malformed_spec, ["--route", str(route), "--budget", "1.0"]),
+        ("spec_invalid", malformed_spec, []),
+        ("spec_invalid", malformed_spec, ["--budget", "1.0"]),
+        ("spec_invalid", fifo_spec, []),
+        ("secret_shaped", secret_spec, []),
+        ("budget_configuration", spec, ["--budget", "1.0"]),
+        ("on_hold", spec, []),
+    ):
+        result = sh.start(rp, "--spec", str(spec_path), *options, *mode, extra_env=HUMAN_ENV)
+        assert result.returncode == 2, (result.stdout, result.stderr)
+        assert synthetic_secret not in result.stdout + result.stderr
+        report = json.loads(result.stdout)
+        if report["refused"] != expected:
+            failures.append((expected, report))
+        stderr_code = report["refused"] if requested else "start"
+        assert result.stderr.endswith(f"af: {stderr_code}: {report['message']}\n")
+        assert control.read_bytes() == control_before
+        assert ledger.read_bytes() == ledger_before
+        assert sh.residue(rp) == residue_before
+        assert sorted((runtime / "starts").glob("*.json")) == journals_before
+    assert not failures, failures
+
+
 @pytest.mark.parametrize("obligation_disabled", [False, True])
 def test_hold_cancel_covers_paused_run(tmp_path: Path, obligation_disabled: bool) -> None:
     af_bin = harness.seam_af_bin()

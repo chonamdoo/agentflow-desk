@@ -192,7 +192,8 @@ fn fail(code: &'static str, message: impl Into<String>) -> Refusal {
 
 pub(crate) fn validate_legacy_relay(args: &[String]) -> R<()> {
     let mut opts = parse(args).map_err(|e| refuse("invalid_args", e))?;
-    validate_start_fields(&mut opts).map_err(|mut refusal| {
+    let request_form = opts.request_id.is_some() || opts.origin.is_some();
+    validate_start_fields(&mut opts, request_form).map_err(|mut refusal| {
         scrub_report(&mut refusal);
         refusal
     })
@@ -466,6 +467,13 @@ fn lexical(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+fn names_c0_spec(leader: &Path, path: &Path) -> bool {
+    let (Some(full), Some(leader)) = (lexical(path), lexical(leader)) else {
+        return false;
+    };
+    full.strip_prefix(&leader).ok() == Some(Path::new(C0_SPEC))
+}
+
 /// D8 (proposal auto-assemble §3.7): the dirty check exempts the leader's
 /// dirt iff it is exactly one raw `git status` entry (UTF-8, counted on the
 /// bytes before paths turn lossy), the one status path is the fixed C0 spec
@@ -482,10 +490,7 @@ fn spec_dirty_exemption(
     let ([only], Some(spec), 1, false) = (paths, spec, raw_entries, non_utf8) else {
         return false;
     };
-    let (Some(full), Some(leader)) = (lexical(&cwd.join(spec)), lexical(leader)) else {
-        return false;
-    };
-    only == C0_SPEC && full.strip_prefix(&leader).ok() == Some(Path::new(C0_SPEC))
+    only == C0_SPEC && names_c0_spec(leader, &cwd.join(spec))
 }
 
 /// The bytes of `<leader>/<rel>`, opened once: the leader directory with
@@ -538,6 +543,46 @@ fn read_exempt_spec(leader: &Path, status_value: Option<&str>) -> Result<Vec<u8>
     } else {
         Err("changed")
     }
+}
+
+fn measure_leader(ctx: &Ctx) -> R<observe::Measured> {
+    observe::measure(&ctx.leader, &ctx.common, &ctx.ctl).map_err(|e| {
+        fail(
+            "git_unavailable",
+            format!("the leader could not be observed: {e}"),
+        )
+    })
+}
+
+fn dirty_leader(measured: &observe::Measured) -> Refusal {
+    refuse(
+        "dirty_leader",
+        format!(
+            "the leader has uncommitted changes ({}); commit or stash them, or pass --allow-dirty",
+            measured.status_paths.join(", ")
+        ),
+    )
+}
+
+fn measured_exempt_spec(leader: &Path, measured: &observe::Measured) -> R<Vec<u8>> {
+    let value = measured
+        .snapshot
+        .status
+        .as_ref()
+        .and_then(|m| m.get(C0_SPEC))
+        .map(String::as_str);
+    read_exempt_spec(leader, value).map_err(|e| {
+        if e == "changed" {
+            refuse(
+                "dirty_leader",
+                format!(
+                    "the spec {C0_SPEC} changed while start ran; start again — nothing was created"
+                ),
+            )
+        } else {
+            dirty_leader(measured)
+        }
+    })
 }
 
 fn git_refusal(e: gitctl::Failure) -> Refusal {
@@ -1932,6 +1977,52 @@ pub fn parse_spec_doc(text: &str) -> Result<SpecDoc, String> {
         assumptions,
         decision_sources,
     })
+}
+
+fn read_start_spec(path: &Path) -> R<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let invalid = |e: io::Error| refuse("spec_invalid", format!("{}: {e}", path.display()));
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| invalid(e.into()))?;
+    let mut file = fs::File::from(fd);
+    if !file.metadata().map_err(invalid)?.is_file() {
+        return Err(invalid(io::Error::other("not a regular file")));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(invalid)?;
+    Ok(bytes)
+}
+
+fn start_spec_payload(path: &Path, bytes: &[u8]) -> R<Value> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
+    let doc = parse_spec_doc(text)
+        .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+    let mut payload = json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
+                             "artifact_digest": af_core::ledger::sha256_hex(bytes), "items": doc.items});
+    if !doc.assumptions.is_empty() {
+        payload["assumptions"] = Value::Array(doc.assumptions);
+    }
+    if !doc.decision_sources.is_empty() {
+        payload["decision_sources"] = json!(doc.decision_sources);
+    }
+    for (field, text) in af_core::secret::free_strings("spec.baselined", &payload) {
+        if af_core::secret::secret_shaped(text).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                format!(
+                    "spec.baselined.{field} is secret-shaped; remove the credential \
+                     from the SPEC and start again — nothing was recorded"
+                ),
+            ));
+        }
+    }
+    Ok(payload)
 }
 
 fn assumption_line(line: &str, at: usize, out: &mut Vec<Value>) -> Result<(), String> {
@@ -3543,25 +3634,11 @@ fn plan(
     repository_checks(ctx)?;
 
     // The leader's three axes (one snapshot: dirty check and baseline).
-    let measured = observe::measure(&ctx.leader, &ctx.common, &ctx.ctl).map_err(|e| {
-        fail(
-            "git_unavailable",
-            format!("the leader could not be observed: {e}"),
-        )
-    })?;
+    let measured = measure_leader(ctx)?;
     // D8 (proposal auto-assemble §3.7): the one dirty path may be the fixed
     // C0 spec; judged on this snapshot, and its bytes are read once, here.
     let mut exempt_spec: Option<Vec<u8>> = None;
     if !measured.status_paths.is_empty() && !opts.allow_dirty {
-        let dirty = || {
-            refuse(
-                "dirty_leader",
-                format!(
-                    "the leader has uncommitted changes ({}); commit or stash them, or pass --allow-dirty",
-                    measured.status_paths.join(", ")
-                ),
-            )
-        };
         if !spec_dirty_exemption(
             &ctx.leader,
             &ctx.cwd,
@@ -3570,26 +3647,9 @@ fn plan(
             measured.status_raw_entries,
             measured.status_non_utf8,
         ) {
-            return Err(dirty());
+            return Err(dirty_leader(&measured));
         }
-        let value = measured
-            .snapshot
-            .status
-            .as_ref()
-            .and_then(|m| m.get(C0_SPEC))
-            .map(String::as_str);
-        match read_exempt_spec(&ctx.leader, value) {
-            Ok(bytes) => exempt_spec = Some(bytes),
-            Err("changed") => {
-                return Err(refuse(
-                    "dirty_leader",
-                    format!(
-                        "the spec {C0_SPEC} changed while start ran; start again — nothing was created"
-                    ),
-                ));
-            }
-            Err(_) => return Err(dirty()),
-        }
+        exempt_spec = Some(measured_exempt_spec(&ctx.leader, &measured)?);
     }
 
     // Stacks: detection (a proposal), then the selection order (shared with
@@ -3738,64 +3798,12 @@ fn plan(
                 Some(bytes) => (ctx.leader.join(C0_SPEC), bytes),
                 None => {
                     let path = ctx.cwd.join(path);
-                    let bytes = fs::read(&path)
-                        .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+                    let bytes = read_start_spec(&path)?;
                     (path, bytes)
                 }
             };
-            let text = String::from_utf8(bytes.clone())
-                .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
-            let doc = parse_spec_doc(&text)
-                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-            let items = doc.items;
-            for (i, item) in items.iter().enumerate() {
-                if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
-                    .is_some()
-                {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove \
-                             the credential from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
-                }
-            }
-            // §5 2026-10-29: the C0 trace is an enumerated free string too.
-            let trace = doc
-                .assumptions
-                .iter()
-                .enumerate()
-                .flat_map(|(i, a)| {
-                    [
-                        (
-                            format!("assumptions[{i}].text"),
-                            a["text"].as_str().unwrap_or(""),
-                        ),
-                        (
-                            format!("assumptions[{i}].source"),
-                            a["source"].as_str().unwrap_or(""),
-                        ),
-                    ]
-                })
-                .chain(
-                    doc.decision_sources
-                        .iter()
-                        .enumerate()
-                        .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
-                );
-            for (field, text) in trace {
-                if af_core::secret::secret_shaped(text).is_some() {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.{field} is secret-shaped; remove the credential \
-                             from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
-                }
-            }
-            Some((bytes, items, doc.assumptions, doc.decision_sources))
+            let payload = start_spec_payload(&path, &bytes)?;
+            Some((bytes, payload))
         }
     };
     let providers = providers(opts)?;
@@ -4105,16 +4113,7 @@ fn plan(
         ));
     }
     let mut spec_bytes = None;
-    if let Some((bytes, items, assumptions, decision_sources)) = spec {
-        let mut payload = json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
-                                 "artifact_digest": af_core::ledger::sha256_hex(&bytes), "items": items});
-        // Absent when empty: a spec without trace sections keeps its schema-1 bytes.
-        if !assumptions.is_empty() {
-            payload["assumptions"] = Value::Array(assumptions);
-        }
-        if !decision_sources.is_empty() {
-            payload["decision_sources"] = json!(decision_sources);
-        }
+    if let Some((bytes, payload)) = spec {
         records.push(record("spec.baselined", payload, actor.clone(), None, None));
         spec_bytes = Some(bytes);
     }
@@ -4619,7 +4618,7 @@ fn seam_fault(point: &str) -> R<()> {
     })
 }
 
-fn validate_start_fields(opts: &mut Options) -> R<()> {
+fn validate_start_fields(opts: &mut Options, check_reason_and_models: bool) -> R<()> {
     if let Some(req_id) = opts.request_id.take() {
         let Some(canon) = crate::control::canonicalize_uuid(&req_id) else {
             return Err(refuse(
@@ -4657,9 +4656,11 @@ fn validate_start_fields(opts: &mut Options) -> R<()> {
             "--title is secret-shaped — nothing was recorded",
         ));
     }
-    let request_form = opts.request_id.is_some() || opts.origin.is_some();
     let text_fields = [
-        ("--reason", opts.reason.as_deref().filter(|_| request_form)),
+        (
+            "--reason",
+            opts.reason.as_deref().filter(|_| check_reason_and_models),
+        ),
         ("--origin", opts.origin.as_deref()),
         ("--flow", opts.flow.as_deref()),
         ("--composition", opts.composition.as_deref()),
@@ -4677,17 +4678,11 @@ fn validate_start_fields(opts: &mut Options) -> R<()> {
             ));
         }
     }
-    if request_form {
-        validate_start_model_text(opts)?;
-    }
-    Ok(())
-}
-
-fn validate_start_model_text(opts: &Options) -> R<()> {
-    if opts
-        .models
-        .iter()
-        .any(|model| af_core::secret::secret_shaped(model).is_some())
+    if check_reason_and_models
+        && opts
+            .models
+            .iter()
+            .any(|model| af_core::secret::secret_shaped(model).is_some())
     {
         return Err(refuse(
             "secret_shaped",
@@ -4699,103 +4694,58 @@ fn validate_start_model_text(opts: &Options) -> R<()> {
 
 fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<Option<Value>> {
     // CONTRACTS.md §3.4: validate before sweep and before touching control.jsonl.
-    validate_start_fields(opts)?;
-    let request_form = opts.request_id.is_some() || opts.origin.is_some();
+    validate_start_fields(opts, true)?;
     let decls = declarations(ctx).map_err(decl_refusal)?;
     let route = match (&opts.route, &opts.flow, &opts.reason) {
         (Some(path), _, _) => Some(read_route(ctx, path)?),
         (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
         _ => None,
     };
-    let secret_reason = route
+    if route
         .as_ref()
         .and_then(|route| route.get("reason"))
         .and_then(Value::as_str)
-        .is_some_and(|reason| af_core::secret::secret_shaped(reason).is_some());
-    if request_form && secret_reason {
+        .is_some_and(|reason| af_core::secret::secret_shaped(reason).is_some())
+    {
         return Err(refuse(
             "secret_shaped",
             "route.recorded.payload.reason is secret-shaped — nothing was recorded",
         ));
     }
     start_composition(opts, &decls, route.as_ref())?;
-    if secret_reason {
-        return Err(refuse(
-            "secret_shaped",
-            format!(
-                "{}payload.reason — nothing was recorded",
-                af_core::secret::SECRET_REFUSAL
-            ),
-        ));
-    }
-    if request_form && let Some(route) = &route {
+    if let Some(route) = &route
+        && route["supersedes"].is_string()
+    {
         crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
             .map_err(route_refusal)?;
     }
-    if !request_form {
-        validate_start_model_text(opts)?;
-    }
     providers(opts)?;
-    if request_form {
-        if let Some(spec_arg) = &opts.spec {
-            let path = ctx.cwd.join(spec_arg);
-            let bytes = fs::read(&path)
-                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
-            let doc = parse_spec_doc(&text)
-                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-            for (i, item) in doc.items.iter().enumerate() {
-                if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
-                    .is_some()
-                {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove                              the credential from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
-                }
-            }
-            let trace = doc
-                .assumptions
-                .iter()
-                .enumerate()
-                .flat_map(|(i, a)| {
-                    [
-                        (
-                            format!("assumptions[{i}].text"),
-                            a["text"].as_str().unwrap_or(""),
-                        ),
-                        (
-                            format!("assumptions[{i}].source"),
-                            a["source"].as_str().unwrap_or(""),
-                        ),
-                    ]
-                })
-                .chain(
-                    doc.decision_sources
-                        .iter()
-                        .enumerate()
-                        .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
-                );
-            for (field, text) in trace {
-                if af_core::secret::secret_shaped(text).is_some() {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.{field} is secret-shaped; remove the credential                              from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
-                }
-            }
-        }
-        let policy_val = policy_pinned(&decls)?;
-        let mut limits: af_core::policy::Limits = serde_json::from_value(policy_val)
-            .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
-        let _ = pin_controller_budget(opts, &mut limits)?;
+    if let Some(spec_arg) = &opts.spec {
+        validate_step0_spec(opts, ctx, spec_arg)?;
     }
+    let mut limits: af_core::policy::Limits = serde_json::from_value(policy_pinned(&decls)?)
+        .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
+    pin_controller_budget(opts, &mut limits)?;
     Ok(route)
+}
+
+fn validate_step0_spec(opts: &Options, ctx: &Ctx, spec: &str) -> R<()> {
+    let path = ctx.cwd.join(spec);
+    if !opts.allow_dirty && names_c0_spec(&ctx.leader, &path) {
+        let measured = measure_leader(ctx)?;
+        if spec_dirty_exemption(
+            &ctx.leader,
+            &ctx.cwd,
+            Some(spec),
+            &measured.status_paths,
+            measured.status_raw_entries,
+            measured.status_non_utf8,
+        ) {
+            let bytes = measured_exempt_spec(&ctx.leader, &measured)?;
+            return start_spec_payload(&ctx.leader.join(C0_SPEC), &bytes).map(|_| ());
+        }
+    }
+    start_spec_payload(&path, &read_start_spec(&path)?).map(|_| ())
 }
 
 enum PreparedRequest {
