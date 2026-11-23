@@ -4034,13 +4034,13 @@ pub(crate) fn apply_xdg_runtime_fallback(cmd: &mut std::process::Command) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<i32> {
+pub(crate) fn run_systemctl_bounded(args: &[&str], deadline: Instant) -> Option<i32> {
     let bin = fixed_systemctl_path()?;
-    if timeout.is_zero() {
-        return None;
-    }
     let mut cmd = std::process::Command::new(bin);
     apply_xdg_runtime_fallback(&mut cmd);
+    if Instant::now() >= deadline {
+        return None;
+    }
     let mut child = cmd
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -4048,17 +4048,17 @@ pub(crate) fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let dl = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.code(),
             Ok(None) => {
-                if Instant::now() >= dl {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -4165,96 +4165,94 @@ pub(crate) enum TimerUnitState {
 }
 
 /// Inspect `timer.unit` inside an already-pinned `dir_fd` via fixed `systemctl --user is-active` (#189 #13).
+#[cfg(target_os = "linux")]
 pub(crate) fn timer_unit_state_bounded_in_dirfd(
     dir_fd: &OwnedFd,
     expected_run: Option<&str>,
-    max_wait: Duration,
+    deadline: Instant,
 ) -> TimerUnitState {
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{Mode, OFlags, openat};
-        let fd = match openat(
-            dir_fd,
-            "timer.unit",
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return TimerUnitState::Absent,
-            Err(_) => return TimerUnitState::Indeterminate,
-        };
-        let Ok(st) = rustix::fs::fstat(&fd) else {
-            return TimerUnitState::Indeterminate;
-        };
-        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
-            return TimerUnitState::Indeterminate;
-        }
-        let mut bytes = Vec::new();
-        use std::io::Read as _;
-        if File::from(fd).take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 {
-            return TimerUnitState::Indeterminate;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+    use rustix::fs::{Mode, OFlags, openat};
+    let fd = match openat(
+        dir_fd,
+        "timer.unit",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return TimerUnitState::Absent,
+        Err(_) => return TimerUnitState::Indeterminate,
+    };
+    let Ok(st) = rustix::fs::fstat(&fd) else {
+        return TimerUnitState::Indeterminate;
+    };
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return TimerUnitState::Indeterminate;
+    }
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    if File::from(fd).take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 {
+        return TimerUnitState::Indeterminate;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return TimerUnitState::Inactive;
+    };
+    let unit = text.trim();
+    if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b == 10 || b == 0) {
+        return TimerUnitState::Inactive;
+    }
+    if let Some(exp) = expected_run {
+        let base = unit.strip_suffix(".timer").unwrap_or(unit);
+        if base != format!("afdesk-reconcile-{exp}") {
             return TimerUnitState::Inactive;
-        };
-        let unit = text.trim();
-        if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b == 10 || b == 0) {
-            return TimerUnitState::Inactive;
-        }
-        if let Some(exp) = expected_run {
-            let base = unit.strip_suffix(".timer").unwrap_or(unit);
-            if base != format!("afdesk-reconcile-{exp}") {
-                return TimerUnitState::Inactive;
-            }
-        }
-        let timer_name = if unit.ends_with(".timer") {
-            unit.to_owned()
-        } else {
-            format!("{unit}.timer")
-        };
-        let cap = max_wait.min(Duration::from_millis(500));
-        if cap.is_zero() {
-            return TimerUnitState::Indeterminate;
-        }
-        match run_systemctl_bounded(&["--user", "is-active", "--quiet", &timer_name], cap) {
-            Some(0) => TimerUnitState::Active,
-            Some(3) | Some(4) => TimerUnitState::Inactive,
-            _ => TimerUnitState::Indeterminate,
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (dir_fd, expected_run, max_wait);
-        TimerUnitState::Absent
+    let timer_name = if unit.ends_with(".timer") {
+        unit.to_owned()
+    } else {
+        format!("{unit}.timer")
+    };
+    let cap = deadline.min(Instant::now() + Duration::from_millis(500));
+    match run_systemctl_bounded(&["--user", "is-active", "--quiet", &timer_name], cap) {
+        Some(0) => TimerUnitState::Active,
+        Some(3) | Some(4) => TimerUnitState::Inactive,
+        _ => TimerUnitState::Indeterminate,
     }
 }
 
-/// Inspect `<run_dir>/timer.unit` via fixed `systemctl --user is-active` within `max_wait`.
-pub(crate) fn timer_unit_state_bounded(run_dir: &Path, max_wait: Duration) -> TimerUnitState {
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{Mode, OFlags, open};
-        let Ok(dir_fd) = open(
-            run_dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) else {
-            return TimerUnitState::Indeterminate;
-        };
-        let expected = run_dir.file_name().and_then(|n| n.to_str());
-        timer_unit_state_bounded_in_dirfd(&dir_fd, expected, max_wait)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (run_dir, max_wait);
-        TimerUnitState::Absent
-    }
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn timer_unit_state_bounded_in_dirfd(
+    _dir_fd: &OwnedFd,
+    _expected_run: Option<&str>,
+    _deadline: Instant,
+) -> TimerUnitState {
+    TimerUnitState::Absent
 }
 
-/// True if `<run_dir>/timer.unit` is a regular file and fixed system `systemctl --user is-active`
-/// reports exit code `0` within `max_wait` (CONTRACTS.md §6.6; FIFO/symlink-safe, #157 m4, #158 M6).
-pub fn timer_unit_is_active_bounded(run_dir: &Path, max_wait: Duration) -> bool {
-    timer_unit_state_bounded(run_dir, max_wait) == TimerUnitState::Active
+#[cfg(target_os = "linux")]
+fn timer_unit_state_bounded(run_dir: &Path, deadline: Instant) -> TimerUnitState {
+    use rustix::fs::{Mode, OFlags, open};
+    let Ok(dir_fd) = open(
+        run_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return TimerUnitState::Indeterminate;
+    };
+    let expected = run_dir.file_name().and_then(|n| n.to_str());
+    timer_unit_state_bounded_in_dirfd(&dir_fd, expected, deadline)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn timer_unit_state_bounded(_run_dir: &Path, _deadline: Instant) -> TimerUnitState {
+    TimerUnitState::Absent
+}
+
+pub fn timer_unit_is_active_until(run_dir: &Path, deadline: Instant) -> bool {
+    timer_unit_state_bounded(run_dir, deadline) == TimerUnitState::Active
+}
+
+pub fn timer_unit_is_active_bounded(run_dir: &Path, cap: Duration) -> bool {
+    timer_unit_is_active_until(run_dir, Instant::now() + cap)
 }
 
 /// `self: {exe, sha256, version}` of the actual executing handler binary (CONTRACTS.md §3.7, §3.10, §14).

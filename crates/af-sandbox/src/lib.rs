@@ -81,6 +81,7 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "reexec",
     "worker_env",
     "fixed_root",
+    "surface_neutral",
 ];
 
 #[cfg(all(target_os = "linux", feature = "test-seams"))]

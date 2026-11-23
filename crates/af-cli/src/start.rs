@@ -42,7 +42,7 @@ use crate::{VERSION, claim, decl, project, stack};
 
 pub const USAGE: &str = "usage: af start (--composition <id>[@<version>] [--route <file>] | \
                          --flow <id>@<version> --reason <text>) [--spec <file>] \
-                         [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
+                         [--profile <id>[:<root>]] [--model worker=<name>] [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed] \
                          [--request-id <uuid>] [--origin <origin>] [--title <text>] [--provider claude|codex]";
 
@@ -1800,10 +1800,16 @@ fn providers(opts: &Options) -> R<Vec<Value>> {
                 format!("--model takes <role>=<name>, got {spec:?}"),
             ));
         };
-        if !matches!(role, "worker" | "reviewer") {
+        if role == "reviewer" {
             return Err(refuse(
                 "unknown_model",
-                format!("--model role must be worker or reviewer, got {role:?}"),
+                "--model reviewer=<name> is not supported: configure reviewer models via execution.reviewers in the project profile",
+            ));
+        }
+        if role != "worker" {
+            return Err(refuse(
+                "unknown_model",
+                format!("--model role must be worker, got {role:?}"),
             ));
         }
         if out.iter().any(|p| p["role"] == role) {
@@ -6176,8 +6182,6 @@ mod tests {
             "3",
             "--model",
             "worker=codex:a",
-            "--model",
-            "reviewer=claude:b",
             "--spec",
             "my spec.md",
             "--profile",
@@ -6198,8 +6202,6 @@ mod tests {
             "python:web",
             "--model",
             "worker=codex:a",
-            "--model",
-            "reviewer=claude:b",
             "--budget",
             "3",
             "--no-approval",
@@ -6899,5 +6901,50 @@ mod tests {
             ]
         });
         assert_eq!(required_gate_count(&mixed), 1);
+    }
+
+    #[test]
+    fn providers_rejects_reviewer_role_and_pins_worker_models() {
+        for bad in [
+            "reviewer=opus",
+            "reviewer=claude-opus-5-5",
+            "reviewer=opux",
+            "other=opus",
+        ] {
+            let opts = parse(&args(&["--model", bad])).unwrap();
+            let err = providers(&opts).unwrap_err();
+            assert_eq!(err.rc, 2, "{bad}");
+            assert_eq!(err.code, "unknown_model", "{bad}");
+            if bad.starts_with("reviewer=") {
+                assert!(err.message.contains("execution.reviewers"), "{err:?}");
+            }
+        }
+        let managed_rev = parse(&args(&[
+            "--managed",
+            "--model",
+            "reviewer=codex:gpt-6.1-sol",
+        ]))
+        .unwrap();
+        let managed_err = providers(&managed_rev).unwrap_err();
+        assert_eq!(managed_err.rc, 2);
+        assert_eq!(managed_err.code, "unknown_model");
+        assert!(managed_err.message.contains("execution.reviewers"));
+
+        let alias = parse(&args(&["--model", "worker=opus"])).unwrap();
+        let alias_out = providers(&alias).unwrap();
+        assert_eq!(alias_out.len(), 1);
+        assert_eq!(alias_out[0]["role"], "worker");
+        assert!(
+            alias_out[0]["model"]
+                .as_str()
+                .unwrap()
+                .starts_with("claude-opus-")
+        );
+
+        let full = parse(&args(&["--model", "worker=claude-sonnet-5-5"])).unwrap();
+        assert_eq!(
+            providers(&full).unwrap(),
+            vec![json!({"role": "worker", "model": "claude-sonnet-5-5"})]
+        );
     }
 }

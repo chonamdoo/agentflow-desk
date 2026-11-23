@@ -1470,6 +1470,124 @@ def test_end_workers_on_done(tmp_path: Path) -> None:
         harness.cleanup_scope_root(sroot)
 
 
+def _expire_after_receipt_unlink(
+    binary: Path, ctx: harness.RepoContext, run: str, receipt: Path, *, end_workers: bool,
+) -> dict:
+    fault = "cleanup.receipt_unlinked"
+    fault_log = ctx.path.parent / "unlink.fault"
+    argv = ["reconcile", "--run", run, "--timeout", "2"]
+    if end_workers:
+        argv.append("--end-workers")
+    with harness.popen_af_env(
+        argv, cwd=ctx.path, binary=binary, home=ctx.home, state_root=ctx.state_root,
+        env=_merged_test_env({"AF_TEST_FAULT": f"{fault}:hang", "AF_TEST_FAULT_LOG": str(fault_log)}),
+    ) as proc:
+        try:
+            assert harness.wait_fault(fault_log, fault).pid == proc.pid
+            _wait_stopped(proc.pid)
+            assert not receipt.exists()
+            time.sleep(2)
+            proc.send_signal(signal.SIGCONT)
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert proc.returncode == 4, stdout + stderr
+    return json.loads(stdout)
+
+
+def test_external_board_and_sweep_retry_final_worker_receipt_unlink(tmp_path: Path) -> None:
+    binary = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=binary, subdir="receipt_sync")
+    other = harness.start_run(ctx, binary=binary)
+    run = started.run_id
+    ledger = ctx.common / "agent-flow" / "runs" / run / "ledger.jsonl"
+    task, attempt = _advance_to_attempt(ctx, run, binary)
+    supervisor = _spawn_worker(
+        ctx, run, task, attempt, binary=binary, worker_args=["--exit-after", "0.1"],
+        status_file=ctx.path.parent / "status.jsonl",
+        extra_env={"AF_TEST_FAULT": "sup.child_exited:kill"},
+    )
+    try:
+        assert supervisor.wait(timeout=15) == -signal.SIGKILL
+        leaf = f"worker-{attempt}"
+        receipt = ledger.parent / "scope" / f"{leaf}.json"
+        assert receipt.is_file()
+        assert f"leaf:{leaf}" in _board_run_row(binary, ctx, run)["cleanup"]["pending"]
+        before = ledger.read_bytes()
+        expired = _expire_after_receipt_unlink(binary, ctx, run, receipt, end_workers=False)
+        assert {"what": "receipt", "why": "budget_expired"} in expired["pending"]
+        assert "receipt" in _board_run_row(binary, ctx, run)["cleanup"]["pending"]
+        retry_log = tmp_path / "retry.fault"
+        swept = harness.run_af_env(
+            ["continue", "--run", other.run_id], cwd=ctx.path, binary=binary,
+            home=ctx.home, state_root=ctx.state_root,
+            env=_merged_test_env({"AF_TEST_FAULT_LOG": str(retry_log)}),
+        )
+        assert swept.returncode == 0, swept.stdout + swept.stderr
+        assert "cleanup.before_sync " in retry_log.read_text(encoding="utf-8")
+        assert "receipt" not in _board_run_row(binary, ctx, run)["cleanup"]["pending"]
+        assert ledger.read_bytes() == before
+        assert not receipt.exists()
+    finally:
+        _kill_proc(supervisor)
+        harness.run_af_env(
+            ["abort", "--run", run], cwd=ctx.path, binary=binary,
+            home=ctx.home, state_root=ctx.state_root,
+        )
+        _stop_timer_unit(run)
+        harness.cleanup_scope_root(sroot)
+
+
+def test_end_workers_deadline_preserves_index_lock_and_scope(tmp_path: Path) -> None:
+    binary = harness.seam_af_bin()
+    ctx, sroot, started = _setup_fixture_scoped_run(tmp_path, binary=binary, subdir="done_deadline")
+    run = started.run_id
+    task, attempt = _advance_to_attempt(ctx, run, binary)
+    report = ctx.path.parent / "worker.json"
+    worker = _spawn_worker(
+        ctx, run, task, attempt, binary=binary,
+        worker_args=["--ignore-term", "--report", str(report)],
+        status_file=ctx.path.parent / "status.jsonl",
+    )
+    try:
+        _wait_worker_report(report, worker)
+        _drive_run_to_done(ctx, run, binary)
+        assert worker.poll() is None
+        scope_dir = sroot / f"run-{run}"
+        assert scope_dir.is_dir()
+        ws = Path(started.ws_path)
+        git_dir = Path(harness.run_git(ws, "rev-parse", "--absolute-git-dir").stdout.strip())
+        index_lock = git_dir / "index.lock"
+        index_lock.write_bytes(b"abandoned index lock\n")
+        ledger = ctx.common / "agent-flow" / "runs" / run / "ledger.jsonl"
+        before = ledger.read_bytes()
+        receipt = ledger.parent / "scope" / f"worker-{attempt}.json"
+        assert receipt.is_file()
+
+        expired = _expire_after_receipt_unlink(binary, ctx, run, receipt, end_workers=True)
+        assert expired["desired"] == "done"
+        for item in ("receipt", "index_lock", "rmdir"):
+            assert {"what": item, "why": "budget_expired"} in expired["pending"]
+        assert index_lock.read_bytes() == b"abandoned index lock\n"
+        assert scope_dir.is_dir()
+        assert "receipt" in _board_run_row(binary, ctx, run)["cleanup"]["pending"]
+
+        retry = harness.run_af_env(
+            ["reconcile", "--run", run], cwd=ctx.path, binary=binary,
+            home=ctx.home, state_root=ctx.state_root,
+        )
+        assert retry.returncode == 0, retry.stdout + retry.stderr
+        assert not index_lock.exists()
+        assert not scope_dir.exists()
+        assert "receipt" not in _board_run_row(binary, ctx, run)["cleanup"]["pending"]
+        assert ledger.read_bytes() == before
+    finally:
+        _kill_proc(worker)
+        _stop_timer_unit(run)
+        harness.cleanup_scope_root(sroot)
+
+
 # ---------------------------------------------------------------------------
 # 16. test_recovery_is_reported
 # ---------------------------------------------------------------------------

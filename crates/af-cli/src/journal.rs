@@ -974,6 +974,42 @@ pub fn close_committed(common: &Path, run: &str) -> io::Result<()> {
     remove(common, run)
 }
 
+pub(crate) fn close_committed_until(
+    common: &Path,
+    run: &str,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fstat, open, openat, statat, unlinkat};
+
+    if !crate::runsel::is_uuidv7(run) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid run id",
+        ));
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = open(common.join("agent-flow"), flags, Mode::empty())?;
+    let starts = match openat(&root, "starts", flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let name = format!("{run}.json");
+    crate::store::check_cleanup_deadline(Some(deadline))?;
+    match unlinkat(&starts, &name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Ok(held) = fstat(&starts)
+        && statat(&root, "starts", AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| (st.st_dev, st.st_ino) == (held.st_dev, held.st_ino))
+        && crate::store::check_cleanup_deadline(Some(deadline)).is_ok()
+    {
+        let _ = unlinkat(&root, "starts", AtFlags::REMOVEDIR);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

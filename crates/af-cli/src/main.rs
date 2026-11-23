@@ -109,8 +109,8 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af run-tasks --run <uuidv7> --provider claude|codex \
                      | af run-tasks --collect --run <uuidv7> \
                      | af cancel --run <uuidv7> (--task <id>|--all) \
-                     | af status [--run <uuidv7> | --worktree int-<run>] [--summary] \
-                     | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
+                     | af status [--run <uuidv7>] [--worktree <int-<run>|path>] [--summary] | af status --board [--run <uuidv7>] \
+                     | af continue [--run <uuidv7>] [--worktree <int-<run>|path>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] \
                      | af continue --command <file|-> | af continue --resolve-command <uuidv7> \
                      | af continue --inspect-action approve|takeover | af continue --command-schema \
@@ -121,10 +121,11 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
                      | af gc [--apply] | af doctor [--refresh] \
                      | af plan schema | af plan submit <file|-> [--run <uuidv7>|--worktree int-<run>] \
-                     | af spec confirm --worktree int-<run> --spec-rev <n> --delta <digest> \
-                     | af spec approve <spec-id> --worktree int-<run> --spec-rev <n> \
-                     | af policy override <key> <value> --worktree int-<run> [--run <uuidv7>] \
-                     | af decision answer <id> --worktree int-<run> (--option <n> | --text <answer>) \
+                     | af spec confirm --worktree <int-<run>|path> [--run <uuidv7>] --spec-rev <n> --delta <digest> \
+                     | af spec approve <spec-id> --worktree <int-<run>|path> [--run <uuidv7>] --spec-rev <n> \
+                     | af spec approve --worktree <int-<run>|path> [--run <uuidv7>] --spec-rev <n> -- <spec-id> \
+                     | af policy override <key> <value> --worktree <int-<run>|path> [--run <uuidv7>] \
+                     | af decision answer (<id> | --id <id>) --worktree <int-<run>|path> [--run <uuidv7>] (--option <n> [--text <answer> | --if-unanswered] | --text <answer> | --text-stdin) \
                      | af review show [--seq <n>] [--run <uuidv7>|--worktree int-<run>] \
                      | af handoff schema | af render --task <id> [--run <uuidv7>|--worktree int-<run>] \
                      | af hook <name> [--host <host>] \
@@ -140,7 +141,9 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af stack confirm|set|remove … [--dry-run] | af stack apply [--drop <seq>] [--dry-run] \
                      | af skill attach|detach <name> --node <path> [--composition <id@ver>] [--local] [--dry-run] \
                      | af skill add <path> [<path> …] [--node <path>] [--dry-run] \
-                     | af skill list [--node <path>] [--run <uuidv7>] [--json] | af skill show <name> | af skill check";
+                     | af skill list [--node <path>] [--run <uuidv7>] [--json] | af skill show <name> | af skill check\n\
+                     At the project root, spec confirm and spec approve require --run <uuidv7>. \
+                     For spec IDs starting with --, put -- <spec-id> after the options.";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
@@ -1524,5 +1527,40 @@ mod tests {
             assert_eq!(code, 0, "{argv:?}");
             assert_eq!(out, format!("{expected}\n"), "{argv:?}");
         }
+
+        assert!(USAGE.contains(
+            "af status [--run <uuidv7>] [--worktree <int-<run>|path>] [--summary] | af status --board [--run <uuidv7>]"
+        ));
+        assert!(USAGE.contains(
+            "af decision answer (<id> | --id <id>) --worktree <int-<run>|path> [--run <uuidv7>] (--option <n> [--text <answer> | --if-unanswered] | --text <answer> | --text-stdin)"
+        ));
+        assert!(matches!(
+            parse(&words(&[
+                "status",
+                "--run",
+                ID,
+                "--worktree",
+                "/abs/ws",
+                "--summary"
+            ])),
+            Some(Command::Status(_))
+        ));
+        assert!(matches!(
+            parse(&words(&[
+                "decision",
+                "answer",
+                "--id",
+                "d1",
+                "--worktree",
+                "/abs/ws",
+                "--run",
+                ID,
+                "--option",
+                "1",
+                "--text",
+                "note"
+            ])),
+            Some(Command::Recorder(_))
+        ));
     }
 }

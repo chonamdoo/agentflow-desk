@@ -46,14 +46,15 @@ use af_sandbox::supervise::{
 };
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, fstat, fsync, linkat, mkdirat, open, openat, renameat,
-    unlinkat,
+    statat, unlinkat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::principal::{self, Principal};
 use crate::store::{
-    AppendError, COMMIT_GATE_TIMEOUT, RunDir, RunLock, lock_commit_gate_in_with_budget,
+    AppendError, COMMIT_GATE_TIMEOUT, RunDir, RunLock, check_cleanup_deadline,
+    lock_commit_gate_in_with_budget,
 };
 use crate::{Outcome, claim, line, runsel, seams, start};
 
@@ -921,7 +922,17 @@ fn read_scope_entry(scope_fd: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>
     Ok(Some(bytes))
 }
 
-fn read_receipt_at(scope_fd: &OwnedFd, run: &str, leaf: &str) -> io::Result<Option<LeafReceipt>> {
+pub(crate) fn read_receipt_at(
+    scope_fd: &OwnedFd,
+    run: &str,
+    leaf: &str,
+) -> io::Result<Option<LeafReceipt>> {
+    if !valid_leaf_name(leaf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid leaf name: {leaf:?}"),
+        ));
+    }
     let name = format!("{leaf}.json");
     let Some(bytes) = read_scope_entry(scope_fd, &name)? else {
         return Ok(None);
@@ -1011,6 +1022,58 @@ fn write_scope_entry(
 
 /// Remove `<run_dir>/scope/<leaf>.json` via dirfd + `unlinkat` + `fsync`.
 pub fn remove_receipt_checked(common: &Path, run: &str, leaf: &str) -> io::Result<()> {
+    remove_receipt_checked_until(common, run, leaf, None)
+}
+
+const RECEIPT_SYNC: &str = ".receipt.cleanup-sync.pending";
+const RECEIPT_DIR_SYNC: &str = "receipt-dir.cleanup-sync.pending";
+
+pub(crate) fn receipt_cleanup_sync_pending(run_fd: &OwnedFd) -> io::Result<bool> {
+    if crate::store::cleanup_sync_pending(run_fd, RECEIPT_DIR_SYNC)? {
+        return Ok(true);
+    }
+    match open_scope_receipts_dirfd(run_fd, false)? {
+        Some(fd) => crate::store::cleanup_sync_pending(&fd, RECEIPT_SYNC),
+        None => Ok(false),
+    }
+}
+
+pub(crate) fn finish_receipt_sync(scope_fd: &OwnedFd, deadline: Option<Instant>) -> io::Result<()> {
+    crate::store::finish_cleanup_sync(
+        scope_fd,
+        RECEIPT_SYNC,
+        || check_cleanup_deadline(deadline),
+        || fsync(scope_fd).map_err(Into::into),
+    )
+}
+
+pub(crate) fn retry_receipt_sync(run_fd: &OwnedFd, deadline: Instant) -> io::Result<()> {
+    finish_receipt_dir_sync(run_fd, Some(deadline))?;
+    if let Some(fd) = open_scope_receipts_dirfd(run_fd, false)? {
+        finish_receipt_sync(&fd, Some(deadline))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_receipt_dir_sync(
+    run_fd: &OwnedFd,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    crate::store::finish_cleanup_sync(
+        run_fd,
+        RECEIPT_DIR_SYNC,
+        || check_cleanup_deadline(deadline),
+        || fsync(run_fd).map_err(Into::into),
+    )
+}
+
+pub(crate) fn remove_receipt_checked_until(
+    common: &Path,
+    run: &str,
+    leaf: &str,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    check_cleanup_deadline(deadline)?;
     if !valid_leaf_name(leaf) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1022,12 +1085,21 @@ pub fn remove_receipt_checked(common: &Path, run: &str, leaf: &str) -> io::Resul
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
+    remove_receipt_in_run_dir(&run_fd, common, run, leaf, deadline)
+}
+
+pub(crate) fn remove_receipt_in_run_dir(
+    run_fd: &OwnedFd,
+    common: &Path,
+    run: &str,
+    leaf: &str,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    check_cleanup_deadline(deadline)?;
+    let Some(scope_fd) = open_scope_receipts_dirfd(run_fd, false)? else {
         return Ok(());
     };
-    remove_receipt_at(&scope_fd, common, run, leaf)?;
-    fsync(&scope_fd)?;
-    Ok(())
+    remove_receipt_at(&scope_fd, common, run, leaf, deadline)
 }
 
 fn worker_runtime_parent(common: &Path, run: &str) -> PathBuf {
@@ -1043,13 +1115,6 @@ fn unlink_scope_entry(scope_fd: &OwnedFd, name: &str) -> io::Result<()> {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(e) => Err(e.into()),
     }
-}
-
-fn remove_receipt_at(scope_fd: &OwnedFd, common: &Path, run: &str, leaf: &str) -> io::Result<()> {
-    if leaf.starts_with("worker-") || leaf.starts_with("task-") {
-        remove_worker_runtime_at(scope_fd, common, run, leaf)?;
-    }
-    unlink_scope_entry(scope_fd, &format!("{leaf}.json"))
 }
 
 fn remove_worker_runtime_at(
@@ -1079,20 +1144,94 @@ fn retire_previous_worker_runtime(common: &Path, run: &str, leaf: &str) -> io::R
     Ok(())
 }
 
+pub(crate) fn remove_receipt_at(
+    scope_fd: &OwnedFd,
+    common: &Path,
+    run: &str,
+    leaf: &str,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    if !valid_leaf_name(leaf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid leaf name: {leaf:?}"),
+        ));
+    }
+    let name = format!("{leaf}.json");
+    let has_runtime = leaf.starts_with("worker-") || leaf.starts_with("task-");
+    let runtime_name = format!("{leaf}.runtime");
+    if deadline.is_some() {
+        finish_receipt_sync(scope_fd, deadline)?;
+        let held_json = match statat(scope_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Some(st),
+            Err(rustix::io::Errno::NOENT) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let held_runtime = if has_runtime {
+            match statat(scope_fd, &runtime_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => Some(st),
+                Err(rustix::io::Errno::NOENT) => None,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+        if held_json.is_none() && held_runtime.is_none() {
+            return Ok(());
+        }
+        crate::store::arm_cleanup_sync(scope_fd, RECEIPT_SYNC, || {
+            check_cleanup_deadline(deadline)
+        })?;
+        if let Some(held) = held_json {
+            let current = statat(scope_fd, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino) {
+                return Err(io::Error::other("receipt changed before cleanup"));
+            }
+        }
+        if let Some(held) = held_runtime {
+            let current = statat(scope_fd, &runtime_name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino) {
+                return Err(io::Error::other(
+                    "worker runtime sidecar changed before cleanup",
+                ));
+            }
+        }
+    }
+    check_cleanup_deadline(deadline)?;
+    if has_runtime {
+        remove_worker_runtime_at(scope_fd, common, run, leaf)?;
+    }
+    check_cleanup_deadline(deadline)?;
+    unlink_scope_entry(scope_fd, &name)?;
+    if deadline.is_some() {
+        seams::fault("cleanup.receipt_unlinked").map_err(|(msg, _)| io::Error::other(msg))?;
+        return finish_receipt_sync(scope_fd, deadline);
+    }
+    check_cleanup_deadline(deadline)?;
+    fsync(scope_fd).map_err(io::Error::from)?;
+    Ok(())
+}
+
 /// Remove all receipt files under `<run_dir>/scope/` via dirfd + `O_NOFOLLOW`
 /// without walking symlinks, then remove the empty `scope` directory.
-pub fn remove_all_receipts_checked(common: &Path, run: &str) -> io::Result<()> {
-    let run_fd = match open_run_dirfd(common, run) {
-        Ok(fd) => fd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+pub fn remove_all_receipts_checked(
+    run_fd: &OwnedFd,
+    common: &Path,
+    run: &str,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let check_budget = || check_cleanup_deadline(deadline);
+    check_budget()?;
+    let finish_dir_sync = || finish_receipt_dir_sync(run_fd, deadline);
+    let Some(scope_fd) = open_scope_receipts_dirfd(run_fd, false)? else {
+        return finish_dir_sync();
     };
-    let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
-        return Ok(());
-    };
+    finish_receipt_sync(&scope_fd, deadline)?;
+    check_budget()?;
     let mut to_remove: Vec<String> = Vec::new();
     let dir_iter = Dir::read_from(&scope_fd).map_err(io::Error::from)?;
     for entry in dir_iter {
+        check_budget()?;
         let entry = entry.map_err(io::Error::from)?;
         let Ok(name) = entry.file_name().to_str() else {
             continue;
@@ -1108,30 +1247,33 @@ pub fn remove_all_receipts_checked(common: &Path, run: &str) -> io::Result<()> {
             to_remove.push(name.to_owned());
         }
     }
+    crate::store::arm_cleanup_sync(run_fd, RECEIPT_DIR_SYNC, check_budget)?;
+    if !to_remove.is_empty() {
+        crate::store::arm_cleanup_sync(&scope_fd, RECEIPT_SYNC, check_budget)?;
+    }
     for name in to_remove {
-        if let Some(leaf) = name
-            .strip_suffix(".json")
-            .or_else(|| name.strip_suffix(".runtime"))
-        {
-            remove_receipt_at(&scope_fd, common, run, leaf)?;
+        check_budget()?;
+        if let Some(leaf) = name.strip_suffix(".runtime") {
+            remove_worker_runtime_at(&scope_fd, common, run, leaf)?;
             continue;
         }
-        match unlinkat(&scope_fd, &name, AtFlags::empty()) {
-            Ok(()) => {}
-            Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io::Error::from(e)),
-        }
+        unlink_scope_entry(&scope_fd, &name)?;
     }
-    fsync(&scope_fd).map_err(io::Error::from)?;
-    drop(scope_fd);
-    match unlinkat(&run_fd, "scope", AtFlags::REMOVEDIR) {
-        Ok(()) => {
-            fsync(&run_fd).map_err(io::Error::from)?;
-        }
+    finish_receipt_sync(&scope_fd, deadline)?;
+    let held = fstat(&scope_fd)?;
+    match statat(run_fd, "scope", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if (st.st_dev, st.st_ino) == (held.st_dev, held.st_ino) => {}
+        Err(rustix::io::Errno::NOENT) => return finish_dir_sync(),
+        Ok(_) => return Err(io::Error::other("receipt directory changed before cleanup")),
+        Err(e) => return Err(e.into()),
+    }
+    check_budget()?;
+    match unlinkat(run_fd, "scope", AtFlags::REMOVEDIR) {
+        Ok(()) => {}
         Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(io::Error::from(e)),
     }
-    Ok(())
+    finish_dir_sync()
 }
 
 #[cfg(target_os = "linux")]
@@ -2500,9 +2642,12 @@ pub fn remove_run_caches_only(
     common: &Path,
     run: &str,
     pinned_state_root: Option<&Path>,
+    deadline: Option<Instant>,
 ) -> io::Result<()> {
+    check_cleanup_deadline(deadline)?;
     let mut first_err: Option<io::Error> = None;
-    if let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run) {
+    if let Err(e) = remove_dir_tree_nofollow_until(common, &["agent-flow", "cache"], run, deadline)
+    {
         first_err.get_or_insert(e);
     }
     let state_roots = match resolved_state_roots(pinned_state_root) {
@@ -2513,7 +2658,7 @@ pub fn remove_run_caches_only(
         }
     };
     for sr in state_roots {
-        if let Err(e) = remove_under_sr_fd(&sr, None, run) {
+        if let Err(e) = remove_under_sr_fd(&sr, None, run, deadline) {
             first_err.get_or_insert(e);
         }
     }
@@ -2526,7 +2671,13 @@ pub fn remove_run_caches_only(
 /// Dirfd-only removal of `<state_root>/verify/<repo_id>/<run>` and `<state_root>/cache/<run>`
 /// starting from a SINGLE pinned `sr_fd` (zero path reopen of `sr`, `O_NOFOLLOW` on every child
 /// segment; allows symlinked state root per #185 m4 while blocking symlink traversal inside it, #184 B2).
-fn remove_under_sr_fd(sr: &Path, repo_ids: Option<&[String]>, run: &str) -> io::Result<()> {
+fn remove_under_sr_fd(
+    sr: &Path,
+    repo_ids: Option<&[String]>,
+    run: &str,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    check_cleanup_deadline(deadline)?;
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let sr_fd = match open(
         sr,
@@ -2549,6 +2700,7 @@ fn remove_under_sr_fd(sr: &Path, repo_ids: Option<&[String]>, run: &str) -> io::
                     match Dir::read_from(&verify_fd) {
                         Ok(mut d) => {
                             for entry in d.by_ref() {
+                                check_cleanup_deadline(deadline)?;
                                 match entry {
                                     Ok(e) => match e.file_name().to_str() {
                                         Ok(name) => {
@@ -2579,6 +2731,7 @@ fn remove_under_sr_fd(sr: &Path, repo_ids: Option<&[String]>, run: &str) -> io::
                     names
                 };
                 for repo_id in targets {
+                    check_cleanup_deadline(deadline)?;
                     if repo_id.is_empty()
                         || repo_id == "."
                         || repo_id == ".."
@@ -2588,7 +2741,7 @@ fn remove_under_sr_fd(sr: &Path, repo_ids: Option<&[String]>, run: &str) -> io::
                     }
                     match openat(&verify_fd, repo_id.as_str(), dir_flags, Mode::empty()) {
                         Ok(repo_fd) => {
-                            if let Err(e) = remove_dir_tree_from_fd(&repo_fd, run) {
+                            if let Err(e) = remove_dir_tree_from_fd(&repo_fd, run, deadline) {
                                 first_err.get_or_insert(e);
                             }
                         }
@@ -2613,9 +2766,10 @@ fn remove_under_sr_fd(sr: &Path, repo_ids: Option<&[String]>, run: &str) -> io::
         }
     }
 
+    check_cleanup_deadline(deadline)?;
     match openat(&sr_fd, "cache", dir_flags, Mode::empty()) {
         Ok(cache_fd) => {
-            if let Err(e) = remove_dir_tree_from_fd(&cache_fd, run) {
+            if let Err(e) = remove_dir_tree_from_fd(&cache_fd, run, deadline) {
                 first_err.get_or_insert(e);
             }
         }
@@ -2636,7 +2790,9 @@ pub fn remove_run_verify_and_caches(
     run: &str,
     pinned_state_root: Option<&Path>,
     records: &[Record],
+    deadline: Option<Instant>,
 ) -> io::Result<()> {
+    check_cleanup_deadline(deadline)?;
     let mut first_err: Option<io::Error> = None;
     let mut repo_ids: Vec<String> = Vec::new();
     for rec in records {
@@ -2669,7 +2825,7 @@ pub fn remove_run_verify_and_caches(
     match resolved_state_roots(pinned_state_root) {
         Ok(roots) => {
             for sr in roots {
-                if let Err(e) = remove_under_sr_fd(&sr, Some(&repo_ids), run) {
+                if let Err(e) = remove_under_sr_fd(&sr, Some(&repo_ids), run, deadline) {
                     first_err.get_or_insert(e);
                 }
             }
@@ -2678,7 +2834,8 @@ pub fn remove_run_verify_and_caches(
             first_err.get_or_insert(e);
         }
     }
-    if let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run) {
+    if let Err(e) = remove_dir_tree_nofollow_until(common, &["agent-flow", "cache"], run, deadline)
+    {
         first_err.get_or_insert(e);
     }
     match first_err {
@@ -5710,7 +5867,9 @@ pub(crate) fn acquire_run_lock(
 fn remove_dirfd_entry_nofollow(
     parent_fd: &rustix::fd::OwnedFd,
     name: &std::ffi::CStr,
+    deadline: Option<Instant>,
 ) -> io::Result<()> {
+    check_cleanup_deadline(deadline)?;
     use rustix::fs::{AtFlags, Dir, unlinkat};
 
     let st = match rustix::fs::statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -5719,6 +5878,7 @@ fn remove_dirfd_entry_nofollow(
         Err(e) => return Err(e.into()),
     };
     if !FileType::from_raw_mode(st.st_mode).is_dir() {
+        check_cleanup_deadline(deadline)?;
         return match unlinkat(parent_fd, name, AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(e) => Err(e.into()),
@@ -5738,6 +5898,7 @@ fn remove_dirfd_entry_nofollow(
     let mut entries = Vec::new();
     let mut dir = Dir::read_from(&dup_fd).map_err(io::Error::from)?;
     for entry in dir.by_ref() {
+        check_cleanup_deadline(deadline)?;
         let entry = entry.map_err(io::Error::from)?;
         let cname = entry.file_name();
         if cname.to_bytes() == b"." || cname.to_bytes() == b".." {
@@ -5747,9 +5908,10 @@ fn remove_dirfd_entry_nofollow(
     }
     drop(dir);
     for child in entries {
-        remove_dirfd_entry_nofollow(&dir_fd, &child)?;
+        remove_dirfd_entry_nofollow(&dir_fd, &child, deadline)?;
     }
     drop(dir_fd);
+    check_cleanup_deadline(deadline)?;
     match unlinkat(parent_fd, name, AtFlags::REMOVEDIR) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(e) => Err(e.into()),
@@ -5758,10 +5920,12 @@ fn remove_dirfd_entry_nofollow(
 
 /// Traverse `components` from `base` using `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` at every step,
 /// then remove `leaf_name` (refusing to traverse or delete if `leaf_name` itself is a symlink).
-pub(crate) fn remove_dir_tree_from_fd(
-    parent_fd: &rustix::fd::OwnedFd,
+fn remove_dir_tree_from_fd(
+    parent_fd: &OwnedFd,
     leaf_name: &str,
+    deadline: Option<Instant>,
 ) -> io::Result<()> {
+    check_cleanup_deadline(deadline)?;
     let c_leaf = std::ffi::CString::new(leaf_name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul byte in path"))?;
     let st = match rustix::fs::statat(
@@ -5779,8 +5943,9 @@ pub(crate) fn remove_dir_tree_from_fd(
         )));
     }
     if FileType::from_raw_mode(st.st_mode).is_dir() {
-        remove_dirfd_entry_nofollow(parent_fd, c_leaf.as_c_str())
+        remove_dirfd_entry_nofollow(parent_fd, c_leaf.as_c_str(), deadline)
     } else {
+        check_cleanup_deadline(deadline)?;
         match unlinkat(parent_fd, c_leaf.as_c_str(), AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(e) => Err(e.into()),
@@ -5835,6 +6000,16 @@ pub(crate) fn remove_dir_tree_nofollow(
     components: &[&str],
     leaf_name: &str,
 ) -> io::Result<()> {
+    remove_dir_tree_nofollow_until(base, components, leaf_name, None)
+}
+
+fn remove_dir_tree_nofollow_until(
+    base: &Path,
+    components: &[&str],
+    leaf_name: &str,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    check_cleanup_deadline(deadline)?;
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut cur = match open_base_dir_nofollow(base) {
         Ok(fd) => fd,
@@ -5875,7 +6050,7 @@ pub(crate) fn remove_dir_tree_nofollow(
             "refusing to remove symlinked directory {leaf_name}"
         )));
     }
-    remove_dirfd_entry_nofollow(&cur, c_leaf.as_c_str())
+    remove_dirfd_entry_nofollow(&cur, c_leaf.as_c_str(), deadline)
 }
 
 /// Result of strictly reading `<common>/agent-flow/runs/<run>/scope.json` without
@@ -7837,7 +8012,8 @@ XDG_CONFIG_HOME=''
         let alias = runtime.alias();
         assert!(alias.is_dir());
 
-        remove_all_receipts_checked(&common, SAMPLE_RUN).unwrap();
+        let run_fd = open_run_dirfd(&common, SAMPLE_RUN).unwrap();
+        remove_all_receipts_checked(&run_fd, &common, SAMPLE_RUN, None).unwrap();
         assert!(!alias.is_symlink());
         assert!(!parent.exists());
         fs::remove_dir_all(common).unwrap();
@@ -7917,8 +8093,9 @@ XDG_CONFIG_HOME=''
         assert!(runtime.alias().is_symlink());
 
         fs::write(sidecar_path, sidecar).unwrap();
-        remove_all_receipts_checked(&common, SAMPLE_RUN).unwrap();
-        remove_all_receipts_checked(&common, SAMPLE_RUN).unwrap();
+        let run_fd = open_run_dirfd(&common, SAMPLE_RUN).unwrap();
+        remove_all_receipts_checked(&run_fd, &common, SAMPLE_RUN, None).unwrap();
+        remove_all_receipts_checked(&run_fd, &common, SAMPLE_RUN, None).unwrap();
         assert!(!runtime.alias().is_symlink());
         assert!(!runtime_path.exists());
         assert!(!scope.exists());
