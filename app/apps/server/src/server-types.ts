@@ -63,8 +63,9 @@ export interface StartServerOptions {
   migrationsDir?: string;
   /** Wait for the runner handshake before resolving. Default false. */
   waitForRunner?: boolean;
+  onShutdownStart?: () => void;
   /** Called when a client requests shutdown via the API (the CLI exits the process). */
-  onShutdownRequest?: () => void;
+  onShutdownRequest?: (exitCode: number) => void;
   /** Secret storage: the OS keychain by default; `"memory"` for tests. */
   secrets?: SecretStore | "memory";
   /** Utility-model jobs (§7.4); one-shots through the runner's providers by default. */

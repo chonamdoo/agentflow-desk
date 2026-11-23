@@ -29,6 +29,13 @@ const CODE_FLAGS = new Map<string, RegExp>([
   ["php", /^-r$/],
 ]);
 
+const ATTACHED = new Map<string, RegExp>([
+  ["python", /^-[bBdEhiIOPqsSuvVxR]*c(.+)$/s],
+  ["perl", /^-[a-zA-Z0-9]*?[eE](.+)$/s],
+  ["ruby", /^-[a-zA-Z]*?e(.+)$/s],
+  ["php", /^-r(.+)$/s],
+]);
+
 /** `python3`, `python3.12`, `py`, `pypy3`, `nodejs` and the like, by their plain name. */
 function interpreter(bin: string): string | undefined {
   if (/^(python|pypy)[\d.]*$|^py$/.test(bin)) return "python";
@@ -38,12 +45,14 @@ function interpreter(bin: string): string | undefined {
 
 /** The code of an interpreter's one-liner (every `-c`/`-e` given, also `--eval=code`), or none. */
 export function inlineCode(bin: string, args: string[]): string[] {
-  const flag = CODE_FLAGS.get(interpreter(bin) ?? "");
+  const name = interpreter(bin) ?? "";
+  const flag = CODE_FLAGS.get(name);
   if (!flag) return [];
   return args.flatMap((a, i) => {
     const bound = /^(--eval|--print)=(.+)$/s.exec(a);
     if (bound?.[2] && flag.test(bound[1] as string)) return [bound[2]];
-    return flag.test(a) && args[i + 1] ? [args[i + 1] as string] : [];
+    if (flag.test(a)) return args[i + 1] ? [args[i + 1] as string] : [];
+    return ATTACHED.get(name)?.exec(a)?.[1] ?? [];
   });
 }
 
@@ -102,26 +111,60 @@ export function inlineCodeWrites(code: string): string[] {
 /** A string literal's text, without the escapes of its quotes and separators. */
 const unquoted = (body: string): string => body.replace(/\\([\\/"'])/g, "$1");
 
+const PLAIN = String.raw`[rbuRBU]{0,2}(?:"(?:\\.|[^"\\\n{])*"|'(?:\\.|[^'\\\n{])*')`;
+const TEST_OR_PRINT = new RegExp(
+  String.raw`(?:\.(?:startsWith|endsWith|startswith|endswith|includes|indexOf)|\b(?:print|puts|console\.\w+))\s*\(\s*(?:[([]\s*)?(?:${PLAIN}\s*(?:,\s*)?)*(?:[)\]]\s*)?\)`,
+  "g",
+);
+const NOT_A_FILE = /^[a-z][\w+.-]*:\/\/|[\n\r|"<>]/i;
+
+export function inlineCodePaths(code: string, depth = 0): string[] {
+  const out: string[] = [];
+  for (const text of literals(code.replace(TEST_OR_PRINT, ""))) {
+    if (depth < 2 && /["'`]/.test(text)) out.push(...inlineCodePaths(text, depth + 1));
+    const path = text.replace(/^\+?(?:<|>>?)\s*/, "").trim();
+    if (path && !NOT_A_FILE.test(path)) out.push(path);
+  }
+  return out;
+}
+
 /** The text of each string literal in `code`, in order. */
 const literals = (code: string): string[] =>
   [...code.matchAll(LITERAL)].map((m) => unquoted(m[2] as string));
 
 /** Calls that run a command: `os.system`, `subprocess.run`, `execSync`, `spawn`, `system`. */
-const RUNS = /\b(system|popen\w*|exec\w*|spawn\w*|subprocess|check_call|check_output|passthru)\b/i;
+const RUNS =
+  /\b(system|popen\w*|exec\w*|spawn\w*|subprocess|check_call|check_output|passthru|shell_exec|proc_open|Open3)\b/i;
 /** A word a shell reads as it is written. */
 const PLAIN_WORD = /^[\w@%+=:,./\\~-]+$/;
 /** More literals than this are read one by one only. */
 const MAX_WORDS = 24;
+const CLOSERS: Record<string, string> = { "(": ")", "{": "}", "[": "]", "<": ">" };
+
+function quotedCommands(code: string, bin: string): string[] {
+  const name = interpreter(bin) ?? "";
+  if (name !== "perl" && name !== "ruby" && name !== "php") return [];
+  const out = [...code.matchAll(/`((?:\\.|[^`\\])*)`/g)].map((m) => m[1] as string);
+  for (const m of code.matchAll(/(?:\bqx|%x)\s*([^\w\s])/g)) {
+    const from = m.index + m[0].length;
+    const end = code.indexOf(CLOSERS[m[1] as string] ?? (m[1] as string), from);
+    if (end > from) out.push(code.slice(from, end));
+  }
+  if (name === "php") return out;
+  const pipes = literals(code).flatMap((t) => /^\s*\|(.+)$|^(.+)\|\s*$/s.exec(t)?.slice(1) ?? []);
+  return [...out, ...pipes.filter((t): t is string => t !== undefined)];
+}
 
 /**
  * The command lines `code` may run, when it uses a call that runs one: each string literal with a
  * space in it (`os.system('rm -rf x')`), and each run of literals from a program's name on, as
  * the words of one command (`subprocess.run(['rm', '-rf', 'x'])`, `execFileSync('rm', ['x'])`).
  */
-export function inlineCodeCommands(code: string): string[] {
-  if (!RUNS.test(code)) return [];
+export function inlineCodeCommands(code: string, bin = ""): string[] {
+  const quoted = quotedCommands(code, bin);
+  if (!RUNS.test(code)) return quoted;
   const found = literals(code);
-  const out = found.filter((text) => /\S\s+\S/.test(text));
+  const out = [...quoted, ...found.filter((text) => /\S\s+\S/.test(text))];
   if (found.length > MAX_WORDS) return out;
   const words = found.map((w) => (PLAIN_WORD.test(w) ? w : `'${w.replace(/'/g, "")}'`));
   for (const [i, word] of found.entries()) {

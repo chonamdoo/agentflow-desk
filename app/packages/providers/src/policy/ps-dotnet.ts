@@ -23,6 +23,13 @@ export interface DotnetWrites {
 
 /** A static call on `File` or `Directory`: the method, then its arguments up to the `)`. */
 const CALL = /\[\s*(?:System\.)?IO\.(?:File|Directory)\s*\]\s*::\s*(\w+)\s*\(/gi;
+const OTHER_CALL = new RegExp(
+  [
+    String.raw`\[\s*(?:System\.)?IO\.(?!(?:File|Directory)\s*\])\w+\s*\]\s*::\s*\w+\s*\(`,
+    String.raw`\bNew-Object\s+(?:-TypeName\s+)?(?:System\.)?IO\.\w+\s*\(`,
+  ].join("|"),
+  "gi",
+);
 /** Methods that change the path they are given first. */
 const CHANGES = /^(?:Delete|Write\w*|Append\w*|Create\w*|Open|OpenWrite|Encrypt|Decrypt|Set\w+)$/i;
 
@@ -80,6 +87,12 @@ export function dotnetWrites(cmd: SimpleCommand): DotnetWrites {
         else if (built || arg === "" || (quoted?.[1] !== "'" && holdsVariable(arg)))
           found.unknown = true;
         else found.targets.push(quoted ? (quoted[2] as string) : arg);
+      }
+    }
+    for (const call of word.matchAll(OTHER_CALL)) {
+      for (const arg of argumentsAt(word, call.index + call[0].length)) {
+        const text = /^(['"])(.*)\1$/s.exec(arg)?.[2];
+        if (text) found.reads.push(text);
       }
     }
   }

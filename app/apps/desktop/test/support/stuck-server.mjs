@@ -12,7 +12,8 @@ if (recordPath) {
 }
 const delayedReady =
   process.env.STUCK_SERVER_MODE === "delayed-ready" ||
-  process.env.STUCK_SERVER_MODE === "delayed-ignore-term";
+  process.env.STUCK_SERVER_MODE === "delayed-ignore-term" ||
+  process.env.STUCK_SERVER_MODE === "no-ready";
 process.on("message", (message) => {
   if (delayedReady && message.type === "emit-ready") {
     process.send({

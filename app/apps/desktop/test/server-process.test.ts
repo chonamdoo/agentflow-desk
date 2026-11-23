@@ -29,11 +29,13 @@ function stuckServer(
   opts: {
     platform?: NodeJS.Platform;
     readLoginShellPath?: (opts?: { signal?: AbortSignal }) => Promise<string | null>;
+    startupTimeoutMs?: number;
   } = {},
 ) {
   dirs.push(home);
   return new ServerProcess({
     entry: STUCK,
+    startupTimeoutMs: opts.startupTimeoutMs,
     home,
     port: 1,
     fake: true,
@@ -135,6 +137,15 @@ describe("ServerProcess.start", () => {
       expect(readFileSync(join(home, "server-shell-applied"), "utf8")).toBe("1");
     } finally {
       await server.stop({ stopRunner: false, timeoutMs: 100, graceMs: 100 });
+    }
+  });
+  it("rejects startup and stops a child that never reports readiness", async () => {
+    vi.stubEnv("STUCK_SERVER_MODE", "no-ready");
+    const server = stuckServer([], undefined, { startupTimeoutMs: 100 });
+    try {
+      await expect(server.start()).rejects.toThrow("startup deadline");
+    } finally {
+      await server.stop({ stopRunner: false, timeoutMs: 100 });
     }
   });
 });

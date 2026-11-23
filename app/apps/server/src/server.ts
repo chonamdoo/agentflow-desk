@@ -243,8 +243,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     network: { network, sessionCookie, tokenCookie, token: opts.token },
     log,
     shutdown: ({ stopRunner }) => {
+      opts.onShutdownStart?.();
       setTimeout(() => {
-        void close({ stopRunner }).then(() => opts.onShutdownRequest?.());
+        void close({ stopRunner })
+          .catch((error: unknown) => {
+            log(`server shutdown failed: ${String(error)}`);
+            return 1;
+          })
+          .then((exitCode) => opts.onShutdownRequest?.(exitCode ?? 0));
       }, 50);
     },
     afGuard,
