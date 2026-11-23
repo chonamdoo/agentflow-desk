@@ -320,7 +320,11 @@ fn write_request_receipt(lock: &TimedLock, pr: &PrOpened) -> Result<(), MergeErr
     fsync(lock.dir_fd()).map_err(request_receipt_error)
 }
 
-fn clear_request_receipt(lock: &TimedLock) -> Result<(), MergeError> {
+fn clear_request_receipt(lock: &TimedLock, pr: &PrOpened) -> Result<(), MergeError> {
+    lock.verify_lock_inode().map_err(request_receipt_error)?;
+    if !read_request_receipt(lock, pr)? {
+        return Err(request_receipt_error("pending request disappeared"));
+    }
     unlinkat(lock.dir_fd(), REQUEST_RECEIPT, AtFlags::empty()).map_err(request_receipt_error)?;
     fsync(lock.dir_fd()).map_err(request_receipt_error)
 }
@@ -403,26 +407,14 @@ fn merge_and_confirm_pr(
                 1,
             ));
         }
-        write_request_receipt(lock, pr)?;
-        match request_pr_merge_with_timeout(
-            Command::new(&gh_bin),
-            leader,
-            &pr.url,
-            &pr.sha,
-            NETWORK_CMD_TIMEOUT,
-            controller,
-        ) {
-            Ok(MergeRequest::Merged) if getppid() == Some(controller) => {}
-            Ok(MergeRequest::Merged) => {
+        match request_pr_merge_under_lock(lock, pr, Command::new(&gh_bin), leader, controller)? {
+            MergeRequest::Merged if getppid() == Some(controller) => {}
+            MergeRequest::Merged => {
                 return Ok(Confirmation::Pending(
                     "merge: local controller exited before confirmation; use --observed".to_owned(),
                 ));
             }
-            Ok(MergeRequest::Uncertain(why)) => return Ok(Confirmation::Pending(why)),
-            Err(err) => {
-                clear_request_receipt(lock)?;
-                return Err(err);
-            }
+            MergeRequest::Uncertain(why) => return Ok(Confirmation::Pending(why)),
         }
     }
     match confirm_pr_with_timeout(
@@ -882,6 +874,28 @@ fn is_definite_merge_refusal(raw: &[u8]) -> bool {
     saw_refusal
 }
 
+fn request_pr_merge_under_lock(
+    lock: &TimedLock,
+    pr: &PrOpened,
+    gh: Command,
+    leader: &Path,
+    controller: Pid,
+) -> Result<MergeRequest, MergeError> {
+    write_request_receipt(lock, pr)?;
+    let result = request_pr_merge_with_timeout(
+        gh,
+        leader,
+        &pr.url,
+        &pr.sha,
+        NETWORK_CMD_TIMEOUT,
+        controller,
+    );
+    if result.is_err() {
+        clear_request_receipt(lock, pr)?;
+    }
+    result
+}
+
 fn request_pr_merge_with_timeout(
     mut gh: Command,
     leader: &Path,
@@ -906,47 +920,65 @@ fn request_pr_merge_with_timeout(
         grace: Duration::ZERO,
         output_limit: 2 * 1024 * 1024,
     };
-    match af_sandbox::supervise::run_for_parent(gh, limits, controller) {
-        Err(e) => Ok(MergeRequest::Uncertain(format!(
-            "merge: gh pr merge supervision failed ({e}); remote merge status is uncertain"
-        ))),
-        Ok(out) if out.interrupted => Ok(MergeRequest::Uncertain(
+    use af_sandbox::supervise::ParentRun;
+    let outcome = match af_sandbox::supervise::run_for_parent(gh, limits, controller) {
+        ParentRun::NotStarted(None) => {
+            return Err((
+                "merge: local controller exited before gh pr merge started".to_owned(),
+                1,
+            ));
+        }
+        ParentRun::NotStarted(Some(error)) => {
+            return Err((format!("merge: failed to invoke gh pr merge: {error}"), 1));
+        }
+        ParentRun::Started(Err(error)) => {
+            return Ok(MergeRequest::Uncertain(format!(
+                "merge: gh pr merge supervision failed ({error}); remote merge status is uncertain"
+            )));
+        }
+        ParentRun::Started(Ok(outcome)) => outcome,
+    };
+    classify_merge_outcome(outcome, timeout)
+}
+
+fn classify_merge_outcome(
+    out: af_sandbox::supervise::Outcome,
+    timeout: Duration,
+) -> Result<MergeRequest, MergeError> {
+    let incomplete =
+        out.unreaped || out.escaped || out.output_truncated || out.leftover_output_pipes;
+    if !incomplete
+        && out.exit_code.is_some_and(|code| code != 0)
+        && is_definite_merge_refusal(&out.stderr)
+    {
+        let detail = sanitize_stderr(&out.stderr);
+        return Err((
+            format!("sha_mismatch: merge: gh pr merge rejected: {detail}"),
+            2,
+        ));
+    }
+    match out {
+        out if out.interrupted => Ok(MergeRequest::Uncertain(
             "merge: local controller interrupted; remote merge status is uncertain".to_owned(),
         )),
-        Ok(out) if let Some(errno) = out.spawn_errno => Err((
-            format!(
-                "merge: failed to invoke gh pr merge: {}",
-                io::Error::from_raw_os_error(errno)
-            ),
-            1,
-        )),
-        Ok(out) if out.timed_out => Ok(MergeRequest::Uncertain(format!(
+        out if out.timed_out => Ok(MergeRequest::Uncertain(format!(
             "merge: gh pr merge timed out after {}s; remote merge status is uncertain",
             timeout.as_secs()
         ))),
-        Ok(out) if out.exit_code.is_none() => Ok(MergeRequest::Uncertain(
+        out if out.exit_code.is_none() => Ok(MergeRequest::Uncertain(
             "merge: gh pr merge terminated by a signal; remote merge status is uncertain"
                 .to_owned(),
         )),
-        Ok(out) if out.unreaped || out.escaped || out.output_truncated || out.leftover_output_pipes => {
-            Ok(MergeRequest::Uncertain(
-                "merge: gh pr merge cleanup or output pipe incomplete; remote merge status is uncertain"
-                    .to_owned(),
-            ))
-        }
-        Ok(out) if out.exit_code == Some(0) => Ok(MergeRequest::Merged),
-        Ok(out) => {
+        _ if incomplete => Ok(MergeRequest::Uncertain(
+            "merge: gh pr merge cleanup or output pipe incomplete; remote merge status is uncertain"
+                .to_owned(),
+        )),
+        out if out.exit_code == Some(0) => Ok(MergeRequest::Merged),
+        out => {
             let detail = sanitize_stderr(&out.stderr);
-            if is_definite_merge_refusal(&out.stderr) {
-                Err((
-                    format!("sha_mismatch: merge: gh pr merge rejected: {detail}"),
-                    2,
-                ))
-            } else {
-                Ok(MergeRequest::Uncertain(format!(
-                    "merge: gh pr merge ended with an ambiguous transport error; remote merge status is uncertain: {detail}"
-                )))
-            }
+            Ok(MergeRequest::Uncertain(format!(
+                "merge: gh pr merge ended with an ambiguous transport error; remote merge status is uncertain: {detail}"
+            )))
         }
     }
 }
@@ -1193,7 +1225,11 @@ mod tests {
         assert!(why_refuse.starts_with("sha_mismatch:"), "{why_refuse}");
 
         let mut timeout_cmd = Command::new("sh");
-        timeout_cmd.args(["-c", "sleep 2"]);
+        timeout_cmd.args([
+            "-c",
+            "while :; do printf 'merge progress\n'; printf 'merge diagnostic\n' >&2; sleep 0.02; done",
+        ]);
+        let timeout_started = Instant::now();
         let timeout_res = request_pr_merge_with_timeout(
             timeout_cmd,
             &dir,
@@ -1203,6 +1239,7 @@ mod tests {
             getppid().unwrap(),
         )
         .unwrap();
+        assert!(timeout_started.elapsed() < Duration::from_secs(5));
         match timeout_res {
             MergeRequest::Uncertain(why) => assert!(why.contains("timed out"), "{why}"),
             MergeRequest::Merged => panic!("expected uncertain merge outcome on timeout"),
@@ -1243,7 +1280,57 @@ mod tests {
             "{why_spawn}"
         );
 
+        let pr = PrOpened {
+            run: ID.to_owned(),
+            sha: SHA.to_owned(),
+            url: "https://github.com/example/repo/pull/42".to_owned(),
+            number: 42,
+        };
+        let lock = lock_merge(&dir, ID).unwrap();
+        write_request_receipt(&lock, &pr).unwrap();
+        let another_head = PrOpened {
+            sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..pr.clone()
+        };
+        assert!(clear_request_receipt(&lock, &another_head).is_err());
+        assert!(read_request_receipt(&lock, &pr).unwrap());
+        clear_request_receipt(&lock, &pr).unwrap();
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "touch gh-started"]);
+        let (why, code) =
+            request_pr_merge_under_lock(&lock, &pr, command, &dir, getpid()).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(why.contains("before gh pr merge started"), "{why}");
+        assert!(!read_request_receipt(&lock, &pr).unwrap());
+        assert!(!dir.join("gh-started").exists());
+
+        drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normal_refusal_requires_complete_evidence_after_controller_stop() {
+        let mut outcome = af_sandbox::supervise::Outcome {
+            interrupted: true,
+            exit_code: Some(1),
+            stderr: b"head commit does not match\n".to_vec(),
+            ..Default::default()
+        };
+        let (_, code) = classify_merge_outcome(outcome.clone(), NETWORK_CMD_TIMEOUT).unwrap_err();
+        assert_eq!(code, 2);
+        outcome.leftover_output_pipes = true;
+        assert!(matches!(
+            classify_merge_outcome(outcome.clone(), NETWORK_CMD_TIMEOUT),
+            Ok(MergeRequest::Uncertain(_))
+        ));
+        outcome.leftover_output_pipes = false;
+        outcome.exit_code = None;
+        outcome.signal = Some(9);
+        assert!(matches!(
+            classify_merge_outcome(outcome, NETWORK_CMD_TIMEOUT),
+            Ok(MergeRequest::Uncertain(_))
+        ));
     }
 
     #[test]

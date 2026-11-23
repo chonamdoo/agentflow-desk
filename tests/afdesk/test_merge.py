@@ -373,19 +373,41 @@ if args[:2] == ["pr", "merge"]:
         sys.exit("head commit does not match")
     if pr["state"] != "OPEN":
         sys.exit("PR is already merged")
-    if os.environ.get("GH_MERGE_MODE") == "interrupted_controller":
+    mode = os.environ.get("GH_MERGE_MODE")
+    if mode in ("interrupted_controller", "sustained_output", "held_refusal"):
         import fcntl
         import subprocess
 
+        sent = path.with_suffix(".sent")
+        release = path.with_suffix(".release")
         with path.with_suffix(".owned").open("w") as owned:
             fcntl.flock(owned, fcntl.LOCK_EX)
-            subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(45)"],
-                pass_fds=(owned.fileno(),),
-            )
-            path.with_suffix(".sent").touch()
-            time.sleep(45)
-        sys.exit("fixture was not stopped")
+            if mode != "held_refusal":
+                subprocess.Popen(
+                    [sys.executable, "-c",
+                     "from pathlib import Path; import sys, time\n"
+                     "until = time.monotonic() + 30\n"
+                     "while time.monotonic() < until and not Path(sys.argv[1]).exists():\n"
+                     "    time.sleep(0.02)", str(release)],
+                    pass_fds=(owned.fileno(),),
+                )
+            helper = os.getppid()
+            ready = {
+                "gh": os.getpid(), "helper": helper, "helper_pgid": os.getpgid(helper),
+            }
+            deadline = time.monotonic() + 30
+            sent_tmp = sent.with_suffix(".tmp")
+            sent_tmp.write_text(json.dumps(ready), encoding="utf-8")
+            sent_tmp.replace(sent)
+            while time.monotonic() < deadline and not release.exists():
+                if mode == "sustained_output":
+                    os.write(1, b"merge progress\n")
+                    os.write(2, b"merge diagnostic\n")
+                    path.with_suffix(".output").touch()
+                time.sleep(0.02)
+            if mode == "held_refusal":
+                sys.exit("head commit does not match")
+            sys.exit("fixture was not stopped")
     pr["state"] = "MERGED"
     path.write_text(json.dumps(pr), encoding="utf-8")
     mode = os.environ.get("GH_MERGE_MODE")
@@ -674,8 +696,18 @@ def test_parallel_active_merge_sends_one_request(tmp_path: Path):
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
 
 
-@pytest.mark.parametrize("interrupt", [signal.SIGINT, signal.SIGTERM, signal.SIGKILL])
-def test_interrupted_local_controller_reconciles_without_resending(tmp_path: Path, interrupt: int):
+@pytest.mark.parametrize(
+    ("interrupt", "mode"),
+    [
+        (signal.SIGINT, "interrupted_controller"),
+        (signal.SIGTERM, "interrupted_controller"),
+        (signal.SIGKILL, "interrupted_controller"),
+        (signal.SIGINT, "sustained_output"),
+    ],
+)
+def test_interrupted_local_controller_reconciles_without_resending(
+    tmp_path: Path, interrupt: int, mode: str
+):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
@@ -689,25 +721,6 @@ def test_interrupted_local_controller_reconciles_without_resending(tmp_path: Pat
     expect = [*base, "--expect", done_sha]
     observe = [*base, "--observed"]
 
-    with harness.popen_af_env(
-        expect, env={**env, "GH_MERGE_MODE": "interrupted_controller"}, **options
-    ) as controller:
-        try:
-            harness.wait_until(lambda: (pr.with_suffix(".sent").exists(), "merge request not sent"))
-            receipt = repo.common / "agent-flow" / "runs" / run.run_id / "merge.request.json"
-            assert json.loads(receipt.read_text(encoding="utf-8")) == {
-                "run": run.run_id, "sha": done_sha, "url": PR_URL, "number": 42,
-            }
-            controller.send_signal(interrupt)
-            assert controller.wait(timeout=5) == -interrupt
-            retry = harness.run_af_env(expect, env=env, timeout=5, **options)
-            assert retry.returncode in (3, 4), retry.stdout + retry.stderr
-            assert _read_pr(pr)["calls"] == [_merge_call(done_sha)]
-            controller.communicate(timeout=8)
-        finally:
-            if controller.poll() is None:
-                controller.kill()
-
     def owned_children_stopped():
         with pr.with_suffix(".owned").open() as owned:
             try:
@@ -716,7 +729,36 @@ def test_interrupted_local_controller_reconciles_without_resending(tmp_path: Pat
                 return False, "merge helper still owns a live fixture process"
         return True, ""
 
-    harness.wait_until(owned_children_stopped, timeout_s=8)
+    with harness.popen_af_env(
+        expect, env={**env, "GH_MERGE_MODE": mode}, start_new_session=True, **options
+    ) as controller:
+        try:
+            harness.wait_until(lambda: (pr.with_suffix(".sent").exists(), "merge request not sent"))
+            owned = _read_pr(pr.with_suffix(".sent"))
+            if mode == "sustained_output":
+                harness.wait_until(lambda: (pr.with_suffix(".output").exists(), "no fixture output"))
+            receipt = repo.common / "agent-flow" / "runs" / run.run_id / "merge.request.json"
+            assert json.loads(receipt.read_text(encoding="utf-8")) == {
+                "run": run.run_id, "sha": done_sha, "url": PR_URL, "number": 42,
+            }
+            assert os.getpgid(controller.pid) == controller.pid != os.getpgrp()
+            if interrupt == signal.SIGINT:
+                os.killpg(controller.pid, interrupt)
+            else:
+                controller.send_signal(interrupt)
+            assert controller.wait(timeout=5) == -interrupt
+            retry = harness.run_af_env(expect, env=env, timeout=5, **options)
+            assert retry.returncode in (3, 4), retry.stdout + retry.stderr
+            assert _read_pr(pr)["calls"] == [_merge_call(done_sha)]
+            controller.communicate(timeout=8)
+            harness.wait_until(owned_children_stopped, timeout_s=8)
+            assert owned["helper_pgid"] == owned["helper"] != controller.pid
+        except BaseException:
+            pr.with_suffix(".release").touch()
+            raise
+        finally:
+            if controller.poll() is None:
+                controller.kill()
 
     pending = None
 
@@ -745,6 +787,69 @@ def test_interrupted_local_controller_reconciles_without_resending(tmp_path: Pat
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["already_merged"]
     assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call(), _view_call()]
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
+
+
+def test_exited_controller_does_not_leave_confirmed_refusal_pending(tmp_path: Path):
+    repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
+    _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
+    gh_dir = tmp_path / "gh-bin"
+    pr = _create_fake_gh(gh_dir, done_sha)
+    env = {
+        "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "AF_HUMAN_SURFACE": "1",
+    }
+    options = dict(cwd=repo.path, binary=af, state_root=state, home=home)
+    expect = ["merge", "--run", run.run_id, "--expect", done_sha]
+    receipt = repo.common / "agent-flow" / "runs" / run.run_id / "merge.request.json"
+
+    def process_state(pid: int) -> str:
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return ""
+
+    with harness.popen_af_env(
+        expect, env={**env, "GH_MERGE_MODE": "held_refusal"}, start_new_session=True, **options
+    ) as controller:
+        helper = None
+        try:
+            harness.wait_until(lambda: (pr.with_suffix(".sent").exists(), "merge request not sent"))
+            owned = _read_pr(pr.with_suffix(".sent"))
+            assert owned["helper_pgid"] == owned["helper"] != controller.pid
+            assert receipt.is_file()
+            helper = owned["helper"]
+            os.kill(helper, signal.SIGSTOP)
+            harness.wait_until(lambda: (process_state(helper) == "T", "helper not stopped"))
+            pr.with_suffix(".release").touch()
+            harness.wait_until(lambda: (process_state(owned["gh"]) == "Z", "gh did not exit"))
+            assert os.getpgid(controller.pid) == controller.pid != os.getpgrp()
+            os.killpg(controller.pid, signal.SIGINT)
+            assert controller.wait(timeout=5) == -signal.SIGINT
+        finally:
+            if controller.poll() is None:
+                controller.kill()
+            pr.with_suffix(".release").touch()
+            if helper is not None:
+                os.kill(helper, signal.SIGCONT)
+
+        controller.communicate(timeout=8)
+    harness.wait_until(lambda: (not receipt.exists(), "confirmed refusal still pending"))
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
+    assert _read_pr(pr)["state"] == "OPEN"
+    assert _read_pr(pr)["calls"] == [_merge_call(done_sha)]
+
+    retry = None
+
+    def retry_after_cleanup():
+        nonlocal retry
+        retry = harness.run_af_env(expect, env=env, timeout=5, **options)
+        return retry.returncode != 3, retry.stderr
+
+    harness.wait_until(retry_after_cleanup, timeout_s=8)
+    assert retry is not None
+    assert retry.returncode == 0, retry.stdout + retry.stderr
+    assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _merge_call(done_sha), _view_call()]
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
 
 
