@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness
 import review_helpers as rh
 import start_helpers as sh
+from fsync_fault import watch_fsync
 from test_budget_admission import real_run, reviewer_costs
 from test_start_request import _write_hook_git_wrapper
 
@@ -1547,58 +1549,84 @@ def test_hold_clear_after_tombstoned_root_disappears(tmp_path: Path) -> None:
         _cleanup_sroot(root)
 
 
-def _trace_af(ctx, binary: Path, trace: Path, path: Path, syscall: str, inject: str, args: list[str]):
-    strace = shutil.which("strace")
-    assert strace is not None
-    return subprocess.Popen(
-        [strace, "-f", "-b", "execve", "-y", "-o", str(trace), "-P", str(path),
-         "-e", f"trace={syscall}", "-e", f"inject={syscall}:{inject}", str(binary), *args],
-        cwd=ctx.path,
-        env=harness._build_env(_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,timer"}),
-                               state_root=ctx.state_root, home=ctx.home),
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-
-
-@pytest.mark.parametrize(("stage", "inject", "pending"), [
-    ("reconcile", "delay_enter=12s", "reconcile"),
-    ("publication", "delay_enter=12s", "control_durability"),
-    ("publication", "error=EIO", "control_durability"),
+@pytest.mark.parametrize(("stage", "error", "pending"), [
+    ("reconcile", None, "reconcile"),
+    ("publication", None, "control_durability"),
+    ("publication", errno.EIO, "control_durability"),
 ])
 def test_hold_fsync_interruption_hands_run_to_guard(
-    tmp_path: Path, stage: str, inject: str, pending: str,
+    tmp_path: Path, stage: str, error: int | None, pending: str,
 ) -> None:
     binary = harness.seam_af_bin()
     ctx, sroot, started, _ = _setup_scoped_run(tmp_path, binary=binary)
     rid = started.run_id
     assert rid
     runtime = ctx.common / "agent-flow"
-    target = runtime if stage == "publication" else runtime / "runs" / rid
-    log = tmp_path / "fsync.trace"
-    hold = None
+    run_dir = runtime / "runs" / rid
+    ledger = run_dir / "ledger.jsonl"
+    intent = run_dir / "abort.intent"
+    guard_lock = run_dir / "guard.lock"
+    guard_pid = run_dir / "guard.pid"
+    env = harness._build_env(
+        _merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,timer,sup_watch"}),
+        state_root=ctx.state_root, home=ctx.home,
+    )
     try:
-        assert not (runtime / "runs" / rid / "guard.lock").exists()
+        assert not guard_lock.exists() and not intent.exists()
+        before_ledger = ledger.read_bytes()
         before = time.monotonic()
-        hold = _trace_af(ctx, binary, log, target, "fsync", inject, ["hold", "--cancel"])
-        out, err = hold.communicate(timeout=13.0)
-        assert time.monotonic() - before < 11.0, (out, err)
-        assert hold.returncode == 4, (out, err)
-        body = json.loads(out)
-        assert body["accepted"] is True and body["hold"] == "cancel" and body["gen"] == 1
-        assert any(item["what"] == pending for item in body["pending"]), body
-        if inject == "error=EIO":
-            assert any(f"<{target}>" in line and "EIO" in line and "(INJECTED)" in line
-                       for line in log.read_text().splitlines()), log.read_text()
+        with watch_fsync([str(binary), "hold", "--cancel"], cwd=ctx.path, env=env) as (hold, syncs):
+            control_sync = syncs.wait_for(runtime)
+            records = [json.loads(line) for line in (runtime / "control.jsonl").read_text().splitlines()]
+            assert [(r["payload"]["gen"], r["payload"]["mode"]) for r in records
+                    if r["type"] == "hold.set"] == [(1, "cancel")]
+            assert not intent.exists()
+            interrupted = control_sync
+            if stage == "reconcile":
+                syncs.sync_directory(control_sync)
+                interrupted = syncs.wait_for(run_dir)
+                assert json.loads(intent.read_text())["cause"] == "hold"
 
-        def aborted() -> tuple[bool, str]:
-            records = harness.ledger_records(ctx.common, rid)
-            tail = records[-1]
-            return tail["type"] == "run.aborted" and tail["payload"].get("cause") == "hold", str(tail)
+            assert interrupted.tid != hold.pid and syncs.is_pending(interrupted)
+            assert ledger.read_bytes() == before_ledger
+            if error is not None:
+                syncs.reply(interrupted.id, error)
+            out, err = hold.communicate(timeout=max(0.0, before + 11.0 - time.monotonic()))
+            elapsed = time.monotonic() - before
+            assert elapsed < 11.0 and hold.returncode == 4, (elapsed, out, err)
+            assert not syncs.is_pending(interrupted)
+            body = json.loads(out)
+            assert body["accepted"] is True and body["hold"] == "cancel" and body["gen"] == 1
+            fault = next(item for item in body["pending"] if item["what"] == pending)
+            if error is None:
+                assert elapsed >= 9.5 and "deadline elapsed" in fault["why"], (elapsed, body)
+            else:
+                assert f"os error {error}" in fault["why"], body
 
-        harness.wait_until(aborted, timeout_s=20.0, interval_s=0.1)
-        assert (runtime / "runs" / rid / "guard.lock").is_file()
+            guard_registration = syncs.wait_for(run_dir)
+            guard = json.loads(guard_pid.read_text())
+            assert guard_registration.tid == guard["pid"] != hold.pid
+            with guard_lock.open("rb") as lock, pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert ledger.read_bytes() == before_ledger
+            syncs.reply(guard_registration.id)
+
+            guard_intent = syncs.wait_for(run_dir)
+            assert guard_intent.tid == guard["pid"]
+            assert json.loads(intent.read_text())["cause"] == "hold"
+            assert ledger.read_bytes() == before_ledger
+            syncs.sync_directory(guard_intent)
+
+            def aborted() -> tuple[bool, str]:
+                request = syncs.receive(0.05)
+                if request is not None:
+                    syncs.reply(request.id)
+                tail = harness.ledger_records(ctx.common, rid)[-1]
+                return (tail["type"] == "run.aborted" and tail["payload"].get("cause") == "hold"
+                        and not guard_pid.exists()), str(tail)
+
+            harness.wait_until(aborted, timeout_s=20.0, interval_s=0.02)
     finally:
-        _kill_proc(hold)
         _teardown_run(ctx, rid, binary=binary)
         _cleanup_sroot(sroot)
 
@@ -1634,12 +1662,30 @@ def test_durable_intent_ends_workers_before_aborted_marker_io(tmp_path: Path) ->
         ledger = run_dir / "ledger.jsonl"
         before = ledger.read_bytes()
         trace = tmp_path / "marker.trace"
-        tracer = _trace_af(ctx, af_bin, trace, run_dir / "aborted.json", "openat", "error=EIO",
-                           ["reconcile", "--run", rid])
+        strace = shutil.which("strace")
+        assert strace is not None
+        events_path = scope_events.resolve()
+        marker_call = f'<{run_dir.resolve()}>, "aborted.json"'
+        tracer = subprocess.Popen(
+            [strace, "-f", "-b", "execve", "-y", "-o", str(trace), "-P", "aborted.json",
+             "-P", str(events_path), "-e", "trace=openat,read", "-e", "inject=openat:error=EIO",
+             str(af_bin), "reconcile", "--run", rid],
+            cwd=ctx.path, env=harness._build_env(_merged_test_env(env), state_root=ctx.state_root, home=ctx.home),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         out, err = tracer.communicate(timeout=15.0)
-        assert tracer.returncode == 4 and "ledger_unreadable" in out, (out, err)
-        assert any('"aborted.json"' in line and "EIO" in line and "(INJECTED)" in line
-                   for line in trace.read_text().splitlines()), trace.read_text()
+        calls = trace.read_text()
+        lines = calls.splitlines()
+        marker_indices = [i for i, line in enumerate(lines) if "openat(" in line and marker_call in line]
+        assert marker_indices, calls
+        first_marker = marker_indices[0]
+        assert "EIO" in lines[first_marker] and "(INJECTED)" in lines[first_marker], calls
+        assert any("read(" in line and f'<{events_path}>, "populated 0\\n' in line
+                   for line in lines[:first_marker]), calls
+        assert tracer.returncode == 4, (out, err, calls)
+        body = json.loads(out)
+        assert any(item["what"] == "ledger_unreadable" and item["why"].startswith("stat_aborted:")
+                   for item in body["pending"]), body
         assert "populated 0" in scope_events.read_text().splitlines()
         assert ledger.read_bytes() == before
         recovered = run(["reconcile", "--run", rid])
