@@ -22,8 +22,6 @@ import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
 import { NativeFolderField } from "./native-folder-field";
 
-const PROJECT_PROJECTION_WAIT_MS = 15_000;
-
 /** Pick a local folder (server-side picker) or clone a GitHub repo. Shared by setup and the sidebar. */
 export function ProjectSourcePicker({
   onCreated,
@@ -67,14 +65,6 @@ export function ProjectSourcePicker({
     },
     onError: (e) => toast.error("Couldn't add the project", { description: e.message }),
   });
-  useEffect(() => {
-    if (!pendingProjectId) return;
-    const timer = setTimeout(() => {
-      setPendingProjectId(null);
-      toast.info("The project will appear after the list refreshes");
-    }, PROJECT_PROJECTION_WAIT_MS);
-    return () => clearTimeout(timer);
-  }, [pendingProjectId]);
   useEffect(() => {
     if (!projectedProjectId) return;
     setPendingProjectId(null);

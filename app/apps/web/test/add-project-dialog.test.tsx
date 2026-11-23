@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 describe("ProjectSourcePicker", () => {
-  it.each(["folder", "clone", "projection timeout", "registration failure"] as const)(
+  it.each(["folder", "clone", "late projection", "registration failure"] as const)(
     "reports AF registration independently of the project list (%s)",
     async (scenario) => {
       const mockClient = createMockClient();
@@ -73,8 +73,11 @@ describe("ProjectSourcePicker", () => {
           },
         })),
         getSnapshot: vi.fn(async (): Promise<Snapshot> => {
-          if (scenario === "projection timeout") throw new Error("snapshot unavailable");
-          if (Date.now() - registeredAt >= 6000) return projectedSnapshot;
+          const elapsed = Date.now() - registeredAt;
+          if (scenario === "late projection" && elapsed < 22_000) {
+            throw new Error("snapshot unavailable");
+          }
+          if (elapsed >= 6000) return projectedSnapshot;
           return { ...baseSnapshot, projects: [sqliteProject] };
         }),
         listDirectory: vi.fn(async () => ({
@@ -148,14 +151,16 @@ describe("ProjectSourcePicker", () => {
       expect(onCreated).not.toHaveBeenCalled();
       expect(toast.error).not.toHaveBeenCalled();
 
-      if (scenario === "projection timeout") {
+      if (scenario === "late projection") {
         await act(() => vi.advanceTimersByTimeAsync(15_000));
-        expect((submitBtn as HTMLButtonElement).disabled).toBe(false);
-        const snapshotCalls = vi.mocked(client.getSnapshot).mock.calls.length;
-        await act(() => vi.advanceTimersByTimeAsync(5000));
-        expect(client.getSnapshot).toHaveBeenCalledTimes(snapshotCalls);
-        await act(async () => queryClient.setQueryData(snapshotKey, projectedSnapshot));
+        expect((submitBtn as HTMLButtonElement).disabled).toBe(true);
         expect(onCreated).not.toHaveBeenCalled();
+        expect(screen.getByRole("status").textContent).toMatch(/waiting/i);
+        await act(() => vi.advanceTimersByTimeAsync(5000));
+        expect(onCreated).toHaveBeenCalledExactlyOnceWith(createdProj.id);
+        await act(async () => queryClient.setQueryData(snapshotKey, { ...projectedSnapshot }));
+        expect(onCreated).toHaveBeenCalledExactlyOnceWith(createdProj.id);
+        expect((submitBtn as HTMLButtonElement).disabled).toBe(false);
       } else {
         expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.projects).toEqual([sqliteProject]);
         await act(() => vi.advanceTimersByTimeAsync(1500));
