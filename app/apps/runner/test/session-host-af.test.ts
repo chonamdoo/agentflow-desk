@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { RunnerEvent, SessionOptions } from "@codeden/contracts";
 import { FakeProvider, ProviderRegistry, type ProviderSession } from "@codeden/providers";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { isAlive } from "../src/process/tree";
 import { SessionHost } from "../src/session-host";
 import { makeRepo, removeDir } from "./helpers";
@@ -182,6 +182,31 @@ describe("SessionHost afScope integration and leaf cleanup", () => {
     });
     expect(exits.some((e) => e.state === "crashed")).toBe(false);
     expect(host.isAfSession("s-af-crash")).toBe(true);
+  });
+
+  it("releases an af session when sending its first turn fails", async () => {
+    const provider = new FakeProvider();
+    const sessionId = "s-af-start-rejected";
+    const sessionOptions = options(sessionId, join(baseDir, "status-start-rejected.json"));
+    const worker = await provider.openSession(sessionOptions);
+    vi.spyOn(worker, "send").mockRejectedValue(new Error("turn start rejected"));
+    vi.spyOn(provider, "openSession").mockResolvedValue(worker);
+    const { host } = hostWith(provider);
+
+    try {
+      await expect(
+        host.start({
+          name: "session.start",
+          sessionId,
+          providerId: "fake",
+          options: sessionOptions,
+          input: { text: "Run af status", attachments: [] },
+        }),
+      ).rejects.toThrow("turn start rejected");
+      expect(host.list()).toEqual([]);
+    } finally {
+      await host.closeAll();
+    }
   });
 
   it("disable proof: a regular session crash is still reported as crashed", async () => {

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
+import { createAfRuntime } from "../af/runtime";
 import {
   type AfdeskFlagOverrides,
   type AfdeskFlags,
@@ -139,6 +140,7 @@ export interface ServicesOptions {
   autoRetry?: Pick<AutoRetryDeps, "delaysMs" | "usageMarginMs">;
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
+  enableAfRuntime?: boolean;
   log?: (message: string) => void;
 }
 
@@ -150,6 +152,7 @@ export interface AppServices {
   paths: HomePaths;
   flags: Readonly<AfdeskFlags>;
   afLegacyGuard?: AfLegacyRouteGuard;
+  afRuntime?: ReturnType<typeof createAfRuntime>;
   /** The home runner (global work). Session work goes through `runners.forSession`. */
   runner: RunnerPort;
   /** Which runner serves each session. */
@@ -462,6 +465,17 @@ export function createServices(opts: ServicesOptions): AppServices {
     paths: opts.paths,
     flags,
     afLegacyGuard: opts.afLegacyGuard,
+    afRuntime: opts.enableAfRuntime
+      ? createAfRuntime({
+          home: opts.paths.home,
+          userHome,
+          runner: opts.runner,
+          tokens: mcpTokens,
+          launcher,
+          repo: sessionRepo,
+          log: opts.log,
+        })
+      : undefined,
     runner: opts.runner,
     runners,
     sandboxes,
