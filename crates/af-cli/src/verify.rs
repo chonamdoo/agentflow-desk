@@ -5917,7 +5917,12 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
             flag
         };
         match (flag, value) {
-            ("-v" | "--version", None) if can_inspect_inline => return NodeInvocation::Version,
+            ("-v", None) | ("--version", _) if can_inspect_inline => {
+                return NodeInvocation::Version;
+            }
+            ("--run" | "--prof-process" | "--experimental-sea-config", _) => {
+                return NodeInvocation::Other;
+            }
             (
                 "--no-warnings"
                 | "--enable-source-maps"
@@ -5930,7 +5935,7 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
                 | "--throw-deprecation",
                 None,
             ) => {}
-            ("--disable-warning" | "--redirect-warnings", _) => {
+            ("-C", None) | ("--conditions" | "--disable-warning" | "--redirect-warnings", _) => {
                 if value
                     .or_else(|| args.next_if(|v| !v.starts_with('-')))
                     .is_none_or(str::is_empty)
@@ -5939,7 +5944,10 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
                 }
             }
             ("--input-type", _) => {
-                if !matches!(value.or_else(|| args.next()), Some("module" | "commonjs")) {
+                if !matches!(
+                    value.or_else(|| args.next()),
+                    Some("module" | "commonjs" | "module-typescript" | "commonjs-typescript")
+                ) {
                     can_inspect_inline = false;
                 }
             }
@@ -5961,6 +5969,21 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
                 };
                 preloads.add_node_module(module);
             }
+            (
+                "--build-snapshot"
+                | "--build-snapshot-config"
+                | "--check"
+                | "--completion-bash"
+                | "--help"
+                | "--test"
+                | "--v8-options"
+                | "--watch"
+                | "--watch-path",
+                _,
+            ) => {
+                can_inspect_inline = false;
+            }
+            (flag, Some(_)) if flag.starts_with("--") && flag.len() > 2 => {}
             _ => can_inspect_inline = false,
         }
     }
@@ -7087,7 +7110,22 @@ mod k30_r4_tests {
                 "-r",
                 "node:child_process",
             ],
+            vec![
+                "node",
+                "--conditions=development",
+                "-e",
+                "console.log('node:child_process')",
+                "argument",
+                "--title=k30",
+                "-r",
+                "node:child_process",
+            ],
             vec!["node", "-v"],
+            vec![
+                "node",
+                "--version=unused",
+                "--eval=require('node:child_process').execFileSync('ruff')",
+            ],
         ] {
             assert_eq!(check(&argv), LockNeeds::default(), "{argv:?}");
         }
@@ -7115,8 +7153,36 @@ mod k30_r4_tests {
             ],
             vec![
                 "node",
+                "--conditions=development",
+                "-r",
+                "node:path",
+                "-e",
+                "require('node:child_process').execFileSync('ruff')",
+            ],
+            vec![
+                "node",
+                "-e",
+                "require('node:child_process').execFileSync('ruff')",
+                "--conditions",
+                "development",
+                "--require=node:path",
+            ],
+            vec![
+                "node",
+                "--title=k30",
+                "--require=node:path",
+                "--eval=require('node:child_process').execFileSync('ruff')",
+            ],
+            vec![
+                "node",
                 "--input-type",
                 "commonjs",
+                "--require=node:path",
+                "--eval=require('node:child_process').execFileSync('ruff')",
+            ],
+            vec![
+                "node",
+                "--input-type=commonjs-typescript",
                 "--require=node:path",
                 "--eval=require('node:child_process').execFileSync('ruff')",
             ],
@@ -7148,6 +7214,23 @@ mod k30_r4_tests {
             vec!["node", "-r", "dotenv/config", "-e", "process.exit(0)"],
             vec!["node", "-e", "process.exit(0)", "-r", "dotenv/config"],
             vec!["node", "--eval=process.exit(0)", "-r", "dotenv/config"],
+            vec!["node", "--title=k30", "-e", "require('playwright')"],
+            vec![
+                "node",
+                "--run=lint",
+                "--eval=require('node:child_process').execFileSync('ruff')",
+            ],
+            vec![
+                "node",
+                "--run",
+                "lint",
+                "--eval=require('node:child_process').execFileSync('ruff')",
+            ],
+            vec![
+                "node",
+                "--experimental-sea-config=sea-config.json",
+                "--eval=require('node:child_process').execFileSync('ruff')",
+            ],
         ] {
             assert_eq!(
                 check(&argv),

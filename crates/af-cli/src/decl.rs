@@ -420,15 +420,7 @@ fn check(kind: &str, path: &str) -> Outcome {
     };
     if matches!(kind, "profile" | "profile-local") {
         require_afdesk4_if_mode(&value)?;
-        redact_observe_ids(&mut value);
-        for variant in value
-            .get_mut("gate_variants")
-            .and_then(J::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            redact_observe_ids(variant);
-        }
+        redact_profile_observe_ids(&mut value);
     }
     if matches!(kind, "skills-staging" | "stacks-staging") {
         out["value"] = json!({"schema": 1, "entries": value});
@@ -443,6 +435,18 @@ fn check(kind: &str, path: &str) -> Outcome {
         out["warnings"] = json!(warnings);
     }
     Ok((line(&out), 0))
+}
+
+fn redact_profile_observe_ids(profile: &mut J) {
+    redact_observe_ids(profile);
+    for variant in profile
+        .get_mut("gate_variants")
+        .and_then(J::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        redact_observe_ids(variant);
+    }
 }
 
 fn redact_observe_ids(profile: &mut J) {
@@ -557,8 +561,9 @@ pub(crate) fn resolve_copy(id: &str, copy: &J) -> Result<Resolved, DeclError> {
 
 fn profile_view(id: &str, stack: Option<&str>) -> Outcome {
     let root = checkout_root(&cwd()?)?;
-    let r = resolve_profile(&root, id, stack).map_err(refused)?;
+    let mut r = resolve_profile(&root, id, stack).map_err(refused)?;
     require_afdesk4_if_used(r.uses_gate_mode)?;
+    redact_profile_observe_ids(&mut r.profile);
     let out = json!({
         "id": r.id,
         "source": r.source,

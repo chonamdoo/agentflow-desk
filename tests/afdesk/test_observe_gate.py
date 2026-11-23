@@ -1247,6 +1247,9 @@ def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path, entrypoint: 
     ["-r", "node:path", "-pe"],
     ["--trace-deprecation", "-r", "node:path", "-e"],
     ["--pending_deprecation", "-e", "{source}", "--trace-deprecation", "-r", "node:path"],
+    ["--conditions=development", "-r", "node:path", "-e"],
+    ["-e", "{source}", "--conditions", "development", "-r", "node:path"],
+    ["--title=k30-observe", "--require=node:path", "--eval="],
 ])
 def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str]):
     af = harness.default_af_bin()
@@ -1457,6 +1460,41 @@ def test_summary_lists_observed(tmp_path: Path):
         record["type"] == "evidence.verify" and record["payload"].get("observed") == expected
         for record in records
     )
+
+
+def test_decl_profile_redacts_observe_ids_in_normalized_gates(tmp_path: Path):
+    af = harness.default_af_bin()
+    label = "token=k30-synthetic-observe"
+    marker = "<redacted:secret_shaped>"
+    profile_path = f".agent-flow/profiles/{PROFILE_ID}.yaml"
+    source = _profile_yaml([
+        {"id": "unit", "command": ["python3", "-c", "pass"]},
+        {"id": label, "command": ["node", "--version"], "mode": "observe"},
+    ]) + (
+        "gate_variants:\n"
+        "  - tool: node\n"
+        "    gates:\n"
+        f"      - {{id: {label}, command: [node, --version], mode: observe}}\n"
+    )
+    ctx = harness.new_repo(tmp_path / "repo", binary=af, files={profile_path: source})
+    checked = harness.run_af_env(
+        ["decl", "check", "profile", profile_path], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    view = harness.run_af_env(
+        ["decl", "profile", PROFILE_ID], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert view.returncode == 0, view.stdout + view.stderr
+    assert label not in view.stdout + view.stderr
+    declared = json.loads(checked.stdout)
+    resolved = json.loads(view.stdout)
+    assert resolved["digest"] == declared["digest"]
+    profile = resolved["profile"]
+    assert profile == declared["value"]
+    assert [gate["id"] for gate in profile["gates"]] == ["unit", marker]
+    assert profile["gate_variants"][0]["gates"][0]["id"] == marker
 
 
 def test_secret_shaped_observe_id_is_redacted_without_blocking_green(tmp_path: Path):
