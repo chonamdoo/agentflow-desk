@@ -139,6 +139,7 @@ export default {
     ],
     category: "public.app-category.developer-tools",
     hardenedRuntime: true,
+    gatekeeperAssess: false,
     entitlements: "build/entitlements.mac.plist",
     entitlementsInherit: "build/entitlements.mac.plist",
     // A Developer ID from CSC_LINK/CSC_NAME when configured, otherwise an ad-hoc signature.

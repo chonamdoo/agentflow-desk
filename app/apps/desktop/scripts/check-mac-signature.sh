@@ -100,10 +100,50 @@ check_signature() {
         fi
         ;;
     esac
-  done < <(find "$app" -type f \( -perm -u+x -o -name '*.node' -o -name '*.dylib' -o -name '*.so' -o -name spawn-helper \) -print0)
+  done < <(
+    perl -MFile::Find -e '
+      find({ wanted => sub {
+        return unless -f $_ && ! -l $_;
+        open my $fh, "<:raw", $_ or return;
+        my $buf = "";
+        read($fh, $buf, 4);
+        close $fh;
+        return unless length($buf) == 4;
+        my $m = unpack("N", $buf);
+        if ($m == 0xfeedface || $m == 0xcefaedfe || $m == 0xfeedfacf || $m == 0xcffaedfe || $m == 0xcafebabe || $m == 0xbebafeca) {
+          print $File::Find::name, "\0";
+        }
+      }, no_chdir => 1 }, $ARGV[0]);
+    ' "$app"
+  )
   echo "$label: $count Mach-O files, $bad without a valid signature"
   [ "$count" -gt 0 ] || fail "$label: found no Mach-O files"
   [ "$bad" -eq 0 ] || fail "$label: $bad Mach-O files have no valid signature"
+
+  if [ -e "$app/Contents/Resources/bin/af" ] || [ -L "$app/Contents/Resources/bin/af" ]; then
+    local bundled_af="$app/Contents/Resources/bin/af"
+    local af_info
+    if [ -L "$bundled_af" ] || [ ! -f "$bundled_af" ]; then
+      fail "$label: bundled af must be a regular executable file"
+    elif ! codesign --verify --strict "$bundled_af" 2> /dev/null; then
+      fail "$label: bundled af signature is invalid"
+    else
+      af_info="$(codesign -dv --verbose=4 "$bundled_af" 2>&1 || true)"
+      echo "$af_info" | grep -qE 'flags=0x[0-9a-f]+\([^)]*runtime' ||
+        fail "$label: bundled af does not have hardened runtime enabled"
+      local copy_dir="$work/af-copy-$(date +%s)-$$"
+      mkdir -p "$copy_dir"
+      cp -p "$bundled_af" "$copy_dir/af"
+      codesign --verify --strict "$copy_dir/af" 2> /dev/null ||
+        fail "$label: copying bundled af did not preserve its code signature"
+      rm -rf "$copy_dir"
+    fi
+    if [ -e "$app/Contents/Resources/bin/afx" ] || [ -L "$app/Contents/Resources/bin/afx" ]; then
+      if [ ! -L "$app/Contents/Resources/bin/afx" ] || [ "$(readlink "$app/Contents/Resources/bin/afx")" != "af" ]; then
+        fail "$label: bundled afx must be a symlink to af"
+      fi
+    fi
+  fi
 
   # node-pty starts every terminal through spawn-helper; without its executable bit they fail.
   local helpers=0
@@ -114,10 +154,34 @@ check_signature() {
   [ "$helpers" -gt 0 ] || fail "$label: node-pty's spawn-helper is missing"
 }
 
+find_app_in_dir() {
+  local dir="$1"
+  local preferred="$dir/${AFDESK_APP_NAME:-AgentFlow Desk}.app"
+  if [ -d "$preferred" ]; then
+    printf '%s\n' "$preferred"
+    return 0
+  fi
+  local candidate
+  for candidate in "$dir"/*.app; do
+    if [ -d "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # --- 2. Launch ------------------------------------------------------------------------------
 check_launch() {
   local app="$1" label="$2"
-  local bin="$app/Contents/MacOS/CodeDen"
+  local exec_name=""
+  if [ -x /usr/libexec/PlistBuddy ] && [ -f "$app/Contents/Info.plist" ]; then
+    exec_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist" 2> /dev/null || true)"
+  fi
+  if [ -z "$exec_name" ]; then
+    exec_name="${AFDESK_APP_NAME:-AgentFlow Desk}"
+  fi
+  local bin="$app/Contents/MacOS/$exec_name"
   local modules="$app/Contents/Resources/app/node_modules"
   local archs
   archs="$(lipo -archs "$bin")"
@@ -242,6 +306,18 @@ check_gatekeeper() {
     fail "$label: the signature does not verify once the app is quarantined"
 }
 
+if [ -d "$release" ] && [ "${release%.app}" != "$release" ]; then
+  label="$(basename "$release")"
+  echo "=== $label"
+  check_signature "$release" "$label"
+  if [ "$failures" -gt 0 ]; then
+    echo "::error::$failures macOS signing check(s) failed"
+    exit 1
+  fi
+  echo "All macOS signing checks passed (1 app)."
+  exit 0
+fi
+
 dmg_count=0
 zip_count=0
 for dmg in "$release"/*.dmg; do
@@ -254,11 +330,18 @@ for dmg in "$release"/*.dmg; do
   with_timeout 300 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$dmg" > /dev/null
   dest="$work/dmg-$label"
   mkdir -p "$dest"
-  ditto "$mnt/CodeDen.app" "$dest/CodeDen.app"
+  src_app="$(find_app_in_dir "$mnt" || true)"
+  if [ -z "$src_app" ]; then
+    hdiutil detach -quiet "$mnt"
+    fail "$label: no .app bundle found inside dmg"
+    continue
+  fi
+  app_base="$(basename "$src_app")"
+  ditto "$src_app" "$dest/$app_base"
   hdiutil detach -quiet "$mnt"
-  check_signature "$dest/CodeDen.app" "$label"
-  check_launch "$dest/CodeDen.app" "$label"
-  check_gatekeeper "$dest/CodeDen.app" "$label"
+  check_signature "$dest/$app_base" "$label"
+  check_launch "$dest/$app_base" "$label"
+  check_gatekeeper "$dest/$app_base" "$label"
 done
 
 for zip in "$release"/*.zip; do
@@ -269,8 +352,13 @@ for zip in "$release"/*.zip; do
   dest="$work/zip-$label"
   mkdir -p "$dest"
   ditto -x -k "$zip" "$dest"
-  check_signature "$dest/CodeDen.app" "$label"
-  check_gatekeeper "$dest/CodeDen.app" "$label"
+  extracted_app="$(find_app_in_dir "$dest" || true)"
+  if [ -z "$extracted_app" ]; then
+    fail "$label: no .app bundle found inside zip"
+    continue
+  fi
+  check_signature "$extracted_app" "$label"
+  check_gatekeeper "$extracted_app" "$label"
 done
 
 if [ "$dmg_count" -eq 0 ] || [ "$zip_count" -eq 0 ]; then
