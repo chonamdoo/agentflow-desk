@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { createAfInvoker } from "../../../src/af/invoke";
+import { type AfInvoker, createAfInvoker } from "../../../src/af/invoke";
 import {
   isLoginShellPathApplied,
   markLoginShellPathApplied,
@@ -24,8 +24,8 @@ import {
   waitForAfProjectionReady,
 } from "../../support/harness";
 
-export const CONFORMANCE_AF_BIN =
-  process.env.AF_SEAM_BIN || resolve(import.meta.dirname, "conformance-af.mjs");
+const BUNDLED_CONFORMANCE_AF_BIN = resolve(import.meta.dirname, "conformance-af.mjs");
+export const CONFORMANCE_AF_BIN = process.env.AF_SEAM_BIN || BUNDLED_CONFORMANCE_AF_BIN;
 
 export interface DeterministicWorkspace {
   root: string;
@@ -37,6 +37,9 @@ export interface DeterministicWorkspace {
   afSha: string;
   hostId: string;
   pinnedPathEnv: string;
+  clockFile: string;
+  seedFile: string;
+  detEnv: Record<string, string>;
 }
 
 export function sha256File(filePath: string): string {
@@ -72,12 +75,18 @@ export function resetDeterministicWorkspace(
   mkdirSync(state, { recursive: true });
   mkdirSync(home, { recursive: true });
 
-  chmodSync(CONFORMANCE_AF_BIN, 0o755);
+  if (!process.env.AF_SEAM_BIN) {
+    chmodSync(BUNDLED_CONFORMANCE_AF_BIN, 0o755);
+  }
   const afPath = realpathSync(CONFORMANCE_AF_BIN);
   const afSha = sha256File(afPath);
   const hostId = opts.hostId ?? "det-host-1";
   const pinnedPathEnv = opts.pinnedPathEnv ?? process.env.PATH ?? "/usr/bin:/bin";
+  const clockFile = join(root, "det-clock.txt");
+  const seedFile = join(root, "det-id-seed.txt");
 
+  writeFileSync(clockFile, "1700000000\n");
+  writeFileSync(seedFile, "afdesk-c9-seed-0001\n");
   writeFileSync(join(state, "host-id"), `${hostId}\n`);
   writeFileSync(
     join(state, "tools.lock.json"),
@@ -92,7 +101,26 @@ export function resetDeterministicWorkspace(
     ),
   );
 
-  return { root, repo, repo2, state, home, afPath, afSha, hostId, pinnedPathEnv };
+  const detEnv: Record<string, string> = {
+    AF_TEST_CLOCK: clockFile,
+    AF_TEST_ID_SEED: seedFile,
+    AF_TEST_IDENTITY: "path",
+  };
+
+  return {
+    root,
+    repo,
+    repo2,
+    state,
+    home,
+    afPath,
+    afSha,
+    hostId,
+    pinnedPathEnv,
+    clockFile,
+    seedFile,
+    detEnv,
+  };
 }
 
 export function runCliAf(
@@ -105,6 +133,7 @@ export function runCliAf(
     encoding: "utf8",
     env: {
       ...process.env,
+      ...ws.detEnv,
       AGENT_FLOW_STATE_ROOT: ws.state,
       HOME: ws.home,
       ...opts.env,
@@ -117,19 +146,45 @@ export function runCliAf(
   };
 }
 
+export function parseStartRunId(stdout: string): string {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(lines[i] ?? "") as { run?: unknown };
+      if (typeof parsed.run === "string" && parsed.run.length > 0) {
+        return parsed.run;
+      }
+    } catch {}
+  }
+  throw new Error(`Unable to parse run id from af start output: ${stdout}`);
+}
+
 export interface DesktopPathBHandle {
   server: RunningServer;
+  invoker: AfInvoker;
   api: (method: string, path: string, body?: unknown) => Promise<{ status: number; body: unknown }>;
   close: () => Promise<void>;
 }
 
 export async function startDesktopPathB(
   ws: DeterministicWorkspace,
-  opts: { envOverride?: Record<string, string>; dataDir?: string } = {},
+  opts: {
+    envOverride?: Record<string, string>;
+    dataDir?: string;
+    invokerEnv?: NodeJS.ProcessEnv;
+    bootstrapAfPath?: string;
+    omitProcessStateRoot?: boolean;
+  } = {},
 ): Promise<DesktopPathBHandle> {
   const prevLoginShellApplied = isLoginShellPathApplied();
   const prevAfdeskTest = process.env.AFDESK_TEST;
   const prevStateRoot = process.env.AGENT_FLOW_STATE_ROOT;
+  const prevClock = process.env.AF_TEST_CLOCK;
+  const prevSeed = process.env.AF_TEST_ID_SEED;
+  const prevIdentity = process.env.AF_TEST_IDENTITY;
   const prevOverrides = new Map<string, string | undefined>();
   if (opts.envOverride) {
     for (const key of Object.keys(opts.envOverride)) {
@@ -143,6 +198,12 @@ export async function startDesktopPathB(
     else process.env.AFDESK_TEST = prevAfdeskTest;
     if (prevStateRoot === undefined) delete process.env.AGENT_FLOW_STATE_ROOT;
     else process.env.AGENT_FLOW_STATE_ROOT = prevStateRoot;
+    if (prevClock === undefined) delete process.env.AF_TEST_CLOCK;
+    else process.env.AF_TEST_CLOCK = prevClock;
+    if (prevSeed === undefined) delete process.env.AF_TEST_ID_SEED;
+    else process.env.AF_TEST_ID_SEED = prevSeed;
+    if (prevIdentity === undefined) delete process.env.AF_TEST_IDENTITY;
+    else process.env.AF_TEST_IDENTITY = prevIdentity;
     for (const [key, prev] of prevOverrides.entries()) {
       if (prev === undefined) delete process.env[key];
       else process.env[key] = prev;
@@ -151,7 +212,14 @@ export async function startDesktopPathB(
 
   markLoginShellPathApplied();
   process.env.AFDESK_TEST = "1";
-  process.env.AGENT_FLOW_STATE_ROOT = ws.state;
+  if (opts.omitProcessStateRoot) {
+    delete process.env.AGENT_FLOW_STATE_ROOT;
+  } else {
+    process.env.AGENT_FLOW_STATE_ROOT = ws.state;
+  }
+  process.env.AF_TEST_CLOCK = ws.detEnv.AF_TEST_CLOCK;
+  process.env.AF_TEST_ID_SEED = ws.detEnv.AF_TEST_ID_SEED;
+  process.env.AF_TEST_IDENTITY = ws.detEnv.AF_TEST_IDENTITY;
   if (opts.envOverride) {
     for (const [k, v] of Object.entries(opts.envOverride)) {
       process.env[k] = v;
@@ -159,13 +227,16 @@ export async function startDesktopPathB(
   }
 
   let server: RunningServer;
+  let invoker: AfInvoker;
   try {
     const dataDir = opts.dataDir ?? join(ws.home, "data");
     mkdirSync(dataDir, { recursive: true });
 
-    const invoker = createAfInvoker({
+    invoker = createAfInvoker({
       home: dataDir,
       userHome: ws.home,
+      ...(opts.invokerEnv ? { env: opts.invokerEnv } : {}),
+      ...(opts.bootstrapAfPath ? { bootstrapAfPath: opts.bootstrapAfPath } : {}),
     });
 
     server = await startServer({
@@ -203,6 +274,7 @@ export async function startDesktopPathB(
 
   return {
     server,
+    invoker,
     api,
     close: async () => {
       try {
@@ -221,7 +293,7 @@ export function snapshotLedgers(ws: DeterministicWorkspace): Map<string, Buffer>
     out.set("state/control.jsonl", readFileSync(globalControl));
   }
   const collectRepo = (label: string, repoDir: string) => {
-    const afDir = join(repoDir, ".agent-flow");
+    const afDir = join(repoDir, ".git", "agent-flow");
     const repoControl = join(afDir, "control.jsonl");
     if (existsSync(repoControl)) {
       out.set(`${label}/control.jsonl`, readFileSync(repoControl));
@@ -229,9 +301,9 @@ export function snapshotLedgers(ws: DeterministicWorkspace): Map<string, Buffer>
     const runsDir = join(afDir, "runs");
     if (existsSync(runsDir)) {
       for (const runId of readdirSync(runsDir).sort()) {
-        const ledger = join(runsDir, runId, "run.jsonl");
+        const ledger = join(runsDir, runId, "ledger.jsonl");
         if (existsSync(ledger)) {
-          out.set(`${label}/runs/${runId}/run.jsonl`, readFileSync(ledger));
+          out.set(`${label}/runs/${runId}/ledger.jsonl`, readFileSync(ledger));
         }
       }
     }

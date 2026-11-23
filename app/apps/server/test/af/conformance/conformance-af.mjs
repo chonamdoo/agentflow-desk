@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -23,13 +24,61 @@ function fail(msg, code = 2) {
 
 function getStateRoot() {
   if (process.env.AGENT_FLOW_STATE_ROOT) {
-    return { state_root: resolve(process.env.AGENT_FLOW_STATE_ROOT), source: "env" };
+    return { resolved: resolve(process.env.AGENT_FLOW_STATE_ROOT), source: "env" };
   }
   if (process.env.XDG_STATE_HOME) {
-    return { state_root: join(resolve(process.env.XDG_STATE_HOME), "agent-flow"), source: "xdg" };
+    return { resolved: join(resolve(process.env.XDG_STATE_HOME), "agent-flow"), source: "xdg" };
   }
   const home = process.env.HOME || "/tmp";
-  return { state_root: join(resolve(home), ".local", "state", "agent-flow"), source: "home" };
+  return { resolved: join(resolve(home), ".local", "state", "agent-flow"), source: "home" };
+}
+
+function nextRecordTs() {
+  const clockPath = process.env.AF_TEST_CLOCK;
+  if (clockPath && existsSync(clockPath)) {
+    const raw = readFileSync(clockPath, "utf8").trim();
+    const secs = Number.parseInt(raw, 10);
+    if (Number.isFinite(secs)) {
+      writeFileSync(clockPath, `${secs + 1}\n`);
+      return new Date(secs * 1000).toISOString().replace(".000Z", "Z");
+    }
+  }
+  return "2023-11-14T22:13:20Z";
+}
+
+function nextRunId(existingCount) {
+  const seedPath = process.env.AF_TEST_ID_SEED;
+  if (seedPath && existsSync(seedPath)) {
+    const seed = readFileSync(seedPath, "utf8").trim();
+    const digest = createHash("sha256")
+      .update(`${seed}:run:${existingCount + 1}`)
+      .digest("hex")
+      .slice(0, 10);
+    return `run-${digest}`;
+  }
+  return `run-${String(existingCount + 1).padStart(4, "0")}`;
+}
+
+function gitCommonDir(repoPath) {
+  const dotGit = join(repoPath, ".git");
+  if (!existsSync(dotGit)) {
+    return dotGit;
+  }
+  const st = statSync(dotGit);
+  if (st.isDirectory()) {
+    return dotGit;
+  }
+  const raw = readFileSync(dotGit, "utf8").trim();
+  const match = /^gitdir:\s*(.+)$/.exec(raw);
+  if (match) {
+    const gitDir = resolve(repoPath, match[1].trim());
+    const commondirFile = join(gitDir, "commondir");
+    if (existsSync(commondirFile)) {
+      return resolve(gitDir, readFileSync(commondirFile, "utf8").trim());
+    }
+    return gitDir;
+  }
+  return dotGit;
 }
 
 function readJsonl(file) {
@@ -49,7 +98,7 @@ function appendJsonl(file, record) {
           .update(JSON.stringify(existing[existing.length - 1]))
           .digest("hex")
       : "0".repeat(64);
-  const full = { seq, prev: prevHash, ...record };
+  const full = { seq, ts: nextRecordTs(), prev: prevHash, ...record };
   appendFileSync(file, `${JSON.stringify(full)}\n`);
   return full;
 }
@@ -72,7 +121,7 @@ function globalControlPath(stateRoot) {
 }
 
 function repoAfDir(repoPath) {
-  return join(repoPath, ".agent-flow");
+  return join(gitCommonDir(repoPath), "agent-flow");
 }
 
 function repoControlPath(repoPath) {
@@ -80,11 +129,11 @@ function repoControlPath(repoPath) {
 }
 
 function runLedgerPath(repoPath, runId) {
-  return join(repoAfDir(repoPath), "runs", runId, "run.jsonl");
+  return join(repoAfDir(repoPath), "runs", runId, "ledger.jsonl");
 }
 
 function kitJsonPath(repoPath) {
-  return join(repoAfDir(repoPath), "kit.json");
+  return join(repoAfDir(repoPath), "kit", "kit.json");
 }
 
 function projectJsonPath(repoPath) {
@@ -119,7 +168,7 @@ function readKit(repoPath) {
 }
 
 function writeKit(repoPath, version = selfVersion, digest = selfSha) {
-  mkdirSync(repoAfDir(repoPath), { recursive: true });
+  mkdirSync(dirname(kitJsonPath(repoPath)), { recursive: true });
   const kit = {
     version,
     digest,
@@ -427,21 +476,17 @@ function resolveTargetRepo(flags, stateRoot) {
 
 const raw = process.argv.slice(2);
 const verb = raw[0];
-const { state_root: stateRoot, source: stateSource } = getStateRoot();
-mkdirSync(stateRoot, { recursive: true });
+const { resolved: stateRoot, source: stateSource } = getStateRoot();
 
 if (verb === "state-root") {
-  if (raw.includes("--json")) {
-    process.stdout.write(`${JSON.stringify({ state_root: stateRoot, source: stateSource })}\n`);
-  } else {
-    process.stdout.write(`${stateRoot}\n`);
-  }
+  process.stdout.write(`${JSON.stringify({ resolved: stateRoot, source: stateSource })}\n`);
   process.exit(0);
 }
 
 if (verb === "host" && raw[1] === "id") {
   const hostFile = join(stateRoot, "host-id");
   if (!existsSync(hostFile)) {
+    mkdirSync(stateRoot, { recursive: true });
     writeFileSync(hostFile, "det-host-1\n");
   }
   process.stdout.write(`${readFileSync(hostFile, "utf8").trim()}\n`);
@@ -467,6 +512,7 @@ if (verb === "project") {
   const sub = raw[1];
   const { positional } = parseArgs(raw.slice(2));
   if (sub === "add") {
+    mkdirSync(stateRoot, { recursive: true });
     const targetPath = realpathSync(resolve(positional[0] || process.cwd()));
     const id = projectIdForPath(targetPath);
     const alreadyRegistered = listRegisteredProjects(stateRoot).some((p) => p.id === id);
@@ -558,8 +604,11 @@ if (verb === "doctor") {
   process.stdout.write(
     `${JSON.stringify({
       self: { exe: selfExe, sha256: selfSha, version: selfVersion },
-      scope: { grade: "A", root: "/sys/fs/cgroup/afdesk", containment: "strict" },
       state_root: stateRoot,
+      doctor: {
+        scope: { grade: "A", containment: "landlock", root: "/sys/fs/cgroup/afdesk" },
+        recovery: { timer: true },
+      },
       projects,
     })}\n`,
   );
@@ -567,6 +616,7 @@ if (verb === "doctor") {
 }
 
 if (verb === "start") {
+  mkdirSync(stateRoot, { recursive: true });
   const { flags, positional } = parseArgs(raw.slice(1));
   const repo = resolveTargetRepo(flags, stateRoot);
   const id = projectIdForPath(repo);
@@ -583,8 +633,7 @@ if (verb === "start") {
 
   const runsDir = join(repoAfDir(repo), "runs");
   const existingRuns = existsSync(runsDir) ? readdirSync(runsDir).sort() : [];
-  const nextNum = existingRuns.length + 1;
-  const runId = `run-${String(nextNum).padStart(4, "0")}`;
+  const runId = nextRunId(existingRuns.length);
   const worktree = join(repoAfDir(repo), "worktrees", runId);
   mkdirSync(worktree, { recursive: true });
 

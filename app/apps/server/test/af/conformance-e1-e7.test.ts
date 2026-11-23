@@ -1,12 +1,27 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { afActionKey } from "@codeden/contracts";
-import { wrapCommand } from "@codeden/providers";
+import { DatabaseSync } from "node:sqlite";
+import { afActionKey, type RunnerCommandName, type RunnerCommandOf } from "@codeden/contracts";
+import { readScopeStatus, wrapCommand } from "@codeden/providers";
 import { afterEach, describe, expect, it } from "vitest";
+import { AfAttachLoop } from "../../src/af/attach-loop";
+import { McpTokenStore } from "../../src/mcp/tokens";
+import type { RunnerPort } from "../../src/services/runner-port";
+import { SessionLauncher } from "../../src/services/sessions/launcher";
 import {
   type DesktopPathBHandle,
+  parseStartRunId,
   readAfCallsLog,
   relativeLedgerDiff,
   resetDeterministicWorkspace,
@@ -17,6 +32,41 @@ import {
 
 const baseDetRoot = join(tmpdir(), `afdesk-c9-e1-e7-${process.pid}`);
 const repoRoot = resolve(import.meta.dirname, "../../../../..");
+const FORBIDDEN_SCHEMA_TOKENS = [
+  "abort",
+  "cancel",
+  "pause",
+  "hold",
+  "card_state",
+  "approval_answer",
+  "desired",
+];
+
+function setTreeMode(target: string, dirMode: number, fileMode: number): void {
+  if (!existsSync(target)) return;
+  const st = statSync(target);
+  if (st.isDirectory()) {
+    for (const entry of readdirSync(target)) {
+      setTreeMode(join(target, entry), dirMode, fileMode);
+    }
+    chmodSync(target, dirMode);
+  } else {
+    chmodSync(target, fileMode);
+  }
+}
+
+function restoreTreeWritable(target: string): void {
+  if (!existsSync(target)) return;
+  const st = statSync(target);
+  if (st.isDirectory()) {
+    chmodSync(target, 0o755);
+    for (const entry of readdirSync(target)) {
+      restoreTreeWritable(join(target, entry));
+    }
+  } else {
+    chmodSync(target, 0o644);
+  }
+}
 
 describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
   const handles: DesktopPathBHandle[] = [];
@@ -25,6 +75,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     while (handles.length > 0) {
       await handles.pop()?.close();
     }
+    restoreTreeWritable(baseDetRoot);
     rmSync(baseDetRoot, { recursive: true, force: true });
   });
 
@@ -49,23 +100,25 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
 
       callA(["project", "add", ws.repo], ws.home);
 
-      callA([
-        "start",
-        "--request-id",
-        reqIds.s0,
-        "--origin",
-        "card:c-s0",
-        "--host",
-        ws.hostId,
-        "--title",
-        "Scenario S0",
-        "--provider",
-        "claude",
-        "--composition",
-        "core-stage1",
-        "Implement S0",
-      ]);
-      runCliAf(ws, ["continue", "--run", "run-0001"]);
+      const s0Run = parseStartRunId(
+        callA([
+          "start",
+          "--request-id",
+          reqIds.s0,
+          "--origin",
+          "card:c-s0",
+          "--host",
+          ws.hostId,
+          "--title",
+          "Scenario S0",
+          "--provider",
+          "claude",
+          "--composition",
+          "core-stage1",
+          "Implement S0",
+        ]).stdout,
+      );
+      expect(runCliAf(ws, ["continue", "--run", s0Run]).code).toBe(0);
 
       callA([
         "start",
@@ -85,89 +138,97 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
       ]);
       callA(["abort", "--origin", "card:c-s1"]);
 
-      callA([
-        "start",
-        "--request-id",
-        reqIds.s2,
-        "--origin",
-        "card:c-s2",
-        "--host",
-        ws.hostId,
-        "--title",
-        "Scenario S2",
-        "--provider",
-        "claude",
-        "--composition",
-        "needs-approval",
-        "Implement S2",
-      ]);
+      const s2Run = parseStartRunId(
+        callA([
+          "start",
+          "--request-id",
+          reqIds.s2,
+          "--origin",
+          "card:c-s2",
+          "--host",
+          ws.hostId,
+          "--title",
+          "Scenario S2",
+          "--provider",
+          "claude",
+          "--composition",
+          "needs-approval",
+          "Implement S2",
+        ]).stdout,
+      );
       const boardS2 = JSON.parse(runCliAf(ws, ["status", "--board"]).stdout) as {
         runs: Array<{ run: string; actions?: Array<{ op: string; argv?: string[] }> }>;
       };
       const approveArgv = boardS2.runs
-        .find((r) => r.run === "run-0003")
+        .find((r) => r.run === s2Run)
         ?.actions?.find((a) => a.op === "approve")?.argv;
       expect(approveArgv).toBeTruthy();
       callA(approveArgv ?? []);
-      runCliAf(ws, ["continue", "--run", "run-0003"]);
+      expect(runCliAf(ws, ["continue", "--run", s2Run]).code).toBe(0);
 
-      callA([
-        "start",
-        "--request-id",
-        reqIds.s3,
-        "--origin",
-        "card:c-s3",
-        "--host",
-        ws.hostId,
-        "--title",
-        "Scenario S3",
-        "--provider",
-        "claude",
-        "--composition",
-        "core-stage1",
-        "Implement S3",
-      ]);
-      callA(["abort", "--run", "run-0004"]);
+      const s3Run = parseStartRunId(
+        callA([
+          "start",
+          "--request-id",
+          reqIds.s3,
+          "--origin",
+          "card:c-s3",
+          "--host",
+          ws.hostId,
+          "--title",
+          "Scenario S3",
+          "--provider",
+          "claude",
+          "--composition",
+          "core-stage1",
+          "Implement S3",
+        ]).stdout,
+      );
+      callA(["abort", "--run", s3Run]);
 
-      callA([
-        "start",
-        "--request-id",
-        reqIds.s4,
-        "--origin",
-        "card:c-s4",
-        "--host",
-        ws.hostId,
-        "--title",
-        "Scenario S4",
-        "--provider",
-        "claude",
-        "--composition",
-        "core-stage1",
-        "Implement S4",
-      ]);
-      callA(["pause", "--run", "run-0005"]);
-      callA(["resume", "--run", "run-0005"]);
-      runCliAf(ws, ["continue", "--run", "run-0005"]);
+      const s4Run = parseStartRunId(
+        callA([
+          "start",
+          "--request-id",
+          reqIds.s4,
+          "--origin",
+          "card:c-s4",
+          "--host",
+          ws.hostId,
+          "--title",
+          "Scenario S4",
+          "--provider",
+          "claude",
+          "--composition",
+          "core-stage1",
+          "Implement S4",
+        ]).stdout,
+      );
+      callA(["pause", "--run", s4Run]);
+      callA(["resume", "--run", s4Run]);
+      expect(runCliAf(ws, ["continue", "--run", s4Run]).code).toBe(0);
 
-      callA([
-        "start",
-        "--request-id",
-        reqIds.s5,
-        "--origin",
-        "card:c-s5",
-        "--host",
-        ws.hostId,
-        "--title",
-        "Scenario S5",
-        "--provider",
-        "claude",
-        "--composition",
-        "core-stage1",
-        "Implement S5",
-      ]);
+      const s5Run = parseStartRunId(
+        callA([
+          "start",
+          "--request-id",
+          reqIds.s5,
+          "--origin",
+          "card:c-s5",
+          "--host",
+          ws.hostId,
+          "--title",
+          "Scenario S5",
+          "--provider",
+          "claude",
+          "--composition",
+          "core-stage1",
+          "Implement S5",
+        ]).stdout,
+      );
       callA(["hold", "--pause"]);
       callA(["hold", "--clear"]);
-      runCliAf(ws, ["continue", "--run", "run-0006"]);
+      expect(runCliAf(ws, ["continue", "--run", s5Run]).code).toBe(0);
 
       return { ledgers: snapshotLedgers(ws), writeArgvs };
     };
@@ -196,6 +257,15 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           return res;
         };
 
+        const readRunId = async (origin: string) => {
+          const st = (await h.api("GET", "/af/state")).body as {
+            runs: Array<{ run: string; origin?: string | null }>;
+          };
+          const found = st.runs.find((r) => r.origin === origin)?.run;
+          expect(found, `missing run for ${origin}`).toBeTruthy();
+          return found ?? "";
+        };
+
         await postOp("start", {
           project: projectId,
           card: "c-s0",
@@ -205,7 +275,8 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           composition: "core-stage1",
           task: "Implement S0",
         });
-        runCliAf(ws, ["continue", "--run", "run-0001"]);
+        const s0Run = await readRunId("card:c-s0");
+        expect(runCliAf(ws, ["continue", "--run", s0Run]).code).toBe(0);
         await h.server.projector?.refresh();
 
         await postOp("start", {
@@ -228,22 +299,23 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           composition: "needs-approval",
           task: "Implement S2",
         });
+        const s2Run = await readRunId("card:c-s2");
         const stateS2 = (await h.api("GET", "/af/state")).body as {
           runs: Array<{
             run: string;
             actions?: Array<{ op: string; label?: string; argv?: string[] }>;
           }>;
         };
-        const approveAction = stateS2.runs.find((r) => r.run === "run-0003")?.actions?.[0];
+        const approveAction = stateS2.runs.find((r) => r.run === s2Run)?.actions?.[0];
         expect(approveAction).toBeTruthy();
         await postOp("act", {
           project: projectId,
-          run: "run-0003",
+          run: s2Run,
           op: "approve",
           index: 0,
           action_key: afActionKey(approveAction ?? { op: "approve" }),
         });
-        runCliAf(ws, ["continue", "--run", "run-0003"]);
+        expect(runCliAf(ws, ["continue", "--run", s2Run]).code).toBe(0);
         await h.server.projector?.refresh();
 
         await postOp("start", {
@@ -255,7 +327,8 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           composition: "core-stage1",
           task: "Implement S3",
         });
-        await postOp("abort-run", { project: projectId, run: "run-0004" });
+        const s3Run = await readRunId("card:c-s3");
+        await postOp("abort-run", { project: projectId, run: s3Run });
 
         await postOp("start", {
           project: projectId,
@@ -266,9 +339,10 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           composition: "core-stage1",
           task: "Implement S4",
         });
-        await postOp("pause", { project: projectId, run: "run-0005" });
-        await postOp("resume", { project: projectId, run: "run-0005" });
-        runCliAf(ws, ["continue", "--run", "run-0005"]);
+        const s4Run = await readRunId("card:c-s4");
+        await postOp("pause", { project: projectId, run: s4Run });
+        await postOp("resume", { project: projectId, run: s4Run });
+        expect(runCliAf(ws, ["continue", "--run", s4Run]).code).toBe(0);
         await h.server.projector?.refresh();
 
         await postOp("start", {
@@ -280,9 +354,10 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           composition: "core-stage1",
           task: "Implement S5",
         });
+        const s5Run = await readRunId("card:c-s5");
         await postOp("hold", { project: projectId, mode: "pause" });
         await postOp("hold", { project: projectId, mode: "clear" });
-        runCliAf(ws, ["continue", "--run", "run-0006"]);
+        expect(runCliAf(ws, ["continue", "--run", s5Run]).code).toBe(0);
         await h.server.projector?.refresh();
 
         const calls = readAfCallsLog(dataDir)
@@ -310,7 +385,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     expect(relativeLedgerDiff(resultA.ledgers, resultDisabled.ledgers).length).toBeGreaterThan(0);
   }, 30_000);
 
-  it("E-3 (R-5) & E-4 (R-4): survives total DB wipe with identical projection dump, and CLI finishes S0 after server+runner stop", async () => {
+  it("E-3 (R-5) & E-4 (R-4): survives total DB wipe with identical projection dump and attach-loop reattach, and CLI finishes S0 after server+runner stop", async () => {
     const ws = resetDeterministicWorkspace(baseDetRoot);
     const dataDir = join(ws.home, "data");
     const h1 = await startDesktopPathB(ws, { dataDir });
@@ -333,6 +408,11 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
       task: "Persist in ledger only",
     });
     await h1.server.projector?.refresh();
+    const stateBeforeWipe = (await h1.api("GET", "/af/state")).body as {
+      runs: Array<{ run: string; origin?: string | null }>;
+    };
+    const wipeRunId = stateBeforeWipe.runs.find((r) => r.origin === "card:c-wipe")?.run ?? "";
+    expect(wipeRunId).toBeTruthy();
     const dumpBefore = h1.server.services.projectionDb.dumpSnapshot();
 
     await h1.close();
@@ -353,22 +433,121 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     expect(dumpAfter.cards).toEqual(dumpBefore.cards);
     expect(dumpAfter.runs).toEqual(dumpBefore.runs);
 
+    const startedScopes: Array<{
+      run: string;
+      statusFile: string;
+      sessionId: string;
+    }> = [];
+    const hostedSessionIds = new Set<string>();
+    const reattachRunner = {
+      isConnected: () => true,
+      runnerId: () => "e3-reattach-runner",
+      providers: () => [
+        {
+          id: "claude",
+          displayName: "Claude",
+          capabilities: { resume: true, vendorHistory: false },
+        },
+      ],
+      mcpProxyUrl: () => `${h2.server.url}/mcp`,
+      waitForConnection: async () => true,
+      request: (async (command: RunnerCommandOf<RunnerCommandName>) => {
+        if (command.name === "runner.status") {
+          return {
+            draining: false,
+            sessions: Array.from(hostedSessionIds).map((id) => ({ sessionId: id })),
+          };
+        }
+        if (command.name === "session.start") {
+          const scope = command.options.afScope;
+          if (scope) {
+            const wrapped = wrapCommand(
+              {
+                run: scope.run ?? "",
+                task: scope.task ?? "work",
+                attempt: scope.attempt,
+                statusFile: scope.statusFile,
+                afPath: ws.afPath,
+              },
+              "/bin/sh",
+              ["-c", "true"],
+              ws.afPath,
+            );
+            const execRes = spawnSync(wrapped.command, wrapped.args, {
+              cwd: ws.repo,
+              encoding: "utf8",
+              env: {
+                ...process.env,
+                ...ws.detEnv,
+                AGENT_FLOW_STATE_ROOT: ws.state,
+                HOME: ws.home,
+              },
+            });
+            expect(execRes.status, execRes.stderr).toBe(0);
+            startedScopes.push({
+              run: scope.run ?? "",
+              statusFile: scope.statusFile,
+              sessionId: command.sessionId,
+            });
+          }
+          hostedSessionIds.add(command.sessionId);
+          return { resumeToken: `resume-${command.sessionId}` };
+        }
+        return {};
+      }) as RunnerPort["request"],
+    } as unknown as RunnerPort;
+
+    const statusDir = join(ws.home, "e3-attach-status");
+    mkdirSync(statusDir, { recursive: true });
+    const reattachTokens = new McpTokenStore(h2.server.services.db);
+    const reattachLauncher = new SessionLauncher({
+      repo: h2.server.services.sessionRepo,
+      projects: h2.server.services.projects,
+      runner: reattachRunner,
+      inbox: h2.server.services.inbox,
+      home: dataDir,
+      worktreesDir: join(dataDir, "wt"),
+      orchestratorDir: join(dataDir, "orchestrator"),
+      tokens: reattachTokens,
+    });
+    const reattachLoop = new AfAttachLoop(
+      {
+        db: h2.server.services.projectionDb,
+        invoker: h2.invoker,
+        runner: reattachRunner,
+        tokens: reattachTokens,
+        launcher: reattachLauncher,
+        repo: h2.server.services.sessionRepo,
+        stateRoot: ws.state,
+      },
+      { lockedAfPath: ws.afPath, statusDir },
+    );
+    const tickRes = await reattachLoop.tick();
+    expect(tickRes.attachedCardKeys).toContain(`${projectId}:card:c-wipe`);
+    expect(startedScopes.length).toBe(1);
+    expect(startedScopes[0]?.run).toBe(wipeRunId);
+    expect(readScopeStatus(startedScopes[0]?.statusFile ?? "")).toMatchObject({
+      scope: "admitted",
+    });
+    const rebuiltSessions = h2.server.services.sessionRepo.list();
+    expect(rebuiltSessions.some((s) => s.af_run === wipeRunId)).toBe(true);
+
     await h2.close();
     handles.pop();
 
-    const finishRes = runCliAf(ws, ["continue", "--run", "run-0001"]);
+    const finishRes = runCliAf(ws, ["continue", "--run", wipeRunId]);
     expect(finishRes.code).toBe(0);
     const boardAfter = JSON.parse(runCliAf(ws, ["status", "--board"]).stdout) as {
       runs: Array<{ run: string; desired: string; card_state: string }>;
     };
-    expect(boardAfter.runs[0]).toMatchObject({
-      run: "run-0001",
+    expect(boardAfter.runs.find((r) => r.run === wipeRunId)).toMatchObject({
+      run: wipeRunId,
       desired: "done",
       card_state: "READY_TO_MERGE",
     });
   }, 15_000);
 
-  it("E-5, E-6, E-7 & M1-6: boundary lint passes, GUI-like env pins self.sha256/state_root/path_env, legacy routes reject af mutations, and gates_model matches reference", async () => {
+  it("E-5, E-6, E-7 & M1-6: boundary lint + schema guard + read-only ledger proof, GUI login-shell env + in-leaf PATH/sha256 parity, legacy route guards, and gates_model", async () => {
     const lintRes = spawnSync(
       process.execPath,
       [join(repoRoot, "app/scripts/lint-af-boundaries.mjs")],
@@ -388,19 +567,96 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     expect(gatesRes.stdout).toBe(expectedGates);
 
     const customBinDir = join(baseDetRoot, "pinned-bin");
+    const nodeDir = dirname(process.execPath);
+    const gitBin = spawnSync("/bin/sh", ["-c", "command -v git"], {
+      encoding: "utf8",
+    }).stdout.trim();
+    const gitDir = dirname(gitBin || "/usr/bin/git");
+    const pinnedPath = Array.from(
+      new Set([customBinDir, nodeDir, gitDir, "/usr/bin", "/bin"]),
+    ).join(":");
     const ws = resetDeterministicWorkspace(baseDetRoot, {
-      pinnedPathEnv: `${customBinDir}:/usr/bin:/bin`,
+      pinnedPathEnv: pinnedPath,
     });
     mkdirSync(customBinDir, { recursive: true });
     writeFileSync(join(customBinDir, "my-pinned-tool"), "#!/bin/sh\necho pinned\n", {
       mode: 0o755,
     });
 
-    const cliStateRoot = runCliAf(ws, ["state-root"]).stdout.trim();
-    expect(cliStateRoot).toBe(ws.state);
+    const cliStateRootJson = JSON.parse(runCliAf(ws, ["state-root"]).stdout) as {
+      resolved: string;
+      source: string;
+    };
+    expect(cliStateRootJson.resolved).toBe(ws.state);
 
-    const h = await startDesktopPathB(ws);
+    const fakeLoginShell = join(ws.home, "fake-login-shell.sh");
+    writeFileSync(
+      fakeLoginShell,
+      [
+        "#!/bin/sh",
+        `export AGENT_FLOW_STATE_ROOT='${ws.state}'`,
+        `export PATH='${nodeDir}:/usr/bin:/bin'`,
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "-c" ]; then',
+        "    shift",
+        '    exec /bin/sh -c "$1"',
+        "  fi",
+        "  shift",
+        "done",
+        "exit 1",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const guiDataDir = join(ws.home, "gui-data");
+    const h = await startDesktopPathB(ws, {
+      dataDir: guiDataDir,
+      omitProcessStateRoot: true,
+      bootstrapAfPath: ws.afPath,
+      invokerEnv: {
+        HOME: ws.home,
+        PATH: `${nodeDir}:/usr/bin:/bin`,
+        SHELL: fakeLoginShell,
+        ...ws.detEnv,
+      },
+    });
     handles.push(h);
+
+    const resolvedViaLoginShell = await h.invoker.resolveStateRoot();
+    expect(resolvedViaLoginShell).toBe(cliStateRootJson.resolved);
+
+    const dbCheck = new DatabaseSync(join(guiDataDir, "codeden.db"), { readOnly: true });
+    try {
+      const tables = dbCheck
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name: string }>;
+      expect(tables.length).toBeGreaterThan(0);
+      const schemaViolations: string[] = [];
+      for (const t of tables) {
+        const tableLower = t.name.toLowerCase();
+        for (const token of FORBIDDEN_SCHEMA_TOKENS) {
+          if (tableLower.includes(token)) {
+            schemaViolations.push(`table:${t.name}:${token}`);
+          }
+        }
+        const cols = dbCheck.prepare(`PRAGMA table_info("${t.name}")`).all() as Array<{
+          name: string;
+        }>;
+        for (const c of cols) {
+          const colLower = c.name.toLowerCase();
+          if (t.name === "automation_schedules" && c.name === "paused") continue;
+          for (const token of FORBIDDEN_SCHEMA_TOKENS) {
+            if (colLower.includes(token)) {
+              schemaViolations.push(`col:${t.name}.${c.name}:${token}`);
+            }
+          }
+        }
+      }
+      expect(schemaViolations).toEqual([]);
+    } finally {
+      dbCheck.close();
+    }
 
     await h.api("POST", "/af/project-add", { path: ws.repo });
     await h.server.projector?.refresh();
@@ -408,7 +664,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
       state_root: string;
       projects: Array<{ id: string; kit?: { digest?: string } }>;
     };
-    expect(state.state_root).toBe(cliStateRoot);
+    expect(state.state_root).toBe(cliStateRootJson.resolved);
     const projectId = state.projects[0]?.id ?? "";
     expect(state.projects[0]?.kit?.digest).toBe(ws.afSha);
 
@@ -427,29 +683,116 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
       task: "Check pinned path",
     });
     await h.server.projector?.refresh();
+    const stateWithRun = (await h.api("GET", "/af/state")).body as {
+      runs: Array<{ run: string; origin?: string | null; worktree?: string }>;
+    };
+    const e6Run = stateWithRun.runs.find((r) => r.origin === "card:c-e6");
+    expect(e6Run?.run).toBeTruthy();
+    expect(e6Run?.worktree).toBeTruthy();
+    const e6RunId = e6Run?.run ?? "";
+    const runWorktree = e6Run?.worktree ?? "";
 
-    const statusFile = join(ws.home, "scope-status.json");
-    const wrapped = wrapCommand(
-      { run: "run-0001", task: "work", attempt: 1, statusFile, afPath: ws.afPath },
+    const probeScript = 'printf "%s\\n%s\\n%s\\n" "$(command -v node)" "$(command -v git)" "$PATH"';
+    const statusFileA = join(ws.home, "scope-status-a.json");
+    const leafProbeA = runCliAf(
+      ws,
+      [
+        "scope",
+        "exec",
+        "--run",
+        e6RunId,
+        "--role",
+        "worker",
+        "--task",
+        "work",
+        "--attempt",
+        "1",
+        "--status-file",
+        statusFileA,
+        "--",
+        "/bin/sh",
+        "-c",
+        probeScript,
+      ],
+      {
+        env: {
+          AGENT_FLOW_STATE_ROOT: ws.state,
+          HOME: ws.home,
+          PATH: `${nodeDir}:/usr/bin:/bin`,
+        },
+      },
+    );
+    expect(leafProbeA.code, leafProbeA.stderr).toBe(0);
+
+    const leafBoardA = runCliAf(ws, [
+      "scope",
+      "exec",
+      "--run",
+      e6RunId,
+      "--role",
+      "worker",
+      "--task",
+      "work",
+      "--attempt",
+      "1",
+      "--status-file",
+      join(ws.home, "scope-board-a.json"),
+      "--",
+      ws.afPath,
+      "status",
+      "--board",
+    ]);
+    expect(leafBoardA.code, leafBoardA.stderr).toBe(0);
+    const leafShaA = (JSON.parse(leafBoardA.stdout) as { self: { sha256: string } }).self.sha256;
+    expect(leafShaA).toBe(ws.afSha);
+
+    const statusFileB = join(ws.home, "scope-status-b.json");
+    const wrappedProbe = wrapCommand(
+      { run: e6RunId, task: "work", attempt: 1, statusFile: statusFileB, afPath: ws.afPath },
       "/bin/sh",
-      ["-c", 'printf "%s" "$PATH"'],
+      ["-c", probeScript],
       ws.afPath,
     );
-    const workerPathRes = spawnSync(wrapped.command, wrapped.args, {
+    const workerPathRes = spawnSync(wrappedProbe.command, wrappedProbe.args, {
       cwd: ws.repo,
       encoding: "utf8",
       env: {
         AGENT_FLOW_STATE_ROOT: ws.state,
         HOME: ws.home,
-        PATH: `/nonexistent-changed-host-path:${dirname(process.execPath)}:/usr/bin:/bin`,
+        PATH: `/nonexistent-changed-host-path:${nodeDir}:/usr/bin:/bin`,
       },
     });
     expect(workerPathRes.status, workerPathRes.stderr).toBe(0);
+    expect(workerPathRes.stdout).toBe(leafProbeA.stdout);
     expect(workerPathRes.stdout).toContain(customBinDir);
     expect(workerPathRes.stdout).not.toContain("/nonexistent-changed-host-path");
-    expect(existsSync(statusFile)).toBe(true);
+    expect(existsSync(statusFileB)).toBe(true);
 
-    const runWorktree = join(ws.repo, ".agent-flow", "worktrees", "run-0001");
+    const wrappedBoard = wrapCommand(
+      {
+        run: e6RunId,
+        task: "work",
+        attempt: 1,
+        statusFile: join(ws.home, "scope-board-b.json"),
+        afPath: ws.afPath,
+      },
+      ws.afPath,
+      ["status", "--board"],
+      ws.afPath,
+    );
+    const leafBoardB = spawnSync(wrappedBoard.command, wrappedBoard.args, {
+      cwd: ws.repo,
+      encoding: "utf8",
+      env: {
+        AGENT_FLOW_STATE_ROOT: ws.state,
+        HOME: ws.home,
+        PATH: `/nonexistent-changed-host-path:${nodeDir}:/usr/bin:/bin`,
+      },
+    });
+    expect(leafBoardB.status, leafBoardB.stderr).toBe(0);
+    const leafShaB = (JSON.parse(leafBoardB.stdout) as { self: { sha256: string } }).self.sha256;
+    expect(leafShaB).toBe(leafShaA);
+
     const directSessionRes = await h.api("POST", "/sessions", {
       projectId,
       workspace: { mode: "existing", path: runWorktree },
@@ -458,10 +801,36 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     });
     expect(directSessionRes.status).toBe(409);
 
-    const afInboxId = `af:${projectId}:card:c-e6:run-0001:approval`;
+    const afInboxId = `af:${projectId}:card:c-e6:${e6RunId}:approval`;
     const resolveAfRes = await h.api("POST", `/inbox/${encodeURIComponent(afInboxId)}/resolve`, {
       action: "approve",
     });
     expect(resolveAfRes.status).toBe(409);
-  }, 15_000);
+
+    await h.close();
+    handles.pop();
+
+    const repoAfRoot = join(ws.repo, ".git", "agent-flow");
+    setTreeMode(repoAfRoot, 0o555, 0o444);
+    setTreeMode(ws.state, 0o555, 0o444);
+    try {
+      const roDataDir = join(ws.home, "ro-data");
+      const hRo = await startDesktopPathB(ws, { dataDir: roDataDir });
+      handles.push(hRo);
+      await hRo.server.projector?.refresh();
+      const roState = await hRo.api("GET", "/af/state");
+      expect(roState.status).toBe(200);
+      const roBody = roState.body as {
+        cards: Array<{ key: string }>;
+        runs: Array<{ run: string }>;
+      };
+      expect(roBody.cards.some((c) => c.key === "card:c-e6")).toBe(true);
+      expect(roBody.runs.some((r) => r.run === e6RunId)).toBe(true);
+      const roSnap = await hRo.api("GET", "/snapshot");
+      expect(roSnap.status).toBe(200);
+    } finally {
+      restoreTreeWritable(ws.state);
+      restoreTreeWritable(repoAfRoot);
+    }
+  }, 20_000);
 });

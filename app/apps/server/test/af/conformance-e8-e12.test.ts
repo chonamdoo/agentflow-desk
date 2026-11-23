@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   type DesktopPathBHandle,
   initGitRepo,
+  parseStartRunId,
   readAfCallsLog,
   relativeLedgerDiff,
   resetDeterministicWorkspace,
@@ -105,10 +106,12 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
   it("E-9: Terminal originless start -> App pause -> Terminal resume -> done produces byte-identical ledgers and exact card_state progression", async () => {
     const wsA = resetDeterministicWorkspace(baseDetRoot);
     expect(runCliAf(wsA, ["project", "add", wsA.repo], { cwd: wsA.home }).code).toBe(0);
-    expect(runCliAf(wsA, ["start", "--provider", "claude", "Originless E9"]).code).toBe(0);
-    expect(runCliAf(wsA, ["pause", "--run", "run-0001"]).code).toBe(0);
-    expect(runCliAf(wsA, ["resume", "--run", "run-0001"]).code).toBe(0);
-    expect(runCliAf(wsA, ["continue", "--run", "run-0001"]).code).toBe(0);
+    const startA = runCliAf(wsA, ["start", "--provider", "claude", "Originless E9"]);
+    expect(startA.code).toBe(0);
+    const runA = parseStartRunId(startA.stdout);
+    expect(runCliAf(wsA, ["pause", "--run", runA]).code).toBe(0);
+    expect(runCliAf(wsA, ["resume", "--run", runA]).code).toBe(0);
+    expect(runCliAf(wsA, ["continue", "--run", runA]).code).toBe(0);
     const ledgersA = snapshotLedgers(wsA);
     const boardA = stripSelfFromBoard(
       JSON.parse(runCliAf(wsA, ["status", "--all", "--board"]).stdout),
@@ -119,9 +122,13 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     handles.push(h);
 
     expect(runCliAf(wsMixed, ["project", "add", wsMixed.repo], { cwd: wsMixed.home }).code).toBe(0);
-    expect(runCliAf(wsMixed, ["start", "--provider", "claude", "Originless E9"]).code).toBe(0);
+    const startMixed = runCliAf(wsMixed, ["start", "--provider", "claude", "Originless E9"]);
+    expect(startMixed.code).toBe(0);
+    const runMixed = parseStartRunId(startMixed.stdout);
+    expect(runMixed).toBe(runA);
     await h.server.projector?.refresh();
 
+    const cardKey = `run:${runMixed}`;
     const readCardState = async () => {
       const s = (await h.api("GET", "/af/state")).body as {
         projects: Array<{ id: string }>;
@@ -129,7 +136,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
       };
       return {
         projectId: s.projects[0]?.id ?? "",
-        state: s.cards.find((c) => c.key === "run:run-0001")?.card_state,
+        state: s.cards.find((c) => c.key === cardKey)?.card_state,
       };
     };
 
@@ -137,16 +144,16 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(initial.state).toBe("IDLE");
 
     expect(
-      (await h.api("POST", "/af/pause", { project: initial.projectId, run: "run-0001" })).status,
+      (await h.api("POST", "/af/pause", { project: initial.projectId, run: runMixed })).status,
     ).toBe(200);
     await h.server.projector?.refresh();
     expect((await readCardState()).state).toBe("PAUSED");
 
-    expect(runCliAf(wsMixed, ["resume", "--run", "run-0001"]).code).toBe(0);
+    expect(runCliAf(wsMixed, ["resume", "--run", runMixed]).code).toBe(0);
     await h.server.projector?.refresh();
     expect((await readCardState()).state).toBe("IDLE");
 
-    expect(runCliAf(wsMixed, ["continue", "--run", "run-0001"]).code).toBe(0);
+    expect(runCliAf(wsMixed, ["continue", "--run", runMixed]).code).toBe(0);
     await h.server.projector?.refresh();
     expect((await readCardState()).state).toBe("READY_TO_MERGE");
 
@@ -164,27 +171,27 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(runCliAf(ws, ["project", "add", ws.repo], { cwd: ws.home }).code).toBe(0);
     expect(runCliAf(ws, ["project", "add", ws.repo2], { cwd: ws.home }).code).toBe(0);
 
-    expect(
-      runCliAf(
-        ws,
-        [
-          "start",
-          "--request-id",
-          "00000000-0000-4000-8000-000000000101",
-          "--origin",
-          "card:c-paused",
-          "--host",
-          ws.hostId,
-          "--title",
-          "Paused card",
-          "--provider",
-          "claude",
-          "Paused task",
-        ],
-        { cwd: ws.repo },
-      ).code,
-    ).toBe(0);
-    expect(runCliAf(ws, ["pause", "--run", "run-0001"], { cwd: ws.repo }).code).toBe(0);
+    const startPaused = runCliAf(
+      ws,
+      [
+        "start",
+        "--request-id",
+        "00000000-0000-4000-8000-000000000101",
+        "--origin",
+        "card:c-paused",
+        "--host",
+        ws.hostId,
+        "--title",
+        "Paused card",
+        "--provider",
+        "claude",
+        "Paused task",
+      ],
+      { cwd: ws.repo },
+    );
+    expect(startPaused.code).toBe(0);
+    const pausedRunId = parseStartRunId(startPaused.stdout);
+    expect(runCliAf(ws, ["pause", "--run", pausedRunId], { cwd: ws.repo }).code).toBe(0);
 
     expect(
       runCliAf(
@@ -264,7 +271,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(snap.sessions.filter((s) => Boolean(s.af_run))).toEqual([]);
   }, 15_000);
 
-  it("E-11: project add/list/auto-register/order/--project abort byte parity/project_busy remove refusal", async () => {
+  it("E-11: project add/list/auto-register/order/--project and Path B abort byte parity/project_busy remove refusal", async () => {
     const reqId = "00000000-0000-4000-8000-000000000111";
 
     const wsDirect = resetDeterministicWorkspace(baseDetRoot);
@@ -328,6 +335,37 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(ledgersDirect.size).toBeGreaterThanOrEqual(3);
     expect(relativeLedgerDiff(ledgersDirect, snapshotLedgers(wsFlag))).toEqual([]);
 
+    const wsPathB = resetDeterministicWorkspace(baseDetRoot);
+    const hB = await startDesktopPathB(wsPathB);
+    handles.push(hB);
+    expect((await hB.api("POST", "/af/project-add", { path: wsPathB.repo })).status).toBe(200);
+    await hB.server.projector?.refresh();
+    const stateB = (await hB.api("GET", "/af/state")).body as {
+      projects: Array<{ id: string }>;
+    };
+    const pathBProjectId = stateB.projects[0]?.id ?? "";
+    expect(
+      (
+        await hB.api("POST", "/af/start", {
+          project: pathBProjectId,
+          card: "c-e11",
+          request_id: reqId,
+          title: "E11 project flag",
+          provider: "claude",
+          composition: "core-stage1",
+          task: "Task E11",
+        })
+      ).status,
+    ).toBe(200);
+    await hB.server.projector?.refresh();
+    expect(
+      (await hB.api("POST", "/af/abort", { project: pathBProjectId, card: "c-e11" })).status,
+    ).toBe(200);
+    await hB.server.projector?.refresh();
+    expect(relativeLedgerDiff(ledgersDirect, snapshotLedgers(wsPathB))).toEqual([]);
+    await hB.close();
+    handles.pop();
+
     const wsApp = resetDeterministicWorkspace(baseDetRoot);
     const h = await startDesktopPathB(wsApp);
     handles.push(h);
@@ -340,9 +378,11 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
 
     const repo3 = join(wsApp.root, "repo3");
     initGitRepo(repo3);
-    expect(
-      runCliAf(wsApp, ["start", "--provider", "claude", "Auto register E11"], { cwd: repo3 }).code,
-    ).toBe(0);
+    const autoStart = runCliAf(wsApp, ["start", "--provider", "claude", "Auto register E11"], {
+      cwd: repo3,
+    });
+    expect(autoStart.code).toBe(0);
+    const autoRunId = parseStartRunId(autoStart.stdout);
     await h.server.projector?.refresh();
 
     const cliList = JSON.parse(runCliAf(wsApp, ["project", "list"]).stdout) as {
@@ -356,7 +396,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
       cliList.projects.map((p) => ({ id: p.id, path: p.path })),
     );
     expect(appState.projects.some((p) => p.path === repo3)).toBe(true);
-    expect(appState.cards.some((c) => c.key === "run:run-0001")).toBe(true);
+    expect(appState.cards.some((c) => c.key === `run:${autoRunId}`)).toBe(true);
 
     const p1Id = appState.projects[0]?.id ?? "";
     expect(
@@ -382,7 +422,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(appRemoveBusy.status).toBe(200);
     expect(appRemoveBusy.body).toMatchObject({ code: 2 });
     expect((appRemoveBusy.body as { stderr: string }).stderr).toContain("project_busy");
-  }, 15_000);
+  }, 20_000);
 
   it("E-12: kit auto-install in one call, differs_from_machine visibility, and exit 78 kit_upgrade_blocked while abort remains allowed", async () => {
     const wsCli = resetDeterministicWorkspace(baseDetRoot);
@@ -408,16 +448,18 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(addStdout.kit.action).toBe("installed");
     expect(addStdout.kit.digest).toBe(cliAdd.kit.digest);
 
-    const oldAfDir = join(wsApp.repo2, ".agent-flow");
+    const oldAfDir = join(wsApp.repo2, ".git", "agent-flow");
+    mkdirSync(join(oldAfDir, "kit"), { recursive: true });
     mkdirSync(join(oldAfDir, "runs", "run-legacy"), { recursive: true });
     writeFileSync(
-      join(oldAfDir, "kit.json"),
+      join(oldAfDir, "kit", "kit.json"),
       JSON.stringify({ version: "0.1.0-old", digest: "old-digest-000", capabilities: [] }),
     );
     writeFileSync(
-      join(oldAfDir, "runs", "run-legacy", "run.jsonl"),
+      join(oldAfDir, "runs", "run-legacy", "ledger.jsonl"),
       `${JSON.stringify({
         seq: 1,
+        ts: "2023-11-14T22:13:20Z",
         prev: "0".repeat(64),
         type: "run.genesis",
         run: "run-legacy",
@@ -445,8 +487,9 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     const abortLegacy = runCliAf(wsApp, ["abort", "--run", "run-legacy"], { cwd: wsApp.repo2 });
     expect(abortLegacy.code).toBe(0);
 
+    const repoKitPath = join(wsApp.repo, ".git", "agent-flow", "kit", "kit.json");
     writeFileSync(
-      join(wsApp.repo, ".agent-flow", "kit.json"),
+      repoKitPath,
       JSON.stringify({
         version: "0.7.8-other",
         digest: "different-digest-123",
@@ -456,11 +499,13 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     await h.server.projector?.refresh();
 
     const doctor = JSON.parse(runCliAf(wsApp, ["doctor", "--all"]).stdout) as {
+      doctor: { scope: { grade: string; containment: string; root: string } };
       projects: Array<{ id: string; kit: { differs_from_machine: boolean } }>;
     };
     const state = (await h.api("GET", "/af/state")).body as {
       projects: Array<{ id: string; kit?: { differs_from_machine: boolean } }>;
     };
+    expect(doctor.doctor.scope.containment).toBe("landlock");
     expect(doctor.projects[0]?.kit.differs_from_machine).toBe(true);
     expect(state.projects[0]?.kit?.differs_from_machine).toBe(true);
   }, 15_000);
