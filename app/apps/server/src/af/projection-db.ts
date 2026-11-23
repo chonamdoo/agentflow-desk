@@ -405,8 +405,8 @@ export function parseBoardSnapshot(raw: string): AfBoardAllSnapshot {
   return parsed as unknown as AfBoardAllSnapshot;
 }
 
-function isEnoentError(err: unknown): boolean {
-  return isRecord(err) && err.code === "ENOENT";
+function isUnavailableFileError(err: unknown): boolean {
+  return isRecord(err) && (err.code === "ENOENT" || err.code === "EACCES" || err.code === "EPERM");
 }
 
 function isConstraintError(err: unknown): boolean {
@@ -900,7 +900,7 @@ export class ProjectionDb {
       if (candidate?.isOpen) {
         candidate.close();
       }
-      if (!isCorruptionOrSchemaError(err) && !isEnoentError(err)) {
+      if (!isCorruptionOrSchemaError(err) && !isUnavailableFileError(err)) {
         throw err;
       }
       this.rebuildFresh();
@@ -937,7 +937,7 @@ export class ProjectionDb {
       if (stats.ino !== this.openedIno) return true;
       return !hasValidSqliteHeader(this.dbPath);
     } catch (err) {
-      if (isEnoentError(err)) return true;
+      if (isUnavailableFileError(err)) return true;
       throw err;
     }
   }

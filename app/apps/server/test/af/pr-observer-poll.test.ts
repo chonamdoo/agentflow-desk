@@ -1,4 +1,4 @@
-import { existsSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AfPrObserver } from "../../src/af/pr-observer";
 import type { AfCall, AfResult } from "../../src/af/routes-table";
@@ -149,55 +149,67 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
     expect(fx.httpRequests[1]?.headers.get("if-none-match")).toBe('"etag-init-123"');
   });
 
-  it("observer has no state", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    fx.projDb.applySnapshot(fx.boardSnapshot("MERGED", { merged: true }));
-    const boardInvoker = async (call: AfCall): Promise<AfResult> => {
-      const result = await fx.fakeAf(call);
-      return call.argv[0] === "status"
-        ? { ...result, stdout: JSON.stringify(fx.boardSnapshot("PR_OPEN")) }
-        : result;
-    };
+  it.each(["removed", "unreadable"])(
+    "observer rebuilds when the projection is %s",
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      fx.projDb.applySnapshot(fx.boardSnapshot("MERGED", { merged: true }));
+      const boardInvoker = async (call: AfCall): Promise<AfResult> => {
+        const result = await fx.fakeAf(call);
+        return call.argv[0] === "status"
+          ? { ...result, stdout: JSON.stringify(fx.boardSnapshot("PR_OPEN")) }
+          : result;
+      };
 
-    const previous = await fx.startObservedServer(undefined, boardInvoker);
-    await previous.close();
-    expect(existsSync(previous.paths.db)).toBe(true);
-    expect(existsSync(fx.projDbPath)).toBe(true);
-    fx.projDb.close();
-    rmSync(previous.paths.db);
-    rmSync(fx.projDbPath);
-    expect(existsSync(previous.paths.db)).toBe(false);
-    expect(existsSync(fx.projDbPath)).toBe(false);
+      const previous = await fx.startObservedServer(undefined, boardInvoker);
+      await previous.close();
+      expect(existsSync(previous.paths.db)).toBe(true);
+      expect(existsSync(fx.projDbPath)).toBe(true);
+      fx.projDb.close();
+      rmSync(previous.paths.db);
+      expect(existsSync(previous.paths.db)).toBe(false);
+      if (mode === "unreadable") {
+        chmodSync(fx.projDbPath, 0o000);
+        expect(() => readFileSync(fx.projDbPath)).toThrow(/EACCES/);
+      } else {
+        rmSync(fx.projDbPath);
+        expect(existsSync(fx.projDbPath)).toBe(false);
+      }
 
-    fx.httpConfig = {
-      status: 200,
-      headers: { etag: '"etag-state-test"' },
-      body: { number: 42, state: "closed", merged: true },
-    };
+      fx.httpConfig = {
+        status: 200,
+        headers: { etag: '"etag-state-test"' },
+        body: { number: 42, state: "closed", merged: true },
+      };
 
-    const fresh = await fx.startObservedServer(undefined, boardInvoker);
-    try {
-      expect(existsSync(fresh.paths.db)).toBe(true);
-      expect(fresh.services.projectionDb.getCards()).toEqual([]);
-      expect(fx.httpRequests).toHaveLength(0);
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(fx.invokerCalls.map((call) => call.argv)).toEqual([
-        ["status", "--all", "--board"],
-        ["merge", "--run", "run-1", "--observed"],
-      ]);
-      expect(fx.invokerCalls[1]).toMatchObject({
-        cwd: PR_PROJECT_PATH,
-        kind: "write",
-        human: false,
-      });
-      expect(fresh.services.projectionDb.getCard(PR_PROJECT_ID, "c1")?.card_state).toBe("PR_OPEN");
-      expect(fx.httpRequests.map((request) => request.headers.get("authorization"))).toEqual([
-        null,
-      ]);
-    } finally {
-      await fresh.close();
-    }
-  });
+      const fresh = await fx.startObservedServer(undefined, boardInvoker);
+      try {
+        expect(existsSync(fresh.paths.db)).toBe(true);
+        const projection = fresh.services.projectionDb;
+        expect(projection.getStats().rebuiltOnOpen).toBe(mode === "unreadable");
+        expect(projection.getCards()).toEqual([]);
+        expect(fx.httpRequests).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(fx.invokerCalls.map((call) => call.argv)).toEqual([
+          ["status", "--all", "--board"],
+          ["merge", "--run", "run-1", "--observed"],
+        ]);
+        expect(fx.invokerCalls[1]).toMatchObject({
+          cwd: PR_PROJECT_PATH,
+          kind: "write",
+          human: false,
+        });
+        expect(fresh.services.projectionDb.getCard(PR_PROJECT_ID, "c1")?.card_state).toBe(
+          "PR_OPEN",
+        );
+        expect(fx.httpRequests.map((request) => request.headers.get("authorization"))).toEqual([
+          null,
+        ]);
+      } finally {
+        await fresh.close();
+      }
+    },
+  );
 
   it("uses the existing GitHub auth lookup for private PRs at server startup", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
