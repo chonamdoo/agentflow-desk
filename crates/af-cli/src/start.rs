@@ -5104,6 +5104,9 @@ fn validate_prestart_with_catalog(
         });
     }
     let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
+    if k7_mode {
+        validate_spec_arg(cwd, leader, opts)?;
+    }
     let decls = declarations_at(leader, common).map_err(decl_refusal)?;
     let route_and_composition = (|| -> R<Option<Value>> {
         let embedded;
@@ -5144,11 +5147,25 @@ fn validate_prestart_with_catalog(
         }
         Ok(route)
     })();
+    let route_and_composition = match route_and_composition {
+        Err(r)
+            if !k7_mode
+                && matches!(
+                    r.code,
+                    "route_conflicts_team_pin" | "composition_conflicts_team_pin"
+                ) =>
+        {
+            return Err(r);
+        }
+        result => result,
+    };
+    if !k7_mode {
+        validate_spec_arg(cwd, leader, opts)?;
+    }
     let route = route_and_composition?;
     if !k7_mode {
         validate_deferred_secrets(opts, route.as_ref())?;
     }
-    validate_spec_arg(cwd, leader, opts)?;
     if let Some(profile) = &opts.profile {
         explicit_stack(profile)?;
     }

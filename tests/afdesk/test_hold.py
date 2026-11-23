@@ -1257,8 +1257,9 @@ def test_start_validates_step0_before_hold(af_bin: Path, tmp_path: Path, request
     failures = []
     for expected, spec_path, options in (
         ("route_supersedes_not_aborted", spec, ["--route", str(route)]),
-        ("route_supersedes_not_aborted", malformed_spec, ["--route", str(route), "--budget", "1.0"]),
+        ("route_supersedes_not_aborted", spec, ["--route", str(route), "--budget", "1.0"]),
         ("spec_invalid", malformed_spec, []),
+        ("spec_invalid", malformed_spec, ["--route", str(route), "--budget", "1.0"]),
         ("spec_invalid", malformed_spec, ["--budget", "1.0"]),
         ("spec_invalid", fifo_spec, []),
         ("secret_shaped", secret_spec, []),
