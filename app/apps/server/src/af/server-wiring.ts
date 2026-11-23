@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Session } from "@codeden/contracts";
 import type { StartServerOptions } from "../server-types";
+import { FileDiagnosticDraftStore } from "../services/diagnostics/draft-store";
 import { errorMessage } from "../services/errors";
 import type {
   afProjectView,
@@ -11,6 +12,7 @@ import type {
 import type { RegisteredProjectGit } from "../services/projects/detect";
 import type { AfAttachLoop } from "./attach-loop";
 import { createContainmentReader } from "./containment";
+import { AfDiagnosticsTracker } from "./diagnostics";
 import { computeAfInboxItems, createAfInboxState } from "./inbox";
 import { createAfInvoker, raceWithAbort } from "./invoke";
 import { canonicalPath, createAfLegacyRouteGuard } from "./legacy-guard";
@@ -87,7 +89,9 @@ function hostReadiness(
 type AfServerOptions = Pick<
   StartServerOptions,
   "afInvoker" | "invoker" | "projectionDb" | "afLegacyGuard" | "hostId" | "testMode" | "userHome"
->;
+> & {
+  afDiagnostics?: boolean;
+};
 
 interface AfServerCallbacks {
   log: (message: string) => void;
@@ -154,6 +158,10 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     typeof afInvoker === "function" ? afInvoker : (call) => afInvoker.af(call);
   const projectionDb = openProjection(home, opts.projectionDb, callbacks.log);
   const inboxState = createAfInboxState();
+  const diagnostics = new AfDiagnosticsTracker({
+    enabled: opts.afDiagnostics ?? true,
+    draftSink: existsSync(home) ? new FileDiagnosticDraftStore(home) : undefined,
+  });
   const shutdown = new AbortController();
   let hasEverBeenReady = false;
   const containment = createContainmentReader(invoke);
@@ -196,7 +204,8 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
         db: projectionDb,
         invoke: (call) => invoke({ ...call, signal: call.signal ?? shutdown.signal }),
         cwd: home,
-        onSnapshot: (snapshot) => {
+        onSnapshot: (snapshot, meta) => {
+          diagnostics.onProjectorSnapshot(snapshot, meta);
           const json = JSON.stringify(snapshot);
           const status = projectionStatus();
           const { rebuildCount } = projectionDb.getStats();
@@ -277,6 +286,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     attachInvoker: { af: invoke, resolveStateRoot },
     projectionDb,
     inboxState,
+    diagnostics,
     projector,
     afGuard,
     hostId: host.get,

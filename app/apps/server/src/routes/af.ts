@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { type AfOperationResult, AfStartReceipt } from "@codeden/contracts";
 import { Hono } from "hono";
 import { z } from "zod";
+import type { AfDiagnosticsTracker } from "../af/diagnostics";
 import { canonicalPath } from "../af/legacy-guard";
 import { UuidSchema } from "../af/routes-schemas";
 import {
@@ -35,6 +36,7 @@ export interface AfRouteDeps {
   newCardId?: () => string;
   onBackgroundError?: (op: string, error: unknown) => void;
   onAfterOp?: (op: string) => void;
+  diagnostics?: AfDiagnosticsTracker;
   log?: AfLogger;
 }
 
@@ -339,12 +341,28 @@ export function afRoutes(deps: AfRouteDeps) {
         },
       };
       const call = await entry.buildCall(parsed.data, ctx);
+      const preTarget =
+        deps.diagnostics?.isEnabled() && entry.diagnosticTarget
+          ? entry.diagnosticTarget(parsed.data, expectedStartTarget)
+          : null;
+      const press = preTarget ? deps.diagnostics?.recordButtonPress(preTarget, op) : null;
       const executed = await RESPONSE_EXECUTORS[entry.responseMode](
         invokeFn,
         call,
         expectedStartTarget,
         (error) => notifyBackgroundError(deps, op, error),
       );
+      if (deps.diagnostics?.isEnabled() && entry.diagnosticTarget) {
+        const postTarget = entry.diagnosticTarget(parsed.data, expectedStartTarget, executed.body);
+        if (postTarget) {
+          deps.diagnostics.recordAfCommandResult(postTarget, {
+            op,
+            code: executed.body.code,
+            timedOut: executed.body.timedOut,
+            buttonPressedMono: press?.buttonPressedMono ?? null,
+          });
+        }
+      }
       if (executed.status !== 200) {
         return c.json(executed.body, executed.status);
       }

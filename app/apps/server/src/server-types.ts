@@ -131,6 +131,7 @@ export interface StartServerOptions {
   /** Network interfaces for the address list (tests). */
   networkInterfaces?: () => InterfaceMap;
   afdeskFlags?: AfdeskFlagOverrides;
+  afDiagnostics?: boolean;
   afLegacyGuard?: AfLegacyRouteGuard;
   afInvoker?: AfInvokerLike;
   invoker?: AfInvokerLike;
