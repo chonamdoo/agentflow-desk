@@ -925,22 +925,42 @@ fn unlink_scope_entry(scope_fd: &OwnedFd, name: &str) -> io::Result<()> {
 
 fn remove_receipt_at(scope_fd: &OwnedFd, common: &Path, run: &str, leaf: &str) -> io::Result<()> {
     if leaf.starts_with("worker-") || leaf.starts_with("task-") {
-        let runtime_name = format!("{leaf}.runtime");
-        if let Some(bytes) = read_scope_entry(scope_fd, &runtime_name)? {
-            let runtime: WorkerRuntimeDir =
-                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            let expected = runtime_parent(common, run, leaf)?;
-            let expected = fs::canonicalize(&expected).unwrap_or(expected);
-            if runtime.parent != expected {
-                return Err(io::Error::other(
-                    "worker runtime parent is outside its run allocation",
-                ));
-            }
-            runtime.cleanup()?;
-            unlink_scope_entry(scope_fd, &runtime_name)?;
-        }
+        remove_worker_runtime_at(scope_fd, common, run, leaf)?;
     }
     unlink_scope_entry(scope_fd, &format!("{leaf}.json"))
+}
+
+fn remove_worker_runtime_at(
+    scope_fd: &OwnedFd,
+    common: &Path,
+    run: &str,
+    leaf: &str,
+) -> io::Result<bool> {
+    let runtime_name = format!("{leaf}.runtime");
+    let Some(bytes) = read_scope_entry(scope_fd, &runtime_name)? else {
+        return Ok(false);
+    };
+    let runtime: WorkerRuntimeDir = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let expected = runtime_parent(common, run, leaf)?;
+    let expected = fs::canonicalize(&expected).unwrap_or(expected);
+    if runtime.parent != expected {
+        return Err(io::Error::other(
+            "worker runtime parent is outside its run allocation",
+        ));
+    }
+    runtime.cleanup()?;
+    unlink_scope_entry(scope_fd, &runtime_name)?;
+    Ok(true)
+}
+
+fn retire_previous_worker_runtime(common: &Path, run: &str, leaf: &str) -> io::Result<()> {
+    let run_fd = open_run_dirfd(common, run)?;
+    if let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)?
+        && remove_worker_runtime_at(&scope_fd, common, run, leaf)?
+    {
+        fsync(&scope_fd)?;
+    }
+    Ok(())
 }
 
 /// Remove all receipt files under `<run_dir>/scope/` via dirfd + `O_NOFOLLOW`
@@ -3222,12 +3242,14 @@ fn execute_gated(
             .and_then(|path| open(path, dir_nofollow_flags(), Mode::empty()).map_err(Into::into))
             .map_err(|e| (format!("scope exec: worker runtime directory: {e}"), 1))?;
     }
+    let leaf_name = format!("worker-{attempt}");
+    retire_previous_worker_runtime(&repo.common, req.run, &leaf_name)
+        .map_err(|e| (format!("scope exec: retire worker runtime: {e}"), 1))?;
     // Step 5: ONLY NOW create `run-<id>` scope and `worker-<attempt>` leaf, write `preparing` receipt.
     let scope = resolved
         .root
         .scope(req.run)
         .map_err(|e| (format!("scope exec: cannot create scope: {e}"), 1))?;
-    let leaf_name = format!("worker-{attempt}");
     let leaf = scope.leaf(&leaf_name).map_err(|e| {
         (
             format!("scope exec: cannot create leaf {leaf_name}: {e}"),

@@ -201,21 +201,26 @@ def test_x42_run_stopped_old_supervisor_new_worker_safe(tmp_path: Path):
         run = cell.start_run(origin="card:x42")
         assert run.run_id is not None
         flog = cell.root_dir / "x42-old.log"
+        old_report = cell.root_dir / "x42-old-report.json"
         old_sup = cell.spawn_worker(
             run.run_id,
             ["--exit-after", "1"],
+            report_path=old_report,
             env={"AF_TEST_FAULT": "sup.child_exited:hang", "AF_TEST_FAULT_LOG": str(flog)},
         )
         new_sup = None
         try:
             old_hit = harness.wait_fault(flog, "sup.child_exited", timeout=30.0)
             sc.wait_proc_state(old_hit.pid, ("T", "t"))
+            old_runtime = Path(sc.wait_report(old_report)["runtime_dir"])
+            old_runtime_dir = old_runtime.resolve(strict=True)
 
             r_refuse = cell.run_af(
                 ["scope", "exec", "--run", run.run_id, "--role", "worker", "--attempt", "1", "--", "true"],
             )
             assert r_refuse.returncode == 2, r_refuse.stdout + r_refuse.stderr
             assert "already_running:" in _first_err_line(r_refuse.stderr), r_refuse.stderr
+            assert old_runtime.is_dir(), old_runtime
 
             rep2_path = cell.root_dir / "x42-new-report.json"
             new_sup = cell.spawn_worker(
@@ -225,6 +230,8 @@ def test_x42_run_stopped_old_supervisor_new_worker_safe(tmp_path: Path):
                 env={"AF_TEST_DISABLE": "gate_live_sup"},
             )
             rep2 = sc.wait_report(rep2_path, timeout_s=30.0)
+            assert not os.path.lexists(old_runtime), old_runtime
+            assert not old_runtime_dir.exists(), old_runtime_dir
 
             os.kill(old_hit.pid, signal.SIGCONT)
             old_sup.wait(timeout=15)
@@ -232,6 +239,8 @@ def test_x42_run_stopped_old_supervisor_new_worker_safe(tmp_path: Path):
             time.sleep(0.5)
             assert harness._proc_state(rep2["pid"]) not in (None, "Z"), f"new worker died: {rep2}"
             assert new_sup.poll() is None
+            new_runtime = Path(rep2["runtime_dir"])
+            assert new_runtime.is_dir(), new_runtime
         finally:
             sc.cleanup_proc(old_sup)
             sc.cleanup_proc(new_sup)
