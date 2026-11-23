@@ -117,6 +117,7 @@ describe("schedule_wakeup, list_wakeups and cancel_wakeup", () => {
   beforeAll(async () => {
     h = await startHarness({
       orchestration: { wake: { debounceMs: 50, maxWaitMs: 300 }, wakeupMinDelayMs: 0 },
+      afdeskFlags: { orchestratorLegacy: true },
     });
   });
   afterAll(async () => {

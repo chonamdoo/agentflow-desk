@@ -12,8 +12,10 @@ import { createAfRuntime } from "../af/runtime";
 import {
   type AfdeskFlagOverrides,
   type AfdeskFlags,
+  type AfdeskRoleFlags,
   isAfdeskFeatureEnabled,
   resolveAfdeskFlags,
+  resolveAfdeskRoleFlags,
 } from "../afdesk-flags";
 import type { Db } from "../db/client";
 import type { EventStore } from "../events/store";
@@ -165,6 +167,7 @@ export interface AppServices {
   settings: SettingsStore;
   paths: HomePaths;
   flags: Readonly<AfdeskFlags>;
+  roleFlags: Readonly<AfdeskRoleFlags>;
   afLegacyGuard?: AfLegacyRouteGuard;
   projectionDb: ProjectionDb;
   afInvoker: AfInvokerLike;
@@ -244,6 +247,7 @@ export interface AppServices {
 
 export function createServices(opts: ServicesOptions): AppServices {
   const flags = resolveAfdeskFlags(opts.afdeskFlags);
+  const roleFlags = resolveAfdeskRoleFlags(opts.afdeskFlags);
   const exec = opts.exec ?? runTool;
   const userHome = opts.userHome ?? homedir();
   const runners = opts.runners ?? singleRunner(opts.runner);
@@ -544,6 +548,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     settings: opts.settings,
     paths: opts.paths,
     flags,
+    roleFlags,
     afLegacyGuard: opts.afLegacyGuard,
     projectionDb,
     afInvoker,

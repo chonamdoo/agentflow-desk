@@ -8,6 +8,7 @@ import { readOutgoingFile } from "../../services/workspace-fs/outgoing";
 import { remoteWorkspaceFs } from "../../services/workspace-fs/workspace-fs";
 import { defineTool, ToolError } from "../define";
 import { postSharedArtifact } from "../transcript";
+import { availableUnlessAfdeskOrchestrator } from "./orchestrator/afdesk";
 
 const MEDIA_TYPES: Record<string, string> = {
   ".png": "image/png",
@@ -32,6 +33,7 @@ export const shareToChat = defineTool({
   roles: ["agent", "pm", "orchestrator"],
   scope: "session",
   alwaysLoad: true,
+  isAvailable: availableUnlessAfdeskOrchestrator,
   input: z
     .object({
       path: z.string().min(1).optional(),

@@ -61,6 +61,7 @@ describe("orchestration (§8): role sessions, digest, tools, notices, conflicts"
   beforeAll(async () => {
     h = await startHarness({
       orchestration: { wake: { debounceMs: 50, maxWaitMs: 300 }, askTimeoutMs: 15_000 },
+      afdeskFlags: { orchestratorLegacy: true },
     });
   });
   afterAll(async () => {

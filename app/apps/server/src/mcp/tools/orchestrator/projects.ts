@@ -3,6 +3,7 @@ import { z } from "zod";
 import { defineTool, ToolError } from "../../define";
 import { projectFor } from "../shared/helpers";
 import { assertProviderLoaded, describeProviderParam } from "../shared/provider-choices";
+import { availableUnlessAfdeskOrchestrator } from "./afdesk";
 
 /** The loaded providers and whether each is ready, as the PM's `start_session` lists them. */
 const describeDefaultProvider = describeProviderParam(
@@ -35,6 +36,7 @@ export const listProjects = defineTool({
     "List every CodeDen project with its id, name, kind (github or local), path and defaults. Use the ids with ask_pm, message_pm and update_project.",
   roles: ["orchestrator"],
   scope: "global",
+  isAvailable: availableUnlessAfdeskOrchestrator,
   alwaysLoad: true,
   input: z.object({}),
   handler: async (_input, { services }) => ({
@@ -50,6 +52,7 @@ export const createProject = defineTool({
   roles: ["orchestrator"],
   scope: "global",
   describeInput: describeDefaultProvider,
+  isAvailable: availableUnlessAfdeskOrchestrator,
   input: z
     .object({
       path: z.string().min(1).optional().describe("Absolute path of an existing folder"),
@@ -84,6 +87,7 @@ export const updateProject = defineTool({
   roles: ["orchestrator"],
   scope: "global",
   describeInput: describeDefaultProvider,
+  isAvailable: availableUnlessAfdeskOrchestrator,
   input: z.object({
     projectId: z.string().min(1),
     name: z.string().trim().min(1).max(100).optional(),

@@ -46,6 +46,7 @@ describe("orchestration loop guard (§8.2) with a real runner", () => {
     h = await startHarness({
       // Two wakes per minute, so a couple of session reports fill the PM's window.
       orchestration: { wake: { debounceMs: 50, maxWaitMs: 300, maxWakes: 2, windowMs: 60_000 } },
+      afdeskFlags: { orchestratorLegacy: true },
     });
     const res = await h.api("POST", `/orchestration/projects/${h.projectId}/pm`);
     pmId = (res.body as { session: { id: string } }).session.id;

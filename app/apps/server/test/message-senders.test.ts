@@ -6,7 +6,7 @@ describe("messages from a PM or the orchestrator record their sender", () => {
   let h: Harness;
 
   beforeAll(async () => {
-    h = await startHarness();
+    h = await startHarness({ afdeskFlags: { orchestratorLegacy: true } });
   });
   afterAll(async () => {
     await h?.close();

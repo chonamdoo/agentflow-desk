@@ -33,7 +33,10 @@ async function listed(
   role: "pm" | "orchestrator",
   param: string,
 ): Promise<{ type?: string; enum?: unknown; description?: string }> {
-  const services = { factory: env.factory } as unknown as AppServices;
+  const services = {
+    factory: env.factory,
+    roleFlags: { orchestrator: false },
+  } as unknown as AppServices;
   const tools = await new ToolRegistry([tool], services).listNow(role);
   const properties = tools[0]?.inputSchema.properties as Record<string, object> | undefined;
   return properties?.[param] ?? {};

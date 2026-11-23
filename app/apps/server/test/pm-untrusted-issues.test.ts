@@ -121,7 +121,7 @@ describe("PM tools and untrusted issues in turns the user didn't start (#137)", 
         github: { sync: false },
         automations: { rescanMs: 0 },
         factory: { autoTick: false, github },
-        afdeskFlags: { factory: true, automations: true },
+        afdeskFlags: { factory: true, automations: true, orchestratorLegacy: true },
       },
       { ".codeden/VISION.md": VISION_TEMPLATE },
     );

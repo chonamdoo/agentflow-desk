@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AfScope, Project, Session } from "@codeden/contracts";
 import { conflict } from "../services/errors";
@@ -121,16 +121,15 @@ export async function resolveAfRoleScope(opts: {
   projectionDb?: ProjectionDb | null;
   resolveAfStateRoot?: () => Promise<string>;
 }): Promise<AfScope | undefined> {
-  if (
-    !opts.projectionDb?.isInitialized() ||
-    !opts.resolveAfStateRoot ||
-    opts.projectionDb.getProjects().length === 0
-  ) {
+  if (!opts.resolveAfStateRoot) {
     return undefined;
   }
+  const hasProjectedProjects = Boolean(
+    opts.projectionDb?.isInitialized() && opts.projectionDb.getProjects().length > 0,
+  );
   let afProjectId = "global";
   if (opts.role === "pm") {
-    if (!opts.projectId) return undefined;
+    if (!hasProjectedProjects || !opts.projectId) return undefined;
     const project = opts.projects.get(opts.projectId);
     const matched = findAfProject(opts.projectionDb, project);
     if (!matched) return undefined;
@@ -140,6 +139,14 @@ export async function resolveAfRoleScope(opts: {
   try {
     stateRoot = await opts.resolveAfStateRoot();
   } catch {
+    return undefined;
+  }
+  if (
+    opts.role === "orchestrator" &&
+    !hasProjectedProjects &&
+    !existsSync(join(stateRoot, "tools.lock.json")) &&
+    !existsSync(join(stateRoot, "scope.json"))
+  ) {
     return undefined;
   }
   let afPath: string | undefined;

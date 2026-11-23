@@ -1,8 +1,10 @@
 import { InboxItemKind } from "@codeden/contracts";
 import { z } from "zod";
+import { isAfdeskOrchestratorEnabled } from "../../../afdesk-flags";
 import { renderOverviewDigest } from "../../../services/orchestration/digest";
 import { defineTool } from "../../define";
 import { projectFor } from "../shared/helpers";
+import { availableUnlessAfdeskOrchestrator, handleAfdeskMessagePm } from "./afdesk";
 
 /** `get_overview` (§8.4, always loaded): every project rolled up. */
 export const getOverview = defineTool({
@@ -12,6 +14,7 @@ export const getOverview = defineTool({
   roles: ["orchestrator"],
   scope: "global",
   alwaysLoad: true,
+  isAvailable: availableUnlessAfdeskOrchestrator,
   input: z.object({}),
   handler: async (_input, { services }) =>
     renderOverviewDigest(
@@ -29,6 +32,7 @@ export const listInbox = defineTool({
   roles: ["orchestrator"],
   scope: "global",
   alwaysLoad: true,
+  isAvailable: availableUnlessAfdeskOrchestrator,
   input: z.object({
     projectId: z.string().min(1).optional(),
     kind: InboxItemKind.optional(),
@@ -66,6 +70,9 @@ export const messagePm = defineTool({
     text: z.string().min(1).max(20_000),
   }),
   handler: async ({ projectId, text }, { services, caller, sessionId }) => {
+    if (isAfdeskOrchestratorEnabled(services.roleFlags)) {
+      return handleAfdeskMessagePm(projectId, text, { services, sessionId });
+    }
     const project = projectFor(services, projectId);
     const res = await services.orchestration.messagePm(projectId, text, { caller, sessionId });
     if (res.status === "held") {
@@ -102,6 +109,7 @@ export const askPm = defineTool({
   roles: ["orchestrator"],
   scope: "global",
   alwaysLoad: true,
+  isAvailable: availableUnlessAfdeskOrchestrator,
   input: z.object({
     projectId: z.string().min(1),
     question: z.string().min(1).max(20_000),
