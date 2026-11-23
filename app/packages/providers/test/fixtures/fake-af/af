@@ -31,5 +31,9 @@ if [ -n "$FAKE_AF_KEEP_WRAPPER" ]; then
   while IFS= read -r line <&3; do :; done
   exit 0
 fi
+if [ -n "$FAKE_AF_STOP_AFTER_ADMISSION" ]; then
+  printf '{"scope":"admitted"}' > "$status"
+  exit 1
+fi
 printf '{"scope":"admitted","pid":%s}' "$$" > "$status"
 exec "$@"

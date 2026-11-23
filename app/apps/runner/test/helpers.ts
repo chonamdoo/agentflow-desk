@@ -69,12 +69,18 @@ export async function waitUntil(check: () => boolean, timeoutMs = 10_000): Promi
 /** Minimal protocol client standing in for the server. */
 export class TestServer {
   readonly messages: RunnerToServerMessage[] = [];
+  closeCode?: number;
+  closeReason?: string;
   private counter = 0;
 
   private constructor(private readonly ws: WebSocket) {
     ws.on("message", (d) =>
       this.messages.push(RunnerToServerSchema.parse(JSON.parse(d.toString()))),
     );
+    ws.on("close", (code, reason) => {
+      this.closeCode = code;
+      this.closeReason = reason.toString();
+    });
   }
 
   static async connect(runner: RunningRunner): Promise<TestServer> {

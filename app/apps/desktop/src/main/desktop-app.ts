@@ -17,6 +17,7 @@ import { armQuitWatchdog, forceExit } from "./exit";
 import { registerBridge } from "./ipc";
 import { appMenuTemplate } from "./menu";
 import { homeFiles } from "./server-plan";
+import type { ServerProcess } from "./server-process";
 import {
   applyLaunchAtLogin,
   fileLogger,
@@ -54,6 +55,8 @@ export class DesktopApp {
   private browser!: NativeBrowserFeature;
   private monitor: ActivityMonitor | undefined;
   private conn: Connection | undefined;
+  private startingServer: ServerProcess | null = null;
+  private connectAbort: AbortController | null = null;
   private status: ServerStatus = { connected: false, activity: null, settings: null };
   private pendingPath: string | null = null;
   private loaded = false;
@@ -135,15 +138,26 @@ export class DesktopApp {
 
   /** Connect to (or start) the server and load the UI. */
   private async open(): Promise<void> {
+    if (this.quitting) return;
     try {
+      this.connectAbort = new AbortController();
       this.conn = await connect({
         args: this.args,
         serverEntry: join(this.dist, "server.js"),
+        signal: this.connectAbort.signal,
+        onServerCreated: (server) => {
+          this.startingServer = server;
+        },
         onUpdateCommand: (id, command) => void this.onServerCommand(id, command),
         onUnexpectedExit: (code) => void this.onServerExit(code),
         log: this.log,
       });
+      if (this.quitting) {
+        await this.conn.server?.stop({ stopRunner: false });
+        return;
+      }
     } catch (error) {
+      if (this.quitting) return;
       this.log(`app: no server: ${String(error)}`);
       await dialog.showMessageBox({
         type: "error",
@@ -153,10 +167,15 @@ export class DesktopApp {
       });
       app.quit();
       return;
+    } finally {
+      if (!this.startingServer?.pid) this.startingServer = null;
+      this.connectAbort = null;
     }
+    if (this.quitting) return;
     this.conn.server?.send({ type: "update.state", state: this.updates.state });
     this.browser.connect(this.conn);
     await this.window.load(launchUrl(this.conn, this.pendingPath ?? "/"));
+    if (this.quitting) return;
     this.pendingPath = null;
     this.loaded = true;
     this.monitor?.stop();
@@ -204,6 +223,7 @@ export class DesktopApp {
     event.preventDefault();
     if (this.quitting) return;
     this.quitting = true;
+    this.connectAbort?.abort();
     // Every step below is bounded, but quitting must finish even if one isn't: a timer here,
     // and a separate process for when the main thread itself is stuck in native shutdown.
     const watchdog = setTimeout(() => {
@@ -230,7 +250,17 @@ export class DesktopApp {
           await this.updates.installOnQuit();
           return;
         }
-        await this.conn?.server?.stop({ stopRunner: false });
+        this.connectAbort?.abort();
+        const toStop = [
+          ...new Set(
+            [this.conn?.server, this.startingServer].filter((s): s is ServerProcess => Boolean(s)),
+          ),
+        ];
+        try {
+          await Promise.all(toStop.map((s) => s.stop({ stopRunner: false })));
+        } finally {
+          if (!this.startingServer?.pid) this.startingServer = null;
+        }
         this.tray?.destroy();
       } catch (error) {
         // A failed step must not leave the app unable to quit.

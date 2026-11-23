@@ -10,6 +10,7 @@ import {
 } from "./inside";
 import { processTable } from "./table";
 import { killTree } from "./tree";
+import { sameProcessInstance } from "./tree-inventory";
 
 export interface EndProcessesOptions {
   /** The CodeDen home: its `server.json` names the server process, which is never ended. */
@@ -31,7 +32,7 @@ export interface EndProcessesOptions {
    */
   startedBefore?: number;
   /** Also allowed: processes seen as the runner's descendants earlier (`runnerDescendants`). */
-  seen?: ReadonlySet<number>;
+  seen?: ReadonlyMap<number, number>;
   /** Processes never ended, with everything they started (the user's terminals). */
   spare?: readonly number[];
   log?: (message: string) => void;
@@ -55,17 +56,21 @@ function serverPid(home: string): number | undefined {
 }
 
 /**
- * The runner's descendants right now, by pid. Taken before a session stops, so what its agent
+ * The runner's descendants right now, by pid and OS start time. Taken before a session stops, so what its agent
  * started still counts as the agent's once the agent has exited (where a process that lost its
  * parent is adopted by another, as on Linux and macOS).
  */
 export async function runnerDescendants(
   table: () => Promise<ProcessRow[]> = processTable,
-): Promise<Set<number>> {
+): Promise<Map<number, number>> {
   const rows = await table().catch(() => [] as ProcessRow[]);
   const all = withDescendants([process.pid], rows);
   all.delete(process.pid);
-  return all;
+  const seen = new Map<number, number>();
+  for (const row of rows) {
+    if (all.has(row.pid) && row.startedAt !== null) seen.set(row.pid, row.startedAt);
+  }
+  return seen;
 }
 
 /** A process as a message names it: `node.exe (1234)`. */
@@ -113,18 +118,32 @@ export async function endProcessesInside(
   }
   // Only Windows refuses to move a folder something runs in (see `removing`).
   const removing = opts.removing === true && windows;
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
   const victims = new Set<number>();
   for (const folder of dirs) {
     const allowed = removing
       ? endableForRemoval({ rows, runnerPid: process.pid, protect, dir: folder, windows })
       : startedByAgents(rows, process.pid, RUNNER_STARTED_AT, windows);
-    for (const pid of opts.seen ?? []) allowed.add(pid);
+    for (const [pid, startedAt] of opts.seen ?? []) {
+      if (byPid.get(pid)?.startedAt === startedAt) allowed.add(pid);
+    }
     const chosen = processesToEnd({ dir: folder, rows, windows, protect, allowed, spare });
     for (const pid of chosen) victims.add(pid);
   }
   if (victims.size === 0) return [];
   const ended = [...victims];
-  const kill = opts.kill ?? ((pid: number) => killTree(pid, 500));
+  const kill =
+    opts.kill ??
+    ((pid: number) => {
+      const observed = byPid.get(pid);
+      if (observed?.startedAt == null || (windows && !observed.windowsCreationTime))
+        return Promise.resolve();
+      return killTree(
+        pid,
+        500,
+        (alive, _startedAt, current) => !alive || sameProcessInstance(observed, current),
+      );
+    });
   await Promise.all(ended.map((pid) => kill(pid).catch(() => undefined)));
   const names = ended.map((pid) => {
     const row = rows.find((r) => r.pid === pid);

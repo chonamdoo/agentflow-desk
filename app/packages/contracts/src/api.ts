@@ -537,19 +537,21 @@ export type ThreadItemsQuery = z.infer<typeof ThreadItemsQuery>;
  * `GET /api/sessions/:id/snapshot` query. Without `turns` the snapshot holds the whole session.
  * With it, the snapshot holds only the latest `turns` turns of the root thread, their items, and
  * the subagent threads those items started (with all of their turns and items), so opening a
- * long-lived session costs a page, not its history. `SessionSnapshot.earlierTurns` counts the
- * root turns left out before them.
+ * long-lived session costs a page, not its history.
  */
 export const SessionSnapshotQuery = z
   .object({
     /** Only the latest this many turns of the root thread. */
     turns: z.coerce.number().int().min(1).max(500).optional(),
+    /** When false, `earlierTurns` is 0 and `hasMoreTurns` reports whether earlier pages exist. */
+    countEarlier: z.union([z.boolean(), z.stringbool()]).optional(),
     /** With `turns`: the page before this root turn (the turns that started before it). */
     before: Id.optional(),
     /**
-     * With `turns`: reach back far enough to include the root turn that holds this item (in the
-     * root thread, or in a subagent thread under it), so a search hit or link opens at it. An
-     * item the session doesn't have is ignored.
+     * With `turns`: when this item's owning root turn (in the root thread, or in a subagent thread
+     * under it) is outside the returned page, include that turn separately in
+     * `SessionSnapshot.focused` so a search hit or link opens at it. An item already in the page
+     * or not in the session is ignored.
      */
     item: Id.optional(),
   })

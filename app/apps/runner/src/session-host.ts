@@ -10,6 +10,7 @@ import {
   type ProviderRegistry,
   type ProviderSession,
   ProviderSessionError,
+  type WorkerExecution,
 } from "@codeden/providers";
 import { CommandError } from "./errors";
 import { createCheckpoint, nextCheckpointIndex } from "./git/checkpoints";
@@ -27,6 +28,7 @@ interface Hosted {
   cwd: string;
   checkpoints: boolean;
   afScope?: SessionOptions["afScope"];
+  worker: { execution?: WorkerExecution };
   /** Serializes checkpoint writes for this session. */
   checkpointChain: Promise<void>;
   /** Why the session is closing, reported with its exit event. */
@@ -49,6 +51,11 @@ export interface SessionHostOptions {
   log?: (message: string) => void;
 }
 
+function workerExitTiming(execution?: WorkerExecution): { workerMonotonicMs?: number } {
+  if (!execution) return {};
+  return { workerMonotonicMs: execution.exitedAtMs ?? Number(process.hrtime.bigint()) / 1e6 };
+}
+
 /**
  * Owns live provider sessions on this runner and pumps their normalized events into the
  * journal (via `emit`). Sessions outlive server connections. Any number run concurrently.
@@ -59,8 +66,10 @@ export class SessionHost {
   private readonly sessions = new Map<string, Hosted>();
   /** Sessions a `start` is opening, until they are hosted. */
   private readonly opening = new Set<string>();
+  private readonly pendingOpens = new Set<Promise<void>>();
   private readonly afSessionIds = new Set<string>();
   private readonly afWorktrees = new Set<string>();
+  private closing = false;
 
   constructor(
     private readonly registry: ProviderRegistry,
@@ -109,6 +118,9 @@ export class SessionHost {
    * conversation twice (one of them with an MCP token the server has retired).
    */
   async start(cmd: RunnerCommandOf<"session.start">): Promise<{ resumeToken: string | null }> {
+    if (this.closing) {
+      throw new CommandError("draining", "Runner is draining");
+    }
     if (this.sessions.has(cmd.sessionId) || this.opening.has(cmd.sessionId)) {
       throw new CommandError("session_exists", `Session ${cmd.sessionId} is already running`);
     }
@@ -133,12 +145,27 @@ export class SessionHost {
     // such instead of failing later as a provider's `spawn ENOENT`.
     if (!existsSync(cmd.options.cwd)) throw cwdMissing(cmd.options.cwd);
     this.opening.add(cmd.sessionId);
+    const openDone = Promise.withResolvers<void>();
+    this.pendingOpens.add(openDone.promise);
     let hosted: Hosted;
     try {
       this.emit({ kind: "session.process", sessionId: cmd.sessionId, state: "starting" });
+      const worker: Hosted["worker"] = {};
       let opened: ProviderSession;
       try {
-        opened = await adapter.openSession(agentSessionOptions(cmd.options));
+        const onWorkerStarted = cmd.options.afScope
+          ? (execution: WorkerExecution) => {
+              if (worker.execution) return;
+              worker.execution = execution;
+              this.emit({
+                kind: "session.process",
+                sessionId: cmd.sessionId,
+                state: "worker_started",
+                workerMonotonicMs: execution.startedAtMs,
+              });
+            }
+          : undefined;
+        opened = await adapter.openSession(agentSessionOptions(cmd.options), onWorkerStarted);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const isRefused =
@@ -158,16 +185,32 @@ export class SessionHost {
         // How the provider classified it (a CLI too old, not signed in): the server keeps new
         // work off the provider instead of trying it again.
         const kind = error instanceof ProviderSessionError ? error.kind : undefined;
+        const processExit = (error as Pick<ProviderSession, "processExit">).processExit;
         this.emit({
           kind: "session.process",
           sessionId: cmd.sessionId,
           state: "crashed",
-          error: { code: "open_failed", message, ...(kind ? { kind } : {}) },
+          ...workerExitTiming(worker.execution),
+          ...(processExit ? { exitCode: processExit.exitCode } : {}),
+          error: {
+            code: "open_failed",
+            message,
+            ...(kind ? { kind } : {}),
+            ...(processExit?.error.detail ? { detail: processExit.error.detail } : {}),
+          },
         });
         throw new CommandError("open_failed", `Could not open the session: ${message}`);
       }
+      if (this.closing) {
+        await opened.close().catch(() => undefined);
+        throw new CommandError("draining", "Runner is draining");
+      }
       const checkpoints =
         cmd.checkpoints !== false && !cmd.options.afScope && (await isWorkTree(cmd.options.cwd));
+      if (this.closing) {
+        await opened.close().catch(() => undefined);
+        throw new CommandError("draining", "Runner is draining");
+      }
       hosted = {
         providerId: cmd.providerId,
         session: opened,
@@ -176,6 +219,7 @@ export class SessionHost {
         cwd: cmd.options.cwd,
         checkpoints,
         afScope: cmd.options.afScope,
+        worker,
         checkpointChain: Promise.resolve(),
         drainInterrupted: false,
         turnCutOff: false,
@@ -183,6 +227,8 @@ export class SessionHost {
       this.sessions.set(cmd.sessionId, hosted);
     } finally {
       this.opening.delete(cmd.sessionId);
+      this.pendingOpens.delete(openDone.promise);
+      openDone.resolve();
     }
     const { session, checkpoints } = hosted;
     if (checkpoints) this.checkpoint(cmd.sessionId, hosted, undefined, true);
@@ -325,9 +371,11 @@ export class SessionHost {
   }
 
   async closeAll(): Promise<void> {
-    await Promise.all(
-      [...this.sessions.keys()].map((id) => this.stop(id, "runner_exit").catch(() => undefined)),
-    );
+    this.closing = true;
+    await Promise.all([
+      ...[...this.sessions.keys()].map((id) => this.stop(id, "runner_exit").catch(() => undefined)),
+      ...this.pendingOpens,
+    ]);
   }
 
   /**
@@ -423,6 +471,7 @@ export class SessionHost {
         kind: "session.process",
         sessionId,
         state: "exited",
+        ...workerExitTiming(hosted.worker.execution),
         exitCode: processExit ? processExit.exitCode : 0,
         ...(processExit ? { error: processExit.error } : {}),
         reason: hosted.closeReason ?? "ended",
@@ -437,6 +486,7 @@ export class SessionHost {
         kind: "session.process",
         sessionId,
         state: isAf ? "exited" : "crashed",
+        ...workerExitTiming(hosted.worker.execution),
         ...(isAf ? { exitCode: 1, reason: "ended" } : {}),
         error: { code: "provider_crashed", message },
       });

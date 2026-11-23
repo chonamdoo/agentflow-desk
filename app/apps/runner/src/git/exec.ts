@@ -4,7 +4,7 @@ import type { GitCredential } from "@codeden/contracts";
 import { logSpawn } from "@codeden/providers";
 import { CommandError } from "../errors";
 import { childEnv } from "../process/env";
-import { killTree } from "../process/tree";
+import { captureProcessLife, killTree, killTreeAndOrphans } from "../process/tree";
 import { credentialArgs, credentialEnv, scrubCredential } from "./credentials";
 
 export interface GitOptions {
@@ -54,6 +54,7 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise
   const scrub = (text: string) => scrubCredential(text, opts.credential);
   const auth = opts.credential ? credentialArgs(opts.credential) : [];
   return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
     const child = spawn("git", ["-c", "core.quotepath=off", ...auth, ...args], {
       cwd,
       windowsHide: true,
@@ -69,13 +70,17 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise
       }),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    const life = captureProcessLife(child, startedAt);
     logSpawn(child.pid, "git", opts.sessionId);
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      if (child.pid !== undefined) void killTree(child.pid, 200);
+      if (child.pid !== undefined) {
+        if (process.platform === "win32") void killTree(child.pid, 200);
+        else void killTreeAndOrphans(child.pid, life, { graceMs: 200 });
+      }
     }, opts.timeoutMs ?? 60_000);
     child.stdout.on("data", (d: Buffer) => out.push(d));
     child.stderr.on("data", (d: Buffer) => err.push(d));

@@ -18,9 +18,11 @@ export interface ConnectOptions {
   args: LaunchArgs;
   /** `dist/server.js`. */
   serverEntry: string;
+  onServerCreated?: (server: ServerProcess) => void;
   onUpdateCommand: (id: string, command: DesktopUpdateCommand) => void;
   onUnexpectedExit: (code: number | null) => void;
   log: (message: string) => void;
+  signal?: AbortSignal;
 }
 
 /**
@@ -30,6 +32,7 @@ export interface ConnectOptions {
 export async function connect(opts: ConnectOptions): Promise<Connection> {
   const { args, log } = opts;
   const plan = await planServer(args.home);
+  if (opts.signal?.aborted) throw new ServerStartError("Server start cancelled", null);
   const token = plan.kind === "attach" ? readToken(args.home) : null;
   if (plan.kind === "attach" && token) {
     log(`server: attaching to pid ${plan.lock.pid} on port ${plan.lock.port}`);
@@ -43,6 +46,7 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
   const ports = args.port !== null ? [args.port] : [DEFAULT_PORT, 0];
   let lastError: unknown;
   for (const port of ports) {
+    if (opts.signal?.aborted) throw new ServerStartError("Server start cancelled", null);
     const server = new ServerProcess({
       entry: opts.serverEntry,
       home: args.home,
@@ -53,12 +57,23 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
       onUnexpectedExit: opts.onUnexpectedExit,
       log,
     });
+    opts.onServerCreated?.(server);
     try {
-      const ready: ServerReady = await server.start();
+      const ready: ServerReady = await server.start(opts.signal);
+      if (opts.signal?.aborted) {
+        await server.stop({ stopRunner: false });
+        throw new ServerStartError("Server start cancelled", null);
+      }
       const started = readToken(args.home);
       if (!started) throw new Error("The server started without an install token");
       return { url: ready.url, token: started, version: ready.version, server };
     } catch (error) {
+      if (
+        opts.signal?.aborted ||
+        (error instanceof ServerStartError && error.message === "Server start cancelled")
+      ) {
+        throw new ServerStartError("Server start cancelled", null);
+      }
       lastError = error;
       const inUse = error instanceof ServerStartError && error.code === "EADDRINUSE";
       log(`server: could not start on port ${port}: ${String(error)}`);

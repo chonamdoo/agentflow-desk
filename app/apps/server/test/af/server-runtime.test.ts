@@ -2,7 +2,12 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CODEDEN_VERSION, InboxItem, RUNNER_PROTOCOL_VERSION } from "@codeden/contracts";
-import { FakeProvider, ProviderRegistry, type ProviderSession } from "@codeden/providers";
+import {
+  FakeProvider,
+  type ProviderAdapter,
+  ProviderRegistry,
+  type ProviderSession,
+} from "@codeden/providers";
 import { SessionHost } from "@codeden/runner";
 import { afterEach, expect, it, vi } from "vitest";
 import { type AfInvoker, createAfInvoker } from "../../src/af/invoke";
@@ -13,6 +18,7 @@ import { inboxRoutes } from "../../src/routes/inbox";
 import { findOrStartRunner, openLoopbackTransport } from "../../src/runner/transport-loopback";
 import { type RunningServer, startServer } from "../../src/server";
 import { removeTree } from "../support/remove-tree";
+import { admitWorker } from "./attach-loop-fixture";
 
 vi.mock("../../src/af/invoke", { spy: true });
 vi.mock("../../src/runner/transport-loopback", { spy: true });
@@ -156,11 +162,17 @@ it("projects and attaches af workers at startup, forwards exits to the inbox, an
   const provider = new FakeProvider({ reply });
   const opened: ProviderSession[] = [];
   const open = provider.openSession.bind(provider);
-  vi.spyOn(provider, "openSession").mockImplementation(async (options) => {
-    const session = await open(options);
-    opened.push(session);
-    return session;
-  });
+  vi.spyOn(provider as ProviderAdapter, "openSession").mockImplementation(
+    async (options, onWorkerStarted) => {
+      const scope = options.afScope;
+      if (!scope) throw new Error("Missing AF scope for attached worker");
+      admitWorker(scope);
+      const session = await open(options);
+      onWorkerStarted?.({ startedAtMs: Number(process.hrtime.bigint()) / 1e6 });
+      opened.push(session);
+      return session;
+    },
+  );
   connectRunner(provider);
   vi.spyOn(HttpListener.prototype, "listen").mockImplementation(async () => {
     expect(invoke.mock.calls.filter(([call]) => call.argv[0] === "host")).toMatchObject([

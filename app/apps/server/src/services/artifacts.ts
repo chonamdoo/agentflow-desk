@@ -1,7 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import type { Artifact, ArtifactKind, Attachment, ItemOf, UserInput } from "@codeden/contracts";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { extname, join, resolve, win32 } from "node:path";
+import {
+  type Artifact,
+  type ArtifactKind,
+  type Attachment,
+  type ItemOf,
+  MAX_ATTACHMENT_BYTES,
+  type NewEvent,
+  type UserInput,
+} from "@codeden/contracts";
 import { and, desc, eq, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { rowToArtifact } from "../db/rows";
@@ -10,16 +18,15 @@ import type { EventStore } from "../events/store";
 import { badRequest, notFound } from "./errors";
 import { realPathOf, resolveInside } from "./files/path-guard";
 
-const EXTENSIONS: Record<string, string> = {
-  "image/png": ".png",
-  "image/jpeg": ".jpg",
-  "image/gif": ".gif",
-  "image/webp": ".webp",
-  "text/plain": ".txt",
-};
+const EXTENSIONS = new Map([
+  ["image/png", ".png"],
+  ["image/jpeg", ".jpg"],
+  ["image/gif", ".gif"],
+  ["image/webp", ".webp"],
+  ["text/plain", ".txt"],
+]);
 
-/** Max size of one pasted attachment. */
-export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export { MAX_ATTACHMENT_BYTES };
 
 export interface SaveArtifactInput {
   bytes: Buffer;
@@ -30,7 +37,13 @@ export interface SaveArtifactInput {
   sessionId?: string | null;
 }
 
-/** Files under `<home>/artifacts` (§6): screenshots, pasted images, full tool outputs. */
+type ArtifactCreated = Extract<NewEvent, { type: "artifact.created" }>;
+
+function artifactCreated(artifact: Artifact): ArtifactCreated {
+  return { type: "artifact.created", sessionId: artifact.sessionId, payload: { artifact } };
+}
+
+/** Files under `<home>/artifacts` (§6): screenshots, uploads and full tool outputs. */
 export class ArtifactService {
   constructor(
     private readonly db: Db,
@@ -39,13 +52,33 @@ export class ArtifactService {
   ) {}
 
   save(input: SaveArtifactInput): Artifact {
+    const artifact = this.write(input);
+    this.store.append([artifactCreated(artifact)]);
+    return artifact;
+  }
+
+  private write(input: SaveArtifactInput): Artifact {
     const id = randomUUID();
     const folder = input.sessionId ?? "shared";
-    const relative = `${folder}/${id}${EXTENSIONS[input.mediaType] ?? ""}`;
+    const extension = input.kind === "file" ? extname(input.name) : "";
+    const suffix = /^\.[a-z0-9]{1,12}$/i.test(extension)
+      ? extension
+      : (EXTENSIONS.get(input.mediaType) ?? "");
+    const relative = `${folder}/${id}${suffix}`;
     const absolute = resolveInside(this.dir, relative);
     mkdirSync(join(this.dir, folder), { recursive: true });
-    writeFileSync(absolute, input.bytes);
-    const artifact: Artifact = {
+    const fd = openSync(absolute, "wx");
+    try {
+      try {
+        writeFileSync(fd, input.bytes);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      rmSync(absolute, { force: true });
+      throw error;
+    }
+    return {
       id,
       kind: input.kind,
       name: input.name,
@@ -59,10 +92,6 @@ export class ArtifactService {
       itemId: null,
       createdAt: new Date().toISOString(),
     };
-    this.store.append([
-      { type: "artifact.created", sessionId: artifact.sessionId, payload: { artifact } },
-    ]);
-    return artifact;
   }
 
   /** The artifacts folder (`<home>/artifacts`). */
@@ -71,8 +100,8 @@ export class ArtifactService {
   }
 
   /**
-   * A session's own artifacts folder (`<home>/artifacts/<session>`): its screenshots and pasted
-   * images. Tools that read files a session points at accept paths in it.
+   * A session's own artifacts folder (`<home>/artifacts/<session>`): its screenshots and
+   * uploads. Tools that read files a session points at accept paths in it.
    */
   sessionDir(sessionId: string): string {
     return resolveInside(this.dir, sessionId);
@@ -133,57 +162,117 @@ export class ArtifactService {
   }
 
   /**
-   * Store pasted (base64) images as artifacts and point the attachment at the artifact, so
+   * Store base64 uploads as artifacts and point the attachment at the artifact, so
    * large payloads never land in the event log and stored input (queued messages, pending
    * starts, conflict records) never carries a filesystem path. `resolveAttachments` turns the
    * reference into a file path when the input is handed to the runner. Input that belongs to no
-   * session yet (a conflicting start) goes to the shared folder.
+   * session yet (a conflicting start) goes to the shared folder. Shared file uploads are
+   * copied into the session's readable folder when the start is retried.
    */
   externalizeAttachments(
     input: UserInput,
     owner: { sessionId: string | null; projectId: string | null },
   ): UserInput {
-    if (!input.attachments.some((a) => a.type === "image" && a.source.type === "base64")) {
-      return input;
+    const prepared = this.prepareAttachments(input, owner);
+    try {
+      this.store.append(prepared.events);
+    } catch (error) {
+      this.discardUncommitted(prepared.events);
+      throw error;
     }
-    const attachments = input.attachments.map((a): Attachment => {
-      if (a.type !== "image" || a.source.type !== "base64") return a;
+    return prepared.input;
+  }
+
+  /** Prepare files before the caller commits their events with the owning session. */
+  prepareAttachments(
+    input: UserInput,
+    owner: { sessionId: string | null; projectId: string | null },
+  ): { input: UserInput; events: ArtifactCreated[] } {
+    const uploads = input.attachments.map((a): SaveArtifactInput | undefined => {
+      if (a.source?.type === "artifact" && owner.sessionId) {
+        const artifact = this.attachmentArtifact(a.source.artifactId);
+        const own = artifact.sessionId === owner.sessionId;
+        const shared = artifact.sessionId === null && artifact.projectId === owner.projectId;
+        if (!own && !shared) {
+          throw badRequest(`No artifact ${artifact.id}`, "unknown_artifact");
+        }
+        const path = this.realFilePath(artifact);
+        if (own || a.type !== "file") return undefined;
+        return {
+          bytes: readFileSync(path),
+          name: artifact.name,
+          mediaType: artifact.mediaType,
+          kind: "file",
+          ...owner,
+        };
+      }
+      if (a.source?.type !== "base64") return undefined;
       const bytes = Buffer.from(a.source.data, "base64");
-      if (bytes.length > MAX_ATTACHMENT_BYTES) {
+      const mediaType = a.mediaType || "application/octet-stream";
+      const name =
+        a.type === "file"
+          ? win32.basename(a.name || a.path) || "attachment"
+          : (a.name ?? `pasted${EXTENSIONS.get(mediaType) ?? ""}`);
+      return { bytes, name, mediaType, kind: a.type, ...owner };
+    });
+    if (!uploads.some(Boolean)) return { input, events: [] };
+    for (const upload of uploads) {
+      if (upload && upload.bytes.length > MAX_ATTACHMENT_BYTES) {
         throw badRequest("Attachment is larger than 20 MB", "attachment_too_large");
       }
-      const artifact = this.save({
-        bytes,
-        name: a.name ?? `pasted${EXTENSIONS[a.mediaType] ?? ""}`,
-        mediaType: a.mediaType,
-        kind: "image",
-        ...owner,
+    }
+    const events: ArtifactCreated[] = [];
+    try {
+      const attachments = input.attachments.map((a, i): Attachment => {
+        const upload = uploads[i];
+        if (!upload) return a;
+        const artifact = this.write(upload);
+        events.push(artifactCreated(artifact));
+        const source = { type: "artifact" as const, artifactId: artifact.id };
+        return a.type === "file"
+          ? { ...a, path: artifact.name, name: artifact.name, source }
+          : { ...a, source };
       });
-      return { ...a, source: { type: "artifact" as const, artifactId: artifact.id } };
+      return { input: { ...input, attachments }, events };
+    } catch (error) {
+      this.discardUncommitted(events);
+      throw error;
+    }
+  }
+
+  discardUncommitted(events: ArtifactCreated[]): void {
+    for (const {
+      payload: { artifact },
+    } of events) {
+      if (!this.find(artifact.id)) rmSync(this.filePath(artifact), { force: true });
+    }
+  }
+
+  /**
+   * Point stored attachments at their files when handing input to the runner.
+   */
+  resolveAttachments(input: UserInput, prepared: ArtifactCreated[] = []): UserInput {
+    if (!input.attachments.some((a) => a.source?.type === "artifact")) return input;
+    const staged = new Map(prepared.map(({ payload: { artifact } }) => [artifact.id, artifact]));
+    const attachments = input.attachments.map((a): Attachment => {
+      if (a.source?.type !== "artifact") return a;
+      const id = a.source.artifactId;
+      const path = this.filePath(staged.get(id) ?? this.attachmentArtifact(id));
+      const source = { type: "path" as const, path };
+      return a.type === "file" ? { ...a, path, source } : { ...a, source };
     });
     return { ...input, attachments };
   }
 
-  /**
-   * Point artifact image attachments at their file, for the runner: providers read images by
-   * path. Only call this on input that goes to the runner, never on what the browser sees.
-   */
-  resolveAttachments(input: UserInput): UserInput {
-    if (!input.attachments.some((a) => a.type === "image" && a.source.type === "artifact")) {
-      return input;
-    }
-    const attachments = input.attachments.map((a): Attachment => {
-      if (a.type !== "image" || a.source.type !== "artifact") return a;
-      const artifact = this.find(a.source.artifactId);
-      if (!artifact) throw badRequest(`No artifact ${a.source.artifactId}`, "unknown_artifact");
-      return { ...a, source: { type: "path" as const, path: this.filePath(artifact) } };
-    });
-    return { ...input, attachments };
+  private attachmentArtifact(id: string): Artifact {
+    const artifact = this.find(id);
+    if (!artifact) throw badRequest(`No artifact ${id}`, "unknown_artifact");
+    return artifact;
   }
 
   /**
    * The artifact whose own file is `path`, or `undefined`. Providers echo the input they were
-   * given, so a user message's image comes back as the resolved path (and older transcripts
+   * given, so a user message's attachment comes back as the resolved path (and older transcripts
    * stored it that way); this maps it back to the artifact the browser can load. Only an exact
    * match with an artifact's file inside the artifacts folder counts; nothing is read from disk.
    */

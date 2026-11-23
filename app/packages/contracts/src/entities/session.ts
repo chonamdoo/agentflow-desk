@@ -185,6 +185,7 @@ export const Turn = z.object({
   sessionId: Id,
   status: TurnStatus,
   startedAt: Timestamp,
+  rowId: z.int().positive().optional(),
   completedAt: Timestamp.nullable(),
   error: ErrorInfo.nullable(),
   /**

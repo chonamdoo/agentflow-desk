@@ -137,7 +137,7 @@ export class SessionRepo {
   }
 
   /** Insert a new session (and its start metadata) in one transaction. */
-  create(session: Session, startMeta: StoredStartMeta): void {
+  create(session: Session, startMeta: StoredStartMeta, extraEvents: NewEvent[] = []): void {
     const rekeys = readProjectRekeyMap(this.db);
     const projectId = session.projectId === null ? null : resolveRekeyId(rekeys, session.projectId);
     const scopeProjectId = session.scope.projectId;
@@ -157,6 +157,7 @@ export class SessionRepo {
           sessionId: session.id,
           payload: { session: { ...session, projectId, scope } },
         },
+        ...extraEvents,
       ],
       (tx) => {
         tx.update(sessions).set({ startMeta: fullMeta }).where(eq(sessions.id, session.id)).run();
@@ -175,6 +176,23 @@ export class SessionRepo {
     const session = { ...next, updatedAt: new Date().toISOString() };
     this.store.append([{ type: "session.updated", sessionId: id, payload: { session } }]);
     return session;
+  }
+
+  startQueued(current: Session, meta: StoredStartMeta): void {
+    const session = {
+      ...current,
+      status: "starting" as const,
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.append(
+      [{ type: "session.updated", sessionId: session.id, payload: { session } }],
+      (tx) => {
+        tx.update(sessions)
+          .set({ startMeta: { ...meta, pending: null } })
+          .where(eq(sessions.id, session.id))
+          .run();
+      },
+    );
   }
 
   setStartMeta(id: string, change: (meta: StoredStartMeta | null) => StoredStartMeta): void {

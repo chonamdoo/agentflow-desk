@@ -6,7 +6,12 @@ import type {
   SessionOptions,
   UserInput,
 } from "@codeden/contracts";
-import { type ProviderSession, ProviderSessionError, type SessionConfigChange } from "../adapter";
+import {
+  type ProviderSession,
+  ProviderSessionError,
+  type SessionConfigChange,
+  type WorkerStarted,
+} from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
 import { agentEnv } from "../util/agent-env";
@@ -33,6 +38,7 @@ import { TurnStartWatch } from "./turn-start-watch";
 
 export interface CodexSessionConfig {
   executable: ResolvedCommand;
+  onWorkerStarted?: WorkerStarted;
   onModels?: (models: Model[]) => void;
   /** Reasoning efforts a model lists (from `model/list`), when known. */
   modelEfforts?: (model: string) => readonly ReasoningEffort[] | undefined;
@@ -381,6 +387,7 @@ export class CodexSession implements ProviderSession {
         cwd: this.opts.cwd,
         scope: this.opts.afScope,
         session: this.opts.sessionId,
+        onWorkerStarted: this.config.onWorkerStarted,
       },
     );
     started = rpc;

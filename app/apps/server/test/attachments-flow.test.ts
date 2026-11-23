@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   type Attachment,
   type ItemRecord,
@@ -6,6 +7,7 @@ import {
   RoleMessageResponse,
   StartSessionResponse,
 } from "@codeden/contracts";
+import { classifyRead } from "@codeden/providers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type Harness, startHarness, TOKEN, waitUntil } from "./support/harness";
 import { TestWsClient } from "./support/ws-client";
@@ -44,6 +46,67 @@ function mentionsArtifactsDir(text: string): boolean {
 
 const userMessages = (records: ItemRecord[]) =>
   records.flatMap((r) => (r.item.kind === "user_message" ? [r.item] : []));
+
+it("delivers Markdown uploaded on the orchestrator's first turn and hides the host path", async () => {
+  const bytes = Buffer.from("# Notes\n\nDiscuss the release.\n");
+  const sent = RoleMessageResponse.parse(
+    (
+      await h.api("POST", "/orchestration/orchestrator/messages", {
+        input: {
+          text: "Read the notes",
+          attachments: [
+            {
+              type: "file",
+              path: "notes.md",
+              name: "notes.md",
+              mediaType: "text/markdown",
+              source: { type: "base64", data: bytes.toString("base64") },
+            },
+            { type: "file", path: "docs/README.md", name: "README.md" },
+          ],
+        },
+      })
+    ).body,
+  );
+  const id = sent.sessionId;
+  const session = await waitUntil(async () => {
+    const { session } = await h.detail(id);
+    if (session.status === "idle" && session.rootThreadId) {
+      const stored = h.server.services.sessionRepo.threadPage(id, session.rootThreadId, {
+        limit: 50,
+      });
+      if (userMessages(stored.items).length) return session;
+    }
+  });
+  const root = session.rootThreadId as string;
+  expect(session.role).toBe("orchestrator");
+  const items = h.server.services.sessionRepo.threadPage(id, root, { limit: 50 }).items;
+  const uploaded = userMessages(items)[0]?.input.attachments ?? [];
+  const [file, mention] = uploaded;
+  if (file?.type !== "file" || file.source?.type !== "path") throw new Error("no uploaded file");
+  expect(mention).toEqual({ type: "file", path: "docs/README.md", name: "README.md" });
+  expect(file.source.path).toBe(file.path);
+  expect(dirname(file.path)).toBe(join(h.server.paths.artifacts, id));
+  expect(readFileSync(file.path)).toEqual(bytes);
+  expect(
+    classifyRead(file.path, {
+      cwd: session.cwd,
+      codedenHome: h.server.paths.home,
+      artifactsDir: dirname(file.path),
+    }),
+  ).toEqual({ risky: false });
+
+  const page = await h.api("GET", `/sessions/${id}/threads/${encodeURIComponent(root)}/items`);
+  const shown = userMessages((page.body as { items: ItemRecord[] }).items)[0]?.input.attachments[0];
+  if (shown?.type !== "file" || shown.source?.type !== "artifact") throw new Error("no artifact");
+  expect(shown.path).toBe("notes.md");
+  expect(mentionsArtifactsDir(JSON.stringify(page.body))).toBe(false);
+  const res = await fetch(`${h.server.url}/api/artifacts/${shown.source.artifactId}`, {
+    headers: { authorization: `Bearer ${TOKEN}` },
+  });
+  expect(res.status).toBe(200);
+  expect(Buffer.from(await res.arrayBuffer())).toEqual(bytes);
+});
 
 describe("pasted images in a session", () => {
   it("are handed to the provider as a file and shown to the browser as the artifact", async () => {

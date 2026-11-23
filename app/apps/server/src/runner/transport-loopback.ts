@@ -1,4 +1,5 @@
-import type { RunnerLock } from "@codeden/contracts";
+import { setTimeout as sleep } from "node:timers/promises";
+import { RUNNER_SHUTDOWN_GRACE_MS, type RunnerLock } from "@codeden/contracts";
 import WebSocket from "ws";
 import { type RunnerLaunchConfig, type RunnerStartTimeouts, startRunnerProcess } from "./launcher";
 import { probeRunnerLock, readLiveRunnerLock } from "./lock";
@@ -21,15 +22,44 @@ export interface FindRunnerOptions {
 
 /**
  * The live runner in `lockFile`, or a newly started one (§4.2): a lock whose pid is alive and
- * that answers `/health` with its token is used as is; otherwise a runner is started.
+ * that answers `/health` with its token as ready is used as is; one answering `shuttingDown: true`
+ * is given up to `RUNNER_SHUTDOWN_GRACE_MS` to release its lock or exit before a replacement is
+ * started. A replacement lock is probed before attaching to its runner.
  */
 export async function findOrStartRunner(opts: FindRunnerOptions): Promise<RunnerLock> {
-  const existing = readLiveRunnerLock(opts.lockFile);
-  if (existing && (await probeRunnerLock(existing, undefined, opts.signal))) return existing;
-  opts.signal?.throwIfAborted();
-  if (existing) {
-    opts.log?.(`runner: pid ${existing.pid} does not answer; starting a new runner`);
+  let existing = readLiveRunnerLock(opts.lockFile);
+  while (existing) {
+    const health = await probeRunnerLock(existing, undefined, opts.signal);
+    opts.signal?.throwIfAborted();
+    if (health === "ready") return existing;
+    if (health === "unreachable") {
+      opts.log?.(`runner: pid ${existing.pid} does not answer; starting a new runner`);
+      break;
+    }
+    const deadline = Date.now() + RUNNER_SHUTDOWN_GRACE_MS;
+    const token = existing.token;
+    let nextProbeAt = Date.now() + 1_000;
+    while (existing?.token === token) {
+      const now = Date.now();
+      const remaining = deadline - now;
+      if (remaining <= 0) break;
+      if (now >= nextProbeAt) {
+        const nextHealth = await probeRunnerLock(existing, Math.min(3_000, remaining), opts.signal);
+        opts.signal?.throwIfAborted();
+        existing = readLiveRunnerLock(opts.lockFile);
+        if (existing?.token === token && nextHealth === "ready") return existing;
+        nextProbeAt = Date.now() + 1_000;
+        continue;
+      }
+      await sleep(Math.min(50, remaining), undefined, { signal: opts.signal });
+      existing = readLiveRunnerLock(opts.lockFile);
+    }
+    if (existing?.token === token) {
+      opts.log?.(`runner: pid ${existing.pid} did not finish shutting down in time`);
+      break;
+    }
   }
+  opts.signal?.throwIfAborted();
   if (!opts.launch) throw new Error("No live runner and launching is disabled");
   opts.log?.("runner: starting a new runner process");
   opts.onStarting();

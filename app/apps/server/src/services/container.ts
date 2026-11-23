@@ -309,6 +309,9 @@ export function createServices(opts: ServicesOptions): AppServices {
     worktreesDir: opts.paths.worktrees,
     orchestratorDir: opts.paths.orchestrator,
     tokens: mcpTokens,
+    resolveAfStateRoot:
+      opts.afRuntime?.invoker.resolveStateRoot ??
+      (typeof opts.afInvoker === "object" ? opts.afInvoker.resolveStateRoot : undefined),
     git: gitBroker,
     sandboxes,
     log: opts.log,
