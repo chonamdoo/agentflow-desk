@@ -328,6 +328,7 @@ it.each(["SQLite rollback", "duplicate project id"])(
         resolution: { af: { argv: originalRun.actions[0]?.argv } },
       });
       const nextA = project(fx, "NEEDS_YOU", a.id);
+      const c = project(fx, "WORKING", "c");
       const changes = [nextA, replacement];
       if (failure === "SQLite rollback") {
         const sqlite = new DatabaseSync(db.dbPath);
@@ -336,7 +337,7 @@ it.each(["SQLite rollback", "duplicate project id"])(
             WHEN NEW.k = 'project_board:b' AND EXISTS (
               SELECT 1 FROM cards WHERE project = 'b' AND title = 'Replacement card'
             ) BEGIN
-              SELECT RAISE(ABORT, 'UNIQUE constraint failed: B refresh');
+              SELECT RAISE(ABORT, 'B refresh rejected by trigger');
             END;`);
         } finally {
           sqlite.close();
@@ -345,19 +346,23 @@ it.each(["SQLite rollback", "duplicate project id"])(
         changes.push(b);
       }
 
+      changes.push(c);
       expect(() => apply(db, ...changes)).toThrow(
         expect.objectContaining({
           name: SnapshotValidationError.name,
           message: expect.stringMatching(
             failure === "SQLite rollback"
-              ? /UNIQUE constraint failed: B refresh/
+              ? /B refresh rejected by trigger/
               : /duplicate project id/,
           ),
-          committedSnapshot: expect.objectContaining({ projects: [nextA] }),
+          committedSnapshot: expect.objectContaining({ projects: [nextA, c] }),
         }),
       );
       expect(bRows(db)).toEqual(originalRows);
       expect(db.getCard(a.id, "c1")?.card_state).toBe("NEEDS_YOU");
+      expect(db.canReadProjectSnapshot(a.id)).toBe(true);
+      expect(db.getCard(c.id, "c1")?.card_state).toBe("WORKING");
+      expect(db.canReadProjectSnapshot(c.id)).toBe(true);
       expect(db.hasAuthoritativeProject(retired.id)).toBe(true);
       expect(db.getCard(retired.id, "c1")).toBeNull();
       db.close();

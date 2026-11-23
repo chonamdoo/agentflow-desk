@@ -412,23 +412,23 @@ function isUnavailableFileError(err: unknown): boolean {
   return isRecord(err) && (err.code === "ENOENT" || err.code === "EACCES" || err.code === "EPERM");
 }
 
-function isSqliteOpenError(err: unknown): boolean {
-  const SQLITE_CANTOPEN = 14;
+function hasSqlitePrimaryCode(err: unknown, primaryCode: number): boolean {
   return (
     isRecord(err) &&
     err.code === "ERR_SQLITE_ERROR" &&
     typeof err.errcode === "number" &&
-    (err.errcode & 0xff) === SQLITE_CANTOPEN
+    (err.errcode & 0xff) === primaryCode
   );
 }
 
+function isSqliteOpenError(err: unknown): boolean {
+  const SQLITE_CANTOPEN = 14;
+  return hasSqlitePrimaryCode(err, SQLITE_CANTOPEN);
+}
+
 function isConstraintError(err: unknown): boolean {
-  if (!isRecord(err)) return false;
-  const code = typeof err.code === "string" ? err.code : "";
-  const errstr = typeof err.errstr === "string" ? err.errstr : "";
-  const message = typeof err.message === "string" ? err.message : "";
-  const combined = `${code} ${errstr} ${message}`;
-  return /SQLITE_CONSTRAINT|UNIQUE constraint failed|PRIMARY KEY constraint failed/i.test(combined);
+  const SQLITE_CONSTRAINT = 19;
+  return hasSqlitePrimaryCode(err, SQLITE_CONSTRAINT);
 }
 
 function isCorruptionOrSchemaError(err: unknown): boolean {
