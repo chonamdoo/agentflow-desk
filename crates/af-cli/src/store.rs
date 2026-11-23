@@ -1330,7 +1330,7 @@ impl RunDir {
         records: Vec<Map<String, Value>>,
         expected_prev_hash: &str,
     ) -> Result<(), AppendError> {
-        if records.is_empty() || records.len() > 4 {
+        if records.is_empty() {
             return Err(io::Error::other("invalid action batch size").into());
         }
         let mut bytes = self.read_ledger()?;
@@ -1734,6 +1734,64 @@ mod tests {
             "renameat must already have published new ledger before dir fsync failed"
         );
         dir.confirm_durable(&lock).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_batch_locked_accepts_arbitrary_fanout_batch_size() {
+        let root = std::env::temp_dir().join(format!("af-store-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000006";
+        let run_path = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_path).unwrap();
+        let mut created = crate::start::record(
+            "run.created",
+            serde_json::json!({
+                "kit_version": "x",
+                "render_format": "r",
+                "pricing_digest": "d",
+                "prompt_protocol_digest": "d",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "b0",
+                "cost": {"coverage": "c"},
+            }),
+            crate::start::controller_actor(),
+            None,
+            None,
+        );
+        created.insert("run".into(), serde_json::json!(run));
+        let line = af_core::ledger::seal_genesis(run, created).unwrap();
+        std::fs::write(run_path.join(LEDGER), line).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+        let lock = dir.lock().unwrap();
+        let read = af_core::read(&dir.read_ledger_quiet().unwrap(), run);
+        assert_eq!(read.error, None);
+        let tail = read.ledger.tail_hash().to_owned();
+        let batch: Vec<_> = (1..=5)
+            .map(|i| {
+                let mut rec = crate::start::record(
+                    "attempt.reserved",
+                    serde_json::json!({
+                        "task": format!("t{i}"),
+                        "attempt": 1,
+                        "nonce": format!("n{i}"),
+                        "cause": "resume",
+                    }),
+                    crate::start::controller_actor(),
+                    Some(&format!("t{i}")),
+                    Some(1),
+                );
+                rec.insert("run".into(), serde_json::json!(run));
+                rec
+            })
+            .collect();
+        assert!(dir.append_batch_locked(&lock, batch, &tail).is_ok());
+        let after = af_core::read(&dir.read_ledger_quiet().unwrap(), run);
+        assert_eq!(after.error, None);
+        assert_eq!(after.ledger.records.len(), 6);
+        drop(lock);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

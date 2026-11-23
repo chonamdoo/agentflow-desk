@@ -1098,12 +1098,12 @@ fn main() -> ExitCode {
                     .write_all(text.as_bytes())
                     .and_then(|()| stdout.flush())
             };
-            let exit_code = match written {
-                Ok(()) => code,
-                Err(_) if pause_request_lock.is_some() && code == 4 => code,
-                Err(_) if matches!(command, Command::Abort(_)) && (code == 0 || code == 4) => code,
-                Err(_) => 1,
-            };
+            let exit_code = exit_code_for_stdout_result(
+                &command,
+                pause_request_lock.is_some(),
+                code,
+                written.is_ok(),
+            );
             if pause_request_lock.is_some() {
                 std::process::exit(i32::from(exit_code));
             }
@@ -1116,6 +1116,28 @@ fn main() -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+fn exit_code_for_stdout_result(
+    command: &Command,
+    pause_request_held: bool,
+    code: u8,
+    write_ok: bool,
+) -> u8 {
+    if write_ok {
+        return code;
+    }
+    if pause_request_held && code == 4 {
+        return code;
+    }
+    if matches!(
+        command,
+        Command::Abort(_) | Command::Pause(_) | Command::Resume(_)
+    ) && (code == 0 || code == 4)
+    {
+        return code;
+    }
+    1
 }
 
 /// `kit.min_version` of the leader's tracked team pin file, if it parses.
@@ -1501,5 +1523,23 @@ mod tests {
             assert_eq!(code, 0, "{argv:?}");
             assert_eq!(out, format!("{expected}\n"), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn pause_and_resume_preserve_0_and_4_on_stdout_write_error() {
+        for cmd in [
+            Command::Pause(lifecycle::PauseOpts::default()),
+            Command::Resume(lifecycle::ResumeOpts::default()),
+            Command::Abort(lifecycle::AbortOpts::default()),
+        ] {
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 0, false), 0);
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 4, false), 4);
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 2, false), 1);
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 0, true), 0);
+        }
+        assert_eq!(
+            exit_code_for_stdout_result(&Command::Version, false, 0, false),
+            1
+        );
     }
 }

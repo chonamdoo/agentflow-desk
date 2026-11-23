@@ -389,8 +389,6 @@ fn observed_launch_owner(a: &ManagedAllocated) -> Result<Option<LaunchOwner>, Fa
         .map_err(io_fail)
 }
 
-// 호출자는 run lock을 쥔다. 실행 승인도 이 lock 아래에서 먼저
-// launch-once journal에 기록하므로, 원장에 started가 없는 것만으로는 부족하다.
 fn allocation_never_admitted(records: &[Record], task: &str, a: &ManagedAllocated) -> bool {
     !has_managed_admission_facts(records, task, a.attempt)
         && matches!(observed_launch_owner(a), Ok(None))
@@ -709,8 +707,6 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         Payload::ManagedAllocated(a) if r.task.as_deref() == Some(task.as_str()) => Some(a),
         _ => None,
     });
-    // 이전 키트가 남긴 resume 예약도 외부 실행 소유권의 부재가 확인돼야
-    // 새 generation을 열 수 있다.
     for old in previous_generations.clone() {
         if af_core::next::managed_unstarted_retired(&records, &task, old.attempt)
             && !allocation_never_admitted(&records, &task, old)
@@ -1091,28 +1087,30 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     let outcome = match resolved {
         Some(resolved) => {
             let leaf_name = format!("task-{task}-{n}");
-            match scope::execute_in_run_leaf(
-                &cx.dir,
-                &cx.w.leader,
-                &cx.w.common,
-                &cx.run,
-                &resolved,
-                false,
-                None,
-                &leaf_name,
-                "task",
+            let leaf_ctx = scope::LeafRunContext {
+                dir: &cx.dir,
+                leader: &cx.w.leader,
+                common: &cx.w.common,
+                run: &cx.run,
+                resolved: &resolved,
+                in_control_leaf: false,
+                takeover_on_drop: None,
+            };
+            let leaf_spec = scope::LeafExecSpec {
+                leaf_name: &leaf_name,
+                role: "task",
                 backend,
-                &profile,
-                &[],
-                &argv,
+                profile: &profile,
+                protected_parents: &[],
+                argv: &argv,
                 limits,
-                Some(scope::TaskLeafAdmission {
+                task_admission: Some(scope::TaskLeafAdmission {
                     lock,
                     task: &task,
                     attempt: n,
                 }),
-                &mut record_admission,
-            ) {
+            };
+            match scope::execute_in_run_leaf(&leaf_ctx, leaf_spec, &mut record_admission) {
                 scope::LeafExecResult::Ran {
                     outcome,
                     deferred_task_cleanup,

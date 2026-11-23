@@ -736,6 +736,9 @@ fn run_cleanup_ro(
             if run_index_lock_exists(common, records) {
                 pending.push("index_lock".to_owned());
             }
+            if run_has_stale_files(run_dir, timer_cap) {
+                pending.push("stale_files".to_owned());
+            }
         }
         "done" => {
             if scope_view.frozen {
@@ -1305,5 +1308,72 @@ mod tests {
             "WORKING"
         );
         assert_eq!(card_state(&base_live()), "IDLE");
+    }
+
+    #[test]
+    fn paused_run_with_stale_files_projects_pending_cleanup() {
+        let base =
+            std::env::temp_dir().join(format!("af-board-paused-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let leader = base.join("leader");
+        let common = base.join("common");
+        let rid = "0192f3a4-5b6c-7000-8000-000000000012";
+        let run_dir = common.join("agent-flow").join("runs").join(rid);
+        fs::create_dir_all(&leader).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let dir = crate::store::RunDir::open(&common, rid).unwrap();
+        let lock = dir.lock().unwrap();
+        let mut created = crate::start::record(
+            "run.created",
+            json!({
+                "kit_version": "x",
+                "render_format": "r",
+                "pricing_digest": "d",
+                "prompt_protocol_digest": "d",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "b0",
+                "cost": {"coverage": "c"},
+            }),
+            crate::start::controller_actor(),
+            None,
+            None,
+        );
+        created.insert("run".into(), json!(rid));
+        let line = af_core::ledger::seal_genesis(rid, created).unwrap();
+        fs::write(run_dir.join("ledger.jsonl"), line).unwrap();
+        let read = af_core::read(&dir.read_ledger_quiet().unwrap(), rid);
+        let mut paused = crate::start::record(
+            "run.paused",
+            json!({"cause": "user"}),
+            crate::start::controller_actor(),
+            None,
+            None,
+        );
+        paused.insert("run".into(), json!(rid));
+        assert!(
+            dir.append_locked(&lock, paused, read.ledger.tail_hash())
+                .is_ok()
+        );
+        drop(lock);
+
+        fs::write(
+            run_dir.join("guard.pid"),
+            br#"{"pid":999999999,"start_time":1}"#,
+        )
+        .unwrap();
+        let cleanups = pending_run_cleanups_ro(&leader, &common);
+        assert_eq!(cleanups.len(), 1, "cleanups={cleanups:?}");
+        assert_eq!(cleanups[0]["run"], json!(rid));
+        let pending = cleanups[0]["pending"].as_array().unwrap();
+        assert!(pending.iter().any(|v| v == "stale_files"), "{pending:?}");
+        let recovery = cleanups[0]["recovery"].as_array().unwrap();
+        assert!(recovery.is_empty(), "{recovery:?}");
+
+        fs::remove_file(run_dir.join("guard.pid")).unwrap();
+        assert!(pending_run_cleanups_ro(&leader, &common).is_empty());
+        let _ = fs::remove_dir_all(&base);
     }
 }

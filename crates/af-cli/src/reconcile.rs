@@ -3053,7 +3053,7 @@ fn reconcile_one_run_with_actor_cleanup(
             "aborted"
         }
         "paused" => {
-            reconcile_paused(leader, common, rid, dl, from_guard, done_out, pending_out);
+            reconcile_paused(common, rid, dl, from_guard, done_out, pending_out);
             "paused"
         }
         "done" => reconcile_done(
@@ -3395,7 +3395,6 @@ fn read_paused_records(dir: &RunDir, rid: &str, pending: &mut Vec<Value>) -> Opt
 }
 
 pub(crate) fn reconcile_paused(
-    leader: &Path,
     common: &Path,
     rid: &str,
     dl: Instant,
@@ -3403,8 +3402,26 @@ pub(crate) fn reconcile_paused(
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
-    let _ = leader;
-    let _ = from_guard;
+    let pending_before = pending_out.len();
+    reconcile_paused_inner(common, rid, dl, done_out, pending_out);
+    run_step8_stale_with_guard(
+        common,
+        rid,
+        dl,
+        pending_out.len() == pending_before,
+        from_guard,
+        done_out,
+        pending_out,
+    );
+}
+
+fn reconcile_paused_inner(
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
     let dir = match RunDir::open(common, rid) {
         Ok(d) => d,
         Err(e) => {
@@ -4596,15 +4613,7 @@ fn reconcile_live(
                 if scope::ledger_is_paused(&read.ledger.records) {
                     drop(lock);
                     if Instant::now() < dl {
-                        reconcile_paused(
-                            leader,
-                            common,
-                            rid,
-                            dl,
-                            from_guard,
-                            done_out,
-                            pending_out,
-                        );
+                        reconcile_paused(common, rid, dl, from_guard, done_out, pending_out);
                     } else {
                         push_pending_item(pending_out, "thaw", "desired_changed_to_paused");
                     }
@@ -5999,5 +6008,96 @@ mod k5_reconcile_unit_tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn reconcile_paused_cleans_stale_files_when_converged_and_unconverged() {
+        let base =
+            std::env::temp_dir().join(format!("af-reconcile-paused-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let common = base.join("common");
+        let rid = "0192f3a4-5b6c-7000-8000-000000000011";
+        let run_dir = common.join("agent-flow").join("runs").join(rid);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let dir = crate::store::RunDir::open(&common, rid).unwrap();
+        let lock = dir.lock().unwrap();
+        let mut created = crate::start::record(
+            "run.created",
+            json!({
+                "kit_version": "x",
+                "render_format": "r",
+                "pricing_digest": "d",
+                "prompt_protocol_digest": "d",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "b0",
+                "cost": {"coverage": "c"},
+            }),
+            crate::start::controller_actor(),
+            None,
+            None,
+        );
+        created.insert("run".into(), json!(rid));
+        let line = af_core::ledger::seal_genesis(rid, created).unwrap();
+        fs::write(run_dir.join("ledger.jsonl"), line).unwrap();
+        let read = af_core::read(&dir.read_ledger_quiet().unwrap(), rid);
+        let mut paused = crate::start::record(
+            "run.paused",
+            json!({"cause": "user"}),
+            crate::start::controller_actor(),
+            None,
+            None,
+        );
+        paused.insert("run".into(), json!(rid));
+        assert!(
+            dir.append_locked(&lock, paused, read.ledger.tail_hash())
+                .is_ok()
+        );
+        drop(lock);
+
+        fs::write(
+            run_dir.join("guard.pid"),
+            br#"{"pid":999999999,"start_time":1}"#,
+        )
+        .unwrap();
+        fs::write(run_dir.join("abort.intent.999999999.1.tmp"), b"").unwrap();
+
+        let mut done = Vec::new();
+        let mut pending = Vec::new();
+        reconcile_paused(
+            &common,
+            rid,
+            Instant::now() + Duration::from_secs(5),
+            false,
+            &mut done,
+            &mut pending,
+        );
+        assert!(pending.is_empty(), "pending={pending:?}");
+        assert!(done.iter().any(|d| d == "stale_files"), "done={done:?}");
+        assert!(!run_dir.join("guard.pid").exists());
+        assert!(!run_dir.join("abort.intent.999999999.1.tmp").exists());
+
+        fs::remove_file(run_dir.join("ledger.jsonl")).unwrap();
+        fs::create_dir(run_dir.join("ledger.jsonl")).unwrap();
+        fs::write(run_dir.join("abort.intent.999999999.1.tmp"), b"").unwrap();
+        let mut done2 = Vec::new();
+        let mut pending2 = Vec::new();
+        reconcile_paused(
+            &common,
+            rid,
+            Instant::now() + Duration::from_secs(5),
+            false,
+            &mut done2,
+            &mut pending2,
+        );
+        assert!(
+            pending2.iter().any(|p| p["what"] == "ledger_unreadable"),
+            "pending2={pending2:?}"
+        );
+        assert!(done2.iter().any(|d| d == "stale_files"), "done2={done2:?}");
+        assert!(!run_dir.join("abort.intent.999999999.1.tmp").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

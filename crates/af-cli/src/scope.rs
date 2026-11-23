@@ -815,8 +815,6 @@ fn remove_receipts_checked(common: &Path, run: &str, paused: bool) -> io::Result
         if name == "." || name == ".." {
             continue;
         }
-        // 잎을 먼저 지워도 task의 원래 감독자가 빈 잎을 확인하고
-        // 종료를 기록할 때까지 그 감독자의 승인 영수증은 남긴다.
         if paused
             && let Some(leaf) = name.strip_suffix(".json")
             && leaf.starts_with("task-")
@@ -4796,30 +4794,51 @@ pub(crate) struct TaskLeafAdmission<'a> {
     pub attempt: u64,
 }
 
-/// Run a sandboxed verify/provision/review child inside its own Grade A leaf
-/// (`verify-<seq>`, `provision-<seq>`, `review-<seq>-<n>`) following CONTRACTS.md §5.2 item 2
-/// (§5.1 steps 1–2–5–6–7, `StdioMode::Pipe`, `LeafPostCleanup::Verified`, 0.5s `abort.intent`
-/// watch honoring `sup_watch`, `run.lock` released in `after_admit_byte`, and strict 2s
-/// SIGTERM teardown budget).
-#[allow(clippy::too_many_arguments)]
-pub fn execute_in_run_leaf(
-    dir: &RunDir,
-    leader: &Path,
-    common: &Path,
-    run: &str,
-    resolved: &ResolvedScope,
-    in_control_leaf: bool,
-    takeover_on_drop: Option<&Arc<AtomicBool>>,
-    leaf_name: &str,
-    role: &str,
-    backend: af_sandbox::Backend,
-    profile: &af_sandbox::Profile,
-    protected_parents: &[PathBuf],
-    argv: &[std::ffi::OsString],
-    limits: Limits,
-    task_admission: Option<TaskLeafAdmission<'_>>,
+pub(crate) struct LeafRunContext<'a> {
+    pub dir: &'a RunDir,
+    pub leader: &'a Path,
+    pub common: &'a Path,
+    pub run: &'a str,
+    pub resolved: &'a ResolvedScope,
+    pub in_control_leaf: bool,
+    pub takeover_on_drop: Option<&'a Arc<AtomicBool>>,
+}
+
+pub(crate) struct LeafExecSpec<'a> {
+    pub leaf_name: &'a str,
+    pub role: &'a str,
+    pub backend: af_sandbox::Backend,
+    pub profile: &'a af_sandbox::Profile,
+    pub protected_parents: &'a [PathBuf],
+    pub argv: &'a [std::ffi::OsString],
+    pub limits: Limits,
+    pub task_admission: Option<TaskLeafAdmission<'a>>,
+}
+
+pub(crate) fn execute_in_run_leaf(
+    ctx: &LeafRunContext<'_>,
+    spec: LeafExecSpec<'_>,
     on_admit: RecordLeafAdmission<'_>,
 ) -> LeafExecResult {
+    let LeafRunContext {
+        dir,
+        leader,
+        common,
+        run,
+        resolved,
+        in_control_leaf,
+        takeover_on_drop,
+    } = *ctx;
+    let LeafExecSpec {
+        leaf_name,
+        role,
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        task_admission,
+    } = spec;
     let refused_clean = |msg: String, code: u8| LeafExecResult::Refused {
         msg,
         code,
@@ -5278,9 +5297,6 @@ pub fn execute_in_run_leaf(
         Ok(LeafCleanupStatus { emptied, removed })
     };
 
-    // `confine: false` because `verify_profile` / `reviewer_profile` already applies
-    // strict allow-list Landlock confinement in `prepared.confine_in_child()`, forbidding
-    // writes to `/sys/fs/cgroup`.
     let leaf_opts =
         LeafAdmission::new(&leaf, StdioMode::Pipe, role == "task", JOIN_CONFIRM_TIMEOUT)
             .with_post_cleanup(&mut post_cleanup)

@@ -2676,3 +2676,176 @@ def test_fanout_stop_rechecks_proof_after_cleanup_lock_timeout(tmp_path: Path) -
         _kill_proc(worker)
         sh.af(repo, "abort", "--run", run, extra_env=env)
         harness.cleanup_scope_root(root)
+
+
+def test_pause_and_resume_preserve_0_and_4_on_stdout_write_error(tmp_path: Path) -> None:
+    binary = harness.seam_af_bin()
+    ctx, root, started, _ = _setup_scoped_run(tmp_path, binary=binary)
+    run = started.run_id
+    assert run
+    report = tmp_path / "worker.json"
+    wstatus = tmp_path / "worker.status"
+    sup = None
+
+    def run_broken_stdout(args: list[str], extra_env: dict[str, str | None]) -> tuple[int, str]:
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        proc = subprocess.Popen(
+            [str(binary), *args],
+            cwd=ctx.path,
+            stdout=w_fd,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=harness._build_env(
+                _merged_test_env(extra_env),
+                state_root=ctx.state_root,
+                home=ctx.home,
+            ),
+            umask=0o022,
+        )
+        os.close(w_fd)
+        _, err = proc.communicate(timeout=25.0)
+        return proc.returncode, err
+
+    def board_row() -> dict:
+        board = harness.run_af_env(
+            ["status", "--board", "--run", run],
+            cwd=ctx.path,
+            binary=binary,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=HUMAN_ENV,
+            timeout=10.0,
+        )
+        assert board.returncode == 0, board.stdout + board.stderr
+        [row] = json.loads(board.stdout)["runs"]
+        return row
+
+    try:
+        sup = _spawn_worker(
+            ctx,
+            run,
+            binary=binary,
+            worker_args=["--ignore-term", "--report", str(report)],
+            status_file=wstatus,
+        )
+        _wait_worker_report(report, sup)
+
+        rc_pause4, err_pause4 = run_broken_stdout(
+            ["pause", "--run", run],
+            {**HUMAN_ENV, "AF_TEST_DISABLE": "cgroup_kill,sweep,guard,timer,sup_watch"},
+        )
+        assert rc_pause4 == 4, err_pause4
+        assert board_row()["card_state"] == "PAUSED"
+
+        rc_resume4, err_resume4 = run_broken_stdout(
+            ["resume", "--run", run],
+            {**HUMAN_ENV, "AF_TEST_DISABLE": "cgroup_kill,sweep,guard,timer,sup_watch"},
+        )
+        assert rc_resume4 == 4, err_resume4
+        assert board_row()["card_state"] == "PAUSED"
+
+        _kill_proc(sup)
+        sup = None
+        rec = harness.run_af_env(
+            ["reconcile", "--run", run],
+            cwd=ctx.path,
+            binary=binary,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"}),
+            timeout=20.0,
+        )
+        assert rec.returncode == 0, rec.stdout + rec.stderr
+
+        rc_resume0, err_resume0 = run_broken_stdout(["resume", "--run", run], HUMAN_ENV)
+        assert rc_resume0 == 0, err_resume0
+        resumed_row = board_row()
+        assert resumed_row["card_state"] == "IDLE"
+        assert resumed_row["attempt"] == 2
+
+        rc_pause0, err_pause0 = run_broken_stdout(["pause", "--run", run], HUMAN_ENV)
+        assert rc_pause0 == 0, err_pause0
+        assert board_row()["card_state"] == "PAUSED"
+    finally:
+        _kill_proc(sup)
+        _teardown_run(ctx, run, binary)
+        harness.cleanup_scope_root(root)
+
+
+def test_reconcile_paused_cleans_stale_files_and_board_projects_stale_files(tmp_path: Path) -> None:
+    binary = harness.seam_af_bin()
+    ctx, root, started, _ = _setup_scoped_run(tmp_path, binary=binary)
+    run = started.run_id
+    assert run
+    run_dir = ctx.common / "agent-flow" / "runs" / run
+
+    def board_row() -> dict:
+        board = harness.run_af_env(
+            ["status", "--board", "--run", run],
+            cwd=ctx.path,
+            binary=binary,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=HUMAN_ENV,
+            timeout=10.0,
+        )
+        assert board.returncode == 0, board.stdout + board.stderr
+        [row] = json.loads(board.stdout)["runs"]
+        return row
+
+    try:
+        paused = harness.run_af_env(
+            ["pause", "--run", run],
+            cwd=ctx.path,
+            binary=binary,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "guard,sup_watch,timer,sweep"}),
+            timeout=25.0,
+        )
+        assert paused.returncode == 0, paused.stdout + paused.stderr
+
+        ab_dead = harness.run_af_env(
+            ["abort", "--run", run],
+            cwd=ctx.path,
+            binary=binary,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(
+                {
+                    "AF_TEST_FAULT": "abort.intent_linked:kill",
+                    "AF_TEST_DISABLE": "guard,sup_watch,timer,sweep",
+                }
+            ),
+            timeout=20.0,
+        )
+        assert ab_dead.returncode != 0
+        dead_tmps = sorted(run_dir.glob("abort.intent.*.tmp"))
+        assert len(dead_tmps) == 1, dead_tmps
+
+        before = board_row()
+        assert before["card_state"] == "PAUSED"
+        assert "stale_files" in before["cleanup"]["pending"], before
+
+        rec = harness.run_af_env(
+            ["reconcile", "--run", run],
+            cwd=ctx.path,
+            binary=binary,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=HUMAN_ENV,
+            timeout=25.0,
+        )
+        assert rec.returncode == 0, rec.stdout + rec.stderr
+        body = json.loads(rec.stdout)
+        assert body["converged"] is True, body
+        assert body["pending"] == [], body
+        assert "stale_files" in body["done"], body
+        assert not dead_tmps[0].exists()
+
+        after = board_row()
+        assert after["cleanup"]["pending"] == [], after
+    finally:
+        _teardown_run(ctx, run, binary)
+        harness.cleanup_scope_root(root)
