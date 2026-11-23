@@ -278,16 +278,17 @@ fn merge_and_confirm_pr(
 ) -> Result<Confirmation, MergeError> {
     let gh_bin =
         find_gh().ok_or_else(|| ("merge: `gh` executable not found in PATH".to_owned(), 1))?;
-    if !opts.observed
-        && let MergeRequest::Uncertain(why) = request_pr_merge_with_timeout(
+    if !opts.observed {
+        require_direct_merge_branch(&gh_bin, leader, pr)?;
+        if let MergeRequest::Uncertain(why) = request_pr_merge_with_timeout(
             Command::new(&gh_bin),
             leader,
             &pr.url,
             &pr.sha,
             NETWORK_CMD_TIMEOUT,
-        )?
-    {
-        return Ok(Confirmation::Pending(why));
+        )? {
+            return Ok(Confirmation::Pending(why));
+        }
     }
     match confirm_pr_with_timeout(
         Command::new(&gh_bin),
@@ -301,6 +302,64 @@ fn merge_and_confirm_pr(
             "merge: post-merge confirmation failed: {why}"
         ))),
         Err(err) => Err(err),
+    }
+}
+
+fn require_direct_merge_branch(
+    gh_bin: &Path,
+    leader: &Path,
+    pr: &PrOpened,
+) -> Result<(), MergeError> {
+    let invalid_url = || ("merge: invalid recorded pull request URL".to_owned(), 1);
+    let rest = pr
+        .url
+        .strip_prefix("https://")
+        .or_else(|| pr.url.strip_prefix("http://"))
+        .ok_or_else(invalid_url)?;
+    let path = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches('/');
+    let [host, owner, repo, "pull", number] = path.split('/').collect::<Vec<_>>()[..] else {
+        return Err(invalid_url());
+    };
+    if [host, owner, repo].into_iter().any(|part| {
+        !part.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    }) || number.parse::<u64>().ok() != Some(pr.number)
+    {
+        return Err(invalid_url());
+    }
+    let unknown_queue = || {
+        (
+            "merge: cannot verify base branch merge queue policy".to_owned(),
+            1,
+        )
+    };
+    let mut gh = Command::new(gh_bin);
+    gh.args([
+        "api", "--hostname", host, "graphql", "-f",
+        "query=query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){mergeQueue{id}}}}",
+        "-f", &format!("owner={owner}"), "-f", &format!("repo={repo}"),
+        "-F", &format!("number={}", pr.number),
+    ]).current_dir(leader);
+    let result = run_cmd_bounded(gh, NETWORK_CMD_TIMEOUT).map_err(|_| unknown_queue())?;
+    if !result.success() {
+        return Err(unknown_queue());
+    }
+    let data: Value = serde_json::from_slice(&result.stdout).map_err(|_| unknown_queue())?;
+    if data.get("errors").is_some() {
+        return Err(unknown_queue());
+    }
+    match data.pointer("/data/repository/pullRequest/mergeQueue") {
+        Some(Value::Null) => Ok(()),
+        Some(Value::Object(queue)) if queue.get("id").and_then(Value::as_str).is_some() => {
+            Err(("merge: base branch requires a merge queue".to_owned(), 2))
+        }
+        _ => Err(unknown_queue()),
     }
 }
 
@@ -1218,6 +1277,7 @@ mod tests {
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.calls"
 case "$*" in
+    'api --hostname github.com graphql '*'-f owner=example -f repo=repo -F number=42') printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"mergeQueue":null}}}}}}}}' ;;
     '{merge_call}') exit 0 ;;
     '{view_call}') printf '%s' '{{"state":"MERGED","headRefOid":"{SHA}"}}' ;;
     *) exit 1 ;;
@@ -1242,7 +1302,14 @@ esac
                 merge_and_confirm_pr(&dir, &opts, &pr, || Some(gh.clone())),
                 Ok(Confirmation::Confirmed)
             ));
-            assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected_calls);
+            let calls = std::fs::read_to_string(&calls).unwrap();
+            if !opts.observed {
+                let (preflight, remaining) = calls.split_once('\n').unwrap();
+                assert!(preflight.starts_with("api --hostname github.com graphql "));
+                assert_eq!(remaining, expected_calls);
+            } else {
+                assert_eq!(calls, expected_calls);
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

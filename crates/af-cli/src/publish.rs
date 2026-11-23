@@ -300,6 +300,60 @@ fn looks_like_remote_url(url: &str) -> bool {
     url.contains("://") || has_colon_before_slash(url)
 }
 
+fn ssh_command_for_alias(git_bin: &Path, ssh_bin: &Path, leader: &Path) -> Option<Command> {
+    let mut config = Command::new(git_bin);
+    config
+        .args([
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^(core\.sshcommand|remote\.origin\.receivepack)$",
+        ])
+        .env_remove("GIT_CONFIG")
+        .current_dir(leader);
+    let out = run_cmd_bounded(config, Duration::from_secs(10)).ok()?;
+    if out.timed_out || !matches!(out.exit_code, Some(0 | 1)) {
+        return None;
+    }
+    let mut configured = None;
+    for entry in std::str::from_utf8(&out.stdout)
+        .ok()?
+        .split_terminator('\0')
+    {
+        let (key, value) = entry.split_once('\n')?;
+        if key != "core.sshcommand" {
+            return None;
+        }
+        configured = Some(value);
+    }
+    let env_command = std::env::var_os("GIT_SSH_COMMAND");
+    let command = match env_command.as_deref() {
+        Some(value) => Some(value.to_str()?),
+        None => configured,
+    };
+    if let Some(command) = command {
+        if command.contains(['\0', '\n', '\r', '$', '`', ';', '&', '|', '<', '>']) {
+            return None;
+        }
+        let words = af_install::claude::shell_words(command)?;
+        let (executable, options) = words.split_first()?;
+        if Path::new(executable).file_name()? != "ssh" {
+            return None;
+        }
+        let mut cmd = Command::new(executable);
+        cmd.args(options);
+        return Some(cmd);
+    }
+    if let Some(executable) = std::env::var_os("GIT_SSH") {
+        if Path::new(&executable).file_name()? != "ssh" {
+            return None;
+        }
+        return Some(Command::new(executable));
+    }
+    Some(Command::new(ssh_bin))
+}
+
 fn resolve_github_ssh_alias(
     git_bin: &Path,
     ssh_bin: &Path,
@@ -316,39 +370,22 @@ fn resolve_github_ssh_alias(
         return None;
     }
     let slug = parse_repo_slug(path.trim_end_matches('/'))?;
-    if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
-        return None;
-    }
-
-    let mut config = Command::new(git_bin);
-    config
-        .args([
-            "config",
-            "--includes",
-            "--name-only",
-            "--get-regexp",
-            r"^(core\.sshcommand|remote\.origin\.receivepack)$",
-        ])
-        .env_remove("GIT_CONFIG")
-        .current_dir(leader);
-    let out = run_cmd_bounded(config, Duration::from_secs(10)).ok()?;
-    if out.timed_out || out.exit_code != Some(1) {
-        return None;
-    }
-
     let receive_pack = format!("git-receive-pack '{path}'");
-    let mut ssh = Command::new(ssh_bin);
+    let mut ssh = ssh_command_for_alias(git_bin, ssh_bin, leader)?;
     ssh.args(["-G", "--", destination, &receive_pack])
         .current_dir(leader);
     let out = run_cmd_bounded(ssh, Duration::from_secs(10)).ok()?;
     if !out.success() {
         return None;
     }
-    let hostname = std::str::from_utf8(&out.stdout)
-        .ok()?
+    let config = std::str::from_utf8(&out.stdout).ok()?;
+    let hostname = config
         .lines()
         .find_map(|line| line.strip_prefix("hostname "))?;
-    hostname.eq_ignore_ascii_case("github.com").then_some(slug)
+    let port = config.lines().find_map(|line| line.strip_prefix("port "))?;
+    ((hostname.eq_ignore_ascii_case("github.com") && port == "22")
+        || (hostname.eq_ignore_ascii_case("ssh.github.com") && port == "443"))
+        .then_some(slug)
 }
 
 fn is_local_git_repo(git_bin: &Path, leader: &Path, target: &std::ffi::OsStr) -> bool {
@@ -464,7 +501,7 @@ fn resolve_origin_push_slug(
                 )
             })
     } else {
-        let local_path = if first.starts_with("~/") {
+        let local_path = if first.starts_with('~') && first.contains('/') {
             PathBuf::from(first)
         } else {
             leader.join(first)
@@ -1439,6 +1476,17 @@ mod tests {
         let resolve = || resolve_origin_push_slug(&git_bin, Path::new("/dev/null"), &leader);
         assert_eq!(resolve(), Ok(None));
 
+        let user = Command::new("id").arg("-un").output().unwrap();
+        assert!(user.status.success());
+        let login = std::str::from_utf8(&user.stdout).unwrap().trim();
+        let named = format!(
+            "~{login}/{}{}",
+            "../".repeat(32),
+            bare.strip_prefix("/").unwrap().display()
+        );
+        git(&["remote", "set-url", "--push", "origin", &named]);
+        assert_eq!(resolve(), Ok(None));
+
         let literal_tilde_path = leader.join("~/missing.git");
         git(&["init", "--bare", "-q", literal_tilde_path.to_str().unwrap()]);
         git(&["remote", "set-url", "--push", "origin", "~/missing.git"]);
@@ -1465,7 +1513,7 @@ mod tests {
         let ssh_bin = dir.join("fixture-ssh");
         std::fs::write(
             dir.join("ssh_config"),
-            "Host github-work\n  HostName github.com\n  User git\nHost other-work\n  HostName example.invalid\n  User git\n",
+            "Host github-work\n  HostName github.com\n  User git\nHost github-443\n  HostName ssh.github.com\n  Port 443\n  User git\nHost other-work\n  HostName example.invalid\n  User git\n",
         )
         .unwrap();
         std::fs::write(
@@ -1493,6 +1541,19 @@ mod tests {
             "git@github-work:example/repo.git",
         ]);
         assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "github-443:example/repo.git",
+        ]);
+        assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+
+        let config = af_install::claude::shell_quote(dir.join("ssh_config").to_str().unwrap());
+        git(&["config", "core.sshCommand", &format!("ssh -F {config}")]);
+        assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+        git(&["config", "--unset", "core.sshCommand"]);
 
         for url in [
             "other-work:example/repo.git",

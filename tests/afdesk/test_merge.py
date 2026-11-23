@@ -268,6 +268,19 @@ import time
 path = Path(sys.argv[1])
 args = sys.argv[2:]
 pr = json.loads(path.read_text(encoding="utf-8"))
+
+if args[:1] == ["api"]:
+    if args[1:5] != ["--hostname", "github.com", "graphql", "-f"] or "mergeQueue" not in args[5]:
+        sys.exit("unexpected merge queue preflight")
+    pr.setdefault("preflights", []).append(args)
+    path.write_text(json.dumps(pr), encoding="utf-8")
+    mode = os.environ.get("GH_QUEUE_MODE")
+    if mode == "unavailable":
+        sys.exit("queue status unavailable")
+    queue = {"id": "test-queue"} if mode == "required" else None
+    print(json.dumps({"data": {"repository": {"pullRequest": {"mergeQueue": queue}}}}))
+    sys.exit(0)
+
 pr["calls"].append(args)
 path.write_text(json.dumps(pr), encoding="utf-8")
 
@@ -328,6 +341,14 @@ def _merge_call(sha: str) -> list[str]:
 
 def _view_call() -> list[str]:
     return ["pr", "view", PR_URL, "--json", "state,headRefOid"]
+
+
+def _queue_call() -> list[str]:
+    return [
+        "api", "--hostname", "github.com", "graphql", "-f",
+        "query=query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){mergeQueue{id}}}}",
+        "-f", "owner=example", "-f", "repo=repo", "-F", "number=42",
+    ]
 
 
 def test_merge_help(tmp_path: Path):
@@ -436,6 +457,7 @@ def test_merge_passes_match_head_commit(tmp_path: Path):
         "state": "MERGED",
         "headRefOid": done_sha,
         "calls": [_merge_call(done_sha), _view_call()],
+        "preflights": [_queue_call()],
     }
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
     again = harness.run_af_env(
@@ -575,7 +597,29 @@ def test_merge_refuses_head_moved_between_query_and_merge(tmp_path: Path):
         "state": "OPEN",
         "headRefOid": MOVED_SHA,
         "calls": [_view_call(), _merge_call(done_sha)],
+        "preflights": [_queue_call()],
     }
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
+
+
+@pytest.mark.parametrize(("mode", "exit_code"), [("required", 2), ("unavailable", 1)])
+def test_merge_requires_verified_direct_branch(tmp_path: Path, mode: str, exit_code: int):
+    repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
+    _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
+    gh_dir = tmp_path / "gh-bin"
+    pr = _create_fake_gh(gh_dir, done_sha)
+    result = harness.run_af_env(
+        ["merge", "--run", run.run_id, "--expect", done_sha],
+        env={
+            "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "AF_HUMAN_SURFACE": "1",
+            "GH_QUEUE_MODE": mode,
+        },
+        cwd=repo.path, binary=af, state_root=state, home=home,
+    )
+    assert result.returncode == exit_code, result.stdout + result.stderr
+    assert "merge queue" in result.stderr
+    assert _read_pr(pr) == {"state": "OPEN", "headRefOid": done_sha, "calls": [], "preflights": [_queue_call()]}
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
 
 
