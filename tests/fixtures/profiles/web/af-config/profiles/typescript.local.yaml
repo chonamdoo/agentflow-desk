@@ -1,6 +1,6 @@
 gates:
   - id: test
-    command: [npm, test]
+    command: [node, ./node_modules/vitest/vitest.mjs, run]
     required: true
     phase: pre-push
   - id: lint

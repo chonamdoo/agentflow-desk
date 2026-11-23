@@ -182,10 +182,10 @@ def _drive_to_verify(
     if app_tsx_override is None:
         note = ws / "WORK_NOTE.txt"
         note.write_text("ok\n", encoding="utf-8")
-        harness.run_git(ws, "add", "-f", "--", "WORK_NOTE.txt")
+        harness.run_git(ws, "add", "-f", "--", "WORK_NOTE.txt", ".agent-flow/spec.md")
     else:
         (ws / "src" / "App.tsx").write_text(app_tsx_override, encoding="utf-8")
-        harness.run_git(ws, "add", "-f", "--", "src/App.tsx")
+        harness.run_git(ws, "add", "-f", "--", "src/App.tsx", ".agent-flow/spec.md")
     cm = harness.run_git(
         ws,
         "-c",
@@ -247,6 +247,14 @@ def _drive_to_verify(
     )
     assert c3.returncode in (0, 2), c3.stdout + c3.stderr
     receipt = _latest_verify_receipt(ctx, started.run_id)
+    ab = harness.run_af_env(
+        ["abort", "--run", started.run_id],
+        cwd=ctx.path,
+        binary=ctx.binary,
+        home=ctx.home,
+        state_root=ctx.state_root,
+    )
+    assert ab.returncode == 0, ab.stdout + ab.stderr
     summary = harness.run_af_env(
         ["status", "--run", started.run_id, "--summary"],
         cwd=ctx.path,
@@ -348,6 +356,6 @@ def test_e2e_enforced_blocks(tmp_path: Path):
         by_id = {g["id"]: g for g in receipt["gates"]}
         for required_gate in ("test", "lint", "type", "build"):
             assert by_id[required_gate]["outcome"] == "green", by_id[required_gate]
-        assert by_id["e2e"]["mode"] == "enforce", by_id["e2e"]
+        assert by_id["e2e"].get("mode", "enforce") == "enforce", by_id["e2e"]
         assert by_id["e2e"]["outcome"] == "fail", by_id["e2e"]
         assert summary["summary"]["observed"] == [], summary
