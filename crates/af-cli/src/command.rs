@@ -301,7 +301,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
     let run = resolve(w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(w, &views, &run)?;
     let dir = open_run(&w.common, &run)?;
-    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&dir, &run)?;
     let read = read_records(&dir)?;
     if read.error.is_some() {
         return answer("unknown", "ledger unreadable; no action attempted", 1);
@@ -390,7 +390,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    let lock = fresh.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&fresh, &run)?;
     // Waiting for the lock is another replacement window. Reopen once more
     // after acquiring it instead of comparing only two stale handles.
     let canonical = open_run(&w.common, &run)?;
@@ -422,6 +422,10 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
     ) {
         return result;
     }
+    // CONTRACTS.md §6.5: check `abort.intent` immediately under `run.lock` before applying a new action.
+    if let Err((msg, code)) = crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock) {
+        return answer(if code == 2 { "superseded" } else { "unknown" }, &msg, code);
+    }
     if reference(&run, &read, request.action.kind()) != request.expected
         || runsel::ended(&read.ledger.records)
     {
@@ -434,11 +438,18 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
     if pinned_kit(&read.ledger.records).is_some_and(|v| v != VERSION) {
         return answer("rejected", "run belongs to a different kit version", 2);
     }
-    let principal = principal::of_run(&read.ledger.records);
+    let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
     let next = read.ledger.records.len() as u64 + 1;
     let mut batch = Vec::new();
     let result = match request.action {
         Action::Approve { token } => {
+            if principal::is_in_scope(Some(&w.common), Some(&run)) {
+                return answer(
+                    "rejected",
+                    "approval cannot be executed from inside an execution scope",
+                    2,
+                );
+            }
             let fold = af_core::next::fold(&read.ledger.records);
             if let Some((count, digest)) = fold.revision_ack_due() {
                 if !matches!(principal, Principal::Human | Principal::Harness)
@@ -476,6 +487,14 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             CommandResult::Approval { ack_seq: next }
         }
         Action::Takeover {} => {
+            if principal == Principal::Worker || principal::is_in_scope(Some(&w.common), Some(&run))
+            {
+                return answer(
+                    "rejected",
+                    "takeover cannot be executed from inside an execution scope",
+                    2,
+                );
+            }
             if opts.select.worktree.is_none() {
                 return answer("rejected", "takeover requires --worktree", 2);
             }
@@ -496,7 +515,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             ));
             batch.push(rec(
                 "cost.call",
-                start::host_cost_call(rotated),
+                start::host_cost_call(rotated).map_err(|e| (format!("random: {e}"), 1))?,
                 Some(&task),
                 Some(rotated),
             ));
@@ -533,9 +552,11 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
                 let mut writer = Writer {
                     dir: &dir,
                     lock: Some(lock),
+                    commit_gate: None,
                     run: run.clone(),
                     records: Vec::new(),
                     appended: Vec::new(),
+                    post_rename_pending: false,
                 };
                 let collected = writer.reload().and_then(|()| {
                     let ws = runsel::integration_ws(&writer.records);
@@ -554,15 +575,26 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             }
             applied(&receipt, true)
         }
+        Err(AppendError::AbortedIntent) => {
+            let _ = crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock);
+            answer(
+                "superseded",
+                "run_not_live: run has pending abort intent; no next action attempted",
+                2,
+            )
+        }
         Err(AppendError::Conflict) => {
             answer("superseded", "ledger moved; no next action attempted", 2)
         }
-        Err(AppendError::Io(_)) => {
+        Err(AppendError::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+            answer("busy", &format!("busy: {e}"), 3)
+        }
+        Err(AppendError::Io(_)) | Err(AppendError::DurabilityPending(_)) => {
             // A rename can have committed even when directory fsync failed.
             // Reopen the canonical path; never blindly retry the effects.
             drop(lock);
             let fresh = open_run(&w.common, &run)?;
-            let held = fresh.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+            let held = crate::scope::lock_run_bounded(&fresh, &run)?;
             let read = read_records(&fresh)?;
             if read.error.is_none()
                 && let Some(result) = lookup(

@@ -134,7 +134,7 @@ EXHAUSTED_PROVIDER_EXITS = ["override", "continue"]
 # --- named states (§14.1 rows, the formerly unnamed states, R13/R14/product-gaps) -------
 
 STATES: dict[str, dict] = {
-    "stale_claim": row(RESUME, ["continue"], [
+    "stale_claim": row(RESUME, ["continue", "abort"], [
         "test_cli_lifecycle::test_ended_run_stale_claim_is_removed_by_continue_and_abort"]),
     "stale_index_lock": row(RESUME, ["continue"], [
         "test_cli_lifecycle::test_clear_stale_lock_removes_only_this_runs_index_lock_under_the_ledger_lock_and_records_a_fact"]),

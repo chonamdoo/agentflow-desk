@@ -303,6 +303,7 @@ fn latest_artifact_digest(records: &[Record]) -> Option<String> {
 // --- the common recorder frame ---------------------------------------------------------------
 
 struct Frame {
+    common: PathBuf,
     run: String,
     dir: RunDir,
     ws: PathBuf,
@@ -348,6 +349,7 @@ fn frame(worktree: &str, run: Option<&str>, allow_leader: bool) -> Result<Frame,
         .max_by_key(|b| b.seq)
         .map(|b| b.session_id);
     Ok(Frame {
+        common: w.common,
         run,
         dir,
         ws,
@@ -358,7 +360,13 @@ fn frame(worktree: &str, run: Option<&str>, allow_leader: bool) -> Result<Frame,
 
 /// The records under the lock, refusing a damaged, newer, foreign-kit or
 /// ended run and a CI principal.
-fn locked_records(f: &Frame) -> Result<(Vec<Record>, Principal), (String, u8)> {
+fn locked_records(
+    f: &Frame,
+    lock: &crate::store::RunLock,
+    allow_worker: bool,
+) -> Result<(Vec<Record>, Principal), (String, u8)> {
+    // CONTRACTS.md §6.5: check `abort.intent` immediately upon acquiring `run.lock`.
+    crate::scope::check_intent_under_lock(&f.dir, &f.common, &f.run, lock)?;
     let read = lifecycle::read_records(&f.dir)?;
     if read.error.is_some() {
         return Err(refuse(format!(
@@ -382,11 +390,19 @@ fn locked_records(f: &Frame) -> Result<(Vec<Record>, Principal), (String, u8)> {
             f.run
         )));
     }
-    let principal = principal::of_run(&records);
+    let principal = principal::of_run_scoped(Some(&f.common), Some(&f.run), &records);
     if principal == Principal::Ci {
         return Err(refuse(
             "a recorder writes a human (chat) or harness decision; this call's principal is ci \
              (D-R15: the principal is derived, never a flag)",
+        ));
+    }
+    if !allow_worker
+        && (principal == Principal::Worker || principal::is_in_scope(Some(&f.common), Some(&f.run)))
+    {
+        return Err(refuse(
+            "human approval/confirmation/override cannot be executed from inside an execution scope \
+             (CONTRACTS.md §5.3)",
         ));
     }
     Ok((records, principal))
@@ -429,11 +445,24 @@ fn append(
         .map_or(af_core::GENESIS.to_owned(), |r| r.hash.clone());
     match f.dir.append_locked(lock, record, &tail) {
         Ok(seq) => Ok(seq),
+        Err(AppendError::AbortedIntent) => {
+            let _ = crate::scope::check_intent_under_lock(&f.dir, &f.common, &f.run, lock);
+            Err((
+                "run_not_live: run has pending abort intent; nothing appended".to_owned(),
+                2,
+            ))
+        }
         Err(AppendError::Conflict) => Err((
             "the ledger changed under the run lock; nothing appended".to_owned(),
             1,
         )),
-        Err(AppendError::Io(e)) => Err((format!("cannot append: {e}"), 1)),
+        Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                Err((format!("busy: {e}"), 3))
+            } else {
+                Err((format!("cannot append: {e}"), 1))
+            }
+        }
     }
 }
 
@@ -480,8 +509,8 @@ fn latest_rev(run: &str, records: &[Record], rev: u64) -> Result<Vec<SpecItem>, 
 
 fn confirm(worktree: &str, rev: u64, delta: &str) -> Outcome {
     let f = frame(worktree, None, false)?;
-    let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
-    let (records, principal) = locked_records(&f)?;
+    let lock = crate::scope::lock_run_bounded(&f.dir, &f.run)?;
+    let (records, principal) = locked_records(&f, &lock, false)?;
     refuse_on_drift(&f.run, &records)?;
     let latest = latest_rev(&f.run, &records, rev)?;
     let rel = artifact_path(&records).unwrap_or_default();
@@ -539,8 +568,8 @@ fn confirm(worktree: &str, rev: u64, delta: &str) -> Outcome {
 
 fn approve(spec_id: &str, worktree: &str, rev: u64) -> Outcome {
     let f = frame(worktree, None, false)?;
-    let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
-    let (records, principal) = locked_records(&f)?;
+    let lock = crate::scope::lock_run_bounded(&f.dir, &f.run)?;
+    let (records, principal) = locked_records(&f, &lock, false)?;
     refuse_on_drift(&f.run, &records)?;
     let items = latest_rev(&f.run, &records, rev)?;
     let Some(item) = items.iter().find(|i| i.spec_id == spec_id) else {
@@ -598,8 +627,8 @@ fn policy_override(key: &str, value: &str, worktree: &str, run: Option<&str>) ->
         )));
     };
     let f = frame(worktree, run, true)?;
-    let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
-    let (records, principal) = locked_records(&f)?;
+    let lock = crate::scope::lock_run_bounded(&f.dir, &f.run)?;
+    let (records, principal) = locked_records(&f, &lock, false)?;
     // Only the envelope the run pinned at `start` (§6·§16): never the
     // current `team.yaml`, which the leader may change mid-run.
     let pinned = records.iter().find_map(|r| match &r.payload {
@@ -652,8 +681,8 @@ fn policy_override(key: &str, value: &str, worktree: &str, run: Option<&str>) ->
 /// as `approval.user_decision`; a later answer to the same id replaces it.
 fn answer(id: &str, worktree: &str, option: Option<u64>, text: Option<&str>) -> Outcome {
     let f = frame(worktree, None, false)?;
-    let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
-    let (records, principal) = locked_records(&f)?;
+    let lock = crate::scope::lock_run_bounded(&f.dir, &f.run)?;
+    let (records, principal) = locked_records(&f, &lock, true)?;
     refuse_on_drift(&f.run, &records)?;
     let Some((opened_seq, opened)) = af_core::decisions::opened(&records)
         .into_iter()

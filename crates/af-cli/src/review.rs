@@ -469,7 +469,7 @@ fn recorded_reviewers(root: &Path) -> Vec<(PathBuf, u32, u64)> {
     for entry in entries.flatten() {
         let ctl = entry.path().join("ctl");
         // Only a dead job's reviewers: a live owner's are its own business.
-        if let Ok(text) = fs::read_to_string(ctl.join("owner"))
+        if let Some(text) = crate::scope::read_small_regular_file(&ctl.join("owner"))
             && let Some((pid, start)) = text.trim().split_once(':')
             && let (Ok(pid), Ok(start)) = (pid.parse(), start.parse())
             && af_sandbox::still_running(pid, start)
@@ -483,7 +483,7 @@ fn recorded_reviewers(root: &Path) -> Vec<(PathBuf, u32, u64)> {
             if !f.file_name().to_string_lossy().starts_with("reviewer-") {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(f.path()) else {
+            let Some(text) = crate::scope::read_small_regular_file(&f.path()) else {
                 continue;
             };
             if let Some((pid, start)) = text.trim().split_once(':')
@@ -501,7 +501,16 @@ fn recorded_reviewers(root: &Path) -> Vec<(PathBuf, u32, u64)> {
 /// was killed) and its session are killed first. `false`: something is
 /// still there after the wait.
 fn end_earlier_reviewers(root: &Path) -> bool {
+    end_earlier_reviewers_until(root, std::time::Instant::now() + Duration::from_secs(5))
+}
+
+fn end_earlier_reviewers_until(root: &Path, budget_deadline: std::time::Instant) -> bool {
     let survivors = recorded_reviewers(root);
+    if !survivors.is_empty() && std::time::Instant::now() >= budget_deadline {
+        return !survivors
+            .iter()
+            .any(|(_, pid, start)| af_sandbox::still_running(*pid, *start));
+    }
     for (_, pid, start) in &survivors {
         if af_sandbox::still_running(*pid, *start) {
             for member in af_sandbox::supervise::session_members(*pid) {
@@ -510,7 +519,7 @@ fn end_earlier_reviewers(root: &Path) -> bool {
             }
         }
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = budget_deadline.min(std::time::Instant::now() + Duration::from_secs(5));
     loop {
         let alive = survivors
             .iter()
@@ -529,7 +538,7 @@ fn end_earlier_reviewers(root: &Path) -> bool {
 }
 
 /// What ending the reviewers of a run's verify directories found (see
-/// [`end_reviewers_by_id`]).
+/// [`end_reviewers_by_id_until`]).
 #[derive(Debug, Default)]
 pub(crate) struct ReviewersEnded {
     /// Reviewer receipts whose process was confirmed gone.
@@ -558,8 +567,29 @@ impl ReviewersEnded {
 /// whose owner is gone but whose reviewer still runs keeps its receipt until
 /// that reviewer is confirmed ended (a root where it is not is reported in
 /// `unconfirmed` — the caller leaves it whole).
-pub(crate) fn end_reviewers_by_id(run: &str) -> ReviewersEnded {
-    end_reviewers_in(&verify::run_roots_by_id(run), end_earlier_reviewers)
+/// Read-only check for in-leaf callers (CONTRACTS.md §4.3(3)): never signals other
+/// sessions; returns `true` only if no earlier dead-owner reviewer is still alive.
+fn earlier_reviewers_gone_readonly(root: &Path) -> bool {
+    let survivors = recorded_reviewers(root);
+    let any_alive = survivors
+        .iter()
+        .any(|(_, pid, start)| af_sandbox::still_running(*pid, *start));
+    if !any_alive {
+        for (file, _, _) in &survivors {
+            let _ = fs::remove_file(file);
+        }
+    }
+    !any_alive
+}
+
+pub(crate) fn end_reviewers_by_id_until(
+    common: Option<&Path>,
+    run: &str,
+    deadline: std::time::Instant,
+) -> ReviewersEnded {
+    end_reviewers_in(&verify::run_roots_by_id_for(common, run), |root| {
+        end_earlier_reviewers_until(root, deadline)
+    })
 }
 
 fn end_reviewers_in(roots: &[PathBuf], end: impl Fn(&Path) -> bool) -> ReviewersEnded {
@@ -580,19 +610,87 @@ fn end_reviewers_in(roots: &[PathBuf], end: impl Fn(&Path) -> bool) -> Reviewers
 
 /// An exhausted allowance must not bypass ending a dead owner's calls.
 /// Failure preserves the PID receipts for another supported recovery try.
-pub fn end_budget_orphans(records: &[Record], run: &str, retry_command: &str) -> Result<(), Fail> {
+#[allow(clippy::too_many_arguments)]
+pub fn end_budget_orphans(
+    dir: &RunDir,
+    common: &Path,
+    lock: &RunLock,
+    records: &[Record],
+    run: &str,
+    retry_command: &str,
+    for_abort_empty_confirmed: bool,
+) -> Result<(), Fail> {
+    end_budget_orphans_until(
+        dir,
+        common,
+        lock,
+        records,
+        run,
+        retry_command,
+        for_abort_empty_confirmed,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn end_budget_orphans_until(
+    dir: &RunDir,
+    common: &Path,
+    lock: &RunLock,
+    records: &[Record],
+    run: &str,
+    retry_command: &str,
+    for_abort_empty_confirmed: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), Fail> {
     if af_core::next::fold(records)
         .policy()
         .is_none_or(|p| p.limits.controller_budget.is_none())
     {
         return Ok(());
     }
-    let root = verify::run_root(records, run)?;
+    // Strictly read-only path computation (ZERO mkdir before control-<pid> join, #143 M3/M4).
+    let root = verify::run_root_path(common, records, run)?;
+    if !root.is_dir() {
+        return Ok(());
+    }
     let stop_failed = std::env::var_os("AF_TEST_BUDGET_STOP_FAIL").is_some()
         && recorded_reviewers(&root)
             .iter()
             .any(|(_, pid, start)| af_sandbox::still_running(*pid, *start));
-    if stop_failed || !end_earlier_reviewers(&root) {
+    let outside = matches!(
+        crate::principal::classify_scope(Some(common), Some(run)),
+        crate::principal::ScopeClass::Outside
+    );
+    // CONTRACTS.md §4.3 / #152 M6 / #153 M1 / #163 M1 / #165 B2: NEVER send individual PID
+    // signals on Grade A scoped runs; after `abort` has already confirmed the scope empty
+    // (`for_abort_empty_confirmed`), verify read-only instead of calling live-only sweep.
+    let gone = !stop_failed
+        && match crate::scope::lookup_run_scope(common, run) {
+            crate::scope::RunScopeLookup::Active { .. } => {
+                if for_abort_empty_confirmed || !outside {
+                    earlier_reviewers_gone_readonly(&root)
+                } else {
+                    crate::scope::sweep_abandoned_review_leaves(dir, common, run, lock)
+                        && earlier_reviewers_gone_readonly(&root)
+                }
+            }
+            crate::scope::RunScopeLookup::NoActiveScope { .. } => {
+                earlier_reviewers_gone_readonly(&root)
+            }
+            crate::scope::RunScopeLookup::Error(_) => false,
+            crate::scope::RunScopeLookup::Unscoped => {
+                if !outside {
+                    earlier_reviewers_gone_readonly(&root)
+                } else {
+                    match deadline {
+                        Some(dl) => end_earlier_reviewers_until(&root, dl),
+                        None => end_earlier_reviewers(&root),
+                    }
+                }
+            }
+        };
+    if !gone {
         return Err((
             format!(
                 "cannot confirm the earlier reviewers ended; PID receipts preserved; retry {retry_command}"
@@ -799,7 +897,8 @@ fn me() -> Option<(u32, u64)> {
 }
 
 fn job_owner(root: &Path) -> Option<(u32, u64)> {
-    let text = fs::read_to_string(root.join(JOB_DIR).join("ctl").join("owner")).ok()?;
+    let text =
+        crate::scope::read_small_regular_file(&root.join(JOB_DIR).join("ctl").join("owner"))?;
     let (pid, start) = text.trim().split_once(':')?;
     Some((pid.parse().ok()?, start.parse().ok()?))
 }
@@ -872,7 +971,7 @@ pub fn retry_due(
 /// and the result (design §14.1 "모델 CLI spawn 후, collect 전", §32.x PR
 /// 15): with no live review-job owner, every reviewer `cost.call{incomplete}`
 /// without a later record of its `call_id` is confirmed `unobserved` once.
-pub fn orphaned_calls(records: &[Record], run: &str) -> Vec<Map<String, Value>> {
+pub fn orphaned_calls(common: &Path, records: &[Record], run: &str) -> Vec<Map<String, Value>> {
     let mut settled = std::collections::BTreeSet::new();
     let mut pending: Vec<&af_core::record::CostCall> = Vec::new();
     for r in records {
@@ -894,7 +993,7 @@ pub fn orphaned_calls(records: &[Record], run: &str) -> Vec<Map<String, Value>> 
     }
     // A live review-job owner still holds its calls (the root exists then:
     // the job made it).
-    if let Ok(root) = verify::run_root(records, run)
+    if let Ok(root) = verify::run_root_path(common, records, run)
         && let Some((pid, start)) = job_owner(&root)
         && af_sandbox::still_running(pid, start)
     {
@@ -927,12 +1026,86 @@ struct Slot {
 
 /// Run the review job `(invocation, sha, min)` (the run lock is not held by
 /// the caller; it is taken for each append).
+fn next_review_seq(root: &Path, min_seq: usize) -> usize {
+    let mut max_existing = 0usize;
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if let Some(n) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("review-"))
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                max_existing = max_existing.max(n);
+            }
+        }
+    }
+    min_seq.max(max_existing.saturating_add(1))
+}
+
+fn review_job_still_valid(
+    records: &[Record],
+    invocation: &str,
+    sha: &str,
+    tree_hash: &str,
+) -> bool {
+    if verify::ended(records) {
+        return false;
+    }
+    let Some((inv, cur_sha, _)) = job(records) else {
+        return false;
+    };
+    if inv != invocation || cur_sha != sha {
+        return false;
+    }
+    let cur_tree = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) if t.sha == sha => {
+                Some(t.tree_hash.clone().unwrap_or_else(|| sha.to_owned()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| sha.to_owned());
+    cur_tree == tree_hash
+}
+
 pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ran, Fail> {
+    struct InterruptGuard;
+    impl Drop for InterruptGuard {
+        fn drop(&mut self) {
+            af_sandbox::interrupt_handlers(false);
+        }
+    }
+    af_sandbox::interrupt_handlers(true);
+    let _interrupt_guard = InterruptGuard;
+
     let mut appended = Vec::new();
     let template = af_install::asset_bytes(TEMPLATE).unwrap_or_default();
     let template_digest = sha256_hex(template);
     budget_pause("before_review_lock");
-    let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    // Declare `scope_ctx_slot` BEFORE `lock` so every early return drops `lock`
+    // before `ControlLeafGuard::drop` runs (#165 M6).
+    let mut scope_ctx_slot: Option<crate::scope::WorkScopeContext> = None;
+    let lock = cx
+        .dir
+        .lock_timeout(crate::scope::GATE_LOCK_TIMEOUT)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() {
+                (
+                    "interrupted; the reviewers were ended and nothing was recorded".into(),
+                    130,
+                )
+            } else if e.kind() == std::io::ErrorKind::TimedOut {
+                (
+                    format!("busy: timed out waiting for run {} lock", cx.run),
+                    3,
+                )
+            } else {
+                (format!("run lock: {e}"), 1)
+            }
+        })?;
     let records = verify::read_locked(cx.dir, cx.run)?;
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
         return Ok(Ran {
@@ -955,7 +1128,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         .unwrap_or_else(|| sha.to_owned());
     // One review job per run at a time (INV-4): a live owner means another
     // `continue` is running it — launch, end and record nothing.
-    let root = verify::run_root(&records, cx.run)?;
+    let root = verify::run_root_path(cx.common, &records, cx.run)?;
     if let Some((pid, start)) = job_owner(&root)
         && af_sandbox::still_running(pid, start)
     {
@@ -970,8 +1143,16 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         .policy()
         .and_then(|p| p.limits.controller_budget);
     if budget.is_some() {
-        end_budget_orphans(&records, cx.run, "continue or abort")?;
-        let orphans = orphaned_calls(&records, cx.run);
+        end_budget_orphans(
+            cx.dir,
+            cx.common,
+            &lock,
+            &records,
+            cx.run,
+            "continue or abort",
+            false,
+        )?;
+        let orphans = orphaned_calls(cx.common, &records, cx.run);
         if !orphans.is_empty() {
             let n = orphans.len();
             appended.extend(verify::append_held(
@@ -1074,24 +1255,59 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             unauthenticated: Vec::new(),
         });
     }
-    verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
-    let _claim = JobClaim(root.clone());
-    let reserved_usd = budget.as_ref().and_then(af_core::budget::reservation_usd);
-
-    // The checkout and the prompts, under the run's verify root. A reviewer
-    // of an earlier job is confirmed gone first (INV-4), then the abandoned
-    // job directories go.
-    if !end_earlier_reviewers(&root) {
+    // Confirm earlier reviewers ended and sweep abandoned directories BEFORE
+    // joining `control-<pid>` (while still `Outside`, #165 M4), without creating
+    // any verify directories prior to control-leaf join.
+    let scope_class = crate::principal::classify_scope(Some(cx.common), Some(cx.run));
+    let scope_lookup = crate::scope::lookup_run_scope(cx.common, cx.run);
+    let earlier_ok = match (&scope_class, &scope_lookup) {
+        (crate::principal::ScopeClass::Outside, crate::scope::RunScopeLookup::Active { .. }) => {
+            crate::scope::sweep_abandoned_review_leaves(cx.dir, cx.common, cx.run, &lock)
+                && (!root.is_dir() || earlier_reviewers_gone_readonly(&root))
+        }
+        (_, crate::scope::RunScopeLookup::Active { .. })
+        | (_, crate::scope::RunScopeLookup::NoActiveScope { .. }) => {
+            !root.is_dir() || earlier_reviewers_gone_readonly(&root)
+        }
+        (_, crate::scope::RunScopeLookup::Error(_)) => false,
+        (crate::principal::ScopeClass::Outside, crate::scope::RunScopeLookup::Unscoped) => {
+            !root.is_dir() || end_earlier_reviewers(&root)
+        }
+        (_, crate::scope::RunScopeLookup::Unscoped) => {
+            !root.is_dir() || earlier_reviewers_gone_readonly(&root)
+        }
+    };
+    if !earlier_ok {
         return Err((
             "a reviewer of an earlier review job is still running and could not be ended; nothing was launched".into(),
             1,
         ));
     }
-    verify::sweep(&root, false);
-    let base_dir = root.join(format!("review-{}", records.len() + 1));
-    let _ = fs::remove_dir_all(&base_dir);
-    fs::create_dir_all(&base_dir).map_err(|e| (format!("review directory: {e}"), 1))?;
+    if root.is_dir() {
+        // Abandoned directories with unconfirmed leaves are preserved on disk;
+        // `next_review_seq` guarantees this job picks a strictly unused directory.
+        let _ = verify::sweep_scoped(cx.dir, cx.common, cx.run, &lock, &root, false);
+    }
+    if af_sandbox::interrupted() {
+        return Err((
+            "interrupted; the reviewers were ended and nothing was recorded".into(),
+            130,
+        ));
+    }
+    let scope_ctx = scope_ctx_slot.insert(crate::scope::enter_control_scope_locked(
+        cx.dir, cx.leader, cx.common, cx.run, &lock, false,
+    )?);
+    verify::ensure_run_root(&root)?;
+    verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
+    let _claim = JobClaim(root.clone());
+    let reserved_usd = budget.as_ref().and_then(af_core::budget::reservation_usd);
+    let review_seq = next_review_seq(&root, records.len() + 1);
+    let base_dir = root.join(format!("review-{review_seq}"));
+    fs::create_dir(&base_dir).map_err(|e| (format!("review directory: {e}"), 1))?;
     verify::own(&base_dir).map_err(|e| (format!("review directory: {e}"), 1))?;
+    // Release `run.lock` immediately after control-leaf join, sweep, and job ownership —
+    // BEFORE `materialize` (git checkout) and prompt assembly (#152 M8).
+    drop(lock);
     let checkout = base_dir.join("checkout");
     let materialized = materialize(cx.ctl, cx.leader, &base_dir.join("ctl"), &checkout, sha);
     let base = verify::base_oid(&records).unwrap_or_default();
@@ -1176,10 +1392,27 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // the bundle fact blocks (`bundle_invalid`, §8.3 V22).
     if damaged {
         let _ = fs::remove_dir_all(&base_dir);
-        let state = skill_copies_state(cx.dir, &records).unwrap_or(BundleState::Mismatch);
+        let dmg_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
+        crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &dmg_lock)?;
+        if af_sandbox::interrupted() {
+            return Err((
+                "interrupted; the reviewers were ended and nothing was recorded".into(),
+                130,
+            ));
+        }
+        let fresh = verify::read_locked(cx.dir, cx.run)?;
+        if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
+            return Ok(Ran {
+                appended,
+                busy: true,
+                deferred: false,
+                unauthenticated: Vec::new(),
+            });
+        }
+        let state = skill_copies_state(cx.dir, &fresh).unwrap_or(BundleState::Mismatch);
         appended.extend(verify::append_held(
             cx.dir,
-            &lock,
+            &dmg_lock,
             cx.run,
             vec![verify::rec(
                 "bundle.observed",
@@ -1264,15 +1497,14 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
 
     // Pre-records: the render file, `render.emitted` and `cost.call` per slot.
     let mut pre = Vec::new();
+    let mut render_names = Vec::new();
     for slot in &slots {
         let name = format!(
             "{invocation}-review-{}-{}.md",
             slot.reviewer.provider,
             records.len() + 1
         );
-        cx.dir
-            .write_in(&lock, "render", &name, bytes.as_bytes())
-            .map_err(|e| (format!("cannot keep the reviewer render: {e}"), 1))?;
+        render_names.push(name.clone());
         let skills: Vec<Value> = skill_bodies
             .iter()
             .map(|(n, s, b, cause, inject)| {
@@ -1322,27 +1554,52 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             std::process::abort();
         }
     };
-    budget_crash("before_reservation");
-    let n = pre.len();
-    appended.extend(verify::append_held(
-        cx.dir,
-        &lock,
-        cx.run,
-        pre,
-        &vec![None; n],
-    )?);
-    budget_crash("after_reservation");
-    drop(lock);
+    if !pre.is_empty() {
+        let pre_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
+        crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &pre_lock)?;
+        if af_sandbox::interrupted() {
+            return Err((
+                "interrupted; the reviewers were ended and nothing was recorded".into(),
+                130,
+            ));
+        }
+        let fresh = verify::read_locked(cx.dir, cx.run)?;
+        if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
+            return Ok(Ran {
+                appended,
+                busy: true,
+                deferred: false,
+                unauthenticated: Vec::new(),
+            });
+        }
+        for name in &render_names {
+            cx.dir
+                .write_in(&pre_lock, "render", name, bytes.as_bytes())
+                .map_err(|e| (format!("cannot keep the reviewer render: {e}"), 1))?;
+        }
+        budget_crash("before_reservation");
+        let n = pre.len();
+        appended.extend(verify::append_held(
+            cx.dir,
+            &pre_lock,
+            cx.run,
+            pre,
+            &vec![None; n],
+        )?);
+        budget_crash("after_reservation");
+        drop(pre_lock);
+    }
 
     // Outside the lock: each reviewer, one after the other (the supervisor
     // supervises one command per process). An interrupt ends the running
     // reviewer's group and descendants and launches no further one.
     let backend = backend();
-    af_sandbox::interrupt_handlers(true);
     let mut results: Vec<Collected> = Vec::new();
     let mut unauthenticated: Vec<String> = Vec::new();
     let mut superseded = false;
-    for slot in &slots {
+    let mut refused: Option<Fail> = None;
+    let mut leaf_cleanup_failed = false;
+    for (slot_idx, slot) in slots.iter().enumerate() {
         let digest = file_sha(&slot.pin.path).unwrap_or_default();
         let prov = json!({
             "provider_path": slot.pin.path.to_string_lossy(), "provider_version": slot.pin.version,
@@ -1350,7 +1607,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             "render_format": af_core::render::RENDER_FORMAT,
             "managed_hooks_present": managed_hooks_present(&slot.reviewer.provider),
         });
-        let started = crate::now_rfc3339();
+        let wall_started = crate::now_rfc3339();
         if af_sandbox::interrupted() {
             break;
         }
@@ -1439,21 +1696,90 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                 .env
                                 .push(("CODEX_HOME".into(), l.dir.to_string_lossy().into_owned()));
                         }
-                        let out = af_sandbox::execute_observed(
-                            backend,
-                            &profile,
-                            &cx.protect,
-                            &argv,
-                            limits,
-                            &mut on_start,
-                        )
-                        .ok();
+                        let out = match &scope_ctx {
+                            crate::scope::WorkScopeContext::OutsideScoped {
+                                resolved,
+                                in_control_leaf,
+                                takeover_on_drop,
+                                ..
+                            } => {
+                                let leaf_name = format!("review-{review_seq}-{slot_idx}");
+                                match crate::scope::execute_in_run_leaf(
+                                    cx.dir,
+                                    cx.leader,
+                                    cx.common,
+                                    cx.run,
+                                    resolved,
+                                    *in_control_leaf,
+                                    takeover_on_drop.as_ref(),
+                                    &leaf_name,
+                                    "review",
+                                    backend,
+                                    &profile,
+                                    &cx.protect,
+                                    &argv,
+                                    limits,
+                                    &mut on_start,
+                                ) {
+                                    crate::scope::LeafExecResult::Ran {
+                                        outcome,
+                                        leaf_cleaned,
+                                    } => {
+                                        if !leaf_cleaned {
+                                            leaf_cleanup_failed = true;
+                                        }
+                                        Some(outcome)
+                                    }
+                                    crate::scope::LeafExecResult::ExecErr {
+                                        leaf_cleaned, ..
+                                    } => {
+                                        if !leaf_cleaned {
+                                            leaf_cleanup_failed = true;
+                                        }
+                                        None
+                                    }
+                                    crate::scope::LeafExecResult::Refused {
+                                        msg,
+                                        code,
+                                        leaf_cleaned,
+                                    } => {
+                                        if !leaf_cleaned {
+                                            leaf_cleanup_failed = true;
+                                        }
+                                        refused = Some((msg, code));
+                                        None
+                                    }
+                                }
+                            }
+                            crate::scope::WorkScopeContext::InWorkerLeaf => {
+                                af_sandbox::execute_observed_in_worker_leaf(
+                                    backend,
+                                    &profile,
+                                    &cx.protect,
+                                    &argv,
+                                    limits,
+                                    &mut on_start,
+                                )
+                                .ok()
+                            }
+                            crate::scope::WorkScopeContext::Unscoped => {
+                                af_sandbox::execute_observed(
+                                    backend,
+                                    &profile,
+                                    &cx.protect,
+                                    &argv,
+                                    limits,
+                                    &mut on_start,
+                                )
+                                .ok()
+                            }
+                        };
                         if let Some(l) = login {
                             // The home is this job's alone and the provider has
                             // exited: the window is open-ended (a second-truncated
                             // end would drop the last second's responses).
                             codex_rollout =
-                                codex_rollout_usage(&l.dir, &started, "9999-12-31T23:59:59Z");
+                                codex_rollout_usage(&l.dir, &wall_started, "9999-12-31T23:59:59Z");
                             l.finish();
                         }
                         out
@@ -1462,7 +1788,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             }
             _ => None,
         };
-        let ended = crate::now_rfc3339();
+        if refused.is_some() {
+            break;
+        }
+        let wall_ended = crate::now_rfc3339();
         // Judged only when the process ended by itself, cleanly, with its
         // whole group gone and nothing left behind (#33·#244·#246).
         let clean = outcome.as_ref().is_some_and(|o| {
@@ -1592,7 +1921,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 "provider.error",
                 json!({"call_id": slot.call_id, "kind": "reviewer", "category": obs.category,
                        "retry_after_s": obs.retry_after_s, "request_id": obs.request_id,
-                       "observed_from": obs.observed_from, "observed_at": ended}),
+                       "observed_from": obs.observed_from, "observed_at": wall_ended}),
             )
         });
         let observed = claude.as_ref().is_some_and(|c| {
@@ -1613,7 +1942,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             "output_tokens": claude.as_ref().and_then(|c| c.output_tokens),
             "usd": claude.as_ref().and_then(|c| c.usd),
             "status": if observed { "observed" } else { "unobserved" },
-            "node_invocation": invocation, "started": started, "ended": ended,
+            "node_invocation": invocation, "started": crate::seams::record_ts_or(&wall_started), "ended": crate::seams::record_ts_or(&wall_ended),
         });
         if let Some(total) = codex_tokens {
             call["total_tokens"] = json!(total);
@@ -1640,30 +1969,39 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             call,
         });
     }
-    af_sandbox::interrupt_handlers(false);
     let interrupted = af_sandbox::interrupted();
-    // The checkout and the scratch go; the provider homes stay with the
-    // job directory until the next sweep (a dead owner) or `abort`.
-    let _ = fs::remove_dir_all(&checkout);
-    for slot in &slots {
-        let _ = fs::remove_dir_all(base_dir.join(format!("scratch-{}", slot.reviewer.provider)));
+    // Only remove checkout and scratch if every child leaf was confirmed empty & removed (#142 B2).
+    if !leaf_cleanup_failed {
+        let _ = fs::remove_dir_all(&checkout);
+        for slot in &slots {
+            let _ =
+                fs::remove_dir_all(base_dir.join(format!("scratch-{}", slot.reviewer.provider)));
+        }
     }
 
-    // Interrupted: every launched reviewer was ended and reaped by its
-    // supervisor; nothing is recorded (no approval evidence).
+    if let Some(err) = refused {
+        return Err(err);
+    }
+    // Interrupted: every launched reviewer was ended and reaped by its supervisor;
+    // nothing is recorded on scoped K4 runs (legacy unscoped budget recovery preserves
+    // already-observed cost per regression test_budget_recovery.py:98).
     if interrupted {
-        if budget.is_some() {
+        let retained_costs =
+            budget.is_some() && matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped);
+        if retained_costs {
             appended.extend(keep_observed_costs(cx, &results)?);
         }
-        for slot in &slots {
-            let _ = fs::remove_file(
-                base_dir
-                    .join("ctl")
-                    .join(format!("reviewer-{}", slot.reviewer.provider)),
-            );
+        if !leaf_cleanup_failed {
+            for slot in &slots {
+                let _ = fs::remove_file(
+                    base_dir
+                        .join("ctl")
+                        .join(format!("reviewer-{}", slot.reviewer.provider)),
+                );
+            }
         }
         return Err((
-            if budget.is_some() {
+            if retained_costs {
                 "interrupted; reviewers ended; observed costs retained; no review evidence adopted"
                     .into()
             } else {
@@ -1685,8 +2023,15 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             unauthenticated: Vec::new(),
         });
     }
-    // Under the lock again: append only if the job still stands.
-    let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    // Under the lock again (CONTRACTS.md §12: 60s non-gate run lock): append only if not interrupted and job stands (#152 M9).
+    let lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
+    crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+    if af_sandbox::interrupted() {
+        return Err((
+            "interrupted; the reviewers were ended and nothing was recorded".into(),
+            130,
+        ));
+    }
     let records = verify::read_locked(cx.dir, cx.run)?;
     if !verify::ended(&records)
         && budget.is_some()
@@ -1753,12 +2098,14 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             &[None],
         )?);
     }
-    for slot in &slots {
-        let _ = fs::remove_file(
-            base_dir
-                .join("ctl")
-                .join(format!("reviewer-{}", slot.reviewer.provider)),
-        );
+    if !leaf_cleanup_failed {
+        for slot in &slots {
+            let _ = fs::remove_file(
+                base_dir
+                    .join("ctl")
+                    .join(format!("reviewer-{}", slot.reviewer.provider)),
+            );
+        }
     }
     Ok(Ran {
         appended,
@@ -1780,7 +2127,7 @@ fn keep_excerpt(cx: &Context<'_>, lock: &RunLock, excerpt: Option<&[u8]>, seqs: 
 }
 
 fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u64>, Fail> {
-    let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(cx.dir, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
     if verify::ended(&records) {
         return Ok(Vec::new());
@@ -1791,11 +2138,17 @@ fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u6
         // recovery. Preserve its diagnostic fact before the cost, exactly
         // as normal collection does, without adopting review evidence.
         if let Some(error) = &done.provider_error {
-            let seqs = verify::append_held(cx.dir, &lock, cx.run, vec![error.clone()], &[None])?;
+            let seqs = verify::append_held_retaining_unscoped_cost(
+                cx.dir,
+                &lock,
+                cx.run,
+                vec![error.clone()],
+                &[None],
+            )?;
             keep_excerpt(cx, &lock, done.excerpt.as_deref(), &seqs);
             appended.extend(seqs);
         }
-        appended.extend(verify::append_held(
+        appended.extend(verify::append_held_retaining_unscoped_cost(
             cx.dir,
             &lock,
             cx.run,
@@ -1979,5 +2332,24 @@ mod tests {
         assert_eq!(observe_managed_settings(&fifo), None);
         assert_eq!(managed_hooks_present("codex"), None);
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod k4_review_post_r3_tests {
+    use super::*;
+
+    #[test]
+    fn next_review_seq_avoids_existing_preserved_dirs() {
+        let dir =
+            std::env::temp_dir().join(format!("af-k4-review-seq-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(dir.join("review-5")).unwrap();
+        fs::create_dir(dir.join("review-12")).unwrap();
+        fs::create_dir(dir.join("review-notnum")).unwrap();
+        assert_eq!(next_review_seq(&dir, 3), 13);
+        assert_eq!(next_review_seq(&dir, 20), 20);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

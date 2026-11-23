@@ -10,7 +10,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-SEAMS = ("AF_TEST_MANAGED_TIMEOUT_S",)
+SEAMS = (
+    "AF_TEST_MANAGED_TIMEOUT_S",
+    "AF_TEST_FAULT",
+    "AF_TEST_FAULT_LOG",
+    "AF_TEST_CLOCK",
+    "AF_TEST_IDENTITY",
+    "AF_TEST_ID_SEED",
+    "AF_TEST_LOCK_DEADLINE_S",
+    "AF_TEST_DISABLE",
+)
 
 
 def test_the_default_binary_has_no_managed_timeout_seam_reader(af_bin: Path):

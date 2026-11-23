@@ -321,7 +321,7 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         "red": red_value,
         "green": {"sha": if met { head } else { "" }, "verify_seq": head_seq.unwrap_or(0)},
     });
-    let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(cx.dir, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
     // Still this invocation's turn (another call may have recorded it).
     if af_core::next::test_first_job(&records)

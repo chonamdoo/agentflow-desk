@@ -770,7 +770,7 @@ pub fn uninstall<G>(
     }
     // (c) the launcher links.
     if fsutil::unsafe_component(&leader, Path::new(".agent-flow/bin")).is_none() {
-        for name in ["af", "agent-flow"] {
+        for name in ["af", "afx", "agent-flow"] {
             let rel = format!(".agent-flow/bin/{name}");
             match link_to(&leader, &rel, &binaries) {
                 Some(Ok(target)) => {
@@ -924,8 +924,20 @@ pub fn uninstall<G>(
         Err(_) => plan.push(Action::Kept(format!("kept (not a regular file): {BINARY}"))),
     }
     let kit_bin = format!("{KIT}/bin");
+    if fsutil::unsafe_component(&leader, Path::new(&kit_bin)).is_none() {
+        let rel = format!("{kit_bin}/afx");
+        let mut afx_targets = binaries.clone();
+        afx_targets.push(PathBuf::from("af"));
+        match link_to(&leader, &rel, &afx_targets) {
+            Some(Ok(target)) => {
+                plan.push(Action::Unlink { rel, target });
+            }
+            Some(Err(())) => plan.push(Action::Kept(format!("kept (not managed): {rel}"))),
+            None => {}
+        }
+    }
     for (dir, known) in [
-        (kit_bin.as_str(), &["af"][..]),
+        (kit_bin.as_str(), &["af", "afx"][..]),
         (
             KIT,
             &["bin", "kit.json", "kit-assets.json", "install.journal.json"][..],

@@ -97,6 +97,7 @@ pub enum Verb {
         drop: Option<u64>,
         dry_run: bool,
     },
+    Help,
 }
 
 fn path_arg(flag: &str, value: &str) -> Result<String, String> {
@@ -132,7 +133,27 @@ fn clean(what: &str, value: &str) -> Result<(), String> {
 
 /// Exact options, each at most once (`--depends-on`/`--select` repeat), no
 /// abbreviation.
+const HELP_VALUE_FLAGS: &[&str] = &[
+    "--run",
+    "--max-depth",
+    "--select",
+    "--profile",
+    "--root",
+    "--provision-root",
+    "--depends-on",
+    "--drop",
+    "--project",
+];
+
+pub fn is_help_args(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("help"))
+        || crate::has_help_flag(args, HELP_VALUE_FLAGS)
+}
+
 pub fn parse(args: &[String]) -> Result<Verb, String> {
+    if is_help_args(args) {
+        return Ok(Verb::Help);
+    }
     let (verb, rest) = args.split_first().ok_or("missing verb")?;
     let mut it = rest.iter();
     let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| -> Result<String, String> {
@@ -1370,7 +1391,46 @@ fn staging_verb(verb: &Verb) -> Outcome {
         now.staging = locked.entries.clone();
         Ok(declaration_digest(&now))
     };
-    match staging::append_all(&h.common, Kind::Stacks, entries, &expected, current) {
+    let timeout = crate::seams::lock_deadline(std::time::Duration::from_secs(60));
+    let stag_timed = crate::control::TimedLock::acquire_until(
+        &staging::lock_path(&h.common, Kind::Stacks),
+        "stack-staging",
+        std::time::Instant::now() + timeout,
+        crate::control::HolderKillPolicy::AfterOwnerAge,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => (
+            format!(
+                "busy: {}: {m}",
+                staging::path(&h.common, Kind::Stacks).display()
+            ),
+            3,
+        ),
+        crate::control::LockError::Io(ioe) => (
+            format!(
+                "{}: {ioe}",
+                staging::path(&h.common, Kind::Stacks).display()
+            ),
+            1,
+        ),
+    })?;
+    stag_timed.verify_lock_inode().map_err(|ioe| {
+        (
+            format!(
+                "{}: {ioe}",
+                staging::path(&h.common, Kind::Stacks).display()
+            ),
+            1,
+        )
+    })?;
+    match staging::append_all_prelocked_in(
+        stag_timed.dir_fd(),
+        &h.common,
+        Kind::Stacks,
+        entries,
+        &expected,
+        current,
+    ) {
         Ok(seqs) => {
             out["staged"] = json!(seqs);
             Ok((line(&out), 0))
@@ -1385,6 +1445,13 @@ fn staging_verb(verb: &Verb) -> Outcome {
             Ok((line(&out), 2))
         }
         Err(AppendError::Invalid(e)) => Err((e.to_string(), 2)),
+        Err(AppendError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => Err((
+            format!(
+                "busy: {}: {e}",
+                staging::path(&h.common, Kind::Stacks).display()
+            ),
+            3,
+        )),
         Err(AppendError::Io(e)) => Err((
             format!("{}: {e}", staging::path(&h.common, Kind::Stacks).display()),
             1,
@@ -1410,6 +1477,7 @@ fn run_verb(args: &[String]) -> Outcome {
         Verb::List { run, json } => list(run.as_deref(), *json),
         Verb::Check => check(),
         Verb::Apply { drop, dry_run } => crate::stack_apply::run(*drop, *dry_run),
+        Verb::Help => Ok((format!("{USAGE}\n"), 0)),
         _ => staging_verb(&verb),
     }
 }

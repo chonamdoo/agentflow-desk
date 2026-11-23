@@ -3,6 +3,7 @@
 //! §5 on-disk pointers, §7.1 checkout identity).
 
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -74,12 +75,102 @@ pub fn registration(common: &Path, checkout: &Path) -> Option<Registration> {
         return None;
     }
     let entry_meta = fs::metadata(&gitdir).ok()?;
+    let (ino, btime_ns) = effective_identity(&gitdir, entry_meta.ino(), btime_ns(&gitdir));
     Some(Registration {
         entry: gitdir.file_name()?.to_string_lossy().into_owned(),
         dev: entry_meta.dev(),
-        ino: entry_meta.ino(),
-        btime_ns: btime_ns(&gitdir),
+        ino,
+        btime_ns,
     })
+}
+
+#[cfg(feature = "test-seams")]
+fn path_identity(path: &Path) -> (u64, Option<u64>) {
+    let canon = canonical(path).unwrap_or_else(|| path.to_path_buf());
+    let digest = af_core::ledger::sha256_bytes(canon.as_os_str().as_encoded_bytes());
+    let ino = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let btime = u64::from_le_bytes([
+        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
+        digest[15],
+    ]);
+    (ino, Some(btime))
+}
+
+#[cfg(feature = "test-seams")]
+fn parse_identity_mode(raw: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    let Some(val) = raw.filter(|v| !v.is_empty()) else {
+        return Ok(false);
+    };
+    match val.to_str() {
+        Some("path") => Ok(true),
+        Some(other) => Err(format!(
+            "invalid AF_TEST_IDENTITY={other:?} (only 'path' is supported)"
+        )),
+        None => Err("invalid non-UTF-8 AF_TEST_IDENTITY".to_owned()),
+    }
+}
+
+#[cfg(feature = "test-seams")]
+fn identity_mode_active() -> bool {
+    match parse_identity_mode(std::env::var_os("AF_TEST_IDENTITY").as_deref()) {
+        Ok(active) => active,
+        Err(msg) => {
+            eprintln!("af: {msg}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(feature = "test-seams")]
+fn effective_identity(
+    path: &Path,
+    real_ino: u64,
+    real_btime_ns: Option<u64>,
+) -> (u64, Option<u64>) {
+    if identity_mode_active() {
+        return path_identity(path);
+    }
+    (real_ino, real_btime_ns)
+}
+
+#[cfg(not(feature = "test-seams"))]
+#[inline]
+fn effective_identity(
+    _path: &Path,
+    real_ino: u64,
+    real_btime_ns: Option<u64>,
+) -> (u64, Option<u64>) {
+    (real_ino, real_btime_ns)
+}
+
+/// Whether `entry_path` (`<common>/worktrees/<entry>`) matches a recorded
+/// `ws.allocated.identity`.
+///
+/// In default builds (and when `AF_TEST_IDENTITY` is unset), this preserves the
+/// exact baseline `dev` + `ino` check with zero `canonical()` or `btime_ns`
+/// overhead. Under `AF_TEST_IDENTITY=path` (`test-seams` only), both synthetic
+/// `ino` and `btime_ns` derived from the canonical path are validated.
+pub fn entry_matches(
+    entry_path: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_btime_ns: Option<u64>,
+) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(entry_path)?;
+    if !meta.is_dir() {
+        return Ok(false);
+    }
+    #[cfg(feature = "test-seams")]
+    if identity_mode_active() {
+        let (ino, actual_btime) = path_identity(entry_path);
+        return Ok(meta.dev() == expected_dev
+            && ino == expected_ino
+            && expected_btime_ns.is_none_or(|exp| actual_btime == Some(exp)));
+    }
+    let _ = expected_btime_ns;
+    Ok(meta.dev() == expected_dev && meta.ino() == expected_ino)
 }
 
 /// Every registered checkout (the leader and `<common>/worktrees/*`), canonical.
@@ -159,5 +250,49 @@ pub fn head(git_dir: &Path, common: &Path) -> Option<Head> {
             branch: None,
             oid: Some(text.to_owned()),
         }),
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    #[test]
+    fn entry_matches_preserves_baseline_dev_ino_and_validates_identity_mode() {
+        let dir =
+            std::env::temp_dir().join(format!("af-boundary-repo-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let meta = fs::symlink_metadata(&dir).unwrap();
+
+        #[cfg(not(feature = "test-seams"))]
+        {
+            // Baseline checks dev+ino only and does not fail on btime_ns mismatches/absence.
+            assert!(entry_matches(&dir, meta.dev(), meta.ino(), Some(12345)).unwrap());
+            assert!(entry_matches(&dir, meta.dev(), meta.ino(), None).unwrap());
+            assert!(!entry_matches(&dir, meta.dev(), meta.ino() ^ 1, None).unwrap());
+        }
+        #[cfg(feature = "test-seams")]
+        {
+            assert_eq!(parse_identity_mode(None), Ok(false));
+            assert_eq!(
+                parse_identity_mode(Some(std::ffi::OsStr::new(""))),
+                Ok(false)
+            );
+            assert_eq!(
+                parse_identity_mode(Some(std::ffi::OsStr::new("path"))),
+                Ok(true)
+            );
+            assert!(parse_identity_mode(Some(std::ffi::OsStr::new("invalid"))).is_err());
+
+            let (det_ino, det_bt) = path_identity(&dir);
+            assert!(det_bt.is_some());
+            assert_eq!(path_identity(&dir), (det_ino, det_bt));
+            if std::env::var_os("AF_TEST_IDENTITY").is_none_or(|v| v.is_empty()) {
+                assert!(entry_matches(&dir, meta.dev(), meta.ino(), Some(999_999)).unwrap());
+                assert!(!entry_matches(&dir, meta.dev(), meta.ino() ^ 1, None).unwrap());
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -111,7 +111,15 @@ pub fn judge(
     if let Some(why) = due(records, &decision, ws_path) {
         // §33.14: a verify of another process is running — not a step this
         // session should take; it waits and calls `continue` again.
-        if let Some(note) = crate::verify::running_note(records, run, &decision, Some(&resume)) {
+        if let Ok(common_dir) = af_git::common_dir(ws_path)
+            && let Some(note) = crate::verify::running_note(
+                Some(&common_dir),
+                records,
+                run,
+                &decision,
+                Some(&resume),
+            )
+        {
             let head = format!("agent-flow stop-gate: run {run} is not finished — {note}");
             return if active == Some(false) {
                 Verdict::StopBlock(format!("{head}; this hook blocks once per stop."))

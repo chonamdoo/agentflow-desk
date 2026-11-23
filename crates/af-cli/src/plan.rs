@@ -821,7 +821,8 @@ pub fn run(opts: &PlanOpts) -> Outcome {
     lifecycle::refuse_foreign(&w, &views, &run)?;
     let bytes = read_input(&opts.file)?;
     let dir: RunDir = lifecycle::open_run(&w.common, &run)?;
-    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = crate::scope::lock_run_bounded(&dir, &run)?;
+    crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock)?;
     let read = lifecycle::read_records(&dir)?;
     if read.error.is_some() {
         return Err((
@@ -933,11 +934,24 @@ pub fn run(opts: &PlanOpts) -> Outcome {
                     .unwrap_or_default();
                 Ok((seq, hash))
             }
+            Err(AppendError::AbortedIntent) => {
+                let _ = crate::scope::check_intent_under_lock(dir, dir.common(), &run, &lock);
+                Err((
+                    "run_not_live: run has pending abort intent; nothing appended".to_owned(),
+                    2,
+                ))
+            }
             Err(AppendError::Conflict) => Err((
                 "the ledger changed under the run lock; nothing appended".to_owned(),
                 1,
             )),
-            Err(AppendError::Io(e)) => Err((format!("cannot append: {e}"), 1)),
+            Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    Err((format!("busy: {e}"), 3))
+                } else {
+                    Err((format!("cannot append: {e}"), 1))
+                }
+            }
         }
     };
     let body = match judged {

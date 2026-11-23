@@ -450,8 +450,14 @@ def test_abort_of_a_ledger_that_is_not_a_regular_file_says_it_did_not_confirm_th
     assert isinstance(ts, str) and ts
     assert marker == {"run": run.run, "last_valid_hash": None, "valid_records": 0, "kind": "corrupt", "corrupt": True,
                       "archive": None, "sealed": None, "unreadable": NON_REGULAR[kind]}, marker
-    # besides the marker only the run lock's own files may appear (taking the lock creates them)
-    assert {p.name for p in directory.iterdir()} - before <= {"aborted.json", "ledger.lock", "ledger.lock.anchor"}
+    # besides the marker only abort's own lock/intent protocol files may appear (CONTRACTS.md §2.3)
+    assert {p.name for p in directory.iterdir()} - before <= {
+        "aborted.json",
+        "abort.intent",
+        "commit.gate",
+        "ledger.lock",
+        "ledger.lock.anchor",
+    }
     assert not (directory / "ledger.corrupt.jsonl").exists() and not (directory / "archive").exists()
     assert _object_state(run.ledger) == object_before
     assert not (repo / ".git" / "agent-flow" / "archive").exists()

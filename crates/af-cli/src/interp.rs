@@ -41,6 +41,29 @@ pub trait Ledger {
     fn push(&mut self, record: Map<String, Value>) -> Result<u64, Fail>;
     /// Write `runs/<run>/<subdir>/<name>` durably (under the run lock).
     fn write(&self, subdir: &str, name: &str, bytes: &[u8]) -> Result<(), Fail>;
+    /// Check `abort.intent` under `commit.gate` BEFORE running external git `leader_ff`,
+    /// releasing `commit.gate` immediately so slow git work never triggers commit.gate
+    /// eviction (`#51` B1, `#53` M1).
+    fn check_done_intent_gate(&mut self) -> Result<(), Fail> {
+        Ok(())
+    }
+    /// Acquire `commit.gate` right before `run.done` commit, returning `Ok(true)` if
+    /// clear to commit or `Ok(false)` if `abort.intent` appeared while `leader_ff` ran
+    /// (caller rolls back `leader_ff` BEFORE calling [`promote_done_intent`]).
+    fn begin_done_commit_gate(&mut self) -> Result<bool, Fail> {
+        Ok(true)
+    }
+    /// Promote any pending `abort.intent` (out of scope) and return the `run_not_live` error.
+    fn promote_done_intent(&mut self) -> Fail {
+        ("run_not_live: run has pending abort intent".to_owned(), 2)
+    }
+    /// Release `commit.gate` held by [`begin_done_commit_gate`].
+    fn end_done_commit_gate(&mut self) {}
+    /// Returns true if `run.done` is already present in the on-disk ledger under the run lock
+    /// (for example when `renameat` succeeded before a directory `fsync` failure).
+    fn run_done_committed(&mut self) -> bool {
+        false
+    }
 }
 
 fn rec(kind: &str, payload: Value, task: Option<&str>, attempt: Option<u64>) -> Map<String, Value> {
@@ -48,12 +71,12 @@ fn rec(kind: &str, payload: Value, task: Option<&str>, attempt: Option<u64>) -> 
 }
 
 /// The host pre-record of attempt `attempt` (§16.2: confirmed later).
-pub fn host_call(attempt: u64, invocation: Option<&str>) -> Value {
-    let mut call = start::host_cost_call(attempt);
+pub fn host_call(attempt: u64, invocation: Option<&str>) -> std::io::Result<Value> {
+    let mut call = start::host_cost_call(attempt)?;
     if let Some(inv) = invocation {
         call["node_invocation"] = json!(inv);
     }
-    call
+    Ok(call)
 }
 
 /// The pre-records of `cost.call` still open: `(call_id, kind, task,
@@ -119,7 +142,7 @@ fn host_usage(
         Payload::AttemptReserved(a) if a.attempt == attempt => Some(r.ts.clone()),
         _ => None,
     })?;
-    let until = crate::now_rfc3339();
+    let until = crate::seams::clock_now_or_wall();
     let window = af_host::usage::Window::parse(&since, &until)?;
     let bytes = match crate::host::transcript_bytes(binding.transcript_path.as_deref()?)? {
         Ok(bytes) => bytes,
@@ -1880,13 +1903,24 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
                 // The attempt this one rotates from is the same task's.
                 let previous = af_boundary::binding::latest_of_task(l.records(), &task).attempt;
+                let managed_enabled = crate::managed::enabled(l.records());
+                let skip_host_cost = managed_enabled
+                    && (fold(l.records()).fanning_out() || !crate::managed::parallel(l.records()));
+                let call_payload = if skip_host_cost {
+                    None
+                } else {
+                    Some(
+                        host_call(attempt, Some(&invocation))
+                            .map_err(|e| (format!("random: {e}"), 1))?,
+                    )
+                };
                 l.push(rec(
                     "attempt.reserved",
                     json!({"task": task, "attempt": attempt, "nonce": nonce, "cause": cause}),
                     Some(&task),
                     Some(attempt),
                 ))?;
-                if crate::managed::enabled(l.records()) {
+                if managed_enabled {
                     // Reserve the token here, but only the managed launcher
                     // owns/spawns the implementation attempt and its cost.
                     // A fan-out reserves every branch's attempt in one pass.
@@ -1902,12 +1936,9 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     }
                 }
                 carry_owner(root, run, previous, attempt, &nonce);
-                l.push(rec(
-                    "cost.call",
-                    host_call(attempt, Some(&invocation)),
-                    Some(&task),
-                    Some(attempt),
-                ))?;
+                if let Some(call_payload) = call_payload {
+                    l.push(rec("cost.call", call_payload, Some(&task), Some(attempt)))?;
+                }
                 confirm_host_calls(l, root, false)?;
             }
             Effect::Render {
@@ -1977,25 +2008,82 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 }
                 // §7.4 `leader_ff: on_done` — under this lock, before the
                 // terminal record (a record after `run.done` would un-end it).
-                let ff = crate::leader_ff::attempt(l.records(), root, run, &sha);
-                if let crate::leader_ff::Outcome::Skipped(reason) = ff
-                    && !in_open_tail(l.records(), |p| matches!(p, Payload::LeaderFfSkipped(_)))
-                {
-                    l.push(rec(
-                        "leader_ff.skipped",
-                        json!({"reason": reason}),
-                        None,
-                        None,
-                    ))?;
+                // CONTRACTS.md §2.3 / M0 I10 / INV-3: hold `commit.gate` and verify no
+                // `abort.intent` BEFORE leader Git fast-forward and across `run.done` commit.
+                // If `run.done` commit fails after fast-forward moved the leader ref, release
+                // `commit.gate` first and then roll back under `run.lock` (unless `run_done_committed()`).
+                l.check_done_intent_gate()?;
+                let (ff, undo) = crate::leader_ff::attempt_reversible(l.records(), root, run, &sha);
+                let gate_clear = match l.begin_done_commit_gate() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(u) = undo {
+                            let _ = u.rollback(run);
+                        }
+                        return Err(e);
+                    }
+                };
+                if !gate_clear {
+                    l.end_done_commit_gate();
+                    if let Some(u) = undo {
+                        let _ = u.rollback(run);
+                    }
+                    return Err(l.promote_done_intent());
                 }
-                out.leader_ff = ff.observed();
-                l.push(rec("run.done", json!({"sha": sha}), None, None))?;
+                let done_res = (|| -> Result<(), Fail> {
+                    if let crate::leader_ff::Outcome::Skipped(reason) = ff
+                        && !in_open_tail(l.records(), |p| matches!(p, Payload::LeaderFfSkipped(_)))
+                    {
+                        l.push(rec(
+                            "leader_ff.skipped",
+                            json!({"reason": reason}),
+                            None,
+                            None,
+                        ))?;
+                    }
+                    out.leader_ff = ff.observed();
+                    l.push(rec("run.done", json!({"sha": sha}), None, None))?;
+                    Ok(())
+                })();
+                l.end_done_commit_gate();
+                settle_done_commit(l, root, ff, done_res, || {
+                    if let Some(u) = undo {
+                        let _ = u.rollback(run);
+                    }
+                })?;
                 break;
             }
             Effect::None => break,
         }
     }
     Ok(out)
+}
+
+fn settle_done_commit<F>(
+    l: &mut impl Ledger,
+    root: &Path,
+    ff: crate::leader_ff::Outcome,
+    done_res: Result<(), Fail>,
+    rollback: F,
+) -> Result<(), Fail>
+where
+    F: FnOnce(),
+{
+    if done_res.is_err() {
+        // If `run.done` already landed via `renameat` before dir-fsync failed
+        // (`AppendError::DurabilityPending`) or reload failed, NEVER roll back `leader_ff`
+        // (#69 B1, #70 B2, #83 B1, #85 M1); keep `leader_ff.pending` so recovery
+        // syncs dir and clears it cleanly.
+        if !l.run_done_committed() {
+            rollback();
+        }
+    } else if !matches!(
+        ff,
+        crate::leader_ff::Outcome::Skipped(af_core::record::LeaderFfSkipReason::LeaderDirty)
+    ) {
+        let _ = crate::leader_ff::clear_pending_in_run_dir(root);
+    }
+    done_res
 }
 
 #[cfg(test)]
@@ -2046,5 +2134,58 @@ mod member_tests {
             worse(BundleState::Same, BundleState::Unreadable),
             BundleState::Unreadable
         );
+    }
+
+    #[test]
+    fn settle_done_commit_never_rolls_back_or_clears_pending_when_run_done_committed() {
+        struct MockLedger {
+            committed: bool,
+        }
+        impl Ledger for MockLedger {
+            fn records(&self) -> &[Record] {
+                &[]
+            }
+            fn push(&mut self, _record: Map<String, Value>) -> Result<u64, Fail> {
+                Err(("sync fail".to_owned(), 1))
+            }
+            fn write(&self, _subdir: &str, _name: &str, _bytes: &[u8]) -> Result<(), Fail> {
+                Ok(())
+            }
+            fn run_done_committed(&mut self) -> bool {
+                self.committed
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("af-interp-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pending = dir.join("leader_ff.pending");
+        std::fs::write(&pending, b"{}\n").unwrap();
+
+        // 1. Committed (e.g. DurabilityPending or reload error): must NOT roll back and must KEEP pending.
+        let mut ledger_ok = MockLedger { committed: true };
+        let rolled_back = std::cell::Cell::new(false);
+        let res = settle_done_commit(
+            &mut ledger_ok,
+            &dir,
+            crate::leader_ff::Outcome::FastForwarded,
+            Err(("cannot sync ledger directory after append".to_owned(), 1)),
+            || rolled_back.set(true),
+        );
+        assert!(res.is_err());
+        assert!(!rolled_back.get());
+        assert!(pending.is_file());
+
+        // 2. Not committed (pre-rename error): MUST invoke rollback.
+        let mut ledger_no = MockLedger { committed: false };
+        let rolled_back2 = std::cell::Cell::new(false);
+        let _ = settle_done_commit(
+            &mut ledger_no,
+            &dir,
+            crate::leader_ff::Outcome::FastForwarded,
+            Err(("pre-rename error".to_owned(), 1)),
+            || rolled_back2.set(true),
+        );
+        assert!(rolled_back2.get());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

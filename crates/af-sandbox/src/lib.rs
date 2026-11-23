@@ -16,6 +16,7 @@
 //! and abstract sockets); see [`backend`] for what it does not mediate.
 
 pub mod backend;
+pub mod cgroup;
 pub mod epoch;
 #[cfg(target_os = "linux")]
 pub mod landlock;
@@ -36,7 +37,104 @@ pub use profile::{
     VerifyPaths, managed_worker_profile, reviewer_profile, verify_profile,
 };
 pub use protect::{Conflict, launchable_checked};
-pub use supervise::{KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, still_running};
+pub use supervise::{
+    KILL_GRACE, LeafAdmission, LeafCleanupStatus, LeafPostCleanup, Limits, Outcome,
+    PostCleanupReason, StdioMode, current_user_login_shell, flock_exclusive_slice,
+    ignore_sigpipe_and_sighup, interrupt_handlers, interrupted, run_admitted_in_leaf,
+    spawn_detached, spawn_with_pdeathsig, still_running,
+};
+
+/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+const KNOWN_DISABLE_DEVICES: &[&str] = &[
+    "sweep",
+    "guard",
+    "timer",
+    "sup_watch",
+    "spawn_gate",
+    "cgroup_kill",
+    "intent",
+    "lock_evidence",
+    "frozen_wait",
+    "pre_record_kill",
+    "gate_recheck",
+    "commit_gate",
+    "relock_recheck",
+    "landlock",
+    "control_leaf",
+    "sweep_handover",
+    "sweep_requests",
+    "run_scope_pin",
+    "intent_fsync",
+    "guard_validity",
+    "inleaf_no_sweep",
+    "empty_under_lock",
+    "sup_identity",
+    "gate_live_sup",
+    "start_scope",
+    "start_scope_unique",
+    "origin_single_run",
+    "relay_capability",
+    "pin_verb_guard",
+    "apply_human_only",
+];
+
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+fn parse_disable_spec(spec: Option<&str>, device: &str) -> std::io::Result<bool> {
+    if !KNOWN_DISABLE_DEVICES.contains(&device) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unknown AF_TEST_DISABLE query device: {device}"),
+        ));
+    }
+    let Some(spec) = spec.filter(|v| !v.trim().is_empty()) else {
+        return Ok(false);
+    };
+    let mut matched = false;
+    for raw in spec.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty device segment in AF_TEST_DISABLE",
+            ));
+        }
+        if !KNOWN_DISABLE_DEVICES.contains(&token) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown device in AF_TEST_DISABLE: {token}"),
+            ));
+        }
+        if token == device {
+            matched = true;
+        }
+    }
+    Ok(matched)
+}
+
+/// Test-only disable seam (`AF_TEST_DISABLE=<comma-separated>`). Compiled out
+/// completely in default builds so no new `AF_TEST_*` strings exist in release
+/// binaries. Validates device names against CONTRACTS.md §13 so typos fail
+/// loudly rather than silently returning `false`.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+pub(crate) fn seam_disabled_checked(device: &str) -> std::io::Result<bool> {
+    let Some(raw) = std::env::var_os("AF_TEST_DISABLE") else {
+        return parse_disable_spec(None, device);
+    };
+    let spec = raw.into_string().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-UTF-8 value in AF_TEST_DISABLE",
+        )
+    })?;
+    parse_disable_spec(Some(&spec), device)
+}
+
+#[cfg(all(target_os = "linux", not(feature = "test-seams")))]
+#[inline]
+pub(crate) fn seam_disabled_checked(_device: &str) -> std::io::Result<bool> {
+    Ok(false)
+}
 
 /// Why a sandboxed execution did not start.
 #[derive(Debug)]
@@ -132,6 +230,45 @@ pub fn execute_observed(
     )
 }
 
+/// Grade A in-worker-leaf [`execute`] (CONTRACTS.md §4.3(3)): never calls
+/// `PR_SET_CHILD_SUBREAPER` or adopted-child PID kills; signals strictly `-pgid`.
+pub fn execute_in_worker_leaf(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+) -> Result<Outcome, ExecError> {
+    execute_observed_in_worker_leaf(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        &mut |_, _| {},
+    )
+}
+
+/// Grade A in-worker-leaf [`execute_observed`] (CONTRACTS.md §4.3(3)): never calls
+/// `PR_SET_CHILD_SUBREAPER` or adopted-child PID kills; signals strictly `-pgid`.
+pub fn execute_observed_in_worker_leaf(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    on_start: &mut dyn FnMut(u32, Option<u64>),
+) -> Result<Outcome, ExecError> {
+    execute_started(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        Start::ObservedPgidOnly(on_start),
+    )
+}
+
 /// [`execute`] with a pre-exec ownership admission gate (§7.1a). Backend and
 /// protected-path checks finish before a child is created; its callback must
 /// durably publish exclusive ownership before returning success.
@@ -141,7 +278,7 @@ pub fn execute_admitted(
     protected_parents: &[std::path::PathBuf],
     argv: &[OsString],
     limits: Limits,
-    admit: &mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>,
+    admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
 ) -> Result<Outcome, ExecError> {
     execute_started(
         backend,
@@ -153,9 +290,68 @@ pub fn execute_admitted(
     )
 }
 
+/// [`execute_admitted`] inside a Grade A cgroup v2 [`cgroup::Leaf`] (CONTRACTS.md
+/// §4.5, §5.1, §5.4). Forks on the calling thread, joins the leaf before `exec`,
+/// applies profile confinement (and optional §5.4 cgroup2 write-blocking +
+/// `clone3 -> ENOSYS` seccomp filter), verifies exact child membership in
+/// `leaf.members()`, runs `admit` -> transmits byte `1` -> optional
+/// `after_admit_byte`, and performs post-admission cleanup strictly through
+/// `leaf_opts.post_cleanup` (`Direct` or §4.5 `Verified` hook).
+pub fn execute_admitted_in_leaf(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    leaf_opts: supervise::LeafAdmission<'_>,
+    admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
+) -> Result<Outcome, ExecError> {
+    if profile.kind == ProfileKind::ManagedWorker
+        && (profile.protected_roots.is_empty() || profile.inherit_env || !leaf_opts.confine)
+    {
+        return Err(ExecError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "managed worker requires pre-exec ownership, external protection, explicit environment and cgroup write confinement",
+        )));
+    }
+    if !backend.is_available() {
+        return Err(ExecError::Unavailable(backend));
+    }
+    let Some((program, args)) = argv.split_first() else {
+        return Err(ExecError::Io(std::io::Error::other("empty argv")));
+    };
+    let mut prepared =
+        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
+    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
+    let (program, args) = prepared.command_line(program, args);
+    let mut command = Command::new(program);
+    command.args(args).current_dir(&profile.cwd);
+    if !profile.inherit_env {
+        command.env_clear();
+    }
+    for (key, value) in &profile.env {
+        command.env(key, value);
+    }
+    // SAFETY: `Prepared::confine_in_child` is pre-built before `fork` and only
+    // invokes async-signal-safe syscalls with zero heap allocation on success.
+    unsafe {
+        supervise::run_admitted_in_leaf_confined(
+            command,
+            limits,
+            leaf_opts,
+            move || prepared.confine_in_child(),
+            admit,
+        )
+    }
+    .map_err(ExecError::Io)
+}
+
 enum Start<'a> {
     Observed(&'a mut dyn FnMut(u32, Option<u64>)),
-    Admitted(&'a mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>),
+    ObservedPgidOnly(&'a mut dyn FnMut(u32, Option<u64>)),
+    Admitted(&'a mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send)),
 }
 
 fn execute_started(
@@ -200,6 +396,12 @@ fn execute_started(
     }
     match start {
         Start::Observed(on_start) => supervise::run_observed(
+            command,
+            limits,
+            move || prepared.confine_in_child(),
+            on_start,
+        ),
+        Start::ObservedPgidOnly(on_start) => supervise::run_observed_pgid_only(
             command,
             limits,
             move || prepared.confine_in_child(),
@@ -419,6 +621,23 @@ mod tests {
                 "unavailable sandbox must not claim launch ownership"
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-seams"))]
+    #[test]
+    fn seam_disable_parser_validates_known_devices() {
+        assert!(!parse_disable_spec(None, "landlock").unwrap());
+        assert!(!parse_disable_spec(Some("   "), "landlock").unwrap());
+        assert!(parse_disable_spec(Some("start_scope_unique"), "start_scope_unique").unwrap());
+        assert!(parse_disable_spec(Some("pin_verb_guard"), "pin_verb_guard").unwrap());
+        assert!(parse_disable_spec(Some("apply_human_only"), "apply_human_only").unwrap());
+        assert!(parse_disable_spec(Some("pin_write_guard"), "landlock").is_err());
+        assert!(parse_disable_spec(Some("landlock"), "landlock").unwrap());
+        assert!(parse_disable_spec(Some("guard, landlock"), "landlock").unwrap());
+        assert!(!parse_disable_spec(Some("guard"), "landlock").unwrap());
+        assert!(parse_disable_spec(Some("bogus_device"), "landlock").is_err());
+        assert!(parse_disable_spec(Some("landlock,,guard"), "landlock").is_err());
+        assert!(parse_disable_spec(Some(",landlock"), "landlock").is_err());
     }
 
     #[test]

@@ -105,6 +105,9 @@ version = "2.0.0-alpha.0"
 dependencies = [
  "landlock",
  "libc",
+ "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
