@@ -14,6 +14,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
   it.each([
     ["takeover", "vacant"],
     ["takeover", "reused"],
+    ["takeover", "reused with late child"],
     ["stop", "reused"],
   ] as const)("recovers a timed-out root handle on %s with a %s PID", async (action, rootPid) => {
     const { home } = fixture;
@@ -30,10 +31,11 @@ describe("starting beside a runner that does not answer (#588)", () => {
     const known = row(root.pid + 1, root.pid, 500);
     const oldChild = row(root.pid + 2, root.pid, 600);
     const reusedChild = row(oldChild.pid, root.pid, 6_100);
-    const unseen = row(root.pid + 3, root.pid, 700);
+    const unseen = row(root.pid + 3, root.pid, -100);
     const late = row(root.pid + 4, root.pid, 2_010);
+    const afterQuery = row(root.pid + 5, root.pid, 2_050);
     const reusedRoot = row(root.pid, 1, 6_000);
-    const survivors = [reusedChild, unseen, ...(rootPid === "reused" ? [reusedRoot] : [])];
+    const survivors = [reusedChild, unseen, ...(rootPid === "vacant" ? [] : [reusedRoot])];
     let now = epoch + 2_000;
     let rows = [root, known, oldChild];
     const terminateWindowsProcess = vi.fn(async (target: tree.ProcessEntry, deadline: number) => {
@@ -41,7 +43,12 @@ describe("starting beside a runner that does not answer (#588)", () => {
       expect(current?.windowsCreationTime).toBe(target.windowsCreationTime);
       if (target.pid === root.pid) {
         now = deadline;
-        rows = [known, late, ...survivors];
+        rows = [
+          known,
+          late,
+          ...survivors,
+          ...(rootPid === "reused with late child" ? [afterQuery] : []),
+        ];
         throw new Error("Windows process operation timed out");
       }
       rows = rows.filter((entry) => entry.pid !== target.pid);
@@ -66,6 +73,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
       },
       signal: vi.fn(),
       terminateWindowsProcess,
+      windowsProcessExitTime: async () => epoch + 6_000,
     };
     const killTree = tree.killTree;
     fixture.writeLockFile(lock);
@@ -106,7 +114,16 @@ describe("starting beside a runner that does not answer (#588)", () => {
       expect(terminateWindowsProcess).toHaveBeenCalledExactlyOnceWith(root, epoch + 7_000);
 
       if (action === "stop") await expect(stopRunner(lockFile)).resolves.toBe(root.pid);
-      else (await assertSingleInstance(lockFile, home)).release();
+      else if (rootPid === "reused with late child") {
+        await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+          "Failed to stop previous runner",
+        );
+        expect(rows).toEqual([...survivors, afterQuery]);
+        expect(readLock(lockFile)).toEqual(lock);
+        expect(readTreeCleanup(lockFile, lock)?.windowsUnverified).toEqual([afterQuery.pid]);
+        rows = survivors;
+        (await assertSingleInstance(lockFile, home)).release();
+      } else (await assertSingleInstance(lockFile, home)).release();
       expect(terminateWindowsProcess.mock.calls).toEqual([
         [root, epoch + 7_000],
         [expect.objectContaining(known), epoch + 12_000],

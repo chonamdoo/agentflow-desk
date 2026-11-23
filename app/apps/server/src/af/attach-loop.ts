@@ -87,7 +87,6 @@ export class AfAttachLoop {
   private readonly sessionStartTimes = new Map<string, number>();
   private readonly sessionStatusFiles = new Map<string, string>();
   private readonly sessionTokens = new Map<string, string>();
-  private readonly processedExitsForSession = new Set<string>();
   private readonly cardDetails = new Map<string, CardIdentity>();
   private readonly statusDir: string;
   private readonly ownStatusDir: boolean;
@@ -200,7 +199,13 @@ export class AfAttachLoop {
       const sessionId = this.cardToSessionMap.get(key);
       if (!sessionId || !hostedSessions.has(sessionId)) continue;
       const startedAt = this.sessionStartTimes.get(sessionId);
-      if (startedAt !== undefined && statusRequestedAt - startedAt > this.fastExitThresholdMs) {
+      const statusFile = this.sessionStatusFiles.get(sessionId);
+      if (
+        startedAt !== undefined &&
+        statusRequestedAt - startedAt > this.fastExitThresholdMs &&
+        statusFile &&
+        readScopeStatus(statusFile)?.scope === "admitted"
+      ) {
         this.backoffStates.delete(key);
       }
     }
@@ -212,14 +217,6 @@ export class AfAttachLoop {
         }
       }
     }
-    if (this.processedExitsForSession.size > 1000) {
-      for (const id of this.processedExitsForSession) {
-        if (!this.sessionToCardMap.has(id)) {
-          this.processedExitsForSession.delete(id);
-        }
-      }
-    }
-
     const allCards = this.deps.db.getCards();
     const idleLocalCards = allCards.filter(
       (c) => c.card_state === "IDLE" && c.host === localHostId,
@@ -341,6 +338,8 @@ export class AfAttachLoop {
       if (match) {
         this.cardToSessionMap.set(compositeKey, match.id);
         this.sessionToCardMap.set(match.id, compositeKey);
+        if (match.afScope?.statusFile)
+          this.sessionStatusFiles.set(match.id, match.afScope.statusFile);
         const parsedStart = Date.parse(match.createdAt);
         if (!Number.isNaN(parsedStart)) {
           this.sessionStartTimes.set(match.id, parsedStart);
@@ -495,7 +494,8 @@ export class AfAttachLoop {
       return true;
     } catch (error) {
       const code = runnerErrorCode(error);
-      const scopeStatus = existsSync(statusFile) ? readScopeStatus(statusFile) : null;
+      const trackedStatusFile = this.sessionStatusFiles.get(sessionId);
+      const scopeStatus = trackedStatusFile ? readScopeStatus(trackedStatusFile) : null;
       const isRefused = code === "scope_refused" || scopeStatus?.scope === "refused";
 
       if (isRefused) {
@@ -555,9 +555,7 @@ export class AfAttachLoop {
           }));
         } catch {}
       }
-      this.cleanupSession(sessionId, compositeKey, statusFile);
-      if (!this.processedExitsForSession.has(sessionId)) {
-        this.processedExitsForSession.add(sessionId);
+      if (scopeStatus?.scope === "admitted") {
         const errObj = error as { exitCode?: number; stderr?: string } | undefined;
         const exitCode = typeof errObj?.exitCode === "number" ? errObj.exitCode : 1;
         const stderrTail = typeof errObj?.stderr === "string" ? errObj.stderr : errorMessage(error);
@@ -569,6 +567,7 @@ export class AfAttachLoop {
           exitedAt,
         });
       }
+      this.cleanupSession(sessionId, compositeKey, statusFile);
       return false;
     }
   }
@@ -581,14 +580,10 @@ export class AfAttachLoop {
     if (!compositeKey) return;
 
     const statusFile = this.sessionStatusFiles.get(event.sessionId);
-    const scopeStatus = statusFile && existsSync(statusFile) ? readScopeStatus(statusFile) : null;
-    const isRefused = scopeStatus?.scope === "refused";
+    const scopeStatus = statusFile ? readScopeStatus(statusFile) : null;
     const isStoppedOrRunnerExit = event.reason === "stopped" || event.reason === "runner_exit";
 
-    if (isRefused) {
-      this.processedExitsForSession.add(event.sessionId);
-    } else if (!isStoppedOrRunnerExit && !this.processedExitsForSession.has(event.sessionId)) {
-      this.processedExitsForSession.add(event.sessionId);
+    if (scopeStatus?.scope === "admitted" && !isStoppedOrRunnerExit) {
       const startTime = this.sessionStartTimes.get(event.sessionId);
       if (startTime !== undefined) {
         const stderrTail = event.error?.detail ?? event.error?.message ?? "";

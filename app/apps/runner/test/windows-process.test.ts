@@ -1,7 +1,11 @@
 import { ChildProcess, execFile } from "node:child_process";
 import { uptime } from "node:os";
 import { expect, it, vi } from "vitest";
-import { terminateWindowsProcess, windowsProcessRows } from "../src/process/windows-process";
+import {
+  terminateWindowsProcess,
+  windowsProcessExitTime,
+  windowsProcessRows,
+} from "../src/process/windows-process";
 
 vi.mock(import("node:child_process"), { spy: true });
 
@@ -20,6 +24,7 @@ const root = {
 it.each([
   { name: "CIM inventory", run: (deadline: number) => windowsProcessRows(undefined, deadline) },
   { name: "process handle", run: (deadline: number) => terminateWindowsProcess(root, deadline) },
+  { name: "exit-time lookup", run: (deadline: number) => windowsProcessExitTime(root, deadline) },
 ])("aborts a stalled Windows $name operation at the shared deadline", async ({ run }) => {
   const deadline = 5_000;
   const exec = vi.mocked(execFile);
@@ -43,3 +48,25 @@ it.each([
     vi.useRealTimers();
   }
 });
+
+it.each([false, true])(
+  "accepts a trailing CIM observation only for the same root generation (%s)",
+  async (sameRoot) => {
+    const exec = vi.mocked(execFile);
+    exec.mockReset().mockImplementation((_file, _args, _options, callback) => {
+      const rootCreation = sameRoot ? root.windowsCreationTime : "133444736020900000";
+      callback?.(
+        null,
+        `${root.pid} ${root.ppid} ${root.windowsCreationTime}\nroot ${rootCreation} 133444736021000000`,
+        "",
+      );
+      return new ChildProcess();
+    });
+    vi.mocked(uptime).mockReturnValue(2.25);
+
+    expect(await windowsProcessRows(undefined, 5_000, root.pid)).toEqual([
+      { ...root, ...(sameRoot ? { observedAt: root.startedAt + 2_100 } : {}) },
+    ]);
+    expect(exec).toHaveBeenCalledOnce();
+  },
+);

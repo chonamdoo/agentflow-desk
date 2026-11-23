@@ -43,6 +43,8 @@ describe("AfAttachLoop", () => {
   let tokens: McpTokenStore;
   let runner: RunnerPort;
   let runnerDraining: boolean;
+  let runnerAdmitsWorker: boolean;
+  let onRejectedStart: ((command: RunnerCommandOf<"session.start">) => void) | undefined;
   let runnerShouldThrow: Error | null;
   let runnerStartDelayMs: number;
   let simulatedTime: number;
@@ -103,6 +105,8 @@ describe("AfAttachLoop", () => {
     hostedSessionIds = new Set<string>();
     invokerCalls = [];
     runnerDraining = false;
+    runnerAdmitsWorker = false;
+    onRejectedStart = undefined;
     runnerShouldThrow = null;
     runnerStartDelayMs = 0;
 
@@ -121,8 +125,18 @@ describe("AfAttachLoop", () => {
       waitForConnection: async () => true,
       request: (async (command: RunnerCommandOf<RunnerCommandName>) => {
         runnerCalls.push(command);
-        if (command.name === "session.start") simulatedTime += runnerStartDelayMs;
+        if (command.name === "session.start") {
+          simulatedTime += runnerStartDelayMs;
+          const scope = command.options.afScope;
+          if (runnerAdmitsWorker && scope) {
+            writeFileSync(
+              scope.statusFile,
+              JSON.stringify({ scope: "admitted", run: scope.run, leaf: "worker-1", pid: 123 }),
+            );
+          }
+        }
         if (runnerShouldThrow && command.name === "session.start") {
+          onRejectedStart?.(command);
           throw runnerShouldThrow;
         }
         if (command.name === "runner.status") {
@@ -905,6 +919,7 @@ describe("AfAttachLoop", () => {
   });
 
   it("fast exit backs off and exposes valid attach_failed inbox items", async () => {
+    runnerAdmitsWorker = true;
     const worktreePath = join(env.dir, "int-run-fastexit");
     mkdirSync(worktreePath, { recursive: true });
 
@@ -1015,6 +1030,7 @@ describe("AfAttachLoop", () => {
   });
 
   it.each(["exit", "start rejection"])("resets the fast exit counter on a slow %s", async (end) => {
+    runnerAdmitsWorker = true;
     const worktreePath = join(env.dir, "int-run-healthy");
     mkdirSync(worktreePath, { recursive: true });
 
@@ -1104,94 +1120,34 @@ describe("AfAttachLoop", () => {
     expect(loop.isBackedOff(`${env.githubProject.id}:card:c-healthy`)).toBe(false);
   });
 
-  it("deduplicates launch rejection with handleProcessEvent exit", async () => {
-    const worktreePath = join(env.dir, "int-run-dedup");
-    mkdirSync(worktreePath, { recursive: true });
-
-    projDb.applySnapshot(
-      buildSnapshot(
-        [
-          {
-            key: "card:c-dedup",
-            origin: "card:c-dedup",
-            title: "Task Dedup",
-            provider: "claude",
-            host: localHost,
-            request_id: "req-dedup",
-            run: "run-dedup",
-            card_state: "IDLE",
-          },
-        ],
-        [
-          {
-            run: "run-dedup",
-            desired: "live",
-            intent_pending: false,
-            origin: "card:c-dedup",
-            request_id: "req-dedup",
-            attempt: { task: "t1", n: 1 },
-            waiting_on: "none",
-            scope: { frozen: false, leaves: [] },
-            cleanup: { pending: [], recovery: [] },
-            lock: { held: false },
-            card_state: "IDLE",
-            worktree: worktreePath,
-          },
-        ],
-      ),
-    );
-
-    runnerShouldThrow = new RunnerCommandError("open_failed", "failed to spawn process");
-
-    const loop = createLoop();
-    await loop.tick();
-
-    expect(loop.getBackoffStates()).toHaveLength(1);
-    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
-
-    const startCmd = runnerCalls.find((c) => c.name === "session.start");
-    expect(startCmd).toBeDefined();
-    const sessId = (startCmd as { sessionId: string }).sessionId;
-
-    loop.handleProcessEvent({
-      kind: "session.process",
-      sessionId: sessId,
-      state: "exited",
-      exitCode: 1,
-      reason: "ended",
-    });
-
-    expect(loop.getBackoffStates()).toHaveLength(1);
-    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
-  });
-
-  it.each(["runner_unavailable", "runner.status draining", "session.start draining"])(
-    "%s does not count toward fast exit backoff",
-    async (scenario) => {
-      const worktreePath = join(env.dir, "int-run-transient");
+  it.each(["reply first", "event first"])(
+    "deduplicates launch rejection with handleProcessEvent exit (%s)",
+    async (order) => {
+      runnerAdmitsWorker = true;
+      const worktreePath = join(env.dir, "int-run-dedup");
       mkdirSync(worktreePath, { recursive: true });
 
       projDb.applySnapshot(
         buildSnapshot(
           [
             {
-              key: "card:c-transient",
-              origin: "card:c-transient",
-              title: "Task Transient",
+              key: "card:c-dedup",
+              origin: "card:c-dedup",
+              title: "Task Dedup",
               provider: "claude",
               host: localHost,
-              request_id: "req-transient",
-              run: "run-transient",
+              request_id: "req-dedup",
+              run: "run-dedup",
               card_state: "IDLE",
             },
           ],
           [
             {
-              run: "run-transient",
+              run: "run-dedup",
               desired: "live",
               intent_pending: false,
-              origin: "card:c-transient",
-              request_id: "req-transient",
+              origin: "card:c-dedup",
+              request_id: "req-dedup",
               attempt: { task: "t1", n: 1 },
               waiting_on: "none",
               scope: { frozen: false, leaves: [] },
@@ -1204,34 +1160,121 @@ describe("AfAttachLoop", () => {
         ),
       );
 
-      runnerDraining = scenario === "runner.status draining";
-      runnerShouldThrow = new RunnerCommandError(
-        scenario === "runner_unavailable" ? "runner_unavailable" : "draining",
-        "Runner temporarily unavailable",
-      );
+      runnerShouldThrow = new RunnerCommandError("open_failed", "failed to spawn process");
 
       const loop = createLoop();
-      const cardKey = `${env.githubProject.id}:card:c-transient`;
-      for (let i = 0; i < 3; i++) {
-        const result = await loop.tick();
-        expect(result.attachedCardKeys).toEqual([]);
-        expect(result.skippedCardKeys).toEqual(runnerDraining ? [] : [cardKey]);
-        expect(result.backedOffCardKeys).toEqual([]);
-        simulatedTime += 5_000;
-      }
+      const exit = (command: RunnerCommandOf<"session.start">) =>
+        loop.handleProcessEvent({
+          kind: "session.process",
+          sessionId: command.sessionId,
+          state: "exited",
+          exitCode: 1,
+          reason: "ended",
+        });
+      if (order === "event first") onRejectedStart = exit;
+      await loop.tick();
 
-      runnerDraining = false;
-      runnerShouldThrow = null;
-      expect((await loop.tick()).attachedCardKeys).toEqual([cardKey]);
-      expect(loop.getBackoffStates()).toHaveLength(0);
-      expect(getAttachFailedInboxItems(loop, projDb)).toEqual([]);
-      expect(runnerCalls.map(({ name }) => name)).toEqual(
-        scenario === "runner.status draining"
-          ? ["runner.status", "runner.status", "runner.status", "runner.status", "session.start"]
-          : Array.from({ length: 4 }, () => ["runner.status", "session.start"]).flat(),
-      );
+      expect(loop.getBackoffStates()).toHaveLength(1);
+      expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
+
+      const startCmd = runnerCalls.find((c) => c.name === "session.start");
+      if (!startCmd) throw new Error("expected a worker start");
+      if (order === "reply first") exit(startCmd);
+
+      expect(loop.getBackoffStates()).toHaveLength(1);
+      expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
     },
   );
+
+  it.each([
+    "runner_unavailable",
+    "runner.status draining",
+    "session.start draining",
+    "unknown_provider",
+    "cwd_missing",
+    "locked provider path",
+    "locked provider SHA-256",
+  ])("%s does not count toward fast exit backoff", async (scenario) => {
+    const worktreePath = join(env.dir, "int-run-transient");
+    mkdirSync(worktreePath, { recursive: true });
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-transient",
+            origin: "card:c-transient",
+            title: "Task Transient",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-transient",
+            run: "run-transient",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-transient",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-transient",
+            request_id: "req-transient",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    runnerDraining = scenario === "runner.status draining";
+    const lockedProviderFailure = scenario.startsWith("locked provider");
+    const code = lockedProviderFailure
+      ? "open_failed"
+      : scenario.endsWith("draining")
+        ? "draining"
+        : scenario;
+    runnerShouldThrow = new RunnerCommandError(code, scenario);
+
+    const loop = createLoop();
+    const cardKey = `${env.githubProject.id}:card:c-transient`;
+    const crash = (command: RunnerCommandOf<"session.start">) => {
+      loop.handleProcessEvent({
+        kind: "session.process",
+        sessionId: command.sessionId,
+        state: "crashed",
+        error: { code, message: scenario, kind: "setup" },
+      });
+    };
+    const attempts = lockedProviderFailure ? 4 : 3;
+    for (let i = 0; i < attempts; i++) {
+      onRejectedStart = lockedProviderFailure && i % 2 === 0 ? crash : undefined;
+      const result = await loop.tick();
+      expect(result.attachedCardKeys).toEqual([]);
+      expect(result.skippedCardKeys).toEqual(runnerDraining ? [] : [cardKey]);
+      expect(result.backedOffCardKeys).toEqual([]);
+      const start = runnerCalls.at(-1);
+      if (lockedProviderFailure && i % 2 !== 0 && start?.name === "session.start") crash(start);
+      expect(loop.getBackoffStates()).toEqual([]);
+      simulatedTime += 5_000;
+    }
+
+    runnerDraining = false;
+    runnerShouldThrow = null;
+    runnerAdmitsWorker = true;
+    expect((await loop.tick()).attachedCardKeys).toEqual([cardKey]);
+    expect(loop.getBackoffStates()).toHaveLength(0);
+    expect(getAttachFailedInboxItems(loop, projDb)).toEqual([]);
+    expect(runnerCalls.map(({ name }) => name)).toEqual(
+      scenario === "runner.status draining"
+        ? ["runner.status", "runner.status", "runner.status", "runner.status", "session.start"]
+        : Array.from({ length: attempts + 1 }, () => ["runner.status", "session.start"]).flat(),
+    );
+  });
 
   it("missing worktree on disk skips cleanly without calling mkdirSync", async () => {
     const nonExistentWorktree = join(env.dir, "int-run-missing-disk");
@@ -1277,6 +1320,7 @@ describe("AfAttachLoop", () => {
   });
 
   it("prunes stale backoff states when a card pauses or changes host", async () => {
+    runnerAdmitsWorker = true;
     const worktreePath = join(env.dir, "int-run-prune");
     mkdirSync(worktreePath, { recursive: true });
 

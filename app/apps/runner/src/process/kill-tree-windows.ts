@@ -86,6 +86,7 @@ async function confirmWindowsTree(
     });
   let rootObservedAt = previous?.rootObservedAt ?? observedAt;
   let rootEndedAt = previous?.rootEndedAt;
+  let queriedRootExit = false;
   let windowsRootTerminationRequested = previous?.windowsRootTerminationRequested;
   const verifiedPrevious = windowsRootTerminationRequested || rootEndedAt !== undefined;
   const known = new Map(verifiedPrevious ? previous?.known.map((row) => [identity(row), row]) : []);
@@ -114,6 +115,17 @@ async function confirmWindowsTree(
   const root = expected ?? rows?.find((row) => row.pid === pid);
   if (!rows || !root || root.startedAt === null) return false;
   known.set(identity(root), root);
+  const collect = (
+    inventory: readonly ProcessEntry[],
+    at: number,
+    rechecked?: ReadonlyMap<number, ProcessEntry>,
+  ) =>
+    collectDescendants(inventory, known, unverified, root, {
+      observedAt: at,
+      rootObservedAt,
+      rootEndedAt,
+      rechecked,
+    });
   for (;;) {
     if (deadline.remaining() <= 0) return false;
     const current = new Map(rows.map((row) => [row.pid, row]));
@@ -122,7 +134,7 @@ async function confirmWindowsTree(
     const pidAlive = ops.isAlive(pid);
     const canRecover = windowsRootTerminationRequested || rootEndedAt !== undefined;
     const rootGone =
-      (!pidAlive && (!currentRoot || (sameRoot && rootEndedAt !== undefined))) ||
+      (!pidAlive && (!currentRoot || (sameRoot && canRecover))) ||
       (canRecover && isLaterWindowsProcess(root, currentRoot));
     if (
       verify?.(!rootGone && pidAlive, currentRoot?.startedAt ?? null, currentRoot) === false ||
@@ -135,6 +147,7 @@ async function confirmWindowsTree(
       const firstRows = rows;
       const firstObservedAt = observedAt;
       const checkedAt = ops.now();
+      let rootRecheckedAt = observedAt;
       if (checkedAt < firstObservedAt || checkedAt < rootObservedAt) return false;
       if (ops.signalTable) {
         if (deadline.remaining() <= 0) return false;
@@ -149,38 +162,46 @@ async function confirmWindowsTree(
           verify?.(true, checkedRoot?.startedAt ?? null, checkedRoot) === false
         )
           return false;
+        const recheckedAt = checkedRoot?.observedAt;
+        rootRecheckedAt =
+          recheckedAt !== undefined &&
+          recheckedAt >= checkedAt &&
+          Math.floor(recheckedAt) <= ops.now()
+            ? recheckedAt
+            : checkedAt;
         rows = checked;
         observedAt = checkedAt;
       }
-      rootObservedAt = Math.max(rootObservedAt, observedAt);
-      collectDescendants(
-        firstRows,
-        known,
-        unverified,
-        root,
-        firstObservedAt,
-        undefined,
-        new Map(rows.map((row) => [row.pid, row])),
-      );
-      if (firstRows !== rows) collectDescendants(rows, known, unverified, root, observedAt);
+      rootObservedAt = Math.max(rootObservedAt, rootRecheckedAt);
+      collect(firstRows, firstObservedAt, new Map(rows.map((row) => [row.pid, row])));
+      if (firstRows !== rows) collect(rows, observedAt);
       if (root.windowsCreationTime) windowsRootTerminationRequested = true;
       save(root);
       if (deadline.remaining() <= 0) return false;
       const requestedAt = ops.now();
       const exit = await endProcess(ops, root, deadline);
-      if (exit === null || exit < requestedAt || ops.now() < requestedAt) return false;
+      if (exit === null || exit < rootObservedAt || ops.now() < requestedAt) return false;
       rootEndedAt = exit;
-      if (firstRows !== rows)
-        collectDescendants(firstRows, known, unverified, root, firstObservedAt, rootEndedAt);
-      collectDescendants(rows, known, unverified, root, observedAt, rootEndedAt);
+      if (firstRows !== rows) collect(firstRows, firstObservedAt);
+      collect(rows, observedAt);
       save(root);
     } else {
       if (!canRecover) return false;
-      if (rootEndedAt !== undefined) {
-        for (const child of unverified) {
-          if (current.get(child)?.startedAt != null) unverified.delete(child);
+      collect(rows, observedAt);
+      if (
+        unverified.size > 0 &&
+        rootEndedAt === undefined &&
+        !pidAlive &&
+        !queriedRootExit &&
+        ops.windowsProcessExitTime
+      ) {
+        queriedRootExit = true;
+        const exit = await ops.windowsProcessExitTime(root, deadline.expiresAt).catch(() => null);
+        if (deadline.remaining() <= 0) return false;
+        if (exit !== null && exit >= rootObservedAt && Math.floor(exit) <= ops.now()) {
+          rootEndedAt = exit;
+          collect(rows, observedAt);
         }
-        collectDescendants(rows, known, unverified, root, observedAt, rootEndedAt);
       }
       for (const child of unverified) if (!ops.isAlive(child)) unverified.delete(child);
       save(root);
@@ -223,10 +244,14 @@ function collectDescendants(
   known: Map<string, ProcessEntry>,
   unverified: Set<number>,
   root: ProcessEntry,
-  observedAt: number,
-  rootEndedAt?: number,
-  rechecked?: ReadonlyMap<number, ProcessEntry>,
+  evidence: {
+    observedAt: number;
+    rootObservedAt: number;
+    rootEndedAt?: number;
+    rechecked?: ReadonlyMap<number, ProcessEntry>;
+  },
 ): void {
+  const { observedAt, rootObservedAt, rootEndedAt, rechecked } = evidence;
   const children = new Map<number, ProcessEntry[]>();
   const current = new Map(rows.map((row) => [row.pid, row]));
   for (const row of rows) {
@@ -243,7 +268,7 @@ function collectDescendants(
     if (rechecked && (!present || !sameProcessStart(parent, rechecked.get(parent.pid)))) continue;
     const until =
       parent.pid === root.pid
-        ? (rootEndedAt ?? observedAt)
+        ? (rootEndedAt ?? rootObservedAt)
         : Math.max(parent.observedAt ?? from, present ? observedAt : from);
     if (parent.pid !== root.pid && present)
       known.set(identity(parent), { ...parent, observedAt: until });
@@ -260,14 +285,30 @@ function collectDescendants(
         continue;
       }
       const fromReplacement = replacement && !present && start >= startTime(replacement);
-      if (fromReplacement) continue;
+      if (
+        fromReplacement ||
+        (parent.pid === root.pid && rootEndedAt !== undefined && start > rootEndedAt)
+      ) {
+        if (parent.pid === root.pid && rootEndedAt !== undefined) unverified.delete(child.pid);
+        continue;
+      }
       if (start > until) {
-        if (parent.pid !== root.pid || rootEndedAt === undefined) unverified.add(child.pid);
+        unverified.add(child.pid);
         continue;
       }
       known.set(key, { ...child, observedAt });
       unverified.delete(child.pid);
       queue.push(child);
+    }
+  }
+  for (const pid of unverified) {
+    const parent = current.get(pid);
+    for (const child of children.get(pid) ?? []) {
+      if (
+        !known.has(identity(child)) &&
+        !(parent?.startedAt != null && startTime(child) < startTime(parent))
+      )
+        unverified.add(child.pid);
     }
   }
 }

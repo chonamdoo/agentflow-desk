@@ -5,7 +5,12 @@ import {
   type ProcessEntry,
   posixProcessIdentities,
 } from "./tree-inventory";
-import { terminateWindowsProcess, windowsProcessRows, windowsUptimeMs } from "./windows-process";
+import {
+  terminateWindowsProcess,
+  windowsProcessExitTime,
+  windowsProcessRows,
+  windowsUptimeMs,
+} from "./windows-process";
 
 const isWindows = process.platform === "win32";
 
@@ -80,6 +85,7 @@ export interface KillTreeOps {
   posixTable: () => Promise<PosixProcessEntry[]>;
   signalTable?: (pids: readonly number[], deadline?: number) => Promise<PosixProcessEntry[]>;
   terminateWindowsProcess?: (row: ProcessEntry, deadline: number) => Promise<number | null>;
+  windowsProcessExitTime?: (row: ProcessEntry, deadline: number) => Promise<number | null>;
   signal: (target: number, signal: NodeJS.Signals) => void;
 }
 
@@ -93,8 +99,9 @@ const defaultKillTreeOps: KillTreeOps = {
   windowsTable: (deadline) => windowsProcessRows(undefined, deadline),
   posixTable: () => posixProcessIdentities(),
   signalTable: (pids, deadline) =>
-    isWindows ? windowsProcessRows(undefined, deadline) : posixProcessIdentities(pids),
+    isWindows ? windowsProcessRows(undefined, deadline, pids[0]) : posixProcessIdentities(pids),
   terminateWindowsProcess,
+  windowsProcessExitTime,
   signal: (target, sig) => {
     try {
       process.kill(target, sig);

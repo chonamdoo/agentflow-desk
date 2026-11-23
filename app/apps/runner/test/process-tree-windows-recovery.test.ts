@@ -166,6 +166,96 @@ describe("killTree Windows recovery", () => {
     },
   );
 
+  it.each([false, true])(
+    "keeps the final CIM child and checks a post-query birth after a lost reply (exit time available: %s)",
+    async (hasExitTime) => {
+      const epoch = 1_700_000_000_000;
+      const exactRow = (pid: number, ppid: number, offset: number): ProcessEntry => ({
+        ...row(pid, ppid, epoch + offset),
+        windowsCreationTime: String(133444736000000000n + BigInt(offset) * 10_000n),
+      });
+      const root = exactRow(100, 1, 0);
+      const duringQuery = exactRow(300, root.pid, 2_050);
+      const afterQuery = exactRow(301, root.pid, 2_150);
+      const grandchild = exactRow(302, duringQuery.pid, 2_160);
+      const afterExit = exactRow(400, root.pid, 2_250);
+      let elapsed = 2_000;
+      let inventory = [root];
+      let saved: TreeCleanup | undefined;
+      const windowsProcessExitTime = vi.fn(async () => (hasExitTime ? epoch + 2_200 : null));
+      const terminateWindowsProcess = vi.fn(async (target: ProcessEntry, deadline: number) => {
+        if (target.pid === root.pid) {
+          elapsed = deadline;
+          inventory = [duringQuery, afterQuery, grandchild, ...(hasExitTime ? [afterExit] : [])];
+          throw new Error("Windows process operation timed out");
+        }
+        inventory = inventory.filter((entry) => entry.pid !== target.pid);
+        return epoch + elapsed;
+      });
+      const ops: KillTreeOps = {
+        ...makeWindowsTreeOps({ before: [] }),
+        now: () => epoch + elapsed,
+        windowsNow: () => elapsed,
+        isAlive: (pid) => inventory.some((entry) => entry.pid === pid),
+        sleep: async (ms) => {
+          elapsed += ms;
+        },
+        windowsTable: async () => inventory,
+        signalTable: async () => {
+          elapsed += 100;
+          inventory = [root, duringQuery];
+          return [{ ...root, observedAt: epoch + elapsed }, duringQuery];
+        },
+        windowsProcessExitTime,
+        terminateWindowsProcess,
+      };
+      const stop = () =>
+        killTree(root.pid, 0, undefined, {
+          ops,
+          waitForTreeMs: 5_000,
+          verifiedRoot: root,
+          cleanup: {
+            previous: saved,
+            save: (state: TreeCleanup) => {
+              saved = state;
+            },
+          },
+        });
+
+      expect(await stop()).toBe(false);
+      expect(saved?.rootObservedAt).toBe(epoch + 2_100);
+      expect(saved?.known.map(({ pid }) => pid)).toEqual([root.pid, duringQuery.pid]);
+      expect(saved?.rootEndedAt).toBeUndefined();
+      expect(terminateWindowsProcess).toHaveBeenCalledExactlyOnceWith(root, 7_000);
+
+      expect(await stop()).toBe(hasExitTime ? undefined : false);
+      expect(windowsProcessExitTime).toHaveBeenCalledExactlyOnceWith(root, 12_000);
+      expect(saved?.rootEndedAt).toBe(hasExitTime ? epoch + 2_200 : undefined);
+      expect(saved?.windowsUnverified).toEqual(hasExitTime ? [] : [afterQuery.pid]);
+      expect(
+        terminateWindowsProcess.mock.calls.map(([target, deadline]) => [target.pid, deadline]),
+      ).toEqual(
+        hasExitTime
+          ? [
+              [100, 7_000],
+              [300, 12_000],
+              [302, 12_000],
+              [301, 12_000],
+            ]
+          : [
+              [100, 7_000],
+              [300, 12_000],
+              [302, 12_000],
+            ],
+      );
+      expect(inventory).toEqual(hasExitTime ? [afterExit] : [afterQuery]);
+      if (!hasExitTime) {
+        inventory = [];
+        expect(await stop()).toBeUndefined();
+      }
+    },
+  );
+
   it("never persists new descendants from a mixed CIM inventory before the root is rechecked", async () => {
     const exactRow = (pid: number, ppid: number, offset: number): ProcessEntry => ({
       ...row(pid, ppid, 1_700_000_000_000 + offset),
