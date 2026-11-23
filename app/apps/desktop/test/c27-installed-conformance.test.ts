@@ -349,6 +349,8 @@ describe("M5 C27 installed-bundle conformance (release vs test variants)", () =>
       APPLE_ID: "a@b.c",
       APPLE_APP_SPECIFIC_PASSWORD: "app-pw",
       APPLE_TEAM_ID: "TEAM123",
+      NOTARY_PROFILE: "my-notary-profile",
+      APPLE_KEYCHAIN_PROFILE: "my-keychain-profile",
     });
     expect(testEnv.AFDESK_BUILD_VARIANT).toBe("test");
     expect(testEnv.CSC_IDENTITY_AUTO_DISCOVERY).toBe("false");
@@ -358,6 +360,8 @@ describe("M5 C27 installed-bundle conformance (release vs test variants)", () =>
     expect(testEnv.APPLE_ID).toBeUndefined();
     expect(testEnv.APPLE_APP_SPECIFIC_PASSWORD).toBeUndefined();
     expect(testEnv.APPLE_TEAM_ID).toBeUndefined();
+    expect(testEnv.NOTARY_PROFILE).toBeUndefined();
+    expect(testEnv.APPLE_KEYCHAIN_PROFILE).toBeUndefined();
 
     expect(checkBuildLogForMissingPaths("Build complete in 300ms\n")).toEqual([]);
     expect(
@@ -367,6 +371,11 @@ describe("M5 C27 installed-bundle conformance (release vs test variants)", () =>
   });
 
   it("Hookless check #5 & #3 (bundle): release & test builds have identical file lists, diffs restricted strictly to fork JS scripts, zero AFDESK_TEST in release, and disable proofs fail", () => {
+    for (const dir of [join(desktopRoot, "dist"), releaseDist, testDist]) {
+      const mainJs = readFileSync(join(dir, "main.js"), "utf8");
+      expect(mainJs).toContain('"electron"');
+      expect(mainJs).toContain("whenReady");
+    }
     expect(scanBundleForString(join(desktopRoot, "dist"), "AFDESK_TEST")).toEqual([]);
     expect(scanBundleForString(releaseDist, "AFDESK_TEST")).toEqual([]);
     const testMatches = scanBundleForString(testDist, "AFDESK_TEST");
@@ -397,6 +406,37 @@ describe("M5 C27 installed-bundle conformance (release vs test variants)", () =>
     const extraDiff = diffBundleTrees(releaseDist, extraFileCopy);
     expect(extraDiff.ok).toBe(false);
     expect(extraDiff.missingInRelease).toContain("extra-unplanned.txt");
+
+    const symRelRoot = mkdtempSync(join(tmpdir(), "afdesk-c27-sym-rel-"));
+    const symTestRoot = mkdtempSync(join(tmpdir(), "afdesk-c27-sym-test-"));
+    tempDirs.push(symRelRoot, symTestRoot);
+    for (const [rootDir, afPayload] of [
+      [symRelRoot, "release-af-binary"],
+      [symTestRoot, "test-seams-af-binary"],
+    ] as const) {
+      mkdirSync(join(rootDir, "Frameworks", "Electron.framework", "Versions", "A"), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(rootDir, "Frameworks", "Electron.framework", "Versions", "A", "Electron"),
+        "macho",
+      );
+      symlinkSync("A", join(rootDir, "Frameworks", "Electron.framework", "Versions", "Current"));
+      mkdirSync(join(rootDir, "bin"), { recursive: true });
+      writeFileSync(join(rootDir, "bin", "af"), afPayload);
+      symlinkSync("af", join(rootDir, "bin", "afx"));
+    }
+    expect(scanBundleForString(symRelRoot, "AFDESK_TEST")).toEqual([]);
+    const symDiff = diffBundleTrees(symRelRoot, symTestRoot);
+    expect(symDiff.ok).toBe(true);
+    expect(symDiff.differingFiles).toEqual(["bin/af"]);
+    expect(symDiff.unexpectedDiffs).toEqual([]);
+
+    rmSync(join(symTestRoot, "bin", "afx"));
+    writeFileSync(join(symTestRoot, "bin", "afx"), "not-a-symlink");
+    const brokenSymDiff = diffBundleTrees(symRelRoot, symTestRoot);
+    expect(brokenSymDiff.ok).toBe(false);
+    expect(brokenSymDiff.unexpectedDiffs).toContain("bin/afx");
   });
 
   it("Hookless checks #1-#3 (installed afx): doctor SHA256SUMS, canonical versioned af.path, state-root match, and release af rejects AF_TEST_FAULT (with disable proofs)", () => {
@@ -537,6 +577,7 @@ describe("M5 C27 installed-bundle conformance (release vs test variants)", () =>
     });
     expect(startWithReqId.status).toBe(200);
     const controlRaw = readFileSync(join(repoDir, ".git", "agent-flow", "control.jsonl"), "utf8");
+    expect(controlRaw).toContain("card:c-ignore-reqid");
     expect(controlRaw).not.toContain(injectedReqId);
   }, 45_000);
 

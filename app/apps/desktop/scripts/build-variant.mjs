@@ -1,6 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+} from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -17,6 +26,8 @@ const SIGNING_ENV_KEYS = [
   "APPLE_API_KEY",
   "APPLE_API_KEY_ID",
   "APPLE_API_ISSUER",
+  "NOTARY_PROFILE",
+  "APPLE_KEYCHAIN_PROFILE",
 ];
 
 const TEXT_BUNDLE_EXTENSIONS = [".js", ".cjs", ".mjs", ".html", ".css"];
@@ -69,8 +80,11 @@ export function buildVariantEnv(variant, baseEnv = process.env) {
   return env;
 }
 
-function sha256File(filePath) {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+function hashBundleEntry(filePath) {
+  if (lstatSync(filePath).isSymbolicLink()) {
+    return `symlink:${readlinkSync(filePath)}`;
+  }
+  return `file:${createHash("sha256").update(readFileSync(filePath)).digest("hex")}`;
 }
 
 function listRelativeFiles(rootDir, currentDir = rootDir, out = []) {
@@ -90,8 +104,10 @@ function listRelativeFiles(rootDir, currentDir = rootDir, out = []) {
 export function scanBundleForString(dir, needle) {
   const matches = [];
   for (const rel of listRelativeFiles(dir)) {
+    const full = join(dir, rel);
+    if (lstatSync(full).isSymbolicLink()) continue;
     if (!TEXT_BUNDLE_EXTENSIONS.some((ext) => rel.endsWith(ext))) continue;
-    const text = readFileSync(join(dir, rel), "utf8");
+    const text = readFileSync(full, "utf8");
     if (text.includes(needle)) {
       matches.push(rel);
     }
@@ -136,7 +152,7 @@ export function diffBundleTrees(releaseDir, testDir) {
 
   const differingFiles = [];
   for (const rel of common) {
-    if (sha256File(join(releaseDir, rel)) !== sha256File(join(testDir, rel))) {
+    if (hashBundleEntry(join(releaseDir, rel)) !== hashBundleEntry(join(testDir, rel))) {
       differingFiles.push(rel);
     }
   }
@@ -218,8 +234,9 @@ export function runVariantBuild(argv = process.argv.slice(2)) {
           dotIdx > 0 && !entry.endsWith("-unpacked")
             ? `${entry.slice(0, dotIdx)}-test${entry.slice(dotIdx)}`
             : `${entry}-test`;
-        cpSync(src, join(testOutDir, targetName), { recursive: true });
+        cpSync(src, join(testOutDir, targetName), { recursive: true, verbatimSymlinks: true });
       }
+      rmSync(releaseDir, { recursive: true, force: true });
     }
   }
 }
