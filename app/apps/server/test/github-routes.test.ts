@@ -9,23 +9,50 @@ import {
   GithubPrDiff,
   GithubPrsResponse,
 } from "@codeden/contracts";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type RunningServer, startServer } from "../src";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { AfCall, AfResult } from "../src/af/invoke";
+import type { AfBoardPrRow } from "../src/af/projection-db";
 import { type Exec, runTool } from "../src/services/exec";
 import { GithubFactoryPort } from "../src/services/factory/github-port";
 import { changeSize } from "../src/services/factory/size";
 import { FakeGithub, type FakePrFile } from "./support/fake-github";
+import { startInProcessServer } from "./support/in-process-server";
 import { removeTree } from "./support/remove-tree";
 
 const TOKEN = "e".repeat(64);
 let home: string;
-let server: RunningServer;
+let server: Awaited<ReturnType<typeof startInProcessServer>>;
 let gh: FakeGithub;
 let projectId: string;
 let localId: string;
 
+function afStatus(board: object): AfResult {
+  return { code: 0, stdout: JSON.stringify(board), stderr: "", timedOut: false };
+}
+
+function allAfStatus(prs: AfBoardPrRow[]): AfResult {
+  return afStatus({
+    schema: "af-board/1",
+    projects: [
+      {
+        id: "af-project",
+        path: join(home, "another-checkout"),
+        board: { runs: [], cards: [], prs },
+      },
+    ],
+  });
+}
+
+const invoker = vi.fn(async (call: AfCall) =>
+  afStatus(
+    call.argv.includes("--all")
+      ? { schema: "af-board/1", projects: [] }
+      : { schema: "af-board/1", runs: [], cards: [], prs: [] },
+  ),
+);
+
 const api = async (method: string, path: string, body?: unknown) => {
-  const res = await fetch(`${server.url}/api${path}`, {
+  const res = await server.request(`/api${path}`, {
     method,
     headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -60,7 +87,7 @@ beforeAll(async () => {
           path: "gh",
         })
       : runTool(command, args, opts);
-  server = await startServer({
+  server = await startInProcessServer({
     port: 0,
     dataDir: join(home, "data"),
     token: TOKEN,
@@ -69,6 +96,7 @@ beforeAll(async () => {
     checkSetupOnStart: false,
     userHome: home,
     exec,
+    invoker,
     github: { fetch: gh.fetch, baseUrl: "https://api.github.test", sync: false },
   });
   const created = CreateProjectResponse.parse(
@@ -154,8 +182,21 @@ describe("github routes", () => {
   });
 
   it("merges a PR with squash", async () => {
+    invoker.mockResolvedValueOnce(
+      allAfStatus([
+        { run: "run-1", sha: "done", url: "https://github.com/acme/other/pull/2", merged: false },
+        { run: "run-2", sha: "done", url: "https://github.com/acme/widgets/pull/1", merged: false },
+      ]),
+    );
     const res = await api("POST", `/prs/${encodeURIComponent(`${projectId}:2`)}/merge`, {});
     expect(res.body).toEqual({ merged: true, sha: "merge-sha" });
+    expect(gh.requests).toContainEqual(
+      expect.objectContaining({
+        method: "PUT",
+        path: "/repos/acme/widgets/pulls/2/merge",
+        body: { merge_method: "squash" },
+      }),
+    );
     const prs = GithubPrsResponse.parse(
       (await api("GET", `/projects/${projectId}/github/prs?state=closed`)).body,
     );
@@ -163,6 +204,93 @@ describe("github routes", () => {
     expect((await api("POST", "/prs/not-an-id/merge", {})).body).toMatchObject({
       error: { code: "invalid_pr_id" },
     });
+  });
+
+  it("rejects a recorded AF PR with a moved head even before the app projects it", async () => {
+    expect(server.services.projectionDb.getProjects()).toEqual([]);
+    const currentHead = "a".repeat(40);
+    const pr = gh.addPr("af/run-1", {}, { headSha: currentHead });
+    const requestPath = `/repos/acme/widgets/pulls/${pr.number}/merge`;
+    invoker.mockResolvedValueOnce(
+      allAfStatus([
+        {
+          run: "run-1",
+          sha: "b".repeat(40),
+          url: `https://api.github.com/repos/ACME/Widgets/pulls/${pr.number}/`,
+          merged: false,
+        },
+      ]),
+    );
+
+    const res = await api("POST", `/prs/${encodeURIComponent(`${projectId}:${pr.number}`)}/merge`, {
+      method: "squash",
+      sha: currentHead,
+    });
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ error: { code: "af_pr_merge_required" } });
+    expect(invoker).toHaveBeenLastCalledWith(
+      expect.objectContaining({ argv: ["status", "--all", "--board"], kind: "read" }),
+    );
+    expect(gh.requests).not.toContainEqual(
+      expect.objectContaining({ path: requestPath, method: "PUT" }),
+    );
+    expect(pr.pr?.merged).toBe(false);
+  });
+
+  it("rejects an AF PR recorded in the checkout after project deregistration", async () => {
+    const headSha = "b".repeat(40);
+    const pr = gh.addPr("feature", {}, { headSha });
+    invoker
+      .mockResolvedValueOnce(afStatus({ schema: "af-board/1", projects: [] }))
+      .mockResolvedValueOnce(
+        afStatus({
+          schema: "af-board/1",
+          prs: [
+            {
+              run: "run-2",
+              sha: headSha,
+              url: `https://github.com/acme/widgets/pull/${pr.number}`,
+              number: pr.number,
+              merged: false,
+            },
+          ],
+        }),
+      );
+
+    const res = await api("POST", `/prs/${encodeURIComponent(`${projectId}:${pr.number}`)}/merge`, {
+      method: "squash",
+      sha: headSha,
+    });
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ error: { code: "af_pr_merge_required" } });
+    expect(invoker).toHaveBeenLastCalledWith({
+      argv: ["status", "--board"],
+      kind: "read",
+      cwd: join(home, "widgets"),
+    });
+    expect(pr.pr?.merged).toBe(false);
+  });
+
+  it("does not merge when af status partially fails", async () => {
+    const pr = gh.addPr("feature");
+    invoker.mockResolvedValueOnce(
+      afStatus({
+        schema: "af-board/1",
+        projects: [{ id: "af-project", path: join(home, "another-checkout"), error: "unreadable" }],
+      }),
+    );
+
+    const res = await api(
+      "POST",
+      `/prs/${encodeURIComponent(`${projectId}:${pr.number}`)}/merge`,
+      {},
+    );
+
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({ error: { code: "af_pr_ownership_unavailable" } });
+    expect(pr.pr?.merged).toBe(false);
   });
 
   it("exposes the agent tools through the registry", async () => {

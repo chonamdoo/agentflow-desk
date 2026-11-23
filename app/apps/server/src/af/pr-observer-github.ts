@@ -20,7 +20,7 @@ interface PrReadOptions extends Pick<AfPrObserverDeps, "fetch" | "invalidateGith
   now: () => number;
 }
 
-function parsePrUrl(url: string): { owner: string; repo: string; number: number } | null {
+export function parsePrUrl(url: string): { owner: string; repo: string; number: number } | null {
   if (/[\s\\?#]/.test(url)) return null;
   const match = url.match(
     /^https:\/\/(api\.github\.com\/repos\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)\/pulls|github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)\/pull)\/([1-9]\d*)\/?$/i,

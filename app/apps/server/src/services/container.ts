@@ -347,6 +347,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     tokens: mcpTokens,
     log: opts.log,
   });
+  const invoker = opts.invoker ?? createAfInvoker({ home: opts.paths.home });
   const github = new GithubService({
     db: opts.db,
     store: opts.store,
@@ -358,6 +359,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     inbox,
     exec,
     secrets: opts.secrets,
+    invoker,
     home: opts.paths.home,
     git: gitBroker,
     ...opts.github,
@@ -466,7 +468,6 @@ export function createServices(opts: ServicesOptions): AppServices {
     ...opts.unwatchedApprovals,
     log: opts.log,
   });
-  const invoker = opts.invoker ?? createAfInvoker({ home: opts.paths.home });
   const projectionDb = opts.projectionDb ?? ProjectionDb.forHome(opts.paths.home);
   const projector = new Projector({
     db: projectionDb,

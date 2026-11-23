@@ -237,8 +237,13 @@ it.each([
         if (delay) await vi.advanceTimersByTimeAsync(delay);
         const ws = await server.connectWs();
         const item = { id: `af:${projectId}:${card.key}:${kind}`, kind };
-        const initial = await readSnapshot();
-        expect(initial.inbox).toMatchObject([item]);
+        const hello = ws.messages.find((msg) => msg.type === "hello");
+        const initial = ws.messages.find((msg) => msg.type === "inbox");
+        expect(hello).toBeDefined();
+        expect(initial?.afInboxVersion).toEqual({
+          serverId: expect.any(String),
+          revision: expect.any(Number),
+        });
         expect(ws.messages.filter((msg) => msg.type === "inbox")).toMatchObject([
           { items: [item] },
         ]);
@@ -249,17 +254,17 @@ it.each([
         expect(invoker).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({ argv: ["status", "--all", "--board"], kind: "read" }),
         );
-        expect(await readSnapshot()).toMatchObject({ inbox: [], seq: initial.seq });
         expect(ws.messages.filter((msg) => msg.type === "inbox")).toMatchObject([
           { items: [item] },
           {
             items: [],
             afInboxVersion: {
-              serverId: initial.afInboxVersion?.serverId,
-              revision: (initial.afInboxVersion?.revision ?? 0) + 1,
+              serverId: initial?.afInboxVersion?.serverId,
+              revision: (initial?.afInboxVersion?.revision ?? 0) + 1,
             },
           },
         ]);
+        expect(await readSnapshot()).toMatchObject({ inbox: [], seq: hello?.seq });
         ws.close();
       } finally {
         await server.close();

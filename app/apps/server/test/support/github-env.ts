@@ -182,6 +182,16 @@ export function createGithubEnv(opts: GithubEnvOptions = {}): GithubEnv {
     inbox,
     exec,
     secrets,
+    invoker: async ({ argv }) => ({
+      code: 0,
+      stdout: JSON.stringify(
+        argv.includes("--all")
+          ? { schema: "af-board/1", projects: [] }
+          : { schema: "af-board/1", prs: [] },
+      ),
+      stderr: "",
+      timedOut: false,
+    }),
     // The data directory holds `artifacts/` like a real home, and is the sessions' worktree.
     home: dir,
     fetch: gh.fetch,
