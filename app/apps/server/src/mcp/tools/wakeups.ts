@@ -2,6 +2,7 @@ import { z } from "zod";
 import { localDateTime } from "../../services/automations/cron";
 import type { WakeupOwner } from "../../services/orchestration/reminders";
 import { type AnyServerTool, defineTool, ToolError } from "../define";
+import { availableUnlessAfdeskOrchestrator } from "./orchestrator/afdesk";
 
 /** The orchestrator, or the PM of the caller's project. */
 function ownerOf(ctx: {
@@ -23,6 +24,7 @@ export const scheduleWakeup = defineTool({
     "Schedule a wake-up for yourself: at that time CodeDen wakes you with your note (and the usual status digest), so you can follow up later (check on running work, retry something, report back) without waiting for the user. Give inMinutes (1 to 10080) or an ISO 8601 time in at, no more than 7 days ahead. At most 20 pending at once.",
   roles: ["orchestrator", "pm"],
   scope: "session",
+  isAvailable: availableUnlessAfdeskOrchestrator,
   alwaysLoad: true,
   input: z
     .object({
@@ -52,6 +54,7 @@ export const listWakeups = defineTool({
   description: "Your pending wake-ups (from schedule_wakeup), soonest first.",
   roles: ["orchestrator", "pm"],
   scope: "session",
+  isAvailable: availableUnlessAfdeskOrchestrator,
   input: z.object({}),
   handler: async (_input, ctx) => {
     const owner = ownerOf(ctx);
@@ -81,6 +84,7 @@ export const cancelWakeup = defineTool({
   description: "Cancel one of your pending wake-ups by its id (from list_wakeups).",
   roles: ["orchestrator", "pm"],
   scope: "session",
+  isAvailable: availableUnlessAfdeskOrchestrator,
   input: z.object({ id: z.string().min(1) }),
   handler: async ({ id }, ctx) => {
     const owner = ownerOf(ctx);

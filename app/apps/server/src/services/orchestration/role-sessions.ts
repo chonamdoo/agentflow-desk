@@ -41,6 +41,7 @@ export interface FallbackPlan {
 type Replacement = { why: ReplaceReason } & Partial<FallbackPlan>;
 
 const MOVED: Replacement = { why: "moved" };
+const NON_LIVE_ROLE_STATUSES = new Set(["stopped", "failed", "completed"]);
 
 const EMPTY_META: StoredStartMeta = {
   workspaceMode: "repo_root",
@@ -104,6 +105,22 @@ export class RoleSessions {
   /** The current role session (the latest that isn't retired), if any. */
   find(role: OrchestrationRole, projectId: string | null): Session | undefined {
     return findRoleSession(this.deps.db, role, projectId);
+  }
+
+  findLive(role: OrchestrationRole, projectId: string | null): Session | undefined {
+    const key = keyOf(role, projectId);
+    if (this.changing.has(key)) return undefined;
+    const existing = this.find(role, projectId);
+    if (
+      !existing ||
+      existing.endedAt !== null ||
+      existing.archivedAt !== null ||
+      NON_LIVE_ROLE_STATUSES.has(existing.status)
+    ) {
+      return undefined;
+    }
+    if (this.retirement(existing) !== null) return undefined;
+    return existing;
   }
 
   /** Ids of every orchestrator and PM session (to keep them out of work digests). */

@@ -5,6 +5,7 @@ import type { AfBoardAllSnapshot } from "./projection-db";
 export type WakeProvenance = "user" | "ledger" | "schedule" | "external";
 
 export const DEFAULT_PM_TURN_CAP = 3;
+const MAX_TRACKED_USER_TURNS = 1024;
 
 export function isTurnCapBypassed(): boolean {
   return process.env.AFDESK_B_OFF === "1";
@@ -35,6 +36,7 @@ export type WakeRoleEvent =
       readonly fromSessionId?: string | null;
       readonly userTurnId?: string | null;
       readonly turnNo?: number;
+      readonly noSpawn?: boolean;
     }
   | {
       readonly kind: "card_transition";
@@ -82,6 +84,7 @@ export class WakeProvenanceRecorder {
   private readonly queuedTurns = new Map<string, QueuedTurnEntry[]>();
   private readonly stagedDirectSends = new WeakMap<UserInput, WakeTurnContext>();
   private readonly consumedDirectSends = new WeakSet<UserInput>();
+  private readonly userTurnCounts = new Map<string, number>();
   private readonly seenLedgerTransitions = new Set<string>();
   private readonly lastObservedCardStates = new Map<string, Map<string, string>>();
 
@@ -253,27 +256,66 @@ export class WakeProvenanceRecorder {
     };
   }
 
+  private setUserTurnCount(userTurnId: string, count: number): void {
+    const next = Math.max(this.userTurnCounts.get(userTurnId) ?? 0, count);
+    this.userTurnCounts.delete(userTurnId);
+    this.userTurnCounts.set(userTurnId, next);
+    while (this.userTurnCounts.size > MAX_TRACKED_USER_TURNS) {
+      const oldest = this.userTurnCounts.keys().next().value;
+      if (oldest === undefined) break;
+      this.userTurnCounts.delete(oldest);
+    }
+  }
+
   resolveEventContext(event: WakeRoleEvent): WakeTurnContext {
     switch (event.kind) {
-      case "user_message":
+      case "user_message": {
+        const userTurnId = event.userTurnId ?? randomUUID();
+        const turnNo = event.turnNo ?? 1;
+        this.setUserTurnCount(userTurnId, turnNo);
         return {
           provenance: "user",
-          userTurnId: event.userTurnId ?? randomUUID(),
-          turnNo: event.turnNo ?? 1,
+          userTurnId,
+          turnNo,
         };
+      }
       case "relay": {
         const sender = event.fromSessionId ? this.turns.get(event.fromSessionId) : undefined;
         if (sender) {
+          if (sender.provenance !== "user") {
+            return {
+              provenance: sender.provenance,
+              userTurnId: null,
+              turnNo: 0,
+            };
+          }
+          const userTurnId = sender.userTurnId ?? randomUUID();
+          const baseTurn = Math.max(sender.turnNo, this.userTurnCounts.get(userTurnId) ?? 0);
+          const turnNo = baseTurn + 1;
+          this.setUserTurnCount(userTurnId, turnNo);
           return {
-            provenance: sender.provenance,
-            userTurnId: sender.userTurnId,
-            turnNo: sender.turnNo + 1,
+            provenance: "user",
+            userTurnId,
+            turnNo,
+          };
+        }
+        if (event.provenance === "user") {
+          const userTurnId = event.userTurnId ?? null;
+          const baseTurn = userTurnId ? (this.userTurnCounts.get(userTurnId) ?? 0) : 0;
+          const turnNo = event.turnNo ?? baseTurn + 1;
+          if (userTurnId) {
+            this.setUserTurnCount(userTurnId, turnNo);
+          }
+          return {
+            provenance: "user",
+            userTurnId,
+            turnNo,
           };
         }
         return {
           provenance: event.provenance,
-          userTurnId: event.userTurnId ?? null,
-          turnNo: event.turnNo ?? (event.provenance === "user" ? 1 : 0),
+          userTurnId: null,
+          turnNo: 0,
         };
       }
       case "card_transition":

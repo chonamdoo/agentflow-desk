@@ -23,7 +23,7 @@ export interface SendRoleInputResult extends SendMessageResponse {
 
 export interface WakeRoleResult {
   readonly sessionId: string;
-  readonly status: SendMessageResponse["status"] | "steered" | "deduped";
+  readonly status: SendMessageResponse["status"] | "steered" | "deduped" | "not_running";
   readonly provenance: WakeProvenance;
   readonly userTurnId: string | null;
   readonly turnNo: number;
@@ -31,6 +31,10 @@ export interface WakeRoleResult {
 
 export interface WakeRoleDeps {
   readonly ensureRole: (role: "orchestrator" | "pm", projectId: string | null) => Promise<Session>;
+  readonly findLiveRole?: (
+    role: "orchestrator" | "pm",
+    projectId: string | null,
+  ) => Session | undefined;
   readonly sendRoleInput: (
     sessionId: string,
     req: { input: UserInput; whenBusy: "queue" | "steer" | "reject" },
@@ -46,6 +50,21 @@ export async function wakeRole(
   projectId: string | null,
   event: WakeRoleEvent,
 ): Promise<WakeRoleResult> {
+  const noSpawn = event.kind === "relay" && event.noSpawn === true;
+  let existingLive: Session | undefined;
+  if (noSpawn) {
+    existingLive = deps.findLiveRole?.(role, projectId);
+    if (!existingLive) {
+      return {
+        sessionId: "",
+        status: "not_running",
+        provenance: event.provenance,
+        userTurnId: null,
+        turnNo: 0,
+      };
+    }
+  }
+
   const ctx = deps.recorder.resolveEventContext(event);
   if (event.kind === "card_transition") {
     const accepted = deps.recorder.markTransition(projectId, event.origin, event.cardState);
@@ -61,13 +80,21 @@ export async function wakeRole(
     }
   }
 
-  const session = await deps.ensureRole(role, projectId);
+  const session = existingLive ?? (await deps.ensureRole(role, projectId));
   const whenBusy = event.whenBusy ?? "queue";
   const rawInput: UserInput =
     event.kind === "card_transition"
       ? { text: event.text, attachments: [], from: "codeden" }
       : event.input;
-  const input: UserInput = { ...rawInput };
+  const input: UserInput =
+    event.kind === "relay"
+      ? {
+          ...rawInput,
+          ...(ctx.provenance === "user" ? { relayedForUser: true } : {}),
+          ...(ctx.userTurnId ? { user_turn_id: ctx.userTurnId } : {}),
+          turn_no: ctx.turnNo,
+        }
+      : { ...rawInput };
   const from: QueueSender =
     event.kind === "user_message"
       ? (event.from ?? "user")
@@ -116,6 +143,7 @@ export async function wakeRole(
 
 export function createWakeRoleHandler(opts: {
   readonly ensureRole: WakeRoleDeps["ensureRole"];
+  readonly findLiveRole?: WakeRoleDeps["findLiveRole"];
   readonly sessions: {
     sendRoleInput: WakeRoleDeps["sendRoleInput"];
     steerRoleInput: NonNullable<WakeRoleDeps["steerRoleInput"]>;
@@ -128,6 +156,7 @@ export function createWakeRoleHandler(opts: {
 ) => Promise<WakeRoleResult> {
   const deps: WakeRoleDeps = {
     ensureRole: opts.ensureRole,
+    findLiveRole: opts.findLiveRole,
     sendRoleInput: (sessionId, req, sender) => opts.sessions.sendRoleInput(sessionId, req, sender),
     steerRoleInput: (sessionId, input) => opts.sessions.steerRoleInput(sessionId, input),
     recorder: opts.recorder,

@@ -161,6 +161,7 @@ export class OrchestrationService {
     });
     this.dispatchWake = createWakeRoleHandler({
       ensureRole: (targetRole, pid) => this.roles.ensure(targetRole, pid),
+      findLiveRole: (targetRole, pid) => this.roles.findLive(targetRole, pid),
       sessions: deps.sessions,
       recorder: this.wakeRecorder,
     });

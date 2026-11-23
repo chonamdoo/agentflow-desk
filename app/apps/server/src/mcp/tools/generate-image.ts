@@ -2,6 +2,7 @@ import { IMAGE_ASPECT_RATIOS, MAX_IMAGE_COUNT } from "@codeden/providers";
 import { z } from "zod";
 import { defineTool } from "../define";
 import { postSharedArtifact } from "../transcript";
+import { availableUnlessAfdeskOrchestrator } from "./orchestrator/afdesk";
 
 /**
  * `generate_image` (§12.5), for every role: whichever image engine Settings picks (Codex by
@@ -14,7 +15,8 @@ export const generateImage = defineTool({
     "Generate images (hero images, illustrations, icons, mockups) and save them into your working directory. Returns the file paths. Images are also shown to the user in the chat. Pass `referenceImages` (paths) to edit or vary existing images.",
   roles: ["agent", "pm", "orchestrator"],
   scope: "session",
-  isAvailable: (services) => services.images.availableNow(),
+  isAvailable: (services, caller, role) =>
+    services.images.availableNow() && availableUnlessAfdeskOrchestrator(services, caller, role),
   input: z.object({
     prompt: z.string().min(1).max(8_000).describe("What the image should show, in detail"),
     aspectRatio: z.enum(IMAGE_ASPECT_RATIOS).optional(),
