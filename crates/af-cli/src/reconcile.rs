@@ -772,19 +772,6 @@ pub fn cleanup_index_lock_3cond(
         }
     }
 
-    // Condition (b): NO outside `git*` process (regardless of mtime! fail-closed on /proc error).
-    match outside_git_using_worktree_checked(&wt_path, &git_dir) {
-        Ok(false) => {}
-        Ok(true) => {
-            push_pending_item(pending_out, "index_lock", "git_running_outside_scope");
-            return false;
-        }
-        Err(why) => {
-            push_pending_item(pending_out, "index_lock", why);
-            return false;
-        }
-    }
-
     // Condition (a): Grade A empty-under-lock confirmed, OR Grade C/D age >= stale_lock_min_age_s.
     if !grade_a_empty {
         let min_age = records
@@ -802,6 +789,19 @@ pub fn cleanup_index_lock_3cond(
         let age = now_s.saturating_sub(u64::try_from(st1.st_mtime).unwrap_or(0));
         if age < min_age {
             push_pending_item(pending_out, "index_lock", "lock_too_young_unscoped");
+            return false;
+        }
+    }
+
+    // Condition (b): NO outside `git*` process (regardless of mtime! fail-closed on /proc error).
+    match outside_git_using_worktree_checked(&wt_path, &git_dir) {
+        Ok(false) => {}
+        Ok(true) => {
+            push_pending_item(pending_out, "index_lock", "git_running_outside_scope");
+            return false;
+        }
+        Err(why) => {
+            push_pending_item(pending_out, "index_lock", why);
             return false;
         }
     }
