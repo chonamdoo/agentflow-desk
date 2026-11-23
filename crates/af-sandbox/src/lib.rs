@@ -95,6 +95,8 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "auto_register",
     "guard_parallel_reconcile",
     "start_common_checks",
+    "kit_check",
+    "embedded_routing_table",
 ];
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]

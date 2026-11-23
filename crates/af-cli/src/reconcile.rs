@@ -3416,16 +3416,15 @@ fn caller_is_in_scope_until(
             return Err((IN_SCOPE.to_owned(), 2));
         }
     }
-    let state_dir =
-        match af_install::state_root::state_root(&af_install::state_root::Env::from_process()) {
-            Ok(sr) => Some(sr),
-            Err(e) => {
-                return Err((
-                    format!("in_scope: cannot resolve state_root for scope check: {e}"),
-                    2,
-                ));
-            }
-        };
+    let state_dir = match crate::registry::project_state_root(common) {
+        Ok(sr) => Some(sr),
+        Err(e) => {
+            return Err((
+                format!("in_scope: cannot resolve state_root for scope check: {e}"),
+                2,
+            ));
+        }
+    };
     match control::self_in_scope_for_reconcile(state_dir.as_deref()) {
         Err(why) => return Err((format!("in_scope: cannot confirm outside scope: {why}"), 2)),
         Ok(true) => return Err((IN_SCOPE.to_owned(), 2)),
@@ -7070,6 +7069,14 @@ fn reconcile_all_in_state_root(
     let mut all_pending: Vec<Value> = Vec::new();
     let mut unconverged_runs: Vec<String> = Vec::new();
 
+    if let Ok(projects) = crate::registry::active_projects(sr) {
+        for project in projects.values() {
+            if let Ok(common) = af_git::common_dir(&project.path) {
+                caller_is_in_scope_fail_closed(&common, None)?;
+            }
+        }
+    }
+
     let registrations = match crate::registry::resolve_registrations_for_reconcile(sr) {
         Ok(registrations) => registrations,
         Err((error, _)) => {
@@ -7082,6 +7089,7 @@ fn reconcile_all_in_state_root(
         }
     };
     let mut seen = BTreeSet::new();
+    let mut targets: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     for (project_id, registration) in registrations {
         match registration {
@@ -7097,15 +7105,7 @@ fn reconcile_all_in_state_root(
                 if !seen.insert(common.clone()) {
                     continue;
                 }
-                reconcile_repo_internal(
-                    &leader,
-                    &common,
-                    opts,
-                    dl,
-                    &mut all_done,
-                    &mut all_pending,
-                    &mut unconverged_runs,
-                );
+                targets.push((leader, common));
             }
             Ok(None) => {}
             Err((error, _)) => {
@@ -7116,6 +7116,20 @@ fn reconcile_all_in_state_root(
                 }));
             }
         }
+    }
+    for (_, common) in &targets {
+        caller_is_in_scope_fail_closed(common, None)?;
+    }
+    for (leader, common) in targets {
+        reconcile_repo_internal(
+            &leader,
+            &common,
+            opts,
+            dl,
+            &mut all_done,
+            &mut all_pending,
+            &mut unconverged_runs,
+        );
     }
     if let Some((leader, common)) = current
         && seen.insert(common.to_path_buf())

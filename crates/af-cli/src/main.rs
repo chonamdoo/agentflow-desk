@@ -55,6 +55,7 @@ mod incident;
 mod integrate;
 mod interp;
 mod journal;
+mod kit;
 mod leader_ff;
 mod lifecycle;
 mod live;
@@ -214,11 +215,10 @@ const KNOWN: [&str; 50] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 18] = [
+const SELF_HANDLED: [&str; 17] = [
     "--version",
     "install",
     "uninstall",
-    "doctor",
     "help",
     "boundary",
     "host",
@@ -507,6 +507,7 @@ fn relayable(args: &[String]) -> bool {
         #[cfg(feature = "test-seams")]
         Some("__test_set_repo_hold") => false,
         Some(first) if SELF_HANDLED.contains(&first) => false,
+        Some("doctor") => args.len() == 1 || (args.len() == 2 && args[1] == "--refresh"),
         Some("status") if has_cli_flag(args, "--all") => false,
         Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
         // §32.x feat/1b-export: an export archive is checked without a repository.
@@ -555,6 +556,8 @@ fn is_help_request(args: &[String]) -> bool {
         Some("help" | "--help" | "-h") => true,
         Some("merge") => matches!(args, [_, flag] if matches!(flag.as_str(), "--help" | "-h")),
         Some("skill") => skill_cmd::is_help_args(&args[1..]),
+        Some("install") => install_help(&args[1..]),
+        Some("run") if args.get(1).is_some_and(|arg| arg == "install") => install_help(&args[2..]),
         Some("stack") => stack_staging::is_help_args(&args[1..]),
         Some("pause" | "resume") => {
             args.get(1).map(String::as_str) == Some("--help")
@@ -640,25 +643,108 @@ fn gate_pin_verb(
 /// Replace this process with `file` (a verified fd): argv and stdin are
 /// passed unchanged (#137). Returns only on failure.
 fn exec_fd(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Error {
+    match relay_command(file, argv0, args) {
+        Ok(mut cmd) => cmd.exec(),
+        Err(e) => e,
+    }
+}
+
+fn relay_command(
+    file: &std::fs::File,
+    argv0: &OsString,
+    args: &[OsString],
+) -> io::Result<std::process::Command> {
+    relay_command_with_pin(file, argv0, args, true)
+}
+
+fn relay_command_with_pin(
+    file: &std::fs::File,
+    argv0: &OsString,
+    args: &[OsString],
+    apply_pin: bool,
+) -> io::Result<std::process::Command> {
     // Linux runs the verified inode through its fd. macOS has no fexecve:
     // the fd's current path (F_GETPATH) is run — the window between the
     // check and the exec is the port's recorded TOCTOU (§32.x feat/1b-darwin-port).
     #[cfg(target_os = "linux")]
     let path = std::ffi::OsString::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
     #[cfg(not(target_os = "linux"))]
-    let path = match rustix::fs::getpath(file) {
-        Ok(p) => {
-            use std::os::unix::ffi::OsStrExt as _;
-            std::ffi::OsString::from(std::ffi::OsStr::from_bytes(p.as_bytes()))
-        }
-        Err(e) => return e.into(),
+    let path = {
+        let p = rustix::fs::getpath(file)?;
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::OsString::from(std::ffi::OsStr::from_bytes(p.as_bytes()))
     };
     let mut cmd = std::process::Command::new(path);
     cmd.arg0(argv0).args(args);
-    if let Some(pinned) = af_install::state_root::pinned_state_root() {
+    if apply_pin && let Some(pinned) = af_install::state_root::pinned_state_root() {
         cmd.env("AGENT_FLOW_STATE_ROOT", pinned);
     }
-    cmd.exec()
+    Ok(cmd)
+}
+
+fn relay_board(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Result<ExitCode> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    let child = relay_command(file, argv0, args)?
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()?;
+    let mut stdout = child.stdout;
+    if child.status.success() {
+        let mut body: serde_json::Value = serde_json::from_slice(&stdout)?;
+        let machine_sha = control::self_sha256();
+        if let Some(kit) = body
+            .get_mut("kit")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let differs =
+                kit.get("digest").and_then(serde_json::Value::as_str) != Some(&machine_sha);
+            kit.insert(
+                "differs_from_machine".to_owned(),
+                serde_json::Value::Bool(differs),
+            );
+        } else if body.is_object() {
+            let common = af_git::common_dir(&std::env::current_dir()?)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let leader = af_install::target::leader_of(&common)
+                .ok_or_else(|| io::Error::other("repository has no leader checkout"))?;
+            body["kit"] = registry::inspect_kit(&common, &leader, &machine_sha)
+                .map_err(|(why, _)| io::Error::other(why))?;
+        }
+        stdout = line(&body).into_bytes();
+    }
+    io::stdout().lock().write_all(&stdout)?;
+    Ok(ExitCode::from(
+        child
+            .status
+            .code()
+            .unwrap_or_else(|| 128 + child.status.signal().unwrap_or(0)) as u8,
+    ))
+}
+
+fn relay_doctor(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Result<ExitCode> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    let child = relay_command_with_pin(file, argv0, args, false)?
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()?;
+    let code = child
+        .status
+        .code()
+        .unwrap_or_else(|| 128 + child.status.signal().unwrap_or(0)) as u8;
+    if matches!(code, 0 | 1)
+        && !child.stdout.is_empty()
+        && let Some((report, annotation_code)) =
+            doctor::annotate_relayed_report(&child.stdout, &control::self_sha256())?
+    {
+        io::stdout().lock().write_all(report.as_bytes())?;
+        return Ok(ExitCode::from(code.max(annotation_code)));
+    }
+    io::stdout().lock().write_all(&child.stdout)?;
+    Ok(ExitCode::from(code))
 }
 
 /// A command's outcome: stdout text and exit code, or an error for stderr.
@@ -803,9 +889,115 @@ fn legacy_relay_status_policy(
     }
 }
 
+fn install_help(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--help" || arg == "-h")
+}
+
+fn read_recovery_file(root: &af_install::fsutil::Root) -> Result<Option<inst::Recovery>, String> {
+    let Some(bytes) = root
+        .read(Path::new(inst::RECOVER))
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    inst::Recovery::parse(&bytes).map(Some)
+}
+
+fn archived_kit_rel(recovery: &inst::Recovery) -> std::path::PathBuf {
+    Path::new(inst::KIT)
+        .join(&recovery.archive)
+        .join("kit.json")
+}
+
+fn linked_install_skip(
+    layout: &af_install::kitjson::Layout,
+    installed: &af_install::kitjson::Installed,
+    recover: bool,
+) -> Result<bool, (String, u8)> {
+    use af_install::kitjson::Installed;
+    match installed {
+        Installed::Missing => {
+            let staged_kit = || -> Option<()> {
+                let root = af_install::fsutil::Root::open(&layout.leader).ok()?;
+                let recovery = read_recovery_file(&root).ok()??;
+                root.entry_exists(&archived_kit_rel(&recovery))
+                    .ok()?
+                    .then_some(())
+            };
+            if recover && staged_kit().is_some() {
+                return Ok(false);
+            }
+            Err((
+                format!(
+                    "install from the leader checkout: {}",
+                    layout.leader.display()
+                ),
+                2,
+            ))
+        }
+        Installed::Present(record) => {
+            let healthy = registry::check_install_journal(&layout.common, &layout.leader)
+                .and_then(|()| inst::read_receipt(layout).map_err(|e| (e, 2)))
+                .is_ok()
+                && registry::kit_is_usable(&layout.common, record);
+            if healthy || recover {
+                return Ok(healthy);
+            }
+            Err((
+                "install: leader kit needs repair; run `af install --recover`".to_owned(),
+                2,
+            ))
+        }
+        Installed::Damaged(_) if recover => Ok(false),
+        Installed::Damaged(why) => Err((format!("install: {why} — run `af install --recover`"), 2)),
+    }
+}
+
+fn finish_linked_recovery(
+    layout: &af_install::kitjson::Layout,
+    root: &af_install::fsutil::Root,
+    installed: &af_install::kitjson::Installed,
+    recovery: &inst::Recovery,
+) -> Result<bool, (String, u8)> {
+    let af_install::kitjson::Installed::Present(record) = installed else {
+        return Ok(false);
+    };
+    let journal = inst::read_journal(layout).ok().flatten();
+    if record.generation() != recovery.generation
+        || !journal.is_some_and(|j| j.committed && j.generation == recovery.generation)
+        || !inst::read_receipt(layout)
+            .is_ok_and(|receipt| receipt.is_some_and(|r| r.generation == recovery.generation))
+        || !registry::kit_is_usable(&layout.common, record)
+    {
+        return Ok(false);
+    }
+    root.remove(Path::new(inst::RECOVER))
+        .map_err(|e| (format!("install: cannot remove recover.json: {e}"), 1))?;
+    Ok(true)
+}
+
 /// `af install` (packaging r1 §5.1). Its stdout/stderr come from the
 /// transaction report.
 fn install(args: &[String]) -> Outcome {
+    if install_help(args) {
+        return Ok((inst::USAGE.to_owned(), 0));
+    }
+    if args.iter().any(|a| a == "--all") {
+        if args.len() > 1 {
+            return Err((
+                "install: --all cannot be combined with other arguments".to_string(),
+                2,
+            ));
+        }
+        if af_install::self_installation().is_some() {
+            return Err((
+                "install: `af install --all` must run from the machine layer with a valid installation origin"
+                    .to_owned(),
+                2,
+            ));
+        }
+        return registry::install_all();
+    }
     let opts = match inst::parse(args) {
         Ok(Parsed::Help) => return Ok((inst::USAGE.to_owned(), 0)),
         Ok(Parsed::Run(opts)) => opts,
@@ -813,20 +1005,29 @@ fn install(args: &[String]) -> Outcome {
     };
     let cwd = cwd()?;
     let env = af_install::state_root::Env::from_process();
-    if let Ok(target) = af_install::target::resolve(
-        opts.root.as_deref(),
-        &cwd,
-        af_install::state_root::home(&env).as_deref().ok(),
-    ) {
-        let common = match &target {
-            af_install::target::Target::Leader { common, .. }
-            | af_install::target::Target::Linked { common, .. } => common,
-        };
-        registry::check_state_root_pin(common, "install", args)?;
+    let home = af_install::state_root::home(&env).ok();
+    let target = af_install::target::resolve(opts.root.as_deref(), &cwd, home.as_deref())
+        .map_err(|e| (format!("install: {e}"), 2))?;
+    let (leader, common, linked) = match target {
+        af_install::target::Target::Leader { leader, common } => (leader, common, false),
+        af_install::target::Target::Linked { leader, common, .. } => (leader, common, true),
+    };
+    registry::check_state_root_pin(&common, "install", args)?;
+    let layout = af_install::kitjson::Layout::new(&leader, &common);
+    let skip_message = || format!("worktree install skipped: {}", leader.display());
+    if linked
+        && linked_install_skip(
+            &layout,
+            &registry::read_kit(&common, &leader)?,
+            opts.recover,
+        )?
+    {
+        return Ok((format!("{}\n", skip_message()), 0));
     }
     match af_install::self_installation() {
         Some(af_install::kitjson::Installed::Present(record))
-            if af_install::launcher::running_installed(&record) =>
+            if af_install::launcher::verify_binary(&record)
+                .is_ok_and(|file| af_install::launcher::is_running(&file)) =>
         {
             return delegate_install(&record, args);
         }
@@ -841,20 +1042,85 @@ fn install(args: &[String]) -> Outcome {
         }
         None => {}
     }
+    let _relay_lock = registry::acquire_start_relay_lock(&common)?;
     let exe =
         af_install::self_exe_resolved().map_err(|e| (format!("this executable's path: {e}"), 1))?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let bytes = af_install::self_exe()
         .and_then(std::fs::read)
         .map_err(|e| (format!("this executable's bytes: {e}"), 1))?;
+    let machine_sha = af_core::ledger::sha256_hex(&bytes);
     let origin = inst::Origin {
         path: &exe,
         bytes: &bytes,
         version: VERSION,
     };
-    let outcome = inst::install_with_pin_check(&opts, &cwd, &env, &origin, |common| {
-        registry::check_state_root_pin(common, "install", args).map(|_| ())
+    let install_locks = if linked {
+        seams::fault("kit.recover_selected")?;
+        let installed = af_install::kitjson::read(&layout);
+        if linked_install_skip(&layout, &installed, opts.recover)? {
+            return Ok((format!("{}\n", skip_message()), 0));
+        }
+        let root = af_install::fsutil::Root::open(&leader)
+            .map_err(|e| (format!("install: {}: {e}", leader.display()), 2))?;
+        if let Some(recovery) = read_recovery_file(&root).ok().flatten()
+            && finish_linked_recovery(&layout, &root, &installed, &recovery)?
+        {
+            return Ok((format!("{}\n", skip_message()), 0));
+        }
+        registry::acquire_install_locks(&common, "install")?
+    } else {
+        registry::acquire_install_locks(&common, "install")?
+    };
+    registry::check_state_root_pin(&common, "install", args)?;
+    let installed = af_install::kitjson::read(&layout);
+    if linked && linked_install_skip(&layout, &installed, opts.recover)? {
+        return Ok((format!("{}\n", skip_message()), 0));
+    }
+    let mut archived = None;
+    if linked || opts.recover {
+        let root = af_install::fsutil::Root::open(&leader)
+            .map_err(|e| (format!("install: {}: {e}", leader.display()), 2))?;
+        if (linked || matches!(installed, af_install::kitjson::Installed::Missing))
+            && let Some(recovery) = read_recovery_file(&root).ok().flatten()
+        {
+            if linked && finish_linked_recovery(&layout, &root, &installed, &recovery)? {
+                return Ok((format!("{}\n", skip_message()), 0));
+            }
+            archived = root
+                .read(&archived_kit_rel(&recovery))
+                .ok()
+                .flatten()
+                .and_then(|bytes| af_install::kitjson::KitRecord::parse(&bytes).ok())
+                .filter(|record| record.generation() < recovery.generation)
+                .map(af_install::kitjson::Installed::Present);
+        }
+    }
+    let current = matches!(&installed, af_install::kitjson::Installed::Present(record)
+        if record.binary_sha256() == machine_sha && registry::kit_is_usable(&common, record));
+    let _executable = if current {
+        None
+    } else {
+        let unfinished = registry::unfinished_runs(&common, &leader)?;
+        if !unfinished.is_empty() {
+            return Err((registry::kit_upgrade_blocked(&unfinished), 78));
+        }
+        registry::guard_kit_executable(&leader, &common)?
+    };
+    let mut opts = registry::upgrade_install_options(
+        args,
+        archived.as_ref().unwrap_or(&installed),
+        linked || !current,
+    )?;
+    opts.root = None;
+    let outcome = inst::install_under_create_lock(&opts, &leader, &env, &origin, |pin_common| {
+        registry::check_state_root_pin(pin_common, "install", args).map(|_| ())
     });
+    drop(install_locks);
+    install_outcome(outcome)
+}
+
+fn install_outcome(outcome: inst::Outcome) -> Outcome {
     let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
     if outcome.code == 0 {
         Ok((outcome.stdout, 0))
@@ -1120,6 +1386,9 @@ fn required_relay_cap(cwd: &Path, args: &[String]) -> Option<&'static str> {
         return None;
     }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if matches!(words.first().copied(), Some("pause" | "resume" | "hold")) {
+        return Some("afdesk/2");
+    }
     let needs_afdesk4 = match words.as_slice() {
         ["decl", "check", kind, path] if matches!(*kind, "profile" | "profile-local") => {
             decl::file_uses_gate_mode(kind, &cwd.join(path))
@@ -1153,6 +1422,12 @@ fn required_relay_caps(cwd: &Path, args: &[String]) -> Vec<&'static str> {
         return Vec::new();
     };
     let mut caps = vec!["afdesk/1"];
+    let needs_afdesk2 = primary == "afdesk/2"
+        || (matches!(args.first().map(String::as_str), Some("start"))
+            && start::parse(&args[1..]).is_ok_and(|o| o.host.is_some()));
+    if needs_afdesk2 {
+        caps.push("afdesk/2");
+    }
     let needs_afdesk3 = match args.first().map(String::as_str) {
         Some("merge") => true,
         Some("start") => start::parse(&args[1..]).is_ok_and(|o| !o.exec_args.is_empty()),
@@ -1348,6 +1623,15 @@ fn main() -> ExitCode {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
 
+    let command_words = strip_leading_project_args(&raw_words);
+    if (matches!(command_words.first().map(String::as_str), Some("install"))
+        || (command_words.first().is_some_and(|word| word == "run")
+            && command_words.get(1).is_some_and(|word| word == "install")))
+        && install_help(command_words)
+    {
+        return write_all(inst::USAGE, "", 0);
+    }
+
     let mut project_target = None;
     let mut args = Vec::new();
     let mut raw = Vec::new();
@@ -1465,12 +1749,61 @@ fn main() -> ExitCode {
             Err((msg, code)) => return write_all("", &format!("af: {}\n", diagnostic(&msg)), code),
         }
     }
+    let start_repo = if verb == "start" && !is_help_request(&args) && !seams::disabled("kit_check")
+    {
+        std::env::current_dir().ok().and_then(|cwd| {
+            let common = af_git::common_dir(&cwd).ok()?;
+            let leader = af_install::target::leader_of(&common)?;
+            Some((cwd, common, leader))
+        })
+    } else {
+        None
+    };
+    let (start_relay_lock, installed_catalog, required_capability) =
+        if let Some((cwd, common, leader)) = &start_repo {
+            let required_capability = match start::start_kit_requirements(&args[1..]) {
+                Ok(capability) => capability,
+                Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
+            };
+            let kit = registry::StartKit::read(common, leader, required_capability);
+            let read_catalog = kit.catalog_binary(common, leader).map(|file| {
+                |args: &[&str]| {
+                    let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+                    relay_command(file, &argv0, &args)?.output()
+                }
+            });
+            let catalog =
+                match start::validate_before_install(&args[1..], cwd, leader, common, read_catalog)
+                {
+                    Ok(catalog) => catalog,
+                    Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
+                };
+            let lock = match kit.prepare(common, leader, required_capability, || {
+                start::validate_machine_composition(&args[1..], cwd, leader, common)
+            }) {
+                Ok(lock) => lock,
+                Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
+            };
+            (
+                lock,
+                catalog.map(|catalog| (kit, catalog)),
+                required_capability,
+            )
+        } else {
+            (None, None, "afdesk/1")
+        };
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
         // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
         let relay = match std::env::current_dir() {
             Ok(cwd) => {
-                let required_caps = required_relay_caps(&cwd, &args);
+                let mut required_caps = required_relay_caps(&cwd, &args);
+                if !seams::disabled("relay_capability")
+                    && required_capability != "afdesk/1"
+                    && !required_caps.contains(&required_capability)
+                {
+                    required_caps.push(required_capability);
+                }
                 af_install::relay_with_caps(&cwd, &required_caps)
             }
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
@@ -1497,6 +1830,7 @@ fn main() -> ExitCode {
                         && start_args_m0
                         && let Err(r) = start::validate_legacy_relay(&args[1..])
                     {
+                        drop(start_relay_lock);
                         return write_all(
                             &line(&json!({"refused": r.code, "message": r.message})),
                             &format!("af: {}: {}\n", r.code, r.message),
@@ -1506,6 +1840,7 @@ fn main() -> ExitCode {
                     match legacy_relay_uses_local_status(&common, &args[0]) {
                         Ok(local_status) => recover_status_here = local_status,
                         Err((why, _)) if args[0] == "hook" => {
+                            drop(start_relay_lock);
                             return write_all(
                                 "",
                                 &format!("af hook: {why}; no judgement made\n"),
@@ -1513,6 +1848,7 @@ fn main() -> ExitCode {
                             );
                         }
                         Err((why, code)) => {
+                            drop(start_relay_lock);
                             return write_all("", &format!("af: {why}\n"), code);
                         }
                     }
@@ -1520,10 +1856,94 @@ fn main() -> ExitCode {
                 if recover_status_here {
                     ("", String::new())
                 } else {
-                    if let Some(warning) = stale {
+                    if verb != "doctor"
+                        && let Some(warning) = stale
+                    {
                         let _ = writeln!(io::stderr().lock(), "{warning}");
                     }
-                    let error = exec_fd(&file, &argv0, &raw[1..]);
+                    let legacy_start = if let (Some((kit, catalog)), Some((cwd, common, leader))) =
+                        (&installed_catalog, &start_repo)
+                    {
+                        if !kit.matches_catalog_binary(&file) {
+                            return write_all(
+                                "",
+                                "af: the kit changed during start; run af start again\n",
+                                3,
+                            );
+                        }
+                        if let Err((msg, code)) = start::validate_installed_start(
+                            &args[1..],
+                            cwd,
+                            leader,
+                            common,
+                            catalog,
+                        ) {
+                            return write_all("", &format!("af: {msg}\n"), code);
+                        }
+                        kit.needs_legacy_start().then_some((cwd, common, leader))
+                    } else {
+                        None
+                    };
+                    if let Some((cwd, common, leader)) = legacy_start {
+                        if let Err((msg, code)) = registry::auto_register_legacy(common, leader) {
+                            return write_all("", &format!("af: {msg}\n"), code);
+                        }
+                        let relay_args = start::rewrite_legacy_c0_spec(&raw[1..], cwd, leader);
+                        let status = match relay_command(&file, &argv0, &relay_args)
+                            .and_then(|mut cmd| af_sandbox::spawn_with_pdeathsig(&mut cmd))
+                        {
+                            Ok(mut child) => {
+                                drop(start_relay_lock);
+                                child.wait()
+                            }
+                            Err(e) => {
+                                drop(start_relay_lock);
+                                Err(e)
+                            }
+                        };
+                        return match status {
+                            Ok(status) => {
+                                use std::os::unix::process::ExitStatusExt;
+                                ExitCode::from(
+                                    status
+                                        .code()
+                                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+                                        as u8,
+                                )
+                            }
+                            Err(e)
+                                if e.raw_os_error()
+                                    == Some(rustix::io::Errno::TXTBSY.raw_os_error()) =>
+                            {
+                                write_all(
+                                    "",
+                                    "af: busy: installed kit replacement is in progress; retry the command\n",
+                                    3,
+                                )
+                            }
+                            Err(e) => write_all(
+                                "",
+                                &format!("af: cannot run {}: {e}\n", path.display()),
+                                1,
+                            ),
+                        };
+                    }
+                    drop(start_relay_lock);
+                    let error = if matches!(parse(&args), Some(Command::Status(opts)) if opts.board)
+                        && af_install::self_installation().is_none()
+                    {
+                        match relay_board(&file, &argv0, &raw[1..]) {
+                            Ok(code) => return code,
+                            Err(error) => error,
+                        }
+                    } else if verb == "doctor" {
+                        match relay_doctor(&file, &argv0, &raw[1..]) {
+                            Ok(code) => return code,
+                            Err(error) => error,
+                        }
+                    } else {
+                        exec_fd(&file, &argv0, &raw[1..])
+                    };
                     if error.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) {
                         if args[0] == "hook" {
                             return write_all(
@@ -1576,7 +1996,7 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::SUCCESS;
             }
-            if !RECOVERY.contains(&args[0].as_str()) {
+            if verb != "doctor" && !RECOVERY.contains(&args[0].as_str()) {
                 // §16 v2.10.15 R3: a clone without an installation is told the
                 // team's minimum kit (read only; never a Decision input).
                 let team = (word == "found")
@@ -1596,7 +2016,35 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if matches!(verb, "pause" | "resume" | "hold")
+        && !is_help_request(&args)
+        && !seams::disabled("relay_capability")
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(common) = af_git::common_dir(&cwd)
+        && let Some(leader) = af_install::target::leader_of(&common)
+    {
+        let layout = af_install::kitjson::Layout::new(&leader, &common);
+        if let af_install::kitjson::Installed::Present(record) = af_install::kitjson::read(&layout)
+        {
+            let required_caps = required_relay_caps(&cwd, &args);
+            if let Some(&missing) = required_caps
+                .iter()
+                .find(|&&cap| !record.has_capability(cap))
+            {
+                let installed: Vec<String> = record
+                    .capabilities()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af: kit_too_old: installed kit lacks required capability {missing:?} (installed: {installed:?}) — run `af install` to upgrade"
+                );
+                return ExitCode::from(78);
+            }
+        }
     }
+    drop(start_relay_lock);
     if args.first().is_some_and(|word| word == "sandbox") {
         return match sandbox_cmd::parse(&raw[2..]) {
             Ok(command) => {
@@ -1865,6 +2313,10 @@ mod tests {
         assert!(!relayable(&words(&["run", "install"])));
         assert!(!relayable(&words(&["--version"])));
         assert!(relayable(&words(&["status"])));
+        assert!(relayable(&words(&["doctor"])));
+        assert!(relayable(&words(&["doctor", "--refresh"])));
+        assert!(!relayable(&words(&["doctor", "--all"])));
+        assert!(!relayable(&words(&["doctor", "--seam-selftest"])));
         assert!(relayable(&words(&["frobnicate"])));
         assert!(relayable(&words(&["sandbox", "probe"])));
         assert!(KNOWN.contains(&"sandbox"));
@@ -2296,6 +2748,28 @@ mod tests {
         assert_eq!(
             required_relay_caps(&cwd, &words(&["merge"])),
             vec!["afdesk/1", "afdesk/3"]
+        );
+    }
+
+    #[test]
+    fn pause_resume_and_hold_require_afdesk_2_capability() {
+        let cwd = Path::new(".");
+        for verb in ["pause", "resume", "hold"] {
+            assert_eq!(
+                required_relay_caps(
+                    cwd,
+                    &words(&[verb, "--run", "0192f3a4-5b6c-7000-8000-000000000001"])
+                ),
+                vec!["afdesk/1", "afdesk/2"],
+                "{verb}"
+            );
+        }
+        assert_eq!(
+            required_relay_caps(
+                cwd,
+                &words(&["start", "--composition", "bugfix@1", "--host", "desk"])
+            ),
+            vec!["afdesk/1", "afdesk/2"]
         );
     }
 }

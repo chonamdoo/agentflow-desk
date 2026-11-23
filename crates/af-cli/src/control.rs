@@ -190,6 +190,9 @@ pub enum ControlPayload {
     PrMerged(PrMerged),
     HoldSet(HoldSet),
     HoldCleared(HoldCleared),
+    ProjectAdded { id: String, path: PathBuf },
+    ProjectRemoved { id: String },
+    GlobalRecord,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,6 +317,10 @@ fn open_runtime_dir_fd(common: &Path, create: bool) -> io::Result<OwnedFd> {
 }
 
 fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
+    parse_scoped_control_bytes(bytes, "repo")
+}
+
+fn parse_scoped_control_bytes(bytes: &[u8], scope: &str) -> Result<ControlState, ControlError> {
     if bytes.is_empty() {
         return Err(ControlError::Corrupt("control ledger is empty".to_owned()));
     }
@@ -388,6 +395,15 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
             .get("payload")
             .ok_or_else(|| ControlError::Corrupt(format!("line {lineno}: missing payload")))?;
 
+        let invalid_project =
+            || ControlError::Corrupt(format!("line {lineno}: invalid {kind} payload"));
+        let project_id = || {
+            payload_val["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(invalid_project)
+        };
         let payload = match kind.as_str() {
             "control.created" => {
                 if seq != 1 {
@@ -403,13 +419,35 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                         p.schema
                     )));
                 }
-                if p.scope != "repo" {
+                if p.scope != scope {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: unexpected control scope {:?}",
                         p.scope
                     )));
                 }
                 ControlPayload::ControlCreated(p)
+            }
+            "project.added" if scope == "global" => {
+                let id = project_id()?;
+                let path = payload_val["path"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or_else(invalid_project)?;
+                ControlPayload::ProjectAdded { id, path }
+            }
+            "project.removed" if scope == "global" => {
+                ControlPayload::ProjectRemoved { id: project_id()? }
+            }
+            "project.config" | "hold.set" | "hold.drained" | "hold.cleared"
+                if scope == "global" && payload_val.is_object() =>
+            {
+                ControlPayload::GlobalRecord
+            }
+            _ if scope == "global" => {
+                return Err(ControlError::Corrupt(format!(
+                    "line {lineno}: unexpected global control record type {kind:?}"
+                )));
             }
             "start.requested" => {
                 let mut p: StartRequested = serde_json::from_value(payload_val.clone())
@@ -618,12 +656,13 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
 /// Read and verify `<common>/agent-flow/control.jsonl` without following symlinks or blocking on FIFOs.
 /// Returns `Ok(None)` if the file does not exist yet.
 pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
-    if crate::seams::fault_quiet("ledger.corrupt_on_read").is_err() {
+    let state = read_control_records(common)?;
+    if state.is_some() && crate::seams::fault_quiet("ledger.corrupt_on_read").is_err() {
         return Err(ControlError::Corrupt(
             "injected ledger.corrupt_on_read".to_owned(),
         ));
     }
-    read_control_records(common)
+    Ok(state)
 }
 
 pub(crate) fn read_control_records(common: &Path) -> Result<Option<ControlState>, ControlError> {
@@ -632,8 +671,15 @@ pub(crate) fn read_control_records(common: &Path) -> Result<Option<ControlState>
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ControlError::Io(e)),
     };
+    let Some(bytes) = read_control_file(&dir_fd)? else {
+        return Ok(None);
+    };
+    parse_control_bytes(&bytes).map(Some)
+}
+
+fn read_control_file(dir_fd: &OwnedFd) -> Result<Option<Vec<u8>>, ControlError> {
     let fd = match openat(
-        &dir_fd,
+        dir_fd,
         CONTROL_LEDGER,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -656,7 +702,7 @@ pub(crate) fn read_control_records(common: &Path) -> Result<Option<ControlState>
     let mut file = File::from(fd);
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(ControlError::Io)?;
-    parse_control_bytes(&bytes).map(Some)
+    Ok(Some(bytes))
 }
 
 pub fn check_held(common: &Path) -> Result<Option<HoldSet>, ControlError> {
@@ -698,7 +744,12 @@ pub(crate) fn sync_control_dir(common: &Path) -> io::Result<()> {
     fsync(&dir_fd).map_err(io::Error::from)
 }
 
-fn seal_control_line(seq: u64, prev_hash: &str, kind: &str, payload: Value) -> (Vec<u8>, String) {
+pub(crate) fn seal_control_line(
+    seq: u64,
+    prev_hash: &str,
+    kind: &str,
+    payload: Value,
+) -> (Vec<u8>, String) {
     let ts = crate::seams::record_ts();
     let mut obj = Map::new();
     obj.insert("seq".into(), json!(seq));
@@ -2655,6 +2706,9 @@ pub fn read_run_ledger_checked(common: &Path, run: &str) -> Result<Option<Vec<u8
     let st = fstat(&fd).map_err(|e| format!("fstat ledger {run}: {}", io::Error::from(e)))?;
     if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
         return Err(format!("run {run} ledger.jsonl is not a regular file"));
+    }
+    if crate::seams::fault_fail_quiet("ledger.corrupt_on_read") {
+        return Ok(Some(b"{corrupt\n".to_vec()));
     }
     let mut bytes = Vec::new();
     File::from(fd)
@@ -5129,20 +5183,28 @@ pub fn timer_unit_is_active_bounded(run_dir: &Path, cap: Duration) -> bool {
     timer_unit_is_active_until(run_dir, Instant::now() + cap)
 }
 
+pub fn self_sha256() -> String {
+    af_install::self_exe()
+        .ok()
+        .and_then(|p| fs::read(p).ok())
+        .map(|bytes| sha256_hex(&bytes))
+        .unwrap_or_default()
+}
+
 /// `self: {exe, sha256, version}` of the actual executing handler binary (CONTRACTS.md §3.7, §3.10, §14).
 pub fn self_info_json() -> Value {
     let exe_resolved = af_install::self_exe_resolved()
         .or_else(|_| std::env::current_exe())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let sha256 = af_install::self_exe()
-        .ok()
-        .and_then(|p| fs::read(p).ok())
-        .map(|bytes| sha256_hex(&bytes))
-        .unwrap_or_default();
+    let exe = if af_core::secret::secret_shaped(&exe_resolved).is_some() {
+        "<withheld>".to_owned()
+    } else {
+        exe_resolved
+    };
     json!({
-        "exe": exe_resolved,
-        "sha256": sha256,
+        "exe": exe,
+        "sha256": self_sha256(),
         "version": crate::VERSION,
     })
 }
@@ -5282,6 +5344,55 @@ pub(crate) fn bump_rearm_counter_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_control_verifies_genesis_and_chain() {
+        let (genesis, hash) = seal_control_line(
+            1,
+            GENESIS,
+            "control.created",
+            json!({"schema": 1, "scope": "global"}),
+        );
+        let (added, _) = seal_control_line(
+            2,
+            &hash,
+            "project.added",
+            json!({"id": "34", "path": "/repo", "by": "human"}),
+        );
+        let verified = parse_scoped_control_bytes(&[genesis.clone(), added].concat(), "global")
+            .expect("valid global chain");
+        assert!(
+            matches!(&verified.records[1].payload, ControlPayload::ProjectAdded { id, path }
+            if id == "34" && path == Path::new("/repo"))
+        );
+
+        for (payload, why) in [
+            (
+                json!({"schema": 2, "scope": "global"}),
+                "unsupported control schema",
+            ),
+            (
+                json!({"schema": 1, "scope": "repo"}),
+                "unexpected control scope",
+            ),
+        ] {
+            let (wrong, _) = seal_control_line(1, GENESIS, "control.created", payload);
+            let error = parse_scoped_control_bytes(&wrong, "global").unwrap_err();
+            assert!(error.to_string().contains(why));
+        }
+
+        let (disconnected, _) =
+            seal_control_line(2, GENESIS, "project.removed", json!({"id": "34"}));
+        let error = parse_scoped_control_bytes(&[genesis.clone(), disconnected].concat(), "global")
+            .unwrap_err();
+        assert!(error.to_string().contains("prev_hash mismatch"));
+
+        let mut tampered: Value = serde_json::from_slice(&genesis).unwrap();
+        tampered["payload"]["schema"] = json!(2);
+        let error =
+            parse_scoped_control_bytes(crate::line(&tampered).as_bytes(), "global").unwrap_err();
+        assert!(error.to_string().contains("hash mismatch"));
+    }
 
     #[test]
     fn origin_and_uuid_validation_and_canonicalization() {

@@ -12,7 +12,7 @@ use af_core::ledger::Record;
 use af_core::record::Payload;
 use af_core::recovery::{self, Class, Exit};
 use af_sandbox::cgroup::Root;
-use rustix::fs::{Mode, OFlags, fstat};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat};
 use serde_json::{Value, json};
 
 use crate::Outcome;
@@ -422,10 +422,6 @@ fn inspect_run_scope_ro(
         Ok(frozen) => view.frozen = frozen,
         Err(_) => view.scope_error = true,
     }
-    match sc.populated() {
-        Ok(populated) => view.has_members = populated,
-        Err(_) => view.scope_error = true,
-    }
     let mut leaves = match sc.leaves() {
         Ok(l) => l,
         Err(_) => {
@@ -443,13 +439,11 @@ fn inspect_run_scope_ro(
                 0
             }
         };
-        let populated = match leaf.populated() {
-            Ok(populated) => members > 0 || populated,
-            Err(_) => {
+        let populated = members > 0
+            || leaf.populated().unwrap_or_else(|_| {
                 view.scope_error = true;
-                members > 0
-            }
-        };
+                true
+            });
         if populated {
             view.has_members = true;
         }
@@ -464,6 +458,12 @@ fn inspect_run_scope_ro(
             owner_alive,
         });
     }
+    if !view.has_members {
+        view.has_members = sc.populated().unwrap_or_else(|_| {
+            view.scope_error = true;
+            true
+        });
+    }
     view
 }
 
@@ -472,26 +472,37 @@ fn run_verify_dir_or_cache_exists(common: &Path, run_id: &str, view: &RunScopeVi
         && scope::has_residual_verify_or_cache(common, run_id, view.state_root.as_deref())
 }
 
+fn read_run_receipts_dir(
+    common: &Path,
+    run_id: &str,
+) -> rustix::io::Result<Option<rustix::fs::Dir>> {
+    let run_fd = open_run_dir_fd_ro(common, run_id)?;
+    match rustix::fs::openat(
+        &run_fd,
+        "scope",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => rustix::fs::Dir::read_from(&fd).map(Some),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 fn run_orphaned_dead_receipts_exist(
     common: &Path,
     run_id: &str,
     active_leaves: &[LeafInfo],
 ) -> bool {
-    let Ok(run_fd) = open_run_dir_fd_ro(common, run_id) else {
-        return false;
+    let dir = match read_run_receipts_dir(common, run_id) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return false,
+        Err(_) => return true,
     };
-    let Ok(scope_fd) = rustix::fs::openat(
-        &run_fd,
-        "scope",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return false;
-    };
-    let Ok(dir) = rustix::fs::Dir::read_from(&scope_fd) else {
-        return false;
-    };
-    for entry in dir.flatten() {
+    for entry in dir {
+        let Ok(entry) = entry else {
+            return true;
+        };
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
@@ -505,6 +516,7 @@ fn run_orphaned_dead_receipts_exist(
         match scope::read_receipt_checked(common, run_id, leaf_name) {
             Ok(Some(receipt)) if !scope::receipt_supervisor_alive(&receipt) => return true,
             Ok(None) if lease.is_some() => return true,
+            Err(_) => return true,
             _ => {}
         }
     }
@@ -535,10 +547,15 @@ fn intent_tmp_owner_is_dead(name: &str) -> bool {
 }
 
 fn run_has_stale_files(run_dir: &Path, lock_held: bool, timer_cap: Option<Duration>) -> bool {
-    let Ok(entries) = fs::read_dir(run_dir) else {
-        return false;
+    let entries = match fs::read_dir(run_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name == PREPARED_LEDGER_SYNC {
@@ -902,7 +919,7 @@ fn run_cleanup_ro(
                 pending.push("thaw".to_owned());
             }
             let end_workers_intent =
-                fs::symlink_metadata(run_dir.join("end_workers.intent")).is_ok();
+                runtime_entry_exists(&run_dir.join("end_workers.intent")).unwrap_or(true);
             let force_all = analysis.has_intent || end_workers_intent;
             for leaf in &scope_view.leaves {
                 if is_aux_leaf(&leaf.name) || !leaf.owner_alive || force_all {
@@ -1017,9 +1034,8 @@ fn run_cleanup_ro(
 }
 
 /// Strictly read-only template scope summary for `af status --board` top-level `scope`.
-fn template_scope_ro() -> Value {
-    let env = af_install::state_root::Env::from_process();
-    let Ok(state) = af_install::state_root::state_root(&env) else {
+fn template_scope_ro(common: &Path) -> Value {
+    let Ok(state) = crate::registry::project_state_root(common) else {
         return Value::Null;
     };
     let Ok(Some(sj)) = af_sandbox::cgroup::read_scope_json(&state) else {
@@ -1036,6 +1052,92 @@ fn template_scope_ro() -> Value {
         "root": sj.root.to_string_lossy(),
         "guarantee": "best_effort",
     })
+}
+
+fn runtime_entry_exists(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbortedMarkerKind {
+    Absent,
+    RegularFile,
+    NonRegular,
+}
+
+fn resolve_unfinished_ledger(
+    run_id: &str,
+    marker: AbortedMarkerKind,
+    ledger: control::LedgerState,
+) -> Result<Option<af_core::Read>, String> {
+    let has_aborted_marker = match marker {
+        AbortedMarkerKind::RegularFile => true,
+        AbortedMarkerKind::Absent => false,
+        AbortedMarkerKind::NonRegular => {
+            return Err(format!(
+                "aborted.json for run {run_id} is not a regular file"
+            ));
+        }
+    };
+    match ledger {
+        control::LedgerState::Valid(_, read) if !read.ledger.records.is_empty() => Ok(Some(read)),
+        _ if has_aborted_marker => Ok(None),
+        control::LedgerState::Valid(_, _) => Err(format!("empty ledger for run {run_id}")),
+        control::LedgerState::Absent => Ok(None),
+        control::LedgerState::Corrupt(why) => Err(why),
+    }
+}
+
+pub fn run_unfinished_ro(leader: &Path, common: &Path, run_id: &str) -> Result<bool, String> {
+    let run_fd = open_run_dir_fd_ro(common, run_id)
+        .map_err(|e| format!("cannot inspect run {run_id}: {e}"))?;
+    let run_dir = common.join("agent-flow").join("runs").join(run_id);
+    let marker = match rustix::fs::statat(&run_fd, "aborted.json", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() => {
+            AbortedMarkerKind::RegularFile
+        }
+        Ok(_) => AbortedMarkerKind::NonRegular,
+        Err(rustix::io::Errno::NOENT) => AbortedMarkerKind::Absent,
+        Err(e) => return Err(format!("cannot inspect aborted.json for run {run_id}: {e}")),
+    };
+    let read =
+        resolve_unfinished_ledger(run_id, marker, control::run_ledger_state(common, run_id))?;
+    for marker in ["abort.intent", "corrupt.aborted"] {
+        runtime_entry_exists(&run_dir.join(marker))
+            .map_err(|e| format!("cannot inspect {marker} for run {run_id}: {e}"))?;
+    }
+    let records = read.as_ref().map(|read| read.ledger.records.as_slice());
+    let analysis = analyze_run_records(common, run_id, read.is_some(), records, None, None, None);
+    if !matches!(analysis.desired, "aborted" | "done") {
+        return Ok(true);
+    }
+    let worktree = records
+        .and_then(runsel::integration_ws)
+        .map(|(_, path, _, _)| path);
+    let scope = inspect_run_scope_ro(
+        common,
+        &run_dir,
+        run_id,
+        ScopeInspection::Cleanup,
+        worktree.as_deref(),
+        Instant::now() + Duration::from_millis(250),
+    );
+    let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
+    let (pending, _) = run_cleanup_ro(
+        leader,
+        common,
+        run_id,
+        &analysis,
+        &scope,
+        records,
+        &lock,
+        Duration::from_millis(250),
+    );
+    Ok(!pending.is_empty())
 }
 
 /// Read-only list of per-run pending cleanups for `af doctor` §3.10 and `af reconcile`.
@@ -1286,8 +1388,8 @@ pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
     let sr =
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     let projects = crate::registry::active_projects(&sr)?;
-    let self_info = control::self_info_json();
 
+    let self_info = control::self_info_json();
     let mut projects_json = Vec::new();
     for (id, registration) in crate::registry::resolve_registrations(&sr, &projects) {
         let proj = &projects[&id];
@@ -1540,7 +1642,7 @@ fn project_board_with_self<'a>(
                 .as_deref()
                 .map(|g| g != af_sandbox::cgroup::GRADE_A)
                 .unwrap_or_else(|| {
-                    template_scope_ro()
+                    template_scope_ro(common)
                         .get("grade")
                         .and_then(Value::as_str)
                         .map(|g| g != af_sandbox::cgroup::GRADE_A)
@@ -1909,7 +2011,7 @@ fn project_board_with_self<'a>(
         }
     }
     let prs = build_prs_view(ctl_state);
-    let scope_top = template_scope_ro();
+    let scope_top = template_scope_ro(common);
     let hold_drained = runs_json
         .iter()
         .all(|r| r["pending_cleanup"].as_array().is_none_or(Vec::is_empty))
@@ -1956,8 +2058,13 @@ fn project_board_with_self<'a>(
     if let Some(error) = registration_error {
         proj_val["error"] = json!(error);
     }
-    let machine_digest = crate::tools::machine_digest(Path::new(&remembered_sr));
-    let kit = crate::registry::kit_summary(common, leader, machine_digest.as_deref());
+    let machine_digest =
+        crate::registry::machine_sha(self_info["sha256"].as_str().unwrap_or_default());
+    let kit = crate::registry::kit_summary(
+        common,
+        leader,
+        (!machine_digest.is_empty()).then_some(machine_digest.as_str()),
+    );
     let max_live_runs = crate::capacity::resolve_effective_state_root(common)
         .ok()
         .and_then(|sr| {
@@ -2405,6 +2512,66 @@ mod tests {
             }])
         );
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn unfinished_run_accepts_terminal_marker_for_corrupt_ledger() {
+        let run = "0192f3a4-5b6c-7000-8000-000000000022";
+        assert!(
+            resolve_unfinished_ledger(
+                run,
+                AbortedMarkerKind::Absent,
+                control::LedgerState::Corrupt("corrupt".to_owned()),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_unfinished_ledger(
+                run,
+                AbortedMarkerKind::NonRegular,
+                control::LedgerState::Corrupt("corrupt".to_owned()),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_unfinished_ledger(
+                run,
+                AbortedMarkerKind::RegularFile,
+                control::LedgerState::Corrupt("corrupt".to_owned()),
+            )
+            .unwrap()
+            .is_none()
+        );
+        let empty_read = af_core::Read {
+            ledger: af_core::Ledger::default(),
+            error: None,
+        };
+        assert!(
+            resolve_unfinished_ledger(
+                run,
+                AbortedMarkerKind::Absent,
+                control::LedgerState::Valid(Vec::new(), empty_read.clone()),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_unfinished_ledger(
+                run,
+                AbortedMarkerKind::RegularFile,
+                control::LedgerState::Valid(Vec::new(), empty_read),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            resolve_unfinished_ledger(
+                run,
+                AbortedMarkerKind::RegularFile,
+                control::LedgerState::Absent,
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     fn base_live() -> CardStateInput {

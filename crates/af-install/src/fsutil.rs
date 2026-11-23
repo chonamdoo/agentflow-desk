@@ -123,19 +123,21 @@ pub fn is_staging_name(name: &str) -> bool {
 /// A write refused because the target is not what the plan read.
 pub const CHANGED: &str = "changed since the plan";
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub mod faults {
-    //! Crash injection for unit tests: the Nth durable mutation (counted
+    //! Crash injection for tests: the Nth durable mutation (counted
     //! from 1) fails before it happens, as if the process died there.
     use std::cell::Cell;
     thread_local! {
         pub static FAIL_AT: Cell<Option<usize>> = const { Cell::new(None) };
         pub static COUNT: Cell<usize> = const { Cell::new(0) };
     }
+    #[cfg(test)]
     pub fn arm(at: Option<usize>) {
         FAIL_AT.with(|f| f.set(at));
         COUNT.with(|c| c.set(0));
     }
+    #[cfg(test)]
     pub fn count() -> usize {
         COUNT.with(Cell::get)
     }
@@ -144,6 +146,7 @@ pub mod faults {
     /// (install, recover, gc): a child one test's install forks inherits
     /// every other thread's lease fds until it execs, so tests in different
     /// modules must share this one lock, not a lock per module.
+    #[cfg(test)]
     pub fn serial() -> std::sync::MutexGuard<'static, ()> {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         SERIAL
@@ -151,12 +154,14 @@ pub mod faults {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     thread_local! {
         /// Runs after the staging file is written and fsynced, before the
         /// final re-check and rename (the window a concurrent edit can hit).
         pub static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn Fn()>>> =
             const { std::cell::RefCell::new(None) };
     }
+    #[cfg(test)]
     pub fn before_rename() {
         BEFORE_RENAME.with(|h| {
             if let Some(hook) = h.borrow().as_ref() {
@@ -167,13 +172,21 @@ pub mod faults {
 }
 
 fn mutation() -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     {
+        let at = faults::FAIL_AT.with(|f| f.get());
+        #[cfg(feature = "test-seams")]
+        let at = at.or_else(|| {
+            std::env::var("AF_TEST_INSTALL_FAIL_AT")
+                .ok()?
+                .parse::<usize>()
+                .ok()
+        });
         let n = faults::COUNT.with(|c| {
             c.set(c.get() + 1);
             c.get()
         });
-        if faults::FAIL_AT.with(|f| f.get()) == Some(n) {
+        if at == Some(n) {
             return Err(io::Error::other("injected crash"));
         }
     }
@@ -376,6 +389,17 @@ impl Root {
             ));
         }
         Ok(Some(fd))
+    }
+
+    pub fn entry_exists(&self, rel: &Path) -> io::Result<bool> {
+        let (parent, name) = name_of(rel)?;
+        match self.dir(&parent, None).and_then(|dir| {
+            rustix::fs::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(Into::into)
+        }) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     fn staging(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<(String, OwnedFd)> {
