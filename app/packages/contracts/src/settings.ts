@@ -97,6 +97,23 @@ export const AfAttachBackoffSettings = z.object({
 });
 export type AfAttachBackoffSettings = z.infer<typeof AfAttachBackoffSettings>;
 
+export const AfProgressSettings = z.object({
+  providerBackoffDeadlineMs: z
+    .int()
+    .nonnegative()
+    .default(30 * 60_000),
+  ciDeadlineMs: z
+    .int()
+    .nonnegative()
+    .default(60 * 60_000),
+  workerTurnDeadlineMs: z
+    .int()
+    .nonnegative()
+    .default(30 * 60_000),
+  maxRetries: z.int().nonnegative().default(3),
+});
+export type AfProgressSettings = z.infer<typeof AfProgressSettings>;
+
 /**
  * User settings persisted in `<home>/settings.json` (non-secret; API keys live in the OS
  * keychain). Every field has a default, so `Settings.parse({})` yields a complete object and
@@ -344,6 +361,7 @@ export const Settings = z.object({
   af: z
     .object({
       attach: AfAttachBackoffSettings.prefault({}),
+      progress: AfProgressSettings.prefault({}),
     })
     .prefault({}),
 });
