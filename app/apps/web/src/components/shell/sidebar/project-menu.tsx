@@ -1,5 +1,5 @@
 import type { Project } from "@codeden/contracts";
-import { ArrowDown, ArrowUp, Pin, PinOff } from "lucide-react";
+import { Archive, ArrowDown, ArrowUp, Pin, PinOff } from "lucide-react";
 import { useProjectActions } from "@/lib/project-actions";
 import type { RowMenuEntry } from "./row-menu";
 
@@ -9,10 +9,17 @@ export interface GroupPosition {
   count: number;
 }
 
-/** A project row's menu: pin or unpin, and keyboard-friendly moves within its group. */
-export function useProjectMenu(project: Project, position: GroupPosition): RowMenuEntry[] {
+/**
+ * A project row's menu: pin or unpin, keyboard-friendly moves within its group, and archive,
+ * which `onArchive` confirms first (`ArchiveProjectDialog`).
+ */
+export function useProjectMenu(
+  project: Project,
+  position: GroupPosition,
+  onArchive?: () => void,
+): RowMenuEntry[] {
   const actions = useProjectActions();
-  return [
+  const entries: RowMenuEntry[] = [
     {
       label: project.pinned ? "Unpin" : "Pin",
       icon: project.pinned ? <PinOff /> : <Pin />,
@@ -32,4 +39,13 @@ export function useProjectMenu(project: Project, position: GroupPosition): RowMe
       onSelect: () => void actions.moveTo(project.id, position.index + 1),
     },
   ];
+  if (onArchive) {
+    entries.push("separator", {
+      label: "Archive project",
+      icon: <Archive />,
+      variant: "destructive",
+      onSelect: onArchive,
+    });
+  }
+  return entries;
 }

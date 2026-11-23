@@ -16,6 +16,7 @@ import { CustomModelSettings } from "./custom-models";
 import { ModelVisibilitySettings } from "./model-visibility";
 import { ProviderHistorySettings } from "./provider-history";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { TokenSaverSettingsSection } from "./token-saver";
 import { UpdateModeSetting } from "./update-mode";
 
 export function GeneralSettings() {
@@ -84,6 +85,7 @@ export function GeneralSettings() {
           />
         </SettingRow>
       </SettingsSection>
+      <TokenSaverSettingsSection />
       <AgentEnvironmentSettings />
       <SettingsSection title="Background work">
         <SettingRow
@@ -213,7 +215,10 @@ export function ProviderSettings() {
           );
         })}
       </SettingsSection>
-      <SettingsSection title="Defaults per role" description="Each role can run on any provider.">
+      <SettingsSection
+        title="Defaults per role"
+        description="Each role can run on any provider. Changing the provider of the orchestrator or of project managers starts a fresh conversation for them on their next message."
+      >
         {roles.map(({ role, label, help }) => {
           const current = settings.providers[role];
           const auto = current.provider === "auto";
@@ -248,6 +253,15 @@ export function ProviderSettings() {
             </SettingRow>
           );
         })}
+        <SettingRow
+          label="Switch provider automatically when a limit is hit"
+          help="When the orchestrator's or a project manager's provider reaches its usage limit, CodeDen moves them to another ready provider, sends your message again and says so in their chat and the inbox. They move back once the limit has reset. Off: the turn fails and waits for you."
+        >
+          <Switch
+            checked={settings.providers.autoSwitchOnLimit}
+            onCheckedChange={(v) => update({ providers: { autoSwitchOnLimit: v } })}
+          />
+        </SettingRow>
       </SettingsSection>
       <ModelVisibilitySettings />
       <CustomModelSettings />

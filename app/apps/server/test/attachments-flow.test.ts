@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   type Attachment,
   type ItemRecord,
@@ -83,16 +83,16 @@ it("delivers Markdown uploaded on the orchestrator's first turn and hides the ho
   const items = h.server.services.sessionRepo.threadPage(id, root, { limit: 50 }).items;
   const uploaded = userMessages(items)[0]?.input.attachments ?? [];
   const [file, mention] = uploaded;
-  if (file?.type !== "file" || file.source?.type !== "path") throw new Error("no uploaded file");
+  if (file?.type !== "file" || file.source !== undefined) throw new Error("no uploaded file");
   expect(mention).toEqual({ type: "file", path: "docs/README.md", name: "README.md" });
-  expect(file.source.path).toBe(file.path);
-  expect(dirname(file.path)).toBe(join(h.server.paths.artifacts, id));
+  expect(basename(file.path)).toBe("notes.md");
+  expect(dirname(dirname(file.path))).toBe(join(h.server.paths.artifacts, id));
   expect(readFileSync(file.path)).toEqual(bytes);
   expect(
     classifyRead(file.path, {
       cwd: session.cwd,
       codedenHome: h.server.paths.home,
-      artifactsDir: dirname(file.path),
+      artifactsDir: dirname(dirname(file.path)),
     }),
   ).toEqual({ risky: false });
 

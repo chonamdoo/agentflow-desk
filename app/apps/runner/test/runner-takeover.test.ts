@@ -1,12 +1,14 @@
 import { once } from "node:events";
 import { existsSync, linkSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { SessionOptions } from "@codeden/contracts";
+import { FakeProvider, type ProviderSession } from "@codeden/providers";
 import { describe, expect, it, vi } from "vitest";
-import { isAlive, readLock, startRunner } from "../src";
+import { isAlive, Journal, readLock, startRunner } from "../src";
 import { assertSingleInstance } from "../src/lock";
 import * as table from "../src/process/table";
 import * as tree from "../src/process/tree";
-import { waitUntil } from "./helpers";
+import { TestServer, waitUntil } from "./helpers";
 import { closedPort, lockOf, useRunnerTakeoverFixture } from "./runner-takeover-fixture";
 
 const fixture = useRunnerTakeoverFixture();
@@ -205,5 +207,139 @@ describe("starting beside a runner that does not answer (#588)", () => {
       vi.useRealTimers();
       startSpy.mockRestore();
     }
+  });
+});
+
+class StuckClose extends FakeProvider {
+  override async openSession(opts: SessionOptions): Promise<ProviderSession> {
+    const session = await super.openSession(opts);
+    return Object.assign(session, { close: () => new Promise<void>(() => {}) });
+  }
+}
+
+class HeldClose extends FakeProvider {
+  constructor(private readonly released: Promise<void>) {
+    super();
+  }
+
+  override async openSession(opts: SessionOptions): Promise<ProviderSession> {
+    const session = await super.openSession(opts);
+    const close = session.close.bind(session);
+    return Object.assign(session, { close: () => this.released.then(close) });
+  }
+}
+
+async function startFakeSession(server: TestServer, cwd: string): Promise<void> {
+  await server.request({
+    name: "session.start",
+    sessionId: "s1",
+    providerId: "fake",
+    options: {
+      sessionId: "s1",
+      role: "agent",
+      cwd,
+      autonomy: "auto",
+      mcpServers: [],
+      additionalDirectories: [],
+      planMode: false,
+    },
+  });
+}
+
+describe("a runner replaced by another during stuck or closing sessions (#615)", () => {
+  it("stops at once without waiting closeGraceMs, writing nothing more to journal or lock", async () => {
+    const { home } = fixture;
+    const runnerFile = (name: string) => join(home, "runner", name);
+    const read = (file: string) => readFileSync(file, "utf8");
+    let shutdown = false;
+    const runner = await fixture.startRunner({
+      home,
+      adapters: [new StuckClose()],
+      lockCheckMs: 20,
+      closeGraceMs: 120_000,
+      onShutdown: () => {
+        shutdown = true;
+      },
+    });
+    const server = await TestServer.attach(runner);
+    await startFakeSession(server, home);
+    await waitUntil(() => server.events().length > 0);
+    const seq = Math.max(...server.events().map((e) => e.seq));
+    server.send({ type: "ack", seq });
+    await waitUntil(() => JSON.parse(read(runnerFile("state.json"))).ackedSeq === seq);
+    const journal = read(runnerFile("journal.jsonl"));
+
+    const takeover = lockOf({ pid: process.pid + 1 });
+    const state = `${JSON.stringify({ runnerId: "kept", lastSeq: 42, ackedSeq: 40 })}\n`;
+    writeFileSync(runnerFile("state.json"), state);
+    writeFileSync(runner.lockFile, JSON.stringify(takeover));
+
+    await waitUntil(() => shutdown);
+    expect(readLock(runner.lockFile)?.token).toBe(takeover.token);
+    expect(read(runnerFile("state.json"))).toBe(state);
+    expect(read(runnerFile("journal.jsonl"))).toBe(journal);
+    await server.close();
+  });
+
+  it("writes no journal at close once another runner took over meanwhile", async () => {
+    const { home } = fixture;
+    const runnerFile = (name: string) => join(home, "runner", name);
+    const read = (file: string) => readFileSync(file, "utf8");
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const runner = await fixture.startRunner({ home, adapters: [new HeldClose(released)] });
+    const server = await TestServer.attach(runner);
+    await startFakeSession(server, home);
+    const closing = runner.close();
+    const state = `${JSON.stringify({ runnerId: "kept", lastSeq: 42, ackedSeq: 40 })}\n`;
+    writeFileSync(runnerFile("state.json"), state);
+    writeFileSync(runner.lockFile, JSON.stringify(lockOf({ pid: process.pid + 1 })));
+    const journal = read(runnerFile("journal.jsonl"));
+    release();
+    await closing;
+    fixture.runner = undefined;
+    expect(read(runnerFile("state.json"))).toBe(state);
+    expect(read(runnerFile("journal.jsonl"))).toBe(journal);
+    await server.close();
+  });
+});
+
+describe("a journal another runner took over (#615)", () => {
+  const event = { kind: "runner.draining", reason: "test" } as const;
+  const read = (file: string) => readFileSync(file, "utf8");
+
+  it("cancels a pending save and then ignores appends, acks and close", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const dir = join(fixture.home, "j");
+      const journal = new Journal(dir);
+      journal.append(event);
+      journal.append(event);
+      journal.ack(1);
+      const files = [read(join(dir, "state.json")), read(join(dir, "journal.jsonl"))];
+      journal.handOver();
+      vi.advanceTimersByTime(60_000);
+      journal.append(event);
+      journal.ack(3);
+      journal.close();
+      expect([read(join(dir, "state.json")), read(join(dir, "journal.jsonl"))]).toEqual(files);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("saves nothing once owned says another runner has the files", () => {
+    let owned = true;
+    const dir = join(fixture.home, "j-owned");
+    const journal = new Journal(dir, { owned: () => owned });
+    journal.append(event);
+    journal.ack(1);
+    const files = [read(join(dir, "state.json")), read(join(dir, "journal.jsonl"))];
+    owned = false;
+    journal.close();
+    journal.ack(1);
+    expect([read(join(dir, "state.json")), read(join(dir, "journal.jsonl"))]).toEqual(files);
   });
 });

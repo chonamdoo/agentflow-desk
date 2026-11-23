@@ -12,27 +12,41 @@ export interface ArtifactLookup {
   artifactForPath(path: string): { id: string; name: string } | undefined;
 }
 
-/** The last segment of a path, whichever separator it uses. */
-const fileName = (path: string) => path.split(/[\\/]/).pop() || "image";
+/** An absolute path on any platform: `/x`, `C:\x`, `C:/x`, `\\server\x`. */
+const isAbsolutePath = (path: string) => /^(?:[\\/]|[a-zA-Z]:[\\/])/.test(path);
 
 /**
- * Input as the browser sees it. Providers echo resolved paths back. A path into the artifacts
- * folder becomes an artifact reference the UI can load from `/api/artifacts/:id`. Other
- * image paths keep only the file name, and workspace file references keep their path.
+ * True for an attachment that holds a filesystem path to map: an image read from a path, or a
+ * file with no stored source whose path is absolute (a relative one names a worktree file).
+ */
+const needsMapping = (a: Attachment) =>
+  a.type === "image" ? a.source.type === "path" : !a.source && isAbsolutePath(a.path);
+
+/** The last segment of a path, whichever separator it uses. */
+const fileName = (path: string, fallback: string) => path.split(/[\\/]/).pop() || fallback;
+
+/**
+ * Input as the browser sees it. Images and attached files are handed to providers as file paths
+ * and providers echo that input back, so a user message can hold a path into the artifacts
+ * folder (older transcripts stored images that way too). Such a path becomes its artifact, which
+ * the UI loads from `/api/artifacts/:id`; any other image path, and any other absolute file
+ * path, keeps only its file name, so no filesystem path under CodeDen's home reaches the
+ * browser. Pure apart from the lookup.
  */
 export function clientInput(input: UserInput, artifacts: ArtifactLookup): UserInput {
+  if (!input.attachments.some(needsMapping)) return input;
   const attachments = input.attachments.map((a): Attachment => {
+    if (!needsMapping(a)) return a;
     if (a.type === "file") {
-      if (a.source?.type === "artifact" || a.source?.type === "base64") return a;
       const artifact = artifacts.artifactForPath(a.path);
-      return artifact
-        ? { ...a, path: artifact.name, source: { type: "artifact", artifactId: artifact.id } }
-        : a;
+      const path = fileName(a.path, "file");
+      if (!artifact) return { ...a, path };
+      return { ...a, path, source: { type: "artifact" as const, artifactId: artifact.id } };
     }
     if (a.source.type !== "path") return a;
     const artifact = artifacts.artifactForPath(a.source.path);
     if (artifact) return { ...a, source: { type: "artifact" as const, artifactId: artifact.id } };
-    return { ...a, source: { type: "path" as const, path: fileName(a.source.path) } };
+    return { ...a, source: { type: "path" as const, path: fileName(a.source.path, "image") } };
   });
   return attachments.some((a, i) => a !== input.attachments[i]) ? { ...input, attachments } : input;
 }
@@ -41,7 +55,7 @@ export function clientInput(input: UserInput, artifacts: ArtifactLookup): UserIn
 export function clientItemRecord(record: ItemRecord, artifacts: ArtifactLookup): ItemRecord {
   const previewed = previewRecord(record);
   const { item } = previewed;
-  if (item.kind !== "user_message") return previewed;
+  if (item.kind !== "user_message" || !item.input.attachments.some(needsMapping)) return previewed;
   const input = clientInput(item.input, artifacts);
   return input === item.input ? previewed : { ...previewed, item: { ...item, input } };
 }
@@ -58,6 +72,7 @@ export function clientEvent(event: RawEventEnvelope, artifacts: ArtifactLookup):
   const payload = event.payload as AgentEvent;
   if (!("item" in payload) || payload.item.kind !== "user_message") return event;
   const { item } = payload;
+  if (!item.input.attachments.some(needsMapping)) return event;
   const input = clientInput(item.input, artifacts);
   if (input === item.input) return event;
   return {

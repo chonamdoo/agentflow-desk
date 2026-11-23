@@ -87,12 +87,13 @@ describe("attachment externalize / resolve", () => {
 
     const resolved = artifacts.resolveAttachments(stored);
     const path = artifacts.filePath(artifact);
-    expect(dirname(path)).toBe(artifacts.sessionDir(owner.sessionId));
+    expect(dirname(dirname(path))).toBe(artifacts.sessionDir(owner.sessionId));
     expect(readFileSync(path, "utf8")).toBe(markdown);
     expect(resolved.attachments[0]).toEqual({
-      ...stored.attachments[0],
+      type: "file",
+      name: "notes.md",
       path,
-      source: { type: "path", path },
+      mediaType: "text/markdown",
     });
     expect(resolved.attachments[1]).toBe(uploaded.attachments[1]);
 
@@ -119,7 +120,7 @@ describe("attachment externalize / resolve", () => {
     const resolved = artifacts.resolveAttachments(stored);
     const path = resolved.attachments[0];
     if (path?.type !== "file") throw new Error("expected uploaded file");
-    expect(dirname(path.path)).toBe(artifacts.sessionDir(owner.sessionId));
+    expect(dirname(dirname(path.path))).toBe(artifacts.sessionDir(owner.sessionId));
     expect(readFileSync(path.path, "utf8")).toBe(markdown);
   });
 
@@ -154,7 +155,7 @@ describe("attachment externalize / resolve", () => {
     const file = artifacts.resolveAttachments(stored).attachments[0];
     if (file?.type !== "file") throw new Error("expected uploaded file");
     expect(options.readOnly).toBe(true);
-    expect(options.artifactsDir).toBe(dirname(file.path));
+    expect(options.artifactsDir).toBe(dirname(dirname(file.path)));
     expect(classifyRead(file.path, options)).toEqual({ risky: false });
     expect(classifyRead(join(dir, "artifacts", "other", "private.md"), options).risky).toBe(true);
     expect(options.systemPrompt).toContain("You may read files attached to your conversation");
@@ -175,7 +176,7 @@ describe("attachment externalize / resolve", () => {
 
   it("resolves artifacts to their file for the runner, and maps that path back", () => {
     const stored = artifacts.externalizeAttachments(pasted, owner);
-    const resolved = artifacts.resolveAttachments(stored);
+    const resolved = artifacts.resolveAttachments(stored, owner);
     const image = resolved.attachments[0];
     if (image?.type !== "image" || image.source.type !== "path") throw new Error("not a path");
     expect(existsSync(image.source.path)).toBe(true);
@@ -199,7 +200,7 @@ describe("attachment externalize / resolve", () => {
         { type: "image", mediaType: "image/png", source: { type: "artifact", artifactId: "nope" } },
       ],
     };
-    expect(() => artifacts.resolveAttachments(input)).toThrow(/No artifact nope/);
+    expect(() => artifacts.resolveAttachments(input, owner)).toThrow(/No artifact nope/);
   });
 });
 

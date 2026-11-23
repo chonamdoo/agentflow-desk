@@ -117,7 +117,9 @@ const artifacts = await build({
     ...config,
     electronVersion,
     // The installed Electron for host builds; electron-builder downloads other architectures.
-    // (The electron package downloads its binary on first `require`.)
+    // (The electron package downloads its binary on first `require`.) electronDist is the
+    // package's dist folder: `require("electron")` returns the executable, which on macOS sits
+    // inside dist/Electron.app/Contents/MacOS, so its parent folder is not dist there.
     ...(hostOnly ? { electronDist: electronDist() } : {}),
   },
 });

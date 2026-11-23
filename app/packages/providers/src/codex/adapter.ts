@@ -59,6 +59,8 @@ const capabilities: ProviderCapabilities = {
   mcpStatus: true,
   // `hook/started` and `hook/completed` show as `hook_run` items.
   hookRuns: true,
+  // `developerInstructions` goes with `thread/start` and `thread/resume` alike.
+  systemPrompt: true,
 };
 
 const CONFIGURED_MODEL = "The model configured in ~/.codex/config.toml";
@@ -110,10 +112,9 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   private async locatedExecutable(): Promise<ResolvedCommand | undefined> {
-    return (
-      this.options.executable ??
-      (await ensureLocated("codex", CODEX_MIN_VERSION, this.options.locate)).command
-    );
+    if (this.options.executable) return this.options.executable;
+    if (this.options.locate) return quickLocate("codex", this.options.locate);
+    return (await ensureLocated("codex", CODEX_MIN_VERSION)).command;
   }
 
   /** Finds a working copy (validating each one), so a broken shim never wins. */

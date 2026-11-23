@@ -21,7 +21,10 @@ function upsertProject(list: Project[], project: Project): Project[] {
   return sortProjects(upsert(list, project));
 }
 
-/** Move a project's archived agent session count by `delta`; projects at zero are left out. */
+/**
+ * Move a project's archived session count (its agents and its PM's earlier conversations) by
+ * `delta`; projects at zero are left out.
+ */
 function shiftArchivedCount(
   counts: Record<string, number>,
   projectId: string | null,
@@ -63,7 +66,7 @@ function applySession(
   return {
     sessions: upsert(snap.sessions, nextSession),
     archivedSessionCounts:
-      session.role === "agent"
+      session.role !== "orchestrator"
         ? shiftArchivedCount(counts, delta < 0 ? archivedProjectId : session.projectId, delta)
         : counts,
   };

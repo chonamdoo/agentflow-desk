@@ -5,7 +5,11 @@ import type { ComposerAttachment } from "@/stores/composer";
 let n = 0;
 const nextId = () => `att-${Date.now().toString(36)}-${n++}`;
 
-/** Composer uploads carry bytes; workspace mentions carry only a path. */
+/**
+ * Composer attachments as message input: images and uploaded files inline as base64, and
+ * workspace mentions carry only a path. A file upload's `path` starts as its name; the server
+ * stores the bytes and gives the agent the stored file's path.
+ */
 export function toInputAttachments(attachments: ComposerAttachment[]): Attachment[] {
   return attachments.map((a) =>
     a.type === "image"
@@ -25,8 +29,9 @@ export function toInputAttachments(attachments: ComposerAttachment[]): Attachmen
   );
 }
 
+/** A file's contents as a `data:` URL. */
 function readDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
     reader.onerror = () => reject(reader.error);
@@ -35,16 +40,25 @@ function readDataUrl(file: File): Promise<string> {
   });
 }
 
-/** Read composer uploads, keeping successful files even when another file fails. */
+/** The base64 part of a `data:` URL. */
+const base64Of = (dataUrl: string) => dataUrl.slice(dataUrl.indexOf(",") + 1);
+
+/**
+ * Read dropped, pasted or picked files into composer attachments, keeping successful files even
+ * when another file is over 20 MB or fails to read.
+ */
 export async function filesToAttachments(files: File[]): Promise<{
   attachments: ComposerAttachment[];
+  tooLarge: string[];
   errors: string[];
 }> {
   const attachments: ComposerAttachment[] = [];
+  const tooLarge: string[] = [];
   const errors: string[] = [];
   for (const file of files) {
     const name = file.name || "attachment";
     if (file.size > MAX_ATTACHMENT_BYTES) {
+      tooLarge.push(file.name || "A pasted file");
       errors.push(`${name} is larger than 20 MB`);
       continue;
     }
@@ -55,7 +69,7 @@ export async function filesToAttachments(files: File[]): Promise<{
       errors.push(`Couldn't read ${name}`);
       continue;
     }
-    const data = dataUrl.slice(dataUrl.indexOf(",") + 1);
+    const data = base64Of(dataUrl);
     const media = ImageMediaType.safeParse(file.type);
     if (media.success) {
       attachments.push({
@@ -77,7 +91,7 @@ export async function filesToAttachments(files: File[]): Promise<{
       });
     }
   }
-  return { attachments, errors };
+  return { attachments, tooLarge, errors };
 }
 
 /** Thumbnails and file chips above the composer text. */

@@ -140,7 +140,7 @@ export function toCodexInput(input: UserInput): CodexUserInput[] {
         name: attachment.name ?? attachment.path,
         path: attachment.path,
       });
-      if (attachment.source?.type === "path") {
+      if (/^(?:[\\/]|[a-zA-Z]:[\\/])/.test(attachment.path)) {
         parts.push({
           type: "text",
           text: codexAttachedFileText(attachment.path),
