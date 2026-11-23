@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -13,6 +13,7 @@ use crate::Outcome;
 use crate::control::{self, TimedLock};
 
 pub const PROJECT_JSON: &str = "project.json";
+const PROJECT_REBIND_JSON: &str = "project-rebind.json";
 pub const GLOBAL_CONTROL_LEDGER: &str = "control.jsonl";
 pub const GLOBAL_CONTROL_LOCK: &str = "control.lock";
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -43,18 +44,97 @@ impl RegisteredProject {
         &self,
         state_root: &Path,
     ) -> Result<Option<PathBuf>, (String, u8)> {
+        Ok(self
+            .locate_registration(state_root, false)?
+            .map(|reg| reg.common))
+    }
+
+    fn locate_registration(
+        &self,
+        state_root: &Path,
+        recovery: bool,
+    ) -> Result<Option<ResolvedRegistration>, (String, u8)> {
         let common = self.common_dir()?;
-        let Some(pin) = read_project_json(&common)? else {
-            return Ok(None);
+        let pin = match read_project_json(&common) {
+            Ok(Some(pin)) => pin,
+            Ok(None) => return Ok(None),
+            Err(_) if recovery => {
+                return Ok(Some(ResolvedRegistration {
+                    common,
+                    replaces: Vec::new(),
+                }));
+            }
+            Err(error) => return Err(error),
         };
         if pin.id == self.id && same_state_root(&pin.state_root, state_root) {
-            return Ok(Some(common));
+            return Ok(Some(ResolvedRegistration {
+                common,
+                replaces: Vec::new(),
+            }));
         }
-        if !active_projects(&pin.state_root)?.contains_key(&pin.id) {
-            return Ok(Some(common));
+        if pin.id == self.id && self.has_registration_in(&pin.state_root)? {
+            return Ok(None);
+        }
+        let targets = read_rebind_targets(&common)?;
+        if targets.is_empty() && !active_projects(&pin.state_root)?.contains_key(&pin.id) {
+            return Ok(Some(ResolvedRegistration {
+                common,
+                replaces: Vec::new(),
+            }));
+        }
+        for target in targets.iter().rev().filter(|target| target.id == self.id) {
+            if same_state_root(&target.state_root, state_root) {
+                let replaces = std::iter::once(&pin)
+                    .chain(&targets)
+                    .filter(|older| {
+                        older.id != self.id && same_state_root(&older.state_root, state_root)
+                    })
+                    .map(|older| older.id.clone())
+                    .collect();
+                return Ok(Some(ResolvedRegistration { common, replaces }));
+            }
+            if self.has_registration_in(&target.state_root)? {
+                break;
+            }
         }
         Ok(None)
     }
+
+    fn has_registration_in(&self, state_root: &Path) -> Result<bool, (String, u8)> {
+        Ok(active_projects(state_root)?
+            .get(&self.id)
+            .is_some_and(|project| project.path == self.path))
+    }
+}
+
+struct ResolvedRegistration {
+    common: PathBuf,
+    replaces: Vec<String>,
+}
+
+pub(crate) fn resolve_registrations(
+    state_root: &Path,
+    projects: &BTreeMap<String, RegisteredProject>,
+) -> BTreeMap<String, Result<Option<PathBuf>, (String, u8)>> {
+    let mut replaced = BTreeSet::new();
+    let mut resolved: BTreeMap<_, _> = projects
+        .iter()
+        .map(|(id, project)| {
+            let registration = project.locate_registration(state_root, false).map(|reg| {
+                reg.map(|reg| {
+                    replaced.extend(reg.replaces);
+                    reg.common
+                })
+            });
+            (id.clone(), registration)
+        })
+        .collect();
+    for id in replaced {
+        if !matches!(resolved.get(&id), Some(Ok(Some(_)))) {
+            resolved.remove(&id);
+        }
+    }
+    resolved
 }
 
 pub(crate) fn pin_registered(
@@ -88,33 +168,68 @@ pub fn read_project_json(common: &Path) -> Result<Option<ProjectJson>, (String, 
     else {
         return Ok(None);
     };
-    let pj: ProjectJson = serde_json::from_slice(&bytes)
+    let bytes: &[u8] = if crate::seams::fault_fail_quiet("project.pin_corrupt") {
+        b"{corrupt".as_slice()
+    } else if crate::seams::fault_fail_quiet("project.pin_unsupported") {
+        br#"{"schema":99,"id":"0123456789ab","state_root":"/tmp"}"#
+    } else {
+        &bytes
+    };
+    let pj: ProjectJson = serde_json::from_slice(bytes)
         .map_err(|e| (format!("corrupt {}: {e}", file.display()), 2))?;
-    if pj.schema != 1 {
-        return Err((format!("unsupported project.json schema {}", pj.schema), 2));
-    }
-    if !valid_project_id(&pj.id) || !absolute_path(&pj.state_root) {
-        return Err((format!("invalid id or state_root in {}", file.display()), 2));
-    }
+    validate_pin(&pj, PROJECT_JSON)?;
     Ok(Some(pj))
 }
 
-fn write_project_json(common: &Path, id: &str, state_root: &Path) -> io::Result<()> {
+fn validate_pin(pin: &ProjectJson, filename: &str) -> Result<(), (String, u8)> {
+    if pin.schema != 1 {
+        return Err((format!("unsupported {filename} schema {}", pin.schema), 2));
+    }
+    if !valid_project_id(&pin.id) || !absolute_path(&pin.state_root) {
+        return Err((format!("invalid id or state_root in {filename}"), 2));
+    }
+    Ok(())
+}
+
+fn read_rebind_targets(common: &Path) -> Result<Vec<ProjectJson>, (String, u8)> {
+    let path = common.join("agent-flow").join(PROJECT_REBIND_JSON);
+    let Some(bytes) = read_optional_file(&path)
+        .map_err(|e| (format!("cannot read {}: {e}", path.display()), 2))?
+    else {
+        return Ok(Vec::new());
+    };
+    let targets: Vec<ProjectJson> = serde_json::from_slice(&bytes)
+        .map_err(|e| (format!("corrupt {}: {e}", path.display()), 2))?;
+    for target in &targets {
+        validate_pin(target, PROJECT_REBIND_JSON)?;
+    }
+    Ok(targets)
+}
+
+fn write_registration_file(
+    common: &Path,
+    filename: &str,
+    value: &impl Serialize,
+) -> io::Result<()> {
     let dir_fd = open_dir_fd(&common.join("agent-flow"), false)?;
-    let pj = ProjectJson {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    write_atomic(&dir_fd, filename, &bytes)
+}
+
+fn write_project_json(common: &Path, id: &str, state_root: &Path) -> io::Result<()> {
+    crate::seams::fault_quiet("project.pin_write").map_err(|(msg, _)| io::Error::other(msg))?;
+    let pin = ProjectJson {
         schema: 1,
         id: id.to_owned(),
         state_root: state_root.to_path_buf(),
     };
-    let mut bytes = serde_json::to_vec_pretty(&pj).map_err(io::Error::other)?;
-    bytes.push(b'\n');
-
-    write_atomic(&dir_fd, PROJECT_JSON, &bytes)
+    write_registration_file(common, PROJECT_JSON, &pin)
 }
 
-fn remove_project_json(common: &Path) -> io::Result<()> {
+fn remove_registration_file(common: &Path, filename: &str) -> io::Result<()> {
     let dir_fd = open_dir_fd(&common.join("agent-flow"), false)?;
-    match unlinkat(&dir_fd, PROJECT_JSON, AtFlags::empty()) {
+    match unlinkat(&dir_fd, filename, AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => fsync(&dir_fd).map_err(io::Error::from),
         Err(e) => Err(e.into()),
     }
@@ -241,6 +356,11 @@ pub fn read_global_control_validated(
         read_optional_file(&path).map_err(|e| (format!("global control ledger: {e}"), 1))?
     else {
         return Ok(None);
+    };
+    let bytes = if crate::seams::fault_fail_quiet("global_control.corrupt_on_read") {
+        b"{corrupt".to_vec()
+    } else {
+        bytes
     };
     validate_global_control_bytes(bytes).map(Some)
 }
@@ -668,45 +788,57 @@ pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
         return Err(moved_pin(pin, &leader));
     }
 
-    let mut roots = vec![canonical_or_original(&sr)];
-    if let Some(pin) = previous_pin {
-        roots.push(canonical_or_original(&pin.state_root));
-    }
-    roots.sort_unstable();
-    roots.dedup();
+    let mut targets = read_rebind_targets(&common)?;
+    let has_rebind = previous_pin.is_some() || !targets.is_empty();
+    let target = ProjectJson {
+        schema: 1,
+        id: id.clone(),
+        state_root: canonical_or_original(&sr),
+    };
+    targets.retain(|pin| pin.id != id || !same_state_root(&pin.state_root, &sr));
+    let roots = registration_roots(&sr, previous_pin.into_iter().chain(&targets));
     let _global_locks = roots
         .iter()
         .map(|root| acquire_global_lock(root))
         .collect::<Result<Vec<_>, _>>()?;
     let projects = active_projects(&sr)?;
-    let previous = if let Some(pin) = previous_pin {
-        active_projects(&pin.state_root)?.remove(&pin.id)
-    } else {
-        None
-    };
     let added = match projects.get(&id) {
         None => true,
         Some(project) if project.path == leader => false,
         Some(project) if !rebind => return Err(project_moved(project)),
         Some(_) => true,
     };
+    if has_rebind {
+        targets.push(target.clone());
+        write_registration_file(&common, PROJECT_REBIND_JSON, &targets)
+            .map_err(|e| (format!("write {PROJECT_REBIND_JSON}: {e}"), 1))?;
+    }
     let by = crate::principal::derive().kind();
     if added {
         append_global_record(&sr, "project.added", registry_payload(&id, &leader, by))?;
         crate::seams::fault("project.added")?;
     }
-    if let Some((pin, previous)) = previous_pin.zip(previous) {
-        append_global_record(
-            &pin.state_root,
-            "project.removed",
-            registry_payload(&previous.id, &previous.path, by),
-        )?;
+    for stale in &targets {
+        if same_registration(&target, stale)
+            || previous_pin.is_some_and(|pin| same_registration(pin, stale))
+        {
+            continue;
+        }
+        remove_rebind_registration(&common, stale, by)?;
+    }
+    if let Some(pin) = previous_pin
+        && remove_rebind_registration(&common, pin, by)?
+    {
         crate::seams::fault("project.rebind.removed")?;
     }
     for root in &roots {
         sync_global_directory(root)?;
     }
     write_project_json(&common, &id, &sr).map_err(|e| (format!("write project.json: {e}"), 1))?;
+    if has_rebind {
+        remove_registration_file(&common, PROJECT_REBIND_JSON)
+            .map_err(|e| (format!("remove {PROJECT_REBIND_JSON}: {e}"), 1))?;
+    }
     drop(_global_locks);
     drop(_repo_lock);
 
@@ -728,6 +860,39 @@ pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
     Ok((crate::line(&resp), 0))
 }
 
+fn registration_roots<'a>(
+    state_root: &Path,
+    pins: impl IntoIterator<Item = &'a ProjectJson>,
+) -> BTreeSet<PathBuf> {
+    pins.into_iter()
+        .map(|pin| canonical_or_original(&pin.state_root))
+        .chain(std::iter::once(canonical_or_original(state_root)))
+        .collect()
+}
+
+fn same_registration(left: &ProjectJson, right: &ProjectJson) -> bool {
+    left.id == right.id && same_state_root(&left.state_root, &right.state_root)
+}
+
+fn remove_rebind_registration(
+    common: &Path,
+    pin: &ProjectJson,
+    by: &str,
+) -> Result<bool, (String, u8)> {
+    let Some(project) = active_projects(&pin.state_root)?.remove(&pin.id) else {
+        return Ok(false);
+    };
+    if project.common_dir().is_ok_and(|other| other != common) {
+        return Ok(false);
+    }
+    append_global_record(
+        &pin.state_root,
+        "project.removed",
+        registry_payload(&project.id, &project.path, by),
+    )?;
+    Ok(true)
+}
+
 fn moved_pin(pin: &ProjectJson, leader: &Path) -> (String, u8) {
     (
         format!(
@@ -744,6 +909,7 @@ pub(crate) enum StartRegistration {
     #[default]
     Unpinned,
     Pinned,
+    PinWriteFailed,
     Registered,
 }
 
@@ -810,8 +976,10 @@ pub(crate) fn auto_register(
         if let Err(error) = sync_global_directory(&sr) {
             return global_warning(error);
         }
-        write_project_json(common, &id, &sr)
-            .map_err(|e| (format!("write project.json: {e}"), 1))?;
+        if let Err(error) = write_project_json(common, &id, &sr) {
+            eprintln!("af: warning: cannot write project.json for automatic registration: {error}");
+            return Ok(StartRegistration::PinWriteFailed);
+        }
     }
     Ok(StartRegistration::Registered)
 }
@@ -830,12 +998,12 @@ pub(crate) fn verify_start_registration(
             3,
         )
     };
-    let Some(pin) = read_project_json(common)? else {
-        return if registration == StartRegistration::Unpinned {
-            Ok(())
-        } else {
-            Err(removed())
-        };
+    let pin = match read_project_json(common) {
+        Ok(Some(pin)) => pin,
+        Ok(None) | Err(_) if registration == StartRegistration::PinWriteFailed => return Ok(()),
+        Ok(None) if registration == StartRegistration::Unpinned => return Ok(()),
+        Ok(None) => return Err(removed()),
+        Err(error) => return Err(error),
     };
     if project_id(common).map_err(|e| (format!("project id: {e}"), 1))? != pin.id {
         return Err(moved_pin(&pin, &repo_leader(common)?));
@@ -929,7 +1097,13 @@ pub fn project_remove(target: &str) -> Outcome {
         .ok_or_else(not_found)?;
     let common = observed.common_dir()?;
     let _repo_lock = acquire_repo_lock(&common, "project-remove")?;
-    let _global_lock = acquire_global_lock(&sr)?;
+    let pin = read_project_json(&common)?;
+    let targets = read_rebind_targets(&common)?;
+    let roots = registration_roots(&sr, pin.iter().chain(&targets));
+    let _global_locks = roots
+        .iter()
+        .map(|root| acquire_global_lock(root))
+        .collect::<Result<Vec<_>, _>>()?;
     let ledger = read_global_control_validated(&sr)?.ok_or_else(not_found)?;
     let active = ledger.projects.get(&observed.id);
     let proj = active
@@ -946,7 +1120,6 @@ pub fn project_remove(target: &str) -> Outcome {
     if proj.path != observed.path {
         return Err(project_moved(proj));
     }
-    let pin = read_project_json(&common)?;
     if check_repo_busy(&common)? {
         return Err((
             format!(
@@ -957,8 +1130,25 @@ pub fn project_remove(target: &str) -> Outcome {
         ));
     }
 
+    let by = crate::principal::derive().kind();
+    let owns_pin = pin
+        .as_ref()
+        .is_none_or(|pin| pin.id == proj.id && same_state_root(&pin.state_root, &sr));
+    let owns_rebind = !targets.is_empty() && proj.registered_common(&sr)?.is_some();
+    if owns_pin || owns_rebind {
+        for target in &targets {
+            if target.id != proj.id || !same_state_root(&target.state_root, &sr) {
+                remove_rebind_registration(&common, target, by)?;
+            }
+        }
+    }
+    if owns_rebind
+        && !owns_pin
+        && let Some(pin) = &pin
+    {
+        remove_rebind_registration(&common, pin, by)?;
+    }
     if active.is_some() {
-        let by = crate::principal::derive().kind();
         append_global_record(
             &sr,
             "project.removed",
@@ -966,12 +1156,14 @@ pub fn project_remove(target: &str) -> Outcome {
         )?;
         crate::seams::fault("project.removed")?;
     }
-    if pin
-        .as_ref()
-        .is_none_or(|pin| pin.id == proj.id && same_state_root(&pin.state_root, &sr))
-    {
+    if owns_pin || owns_rebind {
         sync_global_directory(&sr)?;
-        remove_project_json(&common).map_err(|e| (format!("remove project.json: {e}"), 1))?;
+        remove_registration_file(&common, PROJECT_JSON)
+            .map_err(|e| (format!("remove project.json: {e}"), 1))?;
+        if !targets.is_empty() {
+            remove_registration_file(&common, PROJECT_REBIND_JSON)
+                .map_err(|e| (format!("remove {PROJECT_REBIND_JSON}: {e}"), 1))?;
+        }
     }
 
     let resp = json!({
@@ -992,8 +1184,9 @@ pub fn project_list() -> Outcome {
 
     let machine_digest = crate::tools::machine_digest(&sr);
     let mut items = Vec::new();
-    for p in projects.values() {
-        let kit = match p.registered_common(&sr) {
+    for (id, registration) in resolve_registrations(&sr, &projects) {
+        let p = &projects[&id];
+        let kit = match registration {
             Ok(Some(common)) => match repo_leader(&common) {
                 Ok(leader) => kit_summary(&common, &leader, machine_digest.as_deref()),
                 Err((error, _)) => json!({"error": error}),
@@ -1013,6 +1206,13 @@ pub fn project_list() -> Outcome {
     Ok((crate::line(&resp), 0))
 }
 
+pub(crate) fn is_pin_recovery_verb(verb: &str, args: &[String]) -> bool {
+    matches!(
+        verb,
+        "abort" | "reconcile" | "pause" | "hold" | "status" | "doctor"
+    ) || (verb == "cancel" && crate::has_cli_flag(args, "--task"))
+}
+
 pub fn check_state_root_pin(
     common: &Path,
     verb: &str,
@@ -1021,16 +1221,15 @@ pub fn check_state_root_pin(
     if crate::seams::disabled("state_root_pin") {
         return Ok(None);
     }
-    let Some(pj) = read_project_json(common)? else {
-        return Ok(None);
-    };
-    let is_cancel_task = verb == "cancel" && crate::has_cli_flag(args, "--task");
     let is_scope_exec = verb == "scope" && args.get(1).is_some_and(|arg| arg == "exec");
-    let is_allowed = matches!(
-        verb,
-        "abort" | "reconcile" | "pause" | "hold" | "status" | "doctor" | "work"
-    ) || is_cancel_task
-        || is_scope_exec;
+    let recovery = is_pin_recovery_verb(verb, args);
+    let pj = match read_project_json(common) {
+        Ok(Some(pin)) => pin,
+        Ok(None) => return Ok(None),
+        Err(_) if recovery => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let is_allowed = recovery || verb == "work" || is_scope_exec;
 
     let env = af_install::state_root::Env::from_process();
     match af_install::state_root::state_root(&env) {
@@ -1054,7 +1253,7 @@ fn repo_leader_at(path: &Path) -> Result<PathBuf, (String, u8)> {
     repo_leader(&common_at(path)?)
 }
 
-pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
+pub fn resolve_project_target(target: &str, recovery: bool) -> Result<PathBuf, (String, u8)> {
     if target.is_empty() {
         return Err(("missing or empty project target".to_string(), 2));
     }
@@ -1072,9 +1271,15 @@ pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
     if valid_project_id(target)
         && let Ok(common) = common_at(&cwd)
         && project_id(&common).is_ok_and(|id| id == target)
-        && read_project_json(&common)?.is_some_and(|pin| pin.id == target)
     {
-        return repo_leader(&common);
+        let current = match read_project_json(&common) {
+            Ok(pin) => pin.is_some_and(|pin| pin.id == target),
+            Err(_) if recovery => true,
+            Err(error) => return Err(error),
+        };
+        if current {
+            return repo_leader(&common);
+        }
     }
     let env = af_install::state_root::Env::from_process();
     let (root, projects) = match af_install::state_root::state_root(&env)
@@ -1097,7 +1302,10 @@ pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
         )
     };
     let resolve = |proj: &RegisteredProject| {
-        repo_leader(&proj.registered_common(&root)?.ok_or_else(not_found)?)
+        let registration = proj
+            .locate_registration(&root, recovery)?
+            .ok_or_else(not_found)?;
+        repo_leader(&registration.common)
     };
     if let Some(proj) = projects.get(target) {
         return resolve(proj);
@@ -1123,6 +1331,102 @@ pub fn resolve_project_target(target: &str) -> Result<PathBuf, (String, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_project_resolves_to_latest_published_rebind_target() {
+        let base = std::env::temp_dir().join(format!("af-registry-rebind-{}", std::process::id()));
+        let old = base.join("old");
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let roots: Vec<_> = (0..3).map(|i| base.join(format!("state{i}"))).collect();
+        for root in &roots {
+            fs::create_dir_all(root).unwrap();
+        }
+        fs::create_dir_all(old.join(".git/objects")).unwrap();
+        fs::create_dir_all(old.join(".git/agent-flow")).unwrap();
+        fs::write(old.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let old_id = project_id(&old.join(".git")).unwrap();
+        write_project_json(&old.join(".git"), &old_id, &roots[0]).unwrap();
+        append_global_record(
+            &roots[0],
+            "project.added",
+            registry_payload(&old_id, &old, "ci"),
+        )
+        .unwrap();
+        fs::rename(&old, &leader).unwrap();
+
+        let id = project_id(&common).unwrap();
+        let targets: Vec<_> = roots
+            .iter()
+            .map(|root| ProjectJson {
+                schema: 1,
+                id: id.clone(),
+                state_root: root.clone(),
+            })
+            .collect();
+        write_registration_file(&common, PROJECT_REBIND_JSON, &targets).unwrap();
+        let payload = registry_payload(&id, &leader, "ci");
+        append_global_record(&roots[0], "project.added", payload.clone()).unwrap();
+        let projects = active_projects(&roots[0]).unwrap();
+        let resolved = resolve_registrations(&roots[0], &projects);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[&id], Ok(Some(fs::canonicalize(&common).unwrap())));
+
+        for root in &roots[1..] {
+            append_global_record(root, "project.added", payload.clone()).unwrap();
+        }
+        for root in &roots[..2] {
+            assert_eq!(
+                active_projects(root).unwrap()[&id].registered_common(root),
+                Ok(None)
+            );
+        }
+        assert_eq!(
+            active_projects(&roots[2]).unwrap()[&id].registered_common(&roots[2]),
+            Ok(Some(fs::canonicalize(&common).unwrap()))
+        );
+
+        remove_registration_file(&common, PROJECT_REBIND_JSON).unwrap();
+        assert_eq!(
+            active_projects(&roots[2]).unwrap()[&id].registered_common(&roots[2]),
+            Ok(None)
+        );
+        append_global_record(
+            &roots[0],
+            "project.removed",
+            registry_payload(&old_id, &old, "ci"),
+        )
+        .unwrap();
+        assert_eq!(
+            active_projects(&roots[2]).unwrap()[&id].registered_common(&roots[2]),
+            Ok(Some(fs::canonicalize(&common).unwrap()))
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn damaged_project_pin_does_not_gate_local_recovery_or_failed_auto_pin_write() {
+        let base = std::env::temp_dir().join(format!("af-registry-pin-{}", std::process::id()));
+        let runtime = base.join("agent-flow");
+        fs::create_dir_all(&runtime).unwrap();
+        let file = runtime.join(PROJECT_JSON);
+        for bytes in [
+            b"{corrupt".as_slice(),
+            br#"{"schema":99,"id":"0123456789ab","state_root":"/tmp"}"#,
+        ] {
+            fs::write(&file, bytes).unwrap();
+            for verb in ["abort", "reconcile", "pause", "hold", "status", "doctor"] {
+                assert_eq!(check_state_root_pin(&base, verb, &[]), Ok(None), "{verb}");
+            }
+            assert!(check_state_root_pin(&base, "start", &[]).is_err());
+        }
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(write_project_json(&base, "0123456789ab", &base).is_err());
+        assert!(verify_start_registration(&base, StartRegistration::PinWriteFailed).is_ok());
+        assert!(verify_start_registration(&base, StartRegistration::Unpinned).is_err());
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn run_directory_damage_reaches_remove_and_doctor() {

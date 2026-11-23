@@ -11,7 +11,7 @@
 //! `--timeout`; the run's end ends the watch (rc 0).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use af_core::ledger::Record;
 use serde_json::{Value, json};
 
 use crate::lifecycle::{self, Select};
-use crate::store::RunDir;
+use crate::store::{LedgerStamp, RunDir};
 use crate::{events, project, runsel};
 
 pub const MAX_EVENTS_DEFAULT: u64 = 1000;
@@ -94,13 +94,23 @@ fn comparable(line: &Value) -> Value {
     out
 }
 
-fn emit(line: &Value) -> Result<(), Fail> {
+fn emit(line: &Value) -> io::Result<()> {
     let mut bytes = af_core::ledger::canonical(line);
     bytes.push(b'\n');
-    let mut out = io::stdout().lock();
-    out.write_all(&bytes)
-        .and_then(|()| out.flush())
-        .map_err(|_| (String::new(), 1))
+    let stdout = io::stdout();
+    let mut remaining = bytes.as_slice();
+    while !remaining.is_empty() {
+        if af_sandbox::supervise::interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match rustix::io::write(&stdout, remaining) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => remaining = &remaining[written..],
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 pub fn run(sel: &Select, opts: &WatchOpts) -> Result<(String, u8), Fail> {
@@ -162,14 +172,14 @@ pub fn run(sel: &Select, opts: &WatchOpts) -> Result<(String, u8), Fail> {
                             1,
                         ));
                     }
-                    emit(&event)?;
+                    emit(&event).map_err(|_| (String::new(), 1))?;
                     emitted += 1;
                     after = seq;
                 }
             } else {
                 let line = projection(&run, &records);
                 if last.as_ref() != Some(&comparable(&line)) {
-                    emit(&line)?;
+                    emit(&line).map_err(|_| (String::new(), 1))?;
                     emitted += 1;
                     last = Some(comparable(&line));
                 }
@@ -242,8 +252,14 @@ impl WatchedGlobalTail {
     }
 }
 
+struct WatchedRun {
+    stamp: LedgerStamp,
+    tail: WatchedTail,
+    ended: bool,
+}
+
 struct GlobalWatchState {
-    seen_records: BTreeMap<(String, String), WatchedTail>,
+    seen_records: BTreeMap<(String, String), WatchedRun>,
     awaiting_pin: BTreeMap<String, PathBuf>,
     global_tail: Option<WatchedGlobalTail>,
 }
@@ -254,9 +270,9 @@ impl GlobalWatchState {
         let initial = crate::registry::read_global_control_validated(sr)?;
         let global_tail = initial.as_ref().and_then(WatchedGlobalTail::from_ledger);
         if let Some(ledger) = initial {
-            for (id, project) in ledger.projects {
-                if project.registered_common(sr)?.is_none() {
-                    awaiting_pin.insert(id, project.path);
+            for (id, registration) in crate::registry::resolve_registrations(sr, &ledger.projects) {
+                if registration?.is_none() {
+                    awaiting_pin.insert(id.clone(), ledger.projects[&id].path.clone());
                 }
             }
         }
@@ -288,33 +304,45 @@ impl GlobalWatchState {
                 .map_err(|why| (format!("status --watch: {why}"), 1))?;
         }
         let prev_seq = self.global_tail.as_ref().map_or(0, |tail| tail.last_seq);
-        for change in ledger.changes.iter().filter(|change| change.seq > prev_seq) {
+        let registrations = crate::registry::resolve_registrations(sr, &ledger.projects);
+        let changes = ledger.changes.iter().filter(|change| change.seq > prev_seq);
+        let last_removals: BTreeMap<_, _> = changes
+            .clone()
+            .filter(|change| change.event == "project.removed")
+            .map(|change| (&change.project.id, change.seq))
+            .collect();
+        for change in changes {
+            let id = &change.project.id;
             if change.event == "project.added" {
-                self.awaiting_pin
-                    .insert(change.project.id.clone(), change.project.path.clone());
+                if registrations
+                    .get(id)
+                    .is_some_and(|result| matches!(result, Ok(Some(_))))
+                    || last_removals.get(id).is_some_and(|seq| *seq > change.seq)
+                {
+                    self.awaiting_pin.remove(id);
+                    emit_counted(&registry_event(id, change.event, &change.project.path))?;
+                } else {
+                    self.awaiting_pin
+                        .insert(id.clone(), change.project.path.clone());
+                }
             } else {
-                self.awaiting_pin.remove(&change.project.id);
-                self.seen_records
-                    .retain(|(pid, _), _| pid != &change.project.id);
-                emit_counted(&json!({
-                    "project": change.project.id,
-                    "event": change.event,
-                    "path": change.project.path,
-                }))?;
+                if let Some(path) = self.awaiting_pin.remove(id) {
+                    emit_counted(&registry_event(id, "project.added", &path))?;
+                }
+                self.seen_records.retain(|(pid, _), _| pid != id);
+                emit_counted(&registry_event(id, change.event, &change.project.path))?;
             }
         }
         self.global_tail = WatchedGlobalTail::from_ledger(&ledger);
 
-        for (project_id, project) in ledger.projects {
-            let Some(common) = project.registered_common(sr)? else {
+        self.seen_records
+            .retain(|(id, _), _| !matches!(registrations.get(id), None | Some(Ok(None))));
+        for (project_id, registration) in registrations {
+            let Some(common) = registration? else {
                 continue;
             };
             if let Some(path) = self.awaiting_pin.remove(&project_id) {
-                emit_counted(&json!({
-                    "project": project_id,
-                    "event": "project.added",
-                    "path": path,
-                }))?;
+                emit_counted(&registry_event(&project_id, "project.added", &path))?;
             }
             let run_ids = runsel::directory_ids(&common)
                 .map_err(|e| (format!("status --watch project {project_id}: {e}"), 2))?;
@@ -349,25 +377,29 @@ impl GlobalWatchState {
                     }
                     Err(e) => return Err(damaged(e.to_string())),
                 };
-                let stamp = dir.ledger_stamp().map_err(|e| damaged(e.to_string()))?;
-                if stamp.is_none() {
+                let Some(stamp) = dir.ledger_stamp().map_err(|e| damaged(e.to_string()))? else {
                     if self.seen_records.contains_key(&key) {
                         return Err(damaged("ledger is missing".to_owned()));
                     }
                     continue;
+                };
+                let previous = self.seen_records.get(&key);
+                if previous.is_some_and(|watch| watch.stamp == stamp) {
+                    continue;
                 }
+                crate::seams::fault("watch.ledger_read")?;
                 let bytes = dir
                     .read_ledger_quiet()
                     .map_err(|e| damaged(e.to_string()))?;
+                if dir.ledger_stamp().map_err(|e| damaged(e.to_string()))? != Some(stamp) {
+                    continue;
+                }
                 let read = af_core::read(&bytes, &run_id);
                 if let Some(error) = read.error {
-                    if dir.ledger_stamp().map_err(|e| damaged(e.to_string()))? != stamp {
-                        continue;
-                    }
                     return Err(damaged(format!("ledger does not read ({error:?})")));
                 }
                 let records = read.ledger.records;
-                let previous = self.seen_records.get(&key);
+                let previous = previous.map(|watched| &watched.tail);
                 if let Some(previous) = previous {
                     previous
                         .check_extension(&records, bytes.len())
@@ -381,10 +413,14 @@ impl GlobalWatchState {
                 });
                 self.seen_records.insert(
                     key,
-                    WatchedTail {
-                        record_count: records.len(),
-                        hash: tail.hash.clone(),
-                        size: bytes.len(),
+                    WatchedRun {
+                        stamp,
+                        tail: WatchedTail {
+                            record_count: records.len(),
+                            hash: tail.hash.clone(),
+                            size: bytes.len(),
+                        },
+                        ended: runsel::ended(&records),
                     },
                 );
                 if tail.seq <= last_seq {
@@ -404,24 +440,69 @@ impl GlobalWatchState {
     }
 }
 
+fn registry_event(project_id: &str, event: &str, path: &Path) -> Value {
+    json!({"project": project_id, "event": event, "path": path})
+}
+
+fn watch_stdout_closed() -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let stdout = io::stdout();
+    let mut fds = [PollFd::new(&stdout, PollFlags::OUT)];
+    poll(&mut fds, Some(&Timespec::default())).is_ok_and(|ready| {
+        ready != 0 && fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP)
+    })
+}
+
 pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
+    use af_sandbox::supervise::interrupt_handlers;
+
+    interrupt_handlers(true);
+    let result = run_all_until_closed(opts);
+    interrupt_handlers(false);
+    result
+}
+
+fn run_all_until_closed(opts: &WatchOpts) -> Result<(String, u8), Fail> {
+    use af_sandbox::supervise::interrupted;
+
     let env = af_install::state_root::Env::from_process();
     let sr =
         af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
+    let max_events = || ("status --watch: max events reached".to_owned(), 1);
     let mut emitted = 0;
-    let mut emit_counted = |event: &Value| -> Result<(), Fail> {
-        emit(event)?;
-        emitted += 1;
-        if emitted >= opts.max_events {
-            return Err(("status --watch: max events reached".to_owned(), 1));
-        }
-        Ok(())
-    };
+    if interrupted() || watch_stdout_closed() {
+        return Ok((String::new(), 0));
+    }
     let mut state = GlobalWatchState::new(&sr)?;
 
-    loop {
-        state.poll_once(&sr, opts, &mut emit_counted)?;
+    while !interrupted() && !watch_stdout_closed() {
+        let mut output_closed = false;
+        let result = state.poll_once(&sr, opts, &mut |event| {
+            if interrupted() {
+                return Err((String::new(), 1));
+            }
+            if emitted >= opts.max_events {
+                return Err(max_events());
+            }
+            if let Err(error) = emit(event) {
+                output_closed = error.kind() == io::ErrorKind::BrokenPipe;
+                return Err((error.to_string(), 1));
+            }
+            emitted += 1;
+            Ok(())
+        });
+        if interrupted() || output_closed {
+            break;
+        }
+        result?;
+        if !state.seen_records.is_empty() && state.seen_records.values().all(|run| run.ended) {
+            break;
+        }
+        if emitted >= opts.max_events {
+            return Err(max_events());
+        }
 
         let now = Instant::now();
         if now >= deadline {
@@ -432,6 +513,7 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
         }
         thread::sleep(Duration::from_millis(100).min(deadline - now));
     }
+    Ok((String::new(), 0))
 }
 
 #[cfg(test)]
@@ -530,6 +612,82 @@ mod tests {
         let c = json!({"watch": "status", "seq": 2, "hash": "b", "ended": true});
         assert_eq!(comparable(&a), comparable(&b));
         assert_ne!(comparable(&b), comparable(&c));
+    }
+
+    #[test]
+    fn global_watch_delivers_add_and_remove_in_one_poll() {
+        let root = std::env::temp_dir().join(format!("af-watch-changes-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = GlobalWatchState::new(&root).unwrap();
+        let id = "0123456789ab";
+        let path = root.join("repo");
+        let other = std::fs::canonicalize(&root).unwrap().join("other");
+        let common = other.join(".git");
+        std::fs::create_dir_all(common.join("objects")).unwrap();
+        std::fs::create_dir_all(common.join("agent-flow")).unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let other_id = crate::registry::project_id(&common).unwrap();
+        std::fs::write(
+            common.join("agent-flow/project.json"),
+            json!({
+                "schema": 1, "id": other_id, "state_root": root,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut prev = af_core::ledger::GENESIS.to_owned();
+        let mut bytes = Vec::new();
+        for (index, (kind, payload)) in [
+            ("control.created", json!({"schema": 1, "scope": "global"})),
+            ("project.added", json!({"id": id, "path": path, "by": "ci"})),
+            (
+                "project.added",
+                json!({"id": other_id, "path": other, "by": "ci"}),
+            ),
+            (
+                "project.removed",
+                json!({"id": id, "path": path, "by": "ci"}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut record = json!({
+                "seq": index + 1,
+                "ts": "2026-11-23T00:00:00Z",
+                "type": kind,
+                "prev_hash": prev,
+                "payload": payload,
+            });
+            prev = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&record));
+            record["hash"] = json!(prev);
+            bytes.extend(af_core::ledger::canonical(&record));
+            bytes.push(b'\n');
+        }
+        std::fs::write(root.join("control.jsonl"), bytes).unwrap();
+        let opts = lifecycle::parse_status(&["--all", "--watch", "--events"])
+            .unwrap()
+            .watch
+            .unwrap();
+        let mut events = Vec::new();
+        state
+            .poll_once(&root, &opts, &mut |event| {
+                events.push(event.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                registry_event(id, "project.added", &path),
+                registry_event(&other_id, "project.added", &other),
+                registry_event(id, "project.removed", &path),
+            ]
+        );
+        state
+            .poll_once(&root, &opts, &mut |event| panic!("{event}"))
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

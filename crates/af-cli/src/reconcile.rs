@@ -4789,7 +4789,7 @@ fn reconcile_all_in_state_root(
 
     let projects = match crate::registry::active_projects(sr) {
         Ok(projects) => projects,
-        Err((error, _)) if current.is_some() => {
+        Err((error, _)) => {
             push_pending_item(
                 &mut all_pending,
                 "ledger_unreadable",
@@ -4797,16 +4797,15 @@ fn reconcile_all_in_state_root(
             );
             Default::default()
         }
-        Err(error) => return Err(error),
     };
     let mut seen = BTreeSet::new();
 
-    for proj in projects.values() {
-        match proj.registered_common(sr) {
+    for (project_id, registration) in crate::registry::resolve_registrations(sr, &projects) {
+        match registration {
             Ok(Some(common)) => {
                 let Some(leader) = af_install::target::leader_of(&common) else {
                     all_pending.push(json!({
-                        "project": proj.id,
+                        "project": project_id,
                         "what": "ledger_unreadable",
                         "why": "unsupported_repository_layout",
                     }));
@@ -4828,7 +4827,7 @@ fn reconcile_all_in_state_root(
             Ok(None) => {}
             Err((error, _)) => {
                 all_pending.push(json!({
-                    "project": proj.id,
+                    "project": project_id,
                     "what": "ledger_unreadable",
                     "why": format!("project:{error}"),
                 }));
@@ -5951,23 +5950,21 @@ mod k5_reconcile_unit_tests {
             internal_guard_spawner: None,
         };
         let dl = Instant::now() + Duration::from_secs(5);
-        assert!(reconcile_all_in_state_root(&sr, None, &opts, dl).is_err());
-
-        let (text, code) =
-            reconcile_all_in_state_root(&sr, Some((&leader, &common)), &opts, dl).unwrap();
-        assert_eq!(code, 4);
-        let body: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(body["converged"], false);
-        let pending = body["pending"].as_array().unwrap();
-        assert!(
-            pending.iter().any(|item| {
+        for current in [None, Some((leader.as_path(), common.as_path()))] {
+            let (text, code) = reconcile_all_in_state_root(&sr, current, &opts, dl).unwrap();
+            assert_eq!(code, 4);
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["run"], "all");
+            assert_eq!(body["desired"], "all");
+            assert_eq!(body["converged"], false);
+            let pending = body["pending"].as_array().unwrap();
+            assert!(pending.iter().any(|item| {
                 item["what"] == "ledger_unreadable"
                     && item["why"]
                         .as_str()
                         .is_some_and(|why| why.starts_with("global_control_ledger:"))
-            }),
-            "{pending:?}"
-        );
+            }));
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 }

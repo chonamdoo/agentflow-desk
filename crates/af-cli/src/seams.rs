@@ -56,6 +56,11 @@ pub const FAULT_POINTS: &[&str] = &[
     "project.added",
     "project.rebind.removed",
     "project.removed",
+    "project.pin_corrupt",
+    "project.pin_unsupported",
+    "project.pin_write",
+    "global_control.corrupt_on_read",
+    "watch.ledger_read",
 ];
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).
@@ -653,7 +658,7 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 44);
+        assert_eq!(points.len(), 49);
         assert_eq!(devices.len(), 32);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));

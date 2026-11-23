@@ -965,8 +965,9 @@ pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
     let self_info = control::self_info_json();
 
     let mut projects_json = Vec::new();
-    for proj in projects.values() {
-        match proj.registered_common(&sr) {
+    for (id, registration) in crate::registry::resolve_registrations(&sr, &projects) {
+        let proj = &projects[&id];
+        match registration {
             Ok(Some(common)) => {
                 let leader =
                     af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
@@ -1177,6 +1178,18 @@ pub fn build_board_for_repo(
             .cancelled_by_id
             .get(req_id)
             .and_then(|c| c.cause.strip_prefix("refused:").map(|s| s.to_owned()));
+        if req.origin.is_empty() && refusal.is_some() {
+            standalone_cards.push(json!({
+                "key": format!("request:{}", req.request_id),
+                "origin": null,
+                "title": req.title,
+                "provider": req.provider,
+                "request_id": req.request_id,
+                "run": null,
+                "card_state": state,
+                "host": req.host,
+            }));
+        }
         let req_state = if cancelled { "cancelled" } else { "queued" };
         requests_json.push(json!({
             "request_id": req.request_id,
@@ -1241,9 +1254,17 @@ pub fn build_board_for_repo(
     let repo_id = crate::registry::project_id(common)
         .map_err(|e| (format!("status --board: project id: {e}"), 1))?;
     let abs_repo = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
-    let pj = crate::registry::read_project_json(common)?;
-    let is_registered = crate::registry::pin_registered(leader, &repo_id, pj.as_ref())
-        .map_err(|(msg, code)| (format!("status --board: {msg}"), code))?;
+    let (pj, pin_error) = match crate::registry::read_project_json(common) {
+        Ok(pin) => (pin, None),
+        Err((error, _)) => (None, Some(error)),
+    };
+    let (registered, registration_error) = match pin_error {
+        Some(error) => (false, Some(error)),
+        None => match crate::registry::pin_registered(leader, &repo_id, pj.as_ref()) {
+            Ok(registered) => (registered, None),
+            Err((error, _)) => (false, Some(error)),
+        },
+    };
     let remembered_sr = pj
         .map(|p| p.state_root.display().to_string())
         .unwrap_or_else(|| {
@@ -1252,12 +1273,15 @@ pub fn build_board_for_repo(
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
         });
-    let proj_val = json!({
+    let mut proj_val = json!({
         "id": repo_id,
         "path": abs_repo.display().to_string(),
-        "registered": is_registered,
+        "registered": registered,
         "state_root": remembered_sr,
     });
+    if let Some(error) = registration_error {
+        proj_val["error"] = json!(error);
+    }
     let machine_digest = crate::tools::machine_digest(Path::new(&remembered_sr));
     let kit = crate::registry::kit_summary(common, leader, machine_digest.as_deref());
 
@@ -1480,8 +1504,62 @@ mod tests {
         assert_eq!(removed_board["project"]["registered"], false);
 
         fs::write(s1.join("control.jsonl"), "{corrupt").unwrap();
-        assert!(build_board_for_repo(&common, &leader, None, &json!({})).is_err());
+        let damaged_board = build_board_for_repo(&common, &leader, None, &json!({})).unwrap();
+        assert_eq!(damaged_board["project"]["registered"], false);
+        assert_eq!(damaged_board["project"]["state_root"], json!(s1));
+        assert!(
+            damaged_board["project"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("global control ledger")
+        );
 
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refused_request_without_an_origin_has_a_standalone_card() {
+        let base = std::env::temp_dir().join(format!("af-board-refused-{}", std::process::id()));
+        let common = base.join(".git");
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let lock = control::TimedLock::acquire(
+            &common.join("agent-flow/control.lock"),
+            "test",
+            Duration::from_secs(1),
+            control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        let request = "16f20d8a-7911-41eb-9d56-118ad713b61f";
+        let run = "01a1dcbe-1912-7b48-862d-19996bdc1a78";
+        control::append_under_lock(
+            &common,
+            &lock,
+            "start.requested",
+            json!({
+                "request_id": request, "origin": "", "run": run, "host": "terminal", "by": "ci",
+            }),
+        )
+        .unwrap();
+        control::append_under_lock(
+            &common,
+            &lock,
+            "start.cancelled",
+            json!({
+                "request_id": request, "cause": "refused:dirty_leader",
+            }),
+        )
+        .unwrap();
+        drop(lock);
+
+        let board = build_board_for_repo(&common, &base, None, &json!({})).unwrap();
+        assert_eq!(board["requests"][0]["refused"], "dirty_leader");
+        assert_eq!(
+            board["cards"],
+            json!([{
+                "key": format!("request:{request}"), "origin": null, "title": null, "provider": null,
+                "request_id": request, "run": null, "card_state": "CANCELLED", "host": "terminal",
+            }])
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 

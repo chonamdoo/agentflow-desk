@@ -1188,7 +1188,8 @@ fn main() -> ExitCode {
     let global_all = all_target && project_target.is_none();
 
     if let Some(target_str) = project_target {
-        let target = match registry::resolve_project_target(target_str) {
+        let recovery = registry::is_pin_recovery_verb(verb, &args);
+        let target = match registry::resolve_project_target(target_str, recovery) {
             Ok(p) => p,
             Err((msg, code)) => return write_all("", &format!("af: {msg}\n"), code),
         };
