@@ -968,7 +968,7 @@ def test_observe_runs_after_required(tmp_path: Path):
             nested_java = tmp_path / "nested-jdk" / "bin" / "java"
             nested_java.parent.mkdir(parents=True)
             nested_java.write_text(
-                f"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'java fixture'; exit 0; fi\n"
+                f"#!/bin/sh\nif [ \"$1\" = --version ] || [ \"$1\" = -version ]; then echo 'java fixture'; exit 0; fi\n"
                 f"printf '%s\\n' java >> {str(nested_log)!r}\nexit 0\n",
                 encoding="utf-8",
             )
