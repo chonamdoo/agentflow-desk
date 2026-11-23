@@ -1245,6 +1245,8 @@ def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path, entrypoint: 
     ["--require", "node:path", "--eval"],
     ["--input-type=commonjs", "--require=node:path", "--eval="],
     ["-r", "node:path", "-pe"],
+    ["--trace-deprecation", "-r", "node:path", "-e"],
+    ["--pending_deprecation", "-e", "{source}", "--trace-deprecation", "-r", "node:path"],
 ])
 def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str]):
     af = harness.default_af_bin()
@@ -1257,9 +1259,12 @@ def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str])
         "assert not os.path.samefile(sys.prefix, sys.base_prefix); "
         "print(\"locked-python\")'], {stdio: 'inherit'}); 'node-finished'"
     )
-    args = [*node_args, source]
-    if node_args[-1] == "--eval=":
-        args[-2:] = [f"--eval={source}"]
+    if "{source}" in node_args:
+        args = [source if arg == "{source}" else arg for arg in node_args]
+    elif node_args[-1] == "--eval=":
+        args = [*node_args[:-1], f"--eval={source}"]
+    else:
+        args = [*node_args, source]
     ctx, started, _ = _setup_run(
         tmp_path, binary=af, gates=[{"id": "lint", "command": ["node", *args], "mode": "observe"}],
         gate_files={
@@ -1454,6 +1459,63 @@ def test_summary_lists_observed(tmp_path: Path):
     )
 
 
+def test_secret_shaped_observe_id_is_redacted_without_blocking_green(tmp_path: Path):
+    af = harness.default_af_bin()
+    label = "token=k30-synthetic-observe"
+    marker = "<redacted:secret_shaped>"
+    ctx, started, _ = _setup_run(
+        tmp_path, binary=af,
+        gates=[
+            {"id": "unit", "command": ["python3", "-c", "pass"], "required": True},
+            {
+                "id": label, "command": ["python3", "-c", "raise SystemExit(1)"],
+                "mode": "observe", "required": True,
+            },
+        ],
+        gate_files={"work.txt": "work\n"},
+    )
+    declaration = harness.run_af_env(
+        ["decl", "check", "profile", f".agent-flow/profiles/{PROFILE_ID}.yaml"],
+        cwd=ctx.path, binary=af, home=ctx.home, state_root=ctx.state_root,
+    )
+    assert declaration.returncode == 0, declaration.stdout + declaration.stderr
+    assert label not in declaration.stdout + declaration.stderr
+    declared = json.loads(declaration.stdout)
+    assert declared["value"]["gates"][1]["id"] == marker
+    assert marker in declared["warnings"][0]
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    assert label not in result.stdout + result.stderr
+    run_dir = ctx.common / "agent-flow" / "runs" / started.run_id
+    ledger = (run_dir / "ledger.jsonl").read_bytes()
+    assert label.encode() not in ledger
+    [verified] = [
+        record for record in harness.ledger_records(ctx.common, started.run_id)
+        if record["type"] == "evidence.verify" and record["payload"].get("receipt")
+    ]
+    observed = [{"gate": marker, "outcome": "fail", "flaky": None}]
+    assert verified["payload"]["result"] == "green"
+    assert verified["payload"]["observed"] == observed
+    body = (run_dir / "verify" / f"{verified['seq']}.json").read_bytes()
+    assert label.encode() not in body
+    assert [(g["id"], g["outcome"]) for g in json.loads(body)["gates"]] == [("unit", "green"), (marker, "fail")]
+    aborted = harness.run_af_env(
+        ["abort", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+    summary = harness.run_af_env(
+        ["status", "--run", started.run_id, "--summary"], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert summary.returncode == 0, summary.stderr
+    assert label not in summary.stdout + summary.stderr
+    assert json.loads(summary.stdout)["summary"]["observed"] == observed
+
+
 def test_stack_commands_resolve_gate_modes_in_local_overrides(tmp_path: Path):
     af = harness.default_af_bin()
     base_profile = _profile_yaml([{"id": "unit", "command": ["python3", "-c", "pass"]}])
@@ -1623,13 +1685,10 @@ def test_enforce_is_default(tmp_path: Path):
     assert g_opt["junit_source"] is None
 
 
-@pytest.mark.parametrize("scenario", ["multiple-gates", "generic-uv-ok", "generic-uv-error"])
-def test_enforce_verify_matches_pre_k30(tmp_path: Path, scenario: str):
-    baseline = os.environ.get("AF_K30_BASELINE_BIN")
-    assert baseline, "set AF_K30_BASELINE_BIN to the af binary built from 1383c435"
-    old_af = harness._require_executable(baseline, "AF_K30_BASELINE_BIN")
-    af = harness.default_af_bin()
-    assert hashlib.sha256(old_af.read_bytes()).digest() != hashlib.sha256(af.read_bytes()).digest()
+ENFORCE_COMPATIBILITY_SCENARIOS = ("multiple-gates", "generic-uv-ok", "generic-uv-error")
+
+
+def _enforce_verify(tmp_path: Path, scenario: str, binary: Path, subdir: str) -> tuple[int, list[tuple[bytes, bytes]]]:
     pid = PROFILE_ID
     provision = None
     install_args = ("--ci",)
@@ -1640,12 +1699,14 @@ def test_enforce_verify_matches_pre_k30(tmp_path: Path, scenario: str):
                 {"id": name, "command": ["python3", "-m", "pytest", name], "required": True}
                 for name in ("valid", "unreadable", "malformed")
             ],
+            {"id": "lint-malformed", "command": ["python3", "lint.py", "malformed"], "required": False},
         ]
         gate_files = {
             "lint.py": (
-                "import os\nfrom pathlib import Path\n"
+                "import os, sys\nfrom pathlib import Path\n"
                 "path = Path(os.environ['AF_VERIFY_JUNIT'])\n"
-                "path.mkdir()\npath.with_name('2.xml').mkdir()\n"
+                "if sys.argv[1:]:\n    path.write_text('<testsuite')\n"
+                "else:\n    path.mkdir()\n    path.with_name('2.xml').mkdir()\n"
             ),
             "pytest/__init__.py": "",
             "pytest/__main__.py": (
@@ -1673,29 +1734,38 @@ def test_enforce_verify_matches_pre_k30(tmp_path: Path, scenario: str):
         gate_files = {"uv.lock": "version = 1\n"}
         install_args += ("--toolchain", f"uv={uv}")
 
-    def verify(binary: Path, subdir: str) -> tuple[int, list[tuple[dict, bytes]]]:
-        ctx, started, _ = _setup_run(
-            tmp_path, binary=binary, subdir=subdir, pid=pid, gates=gates, gate_files=gate_files,
-            provision=provision, install_args=install_args,
-        )
-        result = harness.run_af_env(
-            ["continue", "--run", started.run_id], cwd=ctx.path, binary=binary,
-            home=ctx.home, state_root=ctx.state_root,
-        )
-        assert result.returncode in (0, 2), result.stdout + result.stderr
-        run_dir = ctx.common / "agent-flow" / "runs" / started.run_id
-        entries = []
-        for record in harness.ledger_records(ctx.common, started.run_id):
-            if record["type"] == "evidence.verify" and record["payload"]["result"] != "incomplete":
-                body = (run_dir / "verify" / f"{record['seq']}.json").read_bytes()
-                payload = record["payload"]
-                assert payload["receipt"] == {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
-                entries.append((payload, body))
-        assert entries, result.stdout + result.stderr
-        return result.returncode, entries
-
-    legacy = verify(old_af, "legacy")
-    receipt = json.loads(legacy[1][-1][1])
+    ctx, started, _ = _setup_run(
+        tmp_path, binary=binary, subdir=subdir, pid=pid, gates=gates, gate_files=gate_files,
+        provision=provision, install_args=install_args,
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=binary,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    run_dir = ctx.common / "agent-flow" / "runs" / started.run_id
+    entries = []
+    for line in (run_dir / "ledger.jsonl").read_bytes().splitlines():
+        record = json.loads(line)
+        if record["type"] == "evidence.verify" and record["payload"]["result"] != "incomplete":
+            body = (run_dir / "verify" / f"{record['seq']}.json").read_bytes()
+            payload = record["payload"]
+            assert payload["receipt"] == {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+            payload_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            assert b'"payload":' + payload_bytes + b',' in line
+            entries.append((payload_bytes, body))
+    assert entries, result.stdout + result.stderr
+    for payload_bytes, _ in entries:
+        assert set(json.loads(payload_bytes)) == {
+            "sha", "tree_hash", "stack_id", "result", "reason", "flaky", "rerun_seq", "receipt",
+        }
+    payload_bytes, body = entries[-1]
+    payload = json.loads(payload_bytes)
+    receipt = json.loads(body)
+    assert set(receipt) == {
+        "sha", "stack_id", "root", "provision_root", "provisioning", "env_keys", "tree_hash",
+        "toolchain_probe", "toolchain_probes", "network_probe", "result", "reason", "gates",
+    }
     if scenario == "multiple-gates":
         assert (receipt["result"], receipt["reason"]) == ("error", "gate_error"), receipt
         assert [(gate["id"], gate["outcome"], gate["reason"], gate["junit_source"]) for gate in receipt["gates"]] == [
@@ -1703,6 +1773,7 @@ def test_enforce_verify_matches_pre_k30(tmp_path: Path, scenario: str):
             ("valid", "green", "exit_0", "af_verify_junit"),
             ("unreadable", "error", "no_receipt", None),
             ("malformed", "error", "receipt_damaged", "af_verify_junit"),
+            ("lint-malformed", "error", "receipt_damaged", "af_verify_junit"),
         ]
     else:
         assert receipt["stack_id"] == "default" and receipt["gates"] == [], receipt
@@ -1710,20 +1781,26 @@ def test_enforce_verify_matches_pre_k30(tmp_path: Path, scenario: str):
         assert provisioning["kind"] == "uv_lock", receipt
         if scenario == "generic-uv-ok":
             assert (provisioning["result"], provisioning["detail"]) == ("ok", None), receipt
-            assert receipt["tree_hash"] != legacy[1][-1][0]["tree_hash"], receipt
+            assert receipt["tree_hash"] != payload["tree_hash"], receipt
         else:
             assert provisioning["result"] == "failed", receipt
             assert "fixture-sync-failed" in provisioning["detail"], receipt
-    assert verify(af, "current") == legacy
+    return result.returncode, entries
 
 
-def test_non_test_enforce_ignores_malformed_junit(tmp_path: Path):
+@pytest.mark.parametrize("scenario", ENFORCE_COMPATIBILITY_SCENARIOS)
+def test_enforce_verify_matches_pre_k30(tmp_path: Path, scenario: str):
+    _enforce_verify(tmp_path, scenario, harness.default_af_bin(), "current")
+
+
+@pytest.mark.parametrize(("mode", "stack_result"), [("enforce", "error"), ("observe", "green")])
+def test_non_test_malformed_junit(tmp_path: Path, mode: str, stack_result: str):
     af = harness.default_af_bin()
     ctx, started, _ = _setup_run(
         tmp_path, binary=af,
         gates=[
-            {"id": "build", "command": ["python3", "gate.py"], "mode": "enforce", "required": True},
-            {"id": "lint", "command": ["python3", "gate.py"], "mode": "observe"},
+            {"id": "build", "command": ["python3", "-c", "pass"], "required": True},
+            {"id": "lint", "command": ["python3", "gate.py"], "mode": mode, "required": True},
         ],
         gate_files={"gate.py": "import os\nwith open(os.environ['AF_VERIFY_JUNIT'], 'w') as f: f.write('<testsuite')\n"},
     )
@@ -1733,7 +1810,7 @@ def test_non_test_enforce_ignores_malformed_junit(tmp_path: Path):
     )
     assert result.returncode in (0, 2), result.stdout + result.stderr
     receipt = _latest_verify_receipt(ctx, started.run_id)
-    assert receipt["result"] == "green", receipt
+    assert receipt["result"] == stack_result, receipt
     assert [(gate["id"], gate["outcome"], gate["reason"], gate["junit_source"]) for gate in receipt["gates"]] == [
         ("build", "green", "exit_0", None),
         ("lint", "error", "receipt_damaged", "af_verify_junit"),

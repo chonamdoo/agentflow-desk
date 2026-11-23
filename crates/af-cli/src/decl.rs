@@ -377,7 +377,7 @@ fn check(kind: &str, path: &str) -> Outcome {
     let src = cx.add(path);
     let file_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut out = json!({"kind": kind, "path": path, "digest": af_decl::sha256_hex(&bytes)});
-    let value = match kind {
+    let mut value = match kind {
         "conformance" => {
             af_decl::conformance::parse(&bytes, path)
                 .map_err(refused)?
@@ -420,6 +420,15 @@ fn check(kind: &str, path: &str) -> Outcome {
     };
     if matches!(kind, "profile" | "profile-local") {
         require_afdesk4_if_mode(&value)?;
+        redact_observe_ids(&mut value);
+        for variant in value
+            .get_mut("gate_variants")
+            .and_then(J::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            redact_observe_ids(variant);
+        }
     }
     if matches!(kind, "skills-staging" | "stacks-staging") {
         out["value"] = json!({"schema": 1, "entries": value});
@@ -434,6 +443,24 @@ fn check(kind: &str, path: &str) -> Outcome {
         out["warnings"] = json!(warnings);
     }
     Ok((line(&out), 0))
+}
+
+fn redact_observe_ids(profile: &mut J) {
+    for gate in profile
+        .get_mut("gates")
+        .and_then(J::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if gate["mode"] == "observe"
+            && let Some(id) = gate["id"].as_str()
+        {
+            let display = profile::gate_display_id(id, true);
+            if display != id {
+                gate["id"] = J::from(display);
+            }
+        }
+    }
 }
 
 /// The checkout that holds the working directory: the nearest ancestor with

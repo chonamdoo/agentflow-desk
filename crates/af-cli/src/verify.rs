@@ -47,6 +47,7 @@ use std::time::Duration;
 
 use af_core::ledger::{Record, sha256_hex};
 use af_core::record::{ObservedGateResult, Payload, StackPin, VerifyNetwork, VerifyResult};
+use af_decl::profile::gate_display_id;
 use af_evidence::gate::{self, GateMode, Observed, Outcome, Receipt};
 use af_evidence::{changed, env as venv, junit, relativize, spec};
 use af_install::kitjson::KitRecord;
@@ -560,6 +561,12 @@ struct Gate {
     mode: GateMode,
 }
 
+impl Gate {
+    fn display_id(&self) -> &str {
+        gate_display_id(&self.id, self.mode == GateMode::Observe)
+    }
+}
+
 struct StackProfile {
     pin: StackPin,
     gates: Vec<Gate>,
@@ -765,7 +772,7 @@ pub fn gate_lines(dir: &RunDir, records: &[Record]) -> Vec<String> {
             out.push(format!(
                 "{}: {} `{}`{}",
                 pin.id,
-                gate.id,
+                gate.display_id(),
                 gate.argv.join(" "),
                 if gate.required { "" } else { " (optional)" }
             ));
@@ -2181,7 +2188,7 @@ fn gradle_prefetch(
             .chain(g.argv.iter().skip(1).map(OsString::from))
             .collect();
         match sb.run(&argv, &root, env.clone(), read_dirs.to_vec(), g.timeout_s) {
-            Exec::Ran(o) => gates.push(json!({"id": g.id, "exit_code": o.exit_code,
+            Exec::Ran(o) => gates.push(json!({"id": g.display_id(), "exit_code": o.exit_code,
                                               "timed_out": o.timed_out})),
             Exec::Unavailable(reason) => {
                 if !sb.leaf_cleanup_failed.get() {
@@ -2546,7 +2553,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         g.required
     };
     let mut receipt = json!({
-        "id": g.id, "argv": g.argv, "required": effective_required, "phase": g.phase,
+        "id": g.display_id(), "argv": g.argv, "required": effective_required, "phase": g.phase,
         "execution": g.execution, "cwd": rel_of(&cx.stack.pin.root), "junit_source": null,
         "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
         "stdout": "", "stderr": "",
@@ -2669,14 +2676,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         JunitFile::Missing => (None, false),
         JunitFile::Rejected => (None, g.mode == GateMode::Observe),
         JunitFile::Oversized => (Some(None), false),
-        JunitFile::Bytes(b) => {
-            let parsed = junit::parse(&String::from_utf8_lossy(&b));
-            let reject_malformed = test_gate || gradle_test || g.mode == GateMode::Observe;
-            (
-                (parsed.is_some() || reject_malformed).then_some(parsed),
-                false,
-            )
-        }
+        JunitFile::Bytes(b) => (Some(junit::parse(&String::from_utf8_lossy(&b))), false),
     };
     let gradle = gradle_test.then(|| {
         let build = cx
@@ -3114,7 +3114,7 @@ fn run_stack(
         .iter()
         .filter(|(_, g)| g.mode == GateMode::Observe)
         .map(|(i, g)| ObservedGateResult {
-            gate: stack.gates[*i].id.clone(),
+            gate: stack.gates[*i].display_id().to_owned(),
             outcome: g.outcome,
             flaky: None,
         })
@@ -3377,7 +3377,7 @@ fn observe_error_gate(
     detail: Option<&str>,
 ) -> GateRun {
     let mut receipt = json!({
-        "id": g.id, "argv": g.argv, "required": false, "phase": g.phase,
+        "id": g.display_id(), "argv": g.argv, "required": false, "phase": g.phase,
         "execution": g.execution, "cwd": rel_of(&stack.pin.root), "junit_source": null,
         "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
         "stdout": "", "stderr": "",
@@ -5909,17 +5909,36 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
         let (flag, value) = arg
             .split_once('=')
             .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let normalized;
+        let flag = if flag.contains('_') {
+            normalized = flag.replace('_', "-");
+            normalized.as_str()
+        } else {
+            flag
+        };
         match (flag, value) {
             ("-v" | "--version", None) if can_inspect_inline => return NodeInvocation::Version,
             (
                 "--no-warnings"
                 | "--enable-source-maps"
+                | "--trace-deprecation"
+                | "--trace-sync-io"
                 | "--trace-uncaught"
                 | "--trace-warnings"
-                | "--no-deprecation",
+                | "--no-deprecation"
+                | "--pending-deprecation"
+                | "--throw-deprecation",
                 None,
             ) => {}
-            ("--input-type" | "--input_type", _) => {
+            ("--disable-warning" | "--redirect-warnings", _) => {
+                if value
+                    .or_else(|| args.next_if(|v| !v.starts_with('-')))
+                    .is_none_or(str::is_empty)
+                {
+                    return NodeInvocation::Other;
+                }
+            }
+            ("--input-type", _) => {
                 if !matches!(value.or_else(|| args.next()), Some("module" | "commonjs")) {
                     can_inspect_inline = false;
                 }
@@ -7057,6 +7076,17 @@ mod k30_r4_tests {
             ],
             vec!["node", "-e", "require('node:test')"],
             vec!["node", "-e", "process.exit(0)", "--", "--user-flag"],
+            vec![
+                "node",
+                "--disable-warning",
+                "DeprecationWarning",
+                "-e",
+                "require('node:path')",
+                "--trace_deprecation",
+                "--",
+                "-r",
+                "node:child_process",
+            ],
             vec!["node", "-v"],
         ] {
             assert_eq!(check(&argv), LockNeeds::default(), "{argv:?}");
@@ -7073,6 +7103,15 @@ mod k30_r4_tests {
                 "node:path",
                 "-e",
                 "require('node:child_process').execFileSync('ruff')",
+            ],
+            vec![
+                "node",
+                "--trace-deprecation",
+                "-r",
+                "node:path",
+                "-e",
+                "require('node:child_process').execFileSync('ruff')",
+                "--redirect-warnings=warnings.log",
             ],
             vec![
                 "node",

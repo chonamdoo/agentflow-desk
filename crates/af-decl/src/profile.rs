@@ -13,6 +13,7 @@
 //! key by key, lists and scalars are replaced, and the canonical digest of
 //! the merged profile is `local_override_digest`.
 
+use af_core::secret::{SECRET_MARKER, secret_shaped};
 use serde_json::Value as J;
 
 use crate::canonical_digest;
@@ -39,6 +40,14 @@ pub const GATE_KEYS: &[&str] = &[
 
 pub const GATE_MODES: &[&str] = &["enforce", "observe"];
 pub const DEFAULT_GATE_MODE: &str = "enforce";
+
+pub fn gate_display_id(id: &str, observe: bool) -> &str {
+    if observe && secret_shaped(id).is_some() {
+        SECRET_MARKER
+    } else {
+        id
+    }
+}
 
 pub fn uses_gate_mode(profile: &J) -> bool {
     let has_mode = |gates: Option<&J>| {
@@ -231,8 +240,9 @@ fn gradle(cx: &Cx, node: &Node, path: &str) -> R<()> {
 /// Check one gate mapping and return its normalized form.
 fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
     mapping(cx, node, path)?;
+    let observe = node.get("mode").and_then(Node::as_str) == Some("observe");
     let label = match node.get("id").and_then(Node::as_str) {
-        Some(gid) => format!("{path} ({pid}:{gid})"),
+        Some(id) => format!("{path} ({pid}:{})", gate_display_id(id, observe)),
         None => path.to_owned(),
     };
     let o = obj(cx, node, &label, GATE_KEYS)?;
@@ -253,6 +263,7 @@ fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
     };
     let mode = mode_val.unwrap_or(DEFAULT_GATE_MODE);
     if mode == "observe" && required_specified {
+        let id = gate_display_id(id, true);
         cx.warn(format!(
             "gate '{id}' has mode: observe but required is also set (required is ignored in observe mode)"
         ));
@@ -313,6 +324,7 @@ fn gates(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<J> {
         let (id, normalized) = gate(cx, item, &index(path, i), pid)?;
         if seen.contains(&id) {
             let at = item.get("id").unwrap_or(item);
+            let id = gate_display_id(&id, normalized["mode"] == "observe");
             return Err(cx.err(
                 at,
                 &index(path, i),

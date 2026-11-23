@@ -73,8 +73,9 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
                 {
                     for g in gates {
                         if g.get("mode").and_then(Value::as_str) == Some("observe") {
+                            let id = g.get("id").and_then(Value::as_str).unwrap_or("");
                             stack_observed.push(json!({
-                                "gate": g.get("id").and_then(Value::as_str).unwrap_or(""),
+                                "gate": af_decl::profile::gate_display_id(id, true),
                                 "outcome": g.get("outcome").and_then(Value::as_str).unwrap_or(""),
                                 "flaky": g.get("flaky").cloned().unwrap_or(Value::Null),
                             }));
@@ -244,7 +245,8 @@ mod tests {
         let r2 = serde_json::to_vec(&json!({
             "gates": [
                 {"id": "unit", "mode": "enforce", "outcome": "green", "flaky": false},
-                {"id": "e2e", "mode": "observe", "outcome": "fail", "flaky": null}
+                {"id": "e2e", "mode": "observe", "outcome": "fail", "flaky": null},
+                {"id": "token=k30-synthetic-summary", "mode": "observe", "outcome": "green", "flaky": null}
             ]
         }))
         .unwrap();
@@ -324,11 +326,10 @@ mod tests {
         let observed = summary["summary"]["observed"].as_array().unwrap();
         assert_eq!(
             observed,
-            &vec![json!({
-                "gate": "e2e",
-                "outcome": "fail",
-                "flaky": null,
-            })]
+            &[
+                json!({"gate": "e2e", "outcome": "fail", "flaky": null}),
+                json!({"gate": "<redacted:secret_shaped>", "outcome": "green", "flaky": null}),
+            ]
         );
         let _ = std::fs::remove_dir_all(&base);
     }
