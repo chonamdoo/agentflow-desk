@@ -57,7 +57,7 @@ export const ProjectRemoveSchema = z
   })
   .strict();
 
-export const StartSchema = z
+const StartBaseObject = z
   .object({
     project: SafeIdSchema,
     card: CardIdSchema.optional(),
@@ -78,33 +78,48 @@ export const StartSchema = z
     budget: z.number().positive().finite().optional(),
     managed: z.boolean().optional(),
   })
-  .strict()
-  .superRefine((val, ctx) => {
-    if (val.composition === undefined && val.flow === undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "composition or flow with reason is required",
-      });
-    }
-    if (val.composition !== undefined && val.flow !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "composition and flow are mutually exclusive",
-      });
-    }
-    if (val.route !== undefined && val.composition === undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "route requires composition",
-      });
-    }
-    if ((val.flow !== undefined) !== (val.reason !== undefined)) {
-      ctx.addIssue({
-        code: "custom",
-        message: "flow and reason must be provided together",
-      });
-    }
-  });
+  .strict();
+
+function refineFlowReason(
+  val: z.infer<typeof StartBaseObject>,
+  ctx: z.RefinementCtx,
+  requireCompositionOrFlow: boolean,
+): void {
+  if (requireCompositionOrFlow && val.composition === undefined && val.flow === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      message: "composition or flow with reason is required",
+    });
+  }
+  if (val.composition !== undefined && val.flow !== undefined) {
+    ctx.addIssue({
+      code: "custom",
+      message: "composition and flow are mutually exclusive",
+    });
+  }
+  if (val.route !== undefined && val.composition === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      message: "route requires composition",
+    });
+  }
+  if ((val.flow !== undefined) !== (val.reason !== undefined)) {
+    ctx.addIssue({
+      code: "custom",
+      message: "flow and reason must be provided together",
+    });
+  }
+}
+
+export const StartSchema = StartBaseObject.superRefine((val, ctx) =>
+  refineFlowReason(val, ctx, true),
+);
+
+export const PmStartSchema = StartBaseObject.superRefine((val, ctx) =>
+  refineFlowReason(val, ctx, false),
+);
+
+export type PmStartInput = z.infer<typeof PmStartSchema>;
 
 export const ActSchema = z
   .object({

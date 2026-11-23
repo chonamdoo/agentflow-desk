@@ -2,6 +2,7 @@ import { rmSync } from "node:fs";
 import { CODEDEN_VERSION, type ServerLock } from "@codeden/contracts";
 import { ImageEngineRegistry } from "@codeden/providers";
 import { upgradeWebSocket } from "@hono/node-server";
+import { projectionSnapshot } from "./af/projection-snapshot";
 import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
@@ -125,6 +126,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       ),
     onProjectionUpdated: () => {
       void services.afRuntime?.conflictTracker.refresh();
+      if (projectionDb?.isInitialized()) {
+        const snap = projectionSnapshot(projectionDb, log);
+        if (snap) services.orchestration.onProjectionSnapshot(snap);
+      }
       hub.broadcastResync("projection_updated");
     },
     onInboxReady: () => {

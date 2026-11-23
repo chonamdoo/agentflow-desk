@@ -318,7 +318,7 @@ describe("M2 C17 presets, provider choice, and isolation", () => {
       });
       execFileSync(
         afPath,
-        ["scope", "exec", "--run", scope.run, "--", fakeClaude, ...(scope.execArgs ?? [])],
+        ["scope", "exec", "--run", scope.run ?? "", "--", fakeClaude, ...(scope.execArgs ?? [])],
         {
           env: { ...process.env, LOG_PATH: fakeArgvLog, CALLER_ROLE: `af-work-${label}` },
         },

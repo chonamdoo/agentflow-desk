@@ -136,7 +136,9 @@ export class SessionHost {
       );
     }
     if (cmd.options.afScope) {
-      this.registerAfSession(cmd.sessionId, cmd.options.cwd);
+      const isRoleScope =
+        cmd.options.afScope.role === "pm" || cmd.options.afScope.role === "orchestrator";
+      this.registerAfSession(cmd.sessionId, isRoleScope ? undefined : cmd.options.cwd);
       if (cmd.options.afScope.statusFile && existsSync(cmd.options.afScope.statusFile)) {
         try {
           unlinkSync(cmd.options.afScope.statusFile);

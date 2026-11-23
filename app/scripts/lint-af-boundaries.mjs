@@ -515,11 +515,36 @@ function lineNumberAt(text, index) {
   return line;
 }
 
+function scanRoleWakeViolations(relPosix, stripped, violations) {
+  if (relPosix === "apps/server/src/af/wake.ts") return;
+  const sendRoleRe = /\.(sendRoleInput|steerRoleInput)\s*(?:\?\.\s*)?\(/g;
+  for (const match of stripped.matchAll(sendRoleRe)) {
+    violations.push({
+      rule: "no-role-input-outside-wake",
+      file: relPosix,
+      line: lineNumberAt(stripped, match.index ?? 0),
+      call: match[1] ?? "sendRoleInput",
+    });
+  }
+  if (relPosix.startsWith("apps/server/src/services/orchestration/")) {
+    const directSendRe = /\.sessions\s*(?:\?\.\s*)?\.\s*(send|steer)\s*\(/g;
+    for (const match of stripped.matchAll(directSendRe)) {
+      violations.push({
+        rule: "no-role-input-outside-wake",
+        file: relPosix,
+        line: lineNumberAt(stripped, match.index ?? 0),
+        call: `sessions.${match[1] ?? "send"}`,
+      });
+    }
+  }
+}
+
 export function scanAfBoundaries(rootDir) {
   const violations = [];
   for (const { fullPath, relPosix } of collectSourceFiles(rootDir)) {
     const raw = readFileSync(fullPath, "utf8");
     const stripped = stripCommentsPreservingStrings(raw);
+    scanRoleWakeViolations(relPosix, stripped, violations);
     const bindings = collectTrackedBindings(stripped);
     const seenOffsets = new Set();
 
@@ -611,9 +636,11 @@ if (isCliEntrypoint()) {
   const violations = scanAfBoundaries(targetRoot);
   if (violations.length > 0) {
     for (const v of violations) {
-      console.error(
-        `[no-af-outside-invoker] ${v.file}:${v.line} forbidden af/afx invocation via ${v.call}()`,
-      );
+      const kind =
+        v.rule === "no-role-input-outside-wake"
+          ? "role input outside wake.ts"
+          : "af/afx invocation";
+      console.error(`[${v.rule}] ${v.file}:${v.line} forbidden ${kind} via ${v.call}()`);
     }
     process.exit(1);
   }

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { formatWorkerReport } from "../../../af/wake";
 import { defineTool } from "../../define";
 import { agentSessionOf, compactSession } from "../shared/helpers";
 import { lastAssistantMessage, questionItem } from "../shared/session-items";
@@ -44,10 +45,13 @@ export const getSession = defineTool({
             : {}),
         };
       });
+    const clippedLast =
+      last && last.length > MESSAGE_LIMIT ? `…${last.slice(-MESSAGE_LIMIT)}` : (last ?? null);
+    const isAfWorker = Boolean(session.af_run || session.afScope);
     return {
       session: compactSession(session),
       lastMessage:
-        last && last.length > MESSAGE_LIMIT ? `…${last.slice(-MESSAGE_LIMIT)}` : (last ?? null),
+        clippedLast !== null && isAfWorker ? formatWorkerReport(clippedLast) : clippedLast,
       waitingOn,
     };
   },

@@ -1,5 +1,10 @@
 import { isAbsolute } from "node:path";
-import type { AfBoardAllSnapshot, AfBoardProjectEntry, AfBoardPrRow } from "./projection-types";
+import type {
+  AfBoardAllSnapshot,
+  AfBoardProjectBoard,
+  AfBoardProjectEntry,
+  AfBoardPrRow,
+} from "./projection-types";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -171,7 +176,7 @@ export function validateProjectEntry(entry: unknown, index: number): AfBoardProj
   return entry as unknown as AfBoardProjectEntry;
 }
 
-export function parseBoardSnapshot(raw: string): AfBoardAllSnapshot {
+function parseBoardObject(raw: string): Record<string, unknown> {
   const parsed: unknown = JSON.parse(raw.trim());
   if (!isRecord(parsed)) {
     throw new Error("Board snapshot must be a JSON object");
@@ -179,8 +184,45 @@ export function parseBoardSnapshot(raw: string): AfBoardAllSnapshot {
   if (parsed.schema !== "af-board/1") {
     throw new Error(`Unsupported board snapshot schema: ${String(parsed.schema)}`);
   }
+  return parsed;
+}
+
+export function parseBoardSnapshot(raw: string): AfBoardAllSnapshot {
+  const parsed = parseBoardObject(raw);
   if (!Array.isArray(parsed.projects)) {
     throw new Error("Board snapshot projects must be an array");
   }
   return parsed as unknown as AfBoardAllSnapshot;
+}
+
+export function parseSingleOrAllBoardSnapshot(
+  raw: string,
+  fallbackProject: { readonly id: string; readonly path: string },
+): AfBoardAllSnapshot {
+  const parsed = parseBoardObject(raw);
+  if (Array.isArray(parsed.projects)) {
+    return parsed as unknown as AfBoardAllSnapshot;
+  }
+  if (!Array.isArray(parsed.runs) || !Array.isArray(parsed.cards)) {
+    throw new Error("Board snapshot runs and cards must be arrays");
+  }
+  const projectMeta = isRecord(parsed.project) ? parsed.project : undefined;
+  const projectId =
+    typeof projectMeta?.id === "string" && projectMeta.id.length > 0
+      ? projectMeta.id
+      : fallbackProject.id;
+  const projectPath =
+    typeof projectMeta?.path === "string" && projectMeta.path.length > 0
+      ? projectMeta.path
+      : fallbackProject.path;
+  return {
+    schema: "af-board/1",
+    projects: [
+      {
+        id: projectId,
+        path: projectPath,
+        board: parsed as unknown as AfBoardProjectBoard,
+      },
+    ],
+  };
 }

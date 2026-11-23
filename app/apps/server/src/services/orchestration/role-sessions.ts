@@ -1,4 +1,5 @@
 import {
+  type AfScope,
   isActiveSession,
   type QueuedMessage,
   type RoleSessionsRef,
@@ -91,6 +92,10 @@ export class RoleSessions {
       runner: Pick<RunnerPort, "isConnected" | "providers">;
       /** A role's retired session was replaced by a new one (which took over its queue). */
       onMoved?: (from: Session, to: Session, why: ReplaceReason) => void;
+      resolveAfScope?: (
+        role: OrchestrationRole,
+        projectId: string | null,
+      ) => Promise<AfScope | undefined>;
       now?: () => number;
       log?: (message: string) => void;
     },
@@ -383,6 +388,10 @@ export class RoleSessions {
     if (role === "pm" && !project) {
       throw new ServiceError(400, "project_required", "A PM needs a project");
     }
+    const afScope = await this.deps.resolveAfScope?.(
+      role,
+      role === "pm" ? (projectId as string) : null,
+    );
     const request = StartSessionRequest.parse({
       projectId: role === "pm" ? (projectId as string) : null,
       role,
@@ -393,6 +402,7 @@ export class RoleSessions {
       title: project ? `PM · ${project.name}` : "Orchestrator",
       autonomy: "supervised",
       ...(plan.provider && this.loaded(plan.provider) && { provider: plan.provider }),
+      ...(afScope ? { afScope } : {}),
     });
     const result = await this.deps.sessions.start(request);
     if (result.status !== "started") {

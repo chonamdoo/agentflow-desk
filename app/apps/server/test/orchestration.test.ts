@@ -103,7 +103,7 @@ describe("orchestration (§8): role sessions, digest, tools, notices, conflicts"
           "list_sessions",
           "list_scheduled_runs",
           "skip_next_run",
-          "stop_session",
+          "start_session",
         ].includes(t.name),
       );
     expect(awareness.every((t) => t._meta?.["anthropic/alwaysLoad"] === true)).toBe(true);

@@ -9,7 +9,9 @@ import {
   WorkKey,
 } from "@codeden/contracts";
 import { z } from "zod";
-import { defineTool, ToolError } from "../../define";
+import { findAfProject, isSessionCardCancelled, startAfPmCard } from "../../../af/pm-af";
+import { conflict } from "../../../services/errors";
+import { defineTool } from "../../define";
 import { agentSessionOf, compactSession, compactWork, projectFor } from "../shared/helpers";
 import { describeProviderParam, fallbackProvider } from "../shared/provider-choices";
 import { assertMayStartOnIssues, issuesNamed } from "./issue-trust";
@@ -70,6 +72,15 @@ export const startSession = defineTool({
       .optional(),
     title: z.string().trim().min(1).max(200).optional(),
     issueNumber: z.int().positive().optional(),
+    card: z.string().min(1).max(64).optional(),
+    origin: z.string().min(1).max(200).optional(),
+    request_id: z.string().min(1).optional(),
+    composition: z.string().min(1).optional(),
+    route: z.string().min(1).optional(),
+    flow: z.string().min(1).optional(),
+    reason: z.string().min(1).optional(),
+    spec: z.string().min(1).optional(),
+    profile: z.string().min(1).optional(),
     provider: ProviderId.optional(),
     model: z.string().min(1).optional(),
     effort: ReasoningEffort.optional(),
@@ -84,6 +95,21 @@ export const startSession = defineTool({
   handler: async (input, { services, projectId, sessionId, caller }) => {
     const project = projectFor(services, projectId);
     await assertMayStartOnIssues(services, { caller, sessionId }, project, issuesNamed(input));
+    const afProject = findAfProject(services.projectionDb, project);
+    if (afProject) {
+      const afHostId = services.afHostId;
+      return startAfPmCard({
+        projectionDb: services.projectionDb,
+        afInvoker: services.afInvoker,
+        afHostId: afHostId ? async () => afHostId() : undefined,
+        homeDir: services.paths.home,
+        canPmStartCard: (id) => services.orchestration.canPmStartCard(id),
+        afProject,
+        project,
+        sessionId,
+        input,
+      });
+    }
     // `auto` names none, as for the session service. Joining or skipping starts nothing, so it
     // needs no provider.
     const named = input.provider === "auto" ? undefined : input.provider;
@@ -156,6 +182,9 @@ export const messageSession = defineTool({
   }),
   handler: async ({ sessionId, text, whenBusy }, { services, projectId }) => {
     const session = agentSessionOf(services, sessionId, projectId);
+    if (isSessionCardCancelled(services.projectionDb, session)) {
+      throw conflict("Cannot message worker for cancelled card (409)", "card_cancelled");
+    }
     const res = await services.sessions.send(
       session.id,
       {
@@ -165,23 +194,5 @@ export const messageSession = defineTool({
       "pm",
     );
     return `Message ${res.status}.`;
-  },
-});
-
-/** `stop_session` (§8.4, always loaded): stop one of the project's agents. */
-export const stopSession = defineTool({
-  name: "stop_session",
-  description:
-    "Stop one of this project's agent sessions (it can be resumed later). Use it for duplicates, runaway work or work that is no longer wanted; say why in reason.",
-  roles: ["pm"],
-  scope: "project",
-  alwaysLoad: true,
-  input: z.object({ sessionId: z.string().min(1), reason: z.string().max(500).optional() }),
-  handler: async ({ sessionId }, { services, projectId }) => {
-    const session = agentSessionOf(services, sessionId, projectId);
-    if (ENDED.has(session.status))
-      throw new ToolError(`Session ${session.id} already ${session.status}`);
-    const stopped = await services.sessions.stop(session.id);
-    return { status: stopped.status, sessionId: session.id };
   },
 });

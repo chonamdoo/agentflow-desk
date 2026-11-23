@@ -105,10 +105,11 @@ export function rowToSession(r: SessionRow): Session {
     | undefined;
   const af_run = r.afRun ?? meta?.af_run ?? meta?.meta?.af_run;
   const scope = meta?.afScope ?? meta?.meta?.afScope;
+  const attempt = r.afAttempt ?? scope?.attempt;
   const afScope = scope && {
     ...scope,
     ...(r.afTask != null ? { task: r.afTask } : {}),
-    attempt: r.afAttempt ?? scope.attempt,
+    ...(attempt !== undefined ? { attempt } : {}),
   };
   return {
     ...session,
