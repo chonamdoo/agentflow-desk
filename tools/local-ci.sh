@@ -155,6 +155,7 @@ pythons() {
 build_compat_writer() (
     revision=$1
     output=$2
+    shift 2
     source="$work/source-$revision"
     archive="$work/source-$revision.tar"
     fixture_target="$work/compat-target-$revision"
@@ -165,12 +166,21 @@ build_compat_writer() (
         echo "compat writer $revision: source preparation failed" >&2
         exit 1
     fi
-    AF_BUILD_COMMIT="$revision" CARGO_TARGET_DIR="$fixture_target" \
-        CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
-        cargo build --offline --locked --target "$linux_x64" -p af-cli --no-default-features || {
-        echo "compat writer $revision: cargo build failed" >&2
-        exit 1
-    }
+    if [ "$#" -gt 0 ]; then
+        AF_BUILD_COMMIT="$revision" CARGO_TARGET_DIR="$fixture_target" \
+            CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+            cargo build --offline --locked --target "$linux_x64" "$@" || {
+            echo "compat writer $revision: cargo build failed" >&2
+            exit 1
+        }
+    else
+        AF_BUILD_COMMIT="$revision" CARGO_TARGET_DIR="$fixture_target" \
+            CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+            cargo build --offline --locked --target "$linux_x64" -p af-cli --no-default-features || {
+            echo "compat writer $revision: cargo build failed" >&2
+            exit 1
+        }
+    fi
     artifact="$fixture_target/$linux_x64/debug/af"
     if ! { [ -x "$artifact" ] && cp "$artifact" "$output" && [ -x "$output" ]; }; then
         echo "compat writer $revision: executable copy failed" >&2
@@ -185,8 +195,11 @@ job_pytest() (
     versions=$(pythons)
     [ -n "$versions" ] || skip "no Python 3.11–3.13 found by uv"
     legacy_registry="$work/af-legacy-registry"
+    k11_legacy="$work/af-baseline-1383c435"
     baseline="$work/af-baseline"
     build_compat_writer fd40a7f4b373e096ca5ae9afa9e8e2a95bca0cd9 "$legacy_registry" || exit 1
+    build_compat_writer 1383c43534ff222bf50c273a1b904d6844ada828 "$k11_legacy" \
+        --features af-cli/test-seams || exit 1
     build_compat_writer 4543c89fe4902c541be3e45b2d6d5f356f7e63f6 "$baseline" || exit 1
     default="$work/af-default"
     seam="$work/af-seams"
@@ -216,7 +229,7 @@ job_pytest() (
     failed=0
     for v in $versions; do
         echo "== pytest on Python $v"
-        AF_BIN="$default" AF_SEAM_BIN="$seam" AF_LEGACY_REGISTRY_BIN="$legacy_registry" AF_OLD_BIN="$baseline" \
+        AF_BIN="$default" AF_SEAM_BIN="$seam" AF_LEGACY_REGISTRY_BIN="$legacy_registry" AF_OLD_BIN="$baseline" AF_K11_LEGACY_BIN="$k11_legacy" \
             uv run --python "$v" --project tests --locked pytest -q -p no:cacheprovider \
             --ignore=tests/afdesk/test_profile_fixtures.py --basetemp "$work/pytest-$v" || failed=1
         rm -rf "$work/pytest-$v"

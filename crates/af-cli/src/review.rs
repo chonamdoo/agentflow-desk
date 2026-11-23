@@ -1139,7 +1139,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 (format!("run lock: {e}"), 1)
             }
         })?;
+    crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+    crate::scope::check_not_held(cx.common, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
         return Ok(Ran {
             appended,
@@ -1444,6 +1449,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         let _ = fs::remove_dir_all(&base_dir);
         let dmg_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
         crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &dmg_lock)?;
+        crate::scope::check_not_held(cx.common, cx.run)?;
         if af_sandbox::interrupted() {
             return Err((
                 "interrupted; the reviewers were ended and nothing was recorded".into(),
@@ -1451,6 +1457,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             ));
         }
         let fresh = verify::read_locked(cx.dir, cx.run)?;
+        if crate::scope::is_run_paused(&fresh) {
+            return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+        }
         if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
             return Ok(Ran {
                 appended,
@@ -1607,6 +1616,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     if !pre.is_empty() {
         let pre_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
         crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &pre_lock)?;
+        crate::scope::check_not_held(cx.common, cx.run)?;
         if af_sandbox::interrupted() {
             return Err((
                 "interrupted; the reviewers were ended and nothing was recorded".into(),
@@ -1614,6 +1624,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             ));
         }
         let fresh = verify::read_locked(cx.dir, cx.run)?;
+        if crate::scope::is_run_paused(&fresh) {
+            return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+        }
         if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
             return Ok(Ran {
                 appended,
@@ -1653,6 +1666,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let mut refused: Option<Fail> = None;
     let mut leaf_cleanup_failed = false;
     for (slot_idx, slot) in slots.iter().enumerate() {
+        if !results.is_empty() {
+            crate::seams::fault("review.between_slots")?;
+        }
         let digest = file_sha(&slot.pin.path).unwrap_or_default();
         let prov = json!({
             "provider_path": slot.pin.path.to_string_lossy(), "provider_version": slot.pin.version,
@@ -1736,8 +1752,28 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                         let pidfile = base_dir
                             .join("ctl")
                             .join(format!("reviewer-{}", slot.reviewer.provider));
+                        let mut start_refused: Option<Fail> = None;
+                        let unscoped =
+                            matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped);
                         let mut on_start = |pid: u32, start: Option<u64>| {
-                            let _ = fs::write(&pidfile, format!("{pid}:{}", start.unwrap_or(0)));
+                            if fs::write(&pidfile, format!("{pid}:{}", start.unwrap_or(0))).is_err()
+                                && unscoped
+                            {
+                                verify::kill_session_members(pid);
+                                start_refused.get_or_insert((
+                                    "review directory removed while run is held or paused"
+                                        .to_owned(),
+                                    2,
+                                ));
+                                return;
+                            }
+                            if unscoped
+                                && let Err(err) =
+                                    crate::scope::check_run_live(cx.dir, cx.common, cx.run)
+                            {
+                                verify::kill_session_members(pid);
+                                start_refused.get_or_insert(err);
+                            }
                         };
                         // §21 2026-10-29: the subscription login, copied for this job only.
                         let login = if slot.reviewer.provider == "codex" {
@@ -1749,6 +1785,19 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             profile
                                 .env
                                 .push(("CODEX_HOME".into(), l.dir.to_string_lossy().into_owned()));
+                        }
+                        if matches!(
+                            scope_ctx,
+                            crate::scope::WorkScopeContext::Unscoped
+                                | crate::scope::WorkScopeContext::InWorkerLeaf { .. }
+                        ) && let Err(err) =
+                            crate::scope::check_run_live(cx.dir, cx.common, cx.run)
+                        {
+                            if let Some(l) = login {
+                                l.finish();
+                            }
+                            refused = Some(err);
+                            break;
                         }
                         let out = match &scope_ctx {
                             crate::scope::WorkScopeContext::PerInvocation {
@@ -1818,24 +1867,62 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             }
                             crate::scope::WorkScopeContext::InWorkerLeaf { scope_env } => {
                                 profile.env.extend(scope_env.iter().cloned());
-                                af_sandbox::execute_observed_in_worker_leaf(
+                                let mut before_spawn = || {
+                                    crate::seams::fault("review.before_launch")
+                                        .and_then(|()| {
+                                            crate::scope::check_run_live(cx.dir, cx.common, cx.run)
+                                        })
+                                        .map_err(|err| {
+                                            refused = Some(err);
+                                            std::io::Error::other("review launch refused")
+                                        })?;
+                                    if !owns_job(&root) {
+                                        superseded = true;
+                                        return Err(std::io::Error::other("review job superseded"));
+                                    }
+                                    Ok(())
+                                };
+                                af_sandbox::execute_observed_checked(
                                     backend,
                                     &profile,
                                     &cx.protect,
                                     &argv,
                                     limits,
-                                    &mut on_start,
+                                    af_sandbox::ObservedLaunch {
+                                        in_worker_leaf: true,
+                                        on_start: &mut on_start,
+                                        before_spawn: &mut before_spawn,
+                                    },
                                 )
                                 .ok()
                             }
                             crate::scope::WorkScopeContext::Unscoped => {
-                                af_sandbox::execute_observed(
+                                let mut before_spawn = || {
+                                    crate::seams::fault("review.before_launch")
+                                        .and_then(|()| {
+                                            crate::scope::check_run_live(cx.dir, cx.common, cx.run)
+                                        })
+                                        .map_err(|err| {
+                                            refused = Some(err);
+                                            std::io::Error::other("review launch refused")
+                                        })?;
+                                    if !owns_job(&root) {
+                                        superseded = true;
+                                        return Err(std::io::Error::other("review job superseded"));
+                                    }
+                                    Ok(())
+                                };
+                                af_sandbox::execute_observed_checked(
                                     backend,
                                     &profile,
                                     &cx.protect,
                                     &argv,
                                     limits,
-                                    &mut on_start,
+                                    af_sandbox::ObservedLaunch {
+                                        in_worker_leaf: false,
+                                        on_start: &mut on_start,
+                                        before_spawn: &mut before_spawn,
+                                    },
                                 )
                                 .ok()
                             }
@@ -1848,13 +1935,27 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                 codex_rollout_usage(&l.dir, &wall_started, "9999-12-31T23:59:59Z");
                             l.finish();
                         }
+                        if refused.is_none() {
+                            refused = start_refused;
+                        }
+                        if refused.is_none()
+                            && matches!(
+                                scope_ctx,
+                                crate::scope::WorkScopeContext::Unscoped
+                                    | crate::scope::WorkScopeContext::InWorkerLeaf { .. }
+                            )
+                            && let Err(err) =
+                                crate::scope::check_run_live(cx.dir, cx.common, cx.run)
+                        {
+                            refused = Some(err);
+                        }
                         out
                     }
                 }
             }
             _ => None,
         };
-        if refused.is_some() {
+        if refused.is_some() || superseded {
             break;
         }
         let wall_ended = crate::now_rfc3339();
@@ -2046,14 +2147,17 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     }
 
     if let Some(err) = refused {
+        if !results.is_empty() {
+            keep_observed_costs(cx, &results)?;
+        }
         return Err(err);
     }
     // Interrupted: every launched reviewer was ended and reaped by its supervisor;
     // nothing is recorded on scoped K4 runs (legacy unscoped budget recovery preserves
     // already-observed cost per regression test_budget_recovery.py:98).
     if interrupted {
-        let retained_costs =
-            budget.is_some() && matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped);
+        let retained_costs = matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped)
+            && (budget.is_some() || superseded || !owns_job(&root));
         if retained_costs {
             appended.extend(keep_observed_costs(cx, &results)?);
         }
@@ -2076,10 +2180,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             130,
         ));
     }
-    // Superseded (the job record is no longer this process's): launch no
-    // further slot and record nothing.
     if superseded {
-        if budget.is_some() {
+        if !results.is_empty()
+            && (budget.is_some() || matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped))
+        {
             appended.extend(keep_observed_costs(cx, &results)?);
         }
         return Ok(Ran {
@@ -2089,6 +2193,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             unauthenticated: Vec::new(),
         });
     }
+    crate::seams::fault("review.collected")?;
     // Under the lock again (CONTRACTS.md §12: 60s non-gate run lock): append only if not interrupted and job stands (#152 M9).
     let lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
@@ -2099,25 +2204,13 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         ));
     }
     let records = verify::read_locked(cx.dir, cx.run)?;
+    check_collection_progress(cx, &lock, &records, &results)?;
+    let current_job = job(&records).is_some_and(|j| j.0 == invocation);
     if !verify::ended(&records)
-        && budget.is_some()
-        && (job(&records).map(|j| j.0) != Some(invocation.to_owned()) || !owns_job(&root))
+        && (budget.is_some() || matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped))
+        && (!current_job || !owns_job(&root))
     {
-        for done in &results {
-            if let Some(error) = &done.provider_error {
-                let seqs =
-                    verify::append_held(cx.dir, &lock, cx.run, vec![error.clone()], &[None])?;
-                keep_excerpt(cx, &lock, done.excerpt.as_deref(), &seqs);
-                appended.extend(seqs);
-            }
-            appended.extend(verify::append_held(
-                cx.dir,
-                &lock,
-                cx.run,
-                vec![done.call.clone()],
-                &[None],
-            )?);
-        }
+        appended.extend(keep_observed_costs_locked(cx, &lock, &records, &results)?);
         return Ok(Ran {
             appended,
             busy: false,
@@ -2125,7 +2218,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             unauthenticated: Vec::new(),
         });
     }
-    if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
+    if verify::ended(&records) || !current_job {
         return Ok(Ran {
             appended,
             busy: false,
@@ -2195,7 +2288,35 @@ fn keep_excerpt(cx: &Context<'_>, lock: &RunLock, excerpt: Option<&[u8]>, seqs: 
 fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u64>, Fail> {
     let lock = crate::scope::lock_run_bounded_ignoring_interrupt(cx.dir, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
-    if verify::ended(&records) {
+    keep_observed_costs_locked(cx, &lock, &records, results)
+}
+
+fn check_collection_progress(
+    cx: &Context<'_>,
+    lock: &RunLock,
+    records: &[Record],
+    results: &[Collected],
+) -> Result<(), Fail> {
+    let progress = crate::scope::check_not_held(cx.common, cx.run).and_then(|()| {
+        if crate::scope::is_run_paused(records) {
+            Err((format!("run_not_live: run {} is paused", cx.run), 2))
+        } else {
+            Ok(())
+        }
+    });
+    if progress.is_err() {
+        keep_observed_costs_locked(cx, lock, records, results)?;
+    }
+    progress
+}
+
+fn keep_observed_costs_locked(
+    cx: &Context<'_>,
+    lock: &RunLock,
+    records: &[Record],
+    results: &[Collected],
+) -> Result<Vec<u64>, Fail> {
+    if verify::ended(records) {
         return Ok(Vec::new());
     }
     let mut appended = Vec::new();
@@ -2206,17 +2327,17 @@ fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u6
         if let Some(error) = &done.provider_error {
             let seqs = verify::append_held_retaining_unscoped_cost(
                 cx.dir,
-                &lock,
+                lock,
                 cx.run,
                 vec![error.clone()],
                 &[None],
             )?;
-            keep_excerpt(cx, &lock, done.excerpt.as_deref(), &seqs);
+            keep_excerpt(cx, lock, done.excerpt.as_deref(), &seqs);
             appended.extend(seqs);
         }
         appended.extend(verify::append_held_retaining_unscoped_cost(
             cx.dir,
-            &lock,
+            lock,
             cx.run,
             vec![done.call.clone()],
             &[None],

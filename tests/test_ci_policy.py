@@ -323,6 +323,70 @@ def test_local_ci_missing_cargo_deny_is_not_run_and_never_a_pass(repo: Path, tmp
     assert not any(row[1] == "pass" for row in rows)
 
 
+def test_local_ci_pinned_fixture_build_failure_stops_before_copy(repo: Path, tmp_path: Path):
+    import shutil
+    import subprocess
+    import tarfile
+
+    project = tmp_path / "project"
+    (project / "tools").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(project)], check=True, timeout=30)
+    for name in ("local-ci.sh", "local-ci-lib.sh"):
+        shutil.copy(repo / "tools" / name, project / "tools" / name)
+    archive = tmp_path / "source.tar"
+    with tarfile.open(archive, "w"):
+        pass
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    target = "x86_64-unknown-linux-musl"
+    release = project / "target" / target / "release"
+    release.mkdir(parents=True)
+    for path, body in (
+        (release / "af", "exit 99\n"),
+        (bindir / "uv", "exit 99\n"),
+        (bindir / "git", (
+            'if [ "$1" = --no-replace-objects ] && [ "$2" = archive ]; then\n'
+            '    exec /bin/cp "$SOURCE_ARCHIVE" "${4#--output=}"\n'
+            'fi\n'
+            'exec /usr/bin/git "$@"\n'
+        )),
+        (bindir / "cargo", (
+            'printf "%s %s\\n" "${AF_BUILD_COMMIT:-unexpected}" "${CARGO_TARGET_DIR:-unexpected}" >> "$BUILD_LOG"\n'
+            'case "${AF_BUILD_COMMIT:-}" in\n'
+            '  fd40a7f4b373e096ca5ae9afa9e8e2a95bca0cd9|1383c43534ff222bf50c273a1b904d6844ada828)\n'
+            f'    mkdir -p "$CARGO_TARGET_DIR/{target}/debug" &&\n'
+            f'    printf "fixture\\n" > "$CARGO_TARGET_DIR/{target}/debug/af" &&\n'
+            f'    chmod +x "$CARGO_TARGET_DIR/{target}/debug/af" ;;\n'
+            '  4543c89fe4902c541be3e45b2d6d5f356f7e63f6) exit 17 ;;\n'
+            '  *) exit 99 ;;\n'
+            'esac\n'
+        )),
+        (bindir / "cp", 'printf "%s\\n" "$2" >> "$COPY_LOG"\nexec /bin/cp "$@"\n'),
+    ):
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+
+    build_log = tmp_path / "builds"
+    copy_log = tmp_path / "copies"
+    env = {
+        **_sh_env(path=f"{bindir}:/usr/bin:/bin"),
+        "BUILD_LOG": str(build_log), "COPY_LOG": str(copy_log), "SOURCE_ARCHIVE": str(archive),
+        "LOCAL_CI_PYTHONS": "3.11", "TMPDIR": str(tmp_path),
+    }
+    result = subprocess.run(
+        ["sh", "tools/local-ci.sh", "pytest"], cwd=project, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 1 and "| pytest | fail |" in result.stdout, result.stdout + result.stderr
+    assert [Path(path).name for path in copy_log.read_text().splitlines()] == [
+        "af-legacy-registry",
+        "af-baseline-1383c435",
+    ]
+    builds = [line.split(" ", 1) for line in build_log.read_text().splitlines()]
+    assert len(builds) == 3 and len({target_dir for _, target_dir in builds}) == 3
+    log = next((project / "target" / "local-ci").glob("*/pytest.log"))
+    assert f"compat writer {builds[2][0]}: cargo build failed" in log.read_text()
+
+
 @pytest.mark.parametrize(("failure", "diagnostic"), (
     ("cargo", "cargo build failed"),
     ("copy", "executable copy failed"),

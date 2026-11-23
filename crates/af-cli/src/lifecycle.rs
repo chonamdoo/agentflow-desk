@@ -624,8 +624,9 @@ impl crate::interp::Ledger for Writer<'_> {
             })?;
         if self
             .dir
-            .has_checked("abort.intent")
+            .read_abort_intent()
             .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?
+            .is_some()
         {
             drop(gate);
             crate::scope::check_intent_under_lock(
@@ -640,6 +641,7 @@ impl crate::interp::Ledger for Writer<'_> {
             ));
         }
         drop(gate);
+        crate::scope::check_not_held(self.dir.common(), &self.run)?;
         Ok(())
     }
 
@@ -656,8 +658,9 @@ impl crate::interp::Ledger for Writer<'_> {
             })?;
         if self
             .dir
-            .has_checked("abort.intent")
+            .read_abort_intent()
             .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?
+            .is_some()
         {
             drop(gate);
             return Ok(false);
@@ -719,7 +722,12 @@ impl Writer<'_> {
             .iter()
             .any(|r| matches!(r.payload, Payload::RunDone(_)));
         crate::leader_ff::reconcile_pending_for_run(self.dir.common(), &self.run, has_done)
-            .map_err(|e| (format!("leader_ff recovery failed: {e}"), 1))
+            .map_err(|e| (format!("leader_ff recovery failed: {e}"), 1))?;
+        crate::scope::check_not_held(self.dir.common(), &self.run)?;
+        if crate::scope::is_run_paused(&self.records) {
+            return Err((format!("run_not_live: run {} is paused", self.run), 2));
+        }
+        Ok(())
     }
 
     fn reload(&mut self) -> Result<(), (String, u8)> {
@@ -1757,8 +1765,18 @@ fn continue_run(
     progress: &mut ContinueProgress,
     appends: &Arc<Mutex<Vec<u64>>>,
 ) -> Outcome {
-    let diag_start = crate::diag::monotonic_ns();
     let w = here()?;
+    continue_run_in(&w, opts, resumed, progress, appends)
+}
+
+fn continue_run_in(
+    w: &Where,
+    opts: &ContinueOpts,
+    resumed: Option<&Path>,
+    progress: &mut ContinueProgress,
+    appends: &Arc<Mutex<Vec<u64>>>,
+) -> Outcome {
+    let diag_start = crate::diag::monotonic_ns();
     // Out-of-scope sweep of ALL runs with pending cleanup BEFORE `--command` / target lock (#189 #16).
     if resumed.is_none()
         && (!principal::is_in_scope(Some(&w.common), None)
@@ -1772,7 +1790,7 @@ fn continue_run(
         );
     }
     if opts.command.is_some() || opts.resolve_command.is_some() || opts.inspect_action.is_some() {
-        return command::run(&w, opts);
+        return command::run(w, opts);
     }
     let views = runsel::all(&w.leader, &w.common);
     if opts.take_over && opts.select.worktree.is_none() {
@@ -1781,13 +1799,13 @@ fn continue_run(
             2,
         ));
     }
-    let run = resolve(&w, &views, &opts.select, true)?.expect("required");
+    let run = resolve(w, &views, &opts.select, true)?.expect("required");
     let root = w.common.join("agent-flow").join("runs").join(&run);
     if resumed.is_some_and(|expected| expected != root) {
         return Err(("continue target changed during delegated re-exec".into(), 2));
     }
     progress.target = Some((w.common.clone(), run.clone()));
-    refuse_foreign(&w, &views, &run)?;
+    refuse_foreign(w, &views, &run)?;
     let mut dir = open_run(&w.common, &run)?;
     let mut read = read_records(&dir)?;
     dir.report_appends(appends.clone());
@@ -1870,7 +1888,7 @@ fn continue_run(
     // the tail it was measured against is re-checked (§5 "쓰기" CAS): if
     // another call appended meanwhile, measure again (bounded).
     let mut tail = read.ledger.tail_hash().to_owned();
-    let mut measured = measure_leader(&w, ctl.as_ref(), wanted);
+    let mut measured = measure_leader(w, ctl.as_ref(), wanted);
     let mut rounds = 1;
     // The attempt this call read: a take-over rotates only that one (N7).
     let read_attempt = latest_attempt(&read.ledger.records);
@@ -1897,7 +1915,7 @@ fn continue_run(
         }
         drop(lock);
         tail = now_tail;
-        measured = measure_leader(&w, ctl.as_ref(), wanted);
+        measured = measure_leader(w, ctl.as_ref(), wanted);
         rounds += 1;
     };
     crate::seams::fault("continue.locked")?;
@@ -1920,18 +1938,13 @@ fn continue_run(
         .as_ref()
         .filter(|(_, _, live, _)| *live && !ended)
         .map(|(_, path, _, _)| path.as_path());
-    let has_done = continue_preflight(
-        &w,
-        opts,
-        &run,
-        &wr.records,
-        live_path,
-        read_attempt.as_ref(),
-    )?;
+    let has_done =
+        continue_preflight(w, opts, &run, &wr.records, live_path, read_attempt.as_ref())?;
     let mut observed = Map::new();
     if scope::ledger_is_paused(&wr.records) {
         return Err((format!("run_not_live: run {run} is paused"), 2));
     }
+    crate::scope::check_not_held(&w.common, &run)?;
     if ended {
         let released = if !principal::is_in_scope(Some(&w.common), Some(&run)) {
             claim::release(&w.leader, &run)
@@ -2039,7 +2052,7 @@ fn continue_run(
                 2,
             ));
         };
-        clear = stale_lock(&w, reg, ws_path, min)?;
+        clear = stale_lock(w, reg, ws_path, min)?;
     }
 
     // The bundle copy (#224): a ledger fact on change (v2.10.10).
@@ -3714,11 +3727,6 @@ fn real_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Seal a damaged ledger into the user state root archive (§5 v2.10.10):
-/// the directory `archive/<repo_id>/<run>/` holding `ledger.jsonl` and
-/// `seal.json{run, kind, files[{path, sha256, bytes}], last_valid_hash}`,
-/// assembled in a temporary directory and published by one rename. An
-/// archive already there is reused only when its file list is the same.
 fn seal_archive(
     common: &Path,
     run: &str,
@@ -3753,31 +3761,30 @@ fn seal_archive(
             "archive".to_owned(),
         ),
     };
-    let files = json!([{
-        "path": "ledger.jsonl",
-        "sha256": af_core::ledger::sha256_hex(bytes),
-        "bytes": bytes.len(),
-    }]);
     let dir = parent.join(&name);
-    if std::fs::symlink_metadata(&dir).is_ok() {
-        let existing = af_install::fsutil::read_regular(&dir.join("seal.json"))?
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        return match existing {
-            Some(seal) if seal["files"] == files => Ok(dir),
-            _ => Err(io::Error::other(format!(
-                "{} exists with other contents — not overwritten",
-                dir.display()
-            ))),
-        };
-    }
-    let seal = json!({
+    let mut seal = json!({
         "run": run,
         "kind": kind,
-        "files": files,
         "last_valid_hash": last_valid,
         "valid_records": valid,
         "ts": crate::now_rfc3339(),
     });
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) if scope::sealed_archive_matches(&dir, bytes, &seal) => return Ok(dir),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} does not match the ledger and its seal", dir.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    seal["files"] = json!([{
+        "path": "ledger.jsonl",
+        "sha256": af_core::ledger::sha256_hex(bytes),
+        "bytes": bytes.len(),
+    }]);
     let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let result = (|| -> io::Result<()> {
@@ -3856,7 +3863,7 @@ fn close_start_journal(
     Ok(Some(body))
 }
 
-fn recovery_list(common: &Path, run: &str, dl: std::time::Instant) -> Vec<&'static str> {
+pub(crate) fn recovery_list(common: &Path, run: &str, dl: std::time::Instant) -> Vec<&'static str> {
     let run_dir = common.join("agent-flow").join("runs").join(run);
     let mut r = Vec::new();
     if crate::control::run_guard_is_valid(&run_dir) {
@@ -4726,14 +4733,14 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     // CONTRACTS.md §2.4 rule 1 (#69 M5): check `aborted.json` FIRST under `run.lock`,
     // BEFORE reading `ledger.jsonl`, so an existing `aborted.json` still converges cleanup
     // even when `ledger.jsonl` is EACCES or non-regular.
-    let has_aborted_marker = match dir.has_checked("aborted.json") {
-        Ok(b) => b,
+    let aborted_marker = match dir.aborted_marker_for_recovery() {
+        Ok(marker) => marker,
         Err(e) => {
             drop(lock);
             return step5_fail_or_reconcile(
                 &mut pending,
                 "ledger_unreadable",
-                format!("cannot stat aborted.json: {e}"),
+                format!("cannot read aborted.json: {e}"),
                 1,
             );
         }
@@ -4745,7 +4752,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     let mut archive = None;
     let freeze_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
 
-    let action = if has_aborted_marker {
+    let action = if aborted_marker == scope::AbortedMarker::Valid {
         if let Err(_why) = crate::leader_ff::reconcile_pending_for_run_until(
             &w.common,
             &run,
@@ -4995,6 +5002,14 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         }
     };
 
+    if aborted_marker == scope::AbortedMarker::Invalid
+        && matches!(action, "already_ended" | "recorded")
+        && let Err(msg) = repair_recorded_abort_marker(&dir, &lock)
+    {
+        drop(lock);
+        return step5_fail_or_reconcile(&mut pending, "promote", msg, 1);
+    }
+
     // Confirm `populated 0` under `run.lock` across ALL branches.
     let (empty_confirmed, mut leaf_items) = crate::scope::confirm_empty_under_lock(
         &scope_lookup,
@@ -5150,12 +5165,20 @@ pub(crate) fn seal_and_write_corrupt_aborted_marker(
     bytes: &[u8],
     read: &af_core::ledger::Read,
 ) -> Result<Option<PathBuf>, String> {
-    if dir.has("aborted.json") {
+    if dir
+        .aborted_marker_for_recovery()
+        .map_err(|e| format!("cannot read aborted.json: {e}"))?
+        == scope::AbortedMarker::Valid
+    {
         return Ok(None);
     }
-    if !dir.has("ledger.corrupt.jsonl") {
-        dir.write_sidecar(lock, "ledger.corrupt.jsonl", bytes)
-            .map_err(|e| format!("cannot archive the ledger: {e}"))?;
+    match dir.read_sidecar("ledger.corrupt.jsonl") {
+        Ok(Some(archived)) if archived == bytes => {}
+        Ok(Some(_)) => return Err("ledger.corrupt.jsonl does not match the ledger".to_owned()),
+        Ok(None) => dir
+            .write_sidecar(lock, "ledger.corrupt.jsonl", bytes)
+            .map_err(|e| format!("cannot archive the ledger: {e}"))?,
+        Err(e) => return Err(format!("cannot read ledger.corrupt.jsonl: {e}")),
     }
     let kind = match read.error {
         Some(af_core::ReadError::SchemaAhead { .. }) => "schema_ahead",
@@ -5223,6 +5246,35 @@ fn aborted_marker(run: &str, ended: &EndedLedger<'_>) -> Value {
     marker
 }
 
+pub(crate) fn repair_recorded_abort_marker(dir: &RunDir, lock: &RunLock) -> Result<(), String> {
+    let bytes = dir
+        .read_ledger()
+        .map_err(|e| format!("cannot read ledger: {e}"))?;
+    let read = af_core::read(&bytes, dir.run());
+    let terminal = read
+        .ledger
+        .records
+        .last()
+        .filter(|r| matches!(r.payload, Payload::RunAborted(_)))
+        .filter(|_| read.error.is_none())
+        .ok_or_else(|| {
+            "cannot repair aborted.json without a valid run.aborted record".to_owned()
+        })?;
+    let marker = aborted_marker(
+        dir.run(),
+        &EndedLedger {
+            last_valid_hash: Some(&terminal.hash),
+            valid_records: read.ledger.records.len(),
+            kind: "aborted",
+            archive: None,
+            sealed: None,
+            unreadable: None,
+        },
+    );
+    dir.write_sidecar(lock, "aborted.json", line(&marker).as_bytes())
+        .map_err(|e| format!("cannot write aborted.json: {e}"))
+}
+
 /// Clean verify directories for unreadable ledgers after reviewers were ended.
 fn finish_unreadable_run_cleanup(
     common: Option<&Path>,
@@ -5286,8 +5338,8 @@ fn abort_unreadable_ledger(
     {
         pending.push("promote".to_owned());
     }
-    let has_marker = match dir.has_checked("aborted.json") {
-        Ok(b) => b,
+    let has_marker = match dir.aborted_marker_for_recovery() {
+        Ok(marker) => marker == scope::AbortedMarker::Valid,
         Err(e) => {
             drop(lock);
             if intent_published {
@@ -5295,7 +5347,7 @@ fn abort_unreadable_ledger(
                 let vals: Vec<Value> = pending.into_iter().map(Value::String).collect();
                 return accepted_pending_outcome(&w.common, run, None, None, None, vals, budget_dl);
             }
-            return Err((format!("cannot stat aborted.json: {e}"), 1));
+            return Err((format!("cannot read aborted.json: {e}"), 1));
         }
     };
     let action = if has_marker {
@@ -5597,6 +5649,9 @@ fn read_locked_desired(
     }
     let desired = scope::desired_state_checked(dir, &read)
         .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
+    if desired == scope::DesiredState::Held {
+        return Err((format!("on_hold: run {run} is on hold"), 2));
+    }
     if desired != expected {
         scope::check_intent_under_lock(dir, common, run, lock)?;
         return Err((format!("{}: run {run} {}", mismatch.0, mismatch.1), 2));
@@ -5605,19 +5660,8 @@ fn read_locked_desired(
 }
 
 fn ensure_repo_not_on_hold(common: &Path) -> Result<(), (String, u8)> {
-    match control::read(common) {
-        Ok(Some(ctl)) => {
-            if let Some(rec) = ctl
-                .records
-                .iter()
-                .rev()
-                .find(|r| r.kind == "hold.set" || r.kind == "hold.cleared")
-                && rec.kind == "hold.set"
-            {
-                return Err(("on_hold: repository is on hold".to_string(), 2));
-            }
-            Ok(())
-        }
+    match control::check_held(common) {
+        Ok(Some(_)) => Err(("on_hold: repository is on hold".to_string(), 2)),
         Ok(None) => Ok(()),
         Err(e) => Err((format!("cannot read control ledger: {e}"), 1)),
     }
@@ -5807,6 +5851,7 @@ pub fn perform_pause_procedure(
         crate::reconcile::sweep_repo_until(leader, common, exclude, sweep_dl);
     }
     if initial?.is_none() {
+        scope::check_not_held(common, run)?;
         return Err((
             format!("run_not_live: pause no longer applies to run {run}"),
             2,
@@ -5825,10 +5870,12 @@ pub fn perform_pause_procedure(
         )
         .map_err(|e| pause_run_lock_error(run, e))?
         .ok_or_else(|| {
-            (
-                format!("run_not_live: pause no longer applies to run {run}"),
-                2,
-            )
+            scope::check_not_held(common, run).err().unwrap_or_else(|| {
+                (
+                    format!("run_not_live: pause no longer applies to run {run}"),
+                    2,
+                )
+            })
         })?;
 
     scope::check_intent_under_lock(&dir, common, run, &lock)?;
@@ -7193,6 +7240,101 @@ mod tests {
         crate::leader_ff::reconcile_pending_for_run(&root, run, has_done2).unwrap();
         assert!(!crate::leader_ff::has_pending_in_run_dir(&run_dir).unwrap());
         drop(lock2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn continue_run_refuses_on_hold_and_corrupt_control_ledger() {
+        use super::*;
+
+        let root = std::env::temp_dir().join(format!("af-continue-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let common = root.join(".git");
+        let run = "0192f3a4-5b6c-7000-8000-000000000088";
+        let run_dir = common.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let mut genesis = rec(
+            "run.created",
+            json!({
+                "kit_version": VERSION,
+                "render_format": "1",
+                "pricing_digest": "0".repeat(64),
+                "prompt_protocol_digest": "0".repeat(64),
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": false, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "0".repeat(40),
+                "cost": {"coverage": "controller_spawned_only"},
+            }),
+            None,
+            None,
+        );
+        genesis.insert("run".into(), json!(run));
+        let line = af_core::ledger::seal_genesis(run, genesis).unwrap();
+        std::fs::write(run_dir.join("ledger.jsonl"), &line).unwrap();
+
+        let ctl_lock = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(&common),
+            "hold-test",
+            std::time::Duration::from_secs(1),
+            crate::control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        crate::control::append_under_lock(
+            &common,
+            &ctl_lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "pause", "by": "human"}),
+        )
+        .unwrap();
+        drop(ctl_lock);
+
+        let w = Where {
+            location: af_git::Location {
+                top: root.clone(),
+                linked: false,
+                common: common.clone(),
+            },
+            leader: root.clone(),
+            common: common.clone(),
+        };
+        let opts = ContinueOpts {
+            select: Select {
+                run: Some(run.to_owned()),
+                worktree: None,
+            },
+            ..Default::default()
+        };
+        let mut progress = ContinueProgress::default();
+        let appends = Arc::new(Mutex::new(Vec::new()));
+        let (msg, code) = continue_run_in(&w, &opts, None, &mut progress, &appends).unwrap_err();
+        assert_eq!(code, 2, "{msg}");
+        assert!(msg.contains("on_hold"), "{msg}");
+        assert!(progress.collected.is_empty());
+
+        let dir = RunDir::open(&common, run).unwrap();
+        assert_eq!(read_records(&dir).unwrap().ledger.records.len(), 1);
+
+        let mut wr = Writer {
+            dir: &dir,
+            lock: None,
+            commit_gate: None,
+            run: run.to_owned(),
+            records: Vec::new(),
+            appended: Vec::new(),
+            post_rename_pending: false,
+        };
+        let (wmsg, wcode) = wr.acquire().unwrap_err();
+        assert_eq!(wcode, 2, "{wmsg}");
+        assert!(wmsg.contains("on_hold"), "{wmsg}");
+        wr.release();
+
+        std::fs::write(common.join("agent-flow/control.jsonl"), b"{corrupt\n").unwrap();
+        let (cmsg, ccode) = continue_run_in(&w, &opts, None, &mut progress, &appends).unwrap_err();
+        assert_eq!(ccode, 1, "{cmsg}");
+        assert_eq!(read_records(&dir).unwrap().ledger.records.len(), 1);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -358,6 +358,12 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             2,
         );
     }
+    if let Err((msg, code)) = crate::scope::check_not_held(&w.common, &run) {
+        return answer(if code == 2 { "rejected" } else { "unknown" }, &msg, code);
+    }
+    if crate::scope::is_run_paused(&read.ledger.records) {
+        return answer("rejected", &format!("run_not_live: run {run} is paused"), 2);
+    }
     drop(lock);
     // Reuse canonical fresh observations/collection, but launch no new action.
     let observation = ContinueOpts {
@@ -442,6 +448,12 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             &format!("run belongs to incompatible judge_rules (post-lock): {reason}"),
             2,
         );
+    }
+    if let Err((msg, code)) = crate::scope::check_not_held(&w.common, &run) {
+        return answer(if code == 2 { "rejected" } else { "unknown" }, &msg, code);
+    }
+    if crate::scope::is_run_paused(&read.ledger.records) {
+        return answer("rejected", &format!("run_not_live: run {run} is paused"), 2);
     }
     if reference(&run, &read, request.action.kind()) != request.expected
         || runsel::ended(&read.ledger.records)

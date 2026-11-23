@@ -851,6 +851,10 @@ pub fn run(opts: &PlanOpts) -> Outcome {
             2,
         ));
     }
+    crate::scope::check_not_held(&w.common, &run)?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {run} is paused"), 2));
+    }
     if runsel::ended(&records) {
         return Err((format!("run {run} has ended — nothing was recorded"), 2));
     }

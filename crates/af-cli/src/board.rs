@@ -527,22 +527,7 @@ fn run_orphaned_dead_receipts_exist(
 }
 
 fn run_receipts_exist(common: &Path, run_id: &str) -> bool {
-    let dir = match read_run_receipts_dir(common, run_id) {
-        Ok(Some(dir)) => dir,
-        Ok(None) => return false,
-        Err(_) => return true,
-    };
-    for entry in dir {
-        let Ok(entry) = entry else {
-            return true;
-        };
-        if let Ok(name) = entry.file_name().to_str()
-            && (name.ends_with(".json") || name.ends_with(".runtime"))
-        {
-            return true;
-        }
-    }
-    false
+    !matches!(scope::has_any_receipt(common, run_id), Ok(false))
 }
 
 fn intent_tmp_owner_is_dead(name: &str) -> bool {
@@ -602,7 +587,10 @@ fn run_has_stale_files(run_dir: &Path, lock_held: bool, timer_cap: Option<Durati
         if name == "guard.pid" && !control::run_guard_is_valid(run_dir) {
             return true;
         }
-        if name == "timer.unit" && !control::timer_unit_is_active_bounded(run_dir, timer_cap) {
+        if name == "timer.unit"
+            && !timer_cap.is_zero()
+            && !control::timer_unit_is_active_bounded(run_dir, timer_cap)
+        {
             return true;
         }
         if crate::reconcile::is_dead_leader_ff_tmp(&name)
@@ -636,9 +624,9 @@ fn run_index_lock_exists(common: &Path, records: Option<&[Record]>) -> bool {
 /// Authoritative CONTRACTS.md §2.4 `desired` state for `run_id` (shared by `board` & `reconcile`).
 pub fn run_desired_ro(common: &Path, run_id: &str) -> &'static str {
     let probe = probe_genesis_ro(common, run_id);
-    let Some(run_dir) = run_dir_is_real_dir(common, run_id) else {
+    if run_dir_is_real_dir(common, run_id).is_none() {
         return "unknown";
-    };
+    }
     let has_genesis = probe != GenesisProbe::Absent;
     let recs = if probe == GenesisProbe::Present {
         control::read_run_ledger_checked(common, run_id)
@@ -651,14 +639,17 @@ pub fn run_desired_ro(common: &Path, run_id: &str) -> &'static str {
     } else {
         None
     };
+    let Ok(hold) = control::check_held(common) else {
+        return "unknown";
+    };
     let analysis = analyze_run_records(
         common,
         run_id,
-        &run_dir,
         has_genesis,
         recs.as_deref(),
         None,
         None,
+        hold.as_ref(),
     );
     analysis.desired
 }
@@ -669,6 +660,8 @@ struct RunAnalysis {
     intent_pending: bool,
     pause_request: bool,
     has_intent: bool,
+    invalid_abort_sidecar: bool,
+    cancel_obligation: bool,
     ledger_unreadable: bool,
     origin: Option<String>,
     request_id: Option<String>,
@@ -680,16 +673,22 @@ struct RunAnalysis {
 fn analyze_run_records(
     common: &Path,
     run_id: &str,
-    run_dir: &Path,
     has_genesis: bool,
     records: Option<&[Record]>,
     fallback_origin: Option<String>,
     fallback_request: Option<String>,
+    active_hold: Option<&control::HoldSet>,
 ) -> RunAnalysis {
-    let has_intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
-    let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok()
-        || fs::symlink_metadata(run_dir.join("corrupt.aborted")).is_ok();
-    let runtime_replaced = af_install::status::lock_replaced(run_dir);
+    let run_dir = common.join("agent-flow").join("runs").join(run_id);
+    let intent = scope::read_abort_intent(common, run_id);
+    let marker = scope::valid_aborted_marker(common, run_id);
+    let invalid_abort_sidecar = intent.is_err() || marker.is_err();
+    let has_intent = matches!(intent, Ok(Some(_)));
+    let has_legacy_marker = !active_hold.is_some_and(|h| h.mode == "cancel")
+        && fs::symlink_metadata(run_dir.join("corrupt.aborted")).is_ok();
+    let has_aborted_marker = matches!(marker, Ok(true)) || has_legacy_marker;
+    let is_held = active_hold.is_some();
+    let runtime_replaced = af_install::status::lock_replaced(&run_dir);
 
     let mut has_done = false;
     let mut has_aborted = false;
@@ -727,7 +726,9 @@ fn analyze_run_records(
     // 3. abort.intent -> aborted (pending promotion)
     // 4. unreadable ledger without markers -> unknown
     // 5. otherwise -> live
-    let desired = if has_aborted || has_aborted_marker {
+    let desired = if intent.is_err() {
+        "unknown"
+    } else if has_aborted || has_aborted_marker {
         "aborted"
     } else if has_done {
         "done"
@@ -737,6 +738,8 @@ fn analyze_run_records(
         "paused"
     } else if ledger_unreadable {
         "unknown"
+    } else if is_held {
+        "held"
     } else {
         "live"
     };
@@ -810,6 +813,9 @@ fn analyze_run_records(
         intent_pending,
         pause_request,
         has_intent,
+        invalid_abort_sidecar,
+        cancel_obligation: active_hold.is_some_and(|h| h.mode == "cancel")
+            && crate::hold::cancel_covers(desired),
         ledger_unreadable,
         origin,
         request_id,
@@ -835,6 +841,12 @@ fn run_cleanup_ro(
     let lock_held = lock["held"].as_bool() == Some(true);
     let known_holder = lock_held && lock["unknown_holder"].as_bool() != Some(true);
     let mut pending = Vec::new();
+    if analysis.invalid_abort_sidecar {
+        pending.push("intent_durability".to_owned());
+    }
+    if analysis.cancel_obligation {
+        pending.push("abort_intent".to_owned());
+    }
     if scope_view.scope_error {
         pending.push("rmdir".to_owned());
     }
@@ -1068,7 +1080,7 @@ fn run_cleanup_ro(
         if control::run_guard_is_valid(run_dir) {
             recovery.push("guard");
         }
-        if control::timer_unit_is_active_bounded(run_dir, timer_cap) {
+        if !timer_cap.is_zero() && control::timer_unit_is_active_bounded(run_dir, timer_cap) {
             recovery.push("timer");
         }
     }
@@ -1153,15 +1165,7 @@ pub fn run_unfinished_ro(leader: &Path, common: &Path, run_id: &str) -> Result<b
             .map_err(|e| format!("cannot inspect {marker} for run {run_id}: {e}"))?;
     }
     let records = read.as_ref().map(|read| read.ledger.records.as_slice());
-    let analysis = analyze_run_records(
-        common,
-        run_id,
-        &run_dir,
-        read.is_some(),
-        records,
-        None,
-        None,
-    );
+    let analysis = analyze_run_records(common, run_id, read.is_some(), records, None, None, None);
     if !matches!(analysis.desired, "aborted" | "done") {
         return Ok(true);
     }
@@ -1212,7 +1216,7 @@ pub fn pending_run_cleanups_ro_with_budget(
     if next_timer_cap(0, 1).is_none() {
         return (out, false);
     }
-    let names = if let Some(rid) = only_run {
+    let names: Vec<String> = if let Some(rid) = only_run {
         vec![rid.to_owned()]
     } else {
         let mut n = match runsel::directory_ids(common) {
@@ -1233,6 +1237,7 @@ pub fn pending_run_cleanups_ro_with_budget(
     } else {
         BTreeMap::new()
     };
+    let active_hold = std::cell::OnceCell::new();
     let total = u32::try_from(names.len().max(1)).unwrap_or(u32::MAX);
     for (idx, run_id) in names.into_iter().enumerate() {
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
@@ -1255,12 +1260,20 @@ pub fn pending_run_cleanups_ro_with_budget(
             }
             timer_cap = timer_cap.min(read_dl.saturating_duration_since(Instant::now()));
         }
-        if let Some(row) = pending_run_cleanup_row(leader, common, &run_id, timer_cap, || {
-            bounded_read
-                .as_ref()
-                .map(|read| read.ledger.records.as_slice())
-                .or_else(|| views.get(&run_id).map(Vec::as_slice))
-        }) {
+        let active_hold = active_hold.get_or_init(|| control::check_held(common).ok().flatten());
+        if let Some(row) = pending_run_cleanup_row_with_hold(
+            leader,
+            common,
+            &run_id,
+            timer_cap,
+            active_hold.as_ref(),
+            || {
+                bounded_read
+                    .as_ref()
+                    .map(|read| read.ledger.records.as_slice())
+                    .or_else(|| views.get(&run_id).map(Vec::as_slice))
+            },
+        ) {
             out.push(row);
         }
     }
@@ -1272,6 +1285,25 @@ pub(crate) fn pending_run_cleanup_row<R: AsRef<[Record]>>(
     common: &Path,
     run_id: &str,
     timer_cap: Duration,
+    read_records: impl FnOnce() -> Option<R>,
+) -> Option<Value> {
+    let hold = control::check_held(common).ok().flatten();
+    pending_run_cleanup_row_with_hold(
+        leader,
+        common,
+        run_id,
+        timer_cap,
+        hold.as_ref(),
+        read_records,
+    )
+}
+
+fn pending_run_cleanup_row_with_hold<R: AsRef<[Record]>>(
+    leader: &Path,
+    common: &Path,
+    run_id: &str,
+    timer_cap: Duration,
+    active_hold: Option<&control::HoldSet>,
     read_records: impl FnOnce() -> Option<R>,
 ) -> Option<Value> {
     let probe = probe_genesis_ro(common, run_id);
@@ -1288,11 +1320,11 @@ pub(crate) fn pending_run_cleanup_row<R: AsRef<[Record]>>(
     let analysis = analyze_run_records(
         common,
         run_id,
-        &run_dir,
         probe != GenesisProbe::Absent,
         recs,
         None,
         None,
+        active_hold,
     );
     let deadline = Instant::now() + timer_cap;
     let worktree = recs
@@ -1574,13 +1606,13 @@ fn project_board_with_self<'a>(
         let mut analysis = analyze_run_records(
             common,
             run_id,
-            &run_dir,
             has_genesis,
             recs,
             fallback_origin,
             fallback_request,
+            ctl_state.active_hold(),
         );
-        if analysis.has_genesis && analysis.desired == "live" && ctl_state.hold.is_some() {
+        if analysis.has_genesis && analysis.desired == "live" && ctl_state.active_hold.is_some() {
             analysis.desired = "held";
         }
         let worktree = recs
@@ -1921,7 +1953,7 @@ fn project_board_with_self<'a>(
             continue;
         }
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = control::pending_for_request(common, req, cancelled, true);
+        let pending = control::pending_start_cleanup(common, req, true);
         let mut recovery = Vec::new();
         if !pending.is_empty() && guard_ok {
             recovery.push("guard");
@@ -2050,9 +2082,20 @@ fn project_board_with_self<'a>(
     }
     let prs = build_prs_view(ctl_state);
     let scope_top = template_scope_ro(common);
-    let hold_val = ctl_state.hold.as_ref().map(
-        |hold| json!({"gen": hold.generation, "mode": hold.mode, "scope": "repo", "drained": true}),
-    );
+    let hold_drained = runs_json
+        .iter()
+        .all(|r| r["pending_cleanup"].as_array().is_none_or(Vec::is_empty))
+        && requests_json
+            .iter()
+            .all(|r| r["pending_cleanup"].as_array().is_none_or(Vec::is_empty));
+    let hold_val = ctl_state.active_hold.as_ref().map(|hold| {
+        json!({
+            "gen": hold.r#gen,
+            "mode": hold.mode,
+            "scope": "repo",
+            "drained": hold_drained,
+        })
+    });
 
     let repo_id = crate::registry::project_id(common)
         .map_err(|e| (format!("status --board: project id: {e}"), 1))?;
@@ -2157,11 +2200,11 @@ pub(crate) fn count_capacity_runs(
         let analysis = analyze_run_records(
             common,
             run_id,
-            &run_dir,
             has_genesis,
             recs,
             fallback_origin,
             fallback_request,
+            ctl_state.active_hold.as_ref(),
         );
         if analysis.desired != "live" {
             continue;
@@ -2279,7 +2322,7 @@ mod tests {
         let dir = common.join("agent-flow").join("runs").join(run);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("verify.cleanup.pending"), []).unwrap();
-        let mut analysis = analyze_run_records(&common, run, &dir, true, Some(&[]), None, None);
+        let mut analysis = analyze_run_records(&common, run, true, Some(&[]), None, None, None);
         analysis.desired = "held";
         let scope = inspect_run_scope_ro(
             &common,
@@ -2372,7 +2415,7 @@ mod tests {
             }),
             hash: "0".repeat(64),
         }];
-        let mut analysis = analyze_run_records(&common, run, &dir, true, Some(&recs), None, None);
+        let mut analysis = analyze_run_records(&common, run, true, Some(&recs), None, None, None);
         analysis.desired = "held";
         let scope = RunScopeView {
             frozen: false,
@@ -3126,6 +3169,8 @@ mod tests {
             waiting_on: "none",
             abort_only_recovery: false,
             pause_request: false,
+            cancel_obligation: false,
+            invalid_abort_sidecar: false,
         };
         let scope_view = RunScopeView {
             grade: Some("A".to_owned()),
@@ -3188,7 +3233,7 @@ mod tests {
             grade: None,
             is_grade_d: false,
         };
-        let mut analysis = analyze_run_records(&common, run, &run_dir, true, Some(&[]), None, None);
+        let mut analysis = analyze_run_records(&common, run, true, Some(&[]), None, None, None);
         analysis.desired = "paused";
         let lock = json!({"held": false});
         let (empty, _) = run_cleanup_ro(

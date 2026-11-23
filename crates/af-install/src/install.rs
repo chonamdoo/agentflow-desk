@@ -509,6 +509,32 @@ pub fn build_provenance() -> Value {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub fn check_executable_not_executing(
+    leader: &Path,
+    replacement: &[u8],
+) -> Result<(), (String, u8)> {
+    let Ok(root) = Root::open(leader) else {
+        return Ok(());
+    };
+    match root.fence_executable_replacement(Path::new(BINARY), Some(replacement)) {
+        Ok(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) => Err((
+            "busy: installed kit is executing; retry after its command exits".to_owned(),
+            3,
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn check_executable_not_executing(
+    _leader: &Path,
+    _replacement: &[u8],
+) -> Result<(), (String, u8)> {
+    Ok(())
+}
+
 /// The install lease: `<common>/agent-flow/install.lock`, created once and
 /// never unlinked; the held fd must still be the file at that path (G8).
 pub struct Lease {
@@ -1299,6 +1325,21 @@ fn install_inner(
         Ok(l) => l,
         Err(e) => return out.refuse(e),
     };
+    #[cfg(target_os = "linux")]
+    let _replaced_executable =
+        match root.fence_executable_replacement(Path::new(BINARY), Some(origin.bytes)) {
+            Ok(fence) => fence,
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) => {
+                out = out.refuse("busy: installed kit is executing; retry after its command exits");
+                out.code = 3;
+                return out;
+            }
+            Err(e) => {
+                return out.refuse(format!(
+                    "cannot verify the installed executable for replacement: {e}"
+                ));
+            }
+        };
     let runs = match active::runs(&leader, &layout.runtime()) {
         Ok(r) => r,
         Err(e) => return out.refuse(format!("cannot judge active runs: {e}")),
@@ -2563,6 +2604,7 @@ fn install_inner(
                 "target": target_triple(),
                 "artifact_digest": origin_digest,
                 "capabilities": kitjson::CURRENT_CAPABILITIES,
+                "start_checks_hold": true,
                 "build": build_provenance(),
             },
             "kit_origin": {
@@ -3249,5 +3291,27 @@ mod tests {
         assert!(version_key("2.0.0-alpha.0") < version_key("2.0.0"));
         assert!(version_key("1.9.9") < version_key("2.0.0-alpha.0"));
         assert!(version_key("x").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_and_recover_replace_readonly_0555_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        faults::arm(None);
+        for use_recover in [false, true] {
+            let leader = repo(&format!("ro-0555-{use_recover}"));
+            let first = run(&leader, b"origin-A");
+            assert_eq!(first.code, 0, "first install stderr: {}", first.stderr);
+            fs::set_permissions(leader.join(BINARY), fs::Permissions::from_mode(0o555)).unwrap();
+            let outcome = if use_recover {
+                recover(&leader, b"origin-B")
+            } else {
+                run(&leader, b"origin-B")
+            };
+            assert_eq!(outcome.code, 0, "recover={use_recover}: {}", outcome.stderr);
+            assert_eq!(fs::read(leader.join(BINARY)).unwrap(), b"origin-B");
+            fs::remove_dir_all(&leader).unwrap();
+        }
     }
 }

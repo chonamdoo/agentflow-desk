@@ -233,6 +233,65 @@ fn fail(code: &'static str, message: impl Into<String>) -> Refusal {
     }
 }
 
+fn validate_start_fields(opts: &mut Options, check_reason_and_models: bool) -> R<()> {
+    if let Some(req_id) = opts.request_id.take() {
+        let Some(canon) = crate::control::canonicalize_uuid(&req_id) else {
+            return Err(refuse(
+                "invalid_request_id",
+                format!(
+                    "--request-id {req_id:?} is not a valid RFC 9562 36-char UUID — nothing was recorded"
+                ),
+            ));
+        };
+        opts.request_id = Some(canon);
+    }
+    validate_text_args_step0(opts)?;
+    let text_fields = [
+        (
+            "--reason",
+            opts.reason.as_deref().filter(|_| check_reason_and_models),
+        ),
+        ("--origin", opts.origin.as_deref()),
+        ("--flow", opts.flow.as_deref()),
+        ("--composition", opts.composition.as_deref()),
+        ("--profile", opts.profile.as_deref()),
+        ("--spec", opts.spec.as_deref()),
+        ("--route", opts.route.as_deref()),
+        ("--host", opts.host.as_deref()),
+    ];
+    for (flag, val) in text_fields {
+        if let Some(text) = val
+            && af_core::secret::secret_shaped(text).is_some()
+        {
+            return Err(refuse(
+                "secret_shaped",
+                format!("{flag} is secret-shaped — nothing was recorded"),
+            ));
+        }
+    }
+    if check_reason_and_models
+        && opts
+            .models
+            .iter()
+            .any(|model| af_core::secret::secret_shaped(model).is_some())
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "--model is secret-shaped — nothing was recorded",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_legacy_relay(args: &[String]) -> R<()> {
+    let mut opts = parse(args).map_err(|e| refuse("invalid_args", e))?;
+    let request_form = opts.request_id.is_some() || opts.origin.is_some();
+    validate_start_fields(&mut opts, request_form).map_err(|mut refusal| {
+        scrub_report(&mut refusal);
+        refusal
+    })
+}
+
 fn decl_refusal(e: DeclError) -> Refusal {
     refuse("declaration", e.to_string())
 }
@@ -624,6 +683,46 @@ fn read_exempt_spec(leader: &Path, status_value: Option<&str>) -> Result<Vec<u8>
     } else {
         Err("changed")
     }
+}
+
+fn measure_leader(ctx: &Ctx) -> R<observe::Measured> {
+    observe::measure(&ctx.leader, &ctx.common, &ctx.ctl).map_err(|e| {
+        fail(
+            "git_unavailable",
+            format!("the leader could not be observed: {e}"),
+        )
+    })
+}
+
+fn dirty_leader(measured: &observe::Measured) -> Refusal {
+    refuse(
+        "dirty_leader",
+        format!(
+            "the leader has uncommitted changes ({}); commit or stash them, or pass --allow-dirty",
+            measured.status_paths.join(", ")
+        ),
+    )
+}
+
+fn measured_exempt_spec(leader: &Path, measured: &observe::Measured) -> R<Vec<u8>> {
+    let value = measured
+        .snapshot
+        .status
+        .as_ref()
+        .and_then(|m| m.get(C0_SPEC))
+        .map(String::as_str);
+    read_exempt_spec(leader, value).map_err(|e| {
+        if e == "changed" {
+            refuse(
+                "dirty_leader",
+                format!(
+                    "the spec {C0_SPEC} changed while start ran; start again — nothing was created"
+                ),
+            )
+        } else {
+            dirty_leader(measured)
+        }
+    })
 }
 
 fn git_refusal(e: gitctl::Failure) -> Refusal {
@@ -2086,6 +2185,33 @@ pub fn parse_spec_doc(text: &str) -> Result<SpecDoc, String> {
         assumptions,
         decision_sources,
     })
+}
+
+fn start_spec_payload(path: &Path, bytes: &[u8]) -> R<Value> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
+    let doc = parse_spec_doc(text)
+        .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+    let mut payload = json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
+                             "artifact_digest": af_core::ledger::sha256_hex(bytes), "items": doc.items});
+    if !doc.assumptions.is_empty() {
+        payload["assumptions"] = Value::Array(doc.assumptions);
+    }
+    if !doc.decision_sources.is_empty() {
+        payload["decision_sources"] = json!(doc.decision_sources);
+    }
+    for (field, text) in af_core::secret::free_strings("spec.baselined", &payload) {
+        if af_core::secret::secret_shaped(text).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                format!(
+                    "spec.baselined.{field} is secret-shaped; remove the credential \
+                     from the SPEC and start again — nothing was recorded"
+                ),
+            ));
+        }
+    }
+    Ok(payload)
 }
 
 fn assumption_line(line: &str, at: usize, out: &mut Vec<Value>) -> Result<(), String> {
@@ -3819,25 +3945,11 @@ fn plan(
     }
 
     // The leader's three axes (one snapshot: dirty check and baseline).
-    let measured = observe::measure(&ctx.leader, &ctx.common, &ctx.ctl).map_err(|e| {
-        fail(
-            "git_unavailable",
-            format!("the leader could not be observed: {e}"),
-        )
-    })?;
+    let measured = measure_leader(ctx)?;
     // D8 (proposal auto-assemble §3.7): the one dirty path may be the fixed
     // C0 spec; judged on this snapshot, and its bytes are read once, here.
     let mut exempt_spec: Option<Vec<u8>> = None;
     if !measured.status_paths.is_empty() && !opts.allow_dirty {
-        let dirty = || {
-            refuse(
-                "dirty_leader",
-                format!(
-                    "the leader has uncommitted changes ({}); commit or stash them, or pass --allow-dirty",
-                    measured.status_paths.join(", ")
-                ),
-            )
-        };
         if !spec_dirty_exemption(
             &ctx.leader,
             &ctx.cwd,
@@ -3846,26 +3958,9 @@ fn plan(
             measured.status_raw_entries,
             measured.status_non_utf8,
         ) {
-            return Err(dirty());
+            return Err(dirty_leader(&measured));
         }
-        let value = measured
-            .snapshot
-            .status
-            .as_ref()
-            .and_then(|m| m.get(C0_SPEC))
-            .map(String::as_str);
-        match read_exempt_spec(&ctx.leader, value) {
-            Ok(bytes) => exempt_spec = Some(bytes),
-            Err("changed") => {
-                return Err(refuse(
-                    "dirty_leader",
-                    format!(
-                        "the spec {C0_SPEC} changed while start ran; start again — nothing was created"
-                    ),
-                ));
-            }
-            Err(_) => return Err(dirty()),
-        }
+        exempt_spec = Some(measured_exempt_spec(&ctx.leader, &measured)?);
     }
 
     // Stacks: detection (a proposal), then the selection order (shared with
@@ -4074,8 +4169,8 @@ fn plan(
                     ctx.opened_checkout.as_ref(),
                 )?,
             };
-            let doc = validate_spec(&path, &bytes)?;
-            Some((bytes, doc.items, doc.assumptions, doc.decision_sources))
+            let payload = start_spec_payload(&path, &bytes)?;
+            Some((bytes, payload))
         }
     };
     let providers = providers(opts)?;
@@ -4384,16 +4479,7 @@ fn plan(
         ));
     }
     let mut spec_bytes = None;
-    if let Some((bytes, items, assumptions, decision_sources)) = spec {
-        let mut payload = json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
-                                 "artifact_digest": af_core::ledger::sha256_hex(&bytes), "items": items});
-        // Absent when empty: a spec without trace sections keeps its schema-1 bytes.
-        if !assumptions.is_empty() {
-            payload["assumptions"] = Value::Array(assumptions);
-        }
-        if !decision_sources.is_empty() {
-            payload["decision_sources"] = json!(decision_sources);
-        }
+    if let Some((bytes, payload)) = spec {
         records.push(record("spec.baselined", payload, actor.clone(), None, None));
         spec_bytes = Some(bytes);
     }
@@ -5093,12 +5179,17 @@ fn validate_spec(path: &Path, bytes: &[u8]) -> R<SpecDoc> {
         .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
     let doc = parse_spec_doc(text)
         .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-    for (i, item) in doc.items.iter().enumerate() {
-        if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or("")).is_some() {
+    let payload = json!({
+        "items": &doc.items,
+        "assumptions": &doc.assumptions,
+        "decision_sources": &doc.decision_sources,
+    });
+    for (field, text) in af_core::secret::free_strings("spec.baselined", &payload) {
+        if af_core::secret::secret_shaped(text).is_some() {
             return Err(refuse(
                 "secret_shaped",
                 format!(
-                    "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove \
+                    "spec.baselined.payload.{field} is secret-shaped; remove \
                      the credential from the SPEC and start again — nothing was recorded"
                 ),
             ));
@@ -5251,6 +5342,9 @@ fn read_spec_arg(
     if !is_lexical_c0_spec(leader, cwd, spec) {
         let path = cwd.join(spec);
         let bytes = open_start_input(None, &path).and_then(|mut file| {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("not a regular file"));
+            }
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
             Ok(bytes)
@@ -5377,6 +5471,7 @@ fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
     plan_inputs(opts, ctx, &decls, route.as_ref())?;
     providers(opts)?;
     validate_spec_text(opts, ctx)?;
+    start_policy(opts, &decls)?;
     Ok(())
 }
 
@@ -5585,18 +5680,30 @@ fn in_start_checkout<T>(ctx: &Ctx, call: impl FnOnce(&Path) -> R<T>) -> R<T> {
     result
 }
 
+fn open_nonblock_readonly(path: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    Ok(fs::File::from(fd))
+}
+
 fn open_start_input(opened: Option<&OpenedStartCheckout>, path: &Path) -> io::Result<fs::File> {
     use rustix::fs::{OFlags, readlinkat};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
 
     let Some(opened) = opened.filter(|opened| path.starts_with(&opened.path)) else {
-        return fs::File::open(path);
+        return open_nonblock_readonly(path);
     };
     let mut target = path.to_path_buf();
     'resolve: for _ in 0..40 {
         let Ok(relative) = target.strip_prefix(&opened.path) else {
-            return fs::File::open(target);
+            return open_nonblock_readonly(&target);
         };
         let mut parts = relative.components();
         let mut dir = opened.workspace.try_clone()?;
@@ -5771,7 +5878,7 @@ fn verify_registration(ctx: &Ctx) -> R<()> {
 }
 
 fn check_hold(ctl: &crate::control::ControlState) -> R<()> {
-    if ctl.hold.is_some() {
+    if ctl.is_held() {
         return Err(refuse("on_hold", "the repository is on hold"));
     }
     Ok(())
@@ -5796,6 +5903,9 @@ fn read_step0_spec(
     let path = cwd.join(spec_arg);
     let bytes = open_start_input(opened, &path)
         .and_then(|mut file| {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("not a regular file"));
+            }
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
             Ok(bytes)
@@ -5821,15 +5931,20 @@ fn validate_spec_text(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> 
             .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
         let doc = parse_spec_doc(&text)
             .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-        for (i, item) in doc.items.iter().enumerate() {
-            if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or("")).is_some()
-            {
+        let payload = json!({
+            "items": &doc.items,
+            "assumptions": &doc.assumptions,
+            "decision_sources": &doc.decision_sources,
+        });
+        for (field, text) in af_core::secret::free_strings("spec.baselined", &payload) {
+            if af_core::secret::secret_shaped(text).is_some() {
                 return Err(refuse(
                     "secret_shaped",
                     format!(
-                        "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
+                        "spec.baselined.payload.{field} is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
                     ),
-                ).into());
+                )
+                .into());
             }
         }
         let trace = doc
@@ -6146,10 +6261,42 @@ fn prepare_request(
         let ctl_state = crate::control::read(&ctx.common)
             .map_err(|e| fail("io", format!("{e}")))?
             .unwrap_or_default();
-        check_hold(&ctl_state)?;
+        if !crate::seams::disabled("start_common_checks") {
+            check_hold(&ctl_state)?;
+        }
         let (root, delegated) = start_scope(&ctx.common, state, None)?;
         let scope_root = root.map(|root| root.path().to_string_lossy().into_owned());
         let caller_in_scope = classify(scope_root.as_deref())?;
+        if !crate::seams::disabled("start_common_checks") {
+            let ctl_policy = if caller_in_scope {
+                crate::control::HolderKillPolicy::Never
+            } else {
+                crate::control::HolderKillPolicy::AfterOwnerAge
+            };
+            let ctl_lock = crate::control::TimedLock::acquire(
+                &crate::control::control_lock_path(&ctx.common),
+                "start-check",
+                std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+                ctl_policy,
+            )
+            .map_err(|e| match e {
+                crate::control::LockError::Busy(m) => Refusal {
+                    rc: 3,
+                    code: "busy",
+                    message: m,
+                    extra: Map::new(),
+                },
+                crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
+            })?;
+            let ctl_state = crate::control::read(&ctx.common)
+                .map_err(|e| fail("io", format!("{e}")))?
+                .unwrap_or_default();
+            if ctl_state.is_held() {
+                drop(ctl_lock);
+                return Err(refuse("on_hold", "repository is on hold"));
+            }
+            drop(ctl_lock);
+        }
         return Ok(PreparedRequest::Proceed {
             run_id: None,
             scope_root,
@@ -6386,6 +6533,40 @@ fn prepare_request(
         && !caller_in_scope
         && !classify(scope_root.as_deref())?
     {
+        let join_lock = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(&ctx.common),
+            "start-scope-join",
+            std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+            ctl_policy,
+        )
+        .map_err(|e| match e {
+            crate::control::LockError::Busy(m) => Refusal {
+                rc: 3,
+                code: "busy",
+                message: m,
+                extra: Map::new(),
+            },
+            crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
+        })?;
+        let ctl_state = crate::control::read(&ctx.common)
+            .map_err(|e| fail("io", format!("{e}")))?
+            .unwrap_or_default();
+        if ctl_state.is_held() {
+            return Err(refuse("on_hold", "repository is on hold"));
+        }
+        if ctl_state.cancellation(req_id).is_some() {
+            return Err(refuse(
+                "start_cancelled",
+                format!("start request {req_id} was cancelled"),
+            ));
+        }
+        match crate::control::run_ledger_state(&ctx.common, &run_id) {
+            crate::control::LedgerState::Valid(_, _) => {
+                return Ok(PreparedRequest::AlreadyCommitted(run_id));
+            }
+            crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
+            crate::control::LedgerState::Absent => {}
+        }
         let start_leaf = root
             .start_scope_with_prefix(req_id, crate::control::use_legacy_start_scope_prefix())
             .map_err(|e| fail("io", format!("start scope: {e}")))?;
@@ -6418,9 +6599,13 @@ fn prepare_request(
                 ));
             }
         }
+        join_lock
+            .verify_lock_inode()
+            .map_err(|e| fail("io", format!("control.lock: {e}")))?;
         start_leaf
             .join_self()
             .map_err(|e| fail("io", format!("start scope join: {e}")))?;
+        drop(join_lock);
         seam_fault("start.scope_joined")?;
     }
 
@@ -6805,21 +6990,23 @@ fn write_journaled(
     } else {
         crate::control::HolderKillPolicy::AfterOwnerAge
     };
-    let ctl_lock = crate::control::TimedLock::acquire(
-        &crate::control::control_lock_path(common),
-        "start-genesis",
-        std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
-        ctl_policy,
-    )
-    .map_err(|e| match e {
-        crate::control::LockError::Busy(m) => Refusal {
-            rc: 3,
-            code: "busy",
-            message: m,
-            extra: Map::new(),
-        },
-        crate::control::LockError::Io(ioe) => io_fail("control.lock", ioe),
-    })?;
+    let mut ctl_lock = Some(
+        crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(common),
+            "start-genesis",
+            std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+            ctl_policy,
+        )
+        .map_err(|e| match e {
+            crate::control::LockError::Busy(m) => Refusal {
+                rc: 3,
+                code: "busy",
+                message: m,
+                extra: Map::new(),
+            },
+            crate::control::LockError::Io(ioe) => io_fail("control.lock", ioe),
+        })?,
+    );
     verify_registration(ctx)?;
     ensure_current_kit(ctx)?;
     let ctl_state = crate::control::read(common)
@@ -6833,7 +7020,10 @@ fn write_journaled(
             format!("start request {req_id} was cancelled before genesis"),
         ));
     }
-    check_hold(&ctl_state)?;
+    let has_ctl = plan.request_id.is_some() || plan.origin.is_some();
+    if has_ctl || !crate::seams::disabled("start_common_checks") {
+        check_hold(&ctl_state)?;
+    }
     match crate::control::run_ledger_state(common, &plan.run) {
         crate::control::LedgerState::Valid(_, _) => {
             return Ok(WriteOutcome::AlreadyCommitted(plan.run.clone()));
@@ -6852,7 +7042,6 @@ fn write_journaled(
             ));
         }
     }
-    let has_ctl = plan.request_id.is_some() || plan.origin.is_some();
     if has_ctl || !crate::seams::disabled("start_common_checks") {
         let eff_state = crate::capacity::resolve_effective_state_root(common)
             .map_err(|(m, _)| fail("io", m))?;
@@ -6873,6 +7062,9 @@ fn write_journaled(
     }
     if crate::seams::fault_fail("start.at_capacity") {
         return Err(refuse("at_capacity", "the repository is at capacity"));
+    }
+    if crate::seams::disabled("final_check_lock") {
+        ctl_lock.take();
     }
     crate::scope::pin_run_scope(
         common,
@@ -7296,7 +7488,7 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
         if let Some(req_id) = &opts.request_id
             && let Some(ctl_state) =
                 crate::control::read(&ctx.common).map_err(|e| fail("io", format!("{e}")))?
-            && ctl_state.hold.is_none()
+            && !ctl_state.is_held()
             && let Some(run) = terminal_start_request(&ctx.common, &ctl_state, req_id)?
         {
             return existing_run_report(&ctx, &run);
@@ -7380,6 +7572,9 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
                 .unwrap_or_default();
+            if ctl_state.is_held() {
+                return Err(refuse("on_hold", "repository is on hold"));
+            }
             if ctl_state.cancellation(req_id).is_some() {
                 return Err(refuse(
                     "start_cancelled",
@@ -7419,6 +7614,11 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
                     let fresh_ctl = crate::control::read(&ctx.common)
                         .map_err(|e| fail("io", format!("{e}")))?
                         .unwrap_or_default();
+                    if fresh_ctl.active_hold().is_some() {
+                        drop(rb_ctl_lock);
+                        drop(rb_lock);
+                        return Err(refuse("on_hold", "repository is on hold"));
+                    }
                     if fresh_ctl.cancellation(req_id).is_some() {
                         drop(rb_ctl_lock);
                         drop(rb_lock);
@@ -7543,7 +7743,12 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
                 .unwrap_or_default();
-            check_hold(&ctl_state)?;
+            if opts.request_id.is_some()
+                || opts.origin.is_some()
+                || !crate::seams::disabled("start_common_checks")
+            {
+                check_hold(&ctl_state)?;
+            }
             if let Some(req_id) = &opts.request_id
                 && ctl_state.cancellation(req_id).is_some()
             {
@@ -8420,7 +8625,7 @@ mod tests {
         if linked {
             assert!(matches!(relayed, af_install::Relay::Here));
         } else {
-            assert!(matches!(relayed, af_install::Relay::Exec(..)));
+            assert!(matches!(relayed, af_install::Relay::Exec { .. }));
         }
         let decls = declarations_at(&root, &common).unwrap();
         assert!(!selected_profile_uses_gate_mode(
@@ -8902,6 +9107,59 @@ mod tests {
         assert!(matches_glob("*.properties", "local.properties"));
         assert!(!matches_glob("*.properties", "local.cfg"));
         assert!(matches_glob("a?c", "abc"));
+    }
+
+    fn check_plain_start_hold_step6(common: &Path) -> R<()> {
+        if crate::seams::disabled("start_common_checks") {
+            return Ok(());
+        }
+        let ctl_state = crate::control::read(common)
+            .map_err(|e| fail("io", format!("{e}")))?
+            .unwrap_or_default();
+        check_hold(&ctl_state)
+    }
+
+    #[test]
+    fn plain_start_step6_propagates_control_ledger_errors() {
+        let common =
+            std::env::temp_dir().join(format!("af-start-step6-control-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&common);
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        fs::write(
+            common.join("agent-flow").join("control.jsonl"),
+            b"not-json\n",
+        )
+        .unwrap();
+
+        let corrupt_err = check_plain_start_hold_step6(&common).unwrap_err();
+        assert_eq!(corrupt_err.rc, 1);
+        assert_eq!(corrupt_err.code, "io");
+
+        fs::remove_file(common.join("agent-flow").join("control.jsonl")).unwrap();
+        let lock = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(&common),
+            "start-step6-test",
+            std::time::Duration::from_secs(1),
+            crate::control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        crate::control::append_under_lock(
+            &common,
+            &lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "pause", "by": "human"}),
+        )
+        .unwrap();
+        let held_err = check_plain_start_hold_step6(&common).unwrap_err();
+        assert_eq!(held_err.rc, 2);
+        assert_eq!(held_err.code, "on_hold");
+
+        crate::control::append_under_lock(&common, &lock, "hold.cleared", json!({"gen": 1}))
+            .unwrap();
+        assert!(check_plain_start_hold_step6(&common).is_ok());
+
+        drop(lock);
+        fs::remove_dir_all(&common).unwrap();
     }
 
     #[test]

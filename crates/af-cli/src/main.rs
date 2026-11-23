@@ -48,6 +48,7 @@ mod export;
 mod findings;
 mod gitctl;
 mod gradle;
+mod hold;
 mod hook;
 mod host;
 mod incident;
@@ -160,7 +161,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 49] = [
+const KNOWN: [&str; 50] = [
     "abort",
     "boundary",
     "cancel",
@@ -174,6 +175,7 @@ const KNOWN: [&str; 49] = [
     "fsck",
     "gc",
     "handoff",
+    "hold",
     "hook",
     "host",
     "incident",
@@ -215,7 +217,7 @@ const KNOWN: [&str; 49] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 16] = [
+const SELF_HANDLED: [&str; 17] = [
     "--version",
     "install",
     "uninstall",
@@ -228,6 +230,7 @@ const SELF_HANDLED: [&str; 16] = [
     "abort",
     "pause",
     "resume",
+    "hold",
     "reconcile",
     "tools",
     "project",
@@ -278,6 +281,7 @@ enum Command {
     Abort(lifecycle::AbortOpts),
     Pause(lifecycle::PauseOpts),
     Resume(lifecycle::ResumeOpts),
+    Hold(hold::HoldOpts),
     VerifyDone(lifecycle::Select),
     Install(Vec<String>),
     Uninstall(Vec<String>),
@@ -429,6 +433,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["resume", "--help" | "-h"] => Some(Command::Help(lifecycle::RESUME_USAGE)),
         ["pause", rest @ ..] => lifecycle::parse_pause(rest).map(Command::Pause),
         ["resume", rest @ ..] => lifecycle::parse_resume(rest).map(Command::Resume),
+        ["hold", rest @ ..] => hold::parse(rest).map(Command::Hold),
         ["verify-done", rest @ ..] => lifecycle::parse_verify_done(rest).map(Command::VerifyDone),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
@@ -899,6 +904,41 @@ fn delegate_install(record: &af_install::kitjson::KitRecord, args: &[String]) ->
     Err((format!("cannot run the kit origin {path}: {error}"), 1))
 }
 
+fn legacy_relay_uses_local_status(common: &Path, verb: &str) -> Result<bool, (String, u8)> {
+    let _publication = if matches!(verb, "start" | "continue" | "run-tasks") {
+        Some(
+            control::TimedLock::acquire(
+                &control::control_lock_path(common),
+                "legacy-relay",
+                std::time::Duration::from_secs(control::DEFAULT_LOCK_SECS),
+                control::HolderKillPolicy::Never,
+            )
+            .map_err(|e| match e {
+                control::LockError::Busy(why) => (format!("busy: {why}"), 3),
+                control::LockError::Io(e) => (format!("control.lock: {e}"), 1),
+            })?,
+        )
+    } else {
+        None
+    };
+    legacy_relay_status_policy(verb, control::read(common))
+}
+
+fn legacy_relay_status_policy(
+    verb: &str,
+    state: Result<Option<control::ControlState>, control::ControlError>,
+) -> Result<bool, (String, u8)> {
+    match state {
+        Ok(state) if state.as_ref().is_none_or(|state| state.latest_hold_gen == 0) => Ok(false),
+        _ if verb == "status" => Ok(true),
+        Ok(_) => Err((
+            "kit_too_old: the installed kit cannot process hold history; use af abort or af reconcile for recovery".to_owned(),
+            78,
+        )),
+        Err(e) => Err((format!("control ledger read: {e}"), 1)),
+    }
+}
+
 fn install_help(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--help" || arg == "-h")
 }
@@ -1065,6 +1105,7 @@ fn install(args: &[String]) -> Outcome {
         bytes: &bytes,
         version: VERSION,
     };
+    inst::check_executable_not_executing(&leader, &bytes)?;
     let install_locks = if linked {
         seams::fault("kit.recover_selected")?;
         let installed = af_install::kitjson::read(&layout);
@@ -1317,6 +1358,7 @@ fn run(
         }
         Command::Pause(opts) => lifecycle::pause_cmd(opts, pause_request_lock),
         Command::Resume(opts) => lifecycle::resume_cmd(opts),
+        Command::Hold(opts) => hold::run(opts),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
@@ -1702,6 +1744,23 @@ fn main() -> ExitCode {
     }) {
         return write_all("", &format!("af: {why}\n"), code);
     }
+    if verb == "hold" {
+        let scope_cls = principal::classify_scope(None, None);
+        if matches!(
+            scope_cls,
+            principal::ScopeClass::WorkerLeaf
+                | principal::ScopeClass::ControlOrTaskLeaf
+                | principal::ScopeClass::StartScope
+                | principal::ScopeClass::RoleScope
+                | principal::ScopeClass::Error
+        ) {
+            return write_all(
+                "",
+                "af: forbidden_in_leaf: hold is forbidden inside a leaf (CONTRACTS.md §5.3); nothing was written\n",
+                2,
+            );
+        }
+    }
     if !seams::disabled("pin_verb_guard")
         && let Some((code, why)) =
             gate_pin_verb(&args, || principal::classify_scope_detail(None, None))
@@ -1828,91 +1887,161 @@ fn main() -> ExitCode {
         };
         let (word, why) = match relay {
             af_install::Relay::Here => ("", String::new()),
-            af_install::Relay::Exec(file, path, stale) => {
+            af_install::Relay::Exec {
+                file,
+                path,
+                common,
+                stale,
+                hold_protocol,
+                start_args_m0,
+            } => {
                 if verb == "start"
                     && let Err((message, code)) =
                         start::validate_relay_task(&args[1..], raw.last().map(OsString::as_os_str))
                 {
                     return write_all("", &format!("af: {message}\n"), code);
                 }
-                if verb != "doctor"
-                    && let Some(warning) = stale
-                {
-                    let _ = writeln!(io::stderr().lock(), "{warning}");
+                let mut recover_status_here = false;
+                if !hold_protocol {
+                    if args[0] == "start"
+                        && start_args_m0
+                        && let Err(r) = start::validate_legacy_relay(&args[1..])
+                    {
+                        drop(start_relay_lock);
+                        return write_all(
+                            &line(&json!({"refused": r.code, "message": r.message})),
+                            &format!("af: {}: {}\n", r.code, r.message),
+                            r.rc,
+                        );
+                    }
+                    match legacy_relay_uses_local_status(&common, &args[0]) {
+                        Ok(local_status) => recover_status_here = local_status,
+                        Err((why, _)) if args[0] == "hook" => {
+                            drop(start_relay_lock);
+                            return write_all(
+                                "",
+                                &format!("af hook: {why}; no judgement made\n"),
+                                0,
+                            );
+                        }
+                        Err((why, code)) => {
+                            drop(start_relay_lock);
+                            return write_all("", &format!("af: {why}\n"), code);
+                        }
+                    }
                 }
-                let legacy_start = if let (Some((kit, catalog)), Some((cwd, common, leader))) =
-                    (&installed_catalog, &start_repo)
-                {
-                    if !kit.matches_catalog_binary(&file) {
+                if recover_status_here {
+                    ("", String::new())
+                } else {
+                    if verb != "doctor"
+                        && let Some(warning) = stale
+                    {
+                        let _ = writeln!(io::stderr().lock(), "{warning}");
+                    }
+                    let legacy_start = if let (Some((kit, catalog)), Some((cwd, common, leader))) =
+                        (&installed_catalog, &start_repo)
+                    {
+                        if !kit.matches_catalog_binary(&file) {
+                            return write_all(
+                                "",
+                                "af: the kit changed during start; run af start again\n",
+                                3,
+                            );
+                        }
+                        if let Err((msg, code)) = start::validate_installed_start(
+                            &args[1..],
+                            cwd,
+                            leader,
+                            common,
+                            catalog,
+                        ) {
+                            return write_all("", &format!("af: {msg}\n"), code);
+                        }
+                        kit.needs_legacy_start().then_some((cwd, common, leader))
+                    } else {
+                        None
+                    };
+                    if let Some((cwd, common, leader)) = legacy_start {
+                        if let Err((msg, code)) = registry::auto_register_legacy(common, leader) {
+                            return write_all("", &format!("af: {msg}\n"), code);
+                        }
+                        let relay_args = start::rewrite_legacy_c0_spec(&raw[1..], cwd, leader);
+                        let status = match relay_command(&file, &argv0, &relay_args)
+                            .and_then(|mut cmd| af_sandbox::spawn_with_pdeathsig(&mut cmd))
+                        {
+                            Ok(mut child) => {
+                                drop(start_relay_lock);
+                                child.wait()
+                            }
+                            Err(e) => {
+                                drop(start_relay_lock);
+                                Err(e)
+                            }
+                        };
+                        return match status {
+                            Ok(status) => {
+                                use std::os::unix::process::ExitStatusExt;
+                                ExitCode::from(
+                                    status
+                                        .code()
+                                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+                                        as u8,
+                                )
+                            }
+                            Err(e)
+                                if e.raw_os_error()
+                                    == Some(rustix::io::Errno::TXTBSY.raw_os_error()) =>
+                            {
+                                write_all(
+                                    "",
+                                    "af: busy: installed kit replacement is in progress; retry the command\n",
+                                    3,
+                                )
+                            }
+                            Err(e) => write_all(
+                                "",
+                                &format!("af: cannot run {}: {e}\n", path.display()),
+                                1,
+                            ),
+                        };
+                    }
+                    drop(start_relay_lock);
+                    let error = if matches!(parse(&args), Some(Command::Status(opts)) if opts.board)
+                        && af_install::self_installation().is_none()
+                    {
+                        match relay_board(&file, &argv0, &raw[1..]) {
+                            Ok(code) => return code,
+                            Err(error) => error,
+                        }
+                    } else if verb == "doctor" {
+                        match relay_doctor(&file, &argv0, &raw[1..]) {
+                            Ok(code) => return code,
+                            Err(error) => error,
+                        }
+                    } else {
+                        exec_fd(&file, &argv0, &raw[1..])
+                    };
+                    if error.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) {
+                        if args[0] == "hook" {
+                            return write_all(
+                                "",
+                                "af hook: busy: installed kit replacement is in progress; no judgement made\n",
+                                0,
+                            );
+                        }
                         return write_all(
                             "",
-                            "af: the kit changed during start; run af start again\n",
+                            "af: busy: installed kit replacement is in progress; retry the command\n",
                             3,
                         );
                     }
-                    if let Err((msg, code)) =
-                        start::validate_installed_start(&args[1..], cwd, leader, common, catalog)
-                    {
-                        return write_all("", &format!("af: {msg}\n"), code);
-                    }
-                    kit.needs_legacy_start().then_some((cwd, common, leader))
-                } else {
-                    None
-                };
-                if let Some((cwd, common, leader)) = legacy_start {
-                    if let Err((msg, code)) = registry::auto_register_legacy(common, leader) {
-                        return write_all("", &format!("af: {msg}\n"), code);
-                    }
-                    let relay_args = start::rewrite_legacy_c0_spec(&raw[1..], cwd, leader);
-                    let status = match relay_command(&file, &argv0, &relay_args)
-                        .and_then(|mut cmd| af_sandbox::spawn_with_pdeathsig(&mut cmd))
-                    {
-                        Ok(mut child) => {
-                            drop(start_relay_lock);
-                            child.wait()
-                        }
-                        Err(e) => {
-                            drop(start_relay_lock);
-                            Err(e)
-                        }
-                    };
-                    return match status {
-                        Ok(status) => {
-                            use std::os::unix::process::ExitStatusExt;
-                            ExitCode::from(
-                                status
-                                    .code()
-                                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
-                                    as u8,
-                            )
-                        }
-                        Err(e) => {
-                            write_all("", &format!("af: cannot run {}: {e}\n", path.display()), 1)
-                        }
-                    };
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "af: cannot run {}: {error}",
+                        path.display()
+                    );
+                    return ExitCode::from(1);
                 }
-                drop(start_relay_lock);
-                let error = if matches!(parse(&args), Some(Command::Status(opts)) if opts.board)
-                    && af_install::self_installation().is_none()
-                {
-                    match relay_board(&file, &argv0, &raw[1..]) {
-                        Ok(code) => return code,
-                        Err(error) => error,
-                    }
-                } else if verb == "doctor" {
-                    match relay_doctor(&file, &argv0, &raw[1..]) {
-                        Ok(code) => return code,
-                        Err(error) => error,
-                    }
-                } else {
-                    exec_fd(&file, &argv0, &raw[1..])
-                };
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "af: cannot run {}: {error}",
-                    path.display()
-                );
-                return ExitCode::from(1);
             }
             af_install::Relay::KitTooOld {
                 required,
@@ -2273,11 +2402,14 @@ mod tests {
         assert!(!relayable(&words(&["scope", "init"])));
         assert!(!relayable(&words(&["work"])));
         assert!(!relayable(&words(&["abort"])));
+        assert!(!relayable(&words(&["reconcile"])));
         assert!(!relayable(&words(&["pause"])));
         assert!(!relayable(&words(&["resume"])));
+        assert!(!relayable(&words(&["hold"])));
         assert!(KNOWN.contains(&"work"));
         assert!(KNOWN.contains(&"pause"));
         assert!(KNOWN.contains(&"resume"));
+        assert!(KNOWN.contains(&"hold"));
         assert!(matches!(
             parse(&words(&["scope", "init"])),
             Some(Command::Scope(_))
@@ -2289,6 +2421,37 @@ mod tests {
         }
         for verb in af_boundary::LIFECYCLE_EXEMPT {
             assert!(KNOWN.contains(&verb));
+        }
+    }
+
+    #[test]
+    fn legacy_relay_refuses_execution_after_a_hold_even_when_cleared() {
+        let active_hold = control::HoldSet {
+            r#gen: 1,
+            mode: "pause".into(),
+            by: "human".into(),
+        };
+        for verb in ["status", "start", "continue", "run-tasks", "hook"] {
+            assert_eq!(legacy_relay_status_policy(verb, Ok(None)), Ok(false));
+            assert_eq!(
+                legacy_relay_status_policy(verb, Ok(Some(control::ControlState::default()))),
+                Ok(false)
+            );
+        }
+        for active_hold in [Some(active_hold), None] {
+            let mut state = control::ControlState::default();
+            state.active_hold = active_hold;
+            state.latest_hold_gen = 1;
+            assert_eq!(
+                legacy_relay_status_policy("status", Ok(Some(state.clone()))),
+                Ok(true)
+            );
+            for verb in ["start", "continue", "run-tasks", "hook"] {
+                let (why, code) =
+                    legacy_relay_status_policy(verb, Ok(Some(state.clone()))).unwrap_err();
+                assert_eq!(code, 78, "{verb}");
+                assert!(why.starts_with("kit_too_old:"), "{why}");
+            }
         }
     }
 

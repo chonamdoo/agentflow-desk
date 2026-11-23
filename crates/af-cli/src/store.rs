@@ -617,6 +617,25 @@ impl RunDir {
         Ok(Some(bytes))
     }
 
+    pub(crate) fn read_sidecar(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let fd = match openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(io::Error::from(e)),
+        };
+        if !rustix::fs::FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
+            return Err(io::Error::other(format!("{name} is not a regular file")));
+        }
+        let mut bytes = Vec::new();
+        File::from(fd).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
     pub(crate) fn read_sidecar_bounded(&self, name: &str, max_bytes: u64) -> Option<Vec<u8>> {
         af_boundary::repo::read_regular_file_at(&self.dir, Path::new(name), Some(max_bytes))
             .map(|(bytes, _)| bytes)
@@ -1458,6 +1477,25 @@ impl RunDir {
             Ok(_) => Ok(true),
             Err(rustix::io::Errno::NOENT) => Ok(false),
             Err(errno) => Err(errno.into()),
+        }
+    }
+
+    pub fn read_abort_intent(&self) -> io::Result<Option<crate::scope::AbortIntent>> {
+        crate::scope::read_abort_intent_in_dirfd(&self.dir, &self.run)
+    }
+
+    pub(crate) fn valid_aborted_marker(&self) -> io::Result<bool> {
+        crate::scope::valid_aborted_marker_in_dirfd(&self.dir, self)
+    }
+
+    pub(crate) fn aborted_marker_for_recovery(&self) -> io::Result<crate::scope::AbortedMarker> {
+        use crate::scope::AbortedMarker;
+
+        match self.valid_aborted_marker() {
+            Ok(true) => Ok(AbortedMarker::Valid),
+            Ok(false) => Ok(AbortedMarker::Missing),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(AbortedMarker::Invalid),
+            Err(e) => Err(e),
         }
     }
 

@@ -98,7 +98,14 @@ pub enum Relay {
     /// Execute the verified installed binary through this fd; the warning
     /// is the stale-installation line when this origin is another kit
     /// (packaging r1 §4.2·§4.3, display only).
-    Exec(File, PathBuf, Option<String>),
+    Exec {
+        file: File,
+        path: PathBuf,
+        common: PathBuf,
+        stale: Option<String>,
+        hold_protocol: bool,
+        start_args_m0: bool,
+    },
     /// No installation was found (outside a repository, or not installed).
     NotFound(String),
     /// The installation is damaged or does not verify — including the
@@ -129,13 +136,41 @@ fn self_moved(record: &KitRecord) -> bool {
 /// `kit.stale_origin` uses the same judgement).
 pub fn stale_origin(record: &KitRecord) -> Option<(String, String)> {
     let installed = record.str_at("kit", "artifact_digest")?;
-    let bytes = std::fs::read(self_exe().ok()?).ok()?;
-    let here = fsutil::sha256_hex(&bytes);
-    (here != installed).then(|| (installed.to_owned(), here))
+    let here = self_digest()?;
+    (here != installed).then(|| (installed.to_owned(), here.to_owned()))
 }
 
-/// The stale-installation warning (§32.x 1b-install-maint): this origin's
-/// bytes are not the installed kit's `kit.artifact_digest`.
+pub(crate) fn self_digest() -> Option<&'static str> {
+    static SHA256: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SHA256
+        .get_or_init(|| {
+            self_exe()
+                .and_then(std::fs::read)
+                .ok()
+                .map(|b| fsutil::sha256_hex(&b))
+        })
+        .as_deref()
+}
+
+fn records_hold_protocol(record: &KitRecord, layout: &Layout) -> bool {
+    record.has_capability("afdesk/1")
+        && record.value["kit"]["start_checks_hold"].as_bool() == Some(true)
+        && record.str_at("kit", "artifact_digest") == Some(record.binary_sha256())
+        && record.binary_path() == layout.binary()
+        && record.str_at("root", "common_dir").map(Path::new) == Some(layout.common.as_path())
+}
+
+/// Verify the installed binary and its installation record's K11 protocol marker.
+pub fn verified_hold_protocol(leader: &Path, common: &Path) -> bool {
+    let layout = Layout::new(leader, common);
+    let Installed::Present(record) = kitjson::read(&layout) else {
+        return false;
+    };
+    record.moved_from(&layout).is_none()
+        && records_hold_protocol(&record, &layout)
+        && launcher::verify_binary(&record).is_ok()
+}
+
 fn stale_warning(record: &KitRecord) -> Option<String> {
     let (installed, here) = stale_origin(record)?;
     Some(format!(
@@ -278,7 +313,14 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
                 if launcher::is_running(&file) {
                     return Relay::Here;
                 }
-                Relay::Exec(file, record.binary_path(), stale_warning(&record))
+                Relay::Exec {
+                    file,
+                    path: record.binary_path(),
+                    hold_protocol: records_hold_protocol(&record, &layout),
+                    common,
+                    stale: stale_warning(&record),
+                    start_args_m0: !record.has_capability("afdesk/2"),
+                }
             }
             Err(why) => Relay::Unverified(why),
         },
@@ -324,6 +366,90 @@ pub fn asset_bytes(path: &str) -> Option<&'static [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_protocol_requires_a_marker_bound_to_the_installed_binary() {
+        let leader = Path::new("/repo");
+        let layout = Layout::new(leader, &leader.join(".git"));
+        let digest = "a".repeat(64);
+        let mut record = KitRecord::parse(
+            &serde_json::to_vec(&serde_json::json!({
+                "schema": kitjson::SCHEMA,
+                "generation": 1,
+                "kit": {
+                    "version": "2.0.0-alpha.0",
+                    "target": "x86_64-unknown-linux-musl",
+                    "artifact_digest": digest,
+                    "capabilities": ["afdesk/1"],
+                },
+                "root": {"leader": leader, "common_dir": layout.common},
+                "binary": {"path": layout.binary(), "sha256": digest},
+                "hooks": {},
+                "managed_hooks": {},
+                "host_registrations": {},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(!records_hold_protocol(&record, &layout));
+        record.value.get_mut("kit").unwrap()["start_checks_hold"] = true.into();
+        assert!(records_hold_protocol(&record, &layout));
+        record.value.get_mut("binary").unwrap()["sha256"] = "b".repeat(64).into();
+        assert!(!records_hold_protocol(&record, &layout));
+    }
+
+    #[test]
+    fn verified_hold_protocol_verifies_installed_binary_and_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "af-install-hold-proto-{}",
+            repoid::uuidv7().unwrap()
+        ));
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let layout = Layout::new(&leader, &common);
+        std::fs::create_dir_all(layout.binary().parent().unwrap()).unwrap();
+        let bin_bytes = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(layout.binary(), bin_bytes).unwrap();
+        std::fs::set_permissions(layout.binary(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = fsutil::sha256_hex(bin_bytes);
+
+        let write_kit = |start_checks_hold: Option<bool>| {
+            let mut kit = serde_json::json!({
+                "version": "2.0.0-alpha.0",
+                "target": "test-target",
+                "artifact_digest": digest,
+                "capabilities": ["afdesk/1"],
+            });
+            if let Some(flag) = start_checks_hold {
+                kit["start_checks_hold"] = flag.into();
+            }
+            let record = serde_json::json!({
+                "schema": kitjson::SCHEMA,
+                "generation": 1,
+                "kit": kit,
+                "root": {"leader": leader, "common_dir": common},
+                "binary": {"path": layout.binary(), "sha256": digest},
+                "hooks": {},
+                "managed_hooks": {},
+                "host_registrations": {},
+            });
+            std::fs::write(layout.kit_json(), serde_json::to_vec(&record).unwrap()).unwrap();
+        };
+
+        write_kit(None);
+        assert!(!verified_hold_protocol(&leader, &common));
+        write_kit(Some(false));
+        assert!(!verified_hold_protocol(&leader, &common));
+        write_kit(Some(true));
+        assert!(verified_hold_protocol(&leader, &common));
+
+        std::fs::write(layout.binary(), b"tampered").unwrap();
+        assert!(!verified_hold_protocol(&leader, &common));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn asset_paths_are_sorted_relative_and_unique() {

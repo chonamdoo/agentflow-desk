@@ -502,6 +502,10 @@ fn locked_records(
             f.run
         )));
     }
+    crate::scope::check_not_held(&f.common, &f.run)?;
+    if crate::scope::is_run_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", f.run), 2));
+    }
     if runsel::ended(&records) {
         // A change after the run ended is a new run (R11 §2.1 C8).
         return Err(refuse(format!(

@@ -505,6 +505,21 @@ pub fn uninstall<G>(
         Ok(l) => l,
         Err(e) => return out.refuse(format!("{e} — nothing was written")),
     };
+    #[cfg(target_os = "linux")]
+    let _retired_executable = if let Ok(Some(bytes)) = root.read(Path::new(BINARY))
+        && crate::self_digest() != Some(fsutil::sha256_hex(&bytes).as_str())
+    {
+        match root.fence_executable_replacement(Path::new(BINARY), None) {
+            Ok(fence) => fence,
+            Err(e) => {
+                return out.refuse(format!(
+                    "cannot retire the installed executable: {e} — nothing was written"
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let _creation = match hold_creation_lock(&layout) {
         Ok(f) => f,
         Err(e) => return out.refuse(e),

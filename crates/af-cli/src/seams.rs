@@ -47,6 +47,10 @@ pub const FAULT_POINTS: &[&str] = &[
     "verify.unlocked",
     "verify.provisioned",
     "verify.leaf_admitted",
+    "review.before_launch",
+    "review.between_slots",
+    "review.collected",
+    "sweep.scan_budget_elapsed",
     "start.before_create_lock",
     "abort.tombstoned",
     "ledger.corrupt_on_read",
@@ -65,6 +69,8 @@ pub const FAULT_POINTS: &[&str] = &[
     "pause.request_observed",
     "pause.frozen",
     "pause.recorded",
+    "hold.recorded",
+    "hold.first_pass",
     "resume.reconciled",
     "resume.before_append",
     "reconcile.pause_cleanup",
@@ -118,6 +124,9 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "apply_human_only",
     "req_owner_check",
     "recheck_empty",
+    "hold_obligation",
+    "obligation_paused",
+    "final_check_lock",
     "observe_mode",
     "disposable_checkout",
     "observe_order",
@@ -788,8 +797,10 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 69);
-        assert_eq!(devices.len(), 50);
+        assert_eq!(points.len(), FAULT_POINTS.len());
+        assert_eq!(devices.len(), DISABLE_DEVICES.len());
+        assert_eq!(points.len(), 75);
+        assert_eq!(devices.len(), 53);
         assert!(devices.contains("worker_dedicated_pgrp"));
         assert!(devices.contains("guard_parallel_reconcile"));
         assert!(devices.contains("start_common_checks"));
@@ -800,6 +811,11 @@ mod tests {
         assert!(points.contains("pause.request_observed"));
         assert!(points.contains("pause.frozen"));
         assert!(points.contains("pause.recorded"));
+        assert!(points.contains("hold.recorded"));
+        assert!(points.contains("hold.first_pass"));
+        assert!(points.contains("review.before_launch"));
+        assert!(points.contains("review.collected"));
+        assert!(points.contains("sweep.scan_budget_elapsed"));
         assert!(points.contains("cleanup.prepared_unlinked"));
         assert!(points.contains("cleanup.receipt_unlinked"));
         assert!(points.contains("cleanup.before_sync"));
@@ -814,6 +830,9 @@ mod tests {
         assert!(devices.contains("apply_human_only"));
         assert!(devices.contains("req_owner_check"));
         assert!(devices.contains("recheck_empty"));
+        assert!(devices.contains("hold_obligation"));
+        assert!(devices.contains("obligation_paused"));
+        assert!(devices.contains("final_check_lock"));
         assert!(devices.contains("observe_mode"));
         assert!(devices.contains("disposable_checkout"));
         assert!(devices.contains("observe_order"));

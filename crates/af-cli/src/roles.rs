@@ -723,25 +723,25 @@ fn global_hold_active(state: &Path) -> Result<bool, String> {
                         .map_err(|e| {
                             format!("global control.jsonl line {lineno}: invalid hold.set: {e}")
                         })?;
-                    if p.generation <= last_hold_gen || p.by.is_empty() {
+                    if p.r#gen <= last_hold_gen || p.by.is_empty() {
                         return Err(format!(
                             "global control.jsonl line {lineno}: invalid hold.set generation or actor"
                         ));
                     }
-                    last_hold_gen = p.generation;
-                    active_hold_gen = Some(p.generation);
+                    last_hold_gen = p.r#gen;
+                    active_hold_gen = Some(p.r#gen);
                 }
                 "hold.cleared" => {
                     let p: crate::control::HoldCleared = serde_json::from_value(payload.clone())
                         .map_err(|e| {
                             format!("global control.jsonl line {lineno}: invalid hold.cleared: {e}")
                         })?;
-                    if p.generation == 0 {
+                    if p.r#gen == 0 {
                         return Err(format!(
                             "global control.jsonl line {lineno}: invalid hold.cleared generation"
                         ));
                     }
-                    if active_hold_gen == Some(p.generation) {
+                    if active_hold_gen == Some(p.r#gen) {
                         active_hold_gen = None;
                     }
                 }
@@ -771,7 +771,7 @@ fn check_role_gate_hold(state: &Path, project: &str, common: Option<&Path>) -> O
     };
     if let Some(repo_common) = resolved_common {
         match crate::control::read(&repo_common) {
-            Ok(Some(ctl)) if ctl.hold.is_some() => {
+            Ok(Some(ctl)) if ctl.is_held() => {
                 return Some("repository is on hold".to_owned());
             }
             Ok(_) => {}

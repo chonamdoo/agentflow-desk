@@ -1820,6 +1820,50 @@ mod linux {
             }
         }
 
+        pub fn open_recorded_path(path: &Path) -> io::Result<Option<Root>> {
+            split_abs_normal_components(path)?;
+            let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+            let mount = parse_mountinfo(&mountinfo)
+                .into_iter()
+                .filter(|mount| path.starts_with(&mount.mount_point))
+                .max_by_key(|mount| mount.mount_point.as_os_str().len())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "recorded root is outside cgroup2",
+                    )
+                })?;
+            let (mut dir, mut actual, mnt_id) = open_verified_cgroup2_root(&mount.mount_point)?;
+            if mnt_id != mount.mount_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "recorded root mount changed",
+                ));
+            }
+            let relative = path
+                .strip_prefix(&mount.mount_point)
+                .map_err(io::Error::other)?;
+            for part in relative {
+                let name = part.to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "recorded root is not UTF-8")
+                })?;
+                let child = match openat(&dir, part, DIR_NOFOLLOW_FLAGS, Mode::empty()) {
+                    Ok(child) => child,
+                    Err(rustix::io::Errno::NOENT) => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                };
+                verify_child_cgroup2(mnt_id, &actual, name, &child)?;
+                actual.push(part);
+                dir = child;
+            }
+            Ok(Some(Root {
+                dir,
+                path: actual,
+                mnt_id,
+                grade: GRADE_A.to_owned(),
+            }))
+        }
+
         fn from_dir(
             dir: &Path,
             allow_missing_dir: bool,
@@ -3386,6 +3430,10 @@ mod stub {
                 path: path.to_path_buf(),
                 grade: GRADE_D.to_owned(),
             }))
+        }
+
+        pub fn open_recorded_path(_path: &Path) -> io::Result<Option<Root>> {
+            unsupported()
         }
 
         pub fn ensure_from_run(run_dir: &Path) -> Result<Option<Root>, InitError> {
