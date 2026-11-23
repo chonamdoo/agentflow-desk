@@ -73,6 +73,7 @@ mod registry;
 mod render_cmd;
 mod review;
 mod review_excerpt;
+mod roles;
 mod routing;
 mod runsel;
 mod sandbox_cmd;
@@ -569,6 +570,47 @@ fn is_help_request(args: &[String]) -> bool {
         Some("incident") => incident::is_help_args(&args[1..]),
         _ => false,
     }
+}
+
+fn gate_role_verb(
+    args: &[String],
+    inspect_role: impl FnOnce() -> io::Result<Option<String>>,
+) -> Option<(u8, String)> {
+    if is_help_request(args) || args.first().map(String::as_str) == Some("--version") {
+        return None;
+    }
+    let role = match inspect_role() {
+        Ok(Some(r)) => r,
+        Ok(None) => return None,
+        Err(e) => {
+            return Some((
+                2,
+                format!("forbidden_role: cannot confirm caller outside role scope: {e}"),
+            ));
+        }
+    };
+    let effective = strip_leading_project_args(args);
+    let words: Vec<&str> = effective.iter().map(String::as_str).collect();
+    let verb = words.first().copied();
+    let allowed = match role.as_str() {
+        "pm" => {
+            matches!(verb, Some("status" | "start"))
+                || matches!(
+                    words.as_slice(),
+                    ["composition", "list", "--routing"] | ["kit", "assets", "--list"]
+                )
+        }
+        "orchestrator" => matches!(verb, Some("status")),
+        _ => false,
+    };
+    if allowed {
+        return None;
+    }
+    let verb_label = verb.unwrap_or("");
+    Some((
+        2,
+        format!("forbidden_role: role {role} does not permit command `{verb_label}`"),
+    ))
 }
 
 /// Canonical label for the 14 pin-input write verbs gated pre-`relay` when
@@ -1602,7 +1644,17 @@ fn main() -> ExitCode {
     let mut raw = Vec::new();
     raw.push(argv0.clone());
     let mut copied = 0;
+    let mut verb_pos = 0u8;
     for (index, word) in cli_tokens(&raw_words) {
+        if !word.starts_with('-') {
+            match verb_pos {
+                0 if word == "scope" => verb_pos = 1,
+                0 => verb_pos = 2,
+                1 if matches!(word, "exec" | "end") => break,
+                _ => verb_pos = 2,
+            }
+            continue;
+        }
         let (target, end) = if word == "--project" {
             let Some(target) = raw_words.get(index + 1) else {
                 return write_all("", "af: missing argument for --project\n", 2);
@@ -1645,6 +1697,11 @@ fn main() -> ExitCode {
         return code;
     }
 
+    if let Some((code, why)) = gate_role_verb(&args, || {
+        principal::caller_role_from_cgroup().map(|opt| opt.map(|(role, _, _)| role))
+    }) {
+        return write_all("", &format!("af: {why}\n"), code);
+    }
     if !seams::disabled("pin_verb_guard")
         && let Some((code, why)) =
             gate_pin_verb(&args, || principal::classify_scope_detail(None, None))
@@ -2619,5 +2676,64 @@ mod tests {
             ),
             vec!["afdesk/1", "afdesk/2"]
         );
+    }
+
+    #[test]
+    fn role_verb_gate_restricts_pm_and_orchestrator_from_cgroup_role() {
+        let words = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for allowed in [
+            &["status"][..],
+            &["status", "--board"][..],
+            &["--project", "p1", "status"][..],
+            &["start", "--origin", "x"][..],
+            &["composition", "list", "--routing"][..],
+            &["kit", "assets", "--list"][..],
+        ] {
+            assert_eq!(
+                gate_role_verb(&words(allowed), || Ok(Some("pm".to_owned()))),
+                None
+            );
+        }
+        for forbidden in [
+            &["abort", "--run", "r1"][..],
+            &["pause", "--run", "r1"][..],
+            &["resume", "--run", "r1"][..],
+            &["approve", "--run", "r1"][..],
+            &["merge", "--run", "r1"][..],
+            &["hold"][..],
+            &["continue", "--run", "r1"][..],
+            &["cancel", "--run", "r1"][..],
+            &["scope", "end", "--role", "pm", "--project", "p1"][..],
+            &["doctor"][..],
+            &["reconcile"][..],
+            &["--project", "p1", "abort", "--run", "r1"][..],
+            &["skill"][..],
+            &["kit", "install"][..],
+            &["composition", "list"][..],
+        ] {
+            let err = gate_role_verb(&words(forbidden), || Ok(Some("pm".to_owned())))
+                .expect("pm verb must be blocked");
+            assert_eq!(err.0, 2);
+            assert!(err.1.contains("forbidden_role:"));
+        }
+        assert_eq!(
+            gate_role_verb(&words(&["status", "--board"]), || {
+                Ok(Some("orchestrator".to_owned()))
+            }),
+            None
+        );
+        let orch_start = gate_role_verb(&words(&["start", "--origin", "x"]), || {
+            Ok(Some("orchestrator".to_owned()))
+        })
+        .expect("orchestrator cannot start");
+        assert_eq!(orch_start.0, 2);
+        assert!(orch_start.1.contains("forbidden_role:"));
+        assert_eq!(gate_role_verb(&words(&["pause"]), || Ok(None)), None);
+        let read_err = gate_role_verb(&words(&["abort"]), || {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "proc"))
+        })
+        .expect("procfs read error must fail closed");
+        assert_eq!(read_err.0, 2);
+        assert!(read_err.1.contains("forbidden_role:"));
     }
 }

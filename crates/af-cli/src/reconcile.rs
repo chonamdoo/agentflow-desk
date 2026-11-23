@@ -3033,6 +3033,9 @@ fn sweep_repo_inner(
         runs_finished &= ensure_run_guard(leader, common, &rid, now + rem / runs_left, false);
     }
     let owners_finished = sweep_common_agent_flow_stale_owners(common, sweep_deadline);
+    if Instant::now() < sweep_deadline {
+        crate::roles::reconcile_repo_role_scopes(common, sweep_deadline);
+    }
     requests_finished && runs_finished && owners_finished
 }
 
@@ -6376,6 +6379,8 @@ fn reconcile_all_in_state_root(
         }
     }
 
+    crate::roles::reconcile_all_role_scopes_in_state_root(sr, dl, &mut all_done, &mut all_pending);
+
     let converged = all_pending.is_empty();
     let body = json!({
         "run": "all",
@@ -6557,6 +6562,7 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
         &mut all_pending,
         &mut unconverged_runs,
     );
+    crate::roles::reconcile_all_role_scopes(dl, &mut all_done, &mut all_pending);
 
     let converged = all_pending.is_empty();
     let body = json!({

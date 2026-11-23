@@ -317,6 +317,10 @@ pub fn caller_in_control_leaf(common: &Path, run: &str) -> bool {
     )
 }
 
+pub fn caller_role_from_cgroup() -> std::io::Result<Option<(String, String, Option<String>)>> {
+    af_sandbox::cgroup::self_role_cgroup()
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_text_has_af_scope_shape(text: &str) -> bool {
     crate::control::parse_cgroup_v2_path(text)

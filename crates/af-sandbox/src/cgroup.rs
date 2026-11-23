@@ -217,6 +217,25 @@ pub fn read_scope_json(dir: &Path) -> io::Result<Option<ScopeJson>> {
     read_scope_json_validated(dir, true, false)
 }
 
+/// Parse `role-<pm|orchestrator>-<project>` directory name into `(role, project)`.
+pub fn parse_role_scope_name(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("role-")?;
+    let (role, project) = if let Some(p) = rest.strip_prefix("pm-") {
+        ("pm", p)
+    } else {
+        let p = rest.strip_prefix("orchestrator-")?;
+        ("orchestrator", p)
+    };
+    if project.is_empty()
+        || !project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some((role, project))
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::CStr;
@@ -235,8 +254,8 @@ mod linux {
 
     use super::{
         DIR_NOFOLLOW_FLAGS, GRADE_A, GRADE_C, InitError, SCOPE_SCHEMA, ScopeJson, open_base_dir,
-        open_dir_nofollow, read_scope_json_validated, split_abs_normal_components,
-        validate_abs_no_parent,
+        open_dir_nofollow, parse_role_scope_name, read_scope_json_validated,
+        split_abs_normal_components, validate_abs_no_parent,
     };
 
     const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
@@ -1811,7 +1830,20 @@ mod linux {
         /// re-verifying Grade A prerequisites and controls (CONTRACTS.md §4.2,
         /// called by `af scope exec`).
         pub fn ensure_from_run(run_dir: &Path) -> Result<Option<Root>, InitError> {
-            let Some(cfg) = read_scope_json_validated(run_dir, false, true).map_err(|e| {
+            Self::ensure_from_dir(run_dir, false, true)
+        }
+
+        pub fn ensure_from_template(state: &Path) -> Result<Option<Root>, InitError> {
+            Self::ensure_from_dir(state, true, false)
+        }
+
+        fn ensure_from_dir(
+            dir: &Path,
+            allow_missing_dir: bool,
+            require_state_root: bool,
+        ) -> Result<Option<Root>, InitError> {
+            let Some(cfg) = read_scope_json_validated(dir, allow_missing_dir, require_state_root)
+                .map_err(|e| {
                 if e.kind() == io::ErrorKind::Unsupported {
                     InitError::NoScope(e.to_string())
                 } else {
@@ -2003,44 +2035,75 @@ mod linux {
             })
         }
 
+        fn create_scope_dir(&self, name: &str, run_label: String) -> io::Result<Scope> {
+            match mkdirat(&self.dir, name, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(errno) => return Err(errno.into()),
+            }
+            let dir = openat(&self.dir, name, DIR_NOFOLLOW_FLAGS, Mode::empty())?;
+            verify_child_cgroup2(self.mnt_id, &self.path, name, &dir)?;
+            Ok(Scope {
+                dir,
+                parent: self.dir.try_clone()?,
+                path: self.path.join(name),
+                mnt_id: self.mnt_id,
+                name: name.to_owned(),
+                run: run_label,
+            })
+        }
+
+        fn open_scope_dir(&self, name: &str, run_label: String) -> io::Result<Option<Scope>> {
+            let dir = match openat(&self.dir, name, DIR_NOFOLLOW_FLAGS, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(errno) if is_removed_errno(errno) => return Ok(None),
+                Err(errno) => return Err(errno.into()),
+            };
+            verify_child_cgroup2(self.mnt_id, &self.path, name, &dir)?;
+            Ok(Some(Scope {
+                dir,
+                parent: self.dir.try_clone()?,
+                path: self.path.join(name),
+                mnt_id: self.mnt_id,
+                name: name.to_owned(),
+                run: run_label,
+            }))
+        }
+
         /// Create (if absent) and open scope `run-<run>`.
         pub fn scope(&self, run: &str) -> io::Result<Scope> {
             validate_component(run, "run")?;
             let name = format!("run-{run}");
-            match mkdirat(&self.dir, name.as_str(), Mode::from_raw_mode(0o755)) {
-                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                Err(errno) => return Err(errno.into()),
-            }
-            let dir = openat(&self.dir, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty())?;
-            verify_child_cgroup2(self.mnt_id, &self.path, &name, &dir)?;
-            Ok(Scope {
-                dir,
-                parent: self.dir.try_clone()?,
-                path: self.path.join(&name),
-                mnt_id: self.mnt_id,
-                name,
-                run: run.to_owned(),
-            })
+            self.create_scope_dir(&name, run.to_owned())
         }
 
         /// Open an existing scope `run-<run>` without creating it.
         pub fn open_scope(&self, run: &str) -> io::Result<Option<Scope>> {
             validate_component(run, "run")?;
             let name = format!("run-{run}");
-            let dir = match openat(&self.dir, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty()) {
-                Ok(fd) => fd,
-                Err(errno) if is_removed_errno(errno) => return Ok(None),
-                Err(errno) => return Err(errno.into()),
-            };
-            verify_child_cgroup2(self.mnt_id, &self.path, &name, &dir)?;
-            Ok(Some(Scope {
-                dir,
-                parent: self.dir.try_clone()?,
-                path: self.path.join(&name),
-                mnt_id: self.mnt_id,
-                name,
-                run: run.to_owned(),
-            }))
+            self.open_scope_dir(&name, run.to_owned())
+        }
+
+        /// Create (if absent) and open role scope `role-<role>-<project>`.
+        pub fn role_scope(&self, role: &str, project: &str) -> io::Result<Scope> {
+            let dir_name = role_scope_dir_name(role, project)?;
+            self.create_scope_dir(&dir_name, dir_name.clone())
+        }
+
+        /// Open an existing role scope `role-<role>-<project>` without creating it.
+        pub fn open_role_scope(&self, role: &str, project: &str) -> io::Result<Option<Scope>> {
+            let dir_name = role_scope_dir_name(role, project)?;
+            self.open_scope_dir(&dir_name, dir_name.clone())
+        }
+
+        /// List active `(role, project)` role scopes under this root.
+        pub fn role_scopes(&self) -> io::Result<Vec<(String, String)>> {
+            let dirs = list_child_dirs(&self.dir)?;
+            Ok(dirs
+                .into_iter()
+                .filter_map(|d| {
+                    parse_role_scope_name(&d).map(|(r, p)| (r.to_owned(), p.to_owned()))
+                })
+                .collect())
         }
 
         /// List active run IDs (`run-<run>` subdirectories under this root).
@@ -2581,6 +2644,45 @@ mod linux {
         ))
     }
 
+    fn role_scope_dir_name(role: &str, project: &str) -> io::Result<String> {
+        if !matches!(role, "pm" | "orchestrator") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid role name: {role:?}"),
+            ));
+        }
+        validate_component(project, "project")?;
+        if project.contains('.') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid role project id: {project:?}"),
+            ));
+        }
+        Ok(format!("role-{role}-{project}"))
+    }
+
+    fn parse_role_cgroup_v2(proc_cgroup: &str) -> Option<(String, String, Option<String>)> {
+        let self_cg = parse_self_cgroup_v2(proc_cgroup)?;
+        let segs: Vec<&str> = self_cg.split('/').filter(|s| !s.is_empty()).collect();
+        for (idx, seg) in segs.iter().enumerate() {
+            if let Some((role, project)) = parse_role_scope_name(seg) {
+                let child = segs.get(idx + 1).copied();
+                return Some((
+                    role.to_owned(),
+                    project.to_owned(),
+                    child.map(str::to_owned),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Return `(role, project, leaf)` if `/proc/self/cgroup` is inside `role-<role>-<project>`.
+    pub fn self_role_cgroup() -> io::Result<Option<(String, String, Option<String>)>> {
+        let proc_cg = fs::read_to_string("/proc/self/cgroup")?;
+        Ok(parse_role_cgroup_v2(&proc_cg))
+    }
+
     /// Return `(run, leaf)` if the calling process's `/proc/self/cgroup` is inside
     /// `<root>/run-<run>/<leaf>`.
     pub fn self_leaf(root: &Root) -> io::Result<Option<(String, String)>> {
@@ -2685,6 +2787,42 @@ mod linux {
             std::fs::remove_dir_all(&renamed).unwrap();
             assert!(leaf.absent_or_empty().unwrap());
             std::fs::remove_dir(&tmp).unwrap();
+        }
+
+        #[test]
+        fn role_cgroup_v2_keeps_all_descendants_inside_role_scope() {
+            assert_eq!(
+                parse_role_cgroup_v2("0::/afdesk/role-pm-p1/session-1\n"),
+                Some((
+                    "pm".to_owned(),
+                    "p1".to_owned(),
+                    Some("session-1".to_owned())
+                ))
+            );
+            assert_eq!(
+                parse_role_cgroup_v2("0::/afdesk/role-pm-p1/custom-leaf/nested\n"),
+                Some((
+                    "pm".to_owned(),
+                    "p1".to_owned(),
+                    Some("custom-leaf".to_owned())
+                ))
+            );
+            assert_eq!(
+                parse_role_cgroup_v2("0::/afdesk/role-orchestrator-global/sub.slice\n"),
+                Some((
+                    "orchestrator".to_owned(),
+                    "global".to_owned(),
+                    Some("sub.slice".to_owned())
+                ))
+            );
+            assert_eq!(
+                parse_role_cgroup_v2("0::/afdesk/role-pm-p1\n"),
+                Some(("pm".to_owned(), "p1".to_owned(), None))
+            );
+            assert_eq!(
+                parse_role_cgroup_v2("0::/user.slice/role-pm-p1.scope\n"),
+                None
+            );
         }
 
         #[test]
@@ -3209,13 +3347,26 @@ mod stub {
         }
 
         pub fn ensure_from_run(run_dir: &Path) -> Result<Option<Root>, InitError> {
-            let res = read_scope_json_validated(run_dir, false, true).map_err(|e| {
-                if e.kind() == io::ErrorKind::Unsupported {
-                    InitError::NoScope(e.to_string())
-                } else {
-                    InitError::Io(e)
-                }
-            })?;
+            Self::ensure_from_dir(run_dir, false, true)
+        }
+
+        pub fn ensure_from_template(state: &Path) -> Result<Option<Root>, InitError> {
+            Self::ensure_from_dir(state, true, false)
+        }
+
+        fn ensure_from_dir(
+            dir: &Path,
+            allow_missing_dir: bool,
+            require_state_root: bool,
+        ) -> Result<Option<Root>, InitError> {
+            let res = read_scope_json_validated(dir, allow_missing_dir, require_state_root)
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::Unsupported {
+                        InitError::NoScope(e.to_string())
+                    } else {
+                        InitError::Io(e)
+                    }
+                })?;
             match res {
                 None => Ok(None),
                 Some(cfg) => {
@@ -3338,6 +3489,18 @@ mod stub {
         }
 
         pub fn scopes(&self) -> io::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        pub fn role_scope(&self, _role: &str, _project: &str) -> io::Result<Scope> {
+            unsupported()
+        }
+
+        pub fn open_role_scope(&self, _role: &str, _project: &str) -> io::Result<Option<Scope>> {
+            Ok(None)
+        }
+
+        pub fn role_scopes(&self) -> io::Result<Vec<(String, String)>> {
             Ok(Vec::new())
         }
 
@@ -3478,6 +3641,10 @@ mod stub {
         }
     }
 
+    pub fn self_role_cgroup() -> io::Result<Option<(String, String, Option<String>)>> {
+        Ok(None)
+    }
+
     pub fn self_leaf(_root: &Root) -> io::Result<Option<(String, String)>> {
         Ok(None)
     }
@@ -3495,13 +3662,13 @@ mod stub {
 pub use linux::{
     Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path,
     is_under_systemd_user_manager, join_self_hint, pid_cgroup_rel, pid_in_frozen_scope,
-    proc_locks_readable, self_leaf, self_scope_rel, systemd_user_manager_path,
+    proc_locks_readable, self_leaf, self_role_cgroup, self_scope_rel, systemd_user_manager_path,
 };
 #[cfg(not(target_os = "linux"))]
 pub use stub::{
     Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path,
     is_under_systemd_user_manager, join_self_hint, pid_cgroup_rel, pid_in_frozen_scope, self_leaf,
-    self_scope_rel,
+    self_role_cgroup, self_scope_rel,
 };
 
 #[cfg(test)]
@@ -3607,6 +3774,20 @@ mod common_tests {
             Root::ensure_from_run(&tmp),
             Err(InitError::NoScope(_))
         ));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ensure_from_template_returns_none_without_writing_scope_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "af-cgroup-template-missing-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(Root::ensure_from_template(&tmp).unwrap().is_none());
+        assert!(!tmp.join("scope.json").exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 
