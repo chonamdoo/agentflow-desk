@@ -79,7 +79,6 @@ pub struct RunLock {
 }
 
 pub enum RunLockEviction {
-    Never,
     StaleOrFrozen,
     AfterWait,
 }

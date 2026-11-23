@@ -5082,16 +5082,11 @@ pub fn perform_pause_procedure(
     let _ = crate::reconcile::arm_os_timer_with_deadline(leader, common, run, dl, false);
 
     let lock_wait = Duration::from_secs(5);
-    let eviction = if supervised.is_some() {
-        RunLockEviction::Never
-    } else {
-        RunLockEviction::AfterWait
-    };
     let lock = dir
         .lock_timeout_while(
             lock_wait,
             dl.min(Instant::now() + lock_wait * 2),
-            eviction,
+            RunLockEviction::AfterWait,
             eligible,
         )
         .map_err(|e| pause_run_lock_error(run, e))?
@@ -5178,18 +5173,23 @@ pub fn perform_pause_procedure(
     {
         return Err(("run_not_live: run has pending abort intent".to_owned(), 2));
     }
-    let thaw_unrecorded = |sc: &af_sandbox::cgroup::Scope| {
-        let gate = dir.lock_commit_gate(Duration::ZERO);
-        let may_thaw = match &gate {
-            Ok(g) => g.as_ref().is_none_or(|g| g.verify_inode().is_ok()),
-            Err(e) => e.kind() == io::ErrorKind::TimedOut,
+    let thaw_unrecorded = |sc: &af_sandbox::cgroup::Scope, gate_wait: Duration| {
+        let gate = match dir.lock_commit_gate_with_budget(gate_wait, Some(dl)) {
+            Ok(g) => g,
+            Err(_) => return,
         };
-        if may_thaw && matches!(dir.has_checked("abort.intent"), Ok(false)) {
-            let _ = sc.thaw();
-            if gate.is_err() && matches!(dir.has_checked("abort.intent"), Ok(true)) {
-                let _ = sc.freeze_nowait();
-            }
+        if let Some(ref g) = gate
+            && g.verify_inode().is_err()
+        {
+            return;
         }
+        if matches!(dir.has_checked("aborted.json"), Ok(false))
+            && matches!(dir.has_checked("corrupt.aborted"), Ok(false))
+            && matches!(dir.has_checked("abort.intent"), Ok(false))
+        {
+            let _ = sc.thaw();
+        }
+        drop(gate);
     };
     let frozen_scope = match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
@@ -5199,15 +5199,12 @@ pub fn perform_pause_procedure(
                     return Err((format!("cannot freeze scope: {e}"), 1));
                 }
                 let freeze_dl = dl.min(Instant::now() + Duration::from_secs(5));
-                match sc.wait_frozen(freeze_dl) {
-                    Ok(true) => {}
-                    _ => {
-                        thaw_unrecorded(sc);
-                        return Err((
-                            format!("timeout waiting for scope freeze confirmation for run {run}"),
-                            3,
-                        ));
-                    }
+                if let Some(err) = wait_frozen_outcome_error(run, sc.wait_frozen(freeze_dl)) {
+                    let gate_wait = dl
+                        .saturating_duration_since(Instant::now())
+                        .min(crate::store::COMMIT_GATE_TIMEOUT);
+                    thaw_unrecorded(sc, gate_wait);
+                    return Err(err);
                 }
                 Some(sc)
             } else {
@@ -5223,7 +5220,10 @@ pub fn perform_pause_procedure(
 
     if let Err((msg, code)) = crate::seams::fault("pause.frozen") {
         if let Some(sc) = frozen_scope {
-            thaw_unrecorded(sc);
+            let gate_wait = dl
+                .saturating_duration_since(Instant::now())
+                .min(crate::store::COMMIT_GATE_TIMEOUT);
+            thaw_unrecorded(sc, gate_wait);
         }
         return Err((msg, code));
     }
@@ -5249,7 +5249,10 @@ pub fn perform_pause_procedure(
         }
         Err(AppendError::Conflict) => {
             if let Some(sc) = frozen_scope {
-                thaw_unrecorded(sc);
+                let gate_wait = dl
+                    .saturating_duration_since(Instant::now())
+                    .min(crate::store::COMMIT_GATE_TIMEOUT);
+                thaw_unrecorded(sc, gate_wait);
             }
             drop(lock);
             return Err((
@@ -5259,7 +5262,13 @@ pub fn perform_pause_procedure(
         }
         Err(AppendError::Io(e)) => {
             if let Some(sc) = frozen_scope {
-                thaw_unrecorded(sc);
+                let gate_wait = if e.kind() == io::ErrorKind::TimedOut {
+                    Duration::ZERO
+                } else {
+                    dl.saturating_duration_since(Instant::now())
+                        .min(crate::store::COMMIT_GATE_TIMEOUT)
+                };
+                thaw_unrecorded(sc, gate_wait);
             }
             if e.kind() == io::ErrorKind::TimedOut {
                 return Err((format!("busy: {e}"), 3));
@@ -5323,6 +5332,43 @@ pub fn perform_pause_procedure(
     ))
 }
 
+fn wait_frozen_outcome_error(run: &str, result: io::Result<bool>) -> Option<(String, u8)> {
+    match result {
+        Ok(true) => None,
+        Ok(false) => Some((
+            format!("busy: timeout waiting for scope freeze confirmation for run {run}"),
+            3,
+        )),
+        Err(e) => Some((format!("cannot confirm scope freeze for run {run}: {e}"), 1)),
+    }
+}
+
+fn scope_verb_refusal(
+    verb: &str,
+    cls: ScopeClass,
+    detail: Option<String>,
+    run: &str,
+) -> Option<(String, u8)> {
+    match cls {
+        ScopeClass::Outside => None,
+        ScopeClass::RoleScope => Some((
+            format!("forbidden_role: role scope caller cannot {verb} {run}"),
+            2,
+        )),
+        ScopeClass::WorkerLeaf | ScopeClass::ControlOrTaskLeaf | ScopeClass::StartScope => Some((
+            format!("forbidden_in_leaf: in-scope caller cannot {verb} {run}"),
+            2,
+        )),
+        ScopeClass::Error => {
+            let suffix = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+            Some((
+                format!("cannot verify execution scope for {verb} on {run}{suffix}"),
+                1,
+            ))
+        }
+    }
+}
+
 fn pause_run_lock_error(run: &str, error: io::Error) -> (String, u8) {
     if error.kind() == io::ErrorKind::TimedOut {
         (
@@ -5340,12 +5386,12 @@ pub fn pause_cmd(opts: &PauseOpts, request_lock: &mut Option<scope::PauseRequest
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(&w, &views, &run)?;
 
-    let (scope_cls, caller_scope, _) =
+    let (scope_cls, caller_scope, scope_detail) =
         principal::classify_scope_with_owner(Some(&w.common), Some(&run));
     if scope_cls == ScopeClass::WorkerLeaf {
         if !matches!(caller_scope, CallerScope::Run(ref r) if r == &run) {
             return Err((
-                format!("cross_run_pause: worker in another run cannot pause {run}"),
+                format!("forbidden_in_leaf: worker in another run cannot pause {run}"),
                 2,
             ));
         }
@@ -5387,11 +5433,8 @@ pub fn pause_cmd(opts: &PauseOpts, request_lock: &mut Option<scope::PauseRequest
             4,
         ));
     }
-    if !matches!(scope_cls, ScopeClass::Outside) {
-        return Err((
-            format!("scope_refusal: non-worker in-scope caller cannot pause {run}"),
-            if scope_cls == ScopeClass::Error { 1 } else { 2 },
-        ));
+    if let Some(err) = scope_verb_refusal("pause", scope_cls, scope_detail, &run) {
+        return Err(err);
     }
 
     crate::reconcile::sweep_current_repo();
@@ -5407,12 +5450,9 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(&w, &views, &run)?;
 
-    let (scope_cls, ..) = principal::classify_scope_detail(Some(&w.common), Some(&run));
-    if !matches!(scope_cls, ScopeClass::Outside) {
-        return Err((
-            format!("scope_refusal: in-scope process cannot resume {run}"),
-            if scope_cls == ScopeClass::Error { 1 } else { 2 },
-        ));
+    let (scope_cls, scope_detail) = principal::classify_scope_detail(Some(&w.common), Some(&run));
+    if let Some(err) = scope_verb_refusal("resume", scope_cls, scope_detail, &run) {
+        return Err(err);
     }
 
     crate::reconcile::sweep_current_repo();
@@ -5554,12 +5594,11 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     };
 
     scope::remove_pause_request(&w.common, &run, lock_dl).map_err(|e| {
-        let code = if e.kind() == io::ErrorKind::TimedOut {
-            3
+        if e.kind() == io::ErrorKind::TimedOut {
+            (format!("busy: cannot remove pause.request: {e}"), 3)
         } else {
-            1
-        };
-        (format!("cannot remove pause.request: {e}"), code)
+            (format!("cannot remove pause.request: {e}"), 1)
+        }
     })?;
 
     let task = match scope::session_task(&read_for_attempt.ledger.records) {
@@ -5788,5 +5827,42 @@ mod tests {
         assert!(!crate::leader_ff::has_pending_in_run_dir(&run_dir).unwrap());
         drop(lock2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wait_frozen_and_scope_refusal_match_contract_exit_codes() {
+        use super::{scope_verb_refusal, wait_frozen_outcome_error};
+        use crate::principal::ScopeClass;
+
+        assert!(wait_frozen_outcome_error("r1", Ok(true)).is_none());
+        let (busy_msg, busy_code) = wait_frozen_outcome_error("r1", Ok(false)).unwrap();
+        assert_eq!(busy_code, 3);
+        assert!(busy_msg.starts_with("busy: "), "{busy_msg}");
+
+        let (io_msg, io_code) =
+            wait_frozen_outcome_error("r1", Err(std::io::Error::other("eio"))).unwrap();
+        assert_eq!(io_code, 1);
+        assert!(!io_msg.starts_with("busy:"), "{io_msg}");
+
+        assert!(scope_verb_refusal("pause", ScopeClass::Outside, None, "r1").is_none());
+        let (role_msg, role_code) =
+            scope_verb_refusal("pause", ScopeClass::RoleScope, None, "r1").unwrap();
+        assert_eq!(role_code, 2);
+        assert!(role_msg.starts_with("forbidden_role: "), "{role_msg}");
+
+        for cls in [
+            ScopeClass::WorkerLeaf,
+            ScopeClass::ControlOrTaskLeaf,
+            ScopeClass::StartScope,
+        ] {
+            let (leaf_msg, leaf_code) = scope_verb_refusal("resume", cls, None, "r1").unwrap();
+            assert_eq!(leaf_code, 2);
+            assert!(leaf_msg.starts_with("forbidden_in_leaf: "), "{leaf_msg}");
+        }
+
+        let (err_msg, err_code) =
+            scope_verb_refusal("resume", ScopeClass::Error, Some("bad root".into()), "r1").unwrap();
+        assert_eq!(err_code, 1);
+        assert!(err_msg.contains("bad root"), "{err_msg}");
     }
 }

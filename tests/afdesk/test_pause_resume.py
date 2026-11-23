@@ -395,7 +395,21 @@ def test_pause_busy_changes_nothing(tmp_path: Path) -> None:
             out, err = pause_proc.communicate(timeout=10.0)
             assert pause_proc.returncode == 3, out + err
             assert "commit.gate is held" in err
-            assert (sroot / f"run-{run_id}" / "cgroup.freeze").read_text().strip() == "0"
+            assert (sroot / f"run-{run_id}" / "cgroup.freeze").read_text().strip() == "1"
+            assert not any(r["type"] == "run.paused" for r in harness.ledger_records(ctx.common, run_id))
+
+        rec_after_pause = harness.run_af_env(
+            ["reconcile", "--run", run_id],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(gate_env),
+            timeout=10.0,
+        )
+        assert rec_after_pause.returncode == 0, rec_after_pause.stdout + rec_after_pause.stderr
+        assert (sroot / f"run-{run_id}" / "cgroup.freeze").read_text().strip() == "0"
+        _wait_for_forks(fork_log, time.monotonic_ns())
 
         with gate_path.open("rb") as gate:
             fcntl.flock(gate.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -410,9 +424,21 @@ def test_pause_busy_changes_nothing(tmp_path: Path) -> None:
             )
             assert gate_res.returncode == 3, gate_res.stdout + gate_res.stderr
             assert "commit.gate is held" in gate_res.stderr
-            assert (sroot / f"run-{run_id}" / "cgroup.freeze").read_text().strip() == "0"
-            _wait_for_forks(fork_log, time.monotonic_ns())
+            assert (sroot / f"run-{run_id}" / "cgroup.freeze").read_text().strip() == "1"
             assert not any(r["type"] == "run.paused" for r in harness.ledger_records(ctx.common, run_id))
+
+        rec_after_gate = harness.run_af_env(
+            ["reconcile", "--run", run_id],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(gate_env),
+            timeout=10.0,
+        )
+        assert rec_after_gate.returncode == 0, rec_after_gate.stdout + rec_after_gate.stderr
+        assert (sroot / f"run-{run_id}" / "cgroup.freeze").read_text().strip() == "0"
+        _wait_for_forks(fork_log, time.monotonic_ns())
 
         cont_proc = harness.popen_af_env(
             ["continue", "--run", run_id],
@@ -1109,24 +1135,18 @@ def test_stale_reconcile_after_resume(tmp_path: Path) -> None:
             worker_args=["--ignore-term", "--report", str(report_new)],
             status_file=wstatus_new,
             attempt=2,
-            extra_env={
-                "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch",
-                "AF_TEST_FAULT": "scope.joined:hang",
-                "AF_TEST_FAULT_LOG": str(tmp_path / "new-join.fault.log"),
-            },
+            extra_env={"AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"},
         )
-        join = harness.wait_fault(tmp_path / "new-join.fault.log", "scope.joined", timeout=10.0)
-        _wait_stopped(join.pid)
+        data_new = _wait_worker_report(report_new, sup_new, timeout_s=15.0)
+        new_pids = list(data_new["all_pids"])
 
         rec_st = _proc_start_time(rec_pid)
         _safe_kill_pid(rec_pid, rec_st, signal.SIGCONT)
         rec_proc.wait(timeout=10.0)
 
         assert sup_new.poll() is None
-        sup_new.send_signal(signal.SIGCONT)
-        data_new = _wait_worker_report(report_new, sup_new, timeout_s=15.0)
-        new_pids = list(data_new["all_pids"])
         assert all(_pid_alive(p) for p in new_pids), "new worker must remain alive after stale reconcile"
+        assert (scope_dir / "cgroup.freeze").read_text().strip() == "0"
     finally:
         _kill_proc(sup_new)
         _kill_proc(resume_proc)
@@ -1655,3 +1675,255 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
         assert new_status.returncode == 0, f"new af must read old ledger cleanly: {new_status.stdout}{new_status.stderr}"
     finally:
         _teardown_run(ctx_old, run_id_old, binary=af_bin)
+
+
+def test_replacement_worker_inleaf_pause_replaces_stale_request(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started, _ = _setup_scoped_run(tmp_path, binary=af_bin)
+    run_id = started.run_id
+    assert run_id and started.ws_path
+    report1 = tmp_path / "worker1.json"
+    report2 = tmp_path / "worker2.json"
+    req_file = ctx.common / "agent-flow" / "runs" / run_id / "pause.request"
+    sup1 = None
+    sup2 = None
+    try:
+        sup1 = _spawn_worker(
+            ctx,
+            run_id,
+            binary=af_bin,
+            worker_args=[
+                "--ignore-term",
+                "--call",
+                f"{af_bin} pause --run {run_id}",
+                "--report",
+                str(report1),
+            ],
+            status_file=tmp_path / "worker1.status",
+            extra_env={"AF_TEST_DISABLE": "sup_watch"},
+        )
+        data1 = _wait_worker_report(report1, sup1, timeout_s=15.0)
+
+        def _first_call_done() -> tuple[bool, str]:
+            if report1.is_file():
+                parsed = json.loads(report1.read_text(encoding="utf-8"))
+                if parsed.get("call_exit_code") is not None:
+                    return True, "ok"
+            return False, "waiting worker1 pause call"
+
+        harness.wait_until(_first_call_done, timeout_s=15.0, interval_s=0.02)
+        assert json.loads(report1.read_text(encoding="utf-8"))["call_exit_code"] == 4
+        assert req_file.is_file()
+
+        for p in data1["all_pids"]:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.kill(sup1.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        sup1.wait(timeout=5.0)
+        assert req_file.is_file()
+
+        sup2 = _spawn_worker(
+            ctx,
+            run_id,
+            binary=af_bin,
+            worker_args=[
+                "--ignore-term",
+                "--call",
+                f"{af_bin} pause --run {run_id}",
+                "--report",
+                str(report2),
+            ],
+            status_file=tmp_path / "worker2.status",
+            extra_env={"AF_TEST_DISABLE": "sweep"},
+        )
+
+        def _paused_by_request() -> tuple[bool, str]:
+            recs = harness.ledger_records(ctx.common, run_id)
+            if recs and recs[-1]["type"] == "run.paused":
+                if recs[-1].get("payload", {}).get("cause") == "request":
+                    return True, "ok"
+            return False, "waiting run.paused cause=request"
+
+        harness.wait_until(_paused_by_request, timeout_s=20.0, interval_s=0.05)
+        harness.wait_until(lambda: (not req_file.exists(), "waiting pause.request cleanup"), timeout_s=10.0, interval_s=0.05)
+        sup2.wait(timeout=15.0)
+
+        data2 = json.loads(report2.read_text(encoding="utf-8"))
+        assert data2["call_exit_code"] == 4, data2
+        stdout_json = json.loads(data2["call_stdout"].strip())
+        assert stdout_json.get("accepted") is True, stdout_json
+        assert stdout_json.get("pause_request") is True, stdout_json
+        assert stdout_json.get("run") == run_id, stdout_json
+        assert stdout_json.get("leaf") == "worker-1", stdout_json
+
+        scope_dir = sroot / f"run-{run_id}"
+        if scope_dir.is_dir():
+            events = (scope_dir / "cgroup.events").read_text(encoding="ascii").splitlines()
+            assert "populated 0" in events, events
+            assert (scope_dir / "cgroup.freeze").read_text(encoding="ascii").strip() == "0"
+            leaves = [p for p in scope_dir.iterdir() if p.is_dir() and p.name.startswith("worker-")]
+            assert not leaves, leaves
+    finally:
+        _kill_proc(sup2)
+        _kill_proc(sup1)
+        _teardown_run(ctx, run_id, binary=af_bin)
+        harness.cleanup_scope_root(sroot)
+
+
+def _hold_unowned_ledger_lock(lock_path: Path) -> subprocess.Popen[str]:
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, sys, time\n"
+            "with open(sys.argv[1], 'rb') as fh:\n"
+            "    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)\n"
+            "    print('locked', flush=True)\n"
+            "    time.sleep(60)\n",
+            str(lock_path),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    line = proc.stdout.readline().strip()
+    assert line == "locked", f"failed holding lock: {line!r}"
+    os.kill(proc.pid, signal.SIGSTOP)
+    _wait_stopped(proc.pid)
+    return proc
+
+
+def test_pause_recovers_from_stalled_unowned_ledger_lock(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+
+    ctx1, sroot1, started1, _ = _setup_scoped_run(tmp_path, subdir="supervised_lock", binary=af_bin)
+    run_id1 = started1.run_id
+    assert run_id1
+    run_dir1 = ctx1.common / "agent-flow" / "runs" / run_id1
+    lock_path1 = run_dir1 / "ledger.lock"
+    owner_file1 = run_dir1 / "ledger.lock.owner"
+    req_file1 = run_dir1 / "pause.request"
+    call_ready1 = tmp_path / "sup_lock_ready"
+    report1 = tmp_path / "sup_lock_report.json"
+    sup1 = None
+    holder1 = None
+    try:
+        sup1 = _spawn_worker(
+            ctx1,
+            run_id1,
+            binary=af_bin,
+            worker_args=[
+                "--ignore-term",
+                "--call",
+                f"{af_bin} pause --run {run_id1}",
+                "--call-ready-file",
+                str(call_ready1),
+                "--report",
+                str(report1),
+            ],
+            status_file=tmp_path / "sup_lock.status",
+            extra_env={"AF_TEST_DISABLE": "sweep,guard,timer"},
+        )
+        _wait_worker_report(report1, sup1, timeout_s=15.0)
+        holder1 = _hold_unowned_ledger_lock(lock_path1)
+        assert not owner_file1.exists()
+        call_ready1.touch()
+
+        def _paused1() -> tuple[bool, str]:
+            recs = harness.ledger_records(ctx1.common, run_id1)
+            if recs and recs[-1]["type"] == "run.paused" and recs[-1]["payload"].get("cause") == "request":
+                return True, "ok"
+            return False, "waiting supervised pause after unowned lock recovery"
+
+        harness.wait_until(_paused1, timeout_s=25.0, interval_s=0.1)
+        harness.wait_until(lambda: (not req_file1.exists(), "waiting req cleanup"), timeout_s=10.0, interval_s=0.05)
+        sup1.wait(timeout=15.0)
+        assert holder1.wait(timeout=10.0) == -signal.SIGKILL
+        holder1 = None
+
+        scope_dir1 = sroot1 / f"run-{run_id1}"
+        if scope_dir1.is_dir():
+            events1 = (scope_dir1 / "cgroup.events").read_text(encoding="ascii").splitlines()
+            assert "populated 0" in events1, events1
+            assert (scope_dir1 / "cgroup.freeze").read_text(encoding="ascii").strip() == "0"
+            assert not [p for p in scope_dir1.iterdir() if p.is_dir() and p.name.startswith("worker-")]
+    finally:
+        _kill_proc(holder1)
+        _kill_proc(sup1)
+        _teardown_run(ctx1, run_id1, binary=af_bin)
+        harness.cleanup_scope_root(sroot1)
+
+    ctx2, sroot2, started2, _ = _setup_scoped_run(tmp_path, subdir="reconcile_lock", binary=af_bin)
+    run_id2 = started2.run_id
+    assert run_id2
+    run_dir2 = ctx2.common / "agent-flow" / "runs" / run_id2
+    lock_path2 = run_dir2 / "ledger.lock"
+    owner_file2 = run_dir2 / "ledger.lock.owner"
+    fault_log2 = tmp_path / "rec_lock.fault.log"
+    report2 = tmp_path / "rec_lock_report.json"
+    sup2 = None
+    holder2 = None
+    try:
+        sup2 = _spawn_worker(
+            ctx2,
+            run_id2,
+            binary=af_bin,
+            worker_args=["--ignore-term", "--report", str(report2)],
+            status_file=tmp_path / "rec_lock.status",
+            extra_env={"AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"},
+        )
+        data2 = _wait_worker_report(report2, sup2, timeout_s=15.0)
+        pids2 = list(data2["all_pids"])
+
+        p2_res = harness.run_af_env(
+            ["pause", "--run", run_id2],
+            cwd=ctx2.path,
+            binary=af_bin,
+            home=ctx2.home,
+            state_root=ctx2.state_root,
+            env=_merged_test_env(
+                {
+                    **HUMAN_ENV,
+                    "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch",
+                    "AF_TEST_FAULT": "pause.recorded:kill",
+                    "AF_TEST_FAULT_LOG": str(fault_log2),
+                }
+            ),
+            timeout=15.0,
+        )
+        assert p2_res.returncode == -signal.SIGKILL
+        assert harness.wait_fault(fault_log2, "pause.recorded", timeout=2.0).pid > 0
+
+        holder2 = _hold_unowned_ledger_lock(lock_path2)
+        assert not owner_file2.exists()
+
+        rec2 = harness.run_af_env(
+            ["reconcile", "--run", run_id2],
+            cwd=ctx2.path,
+            binary=af_bin,
+            home=ctx2.home,
+            state_root=ctx2.state_root,
+            env=_merged_test_env({"AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"}),
+            timeout=25.0,
+        )
+        assert rec2.returncode == 0, rec2.stdout + rec2.stderr
+        assert holder2.wait(timeout=10.0) == -signal.SIGKILL
+        holder2 = None
+        sup2.wait(timeout=15.0)
+
+        scope_dir2 = sroot2 / f"run-{run_id2}"
+        ok1a, why1a = harness.p1a_members_dead(pids2, scope_dir2)
+        assert ok1a, why1a
+        assert (scope_dir2 / "cgroup.freeze").read_text(encoding="ascii").strip() == "0"
+        assert not [p for p in scope_dir2.iterdir() if p.is_dir() and p.name.startswith("worker-")]
+    finally:
+        _kill_proc(holder2)
+        _kill_proc(sup2)
+        _teardown_run(ctx2, run_id2, binary=af_bin)
+        harness.cleanup_scope_root(sroot2)

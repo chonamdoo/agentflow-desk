@@ -1264,15 +1264,19 @@ pub fn publish_pause_request(
         supervisor,
         boot_id: boot_id.to_owned(),
     };
+    let mut replace_stale = false;
     if let Some(existing) = lock.read(run)? {
-        if existing.request != request {
+        if existing.request == request {
+            let durable = fsync(run_fd).is_ok();
+            return Ok((lock, durable));
+        }
+        if !pause_request_is_stale(common, &existing.request)? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "pause.request already exists for another owner",
             ));
         }
-        let durable = fsync(run_fd).is_ok();
-        return Ok((lock, durable));
+        replace_stale = true;
     }
     let mut bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
     bytes.push(b'\n');
@@ -1291,6 +1295,12 @@ pub fn publish_pause_request(
         let mut file = File::from(tmp_fd);
         file.write_all(&bytes)?;
         file.sync_all()?;
+        if replace_stale {
+            match unlinkat(run_fd, "pause.request", AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         linkat(run_fd, &tmp_name, run_fd, "pause.request", AtFlags::empty())?;
         Ok(())
     })();
@@ -3090,7 +3100,7 @@ fn execute_gated(
                                     receipt,
                                     leaf: &watch_leaf,
                                 }),
-                                Instant::now() + Duration::from_secs(10),
+                                Instant::now() + Duration::from_secs(20),
                             );
                             stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                             if *stopped {
@@ -5348,6 +5358,83 @@ mod tests {
         assert!(!remove(&old).unwrap());
         let new = read_pause_request(&tmp, SAMPLE_RUN).unwrap().unwrap();
         assert!(remove(&new).unwrap());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn publish_pause_request_replaces_stale_owner_and_rejects_live_owner() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "af-pause-request-replace-{}-{}",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        fs::create_dir_all(tmp.join("agent-flow").join("runs").join(SAMPLE_RUN)).unwrap();
+
+        let old_owner = ProcessStamp {
+            pid: 999_999,
+            start_time: 111,
+        };
+        let (stale_lock, _) =
+            publish_pause_request(&tmp, SAMPLE_RUN, "worker-1", old_owner, "stale-boot").unwrap();
+        drop(stale_lock);
+        let old_ino = fs::metadata(
+            tmp.join("agent-flow")
+                .join("runs")
+                .join(SAMPLE_RUN)
+                .join("pause.request"),
+        )
+        .unwrap()
+        .ino();
+
+        let live_owner = self_process_stamp().unwrap();
+        let boot = current_boot_id();
+        write_receipt(
+            &tmp,
+            SAMPLE_RUN,
+            &LeafReceipt {
+                schema: RECEIPT_SCHEMA,
+                state: "admitted".to_owned(),
+                run: SAMPLE_RUN.to_owned(),
+                leaf: "worker-1".to_owned(),
+                role: "worker".to_owned(),
+                task: "t1".to_owned(),
+                attempt: 1,
+                supervisor: live_owner,
+                boot_id: boot.clone(),
+                created: 1,
+                child: Some(live_owner),
+                argv0: Some("worker".to_owned()),
+            },
+        )
+        .unwrap();
+
+        let (live_lock, durable) =
+            publish_pause_request(&tmp, SAMPLE_RUN, "worker-1", live_owner, &boot).unwrap();
+        assert!(durable);
+        let observed = live_lock.read(SAMPLE_RUN).unwrap().unwrap();
+        assert_eq!(observed.request.supervisor, live_owner);
+        assert_eq!(observed.request.boot_id, boot);
+        let new_ino = fs::metadata(
+            tmp.join("agent-flow")
+                .join("runs")
+                .join(SAMPLE_RUN)
+                .join("pause.request"),
+        )
+        .unwrap()
+        .ino();
+        assert_ne!(old_ino, new_ino);
+        drop(live_lock);
+
+        let third_owner = ProcessStamp {
+            pid: live_owner.pid + 1,
+            start_time: live_owner.start_time + 1,
+        };
+        let err = publish_pause_request(&tmp, SAMPLE_RUN, "worker-1", third_owner, &boot)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         fs::remove_dir_all(tmp).unwrap();
     }
 
