@@ -1100,13 +1100,9 @@ fn main() -> ExitCode {
             };
             let exit_code = match written {
                 Ok(()) => code,
-                Err(_) => {
-                    if matches!(command, Command::Abort(_)) && (code == 0 || code == 4) {
-                        code
-                    } else {
-                        1
-                    }
-                }
+                Err(_) if pause_request_lock.is_some() && code == 4 => code,
+                Err(_) if matches!(command, Command::Abort(_)) && (code == 0 || code == 4) => code,
+                Err(_) => 1,
             };
             if pause_request_lock.is_some() {
                 std::process::exit(i32::from(exit_code));

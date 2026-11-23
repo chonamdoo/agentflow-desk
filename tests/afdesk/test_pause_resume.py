@@ -478,8 +478,12 @@ def test_pause_busy_changes_nothing(tmp_path: Path) -> None:
         harness.cleanup_scope_root(sroot)
 
 
-@pytest.mark.parametrize("observer_stopped", [False, True], ids=["active", "stopped"])
-def test_pause_from_inside_leaf(tmp_path: Path, observer_stopped: bool) -> None:
+@pytest.mark.parametrize(
+    "observer_stopped, stdout_failure",
+    [(False, False), (True, False), (False, True)],
+    ids=["active", "stopped", "stdout-failure"],
+)
+def test_pause_from_inside_leaf(tmp_path: Path, observer_stopped: bool, stdout_failure: bool) -> None:
     af_bin = harness.seam_af_bin()
     ctx, sroot, started, _ = _setup_scoped_run(tmp_path, binary=af_bin)
     run_id = started.run_id
@@ -493,6 +497,9 @@ def test_pause_from_inside_leaf(tmp_path: Path, observer_stopped: bool) -> None:
     faults = "pause.request_dir_sync:fail,pause.request_published:hang"
     if observer_stopped:
         faults += ",pause.request_observed:hang"
+    call = f"{af_bin} pause --run {run_id}"
+    if stdout_failure:
+        call += " > /dev/full"
     sup = None
     try:
         sup = _spawn_worker(
@@ -506,7 +513,7 @@ def test_pause_from_inside_leaf(tmp_path: Path, observer_stopped: bool) -> None:
                 "--af-bin",
                 str(af_bin),
                 "--call",
-                f"{af_bin} pause --run {run_id}",
+                call,
                 "--check-req-exists",
                 str(req_file),
                 "--call-ready-file",
@@ -555,20 +562,24 @@ def test_pause_from_inside_leaf(tmp_path: Path, observer_stopped: bool) -> None:
 
         assert final_data["call_exit_code"] == 4, final_data
         stdout_raw = final_data.get("call_stdout", "").strip()
-        stdout_json = json.loads(stdout_raw)
-        assert stdout_json.get("accepted") is True, f"out={stdout_raw}"
-        assert stdout_json.get("pause_request") is True, f"out={stdout_raw}"
-        assert stdout_json.get("run") == run_id, f"out={stdout_raw}"
-        assert stdout_json.get("leaf"), f"out={stdout_raw}"
-        assert {"what": "pause.request", "why": "durability_unconfirmed"} in stdout_json["pending"]
-        why = "supervisor_unavailable" if observer_stopped else "awaiting_supervisor"
-        assert {"what": "pause.request", "why": why} in stdout_json["pending"]
-        assert stdout_json["recovery"] == ([] if observer_stopped else ["supervisor"])
+        if stdout_failure:
+            assert stdout_raw == ""
+            assert request["leaf"] == "worker-1"
+        else:
+            stdout_json = json.loads(stdout_raw)
+            assert stdout_json.get("accepted") is True, f"out={stdout_raw}"
+            assert stdout_json.get("pause_request") is True, f"out={stdout_raw}"
+            assert stdout_json.get("run") == run_id, f"out={stdout_raw}"
+            assert stdout_json.get("leaf"), f"out={stdout_raw}"
+            assert {"what": "pause.request", "why": "durability_unconfirmed"} in stdout_json["pending"]
+            why = "supervisor_unavailable" if observer_stopped else "awaiting_supervisor"
+            assert {"what": "pause.request", "why": why} in stdout_json["pending"]
+            assert stdout_json["recovery"] == ([] if observer_stopped else ["supervisor"])
+            assert request["leaf"] == stdout_json["leaf"]
         assert final_data["req_file_existed"] is True
         assert set(request) == {"schema", "run", "leaf", "supervisor", "boot_id"}
         assert request["schema"] == 1
         assert request["run"] == run_id
-        assert request["leaf"] == stdout_json["leaf"]
         assert request["supervisor"]["pid"] == sup.pid
         if observer_stopped:
             sup.send_signal(signal.SIGCONT)
