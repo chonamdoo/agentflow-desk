@@ -1730,7 +1730,10 @@ mod tests {
                         "treatment_digest": "d",
                         "subgraphs": {},
                         "node_types": {},
-                        "prompts": {},
+                        "prompts": {
+                            crate::judge_rules::RESERVED_KEY:
+                                af_evidence::judge::judge_rules_ledger_digest(),
+                        },
                         "loader_format": "1",
                         "source": null,
                         "eval_status": "candidate",
