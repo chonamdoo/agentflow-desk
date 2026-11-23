@@ -268,7 +268,10 @@ def test_an_unreadable_regular_ledger_is_io_and_resumes_after_env_fix(af_bin: Pa
 
     assert run.ledger.read_bytes() == raw
     restored = _status_row(af_bin, repo, run.run)
-    assert restored == before_row, restored
+    assert {k: v for k, v in restored.items() if k != "idle_for_s"} == {
+        k: v for k, v in before_row.items() if k != "idle_for_s"
+    }, restored
+    assert restored["idle_for_s"] >= before_row["idle_for_s"], (restored["idle_for_s"], before_row["idle_for_s"])
     resumed = run.cont()
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     cont_body = json.loads(resumed.stdout.splitlines()[0])
