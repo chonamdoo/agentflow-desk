@@ -5,20 +5,22 @@
 //! run, its int ws, the checkout identity (path + the inode of the
 //! checkout's registration entry `<common>/worktrees/<entry>`, so a checkout
 //! re-created at the same path is a different checkout) and the seq of the
-//! `ws.allocated` it projects. `continue` re-creates a lost claim from the
-//! ledger byte for byte. It is published atomically (`O_EXCL` temporary +
+//! `ws.allocated` it projects. It is published atomically (`O_EXCL` temporary +
 //! fsync + rename into real directories): a failed publish leaves the
 //! previous claim, never a partial one (#323).
 
 use std::fs;
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use af_boundary::repo::Registration;
-use serde_json::json;
+use af_boundary::repo::{Registration, read_regular_file_at};
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use serde_json::{Value, json};
 
 pub const SCHEMA: u64 = 1;
+const MAX_CLAIM_BYTES: u64 = 64 * 1024;
 
 pub fn dir(leader: &Path, run: &str) -> PathBuf {
     leader.join(".agent-flow").join("runs").join(run)
@@ -26,6 +28,23 @@ pub fn dir(leader: &Path, run: &str) -> PathBuf {
 
 pub fn path(leader: &Path, run: &str) -> PathBuf {
     dir(leader, run).join("active")
+}
+
+fn read_active(dir: impl AsFd, name: &Path) -> Option<Value> {
+    let (bytes, _) = read_regular_file_at(dir, name, Some(MAX_CLAIM_BYTES))?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn read(leader: &Path, run: &str) -> Option<Value> {
+    if Path::new(run).file_name()?.to_str()? != run {
+        return None;
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = openat(CWD, leader, flags, Mode::empty()).ok()?;
+    for part in [".agent-flow", "runs", run] {
+        fd = openat(&fd, part, flags, Mode::empty()).ok()?;
+    }
+    read_active(&fd, Path::new("active"))
 }
 
 /// The claim bytes (canonical JSON + LF) of `ws.allocated` seq `seq`.
@@ -123,4 +142,41 @@ pub fn exists_checked(leader: &Path, run: &str) -> io::Result<bool> {
 
 pub fn exists(leader: &Path, run: &str) -> bool {
     exists_checked(leader, run).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_active_accepts_legacy_json_within_limit() {
+        let dir = std::env::temp_dir().join(format!("af-claim-format-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claim.json");
+        let legacy = json!({"checkout_identity": {"dev": 1, "ino": 2}});
+        let mut bytes = serde_json::to_vec(&legacy).unwrap();
+        bytes.resize(MAX_CLAIM_BYTES as usize, b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_active(CWD, &path), Some(legacy));
+
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(read_active(CWD, &path).is_none());
+        fs::write(&path, b"{").unwrap();
+        assert!(read_active(CWD, &path).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_active_requires_regular_file_without_following_links() {
+        let dir = std::env::temp_dir().join(format!("af-claim-kind-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fd = fs::File::open(&dir).unwrap();
+        fs::write(dir.join("claim.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink("claim.json", dir.join("alias.json")).unwrap();
+        assert!(read_active(&fd, Path::new("alias.json")).is_none());
+        assert!(read_active(&fd, Path::new(".")).is_none());
+        assert!(read_active(&fd, Path::new("missing")).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

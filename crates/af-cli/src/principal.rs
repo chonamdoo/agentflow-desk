@@ -423,11 +423,7 @@ pub fn derive() -> Principal {
     derive_scoped(None, None)
 }
 
-/// Scope-aware principal derivation (CONTRACTS.md §5.3).
-pub fn derive_scoped(common: Option<&Path>, run: Option<&str>) -> Principal {
-    if !matches!(classify_scope(common, run), ScopeClass::Outside) {
-        return Principal::Worker;
-    }
+fn derive_outside_scope() -> Principal {
     if human_surface() || session_host().is_some() {
         return Principal::Human;
     }
@@ -439,6 +435,14 @@ pub fn derive_scoped(common: Option<&Path>, run: Option<&str>) -> Principal {
     } else {
         Principal::Ci
     }
+}
+
+/// Scope-aware principal derivation (CONTRACTS.md §5.3).
+pub fn derive_scoped(common: Option<&Path>, run: Option<&str>) -> Principal {
+    if !matches!(classify_scope(common, run), ScopeClass::Outside) {
+        return Principal::Worker;
+    }
+    derive_outside_scope()
 }
 
 /// The principal of a call on a run (step 0 scope-first, step 1 run pin, then [`derive`]).
@@ -489,6 +493,19 @@ fn check_apply_principal_with(
 
 /// Scope-aware principal of a call on a specific run (CONTRACTS.md §5.3(1)).
 pub fn of_run_scoped(common: Option<&Path>, run: Option<&str>, records: &[Record]) -> Principal {
+    of_run_scoped_or(common, run, records, derive_outside_scope)
+}
+
+pub(crate) fn of_run_projected(common: &Path, run: &str, records: &[Record]) -> Principal {
+    of_run_scoped_or(Some(common), Some(run), records, || Principal::Human)
+}
+
+fn of_run_scoped_or(
+    common: Option<&Path>,
+    run: Option<&str>,
+    records: &[Record],
+    unpinned: impl FnOnce() -> Principal,
+) -> Principal {
     if !matches!(classify_scope(common, run), ScopeClass::Outside) {
         return Principal::Worker;
     }
@@ -500,7 +517,7 @@ pub fn of_run_scoped(common: Option<&Path>, run: Option<&str>, records: &[Record
         Some(PrincipalKind::Ci) => Principal::Ci,
         Some(PrincipalKind::Harness) => Principal::Harness,
         Some(PrincipalKind::Worker) => Principal::Worker,
-        _ => derive_scoped(common, run),
+        _ => unpinned(),
     }
 }
 
@@ -532,7 +549,13 @@ impl Principal {
     /// human calls produce identical ledger bytes to terminal calls
     /// (CONTRACTS.md §5.3(2)).
     pub fn host(self) -> Option<&'static str> {
-        if self != Principal::Human || human_surface() {
+        if self != Principal::Human {
+            return None;
+        }
+        if human_surface() {
+            if crate::seams::disabled("surface_neutral") {
+                return Some(af_host::Host::Generic.name());
+            }
             return None;
         }
         session_host().map(af_host::Host::name)
@@ -547,8 +570,21 @@ pub fn recorded_by_agent() -> Value {
 /// `recorded_by` with the session id of the run's owner binding (§35 6, H1:
 /// the audit trail a recorder can actually give).
 pub fn recorded_by(session_id: Option<&str>) -> Value {
-    let host = if human_surface() {
-        None
+    recorded_by_scoped(None, None, session_id)
+}
+
+pub fn recorded_by_scoped(
+    common: Option<&Path>,
+    run: Option<&str>,
+    session_id: Option<&str>,
+) -> Value {
+    let in_scope = !matches!(classify_scope(common, run), ScopeClass::Outside);
+    let host = if !in_scope && human_surface() {
+        if crate::seams::disabled("surface_neutral") {
+            Some(af_host::Host::Generic.name())
+        } else {
+            None
+        }
     } else {
         session_host().map(af_host::Host::name)
     };
@@ -558,6 +594,41 @@ pub fn recorded_by(session_id: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_surface_derives_human_without_host() {
+        const CHILD: &str = "AF_PRINCIPAL_HUMAN_SURFACE_TEST";
+        if set(CHILD) {
+            assert!(human_surface());
+            let principal = derive();
+            assert_eq!(principal, Principal::Human);
+            assert_eq!(principal.kind(), "human");
+            assert_eq!(principal.host(), None);
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "principal::tests::human_surface_derives_human_without_host",
+            ])
+            .env(CHILD, "1")
+            .env("AF_HUMAN_SURFACE", "1")
+            .env_remove("AF_HOST_SESSION")
+            .env_remove("CLAUDECODE")
+            .env_remove("CODEX_THREAD_ID")
+            .env("CI", "1")
+            .env_remove("AF_TEST_DISABLE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn classify_relative_cgroup_matches_contracts_5_3() {
