@@ -1326,13 +1326,19 @@ impl Sandbox<'_> {
                     }
                 }
             }
-            crate::scope::WorkScopeContext::InWorkerLeaf => af_sandbox::execute_in_worker_leaf(
-                self.backend,
-                &profile,
-                &self.protect,
-                argv,
-                limits,
-            ),
+            crate::scope::WorkScopeContext::InWorkerLeaf { scope_env } => {
+                profile.env.retain(|(key, _)| {
+                    !matches!(key.as_str(), "AF_RUN" | "AF_SCOPE_LEAF" | "AF_SCOPE_ORIGIN")
+                });
+                profile.env.extend(scope_env.iter().cloned());
+                af_sandbox::execute_in_worker_leaf(
+                    self.backend,
+                    &profile,
+                    &self.protect,
+                    argv,
+                    limits,
+                )
+            }
             crate::scope::WorkScopeContext::Unscoped => {
                 af_sandbox::execute(self.backend, &profile, &self.protect, argv, limits)
             }

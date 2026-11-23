@@ -148,7 +148,10 @@ class MatrixCell:
     default_bin: Path
     done_capable: bool = False
     delegate_env: dict[str, str] = field(default_factory=dict)
+    grade: str = "A"
+    run_ws: dict[str, Path] = field(default_factory=dict)
     _procs: list[subprocess.Popen] = field(default_factory=list)
+    _grade_c_pgids: dict[str, set[int]] = field(default_factory=dict)
 
     def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         """Build child env using default state root via XDG_STATE_HOME (never AGENT_FLOW_STATE_ROOT per §6.1)."""
@@ -249,6 +252,8 @@ class MatrixCell:
                     if p:
                         ws_path = Path(p)
                         break
+        if ws_path is not None:
+            self.run_ws[run_id] = ws_path
         return harness.RunResult(
             run_id=run_id,
             ws_path=ws_path,
@@ -294,7 +299,22 @@ class MatrixCell:
         cmd.extend(worker_args)
         w_env = dict(env or {})
         w_env.setdefault("AF_RUN", run_id)
-        return self.popen_af(cmd, env=w_env, cwd=cwd, binary=bin_path)
+        eff_cwd = cwd if cwd is not None else (self.run_ws.get(run_id) if self.grade == "C" else None)
+        return self.popen_af(cmd, env=w_env, cwd=eff_cwd, binary=bin_path)
+
+    def grade_c_pgids(self, run_id: str) -> set[int]:
+        if self.grade != "C":
+            return set()
+        pgids = self._grade_c_pgids.setdefault(run_id, set())
+        scope_dir = self.repo.common / "agent-flow" / "runs" / run_id / "scope"
+        for receipt in scope_dir.glob("*.json"):
+            try:
+                data = json.loads(receipt.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            if data.get("role") != "control" and (pgid := data.get("pgid")):
+                pgids.add(pgid)
+        return pgids.copy()
 
     def abort(
         self,
@@ -306,6 +326,8 @@ class MatrixCell:
         env: dict[str, str] | None = None,
         binary: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        if run_id is not None:
+            self.grade_c_pgids(run_id)
         if column == "run":
             assert run_id is not None
             args = ["abort", "--run", run_id]
@@ -323,6 +345,7 @@ class MatrixCell:
         args = ["status", "--board"]
         if run_id:
             args.extend(["--run", run_id])
+            self.grade_c_pgids(run_id)
         res = self.run_af(args, env=env)
         assert res.returncode == 0, f"status --board failed: {res.stdout}{res.stderr}"
         return json.loads(res.stdout)
@@ -523,6 +546,7 @@ def open_cell(
     hook_git_wrapper: bool = False,
     init_env_extra: dict[str, str] | None = None,
     deterministic_scope_name: str | None = None,
+    grade: str = "A",
 ):
     """Create an isolated M0 §6.1 matrix cell with default state_root via XDG_STATE_HOME."""
     old_umask = os.umask(0o022)
@@ -572,7 +596,11 @@ def open_cell(
 
     delegated_root = os.environ.get("AF_MATRIX_DELEGATED_ROOT")
     delegate_env = {}
-    if delegated_root:
+    if grade == "C":
+        assert not delegated_root
+        cg_root = base_dir / f"no-cgroup-{uuid.uuid4().hex[:8]}"
+        init_cmd = [str(init_bin), "scope", "init", "--grade", "C"]
+    elif delegated_root:
         assert not deterministic_scope_name
         cg_root = Path(delegated_root)
         delegate_env = {
@@ -580,7 +608,7 @@ def open_cell(
             for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
             if key in os.environ
         }
-        scope_args = ["--delegate"]
+        init_cmd = [str(init_bin), "scope", "init", "--delegate"]
     else:
         parent = harness.default_cgroup_parent()
         if deterministic_scope_name:
@@ -588,7 +616,8 @@ def open_cell(
             harness.cleanup_scope_root(cg_root)
         else:
             cg_root = parent / f"afdesk-m0-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-        scope_args = ["--root", str(cg_root)]
+        init_cmd = [str(init_bin), "scope", "init", "--root", str(cg_root)]
+
     init_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
@@ -600,7 +629,7 @@ def open_cell(
     if init_env_extra:
         init_env.update(init_env_extra)
     init_res = subprocess.run(
-        [str(init_bin), "scope", "init", *scope_args],
+        init_cmd,
         cwd=str(repo.path),
         env=init_env,
         capture_output=True,
@@ -622,6 +651,7 @@ def open_cell(
         default_bin=default_bin,
         done_capable=done_capable,
         delegate_env=delegate_env,
+        grade=grade,
     )
     try:
         yield cell
@@ -643,6 +673,12 @@ def open_cell(
                 os.umask(old_umask)
 
 
+def check_p1a(cell: MatrixCell, run_id: str, pids: list[int]) -> tuple[bool, str]:
+    scope_dir = cell.scope_root / f"run-{run_id}" if cell.grade == "A" else None
+    pgids = cell.grade_c_pgids(run_id).union(pids) if cell.grade == "C" else None
+    return harness.p1a_members_dead(pids, scope_dir, pgids=pgids)
+
+
 def check_p1_to_p3(
     cell: MatrixCell,
     run_id: str,
@@ -651,8 +687,7 @@ def check_p1_to_p3(
     *,
     index_lock_path: Path | None = None,
 ) -> tuple[bool, str]:
-    scope_dir = cell.scope_root / f"run-{run_id}"
-    ok, why = harness.p1a_members_dead(pids, scope_dir)
+    ok, why = check_p1a(cell, run_id, pids)
     if not ok:
         return False, f"P1a: {why}"
     ok, why = harness.p1b_scope_and_cwd_clear(cell.scope_root, run_id, ws_path)
@@ -698,9 +733,8 @@ def wait_p1_to_p3(
 
 
 def assert_p1a(cell: MatrixCell, run_id: str, pids: list[int], *, timeout_s: float = 30.0) -> None:
-    scope_dir = cell.scope_root / f"run-{run_id}"
     harness.wait_until(
-        lambda: harness.p1a_members_dead(pids, scope_dir),
+        lambda: check_p1a(cell, run_id, pids),
         timeout_s=timeout_s,
         interval_s=0.05,
     )
@@ -813,6 +847,9 @@ def assert_p4_x19_post_abort(
         c_res = cell.run_af(["continue", "--run", run_id])
         assert c_res.returncode == 2, f"X19 continue expected rc=2, got {c_res.returncode}: {c_res.stdout}{c_res.stderr}"
         assert len(harness.ledger_records(cell.repo.common, run_id)) == expected_len
+        if cell.grade == "C":
+            scope = cell.board(run_id=run_id)["runs"][0]["scope"]
+            assert not scope["leaves"], f"X19/P4 Grade C leaf reappeared: {scope}"
 
     ok, why = harness.p4_stays_dead(
         cell.scope_root,

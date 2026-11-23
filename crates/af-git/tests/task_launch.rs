@@ -235,6 +235,7 @@ fn launch_requires_the_published_identity_and_preserves_unsafe_records() {
         pid: 2147483646,
         start_time: 9,
         pgid: 2147483646,
+        group_keeper: None,
     });
     assert!(
         journal
@@ -384,6 +385,7 @@ fn immutable_launch_owner_survives_a_live_workers_private_git_replacement() {
                 pid: owner.child.pid,
                 start_time: owner.child.start_time,
                 pgid: owner.child.pgid,
+                group_keeper: None,
             };
             assert!(
                 identity.still_running().unwrap(),
@@ -478,6 +480,7 @@ fn launch_refuses_unregistered_layout_before_publishing_owner() {
             pid: 2147483646,
             start_time: 9,
             pgid: 2147483646,
+            group_keeper: None,
         };
         let result = journal.claim_launch(&intent, &allocation, owner(identity));
         assert!(
@@ -504,6 +507,7 @@ fn own_crash_left_manifest_stage_is_cleaned_before_launch_registration() {
         pid: 2147483646,
         start_time: 9,
         pgid: 2147483646,
+        group_keeper: None,
     };
     let result = journal.claim_launch(&intent, &allocation, owner(identity));
     assert_eq!(result.unwrap(), LaunchClaim::Granted);

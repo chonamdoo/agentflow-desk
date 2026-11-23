@@ -167,6 +167,7 @@ mod tests {
             pid,
             start_time: crate::supervise::start_time_of(pid).unwrap(),
             pgid: pid,
+            group_keeper: None,
         };
         assert!(live.still_running().unwrap());
         let foreign = crate::supervise::ProcessIdentity {

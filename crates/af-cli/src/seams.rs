@@ -54,11 +54,11 @@ pub const FAULT_POINTS: &[&str] = &[
     "reconcile.emptied",
 ];
 
-/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
 pub const DISABLE_DEVICES: &[&str] = &[
     "sweep",
     "guard",
+    "guard_parallel_reconcile",
     "timer",
     "sup_watch",
     "spawn_gate",
@@ -667,7 +667,8 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 40);
-        assert_eq!(devices.len(), 36);
+        assert_eq!(devices.len(), 37);
+        assert!(devices.contains("guard_parallel_reconcile"));
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(devices.contains("origin_single_run"));

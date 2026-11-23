@@ -5,6 +5,7 @@ Zero pytest.skip / xfail; P6 pure (only `af` CLI commands and OS signals).
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import signal
@@ -20,6 +21,10 @@ from afdesk.matrix import cells, scenario as sc  # noqa: E402 — sys.path boots
 
 
 def test_x14_origin_pre_genesis_cancel_and_idempotent_retry(tmp_path: Path):
+    run_x14_origin(tmp_path)
+
+
+def run_x14_origin(tmp_path: Path, *, grade: str = "A"):
     """X14 (origin): start.requested:hang / start.worktree:hang / start.worktree:kill / start.genesis:kill + same request-id retry + #62 full UUID."""
     for fault in (
         "start.requested:hang",
@@ -28,53 +33,87 @@ def test_x14_origin_pre_genesis_cancel_and_idempotent_retry(tmp_path: Path):
         "start.genesis:kill",
     ):
         tag = fault.replace(".", "_").replace(":", "_")
-        with sc.open_cell(tmp_path / tag) as cell:
+        with sc.open_cell(tmp_path / tag, grade=grade) as cell:
             req_id = sc.fresh_uuid()
             assert len(req_id) == 36
             origin = f"card:x14-{tag}"
             flog = cell.root_dir / f"{tag}.log"
+            start_args = [
+                "start",
+                "--composition",
+                harness.DEFAULT_COMPOSITION,
+                "--spec",
+                str(cell.spec_file),
+                "--request-id",
+                req_id,
+                "--origin",
+                origin,
+            ]
             p = cell.popen_af(
-                [
-                    "start",
-                    "--composition",
-                    harness.DEFAULT_COMPOSITION,
-                    "--spec",
-                    str(cell.spec_file),
-                    "--request-id",
-                    req_id,
-                    "--origin",
-                    origin,
-                ],
+                start_args,
                 env={"AF_TEST_FAULT": fault, "AF_TEST_FAULT_LOG": str(flog)},
             )
             try:
+                worktree = None
                 if fault.endswith(":hang"):
-                    sc.wait_requested_line(p, timeout_s=30.0)
-                    harness.wait_fault(flog, fault.split(":")[0], timeout=30.0)
+                    requested = sc.wait_requested_line(p, timeout_s=30.0)
+                    hit = harness.wait_fault(flog, fault.split(":")[0], timeout=30.0)
                     if fault == "start.worktree:hang":
-                        assert (cell.scope_root / f"start-{req_id}").is_dir(), (
-                            "expected full 36-char UUID start-<request_id> scope (#62)"
+                        start_scope = cell.scope_root / f"start-{req_id}"
+                        assert start_scope.is_dir() == (grade == "A"), start_scope
+                        assert hit.pid == p.pid, hit
+                        sc.wait_proc_state(p.pid, ("T", "t"))
+                        lock = cell.repo.common / "agent-flow" / "worktree-create.lock"
+                        holders = cells._proc_locks_entries_for(lock)
+                        assert [pid for pid, _ in holders] == [p.pid], holders
+                        dup = cell.popen_af(
+                            start_args,
+                            env={"AF_TEST_LOCK_DEADLINE_S": "10,60"} if grade == "C" else None,
                         )
-                        dup = cell.run_af(
-                            [
-                                "start",
-                                "--composition",
-                                harness.DEFAULT_COMPOSITION,
-                                "--spec",
-                                str(cell.spec_file),
-                                "--request-id",
-                                req_id,
-                                "--origin",
-                                origin,
-                            ]
-                        )
-                        assert dup.returncode == 3, dup.stdout + dup.stderr
+                        deadline = time.monotonic() + 75.0
+                        try:
+                            if grade == "C":
+                                harness.wait_until(
+                                    lambda: (
+                                        (dup.pid, holders[0][1])
+                                        in cells._proc_locks_entries_for(lock, waiting=True),
+                                        f"duplicate {dup.pid} not waiting for {lock} held by {p.pid}",
+                                    ),
+                                    timeout_s=30.0,
+                                    interval_s=0.02,
+                                )
+                                assert harness._proc_state(p.pid) in ("T", "t"), p.pid
+                                assert cells._proc_locks_entries_for(lock) == holders, holders
+                            out, err = dup.communicate(timeout=max(0.0, deadline - time.monotonic()))
+                            assert p.poll() is None, (p.returncode, out, err)
+                            assert harness._proc_state(p.pid) in ("T", "t"), p.pid
+                            assert cells._proc_locks_entries_for(lock) == holders, holders
+                            assert dup.returncode == 3, out + err
+                            assert "busy" in err, out + err
+                            if grade == "C":
+                                assert f"lock {lock} is held by pid {p.pid} (start)" in err, err
+                            ledger = cell.repo.common / "agent-flow" / "runs" / requested["run"] / "ledger.jsonl"
+                            assert not ledger.exists(), ledger
+                        finally:
+                            sc.cleanup_proc(dup)
                 else:
                     p.wait(timeout=30)
                     assert p.returncode != 0
+                    requested = sc.wait_requested_line(p, timeout_s=30.0)
+
+                journal = cell.repo.common / "agent-flow" / "starts" / f"{requested['run']}.json"
+                if fault.startswith("start.worktree:"):
+                    assert journal.is_file(), journal
+                    worktree = Path(json.loads(journal.read_text(encoding="utf-8"))["ws"])
+                    assert worktree.is_dir(), worktree
+                    registered = harness.run_git(cell.repo.path, "worktree", "list", "--porcelain", "-z")
+                    assert registered.returncode == 0, registered.stderr
+                    assert f"worktree {worktree}" in registered.stdout.split("\0"), registered.stdout
 
                 ab = cell.abort(column="origin", origin=origin)
                 assert ab.returncode == 0, ab.stdout + ab.stderr
+                if grade == "C":
+                    assert harness.parse_report(ab)["guarantee"] == "best_effort"
                 if fault.endswith(":hang"):
                     try:
                         os.kill(p.pid, signal.SIGCONT)
@@ -83,6 +122,8 @@ def test_x14_origin_pre_genesis_cancel_and_idempotent_retry(tmp_path: Path):
                     p.wait(timeout=15)
                     ab2 = cell.abort(column="origin", origin=origin)
                     assert ab2.returncode == 0, ab2.stdout + ab2.stderr
+                    if grade == "C":
+                        assert p.returncode != 0, p.returncode
 
                 b = cell.board()
                 matching_runs = [r for r in b["runs"] if r.get("request_id") == req_id]
@@ -92,11 +133,18 @@ def test_x14_origin_pre_genesis_cancel_and_idempotent_retry(tmp_path: Path):
                 else:
                     req_row = next(r for r in b["requests"] if r["request_id"] == req_id)
                     assert req_row["state"] == "cancelled", req_row
+                    assert req_row["card_state"] == "CANCELLED", req_row
                     assert req_row["cleanup"]["pending"] == [], req_row
+                    assert not journal.exists() and not journal.is_symlink(), journal
+                    if worktree is not None:
+                        assert not worktree.exists() and not worktree.is_symlink(), worktree
+                        registered = harness.run_git(cell.repo.path, "worktree", "list", "--porcelain", "-z")
+                        assert registered.returncode == 0, registered.stderr
+                        assert f"worktree {worktree}" not in registered.stdout.split("\0"), registered.stdout
             finally:
                 sc.cleanup_proc(p)
 
-    with sc.open_cell(tmp_path / "uuid_isolation", hook_git_wrapper=True) as cell:
+    with sc.open_cell(tmp_path / "uuid_isolation", hook_git_wrapper=True, grade=grade) as cell:
         bad = cell.run_af(
             [
                 "start",
@@ -150,7 +198,7 @@ def test_x14_origin_pre_genesis_cancel_and_idempotent_retry(tmp_path: Path):
             harness.wait_fault(flog1, "start.worktree", timeout=30.0)
             harness.wait_until(lambda: (marker.is_file(), "waiting for r1 hook child"), timeout_s=15.0)
             hook_pid = int(marker.read_text(encoding="utf-8").strip())
-            assert (cell.scope_root / f"start-{r1}").is_dir()
+            assert (cell.scope_root / f"start-{r1}").is_dir() == (grade == "A")
 
             p2 = cell.popen_af(
                 [
@@ -170,6 +218,8 @@ def test_x14_origin_pre_genesis_cancel_and_idempotent_retry(tmp_path: Path):
             harness.wait_fault(flog2, "start.requested", timeout=30.0)
             ab2 = cell.abort(column="origin", origin="card:x14-iso2")
             assert ab2.returncode == 0, ab2.stdout + ab2.stderr
+            if grade == "C":
+                assert harness.parse_report(ab2)["guarantee"] == "best_effort"
             time.sleep(0.3)
             assert p1.poll() is None, "cancelling R2 killed R1 sharing 35-char prefix!"
             assert harness._proc_state(hook_pid) not in (None, "Z"), "cancelling R2 killed R1 hook child!"
@@ -244,13 +294,19 @@ def test_x14b_origin_stopped_starter_and_hook_descendants(tmp_path: Path):
 
 
 def test_x25_origin_restart_then_cancel_by_origin(tmp_path: Path):
+    run_x25_origin(tmp_path)
+
+
+def run_x25_origin(tmp_path: Path, *, grade: str = "A"):
     """X25 (origin): cancel run 1 -> new start on same origin -> `{requested}` -> `af abort --origin` -> no run 2, run 1 untouched."""
-    with sc.open_cell(tmp_path / "x25") as cell:
+    with sc.open_cell(tmp_path / "x25", grade=grade) as cell:
         origin = "card:x25"
         r1 = cell.start_run(origin=origin)
         assert r1.run_id is not None
         ab1 = cell.abort(column="origin", origin=origin)
         assert ab1.returncode == 0, ab1.stdout + ab1.stderr
+        if grade == "C":
+            assert harness.parse_report(ab1)["guarantee"] == "best_effort"
         r1_recs_before = harness.ledger_records(cell.repo.common, r1.run_id)
 
         req2 = sc.fresh_uuid()
@@ -282,6 +338,9 @@ def test_x25_origin_restart_then_cancel_by_origin(tmp_path: Path):
             assert harness.ledger_records(cell.repo.common, r1.run_id) == r1_recs_before
             req2_row = next(r for r in b["requests"] if r["request_id"] == req2)
             assert req2_row["state"] == "cancelled", req2_row
+            if grade == "C":
+                assert harness.parse_report(ab2)["guarantee"] == "best_effort"
+                assert req2_row["cleanup"]["pending"] == [], req2_row
         finally:
             sc.cleanup_proc(p2)
 

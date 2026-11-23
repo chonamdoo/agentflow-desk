@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import json
 import os
@@ -17,14 +18,18 @@ from afdesk import harness
 from afdesk.matrix import scenario as sc
 
 
-def _proc_locks_entries_for(path: Path) -> list[tuple[int, str]]:
+def _proc_locks_entries_for(path: Path, *, waiting: bool = False) -> list[tuple[int, str]]:
     st = os.stat(path)
     target = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
     out: list[tuple[int, str]] = []
     for line in Path("/proc/locks").read_text(encoding="utf-8", errors="replace").splitlines():
-        parts = line.split()
-        if len(parts) >= 6 and parts[1] == "FLOCK" and parts[4].isdigit() and parts[5] == target:
-            out.append((int(parts[4]), parts[5]))
+        parts = line.split()[1:]
+        if (parts[:1] == ["->"]) != waiting:
+            continue
+        if waiting:
+            parts = parts[1:]
+        if len(parts) >= 5 and parts[0] == "FLOCK" and parts[3].isdigit() and parts[4] == target:
+            out.append((int(parts[3]), parts[4]))
     return out
 
 
@@ -100,11 +105,11 @@ def _wait_worker_leaf_live(cell: sc.MatrixCell, run_id: str, timeout_s: float = 
     harness.wait_until(_pred, timeout_s=timeout_s, interval_s=0.05)
 
 
-def run_x01(base_dir: Path, *, column: str) -> None:
+def run_x01(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X1: abort.start:kill & abort.guard:kill -> no change -> second abort -> P1–P3."""
     for fault in ("abort.start:kill", "abort.guard:kill"):
         tag = fault.split(":")[0].replace(".", "_")
-        with sc.open_cell(base_dir / tag) as cell:
+        with sc.open_cell(base_dir / tag, grade=grade) as cell:
             origin = f"card:x1-{column}-{tag}"
             run = cell.start_run(origin=origin)
             assert run.run_id is not None
@@ -132,9 +137,9 @@ def run_x01(base_dir: Path, *, column: str) -> None:
                 sc.cleanup_proc(wproc)
 
 
-def run_x02(base_dir: Path, *, column: str) -> None:
+def run_x02(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X2: abort.intent_written:kill -> P1–P3 (converges via supervisor/guard)."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x2-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -153,11 +158,11 @@ def run_x02(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x03(base_dir: Path, *, column: str) -> None:
+def run_x03(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X3: abort.frozen:kill / abort.killed:kill / abort.locked:kill -> each P1–P3."""
     for fault in ("abort.frozen:kill", "abort.killed:kill", "abort.locked:kill"):
         tag = fault.split(":")[0].replace(".", "_")
-        with sc.open_cell(base_dir / tag) as cell:
+        with sc.open_cell(base_dir / tag, grade=grade) as cell:
             origin = f"card:x3-{column}-{tag}"
             run = cell.start_run(origin=origin)
             assert run.run_id is not None
@@ -181,9 +186,10 @@ def run_x04(
     *,
     column: str,
     extra_disable: str | None = None,
+    grade: str = "A",
 ) -> tuple[Path, Path]:
     """X4: abort.recorded:kill + AF_TEST_DISABLE=pre_record_kill + --fork-loop -> P1–P3, P7."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x4-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -226,42 +232,89 @@ def run_x04(
             sc.cleanup_proc(wproc)
 
 
-def run_x05_x06_x07(base_dir: Path, *, column: str, fault: str, hold_index_lock: bool = False) -> None:
+def run_x05_x06_x07(
+    base_dir: Path,
+    *,
+    column: str,
+    fault: str,
+    hold_index_lock: bool = False,
+    grade: str = "A",
+) -> None:
     """X5 (reconcile.killed:kill), X6 (reconcile.claim:kill), X7 (reconcile.residue:kill + index.lock)."""
     tag = fault.split(":")[0].replace(".", "_")
-    with sc.open_cell(base_dir / tag) as cell:
+    pin_files = (
+        {".agent-flow/team.yaml": "schema: 1\npolicy_envelope: {stale_lock_min_age_s: 5}\n"}
+        if grade == "C" and hold_index_lock
+        else None
+    )
+    with sc.open_cell(base_dir / tag, grade=grade, extra_files=pin_files) as cell:
         origin = f"card:{tag}-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
+        if pin_files:
+            policy = next(
+                row["payload"]
+                for row in harness.ledger_records(cell.repo.common, run.run_id)
+                if row["type"] == "policy.pinned"
+            )
+            assert policy["stale_lock_min_age_s"] == 5, policy
         wargs = ["--hold-index-lock"] if hold_index_lock else ["--setsid-children", "2"]
-        wproc, rep = _start_worker_and_wait(cell, run.run_id, wargs, tag=tag, cwd=run.ws_path)
+        claim_fault = fault == "reconcile.claim:kill"
+        fault_log = cell.root_dir / "claim-fault.log"
+        wproc, rep = _start_worker_and_wait(
+            cell, run.run_id, wargs, tag=tag, cwd=run.ws_path,
+            env={"AF_TEST_DISABLE": "sup_watch"} if claim_fault else None,
+        )
         try:
             idx_path = Path(rep["index_lock"]) if rep.get("index_lock") else None
             if hold_index_lock:
                 assert idx_path is not None and idx_path.exists(), f"index.lock not created: {rep}"
             _wait_worker_leaf_live(cell, run.run_id)
-            ab = cell.abort(
-                column=column,
-                run_id=run.run_id,
-                origin=origin,
-                env={"AF_TEST_FAULT": fault},
-            )
-            assert ab.returncode != 0
+            if claim_fault:
+                cell.grade_c_pgids(run.run_id)
+                selector = ["--run", run.run_id] if column == "run" else ["--origin", origin]
+                abort = cell.popen_af(
+                    ["abort", *selector],
+                    env={
+                        "AF_TEST_FAULT": fault,
+                        "AF_TEST_FAULT_LOG": str(fault_log),
+                        "AF_TEST_DISABLE": "guard_parallel_reconcile",
+                    },
+                )
+                stdout, stderr = abort.communicate(timeout=20)
+                assert abort.returncode == -signal.SIGKILL, stdout + stderr
+                hit = harness.wait_fault(fault_log, "reconcile.claim", timeout=0)
+                assert hit.pid == abort.pid, (hit, abort.pid)
+            else:
+                ab = cell.abort(
+                    column=column,
+                    run_id=run.run_id,
+                    origin=origin,
+                    env={"AF_TEST_FAULT": fault},
+                )
+                assert ab.returncode != 0
             sc.wait_p1_to_p3(cell, run.run_id, rep["all_pids"], run.ws_path, index_lock_path=idx_path)
         finally:
             sc.cleanup_proc(wproc)
 
 
-def run_x08a(base_dir: Path, *, column: str, disable: str | None = None) -> tuple[bool, str]:
+def run_x08a(
+    base_dir: Path,
+    *,
+    column: str,
+    disable: str | None = None,
+    grade: str = "A",
+    extra_worker_args: tuple[str, ...] = (),
+) -> tuple[bool, str]:
     """X8 (a): SIGKILL supervisor BEFORE abort -> af abort -> P1–P3."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x8a-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
         wproc, rep = _start_worker_and_wait(
             cell,
             run.run_id,
-            ["--ignore-term", "--setsid-children", "3"],
+            ["--ignore-term", "--setsid-children", "3", *extra_worker_args],
             tag="x8a",
         )
         pidfds = []
@@ -285,8 +338,10 @@ def run_x08a(base_dir: Path, *, column: str, disable: str | None = None) -> tupl
             wproc.wait(timeout=10)
             env = {"AF_TEST_DISABLE": disable} if disable else None
             ab = cell.abort(column=column, run_id=run.run_id, origin=origin, env=env)
-            if disable == "cgroup_kill":
-                return harness.p1a_members_dead(rep["child_pids"], cell.scope_root / f"run-{run.run_id}")
+            if disable:
+                if disable == "cgroup_kill" and cell.grade != "C":
+                    return harness.p1a_members_dead(rep["child_pids"], cell.scope_root / f"run-{run.run_id}")
+                return sc.check_p1a(cell, run.run_id, rep["child_pids"])
             assert ab.returncode == 0, ab.stdout + ab.stderr
             sc.wait_p1_to_p3(cell, run.run_id, rep["all_pids"], run.ws_path)
             assert not os.path.lexists(runtime), runtime
@@ -303,9 +358,9 @@ def run_x08a(base_dir: Path, *, column: str, disable: str | None = None) -> tupl
                     os.close(fd)
 
 
-def run_x08b(base_dir: Path, *, column: str) -> None:
+def run_x08b(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X8 (b): SIGKILL supervisor during abort.frozen:hang, then SIGCONT -> P1–P3."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x8b-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -314,15 +369,19 @@ def run_x08b(base_dir: Path, *, column: str) -> None:
             run.run_id,
             ["--ignore-term", "--setsid-children", "3"],
             tag="x8b",
+            env={"AF_TEST_DISABLE": "sup_watch"} if grade == "C" else None,
         )
         flog = cell.root_dir / "x8b-fault.log"
         ab_args = ["abort", "--run", run.run_id] if column == "run" else ["abort", "--origin", origin]
-        ab_proc = cell.popen_af(
-            ab_args,
-            env={"AF_TEST_FAULT": "abort.frozen:hang", "AF_TEST_FAULT_LOG": str(flog)},
-        )
+        abort_env = {"AF_TEST_FAULT": "abort.frozen:hang", "AF_TEST_FAULT_LOG": str(flog)}
+        if grade == "C":
+            abort_env["AF_TEST_DISABLE"] = "guard,timer"
+        ab_proc = cell.popen_af(ab_args, env=abort_env)
         try:
             harness.wait_fault(flog, "abort.frozen", timeout=30.0)
+            if grade == "C":
+                sc.wait_proc_state(rep["pid"], ("T", "t"))
+                assert wproc.poll() is None, "supervisor exited before the fault"
             os.kill(wproc.pid, signal.SIGKILL)
             wproc.wait(timeout=10)
             os.kill(ab_proc.pid, signal.SIGCONT)
@@ -334,9 +393,9 @@ def run_x08b(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x11(base_dir: Path, *, column: str) -> None:
+def run_x11(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X11: --ignore-term --setsid-children 3 --nohup-child --chdir-child /tmp -> af abort -> P1–P3."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x11-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -355,9 +414,9 @@ def run_x11(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x15a(base_dir: Path, *, column: str) -> None:
+def run_x15a(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X15 (a): outside continue.locked:hang -> af abort evicts stuck holder (rc 0, P1–P3, P5)."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x15a-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -410,7 +469,7 @@ def run_x15a(base_dir: Path, *, column: str) -> None:
                     status_file=st_file,
                     allow_promotion=True,
                 )
-                assert ok_p5, f"X15a P5 failed: {why_p5}"
+                assert ok_p5, (f"X15a P5 failed: {why_p5}", probe.returncode, probe.stdout, probe.stderr)
                 probes += 1
                 if ab_proc.poll() is not None:
                     break
@@ -423,9 +482,15 @@ def run_x15a(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x15b(base_dir: Path, *, column: str, disable: str = "lock_evidence") -> tuple[int, bool, str]:
+def run_x15b(
+    base_dir: Path,
+    *,
+    column: str,
+    disable: str = "lock_evidence",
+    grade: str = "A",
+) -> tuple[int, bool, str]:
     """X15 (b): continue.locked:hang + AF_TEST_DISABLE=lock_evidence -> rc 4 + P1a + P5(busy) -> SIGCONT -> P1b..P3."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x15b-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -454,12 +519,15 @@ def run_x15b(base_dir: Path, *, column: str, disable: str = "lock_evidence") -> 
                 origin=origin,
                 env={"AF_TEST_DISABLE": disable, "AF_TEST_LOCK_DEADLINE_S": "2"},
             )
-            p1a_ok, p1a_why = harness.p1a_members_dead(rep["all_pids"], cell.scope_root / f"run-{run.run_id}")
+            p1a_ok, p1a_why = sc.check_p1a(cell, run.run_id, rep["all_pids"])
             if disable != "lock_evidence":
                 return ab.returncode, p1a_ok, p1a_why
             assert ab.returncode == 4, f"X15b expected rc=4, got {ab.returncode}: {ab.stdout}{ab.stderr}"
             assert p1a_ok, f"X15b P1a immediately after rc=4 failed: {p1a_why}"
-            assert (cell.scope_root / f"run-{run.run_id}").is_dir(), "X15b scope should still exist before promotion"
+            if cell.grade == "A":
+                assert (cell.scope_root / f"run-{run.run_id}").is_dir(), "X15b scope should still exist before promotion"
+            else:
+                assert cell.board(run_id=run.run_id)["runs"][0]["intent_pending"] is True
             st_file = cell.root_dir / "x15b-probe.status"
             probe = cell.run_af(
                 [
@@ -501,9 +569,9 @@ def run_x15b(base_dir: Path, *, column: str, disable: str = "lock_evidence") -> 
             sc.cleanup_proc(wproc)
 
 
-def run_x18(base_dir: Path, *, column: str) -> None:
+def run_x18(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X18: --silent --ignore-term -> af abort -> P1–P3."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x18-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -517,9 +585,9 @@ def run_x18(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x19(base_dir: Path, *, column: str, p4_duration_s: float = 60.0) -> None:
+def run_x19(base_dir: Path, *, column: str, p4_duration_s: float = 60.0, grade: str = "A") -> None:
     """X19: Live-run stimuli (already_running/stale_attempt, members unchanged) + post-abort 60s P4+P5."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x19-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -614,10 +682,10 @@ def run_x19(base_dir: Path, *, column: str, p4_duration_s: float = 60.0) -> None
             sc.cleanup_proc(wproc)
 
 
-def run_x23(base_dir: Path, *, column: str, rounds: int = 10) -> None:
+def run_x23(base_dir: Path, *, column: str, rounds: int = 10, grade: str = "A") -> None:
     """X23: 10x concurrent pair of `af abort` -> P1–P3 and exactly 1 `run.aborted`."""
     for idx in range(rounds):
-        with sc.open_cell(base_dir / f"r{idx}") as cell:
+        with sc.open_cell(base_dir / f"r{idx}", grade=grade) as cell:
             origin = f"card:x23-{column}-{idx}"
             run = cell.start_run(origin=origin)
             assert run.run_id is not None
@@ -635,13 +703,52 @@ def run_x23(base_dir: Path, *, column: str, rounds: int = 10) -> None:
                 sc.cleanup_proc(wproc)
 
 
-def run_x28a(base_dir: Path, *, column: str) -> None:
+def run_x26(base_dir: Path, *, grade: str = "A") -> None:
+    with sc.open_cell(base_dir, grade=grade) as cell:
+        run = cell.start_run(origin="card:x26")
+        assert run.run_id is not None
+        wproc, rep = _start_worker_and_wait(cell, run.run_id, ["--setsid-children", "2"], tag="x26")
+        try:
+            _wait_worker_leaf_live(cell, run.run_id)
+            os.kill(wproc.pid, signal.SIGSTOP)
+            for victim in (rep["pid"], wproc.pid):
+                try:
+                    os.kill(victim, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            wproc.wait(timeout=10)
+            assert not harness.p1a_members_dead(rep["child_pids"])[0], rep
+            st_file = cell.root_dir / "x26-new.status"
+            rep2_path = cell.root_dir / "x26-new-report.json"
+            wproc2 = cell.spawn_worker(
+                run.run_id,
+                ["--silent", "--exit-after", "10"],
+                report_path=rep2_path,
+                status_file=st_file,
+            )
+            try:
+                sc.wait_report(rep2_path, timeout_s=30.0)
+                assert "admitted" in st_file.read_text(encoding="utf-8")
+                ok, why = harness.p1a_members_dead(
+                    rep["child_pids"], pgids={rep["pid"]} if grade == "C" else None
+                )
+                assert ok, f"old setsid children survived re-exec: {why}"
+                b = cell.board(run_id=run.run_id)
+                worker_leaves = [l for l in b["runs"][0]["scope"]["leaves"] if l["leaf"].startswith("worker-")]
+                assert len(worker_leaves) == 1, worker_leaves
+            finally:
+                sc.cleanup_proc(wproc2)
+        finally:
+            sc.cleanup_proc(wproc)
+
+
+def run_x28a(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X28 (a): guard-only (sup_watch disabled) AND supervisor-only (guard disabled) -> each P1–P3."""
     for mode, w_dis, a_dis in (
         ("guard_only", "sup_watch,timer", "sup_watch,timer"),
         ("sup_only", "guard,timer", "guard,timer"),
     ):
-        with sc.open_cell(base_dir / mode) as cell:
+        with sc.open_cell(base_dir / mode, grade=grade) as cell:
             origin = f"card:x28a-{column}-{mode}"
             run = cell.start_run(origin=origin)
             assert run.run_id is not None
@@ -666,18 +773,31 @@ def run_x28a(base_dir: Path, *, column: str) -> None:
                 sc.cleanup_proc(wproc)
 
 
-def run_x28b(base_dir: Path, *, column: str, disable_sweep: bool = False) -> tuple[bool, str]:
+def run_x28b(
+    base_dir: Path,
+    *,
+    column: str,
+    disable_sweep: bool = False,
+    grade: str = "A",
+) -> tuple[bool, str]:
     """X28 (b): kill guard, disable sup_watch & timer, 1x `af continue` on sibling run -> P1–P3."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x28b-{column}"
         run = cell.start_run(origin=origin)
         sib = cell.start_run(origin=f"card:x28b-sib-{column}")
         assert run.run_id is not None and sib.run_id is not None
         dis = "guard,sup_watch,timer,sweep" if disable_sweep else "guard,sup_watch,timer"
+        followup_dis = dis
+        term_completed = cell.root_dir / "worker-term-completed"
+        worker_args = ["--setsid-children", "2"]
+        check_grace = grade == "C" and not disable_sweep
+        if check_grace:
+            followup_dis = "sup_watch,timer"
+            worker_args.extend(["--term-completed", str(term_completed)])
         wproc, rep = _start_worker_and_wait(
             cell,
             run.run_id,
-            ["--setsid-children", "2"],
+            worker_args,
             tag="x28b",
             env={"AF_TEST_DISABLE": dis},
         )
@@ -690,10 +810,10 @@ def run_x28b(base_dir: Path, *, column: str, disable_sweep: bool = False) -> tup
                 env={"AF_TEST_FAULT": "abort.intent_written:kill", "AF_TEST_DISABLE": dis},
             )
             assert ab.returncode != 0
-            cell.run_af(["continue", "--run", sib.run_id], env={"AF_TEST_DISABLE": dis})
+            cell.run_af(["continue", "--run", sib.run_id], env={"AF_TEST_DISABLE": followup_dis})
             if disable_sweep:
                 time.sleep(2.0)
-                p1a_ok, p1a_why = harness.p1a_members_dead(rep["all_pids"], cell.scope_root / f"run-{run.run_id}")
+                p1a_ok, p1a_why = sc.check_p1a(cell, run.run_id, rep["all_pids"])
                 p2_ok, p2_why = harness.p2_no_residue(
                     cell.repo.common,
                     cell.state_root,
@@ -702,14 +822,22 @@ def run_x28b(base_dir: Path, *, column: str, disable_sweep: bool = False) -> tup
                 )
                 return p1a_ok and p2_ok, f"P1a={p1a_ok}:{p1a_why} P2={p2_ok}:{p2_why}"
             sc.wait_p1_to_p3(cell, run.run_id, rep["all_pids"], run.ws_path)
+            if check_grace:
+                assert term_completed.is_file(), "the worker did not finish its TERM handler"
             return True, "ok"
         finally:
             sc.cleanup_proc(wproc)
 
 
-def run_x28b_prime(base_dir: Path, *, column: str, disable_handover: bool = False) -> tuple[bool, str]:
+def run_x28b_prime(
+    base_dir: Path,
+    *,
+    column: str,
+    disable_handover: bool = False,
+    grade: str = "A",
+) -> tuple[bool, str]:
     """X28 (b'): like X28 (b) + aborted run lock held by stopped outside af -> sweep hands over to guard -> P1–P3."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x28bp-{column}"
         run = cell.start_run(origin=origin)
         sib = cell.start_run(origin=f"card:x28bp-sib-{column}")
@@ -770,9 +898,9 @@ _EXPECTED_M0_LIMITS = {
 }
 
 
-def run_x28c(base_dir: Path, *, column: str) -> None:
+def run_x28c(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X28 (c) & M0-9: kill guard & supervisor, NO follow-up for 30s -> S19 timer P1–P3 AND explicit outside-fault-model ABORTING + pending_cleanup + limits + 1x reconcile --all."""
-    with sc.open_cell(base_dir / "natural") as cell:
+    with sc.open_cell(base_dir / "natural", grade=grade) as cell:
         origin = f"card:x28c-nat-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -819,7 +947,7 @@ def run_x28c(base_dir: Path, *, column: str) -> None:
         finally:
             sc.cleanup_proc(wproc)
 
-    with sc.open_cell(base_dir / "no_followup") as cell:
+    with sc.open_cell(base_dir / "no_followup", grade=grade) as cell:
         origin = f"card:x28c-m09-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -861,9 +989,17 @@ def run_x28c(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x28d(base_dir: Path, *, column: str, disable_guard_validity: bool = False) -> tuple[bool, str]:
+def run_x28d(
+    base_dir: Path,
+    *,
+    column: str,
+    disable_guard_validity: bool = False,
+    grade: str = "A",
+    followup: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    vacate_guard: bool = False,
+) -> tuple[bool, str]:
     """X28 (d): stopped guard replaced on 1 follow-up call -> P1–P3."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x28d-{column}"
         run = cell.start_run(origin=origin)
         sib = cell.start_run(origin=f"card:x28d-sib-{column}")
@@ -892,9 +1028,16 @@ def run_x28d(base_dir: Path, *, column: str, disable_guard_validity: bool = Fals
             hit = harness.wait_fault(flog, "guard.promoting", timeout=15.0)
             gpid = hit.pid
             sc.wait_proc_state(gpid, ("T", "t"))
+            if vacate_guard:
+                os.kill(gpid, signal.SIGKILL)
+                harness.wait_until(lambda: harness.p1a_members_dead([gpid]), timeout_s=5.0)
 
             dis = "sup_watch,timer,guard_validity" if disable_guard_validity else "sup_watch,timer"
-            cell.run_af(["continue", "--run", sib.run_id], env={"AF_TEST_DISABLE": dis})
+            args = ["continue", "--run", sib.run_id]
+            if followup is None:
+                cell.run_af(args, env={"AF_TEST_DISABLE": dis})
+            else:
+                followup(cell, args, env={"AF_TEST_DISABLE": dis, "AF_TEST_FAULT": "reconcile.killed:fail"}, guard_pid=gpid)
             if disable_guard_validity:
                 time.sleep(3.0)
                 return harness.p3_ledger_aborted(
@@ -906,16 +1049,18 @@ def run_x28d(base_dir: Path, *, column: str, disable_guard_validity: bool = Fals
                     home=cell.home,
                 )
             sc.wait_p1_to_p3(cell, run.run_id, rep["all_pids"], run.ws_path)
+            if grade == "C":
+                assert harness.p1a_members_dead([gpid])[0], gpid
             return True, "ok"
         finally:
             sc.cleanup_proc(wproc)
 
 
-def run_x30(base_dir: Path, *, column: str) -> None:
+def run_x30(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X30: DEFAULT build af holds run lock via strace flock SIGSTOP -> seam build `af abort` evicts holder -> rc 0, P1–P3."""
     strace_bin = shutil.which("strace")
     assert strace_bin is not None, "strace required for X30"
-    with sc.open_cell(base_dir, use_default_for_init=True) as cell:
+    with sc.open_cell(base_dir, use_default_for_init=True, grade=grade) as cell:
         default_sha = hashlib.sha256(cell.default_bin.read_bytes()).hexdigest()
         seam_sha = hashlib.sha256(cell.seam_bin.read_bytes()).hexdigest()
         assert default_sha != seam_sha, "default and seam binaries must be distinct builds"
@@ -1018,7 +1163,7 @@ def _write_slow_reviewers(directory: Path) -> dict[str, Path]:
         "tmp = os.path.join(home, 'reviewer-info.tmp')\n"
         "dst = os.path.join(home, 'reviewer-info.json')\n"
         "with open(tmp, 'w', encoding='utf-8') as f:\n"
-        "    json.dump({'pid': os.getpid(), 'orphan_pid': orphan.pid, 'cgroup': cg}, f)\n"
+        "    json.dump({'pid': os.getpid(), 'orphan_pid': orphan.pid, 'cgroup': cg, 'scope_leaf': os.environ.get('AF_SCOPE_LEAF', '')}, f)\n"
         "os.replace(tmp, dst)\n"
         "time.sleep(60)\n"
     )
@@ -1054,7 +1199,7 @@ def _write_slow_uv(path: Path) -> Path:
         "tmp = os.path.join(home, 'prov-info.tmp')\n"
         "dst = os.path.join(home, 'prov-info.json')\n"
         "with open(tmp, 'w', encoding='utf-8') as f:\n"
-        "    json.dump({'pid': os.getpid(), 'orphan_pid': orphan.pid, 'cgroup': cg}, f)\n"
+        "    json.dump({'pid': os.getpid(), 'orphan_pid': orphan.pid, 'cgroup': cg, 'scope_leaf': os.environ.get('AF_SCOPE_LEAF', '')}, f)\n"
         "os.replace(tmp, dst)\n"
         "time.sleep(60)\n"
     )
@@ -1104,7 +1249,7 @@ def _wait_verify_info(cell: sc.MatrixCell, run_id: str, filename: str, proc: sub
     return found
 
 
-def run_x12(base_dir: Path, *, column: str) -> None:
+def run_x12(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X12: SIGKILL verify owner during verify (`in_leaf` `--drive first-continue` & `out_of_leaf`) -> `af abort` -> P1–P3."""
     slow_gate = (
         "import json, os, subprocess, time\n"
@@ -1123,12 +1268,12 @@ def run_x12(base_dir: Path, *, column: str) -> None:
         "tmp = os.path.join(home, 'gate-info.tmp')\n"
         "dst = os.path.join(home, 'gate-info.json')\n"
         "with open(tmp, 'w', encoding='utf-8') as f:\n"
-        "    json.dump({'gate_pid': os.getpid(), 'orphan_pid': orphan.pid, 'cgroup': cg}, f)\n"
+        "    json.dump({'gate_pid': os.getpid(), 'orphan_pid': orphan.pid, 'cgroup': cg, 'scope_leaf': os.environ.get('AF_SCOPE_LEAF', ''), 'scope_run': os.environ.get('AF_RUN'), 'has_secret': 'AF_TEST_K17_PRIVATE' in os.environ}, f)\n"
         "os.replace(tmp, dst)\n"
         "time.sleep(60)\n"
     )
 
-    with sc.open_cell(base_dir / "in_leaf", done_capable=True, extra_files={"gate.py": slow_gate}) as cell:
+    with sc.open_cell(base_dir / "in_leaf", done_capable=True, extra_files={"gate.py": slow_gate}, grade=grade) as cell:
         origin = f"card:x12-in-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None and run.ws_path is not None
@@ -1138,13 +1283,19 @@ def run_x12(base_dir: Path, *, column: str) -> None:
             ["--drive", "first-continue", "--exit-after", "90"],
             report_path=rep_path,
             cwd=run.ws_path,
+            env={"AF_TEST_K17_PRIVATE": "fixture-secret"},
         )
         try:
             rep = sc.wait_report(rep_path, timeout_s=30.0)
             info = _wait_verify_info(cell, run.run_id, "gate-info.json", wproc, timeout_s=60.0)
             gate_pid = int(info["gate_pid"])
             orphan_pid = int(info["orphan_pid"])
-            assert info["cgroup"].endswith(f"/run-{run.run_id}/worker-1"), info
+            assert not info["has_secret"], info
+            if grade == "A":
+                assert info["cgroup"].endswith(f"/run-{run.run_id}/worker-1"), info
+            else:
+                assert info["scope_leaf"] == "worker-1", info
+                assert info["scope_run"] == run.run_id, info
             cont_pid = _find_ancestor_af_continue_pid(gate_pid)
             assert cont_pid is not None, f"could not locate in-leaf af continue parent for gate {gate_pid}"
             os.kill(cont_pid, signal.SIGKILL)
@@ -1157,7 +1308,7 @@ def run_x12(base_dir: Path, *, column: str) -> None:
         finally:
             sc.cleanup_proc(wproc)
 
-    with sc.open_cell(base_dir / "out_of_leaf", done_capable=True, extra_files={"gate.py": slow_gate}) as cell:
+    with sc.open_cell(base_dir / "out_of_leaf", done_capable=True, extra_files={"gate.py": slow_gate}, grade=grade) as cell:
         origin = f"card:x12-out-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None and run.ws_path is not None
@@ -1167,7 +1318,10 @@ def run_x12(base_dir: Path, *, column: str) -> None:
             info = _wait_verify_info(cell, run.run_id, "gate-info.json", cont, timeout_s=60.0)
             gate_pid = int(info["gate_pid"])
             orphan_pid = int(info["orphan_pid"])
-            assert f"/run-{run.run_id}/verify-" in info["cgroup"], info
+            if grade == "A":
+                assert f"/run-{run.run_id}/verify-" in info["cgroup"], info
+            else:
+                assert info["scope_leaf"].startswith("verify-"), info
             os.kill(cont.pid, signal.SIGKILL)
             cont.wait(timeout=10)
             assert harness._proc_state(orphan_pid) not in (None, "Z"), "setsid orphan died before abort"
@@ -1179,12 +1333,12 @@ def run_x12(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(cont)
 
 
-def run_x13(base_dir: Path, *, column: str) -> None:
+def run_x13(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X13: abort during reviewer & provision, plus owner SIGKILL + abort -> P1–P3, no reviewer/provision pids."""
     for kill_owner in (False, True):
         tag = "rev_kill" if kill_owner else "rev_abort"
         revs = _write_slow_reviewers(base_dir / f"{tag}-revs")
-        with sc.open_cell(base_dir / tag, done_capable=True, custom_reviewers=revs) as cell:
+        with sc.open_cell(base_dir / tag, done_capable=True, custom_reviewers=revs, grade=grade) as cell:
             origin = f"card:x13-{tag}-{column}"
             run = cell.start_run(origin=origin)
             assert run.run_id is not None and run.ws_path is not None
@@ -1194,7 +1348,10 @@ def run_x13(base_dir: Path, *, column: str) -> None:
                 rinfo = _wait_verify_info(cell, run.run_id, "reviewer-info.json", cont, timeout_s=30.0)
                 rpid = int(rinfo["pid"])
                 rorphan = int(rinfo["orphan_pid"])
-                assert f"/run-{run.run_id}/review-" in rinfo["cgroup"], rinfo
+                if grade == "A":
+                    assert f"/run-{run.run_id}/review-" in rinfo["cgroup"], rinfo
+                else:
+                    assert rinfo["scope_leaf"].startswith("review-"), rinfo
                 if kill_owner:
                     os.kill(cont.pid, signal.SIGKILL)
                     cont.wait(timeout=10)
@@ -1217,6 +1374,7 @@ def run_x13(base_dir: Path, *, column: str) -> None:
             done_capable=True,
             extra_files=prov_files,
             extra_install_args=("--toolchain", f"uv={uv_bin}"),
+            grade=grade,
         ) as cell:
             origin = f"card:x13-{tag}-{column}"
             run = cell.start_run(origin=origin)
@@ -1227,7 +1385,10 @@ def run_x13(base_dir: Path, *, column: str) -> None:
                 pinfo = _wait_verify_info(cell, run.run_id, "prov-info.json", cont, timeout_s=30.0)
                 ppid = int(pinfo["pid"])
                 porphan = int(pinfo["orphan_pid"])
-                assert f"/run-{run.run_id}/provision-" in pinfo["cgroup"], pinfo
+                if grade == "A":
+                    assert f"/run-{run.run_id}/provision-" in pinfo["cgroup"], pinfo
+                else:
+                    assert pinfo["scope_leaf"].startswith("provision-"), pinfo
                 if kill_owner:
                     os.kill(cont.pid, signal.SIGKILL)
                     cont.wait(timeout=10)
@@ -1239,25 +1400,46 @@ def run_x13(base_dir: Path, *, column: str) -> None:
                 sc.cleanup_proc(cont)
 
 
-def run_x16a(base_dir: Path, *, column: str) -> None:
+def run_x16a(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X16 (a): corrupt ledger (`ledger.corrupt_on_read:fail`) -> P1a, P1b, `aborted.json` & `af status` `abort_marker == True`."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x16a-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
         wproc, rep = _start_worker_and_wait(cell, run.run_id, ["--setsid-children", "2"], tag="x16a")
         try:
             _wait_worker_leaf_live(cell, run.run_id)
-            ab = cell.abort(
-                column=column,
-                run_id=run.run_id,
-                origin=origin,
-                env={"AF_TEST_FAULT": "ledger.corrupt_on_read:fail"},
-            )
+            if column == "origin":
+                strace_bin = shutil.which("strace")
+                assert strace_bin is not None
+                ledger = (cell.repo.common / "agent-flow" / "runs" / run.run_id / "ledger.jsonl").resolve()
+                ab = subprocess.run(
+                    [
+                        strace_bin, "-f", "-y", "-P", str(ledger), "-e", "trace=read",
+                        "-e", "inject=read:retval=0", str(cell.seam_bin), "abort", "--origin", origin,
+                    ],
+                    cwd=cell.repo.path,
+                    env=cell.env({"AF_TEST_DISABLE": "guard,timer"}),
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+                assert any(f"<{ledger}>" in line and "= 0 (INJECTED)" in line
+                           for line in ab.stderr.splitlines()), ab.stderr
+            else:
+                ab = cell.abort(
+                    column=column,
+                    run_id=run.run_id,
+                    origin=origin,
+                    env={"AF_TEST_FAULT": "ledger.corrupt_on_read:fail"},
+                )
             assert ab.returncode == 0, ab.stdout + ab.stderr
             sc.assert_p1a(cell, run.run_id, rep["all_pids"])
-            ok, why = harness.p1b_scope_and_cwd_clear(cell.scope_root, run.run_id, run.ws_path)
-            assert ok, why
+            wproc.wait(timeout=10)
+            harness.wait_until(
+                lambda: harness.p1b_scope_and_cwd_clear(cell.scope_root, run.run_id, run.ws_path),
+                timeout_s=10.0,
+            )
             assert (cell.repo.common / "agent-flow" / "runs" / run.run_id / "aborted.json").is_file()
             st = cell.run_af(["status", "--run", run.run_id])
             assert st.returncode == 0, st.stdout + st.stderr
@@ -1270,11 +1452,11 @@ def run_x16a(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x16b(base_dir: Path, *, column: str) -> None:
+def run_x16b(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X16 (b): unreadable ledger (`strace` openat EACCES) -> rc 4 + P1a -> `af reconcile --run` -> P1–P3."""
     strace_bin = shutil.which("strace")
     assert strace_bin is not None, "strace required for X16b (SPEC/M0.md §6.4)"
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x16b-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -1321,11 +1503,11 @@ def run_x16b(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x17(base_dir: Path, *, column: str) -> None:
+def run_x17(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X17: ledger append failure (`strace` renameat/renameat2 ENOSPC) -> rc 4 + P1a -> `af reconcile --run` -> P1–P3."""
     strace_bin = shutil.which("strace")
     assert strace_bin is not None, "strace required for X17 (SPEC/M0.md §6.4)"
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x17-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -1371,9 +1553,9 @@ def run_x17(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x24(base_dir: Path, *, column: str) -> None:
+def run_x24(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X24: worker inside leaf calls `af abort` (`--run` or `--origin`) -> call rc == 4, supervisor promotes -> P1–P3."""
-    with sc.open_cell(base_dir) as cell:
+    with sc.open_cell(base_dir, grade=grade) as cell:
         origin = f"card:x24-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -1407,9 +1589,9 @@ def run_x24(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(wproc)
 
 
-def run_x27(base_dir: Path, *, column: str) -> None:
+def run_x27(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X27: outside `af continue` stopped during provision (`verify.provisioned:hang`) -> `af abort` kills without wake -> P1–P3."""
-    with sc.open_cell(base_dir, done_capable=True) as cell:
+    with sc.open_cell(base_dir, done_capable=True, grade=grade) as cell:
         origin = f"card:x27-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None and run.ws_path is not None
@@ -1431,9 +1613,9 @@ def run_x27(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(cont)
 
 
-def run_x27b(base_dir: Path, *, column: str) -> None:
+def run_x27b(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X27 (b): outside `af continue` stopped at `control.checked:hang` (before join, holding run.lock) -> `af abort` without wake -> P1–P3."""
-    with sc.open_cell(base_dir, done_capable=True) as cell:
+    with sc.open_cell(base_dir, done_capable=True, grade=grade) as cell:
         origin = f"card:x27b-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None and run.ws_path is not None
@@ -1455,12 +1637,12 @@ def run_x27b(base_dir: Path, *, column: str) -> None:
             sc.cleanup_proc(cont)
 
 
-def run_x43(base_dir: Path, *, column: str) -> None:
+def run_x43(base_dir: Path, *, column: str, grade: str = "A") -> None:
     """X43: strace verifies dir fsync follows linkat inside commit.gate and precedes cgroup.kill; EIO -> rc 4 + intent_durability -> reconcile -> P1–P3."""
     strace_bin = shutil.which("strace")
     assert strace_bin is not None, "strace required for X43 (SPEC/M0.md §6.4)"
 
-    with sc.open_cell(base_dir / "order") as cell:
+    with sc.open_cell(base_dir / "order", grade=grade) as cell:
         origin = f"card:x43a-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
@@ -1476,13 +1658,15 @@ def run_x43(base_dir: Path, *, column: str) -> None:
         try:
             _wait_worker_leaf_live(cell, run.run_id)
             ab_args = ["abort", "--run", run.run_id] if column == "run" else ["abort", "--origin", origin]
+            trace_syscalls = "trace=linkat,fsync,write,flock,close" if grade == "A" else "trace=linkat,fsync,write,flock,close,kill,pidfd_send_signal"
             res = subprocess.run(
                 [
                     strace_bin,
                     "-y",
                     "-f",
+                    "-ttt",
                     "-e",
-                    "trace=linkat,fsync,write,flock,close",
+                    trace_syscalls,
                     "-o",
                     str(trace_file),
                     str(cell.seam_bin),
@@ -1510,8 +1694,16 @@ def run_x43(base_dir: Path, *, column: str) -> None:
             fsync_idx = None
             gate_un_idx = None
             synced_write_idx = None
+            frozen_write_idx = None
             cgroup_kill_idx = None
+            signals = []
             for idx, line in enumerate(lines):
+                sig = re.match(
+                    r"\d+\s+(\d+\.\d+)\s+(?:kill|pidfd_send_signal)\(.*?, (SIG(?:TERM|KILL|STOP|CONT))\b",
+                    line,
+                )
+                if sig:
+                    signals.append((idx, float(sig[1]), sig[2]))
                 if not line.startswith(f"{sync_pid} "):
                     continue
                 if "flock(" in line and "LOCK_EX" in line and f"<{gate_real}>" in line and "= 0" in line:
@@ -1539,6 +1731,8 @@ def run_x43(base_dir: Path, *, column: str) -> None:
                     gate_un_idx = idx
                 if "write(" in line and "abort.intent_synced" in line and synced_write_idx is None:
                     synced_write_idx = idx
+                if "write(" in line and "abort.frozen" in line and frozen_write_idx is None:
+                    frozen_write_idx = idx
                 if "write(" in line and "cgroup.kill>" in line and cgroup_kill_idx is None:
                     cgroup_kill_idx = idx
             assert gate_lock_idx is not None and link_idx is not None and fsync_idx is not None and gate_un_idx is not None, (
@@ -1547,14 +1741,25 @@ def run_x43(base_dir: Path, *, column: str) -> None:
                 fsync_idx,
                 gate_un_idx,
             )
-            assert synced_write_idx is not None and cgroup_kill_idx is not None, (synced_write_idx, cgroup_kill_idx)
             assert gate_lock_idx < link_idx < fsync_idx < gate_un_idx
-            assert fsync_idx < synced_write_idx and fsync_idx < cgroup_kill_idx
+            assert synced_write_idx is not None and fsync_idx < synced_write_idx
+            if grade == "A":
+                assert cgroup_kill_idx is not None and fsync_idx < cgroup_kill_idx, (fsync_idx, cgroup_kill_idx)
+            else:
+                assert signals and all(fsync_idx < idx for idx, _, _ in signals), (fsync_idx, signals)
+                stop_idx = next(idx for idx, _, sig in signals if sig == "SIGSTOP")
+                term_idx = next(idx for idx, _, sig in signals if sig in ("SIGTERM", "SIGKILL"))
+                assert frozen_write_idx is not None and stop_idx < frozen_write_idx < term_idx, (
+                    stop_idx, frozen_write_idx, term_idx, signals
+                )
+                term = next(at for _, at, sig in signals if sig == "SIGTERM")
+                kill = next(at for _, at, sig in signals if sig == "SIGKILL")
+                assert kill - term >= 1.99, (term, kill, signals)
             sc.wait_p1_to_p3(cell, run.run_id, rep["all_pids"], run.ws_path)
         finally:
             sc.cleanup_proc(wproc)
 
-    with sc.open_cell(base_dir / "eio") as cell:
+    with sc.open_cell(base_dir / "eio", grade=grade) as cell:
         origin = f"card:x43b-{column}"
         run = cell.start_run(origin=origin)
         assert run.run_id is not None
