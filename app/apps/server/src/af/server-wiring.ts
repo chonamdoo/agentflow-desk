@@ -166,12 +166,12 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
   });
   const shutdown = new AbortController();
   let hasEverBeenReady = false;
-  const containment = createContainmentReader(invoke);
+  const containment = createContainmentReader(invoke, { fallbackCwd: home });
   const displayJson = (projection: ProjectionDb) =>
     JSON.stringify({
       git: callbacks.projectView(projection).gitDisplay(),
-      containment: projection.getProjects().length > 0 ? containment.cached() : undefined,
-      doctorScope: projection.getProjects().length > 0 ? containment.diagnostics() : undefined,
+      containment: containment.cached(),
+      doctorScope: containment.diagnostics(),
     });
   let lastDisplayJson: string | undefined;
   const notifyDisplayUpdated = () => {
@@ -301,6 +301,17 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     prepareProjectGit,
     getContainment: containment.cached,
     getDoctorScope: containment.diagnostics,
+    invalidateDoctorScope: () => {
+      containment.invalidate();
+      if (projectionDb) {
+        void containment
+          .refresh(projectionDb)
+          .then(notifyDisplayUpdated)
+          .catch((error) =>
+            callbacks.log(`Failed to refresh containment display: ${errorMessage(error)}`),
+          );
+      }
+    },
     testMode: opts.testMode ?? process.env.AFDESK_TEST === "1",
     start() {
       if (projectionDb) callbacks.projectView(projectionDb).migrateLegacyLinks();

@@ -11,6 +11,7 @@ import {
   Search,
   X,
 } from "lucide-react";
+import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
 import { Hotkey, SectionLabel } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
@@ -132,9 +133,12 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         </button>
       </div>
 
-      <nav className="flex flex-col gap-px px-3">
+      <nav className="flex flex-col gap-px px-3" data-testid="sidebar-tree-root">
         <NavRow href="/" link={{ to: "/" }}>
-          <span className="flex size-4 items-center justify-center rounded-[5px] bg-primary/15 text-primary">
+          <span
+            data-testid="sidebar-orchestrator"
+            className="flex size-4 items-center justify-center rounded-[5px] bg-primary/15 text-primary"
+          >
             <Bot className="size-3" />
           </span>
           <span className="flex-1 font-medium">Orchestrator</span>
@@ -145,6 +149,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
           <span className="flex-1">Inbox</span>
           {inbox.length > 0 && (
             <span
+              data-testid="sidebar-inbox-total-badge"
               className={cn(
                 "flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-3xs font-semibold tabular-nums",
                 urgent
@@ -161,6 +166,12 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
           <span className="flex-1">Usage</span>
         </NavRow>
       </nav>
+
+      {data?.af && (
+        <div className="px-3 pt-2">
+          <AfGlobalHoldButton compact />
+        </div>
+      )}
 
       <WaitingOnYou sessions={waiting} projectName={projectName} />
 

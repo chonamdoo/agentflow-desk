@@ -45,6 +45,12 @@ export const HoldSchema = z
   })
   .strict();
 
+export const GlobalHoldSchema = z
+  .object({
+    mode: HoldModeSchema,
+  })
+  .strict();
+
 export const ProjectAddSchema = z
   .object({
     path: SafeNonFlagTextSchema,

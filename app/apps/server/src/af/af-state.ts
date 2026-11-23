@@ -1,4 +1,9 @@
-import type { AfHoldState, AfState } from "@codeden/contracts";
+import {
+  type AfHoldState,
+  type AfState,
+  type AfUnregisteredScope,
+  AfUnregisteredScopeSchema,
+} from "@codeden/contracts";
 import type { DoctorScopeSnapshot } from "./containment";
 import type { AfInboxState } from "./inbox";
 import { canonicalPath } from "./legacy-guard";
@@ -25,6 +30,32 @@ function enrichAfCard(
   };
 }
 
+function parseUnregisteredScopes(raw: unknown): AfUnregisteredScope[] {
+  if (!Array.isArray(raw)) return [];
+  const items: AfUnregisteredScope[] = [];
+  for (const entry of raw) {
+    const parsed = AfUnregisteredScopeSchema.safeParse(entry);
+    if (parsed.success) items.push(parsed.data);
+  }
+  return items;
+}
+
+function mergeUnregisteredScopes(
+  fromGlobal: readonly AfUnregisteredScope[],
+  fromDoctor?: readonly AfUnregisteredScope[],
+): AfUnregisteredScope[] {
+  const seen = new Set<string>();
+  const merged: AfUnregisteredScope[] = [];
+  for (const list of [fromGlobal, fromDoctor ?? []]) {
+    for (const item of list) {
+      if (seen.has(item.leaf)) continue;
+      seen.add(item.leaf);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 export function buildAfState(
   projectionDb: ProjectionDb | null | undefined,
   machineStateRoot: string | null,
@@ -36,6 +67,7 @@ export function buildAfState(
 ): AfState {
   const presets = listPresetSummaries(homeDir);
   if (!projectionDb?.isInitialized()) {
+    const doctorUnregistered = doctorScope?.unregistered_scopes ?? [];
     return {
       state_root: null,
       host_state_root: machineStateRoot,
@@ -43,6 +75,7 @@ export function buildAfState(
       state_root_warning: null,
       hold: null,
       ...(presets.length > 0 ? { presets } : {}),
+      ...(doctorUnregistered.length > 0 ? { unregistered_scopes: doctorUnregistered } : {}),
       projects: [],
       cards: [],
       runs: [],
@@ -51,14 +84,22 @@ export function buildAfState(
   const dump = projectionDb.dumpSnapshot();
   const globalMetaRaw = projectionDb.getMeta("global_json");
   let globalHold: AfHoldState | null = null;
+  let globalUnregistered: AfUnregisteredScope[] = [];
   if (globalMetaRaw) {
     try {
       const parsed = JSON.parse(globalMetaRaw);
       globalHold = parsed?.hold ?? null;
+      globalUnregistered = parseUnregisteredScopes(
+        parsed?.unregistered_scopes ?? parsed?.unregistered,
+      );
     } catch (err) {
       log?.(`Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  const unregisteredScopes = mergeUnregisteredScopes(
+    globalUnregistered,
+    doctorScope?.unregistered_scopes,
+  );
   const stateRootFromMeta = projectionDb.getMeta("state_root") || null;
   const canonMachineRoot = machineStateRoot ? canonicalPath(machineStateRoot) : null;
   const resolvedContainment = containment ?? doctorScope?.containment;
@@ -151,6 +192,7 @@ export function buildAfState(
     ...(doctorTopScope ? { scope: doctorTopScope } : {}),
     ...(doctorRecovery ? { recovery: doctorRecovery } : {}),
     ...(presets.length > 0 ? { presets } : {}),
+    ...(unregisteredScopes.length > 0 ? { unregistered_scopes: unregisteredScopes } : {}),
     projects,
     cards: allCards,
     runs: allRuns,

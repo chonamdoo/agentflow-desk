@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { type AfUnregisteredScope, AfUnregisteredScopeSchema } from "@codeden/contracts";
 import { z } from "zod";
 import type { ProjectionDb } from "./projection-db";
 import type { AfInvokeFn } from "./routes-table";
@@ -12,6 +13,8 @@ const DoctorDiagnosticsSchema = z.object({
       root: z.string().nullable().optional(),
     }),
     recovery: z.object({ timer: z.boolean() }).optional(),
+    unregistered_scopes: z.array(AfUnregisteredScopeSchema).optional(),
+    unregistered: z.array(AfUnregisteredScopeSchema).optional(),
   }),
 });
 
@@ -22,13 +25,16 @@ export interface DoctorScopeSnapshot {
   containment: Containment;
   root?: string | null;
   timer?: boolean;
+  unregistered_scopes?: AfUnregisteredScope[];
 }
 
 const DOCTOR_TIMEOUT_MS = 5000;
+const DEFAULT_DOCTOR_TTL_MS = 30_000;
 
 async function readDoctorDiagnostics(
   invoke: AfInvokeFn,
   cwd: string,
+  argv: string[],
   scanSignal: AbortSignal,
 ): Promise<DoctorScopeSnapshot | undefined> {
   const deadline = new AbortController();
@@ -41,7 +47,7 @@ async function readDoctorDiagnostics(
   timer.unref();
   try {
     const result = await Promise.race([
-      invoke({ argv: ["doctor"], cwd, kind: "read", timeoutMs: DOCTOR_TIMEOUT_MS, signal }),
+      invoke({ argv, cwd, kind: "read", timeoutMs: DOCTOR_TIMEOUT_MS, signal }),
       aborted.promise,
     ]);
     if (!result || signal.aborted || result.timedOut || (result.code !== 0 && result.code !== 1)) {
@@ -49,12 +55,16 @@ async function readDoctorDiagnostics(
     }
     const parsed = DoctorDiagnosticsSchema.safeParse(JSON.parse(result.stdout));
     if (!parsed.success) return undefined;
-    const { scope, recovery } = parsed.data.doctor;
+    const { scope, recovery, unregistered_scopes, unregistered } = parsed.data.doctor;
+    const unregisteredScopes = unregistered_scopes ?? unregistered;
     return {
       ...(scope.grade !== undefined ? { grade: scope.grade } : {}),
       containment: scope.containment,
       ...(scope.root !== undefined ? { root: scope.root } : {}),
       ...(recovery?.timer !== undefined ? { timer: recovery.timer } : {}),
+      ...(unregisteredScopes && unregisteredScopes.length > 0
+        ? { unregistered_scopes: unregisteredScopes }
+        : {}),
     };
   } catch {
     return undefined;
@@ -64,28 +74,48 @@ async function readDoctorDiagnostics(
   }
 }
 
-export function createContainmentReader(invoke: AfInvokeFn) {
+export interface ContainmentReaderOptions {
+  readonly fallbackCwd?: string;
+  readonly ttlMs?: number;
+}
+
+export function createContainmentReader(invoke: AfInvokeFn, opts: ContainmentReaderOptions = {}) {
+  const ttlMs = opts.ttlMs ?? DEFAULT_DOCTOR_TTL_MS;
   let cached: DoctorScopeSnapshot | undefined;
+  let cachedAt = 0;
   let inFlight: Promise<Containment | undefined> | undefined;
   let activeScan: AbortController | undefined;
   let retryAfter = 0;
   const refresh = async (projection: ProjectionDb) => {
-    if (!projection.isInitialized() || cached !== undefined) return;
+    if (!projection.isInitialized()) return;
+    if (cached !== undefined && Date.now() - cachedAt < ttlMs) return;
     if (inFlight) return inFlight;
     if (Date.now() < retryAfter) return;
-    const paths = projection
+    const projectPaths = projection
       .getProjects()
       .map((project) => project.path)
       .filter((path) => isAbsolute(path) && existsSync(path));
-    if (paths.length === 0) return;
+    const targets: Array<{ cwd: string; argv: string[] }> =
+      projectPaths.length > 0
+        ? projectPaths.map((cwd) => ({ cwd, argv: ["doctor"] }))
+        : opts.fallbackCwd && isAbsolute(opts.fallbackCwd) && existsSync(opts.fallbackCwd)
+          ? [{ cwd: opts.fallbackCwd, argv: ["doctor", "--all"] }]
+          : [];
+    if (targets.length === 0) return;
     const scan = new AbortController();
     activeScan = scan;
     inFlight = (async () => {
-      for (const path of paths) {
+      for (const target of targets) {
         if (scan.signal.aborted) return;
-        const diagnostics = await readDoctorDiagnostics(invoke, path, scan.signal);
+        const diagnostics = await readDoctorDiagnostics(
+          invoke,
+          target.cwd,
+          target.argv,
+          scan.signal,
+        );
         if (diagnostics !== undefined) {
           cached = diagnostics;
+          cachedAt = Date.now();
           return diagnostics.containment;
         }
       }
@@ -96,8 +126,13 @@ export function createContainmentReader(invoke: AfInvokeFn) {
     });
     return inFlight;
   };
+  const invalidate = () => {
+    cachedAt = 0;
+    retryAfter = 0;
+  };
   return {
     refresh,
+    invalidate,
     cached: () => cached?.containment,
     diagnostics: () => cached,
     cancel: () => activeScan?.abort(),
