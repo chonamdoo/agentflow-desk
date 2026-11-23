@@ -7,6 +7,8 @@ import { ClaudeAdapter } from "../src/claude/adapter";
 import { listClaudeModels, toModelInfos } from "../src/claude/models";
 import { type ClaudeSdkModule, claudeSdkReady } from "../src/claude/sdk";
 import type { ResolvedCommand } from "../src/util/exec";
+import * as executable from "../src/util/exec";
+import * as locations from "../src/util/known-locations";
 import { clearExecutableCache } from "../src/util/locate";
 
 const exe: ResolvedCommand = { kind: "native", path: "/opt/claude/claude" };
@@ -260,6 +262,56 @@ describe("ClaudeAdapter model discovery", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.each(["absent", "timeout", "fallback"])(
+    "handles version checks on adapter re-entry (%s)",
+    async (scenario) => {
+      const sdk = stubSdk();
+      const dir = mkdtempSync(join(tmpdir(), "codeden-claude-retry-"));
+      const name = process.platform === "win32" ? "claude.cmd" : "claude";
+      const tool = join(dir, name);
+      const fallback = join(dir, "other", name);
+      const installed = scenario !== "absent";
+      const hasFallback = scenario === "fallback";
+      const known = vi
+        .spyOn(locations, "knownLocations")
+        .mockReturnValue(hasFallback ? [fallback] : []);
+      const probe = vi
+        .spyOn(executable, "runCommand")
+        .mockResolvedValue({ code: 0, stdout: "2.1.327", stderr: "", timedOut: false })
+        .mockResolvedValueOnce({ code: null, stdout: "", stderr: "", timedOut: true });
+      vi.stubEnv("PATH", dir);
+      vi.stubEnv("Path", dir);
+      vi.stubEnv("PATHEXT", ".EXE;.CMD;.BAT");
+      clearExecutableCache();
+      try {
+        if (installed) writeFileSync(tool, "fixture\n", { mode: 0o755 });
+        if (hasFallback) {
+          mkdirSync(join(dir, "other"));
+          writeFileSync(fallback, "fallback\n", { mode: 0o755 });
+        }
+        const adapter = new ClaudeAdapter({ loadSdk: sdk.load });
+        await Promise.all([adapter.refreshModels(), adapter.refreshModels()]);
+        expect(probe).toHaveBeenCalledTimes(Number(installed) + Number(hasFallback));
+        expect(sdk.state.launches.map((options) => options.pathToClaudeCodeExecutable)).toEqual(
+          hasFallback ? [fallback] : [],
+        );
+
+        await adapter.refreshModels({ maxAgeMs: 60 * 60_000 });
+        expect(probe).toHaveBeenCalledTimes(2 * Number(installed) + Number(hasFallback));
+        expect(sdk.state.launches.map((options) => options.pathToClaudeCodeExecutable)).toEqual(
+          hasFallback ? [fallback, tool] : installed ? [tool] : [],
+        );
+        if (!installed) expect(known).toHaveBeenCalledTimes(3);
+      } finally {
+        probe.mockRestore();
+        known.mockRestore();
+        clearExecutableCache();
+        vi.unstubAllEnvs();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("takes a session's list as the newest, and counts it as a refresh", async () => {
     const sdk = stubSdk();

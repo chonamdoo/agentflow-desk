@@ -142,13 +142,7 @@ export class CodexAdapter implements ProviderAdapter {
    * recent and `codex` has not changed. Never throws.
    */
   refreshModels(opts: RefreshModelsOptions = {}): Promise<void> {
-    if (
-      opts.maxAgeMs !== undefined &&
-      this.freshness.isFresh(executableFingerprint(this.executable()), opts.maxAgeMs)
-    ) {
-      return this.refreshing ?? Promise.resolve();
-    }
-    this.refreshing ??= this.discoverModels().finally(() => {
+    this.refreshing ??= this.discoverModels(opts).finally(() => {
       this.refreshing = undefined;
     });
     return this.refreshing;
@@ -204,10 +198,16 @@ export class CodexAdapter implements ProviderAdapter {
     return new CodexUtilityModel(() => this.executable());
   }
 
-  private async discoverModels(): Promise<void> {
+  private async discoverModels(opts: RefreshModelsOptions): Promise<void> {
     // Not installed: `detect()` reports that; the fallback stays.
     const exe = await this.locatedExecutable();
     if (!exe) return;
+    if (
+      opts.maxAgeMs !== undefined &&
+      this.freshness.isFresh(executableFingerprint(exe), opts.maxAgeMs)
+    ) {
+      return;
+    }
     try {
       const models = await listCodexModels(exe, { timeoutMs: this.options.modelListTimeoutMs });
       if (models.length) this.setModels(models, exe);

@@ -7,6 +7,7 @@ import {
   type Attachment,
   type ItemOf,
   MAX_ATTACHMENT_BYTES,
+  type NewEvent,
   type UserInput,
 } from "@codeden/contracts";
 import { and, desc, eq, type SQL } from "drizzle-orm";
@@ -36,6 +37,12 @@ export interface SaveArtifactInput {
   sessionId?: string | null;
 }
 
+type ArtifactCreated = Extract<NewEvent, { type: "artifact.created" }>;
+
+function artifactCreated(artifact: Artifact): ArtifactCreated {
+  return { type: "artifact.created", sessionId: artifact.sessionId, payload: { artifact } };
+}
+
 /** Files under `<home>/artifacts` (§6): screenshots, uploads and full tool outputs. */
 export class ArtifactService {
   constructor(
@@ -45,6 +52,12 @@ export class ArtifactService {
   ) {}
 
   save(input: SaveArtifactInput): Artifact {
+    const artifact = this.write(input);
+    this.store.append([artifactCreated(artifact)]);
+    return artifact;
+  }
+
+  private write(input: SaveArtifactInput): Artifact {
     const id = randomUUID();
     const folder = input.sessionId ?? "shared";
     const extension = input.kind === "file" ? extname(input.name) : "";
@@ -55,7 +68,7 @@ export class ArtifactService {
     const absolute = resolveInside(this.dir, relative);
     mkdirSync(join(this.dir, folder), { recursive: true });
     writeFileSync(absolute, input.bytes);
-    const artifact: Artifact = {
+    return {
       id,
       kind: input.kind,
       name: input.name,
@@ -69,10 +82,6 @@ export class ArtifactService {
       itemId: null,
       createdAt: new Date().toISOString(),
     };
-    this.store.append([
-      { type: "artifact.created", sessionId: artifact.sessionId, payload: { artifact } },
-    ]);
-    return artifact;
   }
 
   /** The artifacts folder (`<home>/artifacts`). */
@@ -154,15 +163,28 @@ export class ArtifactService {
     input: UserInput,
     owner: { sessionId: string | null; projectId: string | null },
   ): UserInput {
+    const prepared = this.prepareAttachments(input, owner);
+    this.store.append(prepared.events);
+    return prepared.input;
+  }
+
+  /** Prepare files before the caller commits their events with the owning session. */
+  prepareAttachments(
+    input: UserInput,
+    owner: { sessionId: string | null; projectId: string | null },
+  ): { input: UserInput; events: ArtifactCreated[] } {
     const uploads = input.attachments.map((a): SaveArtifactInput | undefined => {
-      if (a.type === "file" && a.source?.type === "artifact" && owner.sessionId) {
+      if (a.source?.type === "artifact" && owner.sessionId) {
         const artifact = this.attachmentArtifact(a.source.artifactId);
-        if (artifact.sessionId === owner.sessionId) return undefined;
-        if (artifact.sessionId !== null || artifact.projectId !== owner.projectId) {
+        const own = artifact.sessionId === owner.sessionId;
+        const shared = artifact.sessionId === null && artifact.projectId === owner.projectId;
+        if (!own && !shared) {
           throw badRequest(`No artifact ${artifact.id}`, "unknown_artifact");
         }
+        const path = this.realFilePath(artifact);
+        if (own || a.type !== "file") return undefined;
         return {
-          bytes: readFileSync(this.filePath(artifact)),
+          bytes: readFileSync(path),
           name: artifact.name,
           mediaType: artifact.mediaType,
           kind: "file",
@@ -178,32 +200,36 @@ export class ArtifactService {
           : (a.name ?? `pasted${EXTENSIONS.get(mediaType) ?? ""}`);
       return { bytes, name, mediaType, kind: a.type, ...owner };
     });
-    if (!uploads.some(Boolean)) return input;
+    if (!uploads.some(Boolean)) return { input, events: [] };
     for (const upload of uploads) {
       if (upload && upload.bytes.length > MAX_ATTACHMENT_BYTES) {
         throw badRequest("Attachment is larger than 20 MB", "attachment_too_large");
       }
     }
+    const events: ArtifactCreated[] = [];
     const attachments = input.attachments.map((a, i): Attachment => {
       const upload = uploads[i];
       if (!upload) return a;
-      const artifact = this.save(upload);
+      const artifact = this.write(upload);
+      events.push(artifactCreated(artifact));
       const source = { type: "artifact" as const, artifactId: artifact.id };
       return a.type === "file"
         ? { ...a, path: artifact.name, name: artifact.name, source }
         : { ...a, source };
     });
-    return { ...input, attachments };
+    return { input: { ...input, attachments }, events };
   }
 
   /**
    * Point stored attachments at their files when handing input to the runner.
    */
-  resolveAttachments(input: UserInput): UserInput {
+  resolveAttachments(input: UserInput, prepared: ArtifactCreated[] = []): UserInput {
     if (!input.attachments.some((a) => a.source?.type === "artifact")) return input;
+    const staged = new Map(prepared.map(({ payload: { artifact } }) => [artifact.id, artifact]));
     const attachments = input.attachments.map((a): Attachment => {
       if (a.source?.type !== "artifact") return a;
-      const path = this.filePath(this.attachmentArtifact(a.source.artifactId));
+      const id = a.source.artifactId;
+      const path = this.filePath(staged.get(id) ?? this.attachmentArtifact(id));
       const source = { type: "path" as const, path };
       return a.type === "file" ? { ...a, path, source } : { ...a, source };
     });

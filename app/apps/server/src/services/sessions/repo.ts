@@ -136,14 +136,14 @@ export class SessionRepo {
   }
 
   /** Insert a new session (and its start metadata) in one transaction. */
-  create(session: Session, startMeta: StoredStartMeta): void {
+  create(session: Session, startMeta: StoredStartMeta, extraEvents: NewEvent[] = []): void {
     const fullMeta: StoredStartMeta = {
       ...startMeta,
       ...(session.afScope ? { afScope: session.afScope } : {}),
       ...(session.af_run ? { af_run: session.af_run } : {}),
     };
     this.store.append(
-      [{ type: "session.created", sessionId: session.id, payload: { session } }],
+      [{ type: "session.created", sessionId: session.id, payload: { session } }, ...extraEvents],
       (tx) => {
         tx.update(sessions).set({ startMeta: fullMeta }).where(eq(sessions.id, session.id)).run();
       },

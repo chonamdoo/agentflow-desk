@@ -93,12 +93,6 @@ type VerifyProcess = (
   row?: PosixProcessEntry,
 ) => boolean;
 
-function processTableStartTime(platform: NodeJS.Platform, startedAt: number | null): number | null {
-  return platform === "darwin" && startedAt !== null
-    ? Math.floor(startedAt / 1_000) * 1_000
-    : startedAt;
-}
-
 export interface KillTreeOps {
   platform: NodeJS.Platform;
   isAlive: (pid: number) => boolean;
@@ -134,15 +128,29 @@ const defaultKillTreeOps: KillTreeOps = {
  * - Windows: end the root, then end each verified descendant individually.
  * - POSIX: signal verified processes. A group signal requires the root to lead its own session
  *   and its observed members to match. Send `SIGTERM` first, then escalate after `graceMs`.
+ *   With `waitForTreeMs`, return false if the tree cannot be confirmed gone.
  */
+export function killTree(
+  pid: number,
+  graceMs?: number,
+  verify?: VerifyProcess,
+  opts?: { ops?: KillTreeOps },
+): Promise<undefined>;
+export function killTree(
+  pid: number,
+  graceMs: number,
+  verify: VerifyProcess | undefined,
+  opts: { ops?: KillTreeOps; waitForTreeMs: number },
+): Promise<false | undefined>;
 export async function killTree(
   pid: number,
   graceMs = 2_000,
   verify?: VerifyProcess,
-  opts?: { ops?: KillTreeOps },
-): Promise<void> {
+  opts?: { ops?: KillTreeOps; waitForTreeMs?: number },
+): Promise<false | undefined> {
   const ops = opts?.ops ?? defaultKillTreeOps;
-  if (!ops.isAlive(pid)) return;
+  const mustConfirm = opts?.waitForTreeMs !== undefined && ops.platform !== "win32";
+  if (!ops.isAlive(pid)) return mustConfirm ? false : undefined;
   if (ops.platform === "win32") {
     const beforeRows = await ops.windowsTable().catch(() => [] as ProcessEntry[]);
     const rootStart = beforeRows.find((row) => row.pid === pid)?.startedAt ?? null;
@@ -195,9 +203,9 @@ export async function killTree(
     rootStart === null ||
     !rootRow ||
     !ops.isAlive(pid) ||
-    verify?.(true, processTableStartTime(ops.platform, rootStart), rootRow) === false
+    verify?.(true, rootStart, rootRow) === false
   )
-    return;
+    return mustConfirm ? false : undefined;
   const ownsGroup = rootRow.pgid === pid && rootRow.sessionLeader && rootRow.sessionId != null;
   const descendants = new Set(treeIn(rows, pid, { checkStarts: true, slackMs: 0 }));
   const groupMembers = rows.filter((row) => row.pid !== pid && row.pgid === pid);
@@ -212,6 +220,7 @@ export async function killTree(
   const canSignalGroup = ownsGroup && knownMembers.length === groupMembers.length;
   const targets = new Set([pid, ...descendants, ...knownMembers.map(({ pid }) => pid)]);
   const termTargets = [...targets];
+  const known = new Map(rows.filter((row) => targets.has(row.pid)).map((row) => [row.pid, row]));
   for (const target of canSignalGroup
     ? [-pid, ...termTargets.filter((target) => before.get(target)?.pgid !== pid)]
     : termTargets) {
@@ -219,46 +228,99 @@ export async function killTree(
   }
 
   const deadline = ops.now() + graceMs;
-  while (ops.now() < deadline) {
-    if (!termTargets.some((p) => ops.isAlive(p)) && (!canSignalGroup || !ops.isGroupAlive(pid))) {
-      return;
-    }
+  while (!mustConfirm && ops.now() < deadline) {
+    if (!termTargets.some(ops.isAlive) && (!canSignalGroup || !ops.isGroupAlive(pid))) return;
     await ops.sleep(50);
   }
 
-  const currentRows = await ops.posixTable().catch(() => [] as PosixProcessEntry[]);
-  const current = new Map(currentRows.map((row) => [row.pid, row]));
-  const currentRoot = current.get(pid);
-  const rootAlive = ops.isAlive(pid);
-  const currentStart = processTableStartTime(ops.platform, currentRoot?.startedAt ?? null);
-  if (verify?.(rootAlive, currentStart, currentRoot) === false) return;
-  if (rootAlive && !samePosixIdentity(rootRow, currentRoot)) return;
-  const verifiedChildren = new Set<number>();
-  for (const child of targets) {
-    if (child !== pid && samePosixIdentity(before.get(child), current.get(child)))
-      verifiedChildren.add(child);
-  }
-  if (rootAlive) {
-    for (const child of treeIn(currentRows, pid, { checkStarts: true, slackMs: 0 })) {
-      if (!before.has(child) || samePosixIdentity(before.get(child), current.get(child)))
-        verifiedChildren.add(child);
-    }
-  }
-  const sameGroup =
-    ownsGroup &&
-    rootAlive &&
-    currentRoot?.pgid === pid &&
-    currentRoot.sessionId === rootRow.sessionId &&
-    currentRows.every(
-      (row) =>
-        row.pgid !== pid ||
-        (row.sessionId === rootRow.sessionId && (row.pid === pid || verifiedChildren.has(row.pid))),
+  let confirmationDeadline: number | undefined;
+  const killed = new Set<number>();
+  for (;;) {
+    const currentRows = await ops.posixTable().catch(() => null);
+    if (!currentRows) return mustConfirm ? false : undefined;
+    const current = new Map(currentRows.map((row) => [row.pid, row]));
+    const currentRoot = current.get(pid);
+    const rootAlive = ops.isAlive(pid);
+    if (
+      verify?.(rootAlive, currentRoot?.startedAt ?? null, currentRoot) === false ||
+      (rootAlive && !samePosixIdentity(rootRow, currentRoot))
+    )
+      return mustConfirm ? false : undefined;
+    const verified = new Set(
+      [...known].filter(([id, row]) => samePosixIdentity(row, current.get(id))).map(([id]) => id),
     );
-  const killTargets = [...(rootAlive ? [pid] : []), ...verifiedChildren];
-  for (const target of sameGroup
-    ? [-pid, ...killTargets.filter((target) => current.get(target)?.pgid !== pid)]
-    : killTargets) {
-    ops.signal(target, "SIGKILL");
+    if (!rootAlive) verified.delete(pid);
+    const add = (id: number) => {
+      const observed = known.get(id) ?? before.get(id);
+      const row = current.get(id);
+      if (row && (!observed || samePosixIdentity(observed, row))) verified.add(id);
+    };
+    if (
+      mustConfirm &&
+      ownsGroup &&
+      [...verified].some((id) => {
+        const row = current.get(id);
+        return row?.pgid === pid && row.sessionId === rootRow.sessionId;
+      })
+    ) {
+      for (const row of currentRows) {
+        if (
+          row.pgid === pid &&
+          row.startedAt !== null &&
+          row.startedAt >= rootStart &&
+          row.sessionId === rootRow.sessionId
+        ) {
+          if (row.pid !== pid) add(row.pid);
+        }
+      }
+    }
+    const parents = mustConfirm ? [...verified] : rootAlive ? [pid] : [];
+    for (const parent of parents) {
+      for (const child of treeIn(currentRows, parent, { checkStarts: true, slackMs: 0 }))
+        add(child);
+    }
+    for (const id of verified) {
+      const row = current.get(id);
+      if (row) known.set(id, row);
+    }
+    if (mustConfirm) {
+      const pending = [...known].some(([id, row]) => {
+        const live = current.get(id);
+        return (!live || live.startedAt === row.startedAt) && ops.isAlive(id);
+      });
+      const sessionPresent =
+        ownsGroup &&
+        (ops.isGroupAlive(pid) ||
+          currentRows.some(
+            (row) =>
+              row.pid !== pid &&
+              row.sessionId === rootRow.sessionId &&
+              (row.startedAt === null || row.startedAt >= rootStart),
+          ));
+      if (!pending && !sessionPresent) return;
+    }
+    if (confirmationDeadline !== undefined && ops.now() >= confirmationDeadline) return false;
+    if (ops.now() >= deadline || !mustConfirm) {
+      const sameGroup =
+        rootAlive &&
+        ownsGroup &&
+        currentRows.every(
+          (row) =>
+            row.pgid !== pid || (row.sessionId === rootRow.sessionId && verified.has(row.pid)),
+        );
+      const fresh = [...verified].filter((id) => !killed.has(id));
+      const signalGroup = sameGroup && fresh.includes(pid);
+      for (const target of signalGroup
+        ? [-pid, ...fresh.filter((id) => current.get(id)?.pgid !== pid)]
+        : fresh) {
+        ops.signal(target, "SIGKILL");
+      }
+      if (!mustConfirm) return;
+      for (const id of fresh) killed.add(id);
+      confirmationDeadline ??= ops.now() + (opts?.waitForTreeMs ?? 0);
+      if (ops.now() >= confirmationDeadline) return false;
+    }
+    await ops.sleep(250);
   }
 }
 

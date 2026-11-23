@@ -1,14 +1,22 @@
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { ItemRecord, RawEventEnvelope, UserInput } from "@codeden/contracts";
-import { classifyRead } from "@codeden/providers";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  type ItemRecord,
+  type RawEventEnvelope,
+  Settings,
+  StartSessionRequest,
+  type UserInput,
+} from "@codeden/contracts";
+import { classifyRead, FakeProvider } from "@codeden/providers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Database, openDatabase } from "../src/db/client";
 import { EventStore } from "../src/events/store";
 import { ArtifactService, MAX_ATTACHMENT_BYTES } from "../src/services/artifacts";
 import { clientEvent, clientInput, clientItemRecord } from "../src/services/sessions/client-items";
 import { type LauncherDeps, SessionLauncher } from "../src/services/sessions/launcher";
+import { SessionRepo } from "../src/services/sessions/repo";
+import { SessionService, type SessionServiceDeps } from "../src/services/sessions/session-service";
 import { sampleSession } from "./helpers";
 import { removeTree } from "./support/remove-tree";
 
@@ -98,6 +106,118 @@ const record = (input: UserInput): ItemRecord => ({
   createdAt: "2026-11-08T10:00:00.000Z",
   updatedAt: "2026-11-08T10:00:00.000Z",
   item: { id: "i1", kind: "user_message", status: "completed", input },
+});
+
+describe("new session attachments", () => {
+  function startWith(input: UserInput, queued = false) {
+    const repo = new SessionRepo(database.db, store);
+    if (queued) {
+      repo.update("s1", (session) => ({
+        ...session,
+        projectId: "p1",
+        workKey: "request:upload-notes",
+        scope: { projectId: "p1" },
+      }));
+    }
+    const launch = vi.fn(async (_id: string, _start: { input?: UserInput }) => {});
+    const fake = new FakeProvider();
+    const service = new SessionService({
+      repo,
+      artifacts,
+      projects: { get: () => ({ id: "p1", path: dir, isGitRepo: false, archivedAt: null }) },
+      runner: {
+        isConnected: () => true,
+        providers: () => [{ id: fake.id, capabilities: fake.capabilities() }],
+      },
+      launcher: { launch },
+      settings: { get: () => Settings.parse({}) },
+    } as unknown as SessionServiceDeps);
+    const req = StartSessionRequest.parse({
+      projectId: "p1",
+      purpose: "Upload notes",
+      provider: fake.id,
+      input,
+      ...(queued ? { conflict: { resolution: "wait" } } : {}),
+    });
+    return { repo, launch, start: () => service.start(req) };
+  }
+
+  it.each(["attachment_too_large", "unknown_artifact"])(
+    "leaves no new session or artifact for %s",
+    async (code) => {
+      const invalid =
+        code === "attachment_too_large"
+          ? ({
+              type: "file",
+              path: "large.md",
+              source: {
+                type: "base64",
+                data: Buffer.alloc(MAX_ATTACHMENT_BYTES + 1).toString("base64"),
+              },
+            } as const)
+          : ({
+              type: "image",
+              mediaType: "image/png",
+              source: { type: "artifact", artifactId: "missing" },
+            } as const);
+      const { repo, launch, start } = startWith({
+        ...uploaded,
+        attachments: [...uploaded.attachments, invalid],
+      });
+      const seq = store.headSeq();
+      const sessions = repo.list();
+      const published = vi.fn();
+      store.subscribe(published);
+      await expect(start()).rejects.toMatchObject({ code });
+      expect(repo.list()).toEqual(sessions);
+      expect(store.headSeq()).toBe(seq);
+      expect(published).not.toHaveBeenCalled();
+      expect(existsSync(artifactsDir)).toBe(false);
+      expect(launch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("publishes the session with its committed artifact before launching", async () => {
+    const { launch, start } = startWith(uploaded);
+    const batches: string[][] = [];
+    store.subscribe((events) => batches.push(events.map(({ type }) => type)));
+    const result = await start();
+    if (result.status !== "started") throw new Error(result.status);
+    expect(batches).toEqual([["session.created", "artifact.created"]]);
+    const [artifact] = artifacts.list({ sessionId: result.sessionId });
+    if (!artifact) throw new Error("expected a stored artifact");
+    const path = artifacts.filePath(artifact);
+    expect(readFileSync(path, "utf8")).toBe(markdown);
+    expect(launch).toHaveBeenCalledWith(
+      result.sessionId,
+      expect.objectContaining({
+        input: expect.objectContaining({
+          attachments: [
+            expect.objectContaining({ path, source: { type: "path", path } }),
+            uploaded.attachments[1],
+          ],
+        }),
+      }),
+    );
+  });
+
+  it("keeps a queued start's attachment as a committed artifact reference", async () => {
+    const { repo, launch, start } = startWith(uploaded, true);
+    const result = await start();
+    if (result.status !== "queued") throw new Error(result.status);
+    const [artifact] = artifacts.list({ sessionId: result.sessionId });
+    if (!artifact) throw new Error("expected a stored artifact");
+    expect(repo.find(result.sessionId)?.startMeta?.pending?.input?.attachments).toEqual([
+      expect.objectContaining({
+        name: "notes.md",
+        path: "notes.md",
+        source: { type: "artifact", artifactId: artifact.id },
+      }),
+      uploaded.attachments[1],
+    ]);
+    expect(readFileSync(artifacts.filePath(artifact), "utf8")).toBe(markdown);
+    expect(launch).not.toHaveBeenCalled();
+  });
 });
 
 describe("attachment externalize / resolve", () => {

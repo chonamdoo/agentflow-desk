@@ -98,9 +98,14 @@ export function quickLocate(name: string, opts: LocateOptions = {}): ResolvedCom
  * when no copy meets the minimum. Results are cached per file and modification time.
  * Never throws.
  */
-export async function findExecutable(
+export function findExecutable(name: string, opts: LocateOptions = {}): Promise<ExecutableLookup> {
+  return lookupExecutable(name, opts);
+}
+
+async function lookupExecutable(
   name: string,
-  opts: LocateOptions = {},
+  opts: LocateOptions,
+  onRetry?: () => void,
 ): Promise<ExecutableLookup> {
   const win = (opts.platform ?? process.platform) === "win32";
   const broken: BrokenExecutable[] = [];
@@ -116,6 +121,7 @@ export async function findExecutable(
     const command = classify(file, win);
     const result = await validateCached(command, [file, seen.target], opts);
     if (!result.ok) {
+      if (result.retry) onRetry?.();
       broken.push({ path: file, reason: result.reason });
       continue;
     }
@@ -160,7 +166,15 @@ export function ensureLocated(
   const key = JSON.stringify([name, minVersion]);
   let lookup = located.get(key);
   if (!lookup) {
-    lookup = withoutSession(() => findExecutable(name, { minVersion }));
+    let retry = false;
+    lookup = withoutSession(() =>
+      lookupExecutable(name, { minVersion }, () => {
+        retry = true;
+      }),
+    ).then((result) => {
+      if (retry && located.get(key) === lookup) located.delete(key);
+      return result;
+    });
     located.set(key, lookup);
   }
   return lookup;

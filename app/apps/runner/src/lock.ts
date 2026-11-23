@@ -678,9 +678,9 @@ async function stopUnresponsiveRunner(
   };
 
   log(`runner pid ${lock.pid} holds the lock but does not answer; stopping it`);
-  await killTree(lock.pid, 5_000, verifyIdentity);
+  const stopped = await killTree(lock.pid, 5_000, verifyIdentity, { waitForTreeMs: 5_000 });
   if (waitUntil !== undefined) return waitUntil;
-  const exited = await waitForExit(lock.pid, 5_000);
+  const exited = stopped !== false && (await waitForExit(lock.pid, 5_000));
   claim.verifyGeneration();
   if (!exited) {
     throw new Error(

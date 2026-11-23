@@ -257,21 +257,30 @@ export class SessionService {
 
     const queued = queuedBehind.length > 0;
     const session = this.buildSession(req, project, { purpose, workKey, scope, queued });
+    const { artifacts } = this.deps;
+    const prepared =
+      req.input &&
+      artifacts.prepareAttachments(req.input, {
+        sessionId: session.id,
+        projectId: session.projectId,
+      });
+    const runnerInput =
+      !queued && prepared
+        ? artifacts.resolveAttachments(prepared.input, prepared.events)
+        : undefined;
     const meta: StoredStartMeta = {
       workspaceMode: workspace.mode,
       workspaceFallback: null,
       forced,
       queuedBehind,
       // A pending start keeps its pasted images as artifacts, like a queued message.
-      pending: queued
-        ? { input: req.input && this.externalize(session, req.input), workspace }
-        : null,
+      pending: queued ? { input: prepared?.input, workspace } : null,
     };
-    repo.create(session, meta);
+    repo.create(session, meta, prepared?.events);
     if (queued) {
       return { status: "queued", sessionId: session.id, behind: queuedBehind };
     }
-    this.launchInBackground(session.id, req.input, workspace);
+    this.launchInBackground(session.id, runnerInput, workspace);
     return { status: "started", sessionId: session.id };
   }
 
@@ -336,7 +345,8 @@ export class SessionService {
     this.deps.repo.update(session.id, (s) =>
       s.status === "queued" ? { ...s, status: "starting" } : s,
     );
-    this.launchInBackground(session.id, pending.input, pending.workspace);
+    const input = pending.input ? this.forRunner(session, pending.input) : undefined;
+    this.launchInBackground(session.id, input, pending.workspace);
   }
 
   /** Send now, steer or queue (`whenBusy`); `from` labels the message if it is queued. */
@@ -692,10 +702,8 @@ export class SessionService {
     workspace: WorkspaceRequest,
     fork?: LaunchFork,
   ) {
-    const session = this.deps.repo.get(id);
-    const prepared = input ? this.forRunner(session, input) : undefined;
     const promise = this.deps.launcher
-      .launch(id, { input: prepared, workspace, ...(fork ? { fork } : {}) })
+      .launch(id, { input, workspace, ...(fork ? { fork } : {}) })
       .finally(() => this.launching.delete(id));
     this.launching.set(id, promise);
   }

@@ -133,13 +133,7 @@ export class ClaudeAdapter implements ProviderAdapter {
    * or (with `maxAgeMs`) when the list is recent and `claude` has not changed. Never throws.
    */
   refreshModels(opts: RefreshModelsOptions = {}): Promise<void> {
-    if (
-      opts.maxAgeMs !== undefined &&
-      this.freshness.isFresh(executableFingerprint(this.executable()), opts.maxAgeMs)
-    ) {
-      return this.refreshing ?? Promise.resolve();
-    }
-    this.refreshing ??= this.discoverModels().finally(() => {
+    this.refreshing ??= this.discoverModels(opts).finally(() => {
       this.refreshing = undefined;
     });
     return this.refreshing;
@@ -176,9 +170,15 @@ export class ClaudeAdapter implements ProviderAdapter {
     return new ClaudeUtilityModel(() => this.executable());
   }
 
-  private async discoverModels(): Promise<void> {
+  private async discoverModels(opts: RefreshModelsOptions): Promise<void> {
     const exe = await this.locatedExecutable();
     if (!exe) return;
+    if (
+      opts.maxAgeMs !== undefined &&
+      this.freshness.isFresh(executableFingerprint(exe), opts.maxAgeMs)
+    ) {
+      return;
+    }
     const load = this.options.loadSdk ?? (claudeSdkReady() ? loadClaudeSdk : undefined);
     if (!load) return;
     try {

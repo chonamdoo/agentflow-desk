@@ -691,13 +691,80 @@ describe("a runner replaced by another (#588)", () => {
 });
 
 describe("starting beside a runner that does not answer (#588)", () => {
+  it.each(["stop", "takeover"])(
+    "rejects a same-second Darwin replacement before %s can signal it",
+    async (action) => {
+      const lockFile = join(home, "runner", "runner.json");
+      const written = Date.parse("2026-11-21T10:00:05.500Z");
+      const old = lockOf({ pid: 42, startedAt: new Date(written).toISOString() });
+      writeLockFile(old);
+      writeFileSync(
+        `${lockFile}.shutdown`,
+        JSON.stringify({
+          generation: createHash("sha256").update(old.token).digest("hex"),
+          deadline: Date.now() - 1,
+        }),
+      );
+      const owner = {
+        pid: old.pid,
+        ppid: 1,
+        pgid: old.pid,
+        sessionId: String(old.pid),
+        sessionLeader: true,
+        exe: process.execPath,
+        argv: [process.execPath, "runner.js", "--home", home],
+        commandLine: null,
+        cwd: home,
+        startedAt: written - 0.25,
+      };
+      const signal = vi.fn();
+      const ops: tree.KillTreeOps = {
+        platform: "darwin",
+        isAlive: () => true,
+        isGroupAlive: () => true,
+        now: () => 0,
+        sleep: async () => {},
+        windowsTable: async () => [],
+        posixTable: async () => [{ ...owner, startedAt: written + 0.25 }],
+        killProcess: vi.fn(),
+        signal,
+      };
+      const killTree = tree.killTree;
+      const alive = vi.spyOn(tree, "isAlive").mockReturnValue(true);
+      const startTime = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(written);
+      const tableSpy = vi.spyOn(table, "processTable").mockResolvedValue([owner]);
+      const kill = vi
+        .spyOn(tree, "killTree")
+        .mockImplementation((pid, grace, verify, options) =>
+          killTree(pid, grace, verify, { ...options, ops }),
+        );
+      try {
+        if (action === "stop") {
+          await expect(stopRunner(lockFile)).resolves.toBeUndefined();
+        } else {
+          await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+            "process identity changed",
+          );
+        }
+        expect(kill).toHaveBeenCalledOnce();
+        expect(signal).not.toHaveBeenCalled();
+        expect(readLock(lockFile)).toEqual(old);
+      } finally {
+        kill.mockRestore();
+        tableSpy.mockRestore();
+        startTime.mockRestore();
+        alive.mockRestore();
+      }
+    },
+  );
+
   it("yields the claim while the previous runner is shutting down and lets it release its lock", async () => {
     const lockFile = join(home, "runner", "runner.json");
     const old = lockOf({ pid: process.pid + 1 });
     writeLockFile(old);
     const alive = vi.spyOn(tree, "isAlive").mockImplementation(() => true);
     const startTime = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(10_000);
-    const kill = vi.spyOn(tree, "killTree").mockResolvedValue();
+    const kill = vi.spyOn(tree, "killTree").mockResolvedValue(undefined);
     const health = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async () => Response.json({ ok: false, shuttingDown: true }));
@@ -737,7 +804,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
       .spyOn(tree, "isAlive")
       .mockImplementation((pid) => (pid === old.pid ? oldAlive : true));
     const startTime = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(10_000);
-    const kill = vi.spyOn(tree, "killTree").mockResolvedValue();
+    const kill = vi.spyOn(tree, "killTree").mockResolvedValue(undefined);
     const health = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async () => Response.json({ ok: false, shuttingDown: true }));
@@ -862,7 +929,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
         startedAt: Date.parse(old.startedAt) - 1_000,
       },
     ]);
-    const kill = vi.spyOn(tree, "killTree").mockResolvedValue();
+    const kill = vi.spyOn(tree, "killTree").mockResolvedValue(undefined);
     const health = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
       probing.resolve();
       return response.promise;
@@ -1392,7 +1459,7 @@ describe("stopRunner forced takeover identity", () => {
         startedAt: Date.parse(old.startedAt) - 1_000,
       },
     ]);
-    const kill = vi.spyOn(tree, "killTree").mockResolvedValue();
+    const kill = vi.spyOn(tree, "killTree").mockResolvedValue(undefined);
     const waitExit = vi.spyOn(tree, "waitForExit").mockResolvedValue(false);
     let connected = false;
     const connect = vi.spyOn(Socket.prototype, "connect").mockImplementation(function (
@@ -1480,7 +1547,7 @@ describe("stopRunner forced takeover identity", () => {
         startedAt: Date.parse(lock.startedAt) - 1_000,
       },
     ]);
-    const kill = vi.spyOn(tree, "killTree").mockResolvedValue();
+    const kill = vi.spyOn(tree, "killTree").mockResolvedValue(undefined);
     const waitExit = vi.spyOn(tree, "waitForExit").mockResolvedValue(false);
     const health = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No health response"));
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -1496,7 +1563,9 @@ describe("stopRunner forced takeover identity", () => {
       expect(kill).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       await expect(followUp).resolves.toBeUndefined();
-      expect(kill).toHaveBeenCalledExactlyOnceWith(lock.pid, 2_000, expect.any(Function));
+      expect(kill).toHaveBeenCalledExactlyOnceWith(lock.pid, 2_000, expect.any(Function), {
+        waitForTreeMs: 5_000,
+      });
       expect(health).not.toHaveBeenCalled();
     } finally {
       processes.resolve();

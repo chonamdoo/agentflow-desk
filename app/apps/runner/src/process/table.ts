@@ -314,18 +314,31 @@ async function linuxTable(): Promise<ProcessRow[]> {
 }
 
 /** Parse `ps -A -ww -o pid=,ppid=,lstart=,command=` output (`lstart`: `Tue Nov 10 17:00:00 2026`). */
-export function parsePsTable(output: string): ProcessRow[] {
+export function parsePsTable(
+  output: string,
+  darwin?: { before: ProcessIdentity[]; after: ProcessIdentity[] },
+): ProcessRow[] {
+  const first = new Map(darwin?.before.map(({ pid, startedAt }) => [pid, startedAt]));
+  const last = new Map(darwin?.after.map(({ pid, startedAt }) => [pid, startedAt]));
   return output.split(/\r?\n/).flatMap((line) => {
     const match = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s*(.*)$/.exec(line);
     if (!match) return [];
+    const pid = Number(match[1]);
+    let startedAt = time(match[3]);
+    if (darwin) {
+      const start = first.get(pid);
+      const verified =
+        start != null && start === last.get(pid) && Math.floor(start / 1_000) * 1_000 === startedAt;
+      startedAt = verified ? start : null;
+    }
     return [
       {
-        pid: Number(match[1]),
+        pid,
         ppid: Number(match[2]),
         exe: null,
         commandLine: match[4] || null,
         cwd: null,
-        startedAt: time(match[3]),
+        startedAt,
       },
     ];
   });
@@ -344,12 +357,17 @@ export function parseLsofCwds(output: string): Map<number, string> {
 
 /** macOS and other POSIX systems: `ps` for command lines, `lsof` (best effort) for cwds. */
 async function psTable(): Promise<ProcessRow[]> {
-  const rows = parsePsTable(await run("ps", ["-A", "-ww", "-o", "pid=,ppid=,lstart=,command="]));
+  const identities = () => darwinProcessIdentities().catch(() => []);
+  const darwin = process.platform === "darwin";
+  const before = darwin ? await identities() : [];
+  const output = await run("/bin/ps", ["-A", "-ww", "-o", "pid=,ppid=,lstart=,command="]);
+  const after = darwin ? await identities() : [];
+  const rows = parsePsTable(output, darwin ? { before, after } : undefined);
   // lsof exits non-zero when it can't read some processes; what it could read still counts.
   const cwds = await run("lsof", ["-nP", "-d", "cwd", "-Fpn"], 20_000, true)
     .then(parseLsofCwds)
     .catch(() => new Map<number, string>());
-  return rows.map((r) => ({ ...r, cwd: cwds.get(r.pid) ?? null }));
+  return rows.map((row) => ({ ...row, cwd: cwds.get(row.pid) ?? null }));
 }
 
 /** The system process table with executables, command lines, start times and (POSIX) cwds. */

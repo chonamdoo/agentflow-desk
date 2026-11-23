@@ -127,13 +127,18 @@ async function stopGeneration(
     };
     deadline = activeDeadline();
     if (deadline !== undefined) continue;
-    await killTree(lock.pid, 2_000, (rootAlive, currentStart) => {
-      if (!isCurrentLock(lockFile, lock)) return false;
-      deadline = activeDeadline();
-      return deadline === undefined && (!rootAlive || currentStart === target.startedAt);
-    });
+    const stopped = await killTree(
+      lock.pid,
+      2_000,
+      (rootAlive, currentStart) => {
+        if (!isCurrentLock(lockFile, lock)) return false;
+        deadline = activeDeadline();
+        return deadline === undefined && (!rootAlive || currentStart === target.startedAt);
+      },
+      { waitForTreeMs: 5_000 },
+    );
     if (deadline !== undefined) continue;
-    if (!(await waitForExit(lock.pid, 5_000))) return undefined;
+    if (stopped === false || !(await waitForExit(lock.pid, 5_000))) return undefined;
     removeLockGeneration(lockFile, lock);
     return lock.pid;
   }
