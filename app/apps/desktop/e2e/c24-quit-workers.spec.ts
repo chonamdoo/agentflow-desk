@@ -88,6 +88,13 @@ process.exit(0);
   const electronApp = app;
   const page = await electronApp.firstWindow();
   await expect(page).toHaveURL(/^http:\/\/127\.0\.0\.1:\d+\/setup$/, { timeout: 90_000 });
+  await expect(page.getByTestId("first-run-af-banner")).toBeVisible();
+  await expect(page.getByTestId("first-run-path-hint")).toContainText(
+    join(spacedStateRoot, "install", "current"),
+  );
+  await expect(page.getByTestId("first-run-scope-init")).toContainText(
+    "af scope init 을 한 번 실행하라",
+  );
 
   const desktopLogPath = join(home, "logs", "desktop.log");
   const expectedAf = join(spacedStateRoot, "install", `0.9.1-${sha8}`, "af");

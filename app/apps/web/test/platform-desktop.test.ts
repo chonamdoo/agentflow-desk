@@ -16,6 +16,13 @@ function fakeDesktop() {
       packaged: true,
       ownsServer: true,
       launchAtLoginSupported: true,
+      firstRunAf: {
+        stateRoot: "/tmp/state",
+        currentLink: "/tmp/state/install/current",
+        pathExportLine: 'export PATH="/tmp/state/install/current:$PATH"',
+        scopeInitPrompt: "실행 범위 설정을 위해 터미널에서 af scope init 을 한 번 실행하라.",
+        toolsResolveError: null,
+      },
     }),
     pickFolder: vi.fn(async () => "C:\\Users\\me\\code\\app"),
     notify: (n) => notified.push(n),
@@ -49,6 +56,7 @@ describe("platform selection (§13)", () => {
     expect(web.capabilities.osIntegration).toBe(false);
     expect(await web.pickFolder()).toBeNull();
     expect(await web.launchAtLoginSupported()).toBe(false);
+    expect(await web.firstRunAfNotice()).toBeNull();
   });
 
   it("detects the desktop bridge by feature and routes through it", async () => {
@@ -68,6 +76,9 @@ describe("platform selection (§13)", () => {
     p.openExternal("https://github.com/leonvanzyl/codeden");
     expect(desktop.api.openExternal).toHaveBeenCalledWith("https://github.com/leonvanzyl/codeden");
     expect(await p.launchAtLoginSupported()).toBe(true);
+    expect(await p.firstRunAfNotice()).toMatchObject({
+      currentLink: "/tmp/state/install/current",
+    });
   });
 
   it("runs a notification's click handler once, by tag", () => {

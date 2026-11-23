@@ -46,7 +46,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 const log = ${JSON.stringify(logFile)};
-fs.appendFileSync(log, JSON.stringify({ exe: process.argv[1], args, stateRoot: process.env.AGENT_FLOW_STATE_ROOT || null }) + "\\n");
+fs.appendFileSync(log, JSON.stringify({ exe: process.argv[1], args, stateRoot: process.env.AGENT_FLOW_STATE_ROOT || null, path: process.env.PATH || null }) + "\\n");
 if (args[0] === "--version") {
   process.stdout.write("af 0.9.1\\n");
   process.exit(0);
@@ -168,6 +168,7 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     const result = await ensureBundledAfInstalled({
       bundledBinary: bundled,
       env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: "/usr/bin:/bin" },
+      readLoginShellPath: async () => null,
     });
 
     expect(result).not.toBeNull();
@@ -191,14 +192,91 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     expect(toolsLock.af?.path).toBe(expectedAf);
     expect(toolsLock.af?.path).not.toContain("/install/current/");
     expect(result?.pathHint?.dir).toBe(currentLink);
-    expect(result?.scopeInitPrompt).toContain("af scope init");
+    expect(result?.scopeInitPrompt).toContain("af scope init 을 한 번 실행하라");
 
+    writeFileSync(
+      join(stateRoot, "scope.json"),
+      JSON.stringify({ schema: 1, root: "/sys/fs/cgroup/afdesk", grade: "A" }),
+      "utf8",
+    );
     const second = await ensureBundledAfInstalled({
       bundledBinary: bundled,
       env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: `${currentLink}:/usr/bin` },
+      readLoginShellPath: async () => null,
     });
     expect(second?.installedBinary).toBe(expectedAf);
     expect(second?.pathHint).toBeNull();
+    expect(second?.scopeInitPrompt).toBeNull();
+  });
+
+  it("merges login-shell PATH before state-root and tools resolve, replaces directory targets, and enforces runtime sha256", async () => {
+    const root = createTempDir("c24-login-sha-");
+    const homeDir = join(root, "home");
+    const stateRoot = join(root, "state-from-shell");
+    const bundled = join(root, "bundle", "af");
+    const logFile = join(root, "af-calls.jsonl");
+    mkdirSync(homeDir, { recursive: true });
+    writeFakeAfBinary(bundled, logFile);
+    const digest = sha256Hex(bundled);
+    const sha8 = digest.slice(0, 8);
+
+    const obstructingTarget = join(stateRoot, "install", `0.9.1-${sha8}`, "af");
+    mkdirSync(obstructingTarget, { recursive: true });
+    writeFileSync(join(obstructingTarget, "stale"), "dir-entry", "utf8");
+
+    const result = await ensureBundledAfInstalled({
+      bundledBinary: bundled,
+      platform: "darwin",
+      env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: "/usr/bin:/bin" },
+      expectedSha256: digest,
+      readLoginShellPath: async () =>
+        `/opt/af-tools/bin:/usr/local/bin:${stateRoot}/install/current`,
+    });
+
+    expect(result?.pathHint).toBeNull();
+    expect(lstatSync(obstructingTarget).isFile()).toBe(true);
+    expect(sha256Hex(obstructingTarget)).toBe(digest);
+    const calls = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[]; path: string | null });
+    const resolveCall = calls.find((call) => call.args[0] === "tools");
+    expect(resolveCall?.path).toContain("/opt/af-tools/bin");
+
+    const dynamicRoot = join(root, "state-dynamic");
+    const dynamicLog = join(root, "af-dynamic.jsonl");
+    const dynamicBundled = join(root, "bundle-dynamic", "af");
+    writeFakeAfBinary(dynamicBundled, dynamicLog);
+    await ensureBundledAfInstalled({
+      bundledBinary: dynamicBundled,
+      platform: "darwin",
+      env: { HOME: homeDir, XDG_STATE_HOME: dynamicRoot, PATH: "/usr/bin" },
+      readLoginShellPath: async () => "/opt/shell-before-state-root/bin",
+    });
+    const dynamicCalls = readFileSync(dynamicLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[]; path: string | null });
+    expect(dynamicCalls[0]?.args[0]).toBe("state-root");
+    expect(dynamicCalls[0]?.path).toContain("/opt/shell-before-state-root/bin");
+
+    await expect(
+      ensureBundledAfInstalled({
+        bundledBinary: bundled,
+        env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: "/usr/bin" },
+        expectedSha256: "f".repeat(64),
+        readLoginShellPath: async () => null,
+      }),
+    ).rejects.toThrow(/SHA-256 mismatch/i);
+
+    writeFileSync(join(dirname(bundled), "SHA256SUMS"), `${"0".repeat(64)}  af\n`, "utf8");
+    await expect(
+      ensureBundledAfInstalled({
+        bundledBinary: bundled,
+        env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: "/usr/bin" },
+        readLoginShellPath: async () => null,
+      }),
+    ).rejects.toThrow(/SHA-256 mismatch/i);
   });
 
   it("first run does not edit shell rc files", async () => {

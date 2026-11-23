@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import {
+  type DesktopFirstRunAfNotice,
   type DesktopInfo,
   type DesktopUpdateCommand,
   deepLinkPath,
@@ -74,6 +75,7 @@ export class DesktopApp {
   private connectAbort: AbortController | null = null;
   private status: ServerStatus = { connected: false, activity: null, settings: null };
   private pendingPath: string | null = null;
+  private firstRunAf: DesktopFirstRunAfNotice | null = null;
   private loaded = false;
   private quitting = false;
   private quitInitiator: QuitInitiator = "system";
@@ -187,8 +189,25 @@ export class DesktopApp {
         resourcesPath: process.resourcesPath,
         log: this.log,
       });
-      if (result && !process.env.AGENT_FLOW_STATE_ROOT) {
-        process.env.AGENT_FLOW_STATE_ROOT = result.stateRoot;
+      if (result) {
+        if (!process.env.AGENT_FLOW_STATE_ROOT) {
+          process.env.AGENT_FLOW_STATE_ROOT = result.stateRoot;
+        }
+        if (result.mergedPath) {
+          process.env.PATH = result.mergedPath;
+        }
+        this.firstRunAf =
+          result.pathHint || result.scopeInitPrompt || !result.toolsResolveOk
+            ? {
+                stateRoot: result.stateRoot,
+                currentLink: result.currentLink,
+                pathExportLine: result.pathHint?.exportLine ?? null,
+                scopeInitPrompt: result.scopeInitPrompt,
+                toolsResolveError: result.toolsResolveOk
+                  ? null
+                  : (result.toolsResolveMessage ?? "tools resolve failed"),
+              }
+            : null;
       }
     } catch (error) {
       this.log(`first-run: failed to prepare bundled af: ${String(error)}`);
@@ -535,6 +554,7 @@ export class DesktopApp {
       ownsServer: Boolean(this.conn?.server),
       launchAtLoginSupported,
       nativeBrowser: true,
+      firstRunAf: this.firstRunAf,
     };
   }
 

@@ -10,6 +10,7 @@ import { SetupChecklist, useSetupStatus } from "@/components/setup/checklist";
 import { useClaudeSdkStatus, useInstallClaudeSdk } from "@/components/setup/claude-support";
 import { LocalWhisperCard } from "@/components/setup/local-whisper-card";
 import { NotificationsRow } from "@/components/setup/notifications-row";
+import { FirstRunAfBanner } from "@/components/shell/first-run-af-banner";
 import { Logo } from "@/components/shell/logo";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -172,6 +173,7 @@ export function SetupPage() {
           ))}
         </ol>
 
+        {step === 0 && <FirstRunAfBanner className="mb-4 px-0 pt-0" />}
         {step === 0 && <SetupChecklist />}
         {step === 1 && <Extras />}
         {step === 2 && (

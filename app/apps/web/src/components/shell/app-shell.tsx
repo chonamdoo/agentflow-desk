@@ -14,6 +14,7 @@ import { useViewport } from "@/lib/viewport";
 import { DRAWER, RIGHT, SIDEBAR, useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { CommandPalette } from "./command-palette";
+import { FirstRunAfBanner } from "./first-run-af-banner";
 import { LiveEffects } from "./live-effects";
 import { MobileNavDrawer } from "./mobile-nav";
 import { ResizeHandle } from "./resize-handle";
@@ -85,6 +86,7 @@ export function AppShell() {
       )}
 
       <main className="relative flex min-w-0 flex-1 flex-col">
+        <FirstRunAfBanner />
         <UpdateBanner />
         <AfHoldBanner globalOnly />
         <AfUnregisteredScopesBanner />

@@ -1,17 +1,21 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
   symlinkSync,
 } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { mergeShellPath, readLoginShellPath, usesLoginShellPath } from "@codeden/providers";
 import { runAfBootstrap } from "@codeden/server/af-bootstrap";
 
 export interface ResolveBundledOptions {
@@ -36,6 +40,7 @@ export interface InstallBinaryOptions {
   stateRoot: string;
   version: string;
   sha256?: string;
+  expectedSha256?: string;
   platform?: NodeJS.Platform;
 }
 
@@ -45,6 +50,12 @@ export interface EnsureBundledOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   bundledBinary?: string;
+  expectedSha256?: string;
+  readLoginShellPath?: (opts?: {
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }) => Promise<string | null>;
   log?: (message: string) => void;
 }
 
@@ -57,7 +68,8 @@ export interface FirstRunAfResult {
   toolsResolveOk: boolean;
   toolsResolveMessage: string | null;
   pathHint: { dir: string; exportLine: string } | null;
-  scopeInitPrompt: string;
+  mergedPath: string | null;
+  scopeInitPrompt: string | null;
 }
 
 function binaryNames(platform: NodeJS.Platform) {
@@ -158,6 +170,45 @@ function replaceSymlinkAtomic(target: string, linkPath: string): void {
   }
 }
 
+function verifyBundledDigest(bundledBinary: string, expectedSha256?: string): string {
+  const actual = sha256Hex(bundledBinary);
+  if (expectedSha256 && actual !== expectedSha256.trim().toLowerCase()) {
+    throw new Error(
+      `Bundled binary SHA-256 mismatch: expected ${expectedSha256.trim().toLowerCase()}, got ${actual}`,
+    );
+  }
+  const sumsFile = join(dirname(bundledBinary), "SHA256SUMS");
+  if (existsSync(sumsFile) && lstatSync(sumsFile).isFile()) {
+    const targetName = basename(bundledBinary);
+    const content = readFileSync(sumsFile, "utf8");
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const match = /^([a-f0-9]{64})[ \t]+\*?(.+)$/i.exec(line);
+      if (!match?.[1] || !match[2]) {
+        throw new Error(`Invalid SHA256SUMS line in ${sumsFile}: ${rawLine}`);
+      }
+      const sumHex = match[1].toLowerCase();
+      const rel = match[2].trim().replace(/^\.\//, "").replaceAll("\\", "/");
+      if (rel === targetName && sumHex !== actual) {
+        throw new Error(
+          `Bundled binary SHA-256 mismatch in ${sumsFile}: expected ${sumHex}, got ${actual}`,
+        );
+      }
+    }
+  }
+  return actual;
+}
+
+function fsyncFile(filePath: string): void {
+  const fd = openSync(filePath, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function installBundledAfBinary(opts: InstallBinaryOptions): {
   paths: InstallPaths;
   sha256: string;
@@ -166,20 +217,38 @@ export function installBundledAfBinary(opts: InstallBinaryOptions): {
   if (!existsSync(opts.bundledBinary) || !statSync(opts.bundledBinary).isFile()) {
     throw new Error(`Bundled binary is missing: ${opts.bundledBinary}`);
   }
-  const digest = (opts.sha256 ?? sha256Hex(opts.bundledBinary)).toLowerCase();
+  const verifiedDigest = verifyBundledDigest(opts.bundledBinary, opts.expectedSha256);
+  const digest = (opts.sha256 ?? verifiedDigest).toLowerCase();
+  if (digest !== verifiedDigest) {
+    throw new Error(`Bundled binary SHA-256 mismatch: expected ${digest}, got ${verifiedDigest}`);
+  }
   const paths = computeInstallPaths(opts.stateRoot, opts.version, digest, platform);
   mkdirSync(paths.versionDir, { recursive: true });
 
-  const alreadyValid =
-    existsSync(paths.targetBinary) &&
-    !lstatSync(paths.targetBinary).isSymbolicLink() &&
-    sha256Hex(paths.targetBinary) === digest;
+  let existingIsFile = false;
+  let existingIsDir = false;
+  try {
+    const st = lstatSync(paths.targetBinary);
+    existingIsFile = st.isFile();
+    existingIsDir = st.isDirectory();
+  } catch {
+    existingIsFile = false;
+  }
+  const alreadyValid = existingIsFile && sha256Hex(paths.targetBinary) === digest;
 
   if (!alreadyValid) {
     const tmpFile = join(paths.versionDir, `.tmp-${process.pid}-${Date.now()}`);
     try {
       copyFileSync(opts.bundledBinary, tmpFile);
       if (platform !== "win32") chmodSync(tmpFile, 0o755);
+      const copiedDigest = sha256Hex(tmpFile);
+      if (copiedDigest !== digest) {
+        throw new Error(`Staged binary SHA-256 mismatch: expected ${digest}, got ${copiedDigest}`);
+      }
+      fsyncFile(tmpFile);
+      if (existingIsDir) {
+        rmSync(paths.targetBinary, { recursive: true, force: true });
+      }
       renameSync(tmpFile, paths.targetBinary);
     } catch (error) {
       rmSync(tmpFile, { force: true });
@@ -223,6 +292,21 @@ function buildPathHint(currentLink: string, platform: NodeJS.Platform, env: Node
   return { dir: currentLink, exportLine };
 }
 
+async function resolveChildPath(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  reader?: EnsureBundledOptions["readLoginShellPath"],
+): Promise<string | undefined> {
+  const current = env.PATH ?? "";
+  if (!usesLoginShellPath(platform) || env.CODEDEN_LOGIN_SHELL === "0") {
+    return current || undefined;
+  }
+  const read = reader ?? readLoginShellPath;
+  const fromShell = await read({ env, timeoutMs: 5_000 }).catch(() => null);
+  const merged = fromShell ? mergeShellPath(current, fromShell) : current;
+  return merged || undefined;
+}
+
 export async function ensureBundledAfInstalled(
   opts: EnsureBundledOptions = {},
 ): Promise<FirstRunAfResult | null> {
@@ -242,9 +326,15 @@ export async function ensureBundledAfInstalled(
     throw new Error(`AGENT_FLOW_STATE_ROOT must be absolute: ${explicitRoot}`);
   }
 
+  const mergedPath = await resolveChildPath(platform, env, opts.readLoginShellPath);
+  const bootstrapEnv: NodeJS.ProcessEnv = {
+    ...env,
+    ...(mergedPath ? { PATH: mergedPath } : {}),
+  };
+
   const stateRootResult = explicitRoot
     ? null
-    : await runAfBootstrap({ executable: bundledBinary, argv: ["state-root"], env });
+    : await runAfBootstrap({ executable: bundledBinary, argv: ["state-root"], env: bootstrapEnv });
   if (stateRootResult && (stateRootResult.timedOut || stateRootResult.code !== 0)) {
     throw new Error(
       `Bundled state-root check failed (${stateRootResult.code}): ${stateRootResult.stderr || stateRootResult.stdout}`.trim(),
@@ -255,7 +345,7 @@ export async function ensureBundledAfInstalled(
   const versionResult = await runAfBootstrap({
     executable: bundledBinary,
     argv: ["--version"],
-    env,
+    env: bootstrapEnv,
   });
   if (versionResult.timedOut || versionResult.code !== 0) {
     throw new Error(
@@ -268,10 +358,11 @@ export async function ensureBundledAfInstalled(
     bundledBinary,
     stateRoot,
     version,
+    expectedSha256: opts.expectedSha256,
     platform,
   });
 
-  const childEnv: NodeJS.ProcessEnv = { ...env, AGENT_FLOW_STATE_ROOT: stateRoot };
+  const childEnv: NodeJS.ProcessEnv = { ...bootstrapEnv, AGENT_FLOW_STATE_ROOT: stateRoot };
   const resolveResult = await runAfBootstrap({
     executable: paths.targetBinary,
     argv: ["tools", "resolve", "--af", paths.targetBinary],
@@ -283,12 +374,16 @@ export async function ensureBundledAfInstalled(
     ? null
     : (resolveResult.stderr || resolveResult.stdout || `exit ${resolveResult.code}`).trim();
 
-  const pathHint = buildPathHint(paths.currentLink, platform, env);
-  const scopeInitPrompt =
-    "Run `af scope init` in a repository to enable workspace execution scope.";
+  const pathHint = buildPathHint(paths.currentLink, platform, childEnv);
+  const scopeInitPrompt = existsSync(join(stateRoot, "scope.json"))
+    ? null
+    : "실행 범위 설정을 위해 터미널에서 af scope init 을 한 번 실행하라.";
 
   if (pathHint) {
     opts.log?.(`first-run: add ${pathHint.dir} to PATH (${pathHint.exportLine})`);
+  }
+  if (scopeInitPrompt) {
+    opts.log?.(`first-run: ${scopeInitPrompt}`);
   }
   if (!toolsResolveOk && toolsResolveMessage) {
     opts.log?.(`first-run: tools resolve failed: ${toolsResolveMessage}`);
@@ -303,6 +398,7 @@ export async function ensureBundledAfInstalled(
     toolsResolveOk,
     toolsResolveMessage,
     pathHint,
+    mergedPath: mergedPath ?? null,
     scopeInitPrompt,
   };
 }
