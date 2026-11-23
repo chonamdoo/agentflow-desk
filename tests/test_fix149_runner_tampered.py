@@ -79,13 +79,23 @@ def _run_pytest_scenario(
         provision=provision if provision is not None else ["pytest"],
         judge_inputs=judge_inputs,
     )
+    base_files = dict(base or {})
+    deferred_pyproject = base_files.pop("pyproject.toml", None) if "uv.lock" not in base_files else None
     with fixture_step("setup repo"):
-        rp, body, _ = rh.setup(
+        paths = rh.write_fixture(tmp_path)
+        rp = sh.setup(
             af_bin,
             tmp_path,
-            profile=profile,
-            extra_files={**_vendored_pytest(), **BASE_TESTS, **(base or {})},
+            files={"gate.py": rh.PASS_GATE, **_vendored_pytest(), **BASE_TESTS, **base_files},
+            install_args=rh.install_args(paths),
         )
+        if deferred_pyproject is not None:
+            (rp.leader / "pyproject.toml").write_text(deferred_pyproject, encoding="utf-8")
+            sh.commit_all(rp, "base pyproject")
+        sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", profile)
+        spec_path = sh.write(tmp_path / "spec.md", rh.SPEC)
+        body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec_path))
+        sh.to_work(rp, body["run"], None, ws=sh.ws_of(body))
     with fixture_step("worker commit"):
         head = vh.work(rp, body, {"flag.txt": "x\n", **worker})
     result = vh.cont(rp, body, extra_env=_env(tmp_path))
@@ -216,6 +226,7 @@ def test_gn1_and_gn3_declared_script_and_module_edits_are_flagged(af_bin: Path, 
     ]
     prof = vh.profile_yaml(
         gates,
+        provision=["pytest"],
         judge_inputs=[f"{prefix}scripts/gate.sh", f"{prefix}tools/**", f"{prefix}ci/policy.ini"],
     )
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", prof)

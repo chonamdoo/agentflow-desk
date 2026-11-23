@@ -68,7 +68,7 @@ def test_u5_dirty_and_untracked_declaration_banner_in_stack_check_and_start(af_b
     rp = sh.setup(af_bin, tmp_path, files={"gate.py": "pass\n"})
     sh.write(
         rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-        vh.profile_yaml([vh.gate("unit", ["python3", "gate.py"])]),
+        vh.profile_yaml([vh.gate("unit", ["python3", "gate.py"])], judge_inputs=["gate.py"]),
     )
     sh.team(rp, "schema: 1\nstacks:\n  - {id: main, profile: fixture, root: .}\n")
     sh.commit_all(rp, "clean declarations")
@@ -96,7 +96,7 @@ def test_out_of_root_link_banner_appears_without_refusal(af_bin: Path, tmp_path:
     rp = sh.setup(af_bin, tmp_path, files={"svc/gate.py": "pass\n", "docs/readme.txt": "hi\n"})
     sh.write(
         rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-        vh.profile_yaml([vh.gate("unit", ["python3", "gate.py"])]),
+        vh.profile_yaml([vh.gate("unit", ["python3", "gate.py"])], judge_inputs=["svc/gate.py"]),
     )
     sh.team(rp, "schema: 1\nstacks:\n  - {id: svc, profile: fixture, root: svc}\n")
     os.symlink("readme.txt", rp.leader / "docs" / "ext_link")

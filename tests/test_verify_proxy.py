@@ -25,7 +25,8 @@ print('bypass=' + os.environ.get('NO_PROXY', '<missing>'))
 junit([('test_proxy', 'passed' if ok else 'failed')])
 raise SystemExit(0 if ok else 1)
 """)
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script},
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"work.txt": "work\n"})
     vh.cont(rp, body, extra_env=GOOD)
     assert vh.results(rp, body)[-1]["payload"]["result"] == "green"
@@ -45,7 +46,8 @@ raise SystemExit(0 if ok else 1)
     {"NO_PROXY": "*,internal"},
 ], ids=["credentials", "query", "fragment", "port", "case-conflict", "unsupported", "invalid-bypass", "mixed-wildcard"])
 def test_invalid_proxy_is_nonconsuming_and_never_uses_direct_network(af_bin: Path, tmp_path: Path, settings: dict):
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": PASS})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": PASS},
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"work.txt": "work\n"})
     before = len(sh.of_type(rp, body['run'], 'attempt.reserved'))
     stopped = vh.cont(rp, body, extra_env=settings)
@@ -75,7 +77,7 @@ print('generated=' + options)
 junit([('test_proxy', 'passed' if ok else 'failed')])
 raise SystemExit(0 if ok else 1)
 """)
-    rp, body = vh.setup(af_bin, tmp_path / 'run', [vh.gate('test', ['python3', 'gate.py'])], files={'gate.py': script}, gradle={}, install_args=('--toolchain', f'java={jdk}'))
+    rp, body = vh.setup(af_bin, tmp_path / 'run', [vh.gate('test', ['python3', 'gate.py'])], files={'gate.py': script}, gradle={}, install_args=('--toolchain', f'java={jdk}'), judge_inputs=['gate.py'])
     vh.work(rp, body, {'work.txt': 'work\n'})
     vh.cont(rp, body, extra_env={**GOOD, 'JAVA_TOOL_OPTIONS': '-javaagent:/unsafe', 'GRADLE_OPTS': '-javaagent:/unsafe'})
     assert vh.results(rp, body)[-1]['payload']['result'] == 'green'
@@ -91,7 +93,7 @@ raise SystemExit(0 if ok else 1)
 ])
 def test_unsupported_jvm_proxy_is_environment_unavailable(af_bin: Path, tmp_path: Path, settings: dict, detail: str):
     jdk = fake_jdk(tmp_path / 'jdk')
-    rp, body = vh.setup(af_bin, tmp_path / 'run', [vh.gate('test', ['python3', 'gate.py'])], files={'gate.py': PASS}, gradle={}, install_args=('--toolchain', f'java={jdk}'))
+    rp, body = vh.setup(af_bin, tmp_path / 'run', [vh.gate('test', ['python3', 'gate.py'])], files={'gate.py': PASS}, gradle={}, install_args=('--toolchain', f'java={jdk}'), judge_inputs=['gate.py'])
     vh.work(rp, body, {'work.txt': 'work\n'})
     stopped = vh.cont(rp, body, extra_env=settings)
     assert vh.decision(stopped) == {'decision': 'blocked', 'reason': 'gate_unavailable'}
@@ -106,7 +108,7 @@ def test_proxy_forwarding_preserves_the_pinned_network_boundary(af_bin: Path, tm
     script = PROBE.replace("import json, os, socket", "import json, os, socket\nassert os.environ.get('HTTPS_PROXY') == 'http://proxy.example:3128'")
     gates = [vh.gate('isolated', ['python3', 'probe.py'], network='none'),
              vh.gate('online', ['python3', 'probe.py'], network='required')]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={'probe.py': script})
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={'probe.py': script}, judge_inputs=['probe.py'])
     pinned = sh.one(rp, body['run'], 'run.created')
     assert pinned['verify_network'] == 'none_enforced'
     vh.work(rp, body, {'work.txt': 'work\n'})
@@ -128,7 +130,7 @@ def test_proxy_forwarding_preserves_the_pinned_network_boundary(af_bin: Path, tm
     ('AF_UNRELATED', 'unrelated\udcff'),
 ], ids=['non-utf8-proxy', 'non-utf8-unrelated'])
 def test_non_utf8_environment_never_aborts_or_leaks_values(af_bin: Path, tmp_path: Path, key: str, value: str):
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate('test', ['python3', 'gate.py'])], files={'gate.py': PASS})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate('test', ['python3', 'gate.py'])], files={'gate.py': PASS}, judge_inputs=['gate.py'])
     vh.work(rp, body, {'work.txt': 'work\n'})
     before = len(sh.of_type(rp, body['run'], 'attempt.reserved'))
     stopped = vh.cont(rp, body, extra_env={key: value})
@@ -153,7 +155,8 @@ print('bypass=' + os.environ.get('NO_PROXY', ''))
 junit([('test_proxy', 'passed')])
 """)
     rp, body = vh.setup(af_bin, tmp_path, [vh.gate('test', ['python3', 'gate.py'])],
-                        files={'gate.py': script, 'fixturepkg/__init__.py': ''}, provision=['fixturepkg'])
+                        files={'gate.py': script, 'fixturepkg/__init__.py': ''}, provision=['fixturepkg'],
+                        judge_inputs=['gate.py'])
     vh.work(rp, body, {'work.txt': 'work\n'})
     settings = {'HTTPS_PROXY': 'http://proxy.example:3128', 'NO_PROXY': '.local',
                 'XDG_STATE_HOME': str(tmp_path / '.local' / 'state')}
@@ -220,7 +223,7 @@ def test_same_run_prefetch_retries_only_the_base_when_proxy_configuration_change
 def test_jvm_proxy_option_support_is_bounded_including_the_owned_tmpdir(af_bin: Path, tmp_path: Path, domains: int, expected: str):
     jdk = fake_jdk(tmp_path / 'jdk')
     rp, body = vh.setup(af_bin, tmp_path / 'run', [vh.gate('test', ['python3','gate.py'])], files={'gate.py': PASS},
-                        gradle={}, install_args=('--toolchain',f'java={jdk}'))
+                        gradle={}, install_args=('--toolchain',f'java={jdk}'), judge_inputs=['gate.py'])
     vh.work(rp, body, {'work.txt':'work\n'})
     settings = {**GOOD, 'NO_PROXY': ','.join(f'host-{i:03d}.example' for i in range(domains))}
     before = len(sh.of_type(rp, body['run'], 'attempt.reserved'))
@@ -246,7 +249,7 @@ exit 1
     tool.chmod(0o755)
     files = {'pyproject.toml': '[project]\nname="proxy-fixture"\nversion="0.0.0"\n', 'uv.lock': 'version = 1\nrevision = 3\n', 'gate.py': PASS}
     rp, body = vh.setup(af_bin, tmp_path, [vh.gate('test',['python3','gate.py'])], files=files,
-                        install_args=('--toolchain',f'uv={tool}'))
+                        install_args=('--toolchain',f'uv={tool}'), judge_inputs=['gate.py'])
     vh.work(rp, body, {'work.txt':'work\n'})
     before = len(sh.of_type(rp, body['run'], 'attempt.reserved'))
     stopped = vh.cont(rp, body, extra_env=GOOD)

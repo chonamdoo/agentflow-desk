@@ -157,7 +157,7 @@ def test_a_toolchain_reading_outside_the_verify_set_is_unavailable_not_fail(af_b
     jdk = fake_jdk(tmp_path / "jdk", security_target=outside_conf)
     files = {"gate.py": JVM_GATE, "mode.txt": "pass\n", "outside.txt": str(outside_conf) + "\n"}
     rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])], files=files,
-                        gradle={}, install_args=("--toolchain", f"java={jdk}"))
+                        gradle={}, install_args=("--toolchain", f"java={jdk}"), judge_inputs=["gate.py"])
     assert ih.kit_json(rp.leader)["toolchain"]["java"]["read_dirs"] == [str(jdk.resolve())]
     vh.work(rp, body, {"a.txt": "a\n"})
     first = vh.cont(rp, body)
@@ -197,7 +197,8 @@ def test_a_gradle_stack_gets_the_pinned_jvm_env_and_read_set_and_a_failing_test_
     files = {"gate.py": JVM_GATE, "mode.txt": "pass\n", "outside.txt": str(outside) + "\n"}
     rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])], files=files,
                         gradle={"ro_dep_cache": "~/.gradle/caches"},
-                        install_args=("--toolchain", f"java={jdk}", "--toolchain", f"android-sdk={sdk}"))
+                        install_args=("--toolchain", f"java={jdk}", "--toolchain", f"android-sdk={sdk}"),
+                        judge_inputs=["gate.py"])
     ro = rp.home / ".gradle" / "caches"
     (ro / "modules-2").mkdir(parents=True)
     (ro / "modules-2" / "marker.txt").write_text("cached\n")
@@ -256,7 +257,8 @@ def test_a_stack_without_provision_gradle_keeps_the_kit_env(af_bin, tmp_path: Pa
     files = {"gate.py": JVM_GATE, "mode.txt": "pass\n",
              "outside.txt": str(jdk.resolve() / "conf" / "security" / "java.security") + "\n"}
     rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])], files=files,
-                        install_args=("--toolchain", f"java={jdk}", "--toolchain", f"android-sdk={sdk}"))
+                        install_args=("--toolchain", f"java={jdk}", "--toolchain", f"android-sdk={sdk}"),
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     rec = vh.receipt(rp, body)
@@ -284,7 +286,8 @@ def test_a_jvm_stack_that_cannot_be_provisioned_is_unavailable_not_fail(af_bin, 
           "ro_cache_in_leader": str(tmp_path / "run" / "leader" / "vendor")}[case]
     files = {"gate.py": JVM_GATE, "mode.txt": "pass\n", "outside.txt": "/nonexistent\n", "vendor/x.txt": "x\n"}
     rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])], files=files,
-                        gradle={} if ro is None else {"ro_dep_cache": ro}, install_args=install)
+                        gradle={} if ro is None else {"ro_dep_cache": ro}, install_args=install,
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     result = vh.cont(rp, body)
     assert vh.decision(result) == {"decision": "blocked", "reason": "gate_unavailable"}, result.stdout
@@ -505,7 +508,7 @@ def test_declared_wrapper_dists_are_mirrored_read_only_into_the_run_gradle_home(
              "gradle/wrapper/gradle-wrapper.properties": wrapper_properties()}
     rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])], files=files,
                         gradle={"wrapper_dists": "~/.gradle/wrapper/dists"},
-                        install_args=("--toolchain", f"java={jdk}"))
+                        install_args=("--toolchain", f"java={jdk}"), judge_inputs=["gate.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     rec = vh.receipt(rp, body)
@@ -546,7 +549,8 @@ def test_a_wrapper_distribution_the_declaration_lacks_is_unavailable_not_fail(af
     declared = {"dist_missing": "~/.gradle/wrapper/dists", "dists_missing": "~/no-dists", "dists_is_home": str(home)}
     files = {"gate.py": HOME_GATE, "gradle/wrapper/gradle-wrapper.properties": wrapper_properties(url)}
     rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])], files=files,
-                        gradle={"wrapper_dists": declared[case]}, install_args=("--toolchain", f"java={jdk}"))
+                        gradle={"wrapper_dists": declared[case]}, install_args=("--toolchain", f"java={jdk}"),
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     result = vh.cont(rp, body)
     assert vh.decision(result) == {"decision": "blocked", "reason": "gate_unavailable"}, result.stdout
@@ -586,7 +590,7 @@ def test_init_scripts_are_pinned_at_start_and_copied_byte_exact_into_each_verify
     rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])],
                         files={"gate.py": HOME_GATE},
                         gradle={"init_scripts": ["~/.gradle/init.d/mirror.gradle.kts", str(other)]},
-                        install_args=("--toolchain", f"java={jdk}"))
+                        install_args=("--toolchain", f"java={jdk}"), judge_inputs=["gate.py"])
     stack = _stack_pin(rp, body)
     assert stack["gradle_init"] == [
         {"source": "~/.gradle/init.d/mirror.gradle.kts", "name": "mirror.gradle.kts",
@@ -610,9 +614,11 @@ def test_init_scripts_are_pinned_at_start_and_copied_byte_exact_into_each_verify
 
 def test_a_stack_without_init_scripts_has_no_gradle_init_pin(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.x `feat/1a-gradle-home-provision`: init script를 선언하지 않은 스택의 pin에는 `gradle_init` 키가 없다(기존 pin 바이트 그대로)."""
-    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"})
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"},
+                        judge_inputs=["pass.py"])
     assert "gradle_init" not in _stack_pin(rp, body)
-    rp2, body2 = vh.setup(af_bin, tmp_path / "run2", [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"}, gradle={})
+    rp2, body2 = vh.setup(af_bin, tmp_path / "run2", [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"}, gradle={},
+                          judge_inputs=["pass.py"])
     assert "gradle_init" not in _stack_pin(rp2, body2)
 
 
@@ -625,7 +631,7 @@ def test_a_changed_init_script_bundle_copy_is_never_run(af_bin, tmp_path: Path, 
     script.write_text(MIRROR_SCRIPT)
     rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])],
                         files={"gate.py": HOME_GATE}, gradle={"init_scripts": [str(script)]},
-                        install_args=("--toolchain", f"java={jdk}"))
+                        install_args=("--toolchain", f"java={jdk}"), judge_inputs=["gate.py"])
     copy = vh.run_dir(rp, body) / "bundle" / f"gradle-init.{_stack_pin(rp, body)['id']}.mirror.gradle"
     assert copy.is_file()
     if damage == "changed":
@@ -666,7 +672,8 @@ def test_start_refuses_an_init_script_it_cannot_pin(af_bin, tmp_path: Path, case
     files = {"pass.py": "pass\n", **({"tools/mirror.gradle": MIRROR_SCRIPT} if case == "in_leader" else {})}
     rp = sh.setup(af_bin, run_root, files=files)
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "pass.py"])], gradle={"init_scripts": [str(target)]}))
+             vh.profile_yaml([vh.gate("test", ["python3", "pass.py"])], gradle={"init_scripts": [str(target)]},
+                             judge_inputs=["pass.py"]))
     result = sh.start(rp, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp)))
     body = sh.refused(result)
     out = result.stdout + result.stderr
@@ -774,7 +781,8 @@ def test_declared_jvm_read_dirs_join_the_read_set_and_credential_dirs_are_refuse
     repo = home / ".m2" / "repository"
     rp, body = vh.setup(af_bin, tmp_path / "ok", [vh.gate("test", ["python3", "gate.py"])],
                         files={"gate.py": READ_GATE, "m2.txt": str(repo) + "\n"},
-                        gradle={"read_dirs": ["~/.m2/repository"]}, install_args=("--toolchain", f"java={jdk}"))
+                        gradle={"read_dirs": ["~/.m2/repository"]}, install_args=("--toolchain", f"java={jdk}"),
+                        judge_inputs=["gate.py"])
     assert rp.home == home
     vh.work(rp, body, {"a.txt": "a\n"})
     first = vh.cont(rp, body)
@@ -795,7 +803,8 @@ def test_declared_jvm_read_dirs_join_the_read_set_and_credential_dirs_are_refuse
     bad_home = tmp_path / "bad" / "home"
     rp2, body2 = vh.setup(af_bin, tmp_path / "bad", [vh.gate("test", ["python3", "gate.py"])],
                           files={"gate.py": READ_GATE, "m2.txt": str(bad_home / ".m2") + "\n"},
-                          gradle={"read_dirs": ["~/.m2"]}, install_args=("--toolchain", f"java={jdk}"))
+                          gradle={"read_dirs": ["~/.m2"]}, install_args=("--toolchain", f"java={jdk}"),
+                          judge_inputs=["gate.py"])
     (bad_home / ".m2").mkdir(parents=True)
     (bad_home / ".m2" / "settings.xml").write_text("<settings><servers/></settings>\n")
     (bad_home / ".m2" / "marker.txt").write_text("secret\n")
@@ -901,12 +910,13 @@ def test_start_warns_what_offline_gradle_verify_cannot_classify_yet(af_bin, tmp_
         script.write_text(init)
         gradle["init_scripts"] = [str(script)]
     rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "pass.py"])],
-                        files={"pass.py": "pass\n", **files}, gradle=gradle, install_args=("--toolchain", f"java={jdk}"))
+                        files={"pass.py": "pass\n", **files}, gradle=gradle, install_args=("--toolchain", f"java={jdk}"),
+                        judge_inputs=["pass.py"])
     codes = [b["code"] for b in body["banners"]]
     assert codes.count("W-GRADLE-OFFLINE") == 1 and "#103" in json.dumps(body["banners"])
     assert ("W-ROBOLECTRIC" in codes) is robolectric
     _, plain = vh.setup(af_bin, tmp_path / "plain", [vh.gate("test", ["python3", "pass.py"])],
-                        files={"pass.py": "pass\n", **files})
+                        files={"pass.py": "pass\n", **files}, judge_inputs=["pass.py"])
     assert not {"W-GRADLE-OFFLINE", "W-ROBOLECTRIC"} & {b["code"] for b in plain["banners"]}
 
 
@@ -979,7 +989,7 @@ def test_a_closure_gated_graph_refuses_a_jvm_stack_without_a_declared_test_closu
     rp = sh.setup(af_bin, tmp_path / "run", files={"gate.py": JVM_GATE, "mode.txt": "pass\n"},
                   install_args=("--toolchain", f"java={jdk}"))
     profile = rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml"
-    undeclared = vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], gradle={})
+    undeclared = vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], gradle={}, judge_inputs=["gate.py"])
     sh.write(profile, undeclared)
     spec = str(sh.spec_file(rp))
     for comp in ("bugfix@1", "refactor@1"):

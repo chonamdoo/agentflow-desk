@@ -166,7 +166,7 @@ junit([('test_ok', 'passed')])
     marker.write_text("environment is slow\n")
     try:
         rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"], timeout_s=1)],
-                            files={"gate.py": script})
+                            files={"gate.py": script}, judge_inputs=["gate.py"])
         vh.work(rp, body, {"a.txt": "a\n"})
         first = vh.cont(rp, body)
         assert first.returncode == 2

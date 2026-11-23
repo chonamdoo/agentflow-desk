@@ -140,7 +140,8 @@ def test_none_gates_run_without_network_and_required_gates_inherit_it(af_bin, tm
         if subprocess.run([str(_no_netns(tmp_path / "check", Path("/usr/bin/unshare"), only_plain=True)),
                            "-rn", "true"], capture_output=True, timeout=30).returncode != 0:
             pytest.skip("this host has no unprivileged user namespaces (unshare -rn)")
-    rp, body = vh.setup(af_bin, tmp_path, _gates(), files={"probe.py": PROBE}, start_binary=launcher)
+    rp, body = vh.setup(af_bin, tmp_path, _gates(), files={"probe.py": PROBE}, start_binary=launcher,
+                        judge_inputs=["probe.py"])
     created = sh.one(rp, body["run"], "run.created")
     assert created["verify_network"] == "none_enforced"
     assert created["verify_network_probe"] == {"available": True, "errno": None}
@@ -172,7 +173,7 @@ def test_a_none_enforced_run_never_runs_a_none_gate_with_network(af_bin, tmp_pat
     gates = [vh.gate("isolated", ["python3", "probe.py"]),
              vh.gate("optional_none", ["python3", "probe.py"], required=False),
              vh.gate("online", ["python3", "probe.py"], network="required")]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={"probe.py": PROBE})
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"probe.py": PROBE}, judge_inputs=["probe.py"])
     assert sh.one(rp, body["run"], "run.created")["verify_network"] == "none_enforced"
     vh.work(rp, body, {"a.txt": "a\n"})
     blocked = vh.cont(rp, body, binary=_no_netns(tmp_path, rp.binary))
@@ -202,7 +203,7 @@ def test_a_host_without_network_namespaces_pins_inherit_and_says_so(af_bin, tmp_
     _filter_works(tmp_path)
     launcher = _no_netns(tmp_path, ih.installed_binary(tmp_path / "leader"))
     rp, body = vh.setup(af_bin, tmp_path, [vh.gate("isolated", ["python3", "probe.py"])],
-                        files={"probe.py": PROBE}, start_binary=launcher)
+                        files={"probe.py": PROBE}, start_binary=launcher, judge_inputs=["probe.py"])
     created = sh.one(rp, body["run"], "run.created")
     assert created["verify_network"] == "inherit"
     assert created["verify_network_probe"] == {"available": False, "errno": "EPERM"}

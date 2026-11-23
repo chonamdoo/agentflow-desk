@@ -66,7 +66,7 @@ sys.exit(helper.code())
 
 def test_untracked_content_injected_during_verify_is_checkout_changed(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §9 (3) v2.10.13(Opus B1·Codex 5): bracket은 status 문자열이 아니라 checkout 전체 내용(untracked 포함)의 tree hash다 — 실행 중 심은 그림자 모듈은 green이 아니라 `invalid(checkout_changed)` → `blocked(verify_invalid)`."""
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])])
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], judge_inputs=["README.md"])
     # The gate announces itself outside the checkout, so the planting happens
     # while it runs (after the pre-run bracket).
     marker = Path("/dev/shm") / f"af-running-{os.getpid()}-{time.time_ns()}"
@@ -101,7 +101,8 @@ def test_untracked_content_injected_during_verify_is_checkout_changed(af_bin, tm
 
 def test_verify_records_the_observed_tree_hash_bound_to_the_tree(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §4.3 INV-5·§9 v2.10.13(Opus M4): `evidence.verify.tree_hash`는 관측한 tree oid(커밋 sha가 아님)이고 `evidence.tree.tree_hash`와 같다."""
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": PASS})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": PASS},
+                        judge_inputs=["gate.py"])
     head = vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     tree = rp.git("rev-parse", f"{head}^{{tree}}")
@@ -113,7 +114,8 @@ def test_verify_records_the_observed_tree_hash_bound_to_the_tree(af_bin, tmp_pat
 
 def test_head_back_at_the_base_replaces_the_previous_tree(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §9 v2.10.13(Codex 6): HEAD가 base로 돌아오면 그 상태도 `evidence.tree`로 기록되어 이전 커밋의 tree·verify가 현재 대상으로 남지 않는다."""
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "exit1.py"])], files={"exit1.py": "raise SystemExit(1)\n"})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "exit1.py"])], files={"exit1.py": "raise SystemExit(1)\n"},
+                        judge_inputs=["exit1.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     assert _final(rp, body)["result"] == "fail"
@@ -197,7 +199,8 @@ def test_start_refuses_an_undeclared_lockless_required_project_tool(af_bin, tmp_
 def test_an_interrupted_verify_is_cleaned_by_the_next_continue_and_registers_no_worktree(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §7.1·§14.1 v2.10.13(Opus B4, Codex 8): verify checkout은 leader에 worktree로 등록되지 않고, 중단된 verify의 디렉터리는 같은 run의 다음 `continue`와 `abort`가 지운다(사람이 지우는 단계 0, INV-9)."""
     gates = [vh.gate("test", ["python3", "sleep30.py"], timeout_s=60)]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={"sleep30.py": "import time; time.sleep(30)\n"})
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"sleep30.py": "import time; time.sleep(30)\n"},
+                        judge_inputs=["sleep30.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     worktrees = sh.worktree_list(rp)
     first = _spawn_continue(rp, body)
@@ -220,7 +223,8 @@ def test_an_interrupted_verify_is_cleaned_by_the_next_continue_and_registers_no_
 def test_verify_job_results_are_discarded_after_the_run_ended(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §9 v2.10.13 job 결속(Opus M3, Codex 4): lock 밖에서 도는 verify의 결과는 그 사이 run이 종결되면 append되지 않는다(종결 레코드 뒤 evidence 0)."""
     gates = [vh.gate("test", ["python3", "sleep4.py"], timeout_s=60)]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={"sleep4.py": "import time; time.sleep(4)\n"})
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"sleep4.py": "import time; time.sleep(4)\n"},
+                        judge_inputs=["sleep4.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     running = _spawn_continue(rp, body)
     assert _wait_for(lambda: bool(_checkouts(rp)))
@@ -234,7 +238,8 @@ def test_verify_job_results_are_discarded_after_the_run_ended(af_bin, tmp_path: 
 
 def test_a_damaged_profile_copy_is_a_ledger_fact_that_status_agrees_with(af_bin, tmp_path: Path):
     """원장 #224 — 유지(bundle 복사본 불일치는 blocked) / 설계 §9 v2.10.13(Opus M1): profile copy 손상·소실은 `bundle.observed` fact이고 `continue`·`status`·`replay`가 같은 `bundle_invalid`를 낸다."""
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"},
+                        judge_inputs=["pass.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     for copy in (vh.run_dir(rp, body) / "bundle").glob("profile.*.json"):
         copy.unlink()
@@ -298,7 +303,8 @@ print('other /tmp/pytest-of-someone/x.py /home/someone/y.py /var/tmp/z')
 print('system ' + sys.executable)
 junit([('test_paths', 'passed')])
 """)
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("paths", ["python3", "gate.py"])], files={"gate.py": script})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("paths", ["python3", "gate.py"])], files={"gate.py": script},
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     out = vh.gate_of(vh.receipt(rp, body), "paths")["stdout"].splitlines()
@@ -330,7 +336,7 @@ def test_verify_never_writes_the_leader_git_directory_even_with_split_index(af_b
     rp = sh.setup(af_bin, tmp_path, files={"gate.py": PASS})
     rp.git("config", "core.splitIndex", "true")
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]))
     body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(sh.spec_file(rp)))
     sh.to_work(rp, body["run"], ws=sh.ws_of(body))  # the interpreter (§10.3): spec → plan → work
     vh.work(rp, body, {"a.txt": "a\n"})
@@ -368,7 +374,7 @@ print(out)
 
 def test_shadow_bytecode_injected_during_verify_is_checkout_changed(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §9 (3) v2.10.13 재리뷰(Codex rr 2): bracket은 캐시 디렉터리도 제외하지 않는다 — 실행 중 심은 `__pycache__` 그림자 bytecode(소스 mtime·size 일치)는 green이 아니라 `invalid(checkout_changed)`."""
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])])
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], judge_inputs=["README.md"])
     marker = Path("/dev/shm") / f"af-pyc-{os.getpid()}-{time.time_ns()}"
     vh.work(rp, body, {"gate.py": f"MARKER = {str(marker)!r}\n" + PYC_GATE,
                        "lib/helper.py": "def code():\n    return 1\n"})
@@ -408,7 +414,8 @@ def test_shadow_bytecode_injected_during_verify_is_checkout_changed(af_bin, tmp_
 def test_concurrent_continues_record_one_result_per_sha_and_stack(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §9 v2.10.13 job 결속·예약 재검증(Codex rr 3): 같은 sha를 겹쳐 verify하는 `continue`들 중 하나의 결과만 기록되고, 이미 확정된 `(sha, stack)`은 다시 예약되지 않는다."""
     gates = [vh.gate("test", ["python3", "sleep2.py"], timeout_s=60)]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={"sleep2.py": "import time; time.sleep(2)\n"})
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"sleep2.py": "import time; time.sleep(2)\n"},
+                        judge_inputs=["sleep2.py"])
     head = vh.work(rp, body, {"a.txt": "a\n"})
     procs = []
     for _ in range(3):
@@ -434,7 +441,8 @@ os.chmod(locked, 0o500)
 os.chmod(os.path.join(home, 'locked'), 0o000)
 junit([('test_ok', 'passed')])
 """)
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script},
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     assert _final(rp, body)["result"] == "green"
@@ -461,7 +469,7 @@ def test_provisioning_that_rewrites_tracked_sources_is_checkout_changed(af_bin, 
     sh.commit_all(rp, "lock")
     assert (rp.leader / "check.py").read_text() == "raise SystemExit(1)\n"
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "check.py"])]))
+             vh.profile_yaml([vh.gate("test", ["python3", "check.py"])], judge_inputs=["check.py"]))
     body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(sh.spec_file(rp)))
     sh.to_work(rp, body["run"], ws=sh.ws_of(body))  # the interpreter (§10.3): spec → plan → work
     vh.work(rp, body, {"a.txt": "a\n"})
@@ -487,7 +495,7 @@ raise SystemExit(0 if ok else 1)
     try:
         rp = sh.setup(af_bin, tmp_path, files={"gate.py": script})
         sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-                 vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+                 vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]))
         sh.team(rp, "schema: 1\nprofile: fixture\npolicy_envelope:\n  verify: {rerun_on_fail: 2}\n")
         body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
         assert sh.one(rp, body["run"], "policy.pinned")["verify"]["rerun_on_fail"] == 2
@@ -504,7 +512,8 @@ raise SystemExit(0 if ok else 1)
 
 def test_a_checkout_that_cannot_be_materialized_is_recorded_against_the_tree(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §9 (4)·INV-5 PR #24 리뷰(P2): checkout을 꺼낼 수 없는 verify는 `error`이고 그 receipt는 대상 tree에 결속된다(`tree_hash` = 그 tree, 커밋 sha 아님) — `next()`가 그것을 채택해 `@blocked`이지 끝없는 `verify`가 아니다."""
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"},
+                        judge_inputs=["pass.py"])
     head = vh.work(rp, body, {"blob.txt": "a blob only this commit has\n"})
     blob = rp.git("rev-parse", f"{head}:blob.txt")
     loose = rp.common / "objects" / blob[:2] / blob[2:]
@@ -527,7 +536,8 @@ junit([('test_ok', 'passed')])
 
 def test_a_second_continue_never_starts_a_second_verify_of_the_same_sha_while_one_runs(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §9 verify job 결속(v2.10.13) 개정(2026-11-07, Stage 3b 실관측): 같은 `(sha, stack)`의 verify job이 살아 있는 owner로 도는 동안 다른 `continue`(예: stop-gate가 막은 뒤 세션이 부른 것)는 두 번째 job을 띄우지 않는다 — `incomplete`를 새로 쓰지 않고 그 job의 결과를 기다리는 verify 결정만 낸다. 두 job이 같은 Gradle 홈·캐시를 동시에 쓰면 시작 실패·daemon 사망이 `fail` 영수증이 되어 녹색 코드가 rework로 간다(실측: 두 영수증 중 하나는 build·test green)."""
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": SLOW_PASS})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": SLOW_PASS},
+                        judge_inputs=["gate.py"])
     head = vh.work(rp, body, {"a.txt": "a\n"})
     first = _spawn_continue(rp, body)
     try:

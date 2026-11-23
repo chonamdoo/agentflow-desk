@@ -34,7 +34,7 @@ print('VENV=' + str(sys.prefix.endswith('.venv')))
 
 
 def _profile(pid: str, gates: list[dict], *, base: str = "main", provision: list[str] | None = None) -> str:
-    text = vh.profile_yaml(gates, pid=pid, provision=provision)
+    text = vh.profile_yaml(gates, pid=pid, provision=provision, judge_inputs=["**/*.py", "README.md"])
     return text if base == "main" else text.replace("  base: main", f"  base: {base}", 1)
 
 
@@ -303,7 +303,7 @@ def test_a_host_toolchain_that_cannot_start_under_the_verify_profile_is_unavaila
         rp, body = vh.setup(af_bin, tmp_path / case / "run", [vh.gate("test", argv)],
                             files={"gate.py": gate, "gate.js": "process.exit(0)\n"},
                             install_args=("--toolchain", f"{pin}={tool}"),
-                            judge_inputs=["gate.js"] if case == "node" else None)
+                            judge_inputs=["gate.js"] if case == "node" else ["gate.py"])
         vh.work(rp, body, {"a.txt": "a\n"})
         result = vh.cont(rp, body)
         assert vh.decision(result) == {"decision": "blocked", "reason": "gate_unavailable"}, (case, result.stdout)
@@ -332,7 +332,8 @@ def test_a_host_toolchain_that_cannot_start_under_the_verify_profile_is_unavaila
 def test_single_stack_receipt_keeps_its_shape_with_the_new_fields(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.x `feat/1b-stack-verify` receipt: 단일 스택에서도 receipt는 `provision_root`·`provisioning.shared_with: []`·`toolchain_probes[]`를 갖고, 나머지 필드는 1a 그대로다."""
     gate = vh.gate_script("junit([('test_ok', 'passed')])")
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": gate})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": gate},
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     rec = vh.receipt(rp, body)

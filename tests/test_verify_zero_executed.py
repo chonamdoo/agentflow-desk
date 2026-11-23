@@ -87,7 +87,8 @@ def test_a_pytest_gate_that_executed_no_test_is_never_green(af_bin, tmp_path: Pa
 def test_a_custom_gate_that_wrote_junit_follows_the_zero_executed_rule(af_bin, tmp_path: Path):
     """원장 #102 — 유지 / 설계 §9 (4) "그 밖 gate는 JUnit을 쓰면 같은 규칙", §32.x `feat/1-verify-zero-executed`: 자기 runner gate가 `AF_VERIFY_JUNIT`에 testcase 0건 또는 skipped만 쓰고 exit 0이면 `fail(no_tests)`; JUnit을 쓰지 않는 build형 gate는 zero-tests 규칙 밖이라 exit 0 = `green`(새 실패 없음)."""
     gates = [vh.gate("custom", ["python3", "gate.py"])]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": CUSTOM, "mode.txt": "init\n"})
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": CUSTOM, "mode.txt": "init\n"},
+                        judge_inputs=["gate.py"])
     expect = {"empty_junit": ("fail", "no_tests"), "skipped_junit": ("fail", "no_tests"),
               "no_junit": ("green", "exit_0"), "passed_junit": ("green", "exit_0")}
     for mode, (want, reason) in expect.items():

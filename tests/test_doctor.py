@@ -262,8 +262,8 @@ def test_doctor_reports_stack_disagreement_with_the_start_resolver(af_bin: Path,
     # single start resolver reports — the same rows as `af stack check`.
     gates = [vh.gate("test", ["python3", "pass.py"])]
     profiles = rp.leader / ".agent-flow" / "profiles"
-    sh.write(profiles / "fa.yaml", vh.profile_yaml(gates, pid="fa"))
-    sh.write(profiles / "fb.yaml", vh.profile_yaml(gates, pid="fb").replace("  base: main", "  base: develop", 1))
+    sh.write(profiles / "fa.yaml", vh.profile_yaml(gates, pid="fa", judge_inputs=["README.md"]))
+    sh.write(profiles / "fb.yaml", vh.profile_yaml(gates, pid="fb", judge_inputs=["README.md"]).replace("  base: main", "  base: develop", 1))
     sh.team(rp, "schema: 1\nstacks:\n  - {id: api, profile: fa, root: .}\n  - {id: web, profile: fb, root: web}\n")
     check = sh.af(rp, "stack", "check")
     assert check.returncode == 2, check.stdout + check.stderr

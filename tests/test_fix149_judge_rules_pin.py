@@ -26,6 +26,7 @@ def _reseal_prompts(rp, run: str, new_prompts: dict[str, str]) -> None:
             "actor": rec["actor"],
             "type": rec["type"],
             "payload": rec["payload"],
+            "schema": rec["schema"],
         }
         if "task" in rec:
             item["task"] = rec["task"]
@@ -116,7 +117,7 @@ def test_judge_rules_compat_enforced_from_ledger_only_and_allows_status_abort_re
 
     assert sh.af(rp, "status", "--run", run).returncode == 0
     assert sh.af(rp, "replay", "--run", run).returncode == 0
-    assert sh.af(rp, "abort", "--run", run, "--reason", "done").returncode == 0
+    assert sh.af(rp, "abort", "--run", run).returncode == 0
 
 
 def test_command_post_lock_site_rejects_mismatched_judge_rules(af_bin: Path, tmp_path: Path):

@@ -183,7 +183,7 @@ def setup(af_bin: Path, tmp_path: Path, *, worker: str = DEFAULT, gate_py: str =
     rp = sh.setup(af_bin, tmp_path, files=files,
                   install_args=("--toolchain", f"codex={codex}", "--toolchain", f"claude={claude}"))
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]))
     if team is not None:
         sh.team(rp, team)
     spec = sh.spec_file(rp, SPEC)

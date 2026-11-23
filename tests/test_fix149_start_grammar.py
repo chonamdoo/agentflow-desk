@@ -94,7 +94,7 @@ def test_out_of_grammar_or_invalid_judge_inputs_refused_with_zero_residue(
         gates = [vh.gate("lint", ["sh", "scripts/check.sh"])]
         judge_inputs = ["nonexistent/*.sh"]
 
-    text = vh.profile_yaml(gates, judge_inputs=judge_inputs) + extra_profile_lines
+    text = vh.profile_yaml(gates, provision=["pytest"], judge_inputs=judge_inputs) + extra_profile_lines
     sh.write(profile_path, text)
     before = sh.residue(rp)
     refused = sh.refused(sh.start(rp, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp))))
@@ -177,12 +177,12 @@ def test_in_grammar_stack_starts_without_declaration_and_local_judge_inputs_chan
     prof_path = rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml"
     sh.write(prof_path, vh.profile_yaml([vh.gate("test", ["python3", "-m", "pytest", "-q", "tests"])], provision=["pytest"]))
     body0, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp)))
-    assert sh.af(rp, "abort", "--run", body0["run"], "--reason", "done").returncode == 0
+    assert sh.af(rp, "abort", "--run", body0["run"]).returncode == 0
 
-    sh.write(prof_path, vh.profile_yaml([vh.gate("lint", ["sh", "scripts/a.sh"])], judge_inputs=["scripts/a.sh"]))
+    sh.write(prof_path, vh.profile_yaml([vh.gate("lint", ["sh", "scripts/a.sh"])], provision=["pytest"], judge_inputs=["scripts/a.sh"]))
     body1, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp)))
     pin1 = sh.one(rp, body1["run"], "bundle.pinned")["profile"]["stacks"][0]
-    assert sh.af(rp, "abort", "--run", body1["run"], "--reason", "done").returncode == 0
+    assert sh.af(rp, "abort", "--run", body1["run"]).returncode == 0
 
     local = rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.local.yaml"
     sh.write(local, "judge_inputs: [scripts/b.sh]\n")

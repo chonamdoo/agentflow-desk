@@ -3,13 +3,30 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
 
+import pytest
+
 import ledger_fixture as lf
 import start_helpers as sh
 import verify_helpers as vh
+
+
+@pytest.fixture(scope="session")
+def af_seam_bin() -> Path:
+    configured = os.environ.get("AF_SEAM_BIN", "")
+    assert configured, (
+        "AF_SEAM_BIN is required for AF_TEST_VERIFY_* tests: "
+        "build with `--features af-cli/test-seams` and set AF_SEAM_BIN"
+    )
+    path = Path(configured)
+    assert path.is_absolute() and path.is_file() and os.access(path, os.X_OK), (
+        f"AF_SEAM_BIN must be an executable absolute path: {configured!r}"
+    )
+    return path
 
 
 def _setup_single(af_bin: Path, tmp_path: Path, *, extra_files: dict[str, str] | None = None):
@@ -18,6 +35,7 @@ def _setup_single(af_bin: Path, tmp_path: Path, *, extra_files: dict[str, str] |
         tmp_path,
         [vh.gate("test", ["python3", "gate.py"])],
         files={"gate.py": "pass\n", **(extra_files or {})},
+        judge_inputs=["gate.py"],
     )
     return rp, body
 
@@ -47,7 +65,10 @@ def test_1_to_7_and_12_reservation_batch_order_probes_reverify_and_task(af_bin: 
     assert len([r for r in vh.of_type(rp, body, "evidence.integrity") if r["payload"]["sha"] == head2]) == 1
 
     rp_probe = sh.setup(af_bin, tmp_path / "probe", files={"gate.py": "import pathlib, sys; sys.exit(0 if pathlib.Path('ok.txt').exists() else 1)\n"})
-    sh.write(rp_probe.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+    sh.write(
+        rp_probe.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
+        vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]),
+    )
     b_probe, _ = sh.ok_start(rp_probe, "--composition", "bugfix@1", "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp_probe)))
     sh.to_work(rp_probe, b_probe["run"], ws=sh.ws_of(b_probe))
     sha_a = vh.work(rp_probe, b_probe, {"tests/test_repro.py": "pass\n"})
@@ -65,7 +86,10 @@ def test_8_and_8_prime_five_stacks_and_multi_groups_preserve_single_integrity(af
     """원장 해당 없음 — #149 U16 (8)·(8′): 5개 stack 한 run(전용 batch 상한 `1+5=6`)과 다중 provision group에서 integrity는 1건이고 모든 stack의 incomplete가 뒤따른다."""
     files = {f"s{i}/gate.py": "pass\n" for i in range(5)}
     rp = sh.setup(af_bin, tmp_path, files=files)
-    sh.write(rp.leader / ".agent-flow" / "profiles" / "f.yaml", vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], pid="f"))
+    sh.write(
+        rp.leader / ".agent-flow" / "profiles" / "f.yaml",
+        vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], pid="f", judge_inputs=["**/gate.py"]),
+    )
     stacks_yaml = "\n".join(f"  - {{id: s{i}, profile: f, root: s{i}, provision_root: g{i % 2}}}" for i in range(5))
     for g in ("g0", "g1"):
         (rp.leader / g).mkdir(exist_ok=True)
@@ -101,7 +125,7 @@ def test_8_double_triple_quadruple_and_9_missing_integrity_status(af_bin: Path, 
     for rec in recs:
         if rec["type"] == "evidence.integrity":
             continue
-        item = {"ts": rec["ts"], "actor": rec["actor"], "type": rec["type"], "payload": rec["payload"]}
+        item = {"ts": rec["ts"], "actor": rec["actor"], "type": rec["type"], "payload": rec["payload"], "schema": rec["schema"]}
         if "task" in rec:
             item["task"] = rec["task"]
         if "attempt" in rec:
@@ -143,13 +167,13 @@ def test_10_f9_pre_lock_barrier_writes_singleton_integrity_batch_when_members_em
         tree_hash = rp.git("rev-parse", f"{head}^{{tree}}", cwd=vh.ws(body)).strip()
         raw = []
         for rec in records:
-            item = {"ts": rec["ts"], "actor": rec["actor"], "type": rec["type"], "payload": rec["payload"]}
+            item = {"ts": rec["ts"], "actor": rec["actor"], "type": rec["type"], "payload": rec["payload"], "schema": rec["schema"]}
             if "task" in rec:
                 item["task"] = rec["task"]
             if "attempt" in rec:
                 item["attempt"] = rec["attempt"]
             raw.append(item)
-        raw.append({"ts": "2026-01-01T00:00:05Z", "actor": {"kind": "controller"}, "type": "evidence.verify", "payload": {"sha": head, "tree_hash": tree_hash, "stack_id": "default", "result": "green", "flaky": False}})
+        raw.append({"ts": "2026-01-01T00:00:05Z", "actor": {"kind": "controller"}, "type": "evidence.verify", "payload": {"sha": head, "tree_hash": tree_hash, "stack_id": "default", "result": "green", "flaky": False}, "schema": lf.SCHEMA})
         ledger.write_bytes(lf.ledger_bytes(lf.seal(run, raw)))
         (barrier / "release").write_text("go", encoding="utf-8")
 
@@ -166,7 +190,10 @@ def test_10_f9_pre_lock_barrier_writes_singleton_integrity_batch_when_members_em
 def test_11b_f5_corrupt_non_member_pin_at_integrity_barrier_writes_nothing(af_seam_bin: Path, tmp_path: Path):
     """원장 해당 없음 — #149 U16 (11b) F5: 이번 member가 아닌 이미 settled된 stack 사본이 관측 뒤 integrity 계산 직전 손상되면 integrity도 incomplete도 쓰지 않고 다음 관측에서 `bundle_invalid`가 된다."""
     rp = sh.setup(af_seam_bin, tmp_path, files={"a/gate.py": "pass\n", "b/gate.py": "pass\n"})
-    sh.write(rp.leader / ".agent-flow" / "profiles" / "f.yaml", vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], pid="f"))
+    sh.write(
+        rp.leader / ".agent-flow" / "profiles" / "f.yaml",
+        vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], pid="f", judge_inputs=["**/gate.py"]),
+    )
     sh.team(rp, "schema: 1\nstacks:\n  - {id: a, profile: f, root: a}\n  - {id: b, profile: f, root: b}\n")
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
     run = body["run"]
@@ -180,13 +207,13 @@ def test_11b_f5_corrupt_non_member_pin_at_integrity_barrier_writes_nothing(af_se
     records = lf.read_records(ledger)
     raw = []
     for rec in records:
-        item = {"ts": rec["ts"], "actor": rec["actor"], "type": rec["type"], "payload": rec["payload"]}
+        item = {"ts": rec["ts"], "actor": rec["actor"], "type": rec["type"], "payload": rec["payload"], "schema": rec["schema"]}
         if "task" in rec:
             item["task"] = rec["task"]
         if "attempt" in rec:
             item["attempt"] = rec["attempt"]
         raw.append(item)
-    raw.append({"ts": "2026-01-01T00:00:05Z", "actor": {"kind": "controller"}, "type": "evidence.verify", "payload": {"sha": head, "tree_hash": tree_hash, "stack_id": "a", "result": "green", "flaky": False}})
+    raw.append({"ts": "2026-01-01T00:00:05Z", "actor": {"kind": "controller"}, "type": "evidence.verify", "payload": {"sha": head, "tree_hash": tree_hash, "stack_id": "a", "result": "green", "flaky": False}, "schema": lf.SCHEMA})
     ledger.write_bytes(lf.ledger_bytes(lf.seal(run, raw)))
 
     barrier = tmp_path / "f5-barrier"

@@ -41,7 +41,7 @@ def test_gl1_and_gl2_tracked_symlink_materializes_as_regular_file_without_checko
     sh.commit_all(rp, "out-of-root link")
     sh.write(
         rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
-        vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]),
+        vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["svc/gate.py"]),
     )
     sh.team(rp, f"schema: 1\nstacks:\n  - {{id: svc, profile: {vh.PROFILE}, root: svc}}\n")
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
