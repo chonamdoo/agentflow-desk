@@ -113,6 +113,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
 
   const af = wireAfServer(opts, paths.home, {
     log,
+    detectRegisteredGithub: (path) => services.projects.detectRegisteredGithub(path),
     projectView: (projection) =>
       afProjectView(
         services.projects.list({ includeArchived: true }),
@@ -246,6 +247,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     hostId: af.hostId,
     getMachineStateRoot: af.getMachineStateRoot,
     projectionStatus: af.projectionStatus,
+    refreshProjectDisplay: af.refreshProjectDisplay,
     onAfterOp: () => {
       void projector?.refresh();
     },

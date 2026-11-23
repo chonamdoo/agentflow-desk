@@ -104,7 +104,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
                 cleanup: { pending: [], recovery: [] },
               },
             ],
-            scope: { grade: "A", containment: "landlock", root: repo },
+            scope: { grade: "A", root: repo },
             control: { hold: null },
           },
         },
@@ -170,6 +170,11 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(orphanCard.getByTestId("af-card-state")).toHaveText("WORKING");
     await expect(orphanCard.getByTestId("af-scope-grade")).toHaveText("Grade: A");
     await expect(orphanCard.getByTestId("af-scope-containment")).toHaveText("landlock");
+    await expect
+      .poll(readAfCalls)
+      .toContainEqual(
+        expect.objectContaining({ argv: ["doctor"], code: 0, human: false, exe: server.afBin }),
+      );
     await expect(orphanCard.getByTestId("af-action-claim")).toHaveCount(0);
 
     const selectOrphanRunBtn = orphanCard.getByTestId("af-card-select-run-orphan-term");

@@ -73,6 +73,8 @@ export interface ProjectorStats {
   lastReconcileAt: number | null;
 }
 
+type ProjectionStatus = "pending" | "unavailable" | "ready";
+
 export interface ProjectorOptions {
   db: ProjectionDb;
   invoke: ProjectorInvoker;
@@ -146,7 +148,7 @@ export class Projector {
   private watchStartCount = 0;
   private lastRefreshAt: number | null = null;
   private lastReconcileAt: number | null = null;
-  private worktreeProjectionReady = false;
+  private boardStatus: ProjectionStatus = "pending";
 
   constructor(options: ProjectorOptions) {
     this.db = options.db;
@@ -177,7 +179,7 @@ export class Projector {
     const epoch = this.lifecycleEpoch;
     this.started = true;
     this.stopped = false;
-    this.worktreeProjectionReady = false;
+    this.boardStatus = "pending";
     this.lastRefreshAt = null;
     this.watchStatus = "idle";
     this.consecutiveErrors = 0;
@@ -209,7 +211,7 @@ export class Projector {
     this.lifecycleEpoch += 1;
     this.stopped = true;
     this.started = false;
-    this.worktreeProjectionReady = false;
+    this.boardStatus = "unavailable";
     this.startPromise = null;
     this.watchStatus = "stopped";
     this.pendingRefresh = false;
@@ -292,7 +294,11 @@ export class Projector {
   }
 
   isWorktreeProjectionReady(): boolean {
-    return this.worktreeProjectionReady;
+    return this.boardStatus === "ready";
+  }
+
+  projectionStatus(): ProjectionStatus {
+    return this.boardStatus;
   }
 
   getWatchState(): WatchState {
@@ -391,7 +397,7 @@ export class Projector {
       });
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
       if (result.timedOut || result.code !== 0) {
-        this.worktreeProjectionReady = false;
+        this.boardStatus = "unavailable";
         this.safeReportError(
           new Error(
             `af status --all --board failed (code=${result.code}, timedOut=${result.timedOut}): ${result.stderr}`,
@@ -403,11 +409,11 @@ export class Projector {
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
       try {
         this.db.applySnapshot(snapshot);
-        this.worktreeProjectionReady = hasCompleteWorktreeProjection(snapshot);
+        this.boardStatus = hasCompleteWorktreeProjection(snapshot) ? "ready" : "unavailable";
         this.lastRefreshAt = Date.now();
         this.safeNotifySnapshot(snapshot);
       } catch (applyErr) {
-        this.worktreeProjectionReady = false;
+        this.boardStatus = "unavailable";
         if (applyErr instanceof SnapshotValidationError) {
           this.lastRefreshAt = Date.now();
           this.safeNotifySnapshot(applyErr.committedSnapshot);
@@ -416,7 +422,7 @@ export class Projector {
       }
     } catch (err) {
       if (!this.stopped && this.lifecycleEpoch === epoch) {
-        this.worktreeProjectionReady = false;
+        this.boardStatus = "unavailable";
         this.safeReportError(err);
       }
     }

@@ -1,0 +1,58 @@
+import { existsSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { z } from "zod";
+import type { ProjectionDb } from "./projection-db";
+import type { AfInvokeFn } from "./routes-table";
+
+const DoctorContainment = z.object({
+  doctor: z.object({ scope: z.object({ containment: z.enum(["landlock", "none"]) }) }),
+});
+type Containment = z.infer<typeof DoctorContainment>["doctor"]["scope"]["containment"];
+const DOCTOR_TIMEOUT_MS = 5000;
+
+async function readContainment(
+  invoke: AfInvokeFn,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<Containment | undefined> {
+  try {
+    const result = await invoke({ argv: ["doctor"], cwd, kind: "read", signal });
+    if (result.timedOut || (result.code !== 0 && result.code !== 1)) return;
+    const parsed = DoctorContainment.safeParse(JSON.parse(result.stdout));
+    if (parsed.success) return parsed.data.doctor.scope.containment;
+  } catch {
+    return undefined;
+  }
+}
+
+export function createContainmentReader(invoke: AfInvokeFn) {
+  let cached: Containment | undefined;
+  let inFlight: Promise<Containment | undefined> | undefined;
+  let retryAfter = 0;
+  return (projection: ProjectionDb | null | undefined) => {
+    if (!projection?.isInitialized()) return;
+    if (cached !== undefined) return cached;
+    if (inFlight) return inFlight;
+    if (Date.now() < retryAfter) return;
+    const paths = projection
+      .getProjects()
+      .map((project) => project.path)
+      .filter((path) => isAbsolute(path) && existsSync(path));
+    if (paths.length === 0) return;
+    inFlight = (async () => {
+      const signal = AbortSignal.timeout(DOCTOR_TIMEOUT_MS);
+      for (const path of paths) {
+        if (signal.aborted) break;
+        const containment = await readContainment(invoke, path, signal);
+        if (containment !== undefined) {
+          cached = containment;
+          return containment;
+        }
+      }
+      retryAfter = Date.now() + 10_000;
+    })().finally(() => {
+      inFlight = undefined;
+    });
+    return inFlight;
+  };
+}

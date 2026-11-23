@@ -12,6 +12,7 @@ import {
 } from "@codeden/contracts";
 import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
+import { createContainmentReader } from "../af/containment";
 import { getMergedInboxCounts, listMergedInbox } from "../af/inbox";
 import { af } from "../af/invoke";
 import {
@@ -64,6 +65,7 @@ export interface ApiContext {
   afGuard?: AfLegacyRouteGuard;
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   projectionStatus?: () => "pending" | "unavailable" | "ready";
+  refreshProjectDisplay?: () => Promise<void>;
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
@@ -96,6 +98,7 @@ export function createApi(ctx: ApiContext) {
     typeof afInvoker === "function"
       ? afInvoker
       : (call) => (afInvoker as { readonly af: AfInvokeFn }).af(call);
+  const getContainment = createContainmentReader(afInvokeFn);
   const getMachineStateRoot = async (): Promise<string | null> => {
     if (ctx.getMachineStateRoot) return ctx.getMachineStateRoot();
     return process.env.AGENT_FLOW_STATE_ROOT?.trim() || null;
@@ -125,12 +128,6 @@ export function createApi(ctx: ApiContext) {
     homeDir: s.paths.home,
     testMode: ctx.testMode ?? process.env.AFDESK_TEST === "1",
     onAfterOp: ctx.onAfterOp,
-    onProjectRegistration: async ({ id, path }) => {
-      const projection = getConfiguredProjectionDb();
-      if (!projection) return;
-      const github = await s.projects.detectRegisteredGithub(path);
-      projection.rememberGithubDisplay(id, canonicalPath(path), github);
-    },
     log: ctx.log,
   };
 
@@ -147,9 +144,14 @@ export function createApi(ctx: ApiContext) {
         return c.json(body);
       })
       .get("/snapshot", async (c) => {
+        const projection = getProjectionDb();
         const showStateRoot =
-          getProjectionDb()?.isInitialized() || ctx.projectionStatus?.() === "unavailable";
-        const machineStateRoot = showStateRoot ? await getMachineStateRoot() : null;
+          projection?.isInitialized() || ctx.projectionStatus?.() === "unavailable";
+        const [machineStateRoot, containment] = await Promise.all([
+          showStateRoot ? getMachineStateRoot() : null,
+          getContainment(projection),
+          ctx.refreshProjectDisplay?.(),
+        ]);
         lastSnapshotTime = Math.max(lastSnapshotTime + 1, Date.now());
         return c.json(
           buildSnapshot(
@@ -157,21 +159,25 @@ export function createApi(ctx: ApiContext) {
             getProjectionDb(),
             new Date(lastSnapshotTime).toISOString(),
             machineStateRoot,
+            containment,
           ),
         );
       })
       .get("/activity", (c) => c.json(buildActivity(s, getProjectionDb())))
       .route("/", afRoutes(afDeps))
       .get("/af/state", async (c) => {
-        const machineStateRoot = await getMachineStateRoot();
-        return c.json(buildAfState(getProjectionDb(), machineStateRoot, ctx.log));
+        const [machineStateRoot, containment] = await Promise.all([
+          getMachineStateRoot(),
+          getContainment(getProjectionDb()),
+        ]);
+        return c.json(buildAfState(getProjectionDb(), machineStateRoot, containment, ctx.log));
       })
       // A session's transcript: whole, or its latest root turns a page at a time (`?turns=`).
       .get("/sessions/:id/snapshot", queryOf(SessionSnapshotQuery), (c) => {
         const snapshot = sessionSnapshot(s, c.req.param("id"), c.req.valid("query"));
         return c.json({ ...snapshot, session: projectView().publicSession(snapshot.session) });
       })
-      .route("/projects", projectRoutes(s, afGuard, getProjectionDb))
+      .route("/projects", projectRoutes(s, afGuard, getProjectionDb, ctx.refreshProjectDisplay))
       .route("/execution", executionRoutes(s))
       .route("/projects", projectGithubRoutes(s))
       .route("/projects", projectFactoryRoutes(s))
@@ -238,6 +244,7 @@ export type ApiRoutes = ReturnType<typeof createApi>;
 function buildAfState(
   projectionDb: ProjectionDb | null | undefined,
   machineStateRoot: string | null,
+  containment: string | undefined,
   log?: ApiContext["log"],
 ): AfState {
   if (!projectionDb?.isInitialized()) {
@@ -270,16 +277,14 @@ function buildAfState(
   const projects = dump.projects.map((p) => {
     const boardMeta = projectionDb.getBoardMeta(p.id);
     const hold = boardMeta?.control?.hold ?? null;
-    const scope = boardMeta?.scope
-      ? {
-          grade: boardMeta.scope.grade,
-          containment:
-            typeof boardMeta.scope.containment === "string"
-              ? boardMeta.scope.containment
-              : undefined,
-          root: boardMeta.scope.root ?? null,
-        }
-      : null;
+    const scope =
+      boardMeta?.scope || containment !== undefined
+        ? {
+            grade: boardMeta?.scope?.grade,
+            containment,
+            root: boardMeta?.scope?.root ?? null,
+          }
+        : null;
     const projectStateRoot = boardMeta?.project?.state_root;
     const projectMismatch = Boolean(
       canonMachineRoot && projectStateRoot && canonicalPath(projectStateRoot) !== canonMachineRoot,
@@ -365,6 +370,7 @@ function buildSnapshot(
   projectionDb: ProjectionDb | null | undefined,
   generatedAt: string,
   machineStateRoot: string | null,
+  containment: string | undefined,
 ): Snapshot {
   const s = ctx.services;
   // Read the head first: anything appended later arrives through the WebSocket.
@@ -398,7 +404,7 @@ function buildSnapshot(
     roleSessions: s.orchestration.roles.refs(),
     af:
       projects.active || machineStateRoot !== null
-        ? buildAfState(projectionDb, machineStateRoot, ctx.log)
+        ? buildAfState(projectionDb, machineStateRoot, containment, ctx.log)
         : undefined,
     ...ctx.runnerStatus(),
   };

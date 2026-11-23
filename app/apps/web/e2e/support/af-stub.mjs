@@ -295,6 +295,30 @@ if (command === "state-root") {
 } else if (command === "status") {
   if (existsSync(boardFile)) output(readBoard());
   else process.exitCode = 1;
+} else if (command === "doctor" && args.length === 0) {
+  const project = targetProject(readBoard());
+  output({
+    doctor: {
+      kit_version: kitVersion,
+      installed: true,
+      conformance: { schema: 1, hosts: [] },
+      checks: [],
+      summary: { warning: 0, info: 0 },
+      warnings: [],
+      scope: {
+        grade: "A",
+        root: project.board.scope?.root ?? null,
+        can_freeze: true,
+        can_kill: true,
+        lock_evidence: true,
+        containment: "landlock",
+      },
+      recovery: { timer: false },
+      self: { exe: process.execPath, sha256: "stub-digest", version: kitVersion },
+      limits: [],
+      pending_cleanup: [],
+    },
+  });
 } else if (command === "start") {
   start(readBoard());
 } else if (command === "reconcile" && args.includes("--all")) {

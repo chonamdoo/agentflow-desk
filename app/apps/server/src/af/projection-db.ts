@@ -133,7 +133,7 @@ export interface AfBoardProjectBoard {
   runs: AfBoardRunRow[];
   requests?: AfBoardRequestRow[];
   prs?: AfBoardPrRow[];
-  scope?: { grade: string; root: string | null; [key: string]: unknown };
+  scope?: { grade: string; root: string | null; [key: string]: unknown } | null;
   self?: AfBoardSelf;
   control?: { hold: AfHoldState | null };
   project?: { id: string; path: string; registered: boolean; state_root: string };
@@ -536,6 +536,7 @@ function runInTransaction(client: DatabaseSync, fn: () => void): void {
 }
 
 const DISPLAY_PROJECT_LINK_PREFIX = "display_project_link:";
+const GITHUB_DISPLAY_RETRY_MS = 60_000;
 
 export class ProjectionDb {
   readonly dbPath: string;
@@ -638,6 +639,7 @@ export class ProjectionDb {
             this.client.prepare("DELETE FROM cards WHERE project = ?").run(row.id);
             this.client.prepare("DELETE FROM projects WHERE id = ?").run(row.id);
             this.client.prepare("DELETE FROM meta WHERE k = ?").run(`project_board:${row.id}`);
+            this.client.prepare("DELETE FROM meta WHERE k = ?").run(`github_display:${row.id}`);
           }
         }
 
@@ -742,28 +744,43 @@ export class ProjectionDb {
     });
   }
 
-  rememberGithubDisplay(id: string, path: string, github: GitHubRepo | null): void {
+  rememberGithubDisplay(
+    project: ProjectionProjectRecord,
+    canonical: string,
+    github: GitHubRepo | null,
+  ): void {
     this.withRecovery(() => {
-      const key = `github_display:${id}`;
-      if (github) {
-        this.client
-          .prepare(
-            "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-          )
-          .run(key, JSON.stringify({ path, github }));
-      } else {
-        this.client.prepare("DELETE FROM meta WHERE k = ?").run(key);
-      }
+      this.client
+        .prepare(
+          `INSERT INTO meta (k, v) SELECT ?, ? FROM projects WHERE id = ? AND path = ?
+           ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+        )
+        .run(
+          `github_display:${project.id}`,
+          JSON.stringify({
+            path: canonical,
+            github,
+            retryAfter: github === null ? Date.now() + GITHUB_DISPLAY_RETRY_MS : undefined,
+          }),
+          project.id,
+          project.path,
+        );
     });
   }
 
-  getGithubDisplay(id: string, path: string): GitHubRepo | undefined {
+  getGithubDisplay(id: string, path: string): GitHubRepo | null | undefined {
     const raw = this.getMeta(`github_display:${id}`);
     if (!raw) return undefined;
     try {
       const saved = JSON.parse(raw);
+      if (saved?.path !== path) return undefined;
+      if (saved.github === null) {
+        return typeof saved.retryAfter === "number" && Date.now() < saved.retryAfter
+          ? null
+          : undefined;
+      }
       const parsed = GitHubRepo.safeParse(saved?.github);
-      return saved?.path === path && parsed.success ? parsed.data : undefined;
+      return parsed.success ? parsed.data : undefined;
     } catch {
       return undefined;
     }

@@ -1795,6 +1795,59 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     expect(result.status).toBe(200);
     expect(h.calls).toHaveLength(1);
     expect(h.calls[0]).toMatchObject({ argv, stdin: text, human: true });
+    const alreadyAnswered = "af: action_unavailable: decision already answered";
+    h.setResponder(() => ({
+      code: 2,
+      stdout: "",
+      stderr: `${alreadyAnswered}\n`,
+      timedOut: false,
+    }));
+    const duplicate = await postOp(h.app, "act", body);
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.json).toMatchObject({ error: { code: "action_unavailable" } });
+    expect(h.calls).toHaveLength(2);
+    expect(h.calls[1]).toEqual(h.calls[0]);
+
+    for (const result of [
+      { code: 2, stderr: `af: invalid answer\n${alreadyAnswered}\n`, timedOut: false },
+      { code: 2, stderr: `${alreadyAnswered} elsewhere\n`, timedOut: false },
+      { code: 1, stderr: `${alreadyAnswered}\n`, timedOut: false },
+      { code: 2, stderr: `${alreadyAnswered}\n`, timedOut: true },
+    ]) {
+      h.setResponder(() => ({ ...result, stdout: "" }));
+      const other = await postOp(h.app, "act", body);
+      expect(other).toMatchObject({ status: 200, json: result });
+    }
+
+    const approval = { op: "approve", argv: ["continue", "--run", run, "--approve", "tok"] };
+    const option = { label: "yes", argv: [...argv.slice(0, -1), "--option", "1"] };
+    const choice = { op: "decide", decision: "d1", choices: [option] };
+    h.setRun(project, run, { project, run, actions: [approval, choice] });
+    h.setResponder(() => ({ code: 2, stdout: "", stderr: alreadyAnswered, timedOut: false }));
+    expect(
+      await postOp(h.app, "act", {
+        project,
+        run,
+        op: "approve",
+        index: 0,
+        action_key: afActionKey(approval),
+      }),
+    ).toMatchObject({ status: 200, json: { code: 2, stderr: alreadyAnswered } });
+    expect(
+      await postOp(h.app, "act", {
+        project,
+        run,
+        op: "decide",
+        index: 1,
+        action_key: afActionKey(choice),
+        choice: 0,
+        choice_key: afActionChoiceKey(option),
+      }),
+    ).toMatchObject({ status: 200, json: { code: 2, stderr: alreadyAnswered } });
+    expect(h.calls.slice(-2).map((call) => [call.argv, call.stdin])).toEqual([
+      [approval.argv, undefined],
+      [option.argv, undefined],
+    ]);
     h.calls.length = 0;
 
     for (const invalid of [

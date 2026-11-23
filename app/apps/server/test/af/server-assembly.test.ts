@@ -42,6 +42,14 @@ describe("server af assembly and integration", () => {
       return boardResult(projectionDb);
     }
     if (call.argv.includes("--watch")) return new Promise(() => {});
+    if (call.argv[0] === "doctor") {
+      return {
+        code: 0,
+        stdout: JSON.stringify({ doctor: { scope: { containment: "landlock" } } }),
+        stderr: "",
+        timedOut: false,
+      };
+    }
     if (incompleteCleanup && (call.argv[0] === "abort" || call.argv.includes("--end-workers"))) {
       return { code: 4, stdout: '{"pending":["workers"]}', stderr: "", timedOut: false };
     }
@@ -363,7 +371,7 @@ describe("server af assembly and integration", () => {
           board: {
             cards: [],
             runs: [],
-            scope: { grade: "A", containment: "landlock", root: "/work/p-global" },
+            scope: { grade: "A", root: "/work/p-global" },
             control: { hold: { gen: 1, mode: "pause", scope: "global" } },
           },
         },
@@ -379,7 +387,7 @@ describe("server af assembly and integration", () => {
           board: {
             cards: [],
             runs: [],
-            scope: { grade: "A", containment: "landlock", root: "/work/p-repo" },
+            scope: { grade: "A", root: "/work/p-repo" },
             control: { hold: { gen: 2, mode: "pause", scope: "repo" } },
           },
         },
@@ -396,7 +404,7 @@ describe("server af assembly and integration", () => {
       checkSetupOnStart: false,
       projectionDb: customDb,
       afInvoker: async (call) =>
-        call.argv.includes("--board") ? boardResult(customDb) : new Promise(() => {}),
+        call.argv.includes("--board") ? boardResult(customDb) : fakeInvoker(call),
       testMode: true,
     });
 

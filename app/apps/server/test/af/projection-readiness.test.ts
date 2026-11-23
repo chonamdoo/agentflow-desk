@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Snapshot } from "@codeden/contracts";
@@ -76,6 +76,50 @@ const boardResult = (value: AfBoardAllSnapshot): AfResult => ({
   stdout: JSON.stringify(value),
   stderr: "",
   timedOut: false,
+});
+
+it("publishes the host state root after the first board failure without enabling AF actions", async () => {
+  const firstBoard = Promise.withResolvers<AfResult>();
+  const machineStateRoot = join(home, "machine");
+  const invoke = vi.fn<AfInvokeFn>((call) =>
+    call.argv.includes("--board") ? firstBoard.promise : new Promise(() => {}),
+  );
+  const { app, wiring, onProjectionUpdated } = mount(invoke);
+  const snapshot = async () => Snapshot.parse(await (await app.request("/api/snapshot")).json());
+  const hold = () =>
+    app.request("/api/af/hold", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project: "project-1", mode: "pause" }),
+    });
+
+  wiring.start();
+  expect(wiring.projectionStatus()).toBe("pending");
+  expect((await snapshot()).af).toBeUndefined();
+  expect((await hold()).status).toBe(404);
+  expect(onProjectionUpdated).not.toHaveBeenCalled();
+
+  firstBoard.resolve({ code: 1, stdout: "", stderr: "board unavailable", timedOut: false });
+  await wiring.projector?.refresh();
+  expect(wiring.projectionStatus()).toBe("unavailable");
+  expect(wiring.projector?.getStats().lastRefreshAt).toBeNull();
+  expect(onProjectionUpdated).toHaveBeenCalledTimes(1);
+  const state = {
+    state_root: null,
+    host_state_root: machineStateRoot,
+    state_root_mismatch: false,
+    state_root_warning: null,
+    hold: null,
+    projects: [],
+    cards: [],
+    runs: [],
+  };
+  expect((await snapshot()).af).toEqual(state);
+  expect(await (await app.request("/api/af/state")).json()).toEqual(state);
+  const blocked = await hold();
+  expect(blocked.status).toBe(503);
+  expect(await blocked.json()).toMatchObject({ error: { code: "projection_unavailable" } });
+  expect(invoke.mock.calls.every(([call]) => call.kind === "read")).toBe(true);
 });
 
 it("notifies when the same board recovers from a failed refresh", async () => {
@@ -235,6 +279,83 @@ it("reports a project state-root mismatch after the startup probe recovers", asy
   const snapshot = await app.request("/api/snapshot");
   expect(snapshot.status).toBe(200);
   expect(await snapshot.json()).toMatchObject({ af: state });
+});
+
+it("shares authoritative doctor containment across snapshots and registered projects", async () => {
+  const current = board();
+  const first = current.projects[0];
+  if (!first) throw new Error("Missing test project board");
+  first.board.scope = { grade: "A", root: "/sys/fs/cgroup/afdesk" };
+  const second = {
+    id: "project-2",
+    path: join(home, "repo-2"),
+    board: { cards: [], runs: [], scope: null },
+  };
+  mkdirSync(first.path);
+  mkdirSync(second.path);
+  current.projects.push(second);
+  const diagnostics = Promise.withResolvers<AfResult>();
+  const doctorStarted = Promise.withResolvers<void>();
+  const invoke = vi.fn<AfInvokeFn>(async (call) => {
+    if (call.argv.includes("--board")) return boardResult(current);
+    if (call.argv[0] === "doctor") {
+      if (call.cwd === first.path) {
+        return {
+          code: 2,
+          stdout: "",
+          stderr: "af: doctor: repository unavailable",
+          timedOut: false,
+        };
+      }
+      doctorStarted.resolve();
+      return diagnostics.promise;
+    }
+    return new Promise(() => {});
+  });
+  const { app, wiring } = mount(invoke);
+  wiring.start();
+  await wiring.projector?.refresh();
+  const snapshot = app.request("/api/snapshot");
+  await doctorStarted.promise;
+  const state = app.request("/api/af/state");
+  diagnostics.resolve({
+    code: 1,
+    stdout: JSON.stringify({
+      doctor: {
+        installed: false,
+        warnings: ["agent-flow is not installed in this repository (`af install`)"],
+        scope: {
+          grade: "none",
+          root: null,
+          can_freeze: false,
+          can_kill: false,
+          lock_evidence: true,
+          containment: "landlock",
+        },
+      },
+    }),
+    stderr: "",
+    timedOut: false,
+  });
+  const [snapshotResponse, stateResponse] = await Promise.all([snapshot, state]);
+  const expectedScopes = [
+    { ...first.board.scope, containment: "landlock" },
+    { root: null, containment: "landlock" },
+  ];
+  expect(Snapshot.parse(await snapshotResponse.json()).af?.projects.map((p) => p.scope)).toEqual(
+    expectedScopes,
+  );
+  expect(await stateResponse.json()).toMatchObject({
+    projects: expectedScopes.map((scope) => ({ scope })),
+  });
+  await wiring.projector?.refresh();
+  await app.request("/api/snapshot");
+  expect(
+    invoke.mock.calls.map(([call]) => call).filter((call) => call.argv[0] === "doctor"),
+  ).toEqual([
+    { argv: ["doctor"], cwd: first.path, kind: "read", signal: expect.any(AbortSignal) },
+    { argv: ["doctor"], cwd: second.path, kind: "read", signal: expect.any(AbortSignal) },
+  ]);
 });
 
 it("fails closed on WORKING runs missing a valid absolute worktree and blocks only that worktree when present", async () => {

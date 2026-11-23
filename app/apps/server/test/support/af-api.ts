@@ -42,6 +42,7 @@ export function mountAfApi(
     home,
     {
       log,
+      detectRegisteredGithub: (path) => services.projects.detectRegisteredGithub(path),
       projectView: (current) =>
         afProjectView(services.projects.list({ includeArchived: true }), current, db.db, store),
       onProjectionUpdated,
@@ -77,6 +78,7 @@ export function mountAfApi(
     },
     getMachineStateRoot: wiring.getMachineStateRoot,
     projectionStatus: wiring.projectionStatus,
+    refreshProjectDisplay: wiring.refreshProjectDisplay,
     log,
   });
   const app = new Hono().route("/api", api);

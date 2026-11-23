@@ -77,7 +77,7 @@ export function afAssemblyBoard(projectDir: string): AfBoardAllSnapshot {
               card_state: "WORKING",
             },
           ],
-          scope: { grade: "A", containment: "landlock", root: projectDir },
+          scope: { grade: "A", root: projectDir },
           control: { hold: null },
         },
       },

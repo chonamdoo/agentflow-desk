@@ -92,7 +92,7 @@ export function AfCardList({
                 card={card}
                 matchingRun={run}
                 grade={run?.scope?.grade ?? project?.scope?.grade}
-                containment={run?.scope?.containment ?? project?.scope?.containment}
+                containment={project?.scope?.containment}
                 selectedRunId={selectedRunId}
                 onSelectRun={onSelectRun}
                 onRestart={() => setStartCard(card)}

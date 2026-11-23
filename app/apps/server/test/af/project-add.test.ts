@@ -1,11 +1,12 @@
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CloneProjectResponse, Snapshot } from "@codeden/contracts";
 import { expect, it, vi } from "vitest";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
 import { openDatabase } from "../../src/db/client";
-import type { Exec } from "../../src/services/exec";
+import { type Exec, runTool } from "../../src/services/exec";
 import { mountAfApi } from "../support/af-api";
 import { removeTree } from "../support/remove-tree";
 
@@ -33,6 +34,7 @@ it.each(["folder", "clone", "clone then AF rejection", "clone then snapshot fail
     });
     const invoke = vi.fn(async ({ argv }: { argv: string[] }) => {
       if (argv.includes("--watch")) return new Promise<never>(() => {});
+      if (argv[0] === "doctor") return doctorResult;
       if (argv.includes("--board")) {
         if (failSnapshot && board.projects.length > 0) {
           return { code: 1, stdout: "", stderr: "board unavailable", timedOut: false };
@@ -134,6 +136,145 @@ it.each(["folder", "clone", "clone then AF rejection", "clone then snapshot fail
     }
   },
 );
+
+const doctorResult = {
+  code: 0,
+  stdout: '{"doctor":{"scope":{"containment":"none"}}}',
+  stderr: "",
+  timedOut: false,
+};
+
+it("rebuilds terminal-registered GitHub display from git, including the first cold snapshot", async () => {
+  const home = mkdtempSync(join(tmpdir(), "codeden-af-project-display-"));
+  const db = openDatabase(":memory:");
+  const projectionPath = join(home, "projection.db");
+  const path = join(home, "registered-repo");
+  const rawRemote = "https://user:fixture-secret@github.com/Owner/Repo.git";
+  const github = {
+    owner: "Owner",
+    repo: "Repo",
+    remoteUrl: "https://***@github.com/Owner/Repo.git",
+    defaultBranch: "release",
+  };
+  const expected = { id: "af-terminal", path, kind: "github", defaultBranch: "release", github };
+  const board: AfBoardAllSnapshot = { schema: "af-board/1", projects: [] };
+  const invoke = vi.fn(async ({ argv }: { argv: string[] }) => {
+    if (argv.includes("--watch")) return new Promise<never>(() => {});
+    if (argv[0] === "doctor") return doctorResult;
+    expect(argv).toEqual(["status", "--all", "--board"]);
+    return { code: 0, stdout: JSON.stringify(board), stderr: "", timedOut: false };
+  });
+  let projection = new ProjectionDb(projectionPath);
+  let mounted = mountAfApi({ home, db, projection }, invoke);
+  try {
+    mkdirSync(path);
+    execFileSync("git", ["init", "-q", "--initial-branch=feature"], { cwd: path });
+    execFileSync("git", ["remote", "add", "origin", rawRemote], { cwd: path });
+    execFileSync(
+      "git",
+      ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"],
+      {
+        cwd: path,
+      },
+    );
+    const seq = mounted.services.store.headSeq();
+    mounted.wiring.start();
+    await mounted.wiring.projector?.refresh();
+    expect(await (await mounted.app.request("/api/projects")).json()).toEqual([]);
+
+    board.projects.push({ id: expected.id, path, board: { cards: [], runs: [] } });
+    await mounted.wiring.projector?.refresh();
+    expect(await (await mounted.app.request(`/api/projects/${expected.id}`)).json()).toMatchObject(
+      expected,
+    );
+    expect(mounted.services.projects.get(expected.id)).toMatchObject(expected);
+
+    const updatesBeforeRebuild = mounted.onProjectionUpdated.mock.calls.length;
+    renameSync(projectionPath, join(home, "live-replaced-projection.db"));
+    await mounted.wiring.projector?.refresh();
+    expect(projection.getStats().rebuildCount).toBe(1);
+    expect(mounted.onProjectionUpdated).toHaveBeenCalledTimes(updatesBeforeRebuild + 1);
+    const rebuilt = Snapshot.parse(await (await mounted.app.request("/api/snapshot")).json());
+    expect(rebuilt.projects).toMatchObject([expected]);
+
+    mounted.wiring.stop();
+    projection.close();
+    renameSync(projectionPath, join(home, "previous-projection.db"));
+    projection = new ProjectionDb(projectionPath);
+    const exec = vi.fn<Exec>(runTool);
+    mounted = mountAfApi({ home, db, projection, exec }, invoke);
+    mounted.wiring.start();
+    await mounted.wiring.projector?.refresh();
+    const responses = await Promise.all([
+      mounted.app.request("/api/snapshot"),
+      mounted.app.request("/api/projects"),
+    ]);
+    const [snapshotResponse, projectsResponse] = responses;
+    const snapshot = Snapshot.parse(await snapshotResponse.json());
+    expect(snapshot.projects).toMatchObject([expected]);
+    expect(await projectsResponse.json()).toMatchObject([expected]);
+    expect(JSON.stringify(projection.dumpSnapshot())).not.toContain("fixture-secret");
+    expect(exec.mock.calls.filter(([, args]) => args[2] === "rev-parse")).toHaveLength(1);
+    expect(mounted.services.projects.list({ includeArchived: true })).toEqual([]);
+    expect(mounted.services.store.headSeq()).toBe(seq);
+  } finally {
+    mounted.wiring.stop();
+    projection.close();
+    db.close();
+    await removeTree(home);
+  }
+});
+
+it("retries a transient Git failure for a still-registered project", async () => {
+  const home = mkdtempSync(join(tmpdir(), "codeden-af-project-display-retry-"));
+  const db = openDatabase(":memory:");
+  const projection = new ProjectionDb(":memory:");
+  const path = join(home, "repo");
+  const snapshot: AfBoardAllSnapshot = {
+    schema: "af-board/1",
+    projects: [{ id: "registered", path, board: { cards: [], runs: [] } }],
+  };
+  const exec = vi.fn<Exec>(runTool).mockResolvedValueOnce({
+    code: null,
+    stdout: "",
+    stderr: "",
+    notFound: false,
+    timedOut: true,
+    path: "git",
+  });
+  const { app, wiring, services } = mountAfApi({ home, db, projection, exec }, async ({ argv }) => {
+    if (argv.includes("--watch")) return new Promise<never>(() => {});
+    if (argv[0] === "doctor") return doctorResult;
+    return { code: 0, stdout: JSON.stringify(snapshot), stderr: "", timedOut: false };
+  });
+  const readProjects = async () => (await app.request("/api/projects")).json();
+  const time = vi.spyOn(Date, "now");
+  try {
+    mkdirSync(path);
+    execFileSync("git", ["init", "-q", "--initial-branch=release"], { cwd: path });
+    execFileSync("git", ["remote", "add", "origin", "git@github.com:Owner/Repo.git"], {
+      cwd: path,
+    });
+    const seq = services.store.headSeq();
+    wiring.start();
+    await wiring.projector?.refresh();
+    expect(await readProjects()).toMatchObject([{ id: "registered", kind: "local" }]);
+    expect(await readProjects()).toMatchObject([{ id: "registered", kind: "local" }]);
+    expect(exec).toHaveBeenCalledTimes(1);
+
+    time.mockReturnValue(Date.now() + 60_001);
+    expect(await readProjects()).toMatchObject([
+      { id: "registered", kind: "github", defaultBranch: "release" },
+    ]);
+    expect(services.store.headSeq()).toBe(seq);
+  } finally {
+    time.mockRestore();
+    wiring.stop();
+    projection.close();
+    db.close();
+    await removeTree(home);
+  }
+});
 
 it.each([
   { kind: "plain folder" },

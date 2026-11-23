@@ -36,6 +36,7 @@ export function projectRoutes(
   s: AppServices,
   guard?: AfLegacyRouteGuard,
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined),
+  refreshProjectDisplay?: () => Promise<void>,
 ) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const view = () =>
@@ -46,7 +47,8 @@ export function projectRoutes(
       s.store,
     );
   return new Hono()
-    .get("/", queryOf(z.object({ archived: z.enum(["true", "false"]).optional() })), (c) => {
+    .get("/", queryOf(z.object({ archived: z.enum(["true", "false"]).optional() })), async (c) => {
+      await refreshProjectDisplay?.();
       const projects = view();
       const list = projects.active
         ? projects.list()
@@ -69,7 +71,8 @@ export function projectRoutes(
     .put("/order", jsonBody(ReorderProjectsRequest), (c) =>
       c.json({ projects: s.projects.reorder(c.req.valid("json").projectIds) }),
     )
-    .get("/:id", (c) => {
+    .get("/:id", async (c) => {
+      await refreshProjectDisplay?.();
       const id = c.req.param("id");
       return c.json(view().get(id) ?? s.projects.get(id));
     })

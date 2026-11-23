@@ -19,7 +19,7 @@ import { slugify } from "./project-service";
 export function afProjectDefaults(
   af: ProjectionProjectRecord,
   storedProjects: Project[],
-  github?: GitHubRepo,
+  github?: GitHubRepo | null,
 ): Project {
   const name = basename(af.path) || af.id;
   const baseSlug = slugify(name);
