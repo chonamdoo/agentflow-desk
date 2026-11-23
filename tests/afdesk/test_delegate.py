@@ -668,7 +668,17 @@ def test_reexec_once(tmp_path: Path, delegate_service: DelegateService):
         "time.sleep(30)\n"
     )
     cmd = _scope_exec(seam_bin, run.run_id, sys.executable, "-c", probe, *literal)
-    with _login_scope(cmd, {**env, "AF_TEST_FAULT_LOG": str(fault_log), "AF_LITERAL": "expanded"}, repo.path, transient=False) as (proc, _unit):
+    fake_dir = tmp_path / "caller-path"
+    fake_dir.mkdir()
+    marker = tmp_path / "path-called"
+    fake = fake_dir / "systemd-run"
+    fake.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexit 92\n")
+    fake.chmod(0o755)
+    login_env = {
+        **env, "PATH": f"{fake_dir}:{env['PATH']}",
+        "AF_TEST_FAULT_LOG": str(fault_log), "AF_LITERAL": "expanded",
+    }
+    with _login_scope(cmd, login_env, repo.path, transient=False) as (proc, _unit):
         try:
             worker = scenario.wait_report(report)
             _assert_worker_joined(proc, worker, root / f"run-{run.run_id}" / "worker-1")
@@ -681,6 +691,7 @@ def test_reexec_once(tmp_path: Path, delegate_service: DelegateService):
             transient = Path(_pid_group(int(locked[1]))).name
             description = _assert_ok(_systemctl("show", transient, "-p", "Description", "--value"))
             assert description.stdout.strip() == "agent-flow scope"
+            assert not marker.exists()
         finally:
             _assert_ok(_run_cmd([str(af_bin), "abort", "--run", run.run_id], env=env, cwd=repo.path))
             proc.wait(timeout=10)
@@ -897,6 +908,56 @@ def test_continue_requires_keeper_only_when_it_has_control_work(
         for args in ([], ["--origin", "card:k16-no-keeper", "--request-id", str(uuid.uuid4())]):
             refused = cell.run_af(start + args, timeout=15)
             assert refused.returncode == 78 and "no_scope" in refused.stderr, refused
+
+
+def test_continue_reexec_reports_own_appends(tmp_path: Path, delegate_service: DelegateService, monkeypatch):
+    _, _, env = _delegate_env(tmp_path)
+    root = _init_delegate(delegate_service, harness.default_af_bin(), env, tmp_path, tmp_path)
+    (owned_bin,) = delegate_service.executables
+    seams_dir = tmp_path / "seams"
+    seams_dir.mkdir()
+    seam = delegate_service.executable(harness.seam_af_bin(), seams_dir)
+    for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if key in env:
+            monkeypatch.setenv(key, env[key])
+    monkeypatch.setenv("AF_BIN", str(owned_bin))
+    monkeypatch.setenv("AF_SEAM_BIN", str(seam))
+    monkeypatch.setenv("AF_MATRIX_DELEGATED_ROOT", str(root))
+
+    files = {".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  override_max: {provider_retry.max: 8}\n"}
+    with scenario.open_cell(tmp_path / "verify", done_capable=True, extra_files=files) as cell:
+        run = cell.start_run(origin="card:k16-continued")
+        assert run.run_id and run.ws_path
+        scenario.prepare_work_handoff(cell, run.run_id, run.ws_path)
+        initial = len(harness.ledger_records(cell.repo.common, run.run_id))
+        fault_log = tmp_path / "continue.faults"
+        faults = {"AF_TEST_FAULT": "verify.unlocked:hang", "AF_TEST_FAULT_LOG": str(fault_log)}
+        cmd = [str(seam), "continue", "--run", run.run_id]
+        with _login_scope(cmd, cell.env(faults), run.ws_path, transient=False) as (proc, _):
+            hit = harness.wait_fault(fault_log, "verify.unlocked", timeout=30)
+            assert hit.pid == proc.pid
+            def stopped():
+                state = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+                return state in {"T", "t"}, f"process state: {state}"
+
+            harness.wait_until(stopped, timeout_s=5)
+            try:
+                mid = harness.ledger_records(cell.repo.common, run.run_id)[initial:]
+                assert any(row["type"] == "evidence.tree" for row in mid)
+                override = _assert_ok(cell.run_af(
+                    ["policy", "override", "provider_retry.max", "8", "--worktree", f"int-{run.run_id}"],
+                    cwd=run.ws_path,
+                    env={"AF_HUMAN_SURFACE": "1"},
+                ))
+                [foreign] = harness.parse_report(override)["appended"]
+            finally:
+                proc.send_signal(signal.SIGCONT)
+            stdout, stderr = proc.communicate(timeout=90)
+            report = harness.parse_report(subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr))
+        assert fault_log.read_text().count("reexec ") == 1
+        final = harness.ledger_records(cell.repo.common, run.run_id)[initial:]
+        assert foreign in {row["seq"] for row in final}
+        assert report["appended"] == [row["seq"] for row in final if row["seq"] != foreign], (report, stderr)
 
 
 def test_matrix_run_column_as_user(tmp_path: Path, delegate_service: DelegateService):

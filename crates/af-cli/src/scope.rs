@@ -2631,57 +2631,207 @@ pub(crate) fn needs_systemd_reexec(delegated: bool) -> bool {
     }
 }
 
-pub(crate) fn reexec_via_systemd() -> (String, u8) {
+pub(crate) fn reexec_via_systemd(
+    common: &Path,
+    progress: Option<&crate::lifecycle::ContinueHandoff<'_>>,
+) -> (String, u8) {
+    if let Some(progress) = progress {
+        progress.report_on_error.set(true);
+    }
     seams::log_fault_point("reexec");
-    systemd_exec().unwrap_err()
+    systemd_exec(common, progress).unwrap_err()
 }
 
-fn systemd_exec() -> Result<std::convert::Infallible, (String, u8)> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
+#[cfg(target_os = "linux")]
+const CONTINUE_PROGRESS_FD: &str = "AF_CONTINUE_PROGRESS_FD";
 
-        let exe = std::env::current_exe().map_err(|e| {
+#[cfg(target_os = "linux")]
+const PROGRESS_SEALS: rustix::fs::SealFlags = rustix::fs::SealFlags::WRITE
+    .union(rustix::fs::SealFlags::GROW)
+    .union(rustix::fs::SealFlags::SHRINK)
+    .union(rustix::fs::SealFlags::SEAL);
+
+#[cfg(target_os = "linux")]
+fn continue_progress_file(progress: &impl Serialize) -> io::Result<File> {
+    use rustix::fs::{MemfdFlags, fcntl_add_seals, memfd_create};
+    use std::io::Seek;
+
+    let fd = memfd_create(
+        c"af-continue-progress",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    let mut file = File::from(fd);
+    serde_json::to_writer(&mut file, &(std::process::id(), progress))?;
+    file.rewind()?;
+    fcntl_add_seals(&file, PROGRESS_SEALS)?;
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn decode_continue_progress(file: File) -> io::Result<crate::lifecycle::ContinueProgress> {
+    if !rustix::fs::fcntl_get_seals(&file)?.contains(PROGRESS_SEALS) {
+        return Err(io::Error::other("unsealed continue progress"));
+    }
+    let (pid, progress): (u32, crate::lifecycle::ContinueProgress) =
+        serde_json::from_reader(io::BufReader::new(file))?;
+    if pid != std::process::id() {
+        return Err(io::Error::other(
+            "continue progress belongs to a different process",
+        ));
+    }
+    Ok(progress)
+}
+
+pub(crate) fn read_continue_progress() -> Result<crate::lifecycle::ContinueProgress, (String, u8)> {
+    #[cfg(target_os = "linux")]
+    if let Some(value) = std::env::var_os(CONTINUE_PROGRESS_FD)
+        && std::env::var_os("AF_SCOPE_REEXEC").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && af_sandbox::cgroup::is_under_systemd_user_manager()
+    {
+        let invalid = || {
             (
-                format!("systemd-run re-exec: cannot resolve current exe: {e}"),
+                "invalid continue progress after delegated re-exec".into(),
+                1,
+            )
+        };
+        let raw = value
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|raw| *raw > 2)
+            .ok_or_else(invalid)?;
+        let link = fs::read_link(format!("/proc/self/fd/{raw}")).map_err(|_| invalid())?;
+        if link != Path::new("/memfd:af-continue-progress (deleted)") {
+            return Err(invalid());
+        }
+        let file = af_sandbox::supervise::dup_inherited_fd_to_file(raw).map_err(|_| invalid())?;
+        return decode_continue_progress(file).map_err(|_| invalid());
+    }
+    Ok(crate::lifecycle::ContinueProgress::default())
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_run(common: &Path) -> io::Result<(PathBuf, File, Option<String>)> {
+    use af_install::toolchain::open_systemd_run;
+
+    let kit_path = common.join("agent-flow/kit/kit.json");
+    let bytes = af_install::fsutil::read_regular(&kit_path)?
+        .ok_or_else(|| io::Error::other("kit.json is missing; run af install"))?;
+    let kit = af_install::kitjson::KitRecord::parse(&bytes).map_err(io::Error::other)?;
+    if let Some(pin) = kit
+        .value
+        .get("toolchain")
+        .and_then(|tools| tools.get("systemd-run"))
+    {
+        let path = kit
+            .toolchain_path("systemd-run")
+            .ok_or_else(|| io::Error::other("systemd-run is not pinned; run af install"))?;
+        let digest = pin
+            .get("sha256")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+            .ok_or_else(|| io::Error::other("invalid systemd-run pin; run af install"))?;
+        let file = open_systemd_run(&path)?;
+        return Ok((path, file, Some(digest.to_owned())));
+    }
+    let path = PathBuf::from("/usr/bin/systemd-run");
+    let file = open_systemd_run(&path)?;
+    Ok((path, file, None))
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_exec(
+    common: &Path,
+    progress: Option<&crate::lifecycle::ContinueHandoff<'_>>,
+) -> Result<std::convert::Infallible, (String, u8)> {
+    use std::io::Seek;
+    use std::os::unix::process::CommandExt;
+
+    let runner_error = |err| (format!("systemd-run re-exec: {err}"), 1);
+    let exe = std::env::current_exe().map_err(|e| {
+        (
+            format!("systemd-run re-exec: cannot resolve current exe: {e}"),
+            1,
+        )
+    })?;
+    let (path, mut file, installed_digest) = systemd_run(common).map_err(runner_error)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(runner_error)?;
+    let digest = af_install::fsutil::sha256_hex(&bytes);
+    if installed_digest.is_some_and(|installed| installed != digest) {
+        eprintln!(
+            "systemd-run at {} changed since install (digest observation)",
+            path.display()
+        );
+    }
+    let fd = OwnedFd::from(file);
+    let probe = af_sandbox::supervise::command_from_verified_fd(&fd, &path, false)
+        .env_clear()
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            (
+                format!("systemd-run re-exec: cannot determine version: {e}"),
                 1,
             )
         })?;
-        let version = Command::new("systemd-run")
-            .arg("--version")
-            .output()
-            .map_err(|e| {
-                (
-                    format!("systemd-run re-exec: cannot determine version: {e}"),
-                    1,
-                )
-            })?;
-        let major = std::str::from_utf8(&version.stdout)
-            .ok()
-            .and_then(|text| text.split_whitespace().nth(1))
-            .and_then(|number| number.parse::<u32>().ok())
-            .filter(|_| version.status.success())
-            .ok_or_else(|| ("systemd-run re-exec: unrecognized version".to_owned(), 1))?;
-        let mut cmd = Command::new("systemd-run");
-        cmd.args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--description=agent-flow scope",
-        ]);
-        if major >= 254 {
-            cmd.arg("--expand-environment=no");
-        }
-        cmd.arg("--");
-        cmd.arg(&exe);
-        cmd.args(std::env::args_os().skip(1));
-        cmd.env("AF_SCOPE_REEXEC", "1");
-        crate::control::apply_xdg_runtime_fallback(&mut cmd);
-        let err = cmd.exec();
-        Err((format!("systemd-run re-exec failed: {err}"), 1))
+    let major = std::str::from_utf8(&probe.stdout)
+        .ok()
+        .and_then(|text| text.split_whitespace().nth(1))
+        .and_then(|number| number.parse::<u32>().ok())
+        .filter(|_| probe.status.success())
+        .ok_or_else(|| ("systemd-run re-exec: unrecognized version".to_owned(), 1))?;
+    let handoff = progress
+        .map(continue_progress_file)
+        .transpose()
+        .map_err(runner_error)?;
+    let mut file = File::from(fd);
+    file.rewind().map_err(runner_error)?;
+    bytes.clear();
+    file.read_to_end(&mut bytes).map_err(runner_error)?;
+    if af_install::fsutil::sha256_hex(&bytes) != digest {
+        return Err(("systemd-run changed during re-exec".into(), 1));
     }
-    #[cfg(not(target_os = "linux"))]
+    let fd = OwnedFd::from(file);
+    let mut cmd = af_sandbox::supervise::command_from_verified_fd(&fd, &path, false);
+    cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--description=agent-flow scope",
+    ]);
+    if major >= 254 {
+        cmd.arg("--expand-environment=no");
+    }
+    cmd.arg("--");
+    cmd.arg(&exe);
+    cmd.args(std::env::args_os().skip(1));
+    cmd.env("AF_SCOPE_REEXEC", "1");
+    cmd.env_remove(CONTINUE_PROGRESS_FD);
+    for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"] {
+        cmd.env_remove(key);
+    }
+    crate::control::apply_xdg_runtime_fallback(&mut cmd);
+    if let Some(file) = &handoff {
+        cmd.env(CONTINUE_PROGRESS_FD, file.as_raw_fd().to_string());
+        rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())
+            .map_err(|err| runner_error(err.into()))?;
+    }
+    let err = cmd.exec();
+    Err((format!("systemd-run re-exec failed: {err}"), 1))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn systemd_exec(
+    _: &Path,
+    _: Option<&crate::lifecycle::ContinueHandoff<'_>>,
+) -> Result<std::convert::Infallible, (String, u8)> {
     Err((
         "systemd-run re-exec is only supported on Linux".to_owned(),
         1,
@@ -2703,7 +2853,9 @@ pub(crate) fn run_needs_systemd_reexec(common: &Path, run: &str) -> bool {
 pub(crate) fn reexec_for_run(common: &Path, run: &str) -> Result<(), (String, u8)> {
     if run_needs_systemd_reexec(common, run) {
         match resolve_run_scope(common, run) {
-            Ok(Some(resolved)) if resolved.json.delegated => return Err(reexec_via_systemd()),
+            Ok(Some(resolved)) if resolved.json.delegated => {
+                return Err(reexec_via_systemd(common, None));
+            }
             Ok(_) => {}
             Err(InitError::NoScope(why)) => return Err((format!("no_scope: {why}"), 78)),
             Err(InitError::Io(e)) => return Err((format!("scope: {e}"), 1)),
@@ -2748,7 +2900,7 @@ fn run_exec(opts: &ScopeExecOpts) -> Outcome {
     };
 
     if needs_systemd_reexec(resolved.json.delegated) {
-        return Err(reexec_via_systemd());
+        return Err(reexec_via_systemd(&repo.common, None));
     }
 
     let dir = RunDir::open(&repo.common, &opts.run).map_err(|e| {
@@ -2842,7 +2994,7 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
     };
 
     if needs_systemd_reexec(resolved.json.delegated) {
-        return Err(reexec_via_systemd());
+        return Err(reexec_via_systemd(&repo.common, None));
     }
 
     let (argv, verified_exec) = if opts.argv.is_empty() {
@@ -4944,6 +5096,7 @@ pub fn enter_control_scope_locked(
     run: &str,
     lock: RunLock,
     emit_verify_joined: bool,
+    progress: Option<&crate::lifecycle::ContinueHandoff<'_>>,
 ) -> Result<(WorkScopeContext, RunLock), (String, u8)> {
     enter_control_scope_locked_for_caller(
         dir,
@@ -5039,7 +5192,7 @@ fn enter_control_scope_locked_for_caller(
 
             if needs_systemd_reexec(resolved.json.delegated) {
                 drop(lock);
-                return Err(reexec_via_systemd());
+                return Err(reexec_via_systemd(common, progress));
             }
 
             // Fault point right after lock check, BEFORE joining `control-<pid>` (CONTRACTS.md §13).
@@ -5927,6 +6080,20 @@ mod tests {
     use super::*;
 
     const SAMPLE_RUN: &str = "0194b8c0-1234-7000-8000-000000000001";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn continue_progress_round_trips_only_the_provided_results() {
+        let payload = json!({
+            "target": ["/tmp/project/.git", SAMPLE_RUN],
+            "appended": [7, 10],
+            "collected": [{"task": "t1", "attempt": 1, "result": "closed"}],
+        });
+        let mut file = continue_progress_file(&payload).unwrap();
+        assert!(file.write_all(b"changed").is_err());
+        let report = decode_continue_progress(file).unwrap();
+        assert_eq!(serde_json::to_value(report).unwrap(), payload);
+    }
 
     #[test]
     fn worker_leaf_reuse_requires_the_target_run_owner() {

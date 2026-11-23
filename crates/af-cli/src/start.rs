@@ -4918,16 +4918,25 @@ fn start_scope(
         let Some(path) = request.scope_root.as_deref().map(Path::new) else {
             return Ok((None, false));
         };
-        let delegated = match crate::control::read_start_scope_pin(common, request)
-            .map_err(|e| no_start_scope(format!("start scope pin: {e}")))?
-        {
-            Some(delegated) => delegated,
-            None if legacy_start_root_may_be_delegated(path) => {
-                return Err(no_start_scope(
-                    "recorded keeper root has no start scope pin".into(),
-                ));
+        let pin = crate::control::read_start_scope_pin(common, request)
+            .map_err(|e| no_start_scope(format!("start scope pin: {e}")))?;
+        let keeper_root = legacy_start_root_may_be_delegated(path);
+        let delegated = match (pin, request.scope_delegated) {
+            (Some(pin), Some(legacy)) if pin != legacy => {
+                return Err(no_start_scope("conflicting start scope provenance".into()));
             }
-            None => false,
+            (Some(delegated), _) | (None, Some(delegated)) => delegated,
+            (None, None) if keeper_root => {
+                let template = read_scope_json(state)
+                    .map_err(|e| no_start_scope(format!("scope.json: {e}")))?;
+                if !template.is_some_and(|config| config.root == path) {
+                    return Err(no_start_scope(
+                        "recorded keeper root has no matching scope configuration".into(),
+                    ));
+                }
+                true
+            }
+            (None, None) => false,
         };
         ScopeJson {
             schema: SCOPE_SCHEMA,
@@ -5110,7 +5119,7 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, state: &Path) -> R<PreparedReq
         && crate::scope::needs_systemd_reexec(request_delegated)
     {
         drop(ctl_lock);
-        let (message, rc) = crate::scope::reexec_via_systemd();
+        let (message, rc) = crate::scope::reexec_via_systemd(&ctx.common, None);
         return Err(Refusal {
             rc,
             code: "io",
@@ -6057,6 +6066,44 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_keeper_request_checks_the_recorded_root() {
+        let common = std::env::temp_dir().join(nonce().unwrap());
+        let state = common.join("state");
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        fs::create_dir(&state).unwrap();
+        let root = common.join("afdesk-root.service/afdesk");
+        let mut request: crate::control::StartRequested = serde_json::from_value(json!({
+            "request_id": "0196f3a0-1111-7222-8333-444444444443",
+            "origin": "",
+            "run": "0196f3a0-1111-7222-8333-999999999991",
+            "scope_root": root,
+            "by": "human"
+        }))
+        .unwrap();
+        let config = |path| json!({"schema": 1, "grade": "A", "root": path, "delegated": true});
+        let template = state.join("scope.json");
+        fs::write(&template, config(common.join("unrelated")).to_string()).unwrap();
+        let err = start_scope(&common, &state, Some(&request)).unwrap_err();
+        assert_eq!(err.rc, 78);
+        assert!(err.message.contains("no matching scope configuration"));
+        fs::write(&template, config(root).to_string()).unwrap();
+        let err = start_scope(&common, &state, Some(&request)).unwrap_err();
+        assert_eq!(err.rc, 78);
+        assert!(err.message.contains("keeper is not ready"));
+        fs::write(&template, b"malformed").unwrap();
+        request.scope_delegated = Some(true);
+        let err = start_scope(&common, &state, Some(&request)).unwrap_err();
+        assert_eq!(err.rc, 78);
+        assert!(err.message.contains("keeper is not ready"));
+        request.scope_delegated = Some(false);
+        let err = start_scope(&common, &state, Some(&request)).unwrap_err();
+        assert_eq!(err.rc, 78);
+        assert!(err.message.starts_with("start scope root"));
+        fs::remove_dir_all(common).unwrap();
+    }
 
     #[test]
     fn hook_warning_classifies_the_measured_attach_sets() {

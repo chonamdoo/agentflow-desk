@@ -947,6 +947,13 @@ pub fn dup_fd_to_file(fd: i32) -> io::Result<std::fs::File> {
     Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(duped) })
 }
 
+/// 상속된 디스크립터를 복제하고 원본도 다음 exec에서 닫히게 한다.
+#[cfg(target_os = "linux")]
+pub fn dup_inherited_fd_to_file(fd: i32) -> io::Result<std::fs::File> {
+    mark_cloexec(fd)?;
+    dup_fd_to_file(fd)
+}
+
 /// Spawn `cmd` detached as a double-forked grandchild in its own session (`setsid`) with
 /// stdio redirected to `/dev/null`, immediately reaping the intermediate child so callers
 /// never accumulate zombie guard processes (CONTRACTS.md §6.6, #114 #3).

@@ -3240,6 +3240,7 @@ pub fn run(opts: &Options) -> Outcome {
                         run,
                         lock,
                         false,
+                        None,
                     )?,
                 };
             drop(lock);

@@ -100,6 +100,8 @@ pub struct StartRequested {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_root: Option<String>,
+    #[serde(skip)]
+    pub scope_delegated: Option<bool>,
     pub by: String,
 }
 
@@ -355,6 +357,18 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
             "start.requested" => {
                 let mut p: StartRequested = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if let Some(value) = obj.get("scope_delegated") {
+                    p.scope_delegated = Some(
+                        value
+                            .as_bool()
+                            .filter(|_| p.scope_root.is_some())
+                            .ok_or_else(|| {
+                                ControlError::Corrupt(format!(
+                                    "line {lineno}: invalid scope_delegated"
+                                ))
+                            })?,
+                    );
+                }
                 let Some(canon_req) = canonicalize_uuid(&p.request_id) else {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid request_id {:?}",
@@ -4332,6 +4346,47 @@ mod tests {
         }
         drop(lock);
         fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn reads_legacy_start_scope_mode_only_from_the_hashed_envelope() {
+        let request_id = "0196f3a0-1111-7222-8333-444444444443";
+        let (genesis, prev) = seal_control_line(
+            1,
+            GENESIS,
+            "control.created",
+            json!({"schema": 1, "scope": "repo"}),
+        );
+        let payload = json!({
+            "request_id": request_id,
+            "origin": "",
+            "run": "0196f3a0-1111-7222-8333-999999999991",
+            "scope_root": "/sys/fs/cgroup/afdesk",
+            "by": "human"
+        });
+        let (line, _) = seal_control_line(2, &prev, "start.requested", payload.clone());
+        let mut row: Value = serde_json::from_slice(&line).unwrap();
+        row["scope_delegated"] = json!(true);
+        let bytes = |row: &Value| [&genesis[..], &canonical(row), b"\n"].concat();
+        assert!(parse_control_bytes(&bytes(&row)).is_err());
+        let seal = |row: &mut Value| {
+            row.as_object_mut().unwrap().remove("hash");
+            row["hash"] = json!(sha256_hex(&canonical(row)));
+        };
+        seal(&mut row);
+        let legacy = bytes(&row);
+        let state = parse_control_bytes(&legacy).unwrap();
+        let request = state.request(request_id).unwrap();
+        assert_eq!(request.scope_delegated, Some(true));
+        assert_eq!(serde_json::to_value(request).unwrap(), payload);
+        assert_eq!(state.raw_bytes, legacy);
+        row["scope_delegated"] = json!("true");
+        seal(&mut row);
+        assert!(parse_control_bytes(&bytes(&row)).is_err());
+        row["scope_delegated"] = json!(true);
+        row["payload"].as_object_mut().unwrap().remove("scope_root");
+        seal(&mut row);
+        assert!(parse_control_bytes(&bytes(&row)).is_err());
     }
 
     #[test]

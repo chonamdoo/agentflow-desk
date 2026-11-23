@@ -21,8 +21,10 @@
 //!   Decision as `{run, verdict, decision, missing}` and an exit code (0 only
 //!   for a recorded `run.done`); kit-fixed like `continue`, nothing written.
 
+use std::cell::Cell;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use af_core::ledger::Record;
 use af_core::record::{BundleState, Payload, SubmitScope, UnmeasuredReason, WsState};
@@ -1369,24 +1371,57 @@ pub(crate) fn observe_for_managed(run: &str) -> Result<(), (String, u8)> {
     continue_cmd(&opts).map(|_| ())
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ContinueProgress {
+    target: Option<(PathBuf, String)>,
+    appended: Vec<u64>,
+    collected: Vec<Value>,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub(crate) struct ContinueHandoff<'a> {
+    target: &'a (PathBuf, String),
+    appended: &'a Mutex<Vec<u64>>,
+    collected: &'a [Value],
+    #[serde(skip)]
+    pub report_on_error: &'a Cell<bool>,
+}
+
+pub fn continue_entry(opts: &ContinueOpts) -> Outcome {
+    run_continue(opts, crate::scope::read_continue_progress()?)
+}
+
 pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
-    let mut collected = Vec::new();
-    match continue_run(opts, &mut collected) {
-        Ok(outcome) => Ok(with_collected(outcome, collected)),
+    run_continue(opts, ContinueProgress::default())
+}
+
+fn run_continue(opts: &ContinueOpts, mut progress: ContinueProgress) -> Outcome {
+    let appends = Arc::new(Mutex::new(progress.appended.clone()));
+    let report_on_error = Cell::new(progress.target.is_some());
+    match continue_run(opts, &mut progress, &appends, &report_on_error) {
+        Ok(outcome) => Ok(with_collected(outcome, progress.collected)),
         Err(error) => {
+            let appended = appends.lock().expect("append report lock");
             // A later error must not lose the closes this call already
             // recorded: they are durable, so they are reported on stdout
             // before the error (stderr, same exit code) as today.
-            if !collected.is_empty() {
+            if !progress.collected.is_empty() || (report_on_error.get() && !appended.is_empty()) {
                 // A failing stdout (closed pipe, /dev/full) must not panic
                 // (release aborts): the original error and its exit code win.
                 let mut out = io::stdout().lock();
-                let text = line(&json!({"collected": collected}));
+                let mut report = Map::new();
+                if !progress.collected.is_empty() {
+                    report.insert("collected".into(), json!(progress.collected));
+                }
+                if report_on_error.get() && !appended.is_empty() {
+                    report.insert("appended".into(), json!(*appended));
+                }
+                let text = line(&report);
                 if io::Write::write_all(&mut out, text.as_bytes())
                     .and_then(|()| io::Write::flush(&mut out))
                     .is_err()
                 {
-                    eprintln!("af: could not write the collected report to stdout");
+                    eprintln!("af: could not write the continue report to stdout");
                 }
             }
             Err(error)
@@ -1420,7 +1455,12 @@ fn continue_may_run_controller_jobs(opts: &ContinueOpts, read: &af_core::Read) -
         && !runsel::ended(&read.ledger.records)
 }
 
-fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
+fn continue_run(
+    opts: &ContinueOpts,
+    progress: &mut ContinueProgress,
+    appends: &Arc<Mutex<Vec<u64>>>,
+    report_on_error: &Cell<bool>,
+) -> Outcome {
     let w = here()?;
     // Out-of-scope sweep of ALL runs with pending cleanup BEFORE `--command` / target lock (#189 #16).
     if !principal::is_in_scope(Some(&w.common), None) || crate::seams::disabled("inleaf_no_sweep") {
@@ -1435,6 +1475,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         return command::run(&w, opts);
     }
     let views = runsel::all(&w.leader, &w.common);
+    let resumed = progress.target.is_some();
     if opts.take_over && opts.select.worktree.is_none() {
         return Err((
             "--take-over takes over one int ws: name it with --worktree int-<run> — nothing was written".to_owned(),
@@ -1442,13 +1483,23 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         ));
     }
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
+    let target = (w.common.clone(), run.clone());
+    if progress
+        .target
+        .as_ref()
+        .is_some_and(|previous| *previous != target)
+    {
+        return Err(("continue target changed during delegated re-exec".into(), 2));
+    }
     refuse_foreign(&w, &views, &run)?;
-    let dir = open_run(&w.common, &run)?;
+    let mut dir = open_run(&w.common, &run)?;
     let root = w.common.join("agent-flow").join("runs").join(&run);
     let mut read = read_records(&dir)?;
+    dir.report_appends(appends.clone());
     let ledger_approval = (opts.approve.is_some() || opts.reject.is_some())
         && crate::scope::run_uses_delegated_scope(&w.common, &run);
-    if !ledger_approval
+    if !resumed
+        && !ledger_approval
         && !opts.observe_only
         && !opts.take_over
         && read.error.is_none()
@@ -1456,17 +1507,25 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         && crate::managed::has_collectible(&read.ledger.records)
     {
         observe_for_managed(&run)?;
-        collected.extend(crate::managed::collect_for_continue(&run)?);
+        progress
+            .collected
+            .extend(crate::managed::collect_for_continue(&run)?);
         read = read_records(&dir)?;
     }
     if read.error.is_some() {
         // Damage and newer schemas are reported, never written to.
         let decision = af_core::decide_read(&read);
         return Ok((
-            line(&json!({"run": run, "decision": decision, "appended": []})),
+            line(&json!({"run": run, "decision": decision, "appended": progress.appended})),
             crate::exit_code(&decision),
         ));
     }
+    let handoff = ContinueHandoff {
+        target: &target,
+        appended: appends,
+        collected: &progress.collected,
+        report_on_error,
+    };
     if let Some(pinned) = pinned_kit(&read.ledger.records)
         && pinned != VERSION
     {
@@ -1552,7 +1611,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         commit_gate: None,
         run: run.clone(),
         records: Vec::new(),
-        appended: Vec::new(),
+        appended: progress.appended.clone(),
         post_rename_pending: false,
     };
     // CONTRACTS.md §6.5: if abort.intent is present under run.lock, never proceed.
@@ -1596,7 +1655,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         let decision = af_core::decide_read(&read_records(&dir)?);
         return Ok((
             line(
-                &json!({"run": run, "decision": decision, "appended": [], "claim_released": released}),
+                &json!({"run": run, "decision": decision, "appended": wr.appended, "claim_released": released}),
             ),
             crate::exit_code(&decision),
         ));
@@ -2019,11 +2078,12 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                     common: &w.common,
                     ctl,
                     record: &record,
+                    progress: handoff,
                     protect,
                 };
                 let ran = verify::task(&cx, &task, attempt, &sha, &stacks)?;
-                wr.acquire()?;
                 wr.appended.extend(&ran.appended);
+                wr.acquire()?;
                 observed.insert("task_verify".into(), json!("ran"));
                 ran_jobs.push((task, attempt, sha));
             } else if decision == Decision::Merge {
@@ -2164,6 +2224,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                     common: &w.common,
                     ctl,
                     record: &record,
+                    progress: handoff,
                     protect,
                 };
                 let probed = if probe_kind == "contract" {
@@ -2174,8 +2235,8 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                         .map(|p| (p.appended, p.outcome, p.recorded))
                 };
                 let (appended, outcome, recorded) = probed?;
-                wr.acquire()?;
                 wr.appended.extend(&appended);
+                wr.acquire()?;
                 observed.insert(probe_kind.into(), json!(outcome));
                 if recorded {
                     let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
@@ -2237,12 +2298,13 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                     common: &w.common,
                     ctl,
                     record: &record,
+                    progress: handoff,
                     protect,
                 };
                 let ran = verify::run(&cx, &sha, &stacks)?;
-                wr.acquire()?;
                 // Only this call's own appends (v2.10.13 job binding).
                 wr.appended.extend(&ran.appended);
+                wr.acquire()?;
                 if ran.cleanup_failed {
                     observed.insert("verify_cleanup".into(), json!("failed"));
                 }
@@ -2334,12 +2396,13 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                     common: &w.common,
                     ctl,
                     record: &record,
+                    progress: handoff,
                     protect,
                 };
                 let ran = crate::review::run(&cx, &invocation, &sha, min)?;
                 crate::review::budget_pause("after_review_return");
-                wr.acquire()?;
                 wr.appended.extend(&ran.appended);
+                wr.acquire()?;
                 // §21 2026-10-29: a reviewer's HOME has no login files; say
                 // which provider failed to authenticate and from which env.
                 for provider in &ran.unauthenticated {

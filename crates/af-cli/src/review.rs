@@ -1295,7 +1295,13 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         ));
     }
     let (context, lock) = crate::scope::enter_control_scope_locked(
-        cx.dir, cx.leader, cx.common, cx.run, lock, false,
+        cx.dir,
+        cx.leader,
+        cx.common,
+        cx.run,
+        lock,
+        false,
+        Some(&cx.progress),
     )?;
     let scope_ctx = scope_ctx_slot.insert(context);
     verify::ensure_run_root(&root)?;

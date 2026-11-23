@@ -3561,6 +3561,7 @@ pub struct Context<'a> {
     pub common: &'a Path,
     pub ctl: &'a Ctl,
     pub record: &'a KitRecord,
+    pub progress: crate::lifecycle::ContinueHandoff<'a>,
     /// Parents whose host configuration names must not resolve into the
     /// writable set (HOME, leader, int ws).
     pub protect: Vec<PathBuf>,
@@ -4360,7 +4361,13 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         }
         let lock = if scope_ctx.is_none() {
             let (context, lock) = crate::scope::enter_control_scope_locked(
-                cx.dir, cx.leader, cx.common, cx.run, lock, true,
+                cx.dir,
+                cx.leader,
+                cx.common,
+                cx.run,
+                lock,
+                true,
+                Some(&cx.progress),
             )?;
             scope_ctx = Some(context);
             lock

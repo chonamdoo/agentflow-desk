@@ -868,7 +868,7 @@ fn run(command: &Command) -> Outcome {
         Command::Managed(opts) => managed::run(opts),
         Command::Start(args) => start::run(args).map(|(t, c)| (with_receipt("start", t, c), c)),
         Command::Continue(opts) => {
-            lifecycle::continue_cmd(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
+            lifecycle::continue_entry(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
         }
         Command::Decl(command) => decl::run(command),
         Command::Scope(command) => scope::run(command),
