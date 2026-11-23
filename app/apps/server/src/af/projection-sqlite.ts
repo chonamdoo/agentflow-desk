@@ -13,7 +13,7 @@ import { isRecord } from "./projection-validate";
 export const SCHEMA_STATEMENTS = [
   "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT, kit_json TEXT);",
   "CREATE TABLE runs (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));",
-  "CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, PRIMARY KEY (project, key));",
+  "CREATE TABLE cards (project TEXT, key TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT, PRIMARY KEY (project, key));",
   "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
 ] as const;
 
@@ -41,6 +41,7 @@ const EXPECTED_TABLES: Record<string, ReadonlyArray<{ name: string; type: string
     { name: "request_id", type: "TEXT", pk: 0 },
     { name: "run", type: "TEXT", pk: 0 },
     { name: "card_state", type: "TEXT", pk: 0 },
+    { name: "exec_args_json", type: "TEXT", pk: 0 },
   ],
   meta: [
     { name: "k", type: "TEXT", pk: 1 },
@@ -234,18 +235,41 @@ export function readRunsFromDb(client: DatabaseSync, projectId?: string): Projec
   }));
 }
 
+export type RawCardRow = {
+  project: string;
+  key: string;
+  origin: string | null;
+  title: string | null;
+  provider: string | null;
+  host: string | null;
+  request_id: string | null;
+  run: string | null;
+  card_state: string;
+  exec_args_json: string | null;
+};
+
+export function mapCardRow(row: RawCardRow): ProjectionCardRecord {
+  const { exec_args_json, ...base } = row;
+  return exec_args_json !== null
+    ? { ...base, exec_args: JSON.parse(exec_args_json) as string[] }
+    : base;
+}
+
 export function readCardsFromDb(client: DatabaseSync, projectId?: string): ProjectionCardRecord[] {
-  return (projectId !== undefined
-    ? client
-        .prepare(
-          "SELECT project, key, origin, title, provider, host, request_id, run, card_state FROM cards WHERE project = ? ORDER BY project ASC, key ASC",
-        )
-        .all(projectId)
-    : client
-        .prepare(
-          "SELECT project, key, origin, title, provider, host, request_id, run, card_state FROM cards ORDER BY project ASC, key ASC",
-        )
-        .all()) as unknown as ProjectionCardRecord[];
+  const rows = (
+    projectId !== undefined
+      ? client
+          .prepare(
+            "SELECT project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json FROM cards WHERE project = ? ORDER BY project ASC, key ASC",
+          )
+          .all(projectId)
+      : client
+          .prepare(
+            "SELECT project, key, origin, title, provider, host, request_id, run, card_state, exec_args_json FROM cards ORDER BY project ASC, key ASC",
+          )
+          .all()
+  ) as RawCardRow[];
+  return rows.map(mapCardRow);
 }
 
 export function createFreshProjectionClient(dbPath: string): {

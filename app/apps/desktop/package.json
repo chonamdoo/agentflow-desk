@@ -4,8 +4,8 @@
   "private": true,
   "description": "AgentFlow Desk desktop app: an Electron shell that starts (or attaches to) the AgentFlow Desk server and loads the same UI.",
   "license": "MIT",
-  "author": "Leon van Zyl",
-  "homepage": "https://www.codeden.app",
+  "author": "chonamdoo (based on CodeDen by Leon van Zyl)",
+  "homepage": "https://github.com/chonamdoo/agentflow-desk",
   "type": "module",
   "main": "dist/main.js",
   "scripts": {

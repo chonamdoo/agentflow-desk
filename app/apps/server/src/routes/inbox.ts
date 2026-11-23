@@ -42,6 +42,7 @@ export function inboxRoutes(
   const projectionDb = options?.projectionDb ?? s.afRuntime?.projectionDb;
   const computeOptions = {
     attachLoop: s.afRuntime?.attachLoop,
+    conflictTracker: s.afRuntime?.conflictTracker,
     ...options?.computeOptions,
   };
 

@@ -308,6 +308,7 @@ export function afRoutes(deps: AfRouteDeps) {
       let expectedStartTarget: AfStartTarget | undefined;
       const ctx: AfBuildContext = {
         cwd,
+        homeDir: deps.homeDir,
         getHostId: async () =>
           typeof deps.hostId === "function" ? deps.hostId() : (deps.hostId ?? ""),
         resolveStartTarget: (candidate, card) => {

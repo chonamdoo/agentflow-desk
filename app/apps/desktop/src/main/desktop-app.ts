@@ -7,6 +7,7 @@ import {
 } from "@codeden/contracts";
 import { DEFAULT_AFDESK_FLAGS } from "@codeden/server/afdesk-flags";
 import { app, dialog, Menu, Notification, shell } from "electron";
+import { DESKTOP_HOMEPAGE } from "../shared/app-identity.mjs";
 import { CHANNELS } from "../shared/channels";
 import { ActivityMonitor, type ServerStatus } from "./activity";
 import type { LaunchArgs } from "./args";
@@ -34,13 +35,13 @@ import { loadUpdater, waitForRunnerExit } from "./updates/updater";
 import { MainWindow } from "./window";
 import { windowShot } from "./window-shot";
 
-const DOCS_URL = "https://github.com/leonvanzyl/codeden/blob/main/docs/desktop.md";
+const DOCS_URL = `${DESKTOP_HOMEPAGE}/blob/main/docs/desktop.md`;
 /** Longest a quit may take (browser hand-off 15 s + server stop up to 30 s) before it's forced. */
 const QUIT_LIMIT_MS = 45_000;
 
 /**
  * The desktop app (§17): one window on the server's UI, a tray with live counts, the app
- * badge, keep-awake, native notifications and folder picking, `codeden://` links and updates
+ * badge, keep-awake, native notifications and folder picking, `agentflow-desk://` links and updates
  * from GitHub Releases. It starts the server (or attaches to a running one for the same home)
  * and leaves the runner running when it quits, as `codeden` does.
  */
@@ -192,7 +193,7 @@ export class DesktopApp {
     this.window?.show();
   }
 
-  /** A second launch (or a `codeden://` link on Windows and Linux) focuses this instance. */
+  /** A second launch (or an `agentflow-desk://` link on Windows and Linux) focuses this instance. */
   secondInstance(args: LaunchArgs): void {
     if (args.deepLink) this.openLink(args.deepLink);
     else if (!args.hidden) this.show();

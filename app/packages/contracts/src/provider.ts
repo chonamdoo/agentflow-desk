@@ -233,6 +233,8 @@ export const AfScope = z.object({
   attempt: z.number().int().nonnegative(),
   statusFile: z.string(),
   afPath: z.string().optional(),
+  /** Fixed provider CLI arguments persisted in `start.requested.exec_args`. */
+  execArgs: z.array(z.string()).optional(),
 });
 export type AfScope = z.infer<typeof AfScope>;
 

@@ -18,6 +18,14 @@
 import { existsSync } from "node:fs";
 import { chmod, cp, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  DESKTOP_APP_ID,
+  DESKTOP_COPYRIGHT,
+  DESKTOP_DEEP_LINK_SCHEME,
+  DESKTOP_PRODUCT_NAME,
+  DESKTOP_REPO_NAME,
+  DESKTOP_REPO_OWNER,
+} from "./src/shared/app-identity.mjs";
 
 /** electron-builder's `Arch` enum values, by name. */
 const ARCH_NAMES = { 0: "ia32", 1: "x64", 2: "armv7l", 3: "arm64", 4: "universal" };
@@ -78,9 +86,9 @@ const notarize = Boolean(
 
 /** @type {import("electron-builder").Configuration} */
 export default {
-  appId: "dev.codeden.app",
-  productName: "AgentFlow Desk",
-  copyright: "Copyright © 2026 Leon van Zyl",
+  appId: DESKTOP_APP_ID,
+  productName: DESKTOP_PRODUCT_NAME,
+  copyright: DESKTOP_COPYRIGHT,
   directories: { app: ".stage/app", output: "release", buildResources: "build" },
   // The runner and server are started from files on disk with the app's binary as Node.js;
   // keeping them out of an asar archive keeps native modules and playwright-core simple.
@@ -88,9 +96,20 @@ export default {
   // Native modules are Node-API (node-pty, @napi-rs/keyring): no rebuild for Electron needed.
   npmRebuild: false,
   files: ["**/*", "!**/*.map", "!**/*.d.ts"],
+  extraResources: [
+    { from: "../../THIRD_PARTY_NOTICES.txt", to: "THIRD_PARTY_NOTICES.txt" },
+    { from: "../../LICENSE", to: "LICENSE" },
+  ],
   afterPack: prepareNativeModules,
-  protocols: [{ name: "AgentFlow Desk", schemes: ["codeden"] }],
-  publish: [{ provider: "github", owner: "leonvanzyl", repo: "codeden", releaseType: "release" }],
+  protocols: [{ name: DESKTOP_PRODUCT_NAME, schemes: [DESKTOP_DEEP_LINK_SCHEME] }],
+  publish: [
+    {
+      provider: "github",
+      owner: DESKTOP_REPO_OWNER,
+      repo: DESKTOP_REPO_NAME,
+      releaseType: "release",
+    },
+  ],
   electronFuses: {
     // The server and runner run on the app's binary as Node.js (ELECTRON_RUN_AS_NODE).
     runAsNode: true,
@@ -134,10 +153,10 @@ export default {
   linux: {
     target: ["AppImage", "deb"],
     category: "Development",
-    executableName: "codeden",
+    executableName: "agentflow-desk",
     synopsis: "A local-first harness for coding agents",
-    maintainer: "Leon van Zyl",
+    maintainer: DESKTOP_REPO_OWNER,
     artifactName: "AgentFlow-Desk-${version}-${arch}.${ext}",
   },
-  deb: { artifactName: "codeden_${version}_${arch}.${ext}" },
+  deb: { artifactName: "agentflow-desk_${version}_${arch}.${ext}" },
 };

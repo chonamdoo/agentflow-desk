@@ -1,17 +1,58 @@
-import { AfAttachLoop, type AfAttachLoopDeps } from "./attach-loop";
+import { type Exec, runTool } from "../services/exec";
+import { AfAttachLoop, type AfAttachLoopDeps, type AfAttachLoopOptions } from "./attach-loop";
+import { AfConflictTracker } from "./conflict";
+import { AfQueueLoop } from "./queue-loop";
 
-export function createAfRuntime(options: AfAttachLoopDeps) {
-  const attachLoop = new AfAttachLoop(options);
+export type CreateAfRuntimeOptions = AfAttachLoopDeps &
+  AfAttachLoopOptions & {
+    readonly exec?: Exec;
+    readonly localHostId?: string;
+    readonly queueIntervalMs?: number;
+    readonly conflictIntervalMs?: number;
+    readonly onConflictsUpdated?: () => void;
+    readonly userHome?: string;
+  };
+
+export function createAfRuntime(options: CreateAfRuntimeOptions) {
+  const {
+    exec,
+    queueIntervalMs,
+    conflictIntervalMs,
+    onConflictsUpdated,
+    localHostId,
+    userHome: _userHome,
+    ...attachArgs
+  } = options;
+  const attachLoop = new AfAttachLoop(attachArgs, attachArgs);
+  const queueLoop = new AfQueueLoop({
+    db: options.db,
+    invoker: options.invoker,
+    getHostId: options.getHostId ? async () => options.getHostId?.() ?? "" : undefined,
+    localHostId,
+    intervalMs: queueIntervalMs,
+    log: options.log,
+  });
+  const conflictTracker = new AfConflictTracker({
+    db: options.db,
+    exec: exec ?? runTool,
+    intervalMs: conflictIntervalMs,
+    onUpdated: onConflictsUpdated ?? options.onBackoffChanged,
+    log: options.log,
+  });
 
   return {
     projectionDb: options.db,
     attachLoop,
-    async start(projectionStarted: Promise<void> | undefined) {
+    queueLoop,
+    conflictTracker,
+    async start(projectionStarted?: Promise<void>) {
       await projectionStarted;
       attachLoop.start();
+      queueLoop.start();
+      conflictTracker.start();
     },
-    stop() {
-      return attachLoop.stop();
+    async stop() {
+      await Promise.allSettled([queueLoop.stop(), conflictTracker.stop(), attachLoop.stop()]);
     },
   };
 }

@@ -13,6 +13,8 @@ export const SafeNonFlagTextSchema = z
   .refine((v) => v.trim().length > 0 && !v.trimStart().startsWith("-") && !v.includes("\0"));
 
 export const ProviderSchema = z.enum(["claude", "codex"]);
+
+export const ProviderOrPresetSchema = SafeNonFlagTextSchema;
 export const HoldModeSchema = z.enum(["pause", "cancel", "clear"]);
 export const ActOpSchema = z.enum(["approve", "spec_approve", "spec_confirm", "decide"]);
 
@@ -61,7 +63,7 @@ export const StartSchema = z
     card: CardIdSchema.optional(),
     request_id: z.unknown().optional(),
     title: NonEmptyTextSchema,
-    provider: ProviderSchema,
+    provider: ProviderOrPresetSchema,
     task: SafeNonFlagTextSchema,
     composition: SafeNonFlagTextSchema.optional(),
     route: SafeNonFlagTextSchema.optional(),

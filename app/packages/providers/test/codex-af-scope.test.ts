@@ -258,4 +258,50 @@ process.stdin.on('end', () => process.exit(7));
     await vi.waitFor(() => expect(archived()).toEqual(["thread-1"]), WAIT);
     expect(initializes()).toBe(2);
   });
+
+  it("passes scope.execArgs before app-server when starting scoped codex worker", async () => {
+    const argvLog = join(dir, "codex-argv.log");
+    const wrapperCodex = {
+      kind: "node-script" as const,
+      path: process.execPath,
+      script: join(dir, "log-codex-argv.mjs"),
+    };
+    writeFileSync(
+      wrapperCodex.script,
+      `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+process.argv = [process.argv[0], ${JSON.stringify(fakeCodex.script)}, "app-server"];
+await import(${JSON.stringify(fakeCodex.script)});
+`,
+    );
+
+    const session = new CodexSession(
+      {
+        ...options(true),
+        afScope: {
+          run: "run-codex-args",
+          task: "t1",
+          attempt: 1,
+          statusFile,
+          afPath: fakeAf,
+          execArgs: ["--model", "o3", "-c", 'model_reasoning_effort="high"'],
+        },
+      },
+      { executable: wrapperCodex, archiveTimeoutMs: 100 },
+    );
+    await session.start();
+    open.push(session);
+
+    const logged = readFileSync(argvLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    expect(logged[0]).toEqual([
+      "--model",
+      "o3",
+      "-c",
+      'model_reasoning_effort="high"',
+      "app-server",
+    ]);
+  });
 });

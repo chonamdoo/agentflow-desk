@@ -9,6 +9,8 @@ export interface AfScope {
   attempt: number;
   statusFile: string;
   afPath?: string;
+  /** Fixed provider CLI arguments persisted in `start.requested.exec_args`. */
+  execArgs?: readonly string[];
 }
 
 export function lockedAfBinary(scope: AfScope, afPath?: string): string {
@@ -79,20 +81,24 @@ export function wrapperScript(
   ];
   const prefix = parts.map(shellQuote).join(" ");
   const escapedBinary = shellQuote(binary);
+  const execSuffix =
+    scope.execArgs && scope.execArgs.length > 0
+      ? ` ${scope.execArgs.map(shellQuote).join(" ")}`
+      : "";
 
   if (exe.startsWith("node ") || /\.[cm]?js$/i.test(exe)) {
     const script = exe.startsWith("node ") ? exe.slice(5).trim() : exe;
     if (launch) {
       const [file, args] = launch.command("node", [script], false, script);
-      return `#!/bin/sh\nexec ${escapedBinary} ${prefix} ${[file, ...args].map(shellQuote).join(" ")} "$@"\n`;
+      return `#!/bin/sh\nexec ${escapedBinary} ${prefix} ${[file, ...args].map(shellQuote).join(" ")}${execSuffix} "$@"\n`;
     }
-    return `#!/bin/sh\nexec ${escapedBinary} ${prefix} node ${shellQuote(script)} "$@"\n`;
+    return `#!/bin/sh\nexec ${escapedBinary} ${prefix} node ${shellQuote(script)}${execSuffix} "$@"\n`;
   }
   if (launch) {
     const [file, args] = launch.command(exe, []);
-    return `#!/bin/sh\nexec ${escapedBinary} ${prefix} ${[file, ...args].map(shellQuote).join(" ")} "$@"\n`;
+    return `#!/bin/sh\nexec ${escapedBinary} ${prefix} ${[file, ...args].map(shellQuote).join(" ")}${execSuffix} "$@"\n`;
   }
-  return `#!/bin/sh\nexec ${escapedBinary} ${prefix} ${shellQuote(exe)} "$@"\n`;
+  return `#!/bin/sh\nexec ${escapedBinary} ${prefix} ${shellQuote(exe)}${execSuffix} "$@"\n`;
 }
 
 type ScopeStatus = (

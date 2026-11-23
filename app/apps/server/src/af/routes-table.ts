@@ -8,6 +8,7 @@ import {
 } from "@codeden/contracts";
 import type { z } from "zod";
 import { conflict, ServiceError } from "../services/errors";
+import { resolveStartProvider } from "./presets";
 import {
   type ActInput,
   ActSchema,
@@ -109,6 +110,7 @@ export interface AfStartTarget {
 
 export interface AfBuildContext {
   cwd: string;
+  homeDir?: string;
   getHostId: () => Promise<string>;
   resolveStartTarget: (candidate: unknown, card: string | undefined) => AfStartTarget;
   readRunActions: (project: string, run: string) => Promise<readonly BoardAction[]>;
@@ -295,11 +297,13 @@ const ROUTE_DEFINITIONS = {
     cwdScope: "project",
     responseMode: "on_requested_line",
     buildCall: async (input, ctx) => {
+      const resolved = resolveStartProvider(input.provider, ctx.homeDir);
       const { requestId, origin } = ctx.resolveStartTarget(input.request_id, input.card);
       const hostId = await ctx.getHostId();
       if (!hostId || hostId.startsWith("-") || /[\s\0\p{Cc}]/u.test(hostId)) {
         throw new ServiceError(500, "missing_host_id", "Host ID is unavailable");
       }
+      const execArgFlags = resolved.execArgs.flatMap((arg) => ["--exec-arg", arg]);
       return {
         argv: [
           "start",
@@ -312,7 +316,8 @@ const ROUTE_DEFINITIONS = {
           "--title",
           input.title,
           "--provider",
-          input.provider,
+          resolved.provider,
+          ...execArgFlags,
           ...buildStartS2Args(input),
           input.task,
         ],

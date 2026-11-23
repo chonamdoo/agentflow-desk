@@ -9,6 +9,14 @@ function isNullableString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
 }
 
+function isOptionalStringArray(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (Array.isArray(value) && value.every((x) => typeof x === "string"))
+  );
+}
+
 export function isValidWorktreePath(value: unknown): value is string {
   return (
     typeof value === "string" && value.length > 0 && isAbsolute(value) && !value.includes("\0")
@@ -115,7 +123,8 @@ export function validateProjectEntry(entry: unknown, index: number): AfBoardProj
       runItem.run.length === 0 ||
       typeof runItem.desired !== "string" ||
       typeof runItem.card_state !== "string" ||
-      !isNullableString(runItem.origin)
+      !isNullableString(runItem.origin) ||
+      !isOptionalStringArray(runItem.exec_args)
     ) {
       throw new Error(`Invalid snapshot run row at index ${j} for ${entry.id}`);
     }
@@ -149,7 +158,8 @@ export function validateProjectEntry(entry: unknown, index: number): AfBoardProj
       !isNullableString(cardItem.provider) ||
       !isNullableString(cardItem.host) ||
       !isNullableString(cardItem.request_id) ||
-      !isNullableString(cardItem.run)
+      !isNullableString(cardItem.run) ||
+      !isOptionalStringArray(cardItem.exec_args)
     ) {
       throw new Error(`Invalid snapshot card row at index ${j} for ${entry.id}`);
     }
