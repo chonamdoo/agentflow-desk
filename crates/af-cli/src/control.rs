@@ -3,7 +3,7 @@
 //! (CONTRACTS.md §2.2, §3.4, §3.5, §4.6, §6.5, §6.6), single-instance detached
 //! request guard, and minimal K7 board query stub.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use af_core::ledger::{GENESIS, canonical, sha256_hex};
+use af_core::ledger::{GENESIS, canonical, find_line_end, sha256_hex};
 use af_core::record::Payload;
 use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, openat, renameat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -221,6 +221,8 @@ pub struct ControlState {
     pub requests_by_id: BTreeMap<String, StartRequested>,
     pub request_order: Vec<String>,
     latest_request_ids_by_origin: BTreeMap<String, String>,
+    request_ids_by_run: BTreeMap<String, Vec<String>>,
+    start_scope_roots: BTreeSet<String>,
     pub cancelled_by_id: BTreeMap<String, StartCancelled>,
     pub host_claims_by_origin: BTreeMap<String, String>,
     pub hold: Option<HoldSet>,
@@ -264,11 +266,8 @@ impl ControlState {
 
     /// Find the `start.requested` entry whose allocated `run` equals `run`.
     pub fn request_for_run(&self, run: &str) -> Option<&StartRequested> {
-        self.request_order
-            .iter()
-            .rev()
-            .filter_map(|id| self.requests_by_id.get(id))
-            .find(|r| r.run == run)
+        let id = self.request_ids_by_run.get(run)?.last()?;
+        self.requests_by_id.get(id)
     }
 }
 
@@ -323,6 +322,24 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
 }
 
 fn parse_scoped_control_bytes(bytes: &[u8], scope: &str) -> Result<ControlState, ControlError> {
+    let mut state = parse_scoped_control_records(bytes, scope, None)?;
+    state.raw_bytes = bytes.to_vec();
+    Ok(state)
+}
+
+fn parse_control_records(
+    bytes: &[u8],
+    deadline: Option<Instant>,
+) -> Result<ControlState, ControlError> {
+    parse_scoped_control_records(bytes, "repo", deadline)
+}
+
+fn parse_scoped_control_records(
+    bytes: &[u8],
+    scope: &str,
+    deadline: Option<Instant>,
+) -> Result<ControlState, ControlError> {
+    check_deadline(deadline).map_err(ControlError::Io)?;
     if bytes.is_empty() {
         return Err(ControlError::Corrupt("control ledger is empty".to_owned()));
     }
@@ -331,22 +348,25 @@ fn parse_scoped_control_bytes(bytes: &[u8], scope: &str) -> Result<ControlState,
             "control ledger is missing trailing newline".to_owned(),
         ));
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| ControlError::Corrupt(format!("non-UTF-8 control ledger: {e}")))?;
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    let mut state = ControlState {
-        raw_bytes: bytes.to_vec(),
-        ..ControlState::default()
-    };
+    let mut state = ControlState::default();
     let mut expected_prev = GENESIS.to_owned();
 
-    for (idx, raw_line) in body.split('\n').enumerate() {
-        let lineno = idx + 1;
+    let mut lineno = 0;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let end = find_line_end(rest, || check_deadline(deadline))
+            .map_err(ControlError::Io)?
+            .ok_or_else(|| {
+                ControlError::Corrupt("control ledger is missing trailing newline".to_owned())
+            })?;
+        let (raw_line, next) = rest.split_at(end);
+        rest = &next[1..];
+        lineno += 1;
         let expected_seq = lineno as u64;
         if raw_line.is_empty() {
             return Err(ControlError::Corrupt(format!("line {lineno}: empty line")));
         }
-        let value: Value = serde_json::from_str(raw_line)
+        let value: Value = serde_json::from_slice(raw_line)
             .map_err(|e| ControlError::Corrupt(format!("line {lineno}: invalid JSON: {e}")))?;
         let obj = value
             .as_object()
@@ -499,6 +519,14 @@ fn parse_scoped_control_bytes(bytes: &[u8], scope: &str) -> Result<ControlState,
                         p.request_id
                     )));
                 }
+                state
+                    .request_ids_by_run
+                    .entry(p.run.clone())
+                    .or_default()
+                    .push(p.request_id.clone());
+                if let Some(root) = &p.scope_root {
+                    state.start_scope_roots.insert(root.clone());
+                }
                 state.request_order.push(p.request_id.clone());
                 state
                     .latest_request_ids_by_origin
@@ -638,6 +666,7 @@ fn parse_scoped_control_bytes(bytes: &[u8], scope: &str) -> Result<ControlState,
     if state.records.is_empty() {
         return Err(ControlError::Corrupt("control ledger is empty".to_owned()));
     }
+    check_deadline(deadline).map_err(ControlError::Io)?;
     Ok(state)
 }
 
@@ -654,18 +683,44 @@ pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
 }
 
 pub(crate) fn read_control_records(common: &Path) -> Result<Option<ControlState>, ControlError> {
+    read_control(common, None)
+}
+
+pub(crate) fn read_until(
+    common: &Path,
+    deadline: Instant,
+) -> Result<Option<ControlState>, ControlError> {
+    let state = read_control(common, Some(deadline))?;
+    if state.is_some() && crate::seams::fault_quiet("ledger.corrupt_on_read").is_err() {
+        return Err(ControlError::Corrupt(
+            "injected ledger.corrupt_on_read".to_owned(),
+        ));
+    }
+    Ok(state)
+}
+
+fn read_control(
+    common: &Path,
+    deadline: Option<Instant>,
+) -> Result<Option<ControlState>, ControlError> {
+    check_deadline(deadline).map_err(ControlError::Io)?;
     let dir_fd = match open_runtime_dir_fd(common, false) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ControlError::Io(e)),
     };
-    let Some(bytes) = read_control_file(&dir_fd)? else {
+    let Some(bytes) = read_control_file_until(&dir_fd, deadline)? else {
         return Ok(None);
     };
-    parse_control_bytes(&bytes).map(Some)
+    let mut state = parse_control_records(&bytes, deadline)?;
+    state.raw_bytes = bytes;
+    Ok(Some(state))
 }
 
-fn read_control_file(dir_fd: &OwnedFd) -> Result<Option<Vec<u8>>, ControlError> {
+fn read_control_file_until(
+    dir_fd: &OwnedFd,
+    deadline: Option<Instant>,
+) -> Result<Option<Vec<u8>>, ControlError> {
     let fd = match openat(
         dir_fd,
         CONTROL_LEDGER,
@@ -687,10 +742,33 @@ fn read_control_file(dir_fd: &OwnedFd) -> Result<Option<Vec<u8>>, ControlError> 
             "control.jsonl is not a regular file".to_owned(),
         ));
     }
-    let mut file = File::from(fd);
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(ControlError::Io)?;
+    let bytes = read_ledger_bytes(File::from(fd), deadline).map_err(ControlError::Io)?;
     Ok(Some(bytes))
+}
+
+fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+    }
+    Ok(())
+}
+
+fn read_ledger_bytes(mut file: File, deadline: Option<Instant>) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if deadline.is_none() {
+        file.read_to_end(&mut bytes)?;
+        return Ok(bytes);
+    }
+    let mut chunk = [0; 8192];
+    loop {
+        check_deadline(deadline)?;
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Look up a `request_id` for a pre-genesis `run` in `control.jsonl` (so `af abort --run`
@@ -1039,6 +1117,9 @@ fn owner_path_for(lock_path: &Path) -> PathBuf {
 }
 
 pub fn current_boot_id() -> String {
+    if let Some(simulated) = crate::seams::test_boot_id() {
+        return simulated;
+    }
     #[cfg(target_os = "macos")]
     {
         af_sandbox::epoch::current()
@@ -2613,6 +2694,15 @@ impl TimedLock {
 /// Read `<common>/agent-flow/runs/<run>/ledger.jsonl` safely (`O_NOFOLLOW | O_NONBLOCK` + regular file).
 /// Returns `Ok(None)` if run dir or ledger is absent; `Err` on symlink, FIFO, non-regular, or I/O error.
 pub fn read_run_ledger_checked(common: &Path, run: &str) -> Result<Option<Vec<u8>>, String> {
+    read_run_ledger(common, run, None)
+}
+
+fn read_run_ledger(
+    common: &Path,
+    run: &str,
+    deadline: Option<Instant>,
+) -> Result<Option<Vec<u8>>, String> {
+    check_deadline(deadline).map_err(|e| e.to_string())?;
     let run_dir = common.join("agent-flow").join("runs").join(run);
     let dir_fd = match rustix::fs::open(
         &run_dir,
@@ -2641,11 +2731,9 @@ pub fn read_run_ledger_checked(common: &Path, run: &str) -> Result<Option<Vec<u8
     if crate::seams::fault_fail_quiet("ledger.corrupt_on_read") {
         return Ok(Some(b"{corrupt\n".to_vec()));
     }
-    let mut bytes = Vec::new();
-    File::from(fd)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("read ledger {run}: {e}"))?;
-    Ok(Some(bytes))
+    read_ledger_bytes(File::from(fd), deadline)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 /// Verified state of `<common>/agent-flow/runs/<run>/ledger.jsonl` (#114 #10).
@@ -2793,11 +2881,8 @@ pub fn open_root_for_scope_checked(
     let Some(hint) = scope_root_hint else {
         return Ok(None);
     };
-    match af_sandbox::cgroup::Root::open_existing_path(Path::new(hint)) {
-        Ok(Some(root)) => Ok(Some(root)),
-        Ok(None) => Err(format!("scope_root {hint:?} does not exist")),
-        Err(e) => Err(format!("scope_root {hint:?} validation failed: {e}")),
-    }
+    af_sandbox::cgroup::Root::open_existing_path(Path::new(hint))
+        .map_err(|e| format!("scope_root {hint:?} validation failed: {e}"))
 }
 
 /// Parse the unified cgroup v2 (`0::`) path from `/proc/<pid>/cgroup` text,
@@ -2829,7 +2914,6 @@ pub(crate) fn self_cgroup_v2_path_opt() -> io::Result<Option<String>> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn is_legacy_start_prefix(id: &str) -> bool {
     id.len() == 12
         && id.bytes().enumerate().all(|(i, b)| match i {
@@ -3101,8 +3185,9 @@ pub fn start_scope_has_foreign_members(
     let Some(sr) = scope_root else {
         return Ok(false);
     };
-    let root = open_root_for_scope_checked(state, Some(sr))?
-        .ok_or_else(|| format!("start scope root {sr:?} unavailable"))?;
+    let Some(root) = open_root_for_scope_checked(state, Some(sr))? else {
+        return Ok(false);
+    };
     let Some(leaf) = root
         .open_start_scope_with_prefix(req_id, use_legacy_start_scope_prefix())
         .map_err(|e| format!("open start scope: {e}"))?
@@ -3127,8 +3212,9 @@ fn prove_start_scope_empty(
     let Some(ref sr) = req.scope_root else {
         return Ok(());
     };
-    let root = open_root_for_scope_checked(state, Some(sr))?
-        .ok_or_else(|| format!("start scope root {sr:?} unavailable"))?;
+    let Some(root) = open_root_for_scope_checked(state, Some(sr))? else {
+        return Ok(());
+    };
     let legacy = use_legacy_start_scope_prefix();
     let leaf = root
         .open_start_scope_with_prefix(&req.request_id, legacy)
@@ -3268,13 +3354,19 @@ pub fn cleanup_tombstoned_request(
     }
 
     // Final best-effort rmdir of empty start scope (including pre-join empty dirs, #113 #11).
-    if let Some(ref sr) = req.scope_root
-        && let Ok(Some(root)) = open_root_for_scope_checked(state.as_deref(), Some(sr))
-        && let Ok(Some(leaf)) =
-            root.open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
-        && leaf.populated().ok() == Some(false)
-    {
-        let _ = leaf.remove();
+    if let Some(ref sr) = req.scope_root {
+        let scope =
+            open_root_for_scope_checked(state.as_deref(), Some(sr)).and_then(|root| match root {
+                Some(root) => root
+                    .open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
+                    .map_err(|e| e.to_string()),
+                None => Ok(None),
+            });
+        match scope {
+            Ok(None) => {}
+            Ok(Some(leaf)) if matches!(leaf.remove(), Ok(true)) => {}
+            _ => pending.push("start_scope".to_owned()),
+        }
     }
 
     pending
@@ -3574,9 +3666,18 @@ pub fn run_request_guard_cmd() -> Result<(String, u8), (String, u8)> {
             HolderKillPolicy::AfterWaitOrAge(Duration::from_secs(5)),
         ) {
             Ok(ctl_lock) => {
-                let st = read(&w.common).ok().flatten();
+                let st = read_until(&w.common, snap_dl);
                 drop(ctl_lock);
-                st
+                match st {
+                    Ok(state) => state,
+                    Err(_) => {
+                        std::thread::sleep(
+                            Duration::from_secs(2)
+                                .min(guard_deadline.saturating_duration_since(Instant::now())),
+                        );
+                        continue;
+                    }
+                }
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_secs(2));
@@ -3586,19 +3687,23 @@ pub fn run_request_guard_cmd() -> Result<(String, u8), (String, u8)> {
         let Some(ctl_state) = ctl_state else {
             break;
         };
-        let mut any_remaining = false;
-        for req_id in &ctl_state.request_order {
+        let discovery_dl = guard_deadline.min(Instant::now() + Duration::from_secs(2));
+        let mut discovery_pending = Vec::new();
+        let requests = discover_tombstoned_requests(
+            &w.common,
+            &ctl_state,
+            discovery_dl,
+            &mut discovery_pending,
+        );
+        let mut any_remaining = !discovery_pending.is_empty();
+        for req in requests.into_values() {
             if Instant::now() >= guard_deadline {
                 any_remaining = true;
                 break;
             }
-            if !ctl_state.cancelled_by_id.contains_key(req_id) {
-                continue;
-            }
-            let Some(req) = ctl_state.requests_by_id.get(req_id) else {
-                continue;
-            };
-            if ledger_exists(&w.common, &req.run) {
+            if !ctl_state.cancelled_by_id.contains_key(&req.request_id)
+                || ledger_exists(&w.common, &req.run)
+            {
                 continue;
             }
             let iter_dl = guard_deadline.min(Instant::now() + Duration::from_secs(10));
@@ -3613,6 +3718,10 @@ pub fn run_request_guard_cmd() -> Result<(String, u8), (String, u8)> {
                 any_remaining = true;
             }
         }
+        let committed_dl = guard_deadline.min(Instant::now() + Duration::from_secs(10));
+        let committed =
+            cleanup_committed_start_scopes(&w.common, &ctl_state, None, None, committed_dl);
+        any_remaining |= !committed.pending.is_empty();
         if !any_remaining {
             break;
         }
@@ -3640,7 +3749,16 @@ pub fn sweep_tombstoned_requests(
     exclude_request: Option<&str>,
 ) {
     let sweep_deadline = Instant::now() + max_budget.min(Duration::from_secs(2));
-    sweep_tombstoned_requests_until(leader, common, sweep_deadline, exclude_request);
+    let _ = sweep_repo_requests_until(leader, common, sweep_deadline, exclude_request);
+}
+
+pub(crate) fn sweep_repo_requests_until(
+    leader: &Path,
+    common: &Path,
+    sweep_deadline: Instant,
+    exclude_request: Option<&str>,
+) -> Option<ControlState> {
+    sweep_start_requests_until(leader, common, sweep_deadline, exclude_request)
 }
 
 pub(crate) fn sweep_tombstoned_requests_until(
@@ -3651,23 +3769,6 @@ pub(crate) fn sweep_tombstoned_requests_until(
 ) {
     let _ =
         sweep_request_cleanup_until(leader, common, sweep_deadline, exclude_request, None, false);
-}
-
-/// Clean ONLY tombstoned requests matching `target_run` (`af reconcile --run <rid>`, #189 #18).
-pub(crate) fn sweep_tombstoned_requests_for_run_until(
-    leader: &Path,
-    common: &Path,
-    sweep_deadline: Instant,
-    target_run: &str,
-) {
-    let _ = sweep_request_cleanup_until(
-        leader,
-        common,
-        sweep_deadline,
-        None,
-        Some(target_run),
-        false,
-    );
 }
 
 pub(crate) fn sweep_request_cleanup_until(
@@ -3697,7 +3798,6 @@ pub(crate) fn sweep_request_cleanup_until(
     if let Err(error) = fs::symlink_metadata(runtime_dir_path(common).join(CONTROL_LEDGER)) {
         return error.kind() == io::ErrorKind::NotFound;
     }
-    // Reserve tail budget inside `sweep_deadline` for single-call `ensure_request_guard` handover (#189 #14).
     let total_rem = sweep_deadline.saturating_duration_since(now);
     let handover_reserve = total_rem.min(Duration::from_millis(200));
     let work_deadline = sweep_deadline
@@ -3728,7 +3828,7 @@ pub(crate) fn sweep_request_cleanup_until(
         }
         Err(_) => return false,
     };
-    let snapshot = read(common);
+    let snapshot = read_until(common, snap_deadline);
     drop(ctl_lock);
     let ctl_state = match snapshot {
         Ok(Some(ctl_state)) => ctl_state,
@@ -3834,6 +3934,546 @@ pub(crate) fn sweep_request_cleanup_until(
     Instant::now() < sweep_deadline
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StartScopeRemoval {
+    Removed,
+    Noop,
+    Pending(String),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StartScopeCleanup {
+    pub(crate) removed: bool,
+    pub(crate) pending: Vec<(Option<String>, String)>,
+}
+
+fn open_start_cleanup_root(sr: &str) -> Result<Option<af_sandbox::cgroup::Root>, String> {
+    match self_in_scope_checked(None, None, Some(sr)) {
+        Ok(false) => {}
+        Ok(true) => return Err("caller_in_scope".to_owned()),
+        Err(e) => return Err(format!("caller_scope:{e}")),
+    }
+    af_sandbox::cgroup::Root::open_existing_path(Path::new(sr))
+        .map_err(|e| format!("open_root:{e}"))
+}
+
+fn find_empty_start_scope(
+    root: &af_sandbox::cgroup::Root,
+    req: &StartRequested,
+    legacy: bool,
+) -> Result<Option<af_sandbox::cgroup::Leaf>, String> {
+    let Some(leaf) = root
+        .open_start_scope_with_prefix(&req.request_id, legacy)
+        .map_err(|e| format!("open_leaf:{e}"))?
+    else {
+        return Ok(None);
+    };
+    match leaf.populated() {
+        Ok(false) => Ok(Some(leaf)),
+        Ok(true) => Ok(None),
+        Err(e) => Err(format!("populated:{e}")),
+    }
+}
+
+fn probe_empty_start_scope<'a>(
+    roots: &mut BTreeMap<&'a str, Result<Option<af_sandbox::cgroup::Root>, String>>,
+    req: &'a StartRequested,
+    legacy: bool,
+) -> Result<Option<af_sandbox::cgroup::Leaf>, String> {
+    let Some(sr) = req.scope_root.as_deref() else {
+        return Ok(None);
+    };
+    match roots
+        .entry(sr)
+        .or_insert_with(|| open_start_cleanup_root(sr))
+    {
+        Ok(Some(root)) => find_empty_start_scope(root, req, legacy),
+        Ok(None) => Ok(None),
+        Err(why) => Err(why.clone()),
+    }
+}
+
+fn requests_for_run<'a>(
+    ctl: &'a ControlState,
+    run: &str,
+) -> impl Iterator<Item = &'a StartRequested> {
+    ctl.request_ids_by_run
+        .get(run)
+        .into_iter()
+        .flatten()
+        .map(|id| &ctl.requests_by_id[id])
+}
+
+fn discover_start_scope_requests(
+    ctl: &ControlState,
+    dl: Instant,
+) -> (Vec<&StartRequested>, Vec<String>) {
+    let legacy = use_legacy_start_scope_prefix();
+    let mut requests = Vec::new();
+    let mut pending = Vec::new();
+    'roots: for path in &ctl.start_scope_roots {
+        if Instant::now() >= dl {
+            pending.push("timeout".to_owned());
+            break;
+        }
+        let root = match open_start_cleanup_root(path) {
+            Ok(Some(root)) => root,
+            Ok(None) => continue,
+            Err(why) => {
+                pending.push(why);
+                continue;
+            }
+        };
+        let now = Instant::now();
+        let list_dl = now + dl.saturating_duration_since(now) / 2;
+        let (names, complete) = match root.start_scopes_until(list_dl) {
+            Ok(scan) => scan,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                pending.push(format!("list_start_scopes:{e}"));
+                continue;
+            }
+        };
+        if !complete {
+            pending.push("timeout".to_owned());
+        }
+        for name in &names {
+            if Instant::now() >= dl {
+                pending.push("timeout".to_owned());
+                break 'roots;
+            }
+            let Some(id) = name.strip_prefix("start-") else {
+                continue;
+            };
+            if let Some(req) = ctl.requests_by_id.get(id)
+                && req.scope_root.as_ref() == Some(path)
+            {
+                requests.push(req);
+            } else if legacy && is_legacy_start_prefix(id) {
+                requests.extend(
+                    ctl.requests_by_id
+                        .range(id.to_owned()..)
+                        .take_while(|(req_id, _)| req_id.starts_with(id))
+                        .map(|(_, req)| req)
+                        .filter(|req| req.scope_root.as_ref() == Some(path)),
+                );
+            }
+        }
+    }
+    (requests, pending)
+}
+
+fn remove_empty_start_leaf(
+    populated: io::Result<bool>,
+    remove: impl FnOnce() -> io::Result<bool>,
+    dl: Instant,
+) -> StartScopeRemoval {
+    use StartScopeRemoval::{Noop, Pending, Removed};
+
+    match populated {
+        Ok(false) => {}
+        Ok(true) => return Noop,
+        Err(e) => return Pending(format!("populated:{e}")),
+    }
+    if Instant::now() >= dl {
+        return Pending("timeout".to_owned());
+    }
+    match remove() {
+        Ok(true) => Removed,
+        Ok(false) => Pending("rmdir:scope_busy".to_owned()),
+        Err(e) => Pending(format!("rmdir:{e}")),
+    }
+}
+
+pub(crate) fn read_run_until(
+    common: &Path,
+    run: &str,
+    dl: Instant,
+) -> Result<Option<af_core::ledger::Read>, String> {
+    let Some(bytes) = read_run_ledger(common, run, Some(dl))? else {
+        return Ok(None);
+    };
+    af_core::ledger::read_interruptible(&bytes, run, || check_deadline(Some(dl)))
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+fn cleanup_committed_start_scope(
+    common: &Path,
+    req: &StartRequested,
+    read_dl: Instant,
+    remove_scope: impl FnOnce() -> StartScopeRemoval,
+) -> StartScopeRemoval {
+    use StartScopeRemoval::{Noop, Pending};
+
+    let read = match read_run_until(common, &req.run, read_dl) {
+        Ok(Some(read)) => read,
+        Ok(None) => return Noop,
+        Err(_) if Instant::now() >= read_dl => return Pending("timeout".to_owned()),
+        Err(e) => return Pending(format!("run_ledger:{e}")),
+    };
+    if read.error.is_some()
+        || !read.ledger.records.first().is_some_and(|record| {
+            matches!(&record.payload, Payload::RunCreated(created)
+                if created.request_id.as_deref() == Some(req.request_id.as_str()))
+        })
+    {
+        return Noop;
+    }
+    remove_scope()
+}
+
+fn cleanup_committed_scopes_with<'a, T>(
+    common: &Path,
+    requests: impl IntoIterator<Item = &'a StartRequested>,
+    only_run: Option<&str>,
+    dl: Instant,
+    mut probe: impl FnMut(&'a StartRequested) -> Result<Option<T>, String>,
+    mut remove_scope: impl FnMut(&StartRequested, T, Instant) -> StartScopeRemoval,
+) -> StartScopeCleanup {
+    let mut cleanup = StartScopeCleanup::default();
+    let mut candidates = Vec::new();
+    let now = Instant::now();
+    let probe_dl = now + dl.saturating_duration_since(now) / 2;
+    for req in requests {
+        if Instant::now() >= probe_dl {
+            cleanup
+                .pending
+                .push((only_run.map(str::to_owned), "timeout".to_owned()));
+            break;
+        }
+        if req.scope_root.is_none() {
+            continue;
+        }
+        match probe(req) {
+            Ok(Some(scope)) => candidates.push((req, scope)),
+            Ok(None) => {}
+            Err(why) => cleanup.pending.push((Some(req.run.clone()), why)),
+        }
+    }
+    let count = candidates.len();
+    for (idx, (req, scope)) in candidates.into_iter().enumerate() {
+        let now = Instant::now();
+        if now >= dl {
+            cleanup
+                .pending
+                .push((only_run.map(str::to_owned), "timeout".to_owned()));
+            break;
+        }
+        let read_dl = now + dl.saturating_duration_since(now) / (count - idx) as u32;
+        match cleanup_committed_start_scope(common, req, read_dl, || remove_scope(req, scope, dl)) {
+            StartScopeRemoval::Removed => cleanup.removed = true,
+            StartScopeRemoval::Noop => {}
+            StartScopeRemoval::Pending(why) => cleanup.pending.push((Some(req.run.clone()), why)),
+        }
+    }
+    cleanup
+}
+
+#[cfg(test)]
+fn cleanup_empty_committed_start_scopes_with<T>(
+    common: &Path,
+    only_run: Option<&str>,
+    dl: Instant,
+    probe: impl for<'req> FnMut(&'req StartRequested) -> Result<Option<T>, String>,
+    remove_scope: impl FnMut(&StartRequested, T, Instant) -> StartScopeRemoval,
+) -> StartScopeCleanup {
+    let ctl_state = match read_until(common, dl) {
+        Ok(Some(ctl_state)) => ctl_state,
+        Ok(None) => return StartScopeCleanup::default(),
+        Err(e) => {
+            let why = if Instant::now() >= dl {
+                "timeout".to_owned()
+            } else {
+                format!("control_ledger:{e}")
+            };
+            return StartScopeCleanup {
+                removed: false,
+                pending: vec![(only_run.map(str::to_owned), why)],
+            };
+        }
+    };
+    let requests = ctl_state
+        .request_order
+        .iter()
+        .map(|id| &ctl_state.requests_by_id[id])
+        .filter(|req| only_run.is_none_or(|run| req.run == run));
+    cleanup_committed_scopes_with(common, requests, only_run, dl, probe, remove_scope)
+}
+
+pub(crate) fn cleanup_committed_start_scopes(
+    common: &Path,
+    ctl: &ControlState,
+    only_run: Option<&str>,
+    exclude_request: Option<&str>,
+    dl: Instant,
+) -> StartScopeCleanup {
+    let legacy = use_legacy_start_scope_prefix();
+    let mut roots = BTreeMap::new();
+    let (requests, discovery_pending) = if let Some(run) = only_run {
+        (requests_for_run(ctl, run).collect(), Vec::new())
+    } else {
+        let now = Instant::now();
+        let discovery_dl = now + dl.saturating_duration_since(now) / 2;
+        discover_start_scope_requests(ctl, discovery_dl)
+    };
+    let requests = requests.into_iter().filter(|req| {
+        Some(req.request_id.as_str()) != exclude_request
+            && !ctl.cancelled_by_id.contains_key(&req.request_id)
+    });
+    let mut cleanup = cleanup_committed_scopes_with(
+        common,
+        requests,
+        only_run,
+        dl,
+        |req| probe_empty_start_scope(&mut roots, req, legacy),
+        |_, leaf, dl| remove_empty_start_leaf(leaf.populated(), || leaf.remove(), dl),
+    );
+    cleanup
+        .pending
+        .extend(discovery_pending.into_iter().map(|why| (None, why)));
+    cleanup
+}
+
+pub(crate) fn cleanup_empty_committed_start_scopes(
+    common: &Path,
+    only_run: Option<&str>,
+    dl: Instant,
+) -> StartScopeCleanup {
+    match read_until(common, dl) {
+        Ok(Some(ctl)) => cleanup_committed_start_scopes(common, &ctl, only_run, None, dl),
+        Ok(None) => StartScopeCleanup::default(),
+        Err(e) => StartScopeCleanup {
+            removed: false,
+            pending: vec![(
+                only_run.map(str::to_owned),
+                if Instant::now() >= dl {
+                    "timeout".to_owned()
+                } else {
+                    format!("control_ledger:{e}")
+                },
+            )],
+        },
+    }
+}
+
+fn sweep_start_requests_until(
+    leader: &Path,
+    common: &Path,
+    sweep_deadline: Instant,
+    exclude_request: Option<&str>,
+) -> Option<ControlState> {
+    if crate::seams::disabled("sweep") || crate::seams::disabled("sweep_requests") {
+        return None;
+    }
+    let now = Instant::now();
+    if now >= sweep_deadline {
+        return None;
+    }
+    let state =
+        af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
+    if !crate::seams::disabled("inleaf_no_sweep")
+        && !matches!(
+            self_in_scope_checked(None, state.as_deref(), None),
+            Ok(false)
+        )
+    {
+        return None;
+    }
+    if fs::symlink_metadata(runtime_dir_path(common).join(CONTROL_LEDGER)).is_err() {
+        return None;
+    }
+    // Reserve tail budget inside `sweep_deadline` for single-call `ensure_request_guard` handover (#189 #14).
+    let total_rem = sweep_deadline.saturating_duration_since(now);
+    let handover_reserve = total_rem.min(Duration::from_millis(200));
+    let work_deadline = sweep_deadline
+        .checked_sub(handover_reserve)
+        .unwrap_or(sweep_deadline);
+
+    let ctl = match read_until(common, work_deadline) {
+        Ok(Some(ctl)) => ctl,
+        Ok(None) => return None,
+        Err(_) => {
+            let _ = ensure_request_guard(leader, common, sweep_deadline);
+            return None;
+        }
+    };
+    let now = Instant::now();
+    let tombstone_dl = now + work_deadline.saturating_duration_since(now) / 2;
+    let need_guard =
+        !cleanup_tombstoned_requests(leader, common, &ctl, None, exclude_request, tombstone_dl)
+            .pending
+            .is_empty();
+    let committed =
+        cleanup_committed_start_scopes(common, &ctl, None, exclude_request, work_deadline);
+    if need_guard || committed.pending.iter().any(|(run, _)| run.is_none()) {
+        let now = Instant::now();
+        let guard_dl = now + sweep_deadline.saturating_duration_since(now) / 2;
+        let _ = ensure_request_guard(leader, common, guard_dl);
+    }
+    if !crate::seams::disabled("sweep_handover") {
+        let runs: BTreeSet<_> = committed
+            .pending
+            .into_iter()
+            .filter_map(|(run, _)| run)
+            .collect();
+        let count = runs.len();
+        for (idx, run) in runs.into_iter().enumerate() {
+            let now = Instant::now();
+            if now >= sweep_deadline {
+                break;
+            }
+            let dl = now + sweep_deadline.saturating_duration_since(now) / (count - idx) as u32;
+            let _ = crate::reconcile::ensure_run_guard(leader, common, &run, dl, false);
+        }
+    }
+    Some(ctl)
+}
+
+fn discover_tombstoned_requests<'a>(
+    common: &Path,
+    ctl: &'a ControlState,
+    dl: Instant,
+    pending: &mut Vec<(Option<String>, String, String)>,
+) -> BTreeMap<&'a str, &'a StartRequested> {
+    if ctl.cancelled_by_id.is_empty() {
+        return BTreeMap::new();
+    }
+    let now = Instant::now();
+    let scope_dl = now + dl.saturating_duration_since(now) / 2;
+    let (scoped, errors) = discover_start_scope_requests(ctl, scope_dl);
+    pending.extend(
+        errors
+            .into_iter()
+            .map(|why| (None, "start_scope".to_owned(), why)),
+    );
+    let mut requests: BTreeMap<_, _> = scoped
+        .into_iter()
+        .map(|req| (req.request_id.as_str(), req))
+        .collect();
+    match fs::read_dir(crate::journal::dir(common)) {
+        Ok(entries) => {
+            for entry in entries {
+                if Instant::now() >= dl {
+                    pending.push((None, "start_journal".to_owned(), "timeout".to_owned()));
+                    break;
+                }
+                let name = match entry {
+                    Ok(entry) => entry.file_name(),
+                    Err(e) => {
+                        pending.push((
+                            None,
+                            "start_journal".to_owned(),
+                            format!("list_start_journals:{e}"),
+                        ));
+                        continue;
+                    }
+                };
+                let Some(run) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                    continue;
+                };
+                for req in requests_for_run(ctl, run) {
+                    requests.insert(req.request_id.as_str(), req);
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => pending.push((
+            None,
+            "start_journal".to_owned(),
+            format!("list_start_journals:{e}"),
+        )),
+    }
+    requests
+}
+
+#[derive(Default)]
+pub(crate) struct TombstoneCleanup {
+    pub(crate) removed: bool,
+    pub(crate) pending: Vec<(Option<String>, String, String)>,
+}
+
+/// Clean ONLY tombstoned requests matching `target_run` (`af reconcile --run <rid>`, #189 #18).
+pub fn cleanup_tombstoned_requests(
+    leader: &Path,
+    common: &Path,
+    ctl: &ControlState,
+    only_run: Option<&str>,
+    exclude_request: Option<&str>,
+    dl: Instant,
+) -> TombstoneCleanup {
+    let mut cleanup = TombstoneCleanup::default();
+    let mut targets = Vec::new();
+    let now = Instant::now();
+    let discovery_dl = now + dl.saturating_duration_since(now) / 2;
+    let requests: Vec<_> = if let Some(run) = only_run {
+        requests_for_run(ctl, run).collect()
+    } else {
+        discover_tombstoned_requests(common, ctl, discovery_dl, &mut cleanup.pending)
+            .into_values()
+            .collect()
+    };
+    let now = Instant::now();
+    let probe_dl = now + dl.saturating_duration_since(now) / 2;
+    for req in requests {
+        if Instant::now() >= probe_dl {
+            cleanup.pending.push((
+                only_run.map(str::to_owned),
+                "start_scope".to_owned(),
+                "timeout".to_owned(),
+            ));
+            break;
+        }
+        let id = &req.request_id;
+        if Some(id.as_str()) == exclude_request || !ctl.cancelled_by_id.contains_key(id) {
+            continue;
+        }
+        let pending = pending_for_request(common, req, true, true);
+        if !pending.is_empty() {
+            targets.push((req, pending));
+        }
+    }
+    if targets.is_empty() {
+        return cleanup;
+    }
+    let snap_deadline = dl.min(Instant::now() + Duration::from_millis(400));
+    let can_clean = TimedLock::acquire_until(
+        &control_lock_path(common),
+        "sweep",
+        snap_deadline,
+        HolderKillPolicy::Never,
+    )
+    .is_ok();
+    let count = targets.len();
+    for (idx, (req, observed_pending)) in targets.into_iter().enumerate() {
+        let now = Instant::now();
+        let item_deadline = now + dl.saturating_duration_since(now) / (count - idx) as u32;
+        let lock_policy = if only_run.is_none() {
+            HolderKillPolicy::Never
+        } else if req.scope_root.is_some() {
+            HolderKillPolicy::AfterWaitOrAge(Duration::from_secs(5))
+        } else {
+            HolderKillPolicy::IfStoppedOrAge(Duration::from_secs(5))
+        };
+        let pending = if can_clean && now < item_deadline {
+            cleanup_tombstoned_request(leader, common, req, item_deadline, lock_policy)
+        } else {
+            observed_pending
+        };
+        if pending.is_empty() {
+            cleanup.removed = true;
+        }
+        for what in pending {
+            cleanup.pending.push((
+                Some(req.run.clone()),
+                what,
+                format!("request:{}", req.request_id),
+            ));
+        }
+    }
+    cleanup
+}
+
 /// Pending cleanup entries for tombstoned requests (read-only, fail-closed on scope errors).
 /// When `check_cgroup` is `false` (in-scope caller, #114 #5), reports `"start_scope"` conservatively
 /// without opening cgroup files.
@@ -3869,7 +4509,7 @@ pub fn pending_for_request(
             }
         }
     }
-    if crate::journal::exists(common, &req.run) {
+    if !matches!(crate::journal::exists_checked(common, &req.run), Ok(false)) {
         pending.push("start_journal".to_owned());
     }
     pending
@@ -4789,27 +5429,10 @@ pub(crate) fn run_systemctl_bounded(args: &[&str], deadline: Instant) -> Option<
 /// Inspect whether `target_run` has any cancelled (tombstoned) start request in `control.jsonl`,
 /// returning `Ok(None)` if not tombstoned, `Ok(Some(pending_items))` if tombstoned (empty if
 /// already cleaned up), or `Err` on unreadable/corrupt `control.jsonl` (#189 #18).
-pub fn run_tombstone_status(common: &Path, target_run: &str) -> Result<Option<Vec<Value>>, String> {
-    let ctl_state = match read(common) {
-        Ok(Some(st)) => st,
-        Ok(None) => return Ok(None),
-        Err(e) => return Err(format!("{e}")),
-    };
-    let has_tombstone = ctl_state.cancelled_by_id.keys().any(|id| {
-        ctl_state
-            .requests_by_id
-            .get(id)
-            .is_some_and(|req| req.run == target_run)
-    });
-    if !has_tombstone {
-        return Ok(None);
-    }
-    let all_pending = pending_request_cleanups(common).map_err(|e| format!("{e}"))?;
-    let mine = all_pending
-        .into_iter()
-        .filter(|item| item.get("run").and_then(Value::as_str) == Some(target_run))
-        .collect();
-    Ok(Some(mine))
+pub(crate) fn run_tombstone_status(ctl: &ControlState, run: &str) -> bool {
+    ctl.request_ids_by_run
+        .get(run)
+        .is_some_and(|ids| ids.iter().any(|id| ctl.cancelled_by_id.contains_key(id)))
 }
 
 /// True if `systemd --user` is reachable in either `running` or `degraded` state
@@ -5800,5 +6423,319 @@ mod tests {
                 .as_deref(),
             Some(&["--token".to_owned(), legacy][..])
         );
+    }
+
+    #[test]
+    fn empty_start_scope_reports_populated_and_rmdir_outcomes() {
+        use StartScopeRemoval::{Noop, Pending, Removed};
+
+        let dl = Instant::now() + Duration::from_secs(10);
+        let no_removal = || panic!("this scope must not be removed");
+        assert_eq!(remove_empty_start_leaf(Ok(true), no_removal, dl), Noop);
+        assert_eq!(
+            remove_empty_start_leaf(Err(io::Error::other("read failed")), no_removal, dl),
+            Pending("populated:read failed".to_owned())
+        );
+        assert_eq!(
+            remove_empty_start_leaf(Ok(false), no_removal, Instant::now()),
+            Pending("timeout".to_owned())
+        );
+        assert_eq!(
+            remove_empty_start_leaf(Ok(false), || Ok(false), dl),
+            Pending("rmdir:scope_busy".to_owned())
+        );
+        assert_eq!(
+            remove_empty_start_leaf(Ok(false), || Err(io::Error::other("remove failed")), dl),
+            Pending("rmdir:remove failed".to_owned())
+        );
+        assert_eq!(remove_empty_start_leaf(Ok(false), || Ok(true), dl), Removed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tombstoned_request_only_treats_confirmed_root_absence_as_empty() {
+        let common = std::env::temp_dir().join(format!(
+            "afdesk-tombstone-root-ut-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&common).unwrap();
+        let mut req = StartRequested {
+            request_id: "0196f3a0-1111-7222-8333-000000000001".to_owned(),
+            origin: "card:test".to_owned(),
+            run: "0196f3a0-1111-7222-8333-100000000001".to_owned(),
+            title: None,
+            provider: None,
+            host: None,
+            start_args: None,
+            reuse_checkout: None,
+            scope_root: Some(common.join("missing-root").to_str().unwrap().to_owned()),
+            scope_delegated: None,
+            exec_args: None,
+            by: "human".to_owned(),
+        };
+        let dl = Instant::now() + Duration::from_secs(1);
+        assert!(pending_for_request(&common, &req, true, true).is_empty());
+        assert!(
+            cleanup_tombstoned_request(&common, &common, &req, dl, HolderKillPolicy::Never)
+                .is_empty()
+        );
+        req.scope_root = Some(common.to_str().unwrap().to_owned());
+        assert_eq!(
+            pending_for_request(&common, &req, true, true),
+            ["start_scope"]
+        );
+        assert_eq!(
+            cleanup_tombstoned_request(&common, &common, &req, dl, HolderKillPolicy::Never),
+            ["start_scope"]
+        );
+        fs::remove_dir(common).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_start_scope_checks_missing_and_invalid_cgroup_roots() {
+        let dir = std::env::temp_dir().join(format!(
+            "afdesk-start-root-ut-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let mut req = StartRequested {
+            request_id: "0196f3a0-1111-7222-8333-000000000001".to_owned(),
+            origin: "card:test".to_owned(),
+            run: "0196f3a0-1111-7222-8333-100000000001".to_owned(),
+            title: None,
+            provider: None,
+            host: None,
+            start_args: None,
+            reuse_checkout: None,
+            scope_root: Some(dir.join("absent").to_str().unwrap().to_owned()),
+            scope_delegated: None,
+            exec_args: None,
+            by: "human".to_owned(),
+        };
+        assert!(
+            probe_empty_start_scope(&mut BTreeMap::new(), &req, false)
+                .unwrap()
+                .is_none()
+        );
+        req.scope_root = Some(dir.to_str().unwrap().to_owned());
+        assert!(matches!(
+            probe_empty_start_scope(&mut BTreeMap::new(), &req, false),
+            Err(why) if why.starts_with("caller_scope:")
+        ));
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_empty_committed_start_scopes_filters_committed_runs_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "afdesk-start-scope-ut-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let common = dir.join(".git");
+        fs::create_dir_all(&common).unwrap();
+
+        use StartScopeRemoval::{Noop, Pending, Removed};
+
+        let dl = Instant::now() + Duration::from_secs(30);
+        let cleanup = cleanup_empty_committed_start_scopes_with(
+            &common,
+            None,
+            dl,
+            |_| panic!("no request may be selected without a control ledger"),
+            |_, (), _| panic!("no request may be selected without a control ledger"),
+        );
+        assert!(!cleanup.removed);
+        assert!(cleanup.pending.is_empty());
+
+        let req_pre = "0196f3a0-1111-7222-8333-000000000001";
+        let run_pre = "0196f3a0-1111-7222-8333-100000000001";
+        let req_cancelled = "0196f3a0-1111-7222-8333-000000000002";
+        let run_cancelled = "0196f3a0-1111-7222-8333-100000000002";
+        let req_a = "0196f3a0-1111-7222-8333-000000000003";
+        let run_a = "0196f3a0-1111-7222-8333-100000000003";
+        let req_b = "0196f3a0-1111-7222-8333-000000000004";
+        let run_b = "0196f3a0-1111-7222-8333-100000000004";
+
+        let lock = TimedLock::acquire(
+            &control_lock_path(&common),
+            "test",
+            Duration::from_secs(5),
+            HolderKillPolicy::Never,
+        )
+        .unwrap();
+        for (req_id, run_id, origin) in [
+            (req_pre, run_pre, "card:pre"),
+            (req_cancelled, run_cancelled, "card:cancelled"),
+            (req_a, run_a, "card:a"),
+            (req_b, run_b, "card:b"),
+        ] {
+            append_under_lock(
+                &common,
+                &lock,
+                "start.requested",
+                json!({
+                    "request_id": req_id,
+                    "origin": origin,
+                    "run": run_id,
+                    "scope_root": "/sys/fs/cgroup/afdesk-ut",
+                    "by": "human"
+                }),
+            )
+            .unwrap();
+        }
+        append_under_lock(
+            &common,
+            &lock,
+            "start.cancelled",
+            json!({
+                "request_id": req_cancelled,
+                "cause": "user",
+                "by": "human"
+            }),
+        )
+        .unwrap();
+        drop(lock);
+
+        let write_genesis = |run, request_id, suffix: &[u8]| {
+            let run_dir = common.join("agent-flow/runs").join(run);
+            fs::create_dir_all(&run_dir).unwrap();
+            let mut genesis = crate::start::record(
+                "run.created",
+                json!({
+                    "kit_version": "v", "render_format": "r", "pricing_digest": "p",
+                    "prompt_protocol_digest": "q", "providers": [],
+                    "host_compat": {"host": "generic", "registered": false, "roles": []},
+                    "enforcement": "none", "integration_base_oid": "a",
+                    "cost": {"coverage": "controller_spawned_only"},
+                    "request_id": request_id,
+                }),
+                crate::start::controller_actor(),
+                None,
+                None,
+            );
+            genesis.insert("run".into(), json!(run));
+            let mut bytes = af_core::ledger::seal_genesis(run, genesis).unwrap();
+            bytes.extend_from_slice(suffix);
+            fs::write(run_dir.join("ledger.jsonl"), bytes).unwrap();
+        };
+        write_genesis(run_a, req_a, b"");
+        write_genesis(run_b, req_b, b"");
+        let select = |only_run, removal: fn(&StartRequested) -> StartScopeRemoval| {
+            let mut seen = Vec::new();
+            let cleanup = cleanup_empty_committed_start_scopes_with(
+                &common,
+                only_run,
+                dl,
+                |_| Ok(Some(())),
+                |req, _, _| {
+                    seen.push(req.request_id.clone());
+                    removal(req)
+                },
+            );
+            (seen, cleanup)
+        };
+
+        let (seen, cleanup) = select(Some(run_a), |_| Removed);
+        assert_eq!(seen, vec![req_a]);
+        assert!(cleanup.removed);
+        assert!(cleanup.pending.is_empty());
+
+        write_genesis(run_a, req_b, b"");
+        let (seen, cleanup) = select(Some(run_a), |_| Removed);
+        assert!(seen.is_empty());
+        assert!(!cleanup.removed);
+        assert!(cleanup.pending.is_empty());
+        write_genesis(run_a, req_a, b"");
+
+        for skipped_run in [run_pre, run_cancelled] {
+            let (seen, cleanup) = select(Some(skipped_run), |_| Removed);
+            assert!(seen.is_empty());
+            assert!(!cleanup.removed);
+            assert!(cleanup.pending.is_empty());
+        }
+
+        let pre_dir = common.join("agent-flow/runs").join(run_pre);
+        fs::create_dir_all(&pre_dir).unwrap();
+        fs::write(pre_dir.join("ledger.jsonl"), b"{}\n").unwrap();
+        write_genesis(run_cancelled, req_cancelled, b"corrupt\n");
+        for corrupt_run in [run_pre, run_cancelled] {
+            assert_eq!(
+                crate::board::run_desired_ro(&common, corrupt_run),
+                "unknown"
+            );
+            let (seen, cleanup) = select(Some(corrupt_run), |_| Removed);
+            assert!(seen.is_empty());
+            assert!(!cleanup.removed);
+            assert!(cleanup.pending.is_empty());
+        }
+
+        let (seen, cleanup) = select(None, |_| Noop);
+        assert_eq!(seen, vec![req_a, req_b]);
+        assert!(!cleanup.removed);
+        assert!(cleanup.pending.is_empty());
+
+        let (seen, cleanup) = select(None, |req| {
+            if req.request_id.ends_with("0004") {
+                Removed
+            } else {
+                Pending("rmdir:scope_busy".to_owned())
+            }
+        });
+        assert_eq!(seen, vec![req_a, req_b]);
+        assert!(cleanup.removed);
+        assert_eq!(
+            cleanup.pending,
+            vec![(Some(run_a.to_owned()), "rmdir:scope_busy".to_owned())]
+        );
+
+        let cleanup = cleanup_empty_committed_start_scopes_with(
+            &common,
+            Some(run_b),
+            Instant::now(),
+            |_| panic!("an expired pass must not touch a scope"),
+            |_, (), _| panic!("an expired pass must not touch a scope"),
+        );
+        assert!(!cleanup.removed);
+        assert_eq!(
+            cleanup.pending,
+            vec![(Some(run_b.to_owned()), "timeout".to_owned())]
+        );
+
+        let dl = Instant::now() + Duration::from_millis(250);
+        let mut seen = Vec::new();
+        let cleanup = cleanup_empty_committed_start_scopes_with(
+            &common,
+            None,
+            dl,
+            |_| Ok(Some(())),
+            |req, _, dl| {
+                seen.push(req.request_id.clone());
+                std::thread::sleep(dl.saturating_duration_since(Instant::now()));
+                Removed
+            },
+        );
+        assert_eq!(seen, vec![req_a]);
+        assert!(cleanup.removed);
+        assert_eq!(cleanup.pending, vec![(None, "timeout".to_owned())]);
+
+        fs::write(control_path(&common), b"corrupt\n").unwrap();
+        let cleanup = cleanup_empty_committed_start_scopes_with(
+            &common,
+            None,
+            dl + Duration::from_secs(30),
+            |_| panic!("a corrupt control ledger must not authorize cleanup"),
+            |_, (), _| panic!("a corrupt control ledger must not authorize cleanup"),
+        );
+        assert!(!cleanup.removed);
+        assert!(matches!(
+            cleanup.pending.as_slice(),
+            [(None, why)] if why.starts_with("control_ledger:")
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
