@@ -30,9 +30,15 @@ def af_seam_bin() -> Path:
     return path
 
 
-def _setup_single(af_bin: Path, tmp_path: Path, *, extra_files: dict[str, str] | None = None):
+def _setup_single(
+    af_bin: Path,
+    tmp_path: Path,
+    *,
+    extra_files: dict[str, str] | None = None,
+    spec_text: str = rh.SPEC,
+):
     paths = rh.write_fixture(tmp_path)
-    spec_path = sh.write(tmp_path / "spec.md", rh.SPEC)
+    spec_path = sh.write(tmp_path / "spec.md", spec_text)
     rp, body = vh.setup(
         af_bin,
         tmp_path,
@@ -93,7 +99,7 @@ def test_1_to_7_and_12_reservation_batch_order_probes_reverify_and_task(af_bin: 
     assert sh.of_type(rp_probe, b_probe["run"], "evidence.verify")
 
     sha_b = vh.work(rp_probe, b_probe, {"ok.txt": "1\n"}, message="fix for verify")
-    vh.cont(rp_probe, b_probe["run"])
+    vh.cont(rp_probe, b_probe)
     ints = [r["payload"]["sha"] for r in sh.of_type(rp_probe, b_probe["run"], "evidence.integrity")]
     assert sha_a not in ints and sha_b in ints, ints
 
@@ -157,7 +163,7 @@ def test_8_double_triple_quadruple_and_9_missing_integrity_status(af_bin: Path, 
 
 def test_8_fifth_reservation_dir_fsync_failure_seam_resumes_without_duplicate(af_seam_bin: Path, tmp_path: Path):
     """원장 해당 없음 — #149 U16 (8⁵): rename 뒤 디렉터리 fsync 실패 seam 시 오류로 끝나고 재진입이 원장 재독으로 integrity 중복 없이 진행한다."""
-    rp, body = _setup_single(af_seam_bin, tmp_path)
+    rp, body = _setup_single(af_seam_bin, tmp_path, spec_text="# SPEC\n\n- S1: the change works (verify: manual)\n")
     head = vh.work(rp, body, {"flag.txt": "x\n", "a.txt": "1\n"})
     err = vh.cont(rp, body, extra_env={"AF_TEST_VERIFY_RESERVATION_FAULT": "after_rename"})
     assert err.returncode != 0
@@ -167,7 +173,7 @@ def test_8_fifth_reservation_dir_fsync_failure_seam_resumes_without_duplicate(af
 
 def test_10_f9_pre_lock_barrier_writes_singleton_integrity_batch_when_members_empty(af_seam_bin: Path, tmp_path: Path):
     """원장 해당 없음 — #149 U16 (10) F9: verify job 선택 뒤 예약 lock 재독 전 다른 continue가 member를 확정하면 `members == 0`에서도 `[integrity]` 한 건 batch를 써서 `done`에 도달한다."""
-    rp, body = _setup_single(af_seam_bin, tmp_path)
+    rp, body = _setup_single(af_seam_bin, tmp_path, spec_text="# SPEC\n\n- S1: the change works (verify: manual)\n")
     run = body["run"]
     head = vh.work(rp, body, {"flag.txt": "x\n", "a.txt": "1\n"})
     barrier = tmp_path / "f9-barrier"
