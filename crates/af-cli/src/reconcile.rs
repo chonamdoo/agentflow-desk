@@ -2718,7 +2718,11 @@ fn run_has_any_receipts(common: &Path, rid: &str) -> bool {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".json")))
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".json") || n.ends_with(".runtime"))
+        })
 }
 
 /// Inspect leaf owner liveness fail-closed: returns `Err` on receipt read I/O error rather
@@ -2728,7 +2732,15 @@ fn leaf_owner_alive_checked(
     rid: &str,
     leaf: &af_sandbox::cgroup::Leaf,
 ) -> Result<bool, String> {
-    let leaf_name = leaf.name();
+    leaf_owner_alive(common, rid, leaf.name(), || leaf.members())
+}
+
+fn leaf_owner_alive(
+    common: &Path,
+    rid: &str,
+    leaf_name: &str,
+    members: impl FnOnce() -> io::Result<Vec<u32>>,
+) -> Result<bool, String> {
     // Preserve stopped (`T`/`t`) & non-ENOENT `/proc` errors per `receipt_supervisor_alive` (#189 #8)!
     match scope::read_receipt_checked(common, rid, leaf_name) {
         Ok(Some(receipt)) => Ok(scope::receipt_supervisor_alive(&receipt)),
@@ -2736,15 +2748,32 @@ fn leaf_owner_alive_checked(
             if let Some(pid_str) = leaf_name.strip_prefix("control-")
                 && let Ok(pid) = pid_str.parse::<u32>()
             {
-                let members = leaf
-                    .members()
-                    .map_err(|e| format!("leaf_members:{leaf_name}:{e}"))?;
+                let members = members().map_err(|e| format!("leaf_members:{leaf_name}:{e}"))?;
                 let alive = control::pid_alive_preserve_stopped(pid)?;
                 return Ok(alive && members.contains(&pid));
             }
             Ok(false)
         }
         Err(e) => Err(format!("receipt_read:{leaf_name}:{e}")),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LiveLeafAction {
+    Keep,
+    Recheck,
+    Reaped(Result<(), String>),
+}
+
+fn reconcile_live_leaf(
+    owner_alive: bool,
+    was_dead_initially: bool,
+    reap: impl FnOnce() -> Result<(), String>,
+) -> LiveLeafAction {
+    match (owner_alive, was_dead_initially) {
+        (true, _) => LiveLeafAction::Keep,
+        (false, true) => LiveLeafAction::Reaped(reap()),
+        (false, false) => LiveLeafAction::Recheck,
     }
 }
 
@@ -2787,34 +2816,33 @@ fn cleanup_orphaned_dead_receipts_locked(
         let Ok(name) = e.file_name().to_str() else {
             continue;
         };
-        let Some(lname) = name.strip_suffix(".json") else {
+        let lease = name.strip_suffix(".runtime");
+        let Some(lname) = name.strip_suffix(".json").or(lease) else {
             continue;
         };
         if active_leaves.iter().any(|a| a == lname) {
             continue;
         }
-        match scope::read_receipt_checked(common, rid, lname) {
-            Ok(Some(receipt)) if !scope::receipt_supervisor_alive(&receipt) => {
-                match scope::remove_receipt_checked(common, rid, lname) {
-                    Ok(()) => {
-                        removed_any = true;
-                        if board::is_aux_leaf(lname) {
-                            removed_aux = true;
-                        }
-                        push_done_once(done_out, "receipt");
-                    }
-                    Err(err) => {
-                        push_pending_item(pending_out, "receipt", format!("{err}"));
-                    }
-                }
-            }
-            Ok(_) => {}
+        let should_remove = match scope::read_receipt_checked(common, rid, lname) {
+            Ok(Some(receipt)) => !scope::receipt_supervisor_alive(&receipt),
+            Ok(None) => lease.is_some(),
             Err(err) => {
                 push_pending_item(
                     pending_out,
                     "receipt",
                     format!("receipt_read:{lname}:{err}"),
                 );
+                false
+            }
+        };
+        if should_remove {
+            match scope::remove_receipt_checked(common, rid, lname) {
+                Ok(()) => {
+                    removed_any = true;
+                    removed_aux |= board::is_aux_leaf(lname);
+                    push_done_once(done_out, "receipt");
+                }
+                Err(err) => push_pending_item(pending_out, "receipt", format!("{err}")),
             }
         }
     }
@@ -4446,16 +4474,38 @@ fn reconcile_live(
             let mut dead_aux_removed = false;
             let mut any_live_aux = false;
             let mut active_leaf_names: Vec<String> = Vec::new();
+            let cancelled_task_leaves: BTreeSet<_> = records
+                .iter()
+                .filter_map(|record| match &record.payload {
+                    Payload::AttemptCancelled(cancel) => {
+                        Some(format!("task-{}-{}", cancel.task, cancel.attempt))
+                    }
+                    _ => None,
+                })
+                .collect();
             match sc.leaves() {
                 Ok(leaves) => {
                     for leaf in leaves {
                         let lname = leaf.name().to_owned();
                         let is_aux = board::is_aux_leaf(&lname);
                         let was_dead_initially = initial_dead_leaves.contains(&lname);
-                        let should_kill = if relock_disabled {
+                        let reap = || {
+                            let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
+                            if !scope::kill_leaf(&leaf, common, rid, wait_dl).unwrap_or(false) {
+                                return Err("wait_empty_timeout".to_owned());
+                            }
+                            match leaf.remove() {
+                                Ok(true) => Ok(()),
+                                Ok(false) => Err("leaf_not_empty".to_owned()),
+                                Err(e) => Err(format!("rmdir_failed:{e}")),
+                            }
+                        };
+                        let action = if cancelled_task_leaves.contains(&lname) {
+                            reconcile_live_leaf(false, true, reap)
+                        } else if relock_disabled {
                             // Minimal `relock_recheck` disable (#185 m12): trust stale pre-lock
                             // snapshot without re-checking current owner liveness!
-                            was_dead_initially
+                            reconcile_live_leaf(!was_dead_initially, was_dead_initially, reap)
                         } else {
                             let owner_alive = match leaf_owner_alive_checked(common, rid, &leaf) {
                                 Ok(v) => v,
@@ -4468,80 +4518,34 @@ fn reconcile_live(
                                     continue;
                                 }
                             };
-                            if owner_alive {
-                                if is_aux {
-                                    any_live_aux = true;
-                                }
-                                false
-                            } else if was_dead_initially {
-                                true
-                            } else {
-                                // Newly orphaned leaf appeared after initial read: mark pending
-                                // so we do NOT falsely report converged (#184 B3)!
+                            reconcile_live_leaf(owner_alive, was_dead_initially, reap)
+                        };
+                        match action {
+                            LiveLeafAction::Keep => {
+                                any_live_aux |= is_aux && !relock_disabled;
+                            }
+                            LiveLeafAction::Recheck => {
                                 push_pending_item(
                                     pending_out,
                                     format!("leaf:{lname}"),
                                     "state_changed_recheck",
                                 );
-                                if is_aux {
-                                    any_live_aux = true;
-                                }
-                                false
+                                any_live_aux |= is_aux;
                             }
-                        };
-                        if !should_kill {
-                            active_leaf_names.push(lname);
-                            continue;
+                            LiveLeafAction::Reaped(Ok(())) => {
+                                push_done_once(done_out, format!("leaf:{lname}"));
+                                if let Err(e) = scope::remove_receipt_checked(common, rid, &lname) {
+                                    push_pending_item(pending_out, "receipt", format!("{e}"));
+                                }
+                                dead_aux_removed |= is_aux;
+                                continue;
+                            }
+                            LiveLeafAction::Reaped(Err(reason)) => {
+                                any_live_aux |= is_aux;
+                                push_pending_item(pending_out, format!("leaf:{lname}"), reason);
+                            }
                         }
-                        let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
-                        if scope::kill_leaf(&leaf, common, rid, wait_dl).unwrap_or(false) {
-                            match leaf.remove() {
-                                Ok(true) => {
-                                    push_done_once(done_out, format!("leaf:{lname}"));
-                                    if let Err(e) =
-                                        scope::remove_receipt_checked(common, rid, &lname)
-                                    {
-                                        push_pending_item(pending_out, "receipt", format!("{e}"));
-                                    }
-                                    if is_aux {
-                                        dead_aux_removed = true;
-                                    }
-                                }
-                                Ok(false) => {
-                                    if is_aux {
-                                        any_live_aux = true;
-                                    }
-                                    active_leaf_names.push(lname.clone());
-                                    push_pending_item(
-                                        pending_out,
-                                        format!("leaf:{lname}"),
-                                        "leaf_not_empty",
-                                    );
-                                }
-                                Err(e) => {
-                                    if is_aux {
-                                        any_live_aux = true;
-                                    }
-                                    active_leaf_names.push(lname.clone());
-                                    push_pending_item(
-                                        pending_out,
-                                        format!("leaf:{lname}"),
-                                        format!("rmdir_failed:{e}"),
-                                    );
-                                }
-                            }
-                        } else {
-                            // Failed aux leaf kill MUST block verify/cache deletion (#184 B4)!
-                            if is_aux {
-                                any_live_aux = true;
-                            }
-                            active_leaf_names.push(lname.clone());
-                            push_pending_item(
-                                pending_out,
-                                format!("leaf:{lname}"),
-                                "wait_empty_timeout",
-                            );
-                        }
+                        active_leaf_names.push(lname);
                     }
                 }
                 Err(e) => {
@@ -4580,7 +4584,10 @@ fn reconcile_live(
         RunScopeLookup::Error(why) => {
             push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
         }
-        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
+        RunScopeLookup::NoActiveScope { .. } => {
+            cleanup_orphaned_dead_receipts_locked(common, rid, &[], done_out, pending_out);
+        }
+        RunScopeLookup::Unscoped => {}
     }
 
     drop(lock);
@@ -5048,6 +5055,91 @@ pub fn run_cmd(args: &[String]) -> Outcome {
 mod k5_reconcile_unit_tests {
     use super::*;
     use crate::control::bump_rearm_counter;
+
+    #[test]
+    fn managed_task_admission_receipts_drive_live_reconciliation() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let common = std::env::temp_dir().join(crate::start::nonce().unwrap());
+        let run = "0192f3a4-5b6c-7001-8000-000000000042";
+        let run_dir = common.join("agent-flow").join("runs").join(run);
+        fs::create_dir_all(&run_dir).unwrap();
+        let leaf = "task-live-1";
+        let read = || {
+            scope::read_receipt_checked(&common, run, leaf)
+                .unwrap()
+                .unwrap()
+        };
+        let owner_alive =
+            |name: &str| leaf_owner_alive(&common, run, name, || panic!("{name}")).unwrap();
+        let leaf_dir = |name: &str| run_dir.join("leaves").join(name);
+        let reap = |name: &str| fs::remove_dir(leaf_dir(name)).map_err(|err| err.to_string());
+        fs::create_dir_all(leaf_dir(leaf)).unwrap();
+        let preparing = scope::LeafReceipt::prepare_task(&common, run, leaf, "live", 1).unwrap();
+        assert_eq!(read(), preparing);
+        assert_eq!(preparing.state, "preparing");
+        assert_eq!(preparing.supervisor.pid, std::process::id());
+        assert_eq!(
+            Some(preparing.supervisor.start_time),
+            af_sandbox::supervise::start_time_of(preparing.supervisor.pid)
+        );
+        assert_eq!(
+            reconcile_live_leaf(owner_alive(leaf), true, || reap(leaf)),
+            LiveLeafAction::Keep
+        );
+
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"read -r approval && [ "$approval" = admit ] && exec /bin/cat "$1""#,
+                "task-worker",
+            ])
+            .arg(run_dir.join("scope").join(format!("{leaf}.json")))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_stamp = scope::ProcessStamp {
+            pid: child.id(),
+            start_time: af_sandbox::supervise::start_time_of(child.id()).unwrap(),
+        };
+        assert_eq!(read(), preparing);
+        let admitted = preparing
+            .admit_task_then(&common, child_stamp, "/bin/cat", Ok)
+            .unwrap();
+        assert_eq!(admitted.child, Some(child_stamp));
+        assert_eq!(
+            reconcile_live_leaf(owner_alive(leaf), false, || reap(leaf)),
+            LiveLeafAction::Keep
+        );
+        child.stdin.take().unwrap().write_all(b"admit\n").unwrap();
+        let outcome = child.wait_with_output().unwrap();
+        assert!(outcome.status.success());
+        assert_eq!(
+            serde_json::from_slice::<scope::LeafReceipt>(&outcome.stdout).unwrap(),
+            admitted
+        );
+        assert_eq!(read(), admitted);
+        assert_eq!(admitted.state, "admitted");
+        assert_eq!(admitted.supervisor, preparing.supervisor);
+
+        let dead_leaf = "task-dead-1";
+        let mut dead =
+            scope::LeafReceipt::prepare_task(&common, run, dead_leaf, "dead", 1).unwrap();
+        dead.supervisor = admitted.child.unwrap();
+        scope::write_receipt(&common, run, &dead).unwrap();
+        for orphan in [dead_leaf, "task-receiptless-1"] {
+            fs::create_dir(leaf_dir(orphan)).unwrap();
+            assert_eq!(
+                reconcile_live_leaf(owner_alive(orphan), true, || reap(orphan)),
+                LiveLeafAction::Reaped(Ok(()))
+            );
+            assert!(!leaf_dir(orphan).exists());
+        }
+        assert!(leaf_dir(leaf).is_dir());
+        fs::remove_dir_all(common).unwrap();
+    }
 
     #[test]
     fn cmdline_and_environ_match_git_dir_and_worktree() {

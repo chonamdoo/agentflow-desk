@@ -15,7 +15,12 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -92,8 +97,12 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ScopeCommand {
-    Init { root: Option<PathBuf> },
+    Init {
+        root: Option<PathBuf>,
+        delegate: bool,
+    },
     Exec(ScopeExecOpts),
+    Keeper,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,27 +132,36 @@ pub fn parse(args: &[&str]) -> Option<ScopeCommand> {
     match args {
         ["init", rest @ ..] => parse_init(rest),
         ["exec", rest @ ..] => parse_exec(rest).map(ScopeCommand::Exec),
+        ["keeper"] => Some(ScopeCommand::Keeper),
         _ => None,
     }
 }
 
 fn parse_init(rest: &[&str]) -> Option<ScopeCommand> {
     let mut root = None;
+    let mut delegate = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
             "--root" => {
                 let val = *rest.get(i + 1)?;
-                if val.is_empty() || val.starts_with("--") || root.is_some() {
+                if val.is_empty() || val.starts_with("--") || root.is_some() || delegate {
                     return None;
                 }
                 root = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--delegate" => {
+                if delegate || root.is_some() {
+                    return None;
+                }
+                delegate = true;
+                i += 1;
+            }
             _ => return None,
         }
     }
-    Some(ScopeCommand::Init { root })
+    Some(ScopeCommand::Init { root, delegate })
 }
 
 fn parse_exec(rest: &[&str]) -> Option<ScopeExecOpts> {
@@ -275,8 +293,9 @@ pub fn parse_work(args: &[&str]) -> Option<WorkOpts> {
 
 pub fn run(command: &ScopeCommand) -> Outcome {
     match command {
-        ScopeCommand::Init { root } => run_init(root.as_deref()),
+        ScopeCommand::Init { root, delegate } => run_init(root.as_deref(), *delegate),
         ScopeCommand::Exec(opts) => run_exec(opts),
+        ScopeCommand::Keeper => run_keeper(),
     }
 }
 
@@ -304,6 +323,62 @@ pub struct LeafReceipt {
     pub child: Option<ProcessStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv0: Option<String>,
+}
+
+impl LeafReceipt {
+    pub(crate) fn prepare_task(
+        common: &Path,
+        run: &str,
+        leaf: &str,
+        task: &str,
+        attempt: u64,
+    ) -> io::Result<Self> {
+        let receipt = Self {
+            schema: RECEIPT_SCHEMA,
+            state: "preparing".to_owned(),
+            run: run.to_owned(),
+            leaf: leaf.to_owned(),
+            role: "worker".to_owned(),
+            task: task.to_owned(),
+            attempt,
+            supervisor: self_process_stamp()?,
+            boot_id: current_boot_id(),
+            created: now_unix_secs(),
+            child: None,
+            argv0: None,
+        };
+        write_receipt(common, run, &receipt)?;
+        Ok(receipt)
+    }
+
+    pub(crate) fn admit_task_then<T>(
+        &self,
+        common: &Path,
+        child: ProcessStamp,
+        argv0: &str,
+        publish: impl FnOnce(Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let receipt = Self {
+            state: "admitted".to_owned(),
+            child: Some(child),
+            argv0: safe_argv0(argv0),
+            ..self.clone()
+        };
+        seams::fault("scope.admitted").map_err(|(m, _)| io::Error::other(m))?;
+        write_receipt(common, &self.run, &receipt)?;
+        publish(receipt)
+    }
+
+    fn matches_task_leaf(&self) -> bool {
+        self.role == "worker"
+            && !self.task.is_empty()
+            && self.attempt > 0
+            && self.leaf == format!("task-{}-{}", self.task, self.attempt)
+            && matches!(
+                (self.state.as_str(), &self.child),
+                ("preparing", None) | ("admitted", Some(_))
+            )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,19 +649,38 @@ fn valid_leaf_name(leaf: &str) -> bool {
 /// Pin `<state>/scope.json` into `<run_dir>/scope.json` with `state_root` during
 /// `af start` genesis preparation (under `run.lock`, BEFORE `write_genesis`).
 /// Never overwrites an existing file.
-pub fn pin_run_scope(common: &Path, run: &str, lock: &RunLock) -> io::Result<()> {
-    let env = af_install::state_root::Env::from_process();
-    let Ok(state) = af_install::state_root::state_root(&env) else {
+pub fn pin_run_scope(
+    common: &Path,
+    run: &str,
+    lock: &RunLock,
+    root: Option<&str>,
+    delegated: bool,
+) -> io::Result<()> {
+    let Some(root) = root.map(PathBuf::from) else {
         return Ok(());
     };
-    let Some(mut sj) = read_scope_json(&state)? else {
+    let env = af_install::state_root::Env::from_process();
+    let Ok(state) = af_install::state_root::state_root(&env) else {
         return Ok(());
     };
     let dir = RunDir::open(common, run)?;
     if dir.has("scope.json") {
         return Ok(());
     }
-    sj.state_root = Some(state);
+    let template_path = read_scope_json(&state)
+        .ok()
+        .flatten()
+        .filter(|config| config.root == root)
+        .and_then(|config| config.path_env);
+    let path_env = crate::tools::resolved_path_env(&state).or(template_path);
+    let sj = ScopeJson {
+        schema: SCOPE_SCHEMA,
+        root,
+        grade: GRADE_A.to_owned(),
+        delegated,
+        state_root: Some(state),
+        path_env,
+    };
     let mut bytes = serde_json::to_vec(&sj).map_err(io::Error::other)?;
     bytes.push(b'\n');
     dir.write_sidecar(lock, "scope.json", &bytes)
@@ -664,10 +758,13 @@ pub fn read_receipt_checked(
     let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
         return Ok(None);
     };
-    let name = format!("{leaf}.json");
+    read_receipt_at(&scope_fd, run, leaf)
+}
+
+fn read_scope_entry(scope_fd: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>>> {
     let fd = match openat(
-        &scope_fd,
-        &name,
+        scope_fd,
+        name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
@@ -682,16 +779,44 @@ pub fn read_receipt_checked(
             format!("receipt {name} is not a regular file"),
         ));
     }
+    if name.ends_with(".runtime") {
+        let uid = rustix::process::geteuid().as_raw();
+        let scope = fstat(scope_fd)?;
+        if scope.st_uid != uid
+            || scope.st_mode & 0o022 != 0
+            || st.st_uid != uid
+            || st.st_mode & 0o022 != 0
+            || st.st_nlink != 1
+            || st.st_size > MAX_SMALL_FILE_BYTES as i64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid worker runtime sidecar ownership or size",
+            ));
+        }
+    }
     let file = File::from(fd);
     let mut bytes = Vec::new();
     file.take(MAX_SMALL_FILE_BYTES).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn read_receipt_at(scope_fd: &OwnedFd, run: &str, leaf: &str) -> io::Result<Option<LeafReceipt>> {
+    let name = format!("{leaf}.json");
+    let Some(bytes) = read_scope_entry(scope_fd, &name)? else {
+        return Ok(None);
+    };
     let receipt: LeafReceipt = serde_json::from_slice(&bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("corrupt receipt {name}: {e}"),
         )
     })?;
-    if receipt.schema != RECEIPT_SCHEMA || receipt.run != run || receipt.leaf != leaf {
+    if receipt.schema != RECEIPT_SCHEMA
+        || receipt.run != run
+        || receipt.leaf != leaf
+        || (leaf.starts_with("task-") && !receipt.matches_task_leaf())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("receipt {name} metadata mismatch"),
@@ -703,10 +828,20 @@ pub fn read_receipt_checked(
 /// Atomically write `<run_dir>/scope/<leaf>.json` using dirfd + `O_CREAT|O_EXCL|O_NOFOLLOW`
 /// + unique temp name + file `fsync` + `renameat` + directory `fsync`.
 pub fn write_receipt(common: &Path, run: &str, receipt: &LeafReceipt) -> io::Result<()> {
-    if !valid_leaf_name(&receipt.leaf) {
+    write_scope_entry(common, run, &receipt.leaf, "json", receipt)
+}
+
+fn write_scope_entry(
+    common: &Path,
+    run: &str,
+    leaf: &str,
+    suffix: &str,
+    value: &impl Serialize,
+) -> io::Result<()> {
+    if !valid_leaf_name(leaf) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid leaf name: {:?}", receipt.leaf),
+            format!("invalid leaf name: {leaf:?}"),
         ));
     }
     let run_fd = open_run_dirfd(common, run)?;
@@ -715,13 +850,12 @@ pub fn write_receipt(common: &Path, run: &str, receipt: &LeafReceipt) -> io::Res
 
     let stamp = self_process_stamp()?;
     let seq = next_tmp_seq();
+    let final_name = format!("{leaf}.{suffix}");
     let tmp_name = format!(
-        ".{}.json.tmp.{}.{}.{}",
-        receipt.leaf, stamp.pid, stamp.start_time, seq
+        ".{final_name}.tmp.{}.{}.{}",
+        stamp.pid, stamp.start_time, seq
     );
-    let final_name = format!("{}.json", receipt.leaf);
-
-    let mut bytes = serde_json::to_vec(receipt).map_err(io::Error::other)?;
+    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     bytes.push(b'\n');
 
     let tmp_fd = openat(
@@ -765,13 +899,57 @@ pub fn remove_receipt_checked(common: &Path, run: &str, leaf: &str) -> io::Resul
     let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
         return Ok(());
     };
-    let name = format!("{leaf}.json");
-    match unlinkat(&scope_fd, &name, AtFlags::empty()) {
-        Ok(()) => {}
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io::Error::from(e)),
+    remove_receipt_at(&scope_fd, common, run, leaf)?;
+    fsync(&scope_fd)?;
+    Ok(())
+}
+
+fn worker_runtime_parent(common: &Path, run: &str) -> PathBuf {
+    common
+        .join("agent-flow")
+        .join("runs")
+        .join(run)
+        .join("scope")
+}
+
+fn unlink_scope_entry(scope_fd: &OwnedFd, name: &str) -> io::Result<()> {
+    match unlinkat(scope_fd, name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
     }
-    fsync(&scope_fd).map_err(io::Error::from)?;
+}
+
+fn remove_receipt_at(scope_fd: &OwnedFd, common: &Path, run: &str, leaf: &str) -> io::Result<()> {
+    if leaf.starts_with("worker-") || leaf.starts_with("task-") {
+        remove_worker_runtime_at(scope_fd, common, run, leaf)?;
+    }
+    unlink_scope_entry(scope_fd, &format!("{leaf}.json"))
+}
+
+fn remove_worker_runtime_at(
+    scope_fd: &OwnedFd,
+    common: &Path,
+    run: &str,
+    leaf: &str,
+) -> io::Result<bool> {
+    let runtime_name = format!("{leaf}.runtime");
+    let Some(bytes) = read_scope_entry(scope_fd, &runtime_name)? else {
+        return Ok(false);
+    };
+    let runtime: WorkerRuntimeDir = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    runtime.check_owner(common, run, leaf)?;
+    runtime.cleanup()?;
+    unlink_scope_entry(scope_fd, &runtime_name)?;
+    Ok(true)
+}
+
+fn retire_previous_worker_runtime(common: &Path, run: &str, leaf: &str) -> io::Result<()> {
+    let run_fd = open_run_dirfd(common, run)?;
+    if let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)?
+        && remove_worker_runtime_at(&scope_fd, common, run, leaf)?
+    {
+        fsync(&scope_fd)?;
+    }
     Ok(())
 }
 
@@ -796,11 +974,22 @@ pub fn remove_all_receipts_checked(common: &Path, run: &str) -> io::Result<()> {
         if name == "." || name == ".." {
             continue;
         }
-        if name.ends_with(".json") || name.contains(".json.tmp.") {
+        if name.ends_with(".json")
+            || name.ends_with(".runtime")
+            || name.contains(".json.tmp.")
+            || name.contains(".runtime.tmp.")
+        {
             to_remove.push(name.to_owned());
         }
     }
     for name in to_remove {
+        if let Some(leaf) = name
+            .strip_suffix(".json")
+            .or_else(|| name.strip_suffix(".runtime"))
+        {
+            remove_receipt_at(&scope_fd, common, run, leaf)?;
+            continue;
+        }
         match unlinkat(&scope_fd, &name, AtFlags::empty()) {
             Ok(()) => {}
             Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {}
@@ -1915,20 +2104,386 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
 
 // --- `af scope init` -----------------------------------------------------------------------
 
-fn run_init(root_arg: Option<&Path>) -> Outcome {
+fn run_init(root_arg: Option<&Path>, delegate: bool) -> Outcome {
     let env = af_install::state_root::Env::from_process();
     let state = af_install::state_root::state_root(&env)
         .map_err(|e| (format!("scope init: cannot resolve state root: {e}"), 1))?;
-    run_init_with(
-        principal::classify_scope_for_init(),
-        &state,
-        root_arg,
-        |st, r| {
-            let root = Root::init_checked(st, r)?;
-            let hint = join_self_hint(&root);
-            Ok((root.path().to_path_buf(), root.grade().to_owned(), hint))
-        },
-    )
+    if delegate {
+        run_init_delegate(&state)
+    } else {
+        run_init_with(
+            principal::classify_scope_for_init(),
+            &state,
+            root_arg,
+            |st, r| {
+                let root = Root::init_checked(st, r)?;
+                let hint = join_self_hint(&root);
+                Ok((root.path().to_path_buf(), root.grade().to_owned(), hint))
+            },
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_user_config_dir() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        && out.status.success()
+        && let Some(dir) = systemd_config_from_environment(&out.stdout)
+    {
+        return Some(dir);
+    }
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn systemd_config_from_environment(output: &[u8]) -> Option<PathBuf> {
+    let path = |key: &[u8]| {
+        output
+            .split(|&byte| byte == b'\n')
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(systemd_environment_path)
+            .filter(|path| path.is_absolute())
+    };
+    path(b"XDG_CONFIG_HOME=").or_else(|| path(b"HOME=").map(|home| home.join(".config")))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn systemd_environment_path(value: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let quoted = value
+        .strip_prefix(b"$'")
+        .and_then(|value| value.strip_suffix(b"'"))
+        .or_else(|| {
+            value
+                .strip_prefix(b"\"")
+                .and_then(|value| value.strip_suffix(b"\""))
+        });
+    let bytes = if let Some(quoted) = quoted {
+        let mut decoded = Vec::with_capacity(quoted.len());
+        let mut rest = quoted.iter().copied();
+        while let Some(byte) = rest.next() {
+            let byte = if byte == b'\\' {
+                match rest.next()? {
+                    b'a' => 7,
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'v' => 11,
+                    b'e' | b'E' => 27,
+                    b'x' => {
+                        let high = char::from(rest.next()?).to_digit(16)?;
+                        let low = char::from(rest.next()?).to_digit(16)?;
+                        (high * 16 + low) as u8
+                    }
+                    first @ b'0'..=b'7' => {
+                        let mid = char::from(rest.next()?).to_digit(8)?;
+                        let low = char::from(rest.next()?).to_digit(8)?;
+                        u8::try_from(u32::from(first - b'0') * 64 + mid * 8 + low).ok()?
+                    }
+                    escaped @ (b'\\' | b'\'' | b'"' | b'$' | b'\x60' | b'!') => escaped,
+                    _ => return None,
+                }
+            } else {
+                byte
+            };
+            decoded.push(byte);
+        }
+        decoded
+    } else {
+        value
+            .strip_prefix(b"'")
+            .and_then(|value| value.strip_suffix(b"'"))
+            .unwrap_or(value)
+            .to_vec()
+    };
+    (!bytes.is_empty() && !bytes.contains(&0)).then(|| std::ffi::OsString::from_vec(bytes).into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn systemd_exec_path(path: &Path) -> String {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    let needs_exec_wrapper = bytes
+        .iter()
+        .any(|&byte| matches!(byte, b'"' | b'\'' | b'\\') || byte < b' ' || byte == 0x7f);
+    let mut quoted = if needs_exec_wrapper {
+        String::from("/bin/sh -c 'exec \"$@\"' sh \"")
+    } else {
+        String::from("\"")
+    };
+    for &byte in bytes {
+        match byte {
+            b'%' => quoted.push_str("%%"),
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            _ => {
+                let _ = write!(quoted, "\\x{byte:02x}");
+            }
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(target_os = "linux")]
+fn ready_delegate_cgroup(mount: &Path) -> Option<PathBuf> {
+    let out = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "afdesk-root.service",
+            "-p",
+            "ControlGroup",
+            "-p",
+            "MainPID",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let properties = std::str::from_utf8(&out.stdout).ok()?;
+    let group = properties
+        .lines()
+        .find_map(|line| line.strip_prefix("ControlGroup="))?;
+    let group = Path::new(group);
+    if !group.starts_with(af_sandbox::cgroup::systemd_user_manager_path())
+        || group.file_name()? != "afdesk-root.service"
+    {
+        return None;
+    }
+    let pid: u32 = properties
+        .lines()
+        .find_map(|line| line.strip_prefix("MainPID="))?
+        .parse()
+        .ok()?;
+    let keeper = af_sandbox::cgroup::pid_cgroup_rel(pid).ok()?;
+    let service = mount.join(group.strip_prefix("/").ok()?);
+    (Path::new(&keeper) == group.join("keeper") && service.join("afdesk").is_dir())
+        .then_some(service)
+}
+
+fn run_init_delegate(state: &Path) -> Outcome {
+    let _ = state;
+    let (cls, detail) = principal::classify_scope_for_init();
+    match cls {
+        principal::ScopeClass::Outside => {}
+        principal::ScopeClass::Error => {
+            let suffix = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+            return Err((
+                format!("scope init: cannot verify execution scope classification{suffix}"),
+                1,
+            ));
+        }
+        _ => {
+            return Err((
+                "scope init: cannot run `af scope init` from inside an execution scope".to_owned(),
+                2,
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let config_home = systemd_user_config_dir().ok_or_else(|| {
+            (
+                "scope init --delegate: cannot resolve user config directory".to_owned(),
+                1,
+            )
+        })?;
+        let unit_dir = config_home.join("systemd").join("user");
+        fs::create_dir_all(&unit_dir).map_err(|e| {
+            (
+                format!("scope init --delegate: cannot create systemd user directory: {e}"),
+                1,
+            )
+        })?;
+        let unit_path = unit_dir.join("afdesk-root.service");
+
+        let default_template = "[Unit]\nDescription=AgentFlow Desk Root Delegate Service\n\n[Service]\nType=simple\nDelegate=yes\nKillMode=control-group\nRestart=always\nExecStart=:<af> scope keeper\n\n[Install]\nWantedBy=default.target\n";
+        let raw_template = match af_install::ASSETS.get_file("systemd/afdesk-root.service") {
+            Some(f) => f.contents_utf8().unwrap_or(default_template),
+            None => default_template,
+        };
+        let current_exe = std::env::current_exe().map_err(|e| {
+            (
+                format!("scope init --delegate: cannot resolve executable: {e}"),
+                1,
+            )
+        })?;
+        let content = raw_template.replace("<af>", &systemd_exec_path(&current_exe));
+        fs::write(&unit_path, content.as_bytes()).map_err(|e| {
+            (
+                format!(
+                    "scope init --delegate: cannot write {}: {e}",
+                    unit_path.display()
+                ),
+                1,
+            )
+        })?;
+
+        let reloaded = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status()
+            .map_err(|e| {
+                (
+                    format!("scope init --delegate: systemctl daemon-reload: {e}"),
+                    1,
+                )
+            })?;
+        if !reloaded.success() {
+            return Err((
+                "scope init --delegate: systemctl --user daemon-reload failed".to_owned(),
+                1,
+            ));
+        }
+
+        let status = Command::new("systemctl")
+            .args(["--user", "enable", "--now", "afdesk-root.service"])
+            .status()
+            .map_err(|e| {
+                (
+                    format!("scope init --delegate: systemctl execution failed: {e}"),
+                    1,
+                )
+            })?;
+        if !status.success() {
+            return Err((
+                "scope init --delegate: systemctl --user enable --now afdesk-root.service failed"
+                    .to_owned(),
+                1,
+            ));
+        }
+
+        let mount = af_sandbox::cgroup::cgroup2_mount_point()
+            .map_err(|e| (format!("scope init --delegate: {e}"), 78))?;
+        let service_cgroup = (0..60)
+            .find_map(|_| {
+                let service = ready_delegate_cgroup(&mount);
+                if service.is_none() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                service
+            })
+            .ok_or_else(|| {
+                (
+                    "scope init --delegate: keeper did not become ready".to_owned(),
+                    1,
+                )
+            })?;
+        let target_root = if seams::disabled("fixed_root") {
+            service_cgroup.join(format!("afdesk-unfixed-{}", std::process::id()))
+        } else {
+            service_cgroup.join("afdesk")
+        };
+
+        let root = Root::init_delegated(state, &target_root).map_err(|e| match e {
+            InitError::NoScope(m) => (m, 78),
+            InitError::Io(err) => (format!("scope init --delegate: {err}"), 1),
+        })?;
+        let body = json!({
+            "schema": SCOPE_SCHEMA,
+            "root": root.path(),
+            "grade": root.grade(),
+            "delegated": true,
+        });
+        Ok((line(&body), 0))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err((
+            "scope init --delegate: systemd is only supported on Linux".to_owned(),
+            78,
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_keeper() -> Outcome {
+    let service_cg = af_sandbox::cgroup::current_process_cgroup_path()
+        .map_err(|e| (format!("scope keeper: cannot determine cgroup: {e}"), 1))?;
+    if !service_cg.is_dir() {
+        return Err((
+            format!(
+                "scope keeper: service cgroup does not exist: {}",
+                service_cg.display()
+            ),
+            1,
+        ));
+    }
+    let keeper_cg = service_cg.join("keeper");
+    fs::create_dir_all(&keeper_cg).map_err(|e| {
+        (
+            format!("scope keeper: failed to create keeper cgroup: {e}"),
+            1,
+        )
+    })?;
+    fs::write(keeper_cg.join("cgroup.procs"), b"0\n").map_err(|e| {
+        (
+            format!("scope keeper: failed to join keeper cgroup: {e}"),
+            1,
+        )
+    })?;
+
+    if let Ok(controllers) = fs::read_to_string(service_cg.join("cgroup.controllers")) {
+        let mut enable = String::new();
+        for c in controllers.split_whitespace() {
+            enable.push('+');
+            enable.push_str(c);
+            enable.push(' ');
+        }
+        let trimmed = enable.trim_end();
+        if !trimmed.is_empty() {
+            let _ = fs::write(
+                service_cg.join("cgroup.subtree_control"),
+                trimmed.as_bytes(),
+            );
+        }
+    }
+
+    let afdesk_dir = service_cg.join("afdesk");
+    fs::create_dir_all(&afdesk_dir)
+        .map_err(|e| (format!("scope keeper: failed to create scope root: {e}"), 1))?;
+    if let Ok(controllers) = fs::read_to_string(afdesk_dir.join("cgroup.controllers")) {
+        let mut enable = String::new();
+        for c in controllers.split_whitespace() {
+            enable.push('+');
+            enable.push_str(c);
+            enable.push(' ');
+        }
+        let trimmed = enable.trim_end();
+        if !trimmed.is_empty() {
+            let _ = fs::write(
+                afdesk_dir.join("cgroup.subtree_control"),
+                trimmed.as_bytes(),
+            );
+        }
+    }
+
+    loop {
+        std::thread::sleep(Duration::from_secs(86400));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_keeper() -> Outcome {
+    Err(("scope keeper: only supported on Linux".to_owned(), 1))
 }
 
 fn run_init_with(
@@ -2061,6 +2616,379 @@ fn map_lock_err(status: Option<&StatusTarget>, run: &str, err: io::Error) -> (St
     }
 }
 
+pub(crate) fn needs_systemd_reexec(delegated: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        delegated
+            && !seams::disabled("reexec")
+            && std::env::var_os("AF_SCOPE_REEXEC").as_deref() != Some(std::ffi::OsStr::new("1"))
+            && rustix::process::geteuid().as_raw() != 0
+            && !af_sandbox::cgroup::is_under_systemd_user_manager()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = delegated;
+        false
+    }
+}
+
+pub(crate) fn reexec_via_systemd(common: &Path) -> (String, u8) {
+    seams::log_fault_point("reexec");
+    systemd_exec(common).unwrap_err()
+}
+
+#[cfg(target_os = "linux")]
+const CONTINUE_RESULT_FD: &str = "AF_CONTINUE_RESULT_FD";
+#[cfg(target_os = "linux")]
+const CONTINUE_TARGET: &str = "AF_CONTINUE_TARGET";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn continue_result_output() -> Result<Option<(PathBuf, UnixStream)>, (String, u8)> {
+    let Some(target) = std::env::var_os(CONTINUE_TARGET) else {
+        return Ok(None);
+    };
+    let invalid = || ("invalid delegated continue result endpoint".into(), 1);
+    if std::env::var_os("AF_SCOPE_REEXEC").as_deref() != Some(std::ffi::OsStr::new("1"))
+        || !af_sandbox::cgroup::is_under_systemd_user_manager()
+    {
+        return Err(invalid());
+    }
+    let fd = std::env::var(CONTINUE_RESULT_FD)
+        .ok()
+        .and_then(|fd| fd.parse::<i32>().ok())
+        .filter(|fd| *fd > 2)
+        .ok_or_else(invalid)?;
+    let file = af_sandbox::supervise::dup_inherited_fd_to_file(fd).map_err(|_| invalid())?;
+    let mut socket = UnixStream::from(OwnedFd::from(file));
+    let parent = rustix::process::getppid().ok_or_else(invalid)?;
+    authorize_continue_resume(&mut socket, parent).map_err(|_| invalid())?;
+    Ok(Some((PathBuf::from(target), socket)))
+}
+
+#[cfg(target_os = "linux")]
+fn authorize_continue_resume(
+    socket: &mut UnixStream,
+    parent: rustix::process::Pid,
+) -> io::Result<()> {
+    use rustix::net::{AddressFamily, SocketType, sockopt};
+
+    let own = fs::metadata("/proc/self/exe")?;
+    let caller = fs::metadata(format!("/proc/{}/exe", parent.as_raw_pid()))?;
+    if (own.dev(), own.ino()) != (caller.dev(), caller.ino())
+        || sockopt::socket_domain(&*socket)? != AddressFamily::UNIX
+        || sockopt::socket_type(&*socket)? != SocketType::STREAM
+        || sockopt::socket_peercred(&*socket)?.pid != parent
+    {
+        return Err(io::Error::other("delegated continue parent is unavailable"));
+    }
+    // A fresh challenge requires the live af parent to authorize this resume.
+    // The inherited endpoint identifies where to ask.
+    let mut challenge = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut challenge)?;
+    socket.set_write_timeout(Some(GATE_LOCK_TIMEOUT))?;
+    socket.set_read_timeout(Some(GATE_LOCK_TIMEOUT))?;
+    socket.write_all(&challenge)?;
+    let mut reply = [0; 16];
+    ContinueChannel {
+        socket,
+        sender: parent,
+        forward_signals: false,
+    }
+    .read_exact(&mut reply)?;
+    if reply != challenge {
+        return Err(io::Error::other(
+            "delegated continue parent did not authorize resume",
+        ));
+    }
+    socket.set_write_timeout(None)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct ContinueChannel<'a> {
+    socket: &'a UnixStream,
+    sender: rustix::process::Pid,
+    forward_signals: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Read for ContinueChannel<'_> {
+    fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+        use std::io::IoSliceMut;
+
+        let mut ancillary =
+            [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+        loop {
+            // Only the supervising parent enables forwarding. Its direct
+            // child stays unreaped for the life of this channel.
+            if self.forward_signals
+                && let Some(signal) = af_sandbox::supervise::interrupt_signal()
+            {
+                let _ = rustix::process::kill_process(self.sender, signal);
+                self.socket.set_read_timeout(None)?;
+                self.forward_signals = false;
+            }
+            let mut control = RecvAncillaryBuffer::new(&mut ancillary);
+            let message = match recvmsg(
+                self.socket,
+                &mut [IoSliceMut::new(chunk)],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            ) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::AGAIN) if self.forward_signals => continue,
+                result => result?,
+            };
+            if message.bytes != 0
+                && !control.drain().any(|message| {
+                    matches!(message, RecvAncillaryMessage::ScmCredentials(creds) if creds.pid == self.sender)
+                })
+            {
+                return Err(io::Error::other("unexpected delegated continue sender"));
+            }
+            return Ok(message.bytes);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn delegate_continue(
+    common: &Path,
+    run: &str,
+) -> Result<crate::lifecycle::ContinueResult, (String, u8)> {
+    use std::net::Shutdown;
+    use std::os::unix::process::ExitStatusExt;
+
+    seams::log_fault_point("reexec");
+    let failed = |err| (format!("delegated continue: {err}"), 1);
+    let (mut cmd, _runner) = systemd_command(common)?;
+    let (receiver, writer) = UnixStream::pair().map_err(failed)?;
+    for socket in [&receiver, &writer] {
+        rustix::net::sockopt::set_socket_passcred(socket, true)
+            .map_err(|err| failed(err.into()))?;
+    }
+    receiver
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .map_err(failed)?;
+    // The parent retains the prefix. The child runs the same image and can
+    // only return results on this channel, whose sender the kernel identifies.
+    cmd.arg(format!("/proc/{}/exe", std::process::id()))
+        .args(std::env::args_os().skip(1))
+        .env(CONTINUE_TARGET, common.join("agent-flow/runs").join(run))
+        .env(CONTINUE_RESULT_FD, writer.as_raw_fd().to_string());
+    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty())
+        .map_err(|err| failed(err.into()))?;
+    struct InterruptGuard;
+    impl Drop for InterruptGuard {
+        fn drop(&mut self) {
+            interrupt_handlers(false);
+        }
+    }
+    interrupt_handlers(true);
+    let _interrupt_guard = InterruptGuard;
+    let child = af_sandbox::supervise::spawn_with_pdeathsig(&mut cmd);
+    drop(writer);
+    let mut child = child.map_err(failed)?;
+    let result: io::Result<crate::lifecycle::ContinueResult> = (|| {
+        let mut channel = ContinueChannel {
+            socket: &receiver,
+            sender: rustix::process::Pid::from_child(&child),
+            forward_signals: true,
+        };
+        let mut challenge = [0; 16];
+        channel.read_exact(&mut challenge)?;
+        (&receiver).write_all(&challenge)?;
+        receiver.shutdown(Shutdown::Write)?;
+        serde_json::from_reader(io::BufReader::new(channel)).map_err(io::Error::other)
+    })();
+    drop(receiver);
+    let status = child.wait().map_err(failed)?;
+    let interrupted = af_sandbox::interrupted();
+    let exit_code = || {
+        if interrupted {
+            130
+        } else {
+            status
+                .code()
+                .or_else(|| status.signal().map(|n| 128 + n))
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or(1)
+        }
+    };
+    match result {
+        Ok(mut next) => {
+            if interrupted {
+                next.abort_if_ok("interrupted; delegated continue stopped", 130);
+            } else if !status.success() {
+                next.abort_if_ok(String::new(), exit_code());
+            }
+            Ok(next)
+        }
+        Err(err) => {
+            if !status.success() || interrupted {
+                return Err((String::new(), exit_code()));
+            }
+            Err(failed(err))
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn delegate_continue(
+    _: &Path,
+    _: &str,
+) -> Result<crate::lifecycle::ContinueResult, (String, u8)> {
+    Err(("delegated continue is only supported on Linux".into(), 1))
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_run(common: &Path) -> io::Result<(PathBuf, File, Option<String>)> {
+    use af_install::toolchain::open_systemd_run;
+
+    let kit_path = common.join("agent-flow/kit/kit.json");
+    let bytes = af_install::fsutil::read_regular(&kit_path)?
+        .ok_or_else(|| io::Error::other("kit.json is missing; run af install"))?;
+    let kit = af_install::kitjson::KitRecord::parse(&bytes).map_err(io::Error::other)?;
+    if let Some(pin) = kit
+        .value
+        .get("toolchain")
+        .and_then(|tools| tools.get("systemd-run"))
+    {
+        let path = kit
+            .toolchain_path("systemd-run")
+            .ok_or_else(|| io::Error::other("systemd-run is not pinned; run af install"))?;
+        let digest = pin
+            .get("sha256")
+            .and_then(Value::as_str)
+            .filter(|value| {
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+            .ok_or_else(|| io::Error::other("invalid systemd-run pin; run af install"))?;
+        let file = open_systemd_run(&path)?;
+        return Ok((path, file, Some(digest.to_owned())));
+    }
+    let path = PathBuf::from("/usr/bin/systemd-run");
+    let file = open_systemd_run(&path)?;
+    Ok((path, file, None))
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_command(common: &Path) -> Result<(Command, OwnedFd), (String, u8)> {
+    use std::io::Seek;
+
+    let runner_error = |err| (format!("systemd-run re-exec: {err}"), 1);
+    let (path, mut file, installed_digest) = systemd_run(common).map_err(runner_error)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(runner_error)?;
+    let digest = af_install::fsutil::sha256_hex(&bytes);
+    if installed_digest.is_some_and(|installed| installed != digest) {
+        eprintln!(
+            "systemd-run at {} changed since install (digest observation)",
+            path.display()
+        );
+    }
+    let fd = OwnedFd::from(file);
+    let probe = af_sandbox::supervise::command_from_verified_fd(&fd, &path, false)
+        .env_clear()
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            (
+                format!("systemd-run re-exec: cannot determine version: {e}"),
+                1,
+            )
+        })?;
+    let major = std::str::from_utf8(&probe.stdout)
+        .ok()
+        .and_then(|text| text.split_whitespace().nth(1))
+        .and_then(|number| number.parse::<u32>().ok())
+        .filter(|_| probe.status.success())
+        .ok_or_else(|| ("systemd-run re-exec: unrecognized version".to_owned(), 1))?;
+    let mut file = File::from(fd);
+    file.rewind().map_err(runner_error)?;
+    bytes.clear();
+    file.read_to_end(&mut bytes).map_err(runner_error)?;
+    if af_install::fsutil::sha256_hex(&bytes) != digest {
+        return Err(("systemd-run changed during re-exec".into(), 1));
+    }
+    let fd = OwnedFd::from(file);
+    let mut cmd = af_sandbox::supervise::command_from_verified_fd(&fd, &path, false);
+    cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--description=agent-flow scope",
+    ]);
+    if major >= 254 {
+        cmd.arg("--expand-environment=no");
+    }
+    cmd.arg("--");
+    cmd.env("AF_SCOPE_REEXEC", "1")
+        .env_remove(CONTINUE_RESULT_FD)
+        .env_remove(CONTINUE_TARGET);
+    for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"] {
+        cmd.env_remove(key);
+    }
+    crate::control::apply_xdg_runtime_fallback(&mut cmd);
+    Ok((cmd, fd))
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_exec(common: &Path) -> Result<std::convert::Infallible, (String, u8)> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe().map_err(|e| {
+        (
+            format!("systemd-run re-exec: cannot resolve current exe: {e}"),
+            1,
+        )
+    })?;
+    let (mut cmd, _runner) = systemd_command(common)?;
+    cmd.arg(exe).args(std::env::args_os().skip(1));
+    let err = cmd.exec();
+    Err((format!("systemd-run re-exec failed: {err}"), 1))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn systemd_exec(_: &Path) -> Result<std::convert::Infallible, (String, u8)> {
+    Err((
+        "systemd-run re-exec is only supported on Linux".to_owned(),
+        1,
+    ))
+}
+
+pub(crate) fn run_uses_delegated_scope(common: &Path, run: &str) -> bool {
+    let dir = common.join("agent-flow").join("runs").join(run);
+    read_scope_json(&dir)
+        .ok()
+        .flatten()
+        .is_some_and(|config| config.delegated)
+}
+
+pub(crate) fn run_needs_systemd_reexec(common: &Path, run: &str) -> bool {
+    needs_systemd_reexec(run_uses_delegated_scope(common, run))
+}
+
+pub(crate) fn reexec_for_run(common: &Path, run: &str) -> Result<(), (String, u8)> {
+    if run_needs_systemd_reexec(common, run) {
+        match resolve_run_scope(common, run) {
+            Ok(Some(resolved)) if resolved.json.delegated => {
+                return Err(reexec_via_systemd(common));
+            }
+            Ok(_) => {}
+            Err(InitError::NoScope(why)) => return Err((format!("no_scope: {why}"), 78)),
+            Err(InitError::Io(e)) => return Err((format!("scope: {e}"), 1)),
+        }
+    }
+    Ok(())
+}
+
 fn run_exec(opts: &ScopeExecOpts) -> Outcome {
     let expected_ppid = current_ppid();
     let repo = locate_repo()?;
@@ -2095,6 +3023,10 @@ fn run_exec(opts: &ScopeExecOpts) -> Outcome {
             return Err((format!("scope exec: {e}"), 1));
         }
     };
+
+    if needs_systemd_reexec(resolved.json.delegated) {
+        return Err(reexec_via_systemd(&repo.common));
+    }
 
     let dir = RunDir::open(&repo.common, &opts.run).map_err(|e| {
         let code = if e.kind() == io::ErrorKind::NotFound {
@@ -2185,6 +3117,10 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
         Err(InitError::NoScope(why)) => return Err((format!("no_scope: {why}"), 78)),
         Err(InitError::Io(e)) => return Err((format!("work: {e}"), 1)),
     };
+
+    if needs_systemd_reexec(resolved.json.delegated) {
+        return Err(reexec_via_systemd(&repo.common));
+    }
 
     let (argv, verified_exec) = if opts.argv.is_empty() {
         let provider =
@@ -2550,12 +3486,19 @@ fn execute_gated(
         }
     };
 
+    if !seams::disabled("worker_env") {
+        fs::canonicalize(std::env::temp_dir())
+            .and_then(|path| open(path, dir_nofollow_flags(), Mode::empty()).map_err(Into::into))
+            .map_err(|e| (format!("scope exec: worker runtime directory: {e}"), 1))?;
+    }
+    let leaf_name = format!("worker-{attempt}");
+    retire_previous_worker_runtime(&repo.common, req.run, &leaf_name)
+        .map_err(|e| (format!("scope exec: retire worker runtime: {e}"), 1))?;
     // Step 5: ONLY NOW create `run-<id>` scope and `worker-<attempt>` leaf, write `preparing` receipt.
     let scope = resolved
         .root
         .scope(req.run)
         .map_err(|e| (format!("scope exec: cannot create scope: {e}"), 1))?;
-    let leaf_name = format!("worker-{attempt}");
     let leaf = scope.leaf(&leaf_name).map_err(|e| {
         (
             format!("scope exec: cannot create leaf {leaf_name}: {e}"),
@@ -2635,13 +3578,24 @@ fn execute_gated(
         ));
     }
 
+    let runtime = WorkerRuntimeDir::prepare(
+        &repo.common,
+        req.run,
+        &leaf_name,
+        &worker_runtime_parent(&repo.common, req.run),
+    )
+    .map_err(|e| {
+        let _ = leaf.remove();
+        (format!("scope exec: worker runtime directory: {e}"), 1)
+    })?;
+
     // Re-verify pinned executable fd immediately before spawn (after sweep, `run.lock`, and gate)
     // so same-inode overwrites during lock waits are rejected (#167 B1).
     if let Some(ref verified) = req.verified_exec {
         verified.reverify()?;
     }
 
-    let cmd = build_worker_command(
+    let mut cmd = build_worker_command(
         req.argv,
         req.verified_exec.as_ref(),
         req.child_cwd.as_deref(),
@@ -2649,6 +3603,10 @@ fn execute_gated(
         &leaf_name,
         &resolved.json,
     );
+    if let Some(runtime) = &runtime {
+        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        cmd.env("XDG_RUNTIME_DIR", runtime.alias());
+    }
 
     // Prepare watcher thread (activated strictly inside `after_admit_byte`, 0.5s interval per §4.5,
     // Condvar-notified on exit so normal teardown never stalls waiting for the 500ms sleep).
@@ -2906,20 +3864,14 @@ fn execute_gated(
 
         // Step 6 passed: write `admitted` receipt, then flush status line BEFORE exec!
         let admitted_receipt = LeafReceipt {
-            schema: RECEIPT_SCHEMA,
             state: "admitted".to_owned(),
-            run: req.run.to_owned(),
-            leaf: leaf_name.clone(),
-            role: req.role.to_owned(),
-            task: task.clone(),
-            attempt,
-            supervisor: sup_stamp,
-            boot_id: boot_id.clone(),
-            created,
             child: Some(child_stamp),
-            argv0: safe_argv.clone(),
+            ..preparing.clone()
         };
         write_receipt(&repo.common, req.run, &admitted_receipt)?;
+        if let Some(runtime) = &runtime {
+            runtime.publish_alias()?;
+        }
         write_status_line(
             req.status,
             &json!({
@@ -2953,9 +3905,7 @@ fn execute_gated(
 
     let run_result = run_admitted_in_leaf(cmd, limits, admission, &mut admit);
 
-    if run_result.is_ok() {
-        receipt_guard.disarmed = true;
-    }
+    receipt_guard.disarmed = lock_slot.lock().is_ok_and(|slot| slot.is_none());
     // Drop `receipt_guard` FIRST while `lock_slot` still holds `run.lock` (removes our
     // preparing receipt on any pre-admission failure), then release `run.lock` and join watcher.
     drop(receipt_guard);
@@ -3024,6 +3974,328 @@ fn execute_gated(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerRuntimeDir {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<WorkerRuntimeOwner>,
+    parent: PathBuf,
+    parent_id: (u64, u64),
+    token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerRuntimeOwner {
+    run: String,
+    leaf: String,
+}
+
+impl WorkerRuntimeDir {
+    pub(crate) fn prepare(
+        common: &Path,
+        run: &str,
+        leaf: &str,
+        parent: &Path,
+    ) -> io::Result<Option<Self>> {
+        if !valid_leaf_name(leaf) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid worker runtime leaf",
+            ));
+        }
+        let Some(mut runtime) = Self::plan(parent)? else {
+            return Ok(None);
+        };
+        let run_fd = open_run_dirfd(common, run)?;
+        let scope_fd = open_scope_receipts_dirfd(&run_fd, false)?
+            .ok_or_else(|| io::Error::other("worker runtime requires a preparing receipt"))?;
+        let supervisor = self_process_stamp()?;
+        if read_receipt_at(&scope_fd, run, leaf)?
+            .is_none_or(|receipt| receipt.state != "preparing" || receipt.supervisor != supervisor)
+        {
+            return Err(io::Error::other(
+                "worker runtime requires a preparing receipt",
+            ));
+        }
+        runtime.owner = Some(WorkerRuntimeOwner {
+            run: run.to_owned(),
+            leaf: leaf.to_owned(),
+        });
+        runtime.check_owner(common, run, leaf)?;
+        let name = format!("{leaf}.runtime");
+        if read_scope_entry(&scope_fd, &name)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "previous worker runtime has not been collected",
+            ));
+        }
+        write_scope_entry(common, run, leaf, "runtime", &runtime)?;
+        match runtime.create() {
+            Ok(()) => {
+                write_scope_entry(common, run, leaf, "runtime", &runtime)?;
+                Ok(Some(runtime))
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                unlink_scope_entry(&scope_fd, &name)?;
+                fsync(&scope_fd)?;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check_owner(&self, common: &Path, run: &str, leaf: &str) -> io::Result<()> {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.run != run || owner.leaf != leaf)
+        {
+            return Err(io::Error::other(
+                "worker runtime belongs to a different scope leaf",
+            ));
+        }
+        let matches = if let Some(task_leaf) = leaf.strip_prefix("task-") {
+            let (task, attempt) = task_leaf
+                .rsplit_once('-')
+                .filter(|(task, attempt)| {
+                    !task.is_empty() && attempt.parse::<u64>().is_ok_and(|n| n > 0)
+                })
+                .ok_or_else(|| io::Error::other("invalid managed worker runtime leaf"))?;
+            let allocation = self.parent.parent().and_then(Path::file_name);
+            self.parent.ends_with("scratch")
+                && [
+                    format!("task-{run}-{task}-g1"),
+                    format!("task-{run}-{task}-g{attempt}"),
+                ]
+                .iter()
+                .any(|name| allocation == Some(std::ffi::OsStr::new(name)))
+        } else {
+            let expected = worker_runtime_parent(common, run);
+            self.parent == fs::canonicalize(&expected).unwrap_or(expected)
+        };
+        if !matches {
+            return Err(io::Error::other(
+                "worker runtime parent is outside its run allocation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn plan(parent: &Path) -> io::Result<Option<Self>> {
+        if seams::disabled("worker_env") {
+            return Ok(None);
+        }
+        if !fs::symlink_metadata(parent)?.is_dir() {
+            return Err(io::Error::other("worker runtime parent is not a directory"));
+        }
+        let parent = fs::canonicalize(parent)?;
+        let fd = open(&parent, dir_nofollow_flags(), Mode::empty())?;
+        let fd = File::from(fd);
+        let st = fd.metadata()?;
+        if st.uid() != rustix::process::geteuid().as_raw() || st.mode() & 0o022 != 0 {
+            return Err(io::Error::other(
+                "worker runtime parent is not owned by this user",
+            ));
+        }
+        let runtime = Self {
+            owner: None,
+            parent,
+            parent_id: (st.dev(), st.ino()),
+            token: start::nonce()?,
+            identity: None,
+        };
+        match rustix::fs::statat(&fd, runtime.name(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(Some(runtime)),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "worker runtime reservation is already occupied",
+            )),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn open_parent(&self) -> io::Result<OwnedFd> {
+        if !self.parent.is_absolute()
+            || self.token.len() != 32
+            || !self.token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(io::Error::other("invalid worker runtime reservation"));
+        }
+        let fd = open(&self.parent, dir_nofollow_flags(), Mode::empty())?;
+        let st = File::from(fd.try_clone()?).metadata()?;
+        if self.parent_id != (st.dev(), st.ino())
+            || st.uid() != rustix::process::geteuid().as_raw()
+            || st.mode() & 0o022 != 0
+        {
+            return Err(io::Error::other("worker runtime parent changed"));
+        }
+        Ok(fd)
+    }
+
+    fn name(&self) -> String {
+        format!("runtime-{}", self.token)
+    }
+
+    pub(crate) fn alias(&self) -> PathBuf {
+        Path::new("/tmp").join(format!("af-{}", self.token))
+    }
+
+    fn create(&mut self) -> io::Result<()> {
+        let parent = self.open_parent()?;
+        let name = self.name();
+        mkdirat(&parent, &name, Mode::from_raw_mode(0o700))?;
+        let fd = openat(&parent, &name, dir_nofollow_flags(), Mode::empty())?;
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700))?;
+        let st = File::from(fd).metadata()?;
+        self.identity = Some((st.dev(), st.ino()));
+        fsync(&parent)?;
+        Ok(())
+    }
+
+    pub(crate) fn publish_alias(&self) -> io::Result<()> {
+        if self.identity.is_none() {
+            return Err(io::Error::other("worker runtime has no directory identity"));
+        }
+        let alias = self.alias();
+        std::os::unix::fs::symlink(self.parent.join(self.name()), alias)
+    }
+
+    fn cleanup_alias(&self) -> io::Result<()> {
+        let alias = self.alias();
+        let initial = ignore_missing(fs::symlink_metadata(&alias))?;
+        if let Some(initial) = initial
+            && initial.is_symlink()
+            && initial.uid() == rustix::process::geteuid().as_raw()
+        {
+            let target = match fs::read_link(&alias) {
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => None,
+                result => ignore_missing(result)?,
+            };
+            if target.as_ref() == Some(&self.parent.join(self.name()))
+                && let Some(current) = ignore_missing(fs::symlink_metadata(&alias))?
+                && current.is_symlink()
+                && current.uid() == initial.uid()
+                && (current.dev(), current.ino()) == (initial.dev(), initial.ino())
+            {
+                ignore_missing(fs::remove_file(&alias))?;
+            }
+        }
+        let tmp = open(
+            "/tmp",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        fsync(tmp)?;
+        Ok(())
+    }
+
+    fn cleanup(&self) -> io::Result<()> {
+        let opened = self.open_parent();
+        if let Err(e) = &opened
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(io::Error::new(e.kind(), e.to_string()));
+        }
+        if self.identity.is_some() {
+            self.cleanup_alias()?;
+        }
+        let Ok(parent) = opened else {
+            return Ok(());
+        };
+        let name = self.name();
+        let fd = match openat(&parent, &name, dir_nofollow_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let fd = File::from(fd);
+        let st = fd.metadata()?;
+        if st.uid() != rustix::process::geteuid().as_raw() {
+            return Ok(());
+        }
+        match self.identity {
+            Some(id) if id == (st.dev(), st.ino()) => {
+                self.remove_runtime_tree(&parent, &name, &fd)?
+            }
+            Some(_) => return Ok(()),
+            None if self.owner.is_some() && st.mode() & 0o777 == 0o700 => {
+                ignore_missing(unlinkat(&parent, &name, AtFlags::REMOVEDIR).map_err(Into::into))?;
+            }
+            None => {
+                return Err(io::Error::other(
+                    "unpublished worker runtime directory lacks a matching reservation",
+                ));
+            }
+        }
+        fsync(&parent)?;
+        Ok(())
+    }
+
+    fn remove_runtime_tree(&self, parent: &OwnedFd, name: &str, dir: &File) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        #[cfg(not(target_os = "linux"))]
+        let path = self.parent.join(name);
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if let Some(kind) = ignore_missing(entry.file_type())? {
+                let remove = if kind.is_dir() {
+                    fs::remove_dir_all(entry.path())
+                } else {
+                    fs::remove_file(entry.path())
+                };
+                ignore_missing(remove)?;
+            }
+        }
+        let current = match openat(parent, name, dir_nofollow_flags(), Mode::empty()) {
+            Ok(fd) => File::from(fd).metadata()?,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let owned = dir.metadata()?;
+        if (current.dev(), current.ino()) == (owned.dev(), owned.ino()) {
+            ignore_missing(unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(Into::into))?;
+        }
+        Ok(())
+    }
+}
+
+fn ignore_missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn worker_path(scope_json: &ScopeJson) -> String {
+    let base_path = scope_json
+        .path_env
+        .clone()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        let prefix = exe_dir.to_string_lossy();
+        if base_path.is_empty() {
+            prefix.into_owned()
+        } else {
+            format!("{prefix}:{base_path}")
+        }
+    } else {
+        base_path
+    }
+}
+
 /// Build the child `Command` with CONTRACTS.md §5.4 environment rules.
 fn build_worker_command(
     argv: &[String],
@@ -3060,29 +4332,13 @@ fn build_worker_command(
     }
 
     // PATH: supervisor executable directory prepended to scope.json path_env (or inherited PATH).
-    let base_path = scope_json
-        .path_env
-        .clone()
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-    if let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-    {
-        let prefix = exe_dir.to_string_lossy();
-        let combined = if base_path.is_empty() {
-            prefix.into_owned()
-        } else {
-            format!("{prefix}:{base_path}")
-        };
-        cmd.env("PATH", combined);
-    } else if !base_path.is_empty() {
-        cmd.env("PATH", base_path);
+    let path = worker_path(scope_json);
+    if !path.is_empty() {
+        cmd.env("PATH", path);
     }
 
     cmd.env("AF_RUN", run);
     cmd.env("AF_SCOPE_LEAF", leaf_name);
-    cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
 
     // Non-test-seams builds strip all `AF_TEST_*` variables (CONTRACTS.md §5.4).
     #[cfg(not(feature = "test-seams"))]
@@ -3103,7 +4359,10 @@ fn build_worker_command(
 
 /// Build the `scope` object for `af doctor` (strictly read-only, deterministic).
 pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
-    let lock_evidence = Path::new("/proc/locks").is_file();
+    #[cfg(target_os = "linux")]
+    let lock_evidence = af_sandbox::cgroup::proc_locks_readable();
+    #[cfg(not(target_os = "linux"))]
+    let lock_evidence = false;
     #[cfg(target_os = "linux")]
     let landlock_ok = matches!(
         af_sandbox::landlock::probe(),
@@ -3131,13 +4390,13 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
     };
     if let Some(err) = run_scope_err {
         return json!({
-            "grade": "none",
-            "root": Value::Null,
-            "can_freeze": false,
-            "can_kill": false,
-            "lock_evidence": lock_evidence,
-            "containment": containment,
-            "error": err,
+                "grade": "none",
+                "root": Value::Null,
+                "can_freeze": false,
+                "can_kill": false,
+                "lock_evidence": lock_evidence,
+                "containment": containment,
+                "error": err,
         });
     }
     let sj = pinned_sj.or_else(|| {
@@ -3148,30 +4407,33 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
 
     match sj {
         Some(sj) => {
-            let can_freeze = sj.root.join("cgroup.freeze").exists();
-            let can_kill = sj.root.join("cgroup.kill").exists();
-            let grade =
-                if sj.grade == GRADE_A && can_freeze && can_kill && lock_evidence && landlock_ok {
-                    GRADE_A
-                } else {
-                    "none"
-                };
-            json!({
-                "grade": grade,
+            #[cfg(target_os = "linux")]
+            let error = Root::inspect_grade_a_root(&sj)
+                .err()
+                .map(|err| err.to_string());
+            #[cfg(not(target_os = "linux"))]
+            let error = Some("Grade A requires Linux cgroup v2".to_owned());
+            let available = error.is_none();
+            let mut report = json!({
+                "grade": if available && lock_evidence && landlock_ok { GRADE_A } else { "none" },
                 "root": sj.root,
-                "can_freeze": can_freeze,
-                "can_kill": can_kill,
+                "can_freeze": available,
+                "can_kill": available,
                 "lock_evidence": lock_evidence,
                 "containment": containment,
-            })
+            });
+            if let Some(error) = error {
+                report["error"] = json!(error);
+            }
+            report
         }
         None => json!({
-            "grade": "none",
-            "root": Value::Null,
-            "can_freeze": false,
-            "can_kill": false,
-            "lock_evidence": lock_evidence,
-            "containment": containment,
+                "grade": "none",
+                "root": Value::Null,
+                "can_freeze": false,
+                "can_kill": false,
+                "lock_evidence": lock_evidence,
+                "containment": containment,
         }),
     }
 }
@@ -3841,6 +5103,8 @@ pub struct ControlLeafGuard {
     leaf: Option<Leaf>,
     #[cfg(target_os = "linux")]
     orig_cgroup_procs: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    keeper_cgroup_procs: Option<PathBuf>,
     receipt_written: bool,
     takeover_on_drop: Arc<AtomicBool>,
 }
@@ -3854,7 +5118,11 @@ impl ControlLeafGuard {
         let migrated = self
             .orig_cgroup_procs
             .as_deref()
-            .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok());
+            .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok())
+            || self
+                .keeper_cgroup_procs
+                .as_deref()
+                .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok());
         #[cfg(not(target_os = "linux"))]
         let migrated = true;
 
@@ -3945,35 +5213,49 @@ pub enum WorkScopeContext {
     },
 }
 
+struct ControlScopeTarget<'a> {
+    dir: &'a RunDir,
+    leader: &'a Path,
+    common: &'a Path,
+    run: &'a str,
+}
+
 /// Enter `control-<pid>` under an already-held `run.lock` (CONTRACTS.md §5.2 item 1).
 pub fn enter_control_scope_locked(
     dir: &RunDir,
     leader: &Path,
     common: &Path,
     run: &str,
-    lock: &RunLock,
+    lock: RunLock,
     emit_verify_joined: bool,
-) -> Result<WorkScopeContext, (String, u8)> {
+    delegate: Option<&std::cell::Cell<bool>>,
+) -> Result<(WorkScopeContext, RunLock), (String, u8)> {
     enter_control_scope_locked_for_caller(
-        dir,
-        leader,
-        common,
-        run,
+        ControlScopeTarget {
+            dir,
+            leader,
+            common,
+            run,
+        },
         lock,
         emit_verify_joined,
+        delegate,
         principal::classify_scope_with_owner(Some(common), Some(run)),
     )
 }
 
 fn enter_control_scope_locked_for_caller(
-    dir: &RunDir,
-    leader: &Path,
-    common: &Path,
-    run: &str,
-    lock: &RunLock,
+    ControlScopeTarget {
+        dir,
+        leader,
+        common,
+        run,
+    }: ControlScopeTarget<'_>,
+    lock: RunLock,
     emit_verify_joined: bool,
+    delegate: Option<&std::cell::Cell<bool>>,
     (cls, owner): (principal::ScopeClass, principal::CallerScope),
-) -> Result<WorkScopeContext, (String, u8)> {
+) -> Result<(WorkScopeContext, RunLock), (String, u8)> {
     match cls {
         principal::ScopeClass::Error => Err((
             "scope_error: failed to inspect cgroup scope; refusing to proceed".to_owned(),
@@ -4001,8 +5283,8 @@ fn enter_control_scope_locked_for_caller(
                     ));
                 }
             }
-            check_intent_under_lock(dir, common, run, lock)?;
-            Ok(WorkScopeContext::InWorkerLeaf)
+            check_intent_under_lock(dir, common, run, &lock)?;
+            Ok((WorkScopeContext::InWorkerLeaf, lock))
         }
         principal::ScopeClass::Outside | principal::ScopeClass::ControlOrTaskLeaf => {
             // Fast path for legacy unscoped runs (no `<run_dir>/scope.json`).
@@ -4010,8 +5292,8 @@ fn enter_control_scope_locked_for_caller(
             if !seams::disabled("run_scope_pin") {
                 match read_scope_json(&run_dir) {
                     Ok(None) => {
-                        check_intent_under_lock(dir, common, run, lock)?;
-                        return Ok(WorkScopeContext::Unscoped);
+                        check_intent_under_lock(dir, common, run, &lock)?;
+                        return Ok((WorkScopeContext::Unscoped, lock));
                     }
                     Ok(Some(_)) => {}
                     Err(e) => {
@@ -4021,7 +5303,7 @@ fn enter_control_scope_locked_for_caller(
             }
 
             // Step 2 (pre-join): check abort.intent (promotes ONLY if still Outside!) & desired == live.
-            check_intent_under_lock(dir, common, run, lock)?;
+            check_intent_under_lock(dir, common, run, &lock)?;
             let bytes = dir
                 .read_ledger()
                 .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
@@ -4041,34 +5323,56 @@ fn enter_control_scope_locked_for_caller(
 
             let resolved = match resolve_run_scope(common, run) {
                 Ok(Some(r)) => r,
-                Ok(None) => return Ok(WorkScopeContext::Unscoped),
+                Ok(None) => return Ok((WorkScopeContext::Unscoped, lock)),
                 Err(InitError::NoScope(msg)) => return Err((format!("no_scope: {msg}"), 78)),
                 Err(InitError::Io(e)) => return Err((format!("scope error: {e}"), 1)),
             };
+
+            if needs_systemd_reexec(resolved.json.delegated) {
+                drop(lock);
+                if let Some(delegate) = delegate {
+                    delegate.set(true);
+                    return Err(("continue requires systemd delegation".into(), 1));
+                }
+                return Err(reexec_via_systemd(common));
+            }
 
             // Fault point right after lock check, BEFORE joining `control-<pid>` (CONTRACTS.md §13).
             seams::fault("control.checked")?;
 
             if matches!(cls, principal::ScopeClass::ControlOrTaskLeaf) {
-                return Ok(WorkScopeContext::OutsideScoped {
-                    resolved: Box::new(resolved),
-                    in_control_leaf: true,
-                    takeover_on_drop: None,
-                    _control_guard: None,
-                });
+                return Ok((
+                    WorkScopeContext::OutsideScoped {
+                        resolved: Box::new(resolved),
+                        in_control_leaf: true,
+                        takeover_on_drop: None,
+                        _control_guard: None,
+                    },
+                    lock,
+                ));
             }
 
             if seams::disabled("control_leaf") {
-                return Ok(WorkScopeContext::OutsideScoped {
-                    resolved: Box::new(resolved),
-                    in_control_leaf: false,
-                    takeover_on_drop: None,
-                    _control_guard: None,
-                });
+                return Ok((
+                    WorkScopeContext::OutsideScoped {
+                        resolved: Box::new(resolved),
+                        in_control_leaf: false,
+                        takeover_on_drop: None,
+                        _control_guard: None,
+                    },
+                    lock,
+                ));
             }
 
             #[cfg(target_os = "linux")]
             let orig_cgroup_procs = current_cgroup_procs_path(resolved.root.path());
+            #[cfg(target_os = "linux")]
+            let keeper_cgroup_procs = resolved
+                .root
+                .path()
+                .parent()
+                .filter(|_| resolved.json.delegated)
+                .map(|service| service.join("keeper/cgroup.procs"));
 
             let my_pid = std::process::id();
             let my_start = start_time_of(my_pid).unwrap_or(0);
@@ -4102,6 +5406,8 @@ fn enter_control_scope_locked_for_caller(
                 leaf: Some(leaf),
                 #[cfg(target_os = "linux")]
                 orig_cgroup_procs,
+                #[cfg(target_os = "linux")]
+                keeper_cgroup_procs,
                 receipt_written: false,
                 takeover_on_drop: Arc::clone(&takeover_on_drop),
             };
@@ -4173,12 +5479,15 @@ fn enter_control_scope_locked_for_caller(
                 return Err(err);
             }
 
-            Ok(WorkScopeContext::OutsideScoped {
-                resolved: Box::new(resolved),
-                in_control_leaf: true,
-                takeover_on_drop: Some(takeover_on_drop),
-                _control_guard: Some(Box::new(guard)),
-            })
+            Ok((
+                WorkScopeContext::OutsideScoped {
+                    resolved: Box::new(resolved),
+                    in_control_leaf: true,
+                    takeover_on_drop: Some(takeover_on_drop),
+                    _control_guard: Some(Box::new(guard)),
+                },
+                lock,
+            ))
         }
     }
 }
@@ -4914,6 +6223,52 @@ mod tests {
 
     const SAMPLE_RUN: &str = "0194b8c0-1234-7000-8000-000000000001";
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn continue_result_reads_from_the_spawned_writer() {
+        use std::process::Stdio;
+
+        const ENDPOINT: &str = "AF_TEST_CONTINUE_CHANNEL_FD";
+        let report = "continue result\n".repeat(2048);
+        if let Ok(fd) = std::env::var(ENDPOINT) {
+            let file =
+                af_sandbox::supervise::dup_inherited_fd_to_file(fd.parse().unwrap()).unwrap();
+            let mut socket = UnixStream::from(OwnedFd::from(file));
+            authorize_continue_resume(&mut socket, rustix::process::getppid().unwrap()).unwrap();
+            socket.write_all(report.as_bytes()).unwrap();
+            return;
+        }
+
+        let (receiver, writer) = UnixStream::pair().unwrap();
+        for socket in [&receiver, &writer] {
+            rustix::net::sockopt::set_socket_passcred(socket, true).unwrap();
+        }
+        receiver.set_read_timeout(Some(GATE_LOCK_TIMEOUT)).unwrap();
+        rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty()).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scope::tests::continue_result_reads_from_the_spawned_writer",
+            ])
+            .env(ENDPOINT, writer.as_raw_fd().to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(writer);
+        let mut channel = ContinueChannel {
+            socket: &receiver,
+            sender: rustix::process::Pid::from_child(&child),
+            forward_signals: false,
+        };
+        let mut challenge = [0; 16];
+        channel.read_exact(&mut challenge).unwrap();
+        (&receiver).write_all(&challenge).unwrap();
+        let mut actual = String::new();
+        channel.read_to_string(&mut actual).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(actual, report);
+    }
+
     #[test]
     fn worker_leaf_reuse_requires_the_target_run_owner() {
         let other_run = "0194b8c0-1234-7000-8000-000000000002";
@@ -4923,7 +6278,19 @@ mod tests {
             fs::create_dir_all(common.join("agent-flow").join("runs").join(run)).unwrap();
             let dir = RunDir::open(&common, run).unwrap();
             let lock = dir.lock().unwrap();
-            enter_control_scope_locked_for_caller(&dir, &common, &common, run, &lock, false, caller)
+            enter_control_scope_locked_for_caller(
+                ControlScopeTarget {
+                    dir: &dir,
+                    leader: &common,
+                    common: &common,
+                    run,
+                },
+                lock,
+                false,
+                None,
+                caller,
+            )
+            .map(|(ctx, _)| ctx)
         };
         let worker = (
             principal::ScopeClass::WorkerLeaf,
@@ -4947,17 +6314,33 @@ mod tests {
 
     #[test]
     fn parse_scope_init_variants() {
-        assert_eq!(parse(&["init"]), Some(ScopeCommand::Init { root: None }));
+        assert_eq!(
+            parse(&["init"]),
+            Some(ScopeCommand::Init {
+                root: None,
+                delegate: false
+            })
+        );
+        assert_eq!(
+            parse(&["init", "--delegate"]),
+            Some(ScopeCommand::Init {
+                root: None,
+                delegate: true
+            })
+        );
+        assert_eq!(parse(&["keeper"]), Some(ScopeCommand::Keeper));
         assert_eq!(
             parse(&["init", "--root", "/sys/fs/cgroup/afdesk"]),
             Some(ScopeCommand::Init {
-                root: Some(PathBuf::from("/sys/fs/cgroup/afdesk"))
+                root: Some(PathBuf::from("/sys/fs/cgroup/afdesk")),
+                delegate: false
             })
         );
         assert_eq!(
             parse(&["init", "--root", "relative/path"]),
             Some(ScopeCommand::Init {
-                root: Some(PathBuf::from("relative/path"))
+                root: Some(PathBuf::from("relative/path")),
+                delegate: false
             })
         );
         for bad in [
@@ -4967,10 +6350,249 @@ mod tests {
             &["init", "--root", ""][..],
             &["init", "--root", "--bogus"][..],
             &["init", "--root", "/a", "--root", "/b"][..],
+            &["init", "--root", "/a", "--delegate"][..],
+            &["init", "--delegate", "--root", "/a"][..],
             &["init", "--unknown"][..],
         ] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn systemd_environment_decodes_quoted_config_paths() {
+        let output = br#"HOME=/home/user
+XDG_CONFIG_HOME=$'/tmp/config with spaces/%i $\x27quote\047 "double"\\dir\tline\nnext'
+"#;
+        assert_eq!(
+            systemd_config_from_environment(output),
+            Some(PathBuf::from(
+                "/tmp/config with spaces/%i $'quote' \"double\"\\dir\tline\nnext"
+            ))
+        );
+        assert_eq!(
+            systemd_config_from_environment(
+                br#"HOME="/tmp/home \$literal\"quote"
+XDG_CONFIG_HOME=''
+"#
+            ),
+            Some(PathBuf::from("/tmp/home $literal\"quote/.config"))
+        );
+        assert_eq!(systemd_config_from_environment(b"HOME=relative\n"), None);
+    }
+
+    #[test]
+    fn worker_path_prefers_the_run_pin_over_the_parent_environment() {
+        let config: ScopeJson = serde_json::from_value(json!({
+            "schema": 1,
+            "root": "/sys/fs/cgroup/afdesk",
+            "grade": "A",
+            "delegated": true,
+            "path_env": "/pinned tool/bin:/usr/bin"
+        }))
+        .unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let expected = format!(
+            "{}:/pinned tool/bin:/usr/bin",
+            executable.parent().unwrap().display()
+        );
+        assert_eq!(worker_path(&config), expected);
+        let command = build_worker_command(
+            &["true".into()],
+            None,
+            None,
+            SAMPLE_RUN,
+            "worker-1",
+            &config,
+        );
+        assert!(command.get_envs().any(|(key, value)| key == "PATH" && value == Some(std::ffi::OsStr::new(&expected))));
+    }
+
+    #[test]
+    fn worker_runtime_directory_rejects_real_entries_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::SocketAddr;
+
+        let parent = std::env::temp_dir().join(start::nonce().unwrap());
+        fs::create_dir(&parent).unwrap();
+        let mut runtime = WorkerRuntimeDir::plan(&parent).unwrap().unwrap();
+        let path = runtime.parent.join(runtime.name());
+        let target = parent.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("sentinel"), "keep").unwrap();
+        assert!(runtime.create().is_err());
+        assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"keep");
+        fs::remove_dir_all(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(runtime.create().is_err());
+        fs::remove_file(&path).unwrap();
+
+        runtime.create().unwrap();
+        assert!(fs::read_dir(&path).unwrap().next().is_none());
+        runtime.publish_alias().unwrap();
+        let alias = runtime.alias();
+        let socket_path = alias.join("provider.sock");
+        assert!(SocketAddr::from_pathname(&socket_path).is_ok());
+        {
+            #[cfg(target_os = "linux")]
+            let _socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            fs::write(&socket_path, b"runtime file").unwrap();
+            assert!(path.join("provider.sock").exists());
+        }
+        symlink(&target, path.join("link")).unwrap();
+        runtime.cleanup().unwrap();
+        runtime.cleanup().unwrap();
+        assert!(!alias.is_symlink());
+        assert!(!path.exists());
+        assert!(target.is_dir());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn worker_runtime_sidecar_can_cleanup_with_a_corrupt_leaf_receipt() {
+        let common = std::env::temp_dir().join(start::nonce().unwrap());
+        let parent = worker_runtime_parent(&common, SAMPLE_RUN);
+        fs::create_dir_all(&parent).unwrap();
+        LeafReceipt::prepare_task(&common, SAMPLE_RUN, "worker-1", "t1", 1).unwrap();
+        let runtime = WorkerRuntimeDir::prepare(&common, SAMPLE_RUN, "worker-1", &parent)
+            .unwrap()
+            .unwrap();
+        runtime.publish_alias().unwrap();
+        fs::write(parent.join("worker-1.json"), b"corrupt").unwrap();
+        let alias = runtime.alias();
+        assert!(alias.is_dir());
+
+        remove_all_receipts_checked(&common, SAMPLE_RUN).unwrap();
+        assert!(!alias.is_symlink());
+        assert!(!parent.exists());
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn task_scope_admission_precedes_launch_publication() {
+        let common = std::env::temp_dir().join(start::nonce().unwrap());
+        let scope = worker_runtime_parent(&common, SAMPLE_RUN);
+        fs::create_dir_all(&scope).unwrap();
+        let leaf = "task-t1-1";
+        let receipt = LeafReceipt::prepare_task(&common, SAMPLE_RUN, leaf, "t1", 1).unwrap();
+        let receipt_path = scope.join(format!("{leaf}.json"));
+        fs::remove_file(&receipt_path).unwrap();
+        fs::create_dir(&receipt_path).unwrap();
+        let published = std::cell::Cell::new(false);
+        let publish = |admitted| {
+            assert_eq!(
+                read_receipt_checked(&common, SAMPLE_RUN, leaf)?,
+                Some(admitted)
+            );
+            published.set(true);
+            Ok(())
+        };
+        let child = receipt.supervisor;
+        assert!(
+            receipt
+                .admit_task_then(&common, child, "provider", publish)
+                .is_err()
+        );
+        assert!(!published.get());
+
+        fs::remove_dir(receipt_path).unwrap();
+        receipt
+            .admit_task_then(&common, child, "provider", publish)
+            .unwrap();
+        assert!(published.get());
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn task_runtime_can_be_reclaimed_after_the_ledger_prefix_is_lost() {
+        let root = std::env::temp_dir().join(start::nonce().unwrap());
+        let common = root.join("repo");
+        let scope = worker_runtime_parent(&common, SAMPLE_RUN);
+        fs::create_dir_all(&scope).unwrap();
+        let ledger = scope.parent().unwrap().join("ledger.jsonl");
+        let leaf = "task-t1-2";
+        let parent = root
+            .join(format!("task-{SAMPLE_RUN}-t1-g2"))
+            .join("scratch");
+        fs::create_dir_all(&parent).unwrap();
+        LeafReceipt::prepare_task(&common, SAMPLE_RUN, leaf, "t1", 2).unwrap();
+        let runtime = WorkerRuntimeDir::prepare(&common, SAMPLE_RUN, leaf, &parent)
+            .unwrap()
+            .unwrap();
+        runtime.publish_alias().unwrap();
+        let runtime_path = runtime.alias().canonicalize().unwrap();
+        fs::write(runtime_path.join("owned"), b"data").unwrap();
+        fs::write(ledger, b"corrupt\n").unwrap();
+
+        let sidecar_path = scope.join(format!("{leaf}.runtime"));
+        let sidecar = fs::read(&sidecar_path).unwrap();
+        let mut wrong_owner: Value = serde_json::from_slice(&sidecar).unwrap();
+        wrong_owner["owner"]["leaf"] = json!("task-t1-3");
+        fs::write(&sidecar_path, serde_json::to_vec(&wrong_owner).unwrap()).unwrap();
+        assert!(
+            remove_worker_runtime_at(
+                &open(&scope, dir_nofollow_flags(), Mode::empty()).unwrap(),
+                &common,
+                SAMPLE_RUN,
+                leaf,
+            )
+            .is_err()
+        );
+        assert!(runtime_path.join("owned").exists());
+        assert!(runtime.alias().is_symlink());
+
+        fs::write(sidecar_path, sidecar).unwrap();
+        remove_all_receipts_checked(&common, SAMPLE_RUN).unwrap();
+        remove_all_receipts_checked(&common, SAMPLE_RUN).unwrap();
+        assert!(!runtime.alias().is_symlink());
+        assert!(!runtime_path.exists());
+        assert!(!scope.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn worker_runtime_cleanup_preserves_replaced_paths() {
+        use std::os::unix::fs::symlink;
+
+        let parent = std::env::temp_dir().join(start::nonce().unwrap());
+        fs::create_dir(&parent).unwrap();
+        let mut runtime = WorkerRuntimeDir::plan(&parent).unwrap().unwrap();
+        runtime.create().unwrap();
+        runtime.publish_alias().unwrap();
+        let alias = runtime.alias();
+        let path = runtime.parent.join(runtime.name());
+        fs::rename(&path, parent.join("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("sentinel"), "keep").unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&parent, &alias).unwrap();
+
+        runtime.cleanup().unwrap();
+        assert_eq!(fs::read_link(&alias).unwrap(), parent);
+        assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"keep");
+        fs::remove_file(alias).unwrap();
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn systemd_exec_path_escapes_and_wraps_special_executable_names() {
+        assert_eq!(
+            systemd_exec_path(Path::new("/usr/local/bin/af")),
+            "\"/usr/local/bin/af\""
+        );
+        assert_eq!(
+            systemd_exec_path(Path::new("/tmp/af path %i ${HOME}")),
+            "\"/tmp/af path %%i ${HOME}\""
+        );
+        assert_eq!(
+            systemd_exec_path(Path::new("/tmp/af path %i \"quoted\" ${HOME}")),
+            "/bin/sh -c 'exec \"$@\"' sh \"/tmp/af path %%i \\\"quoted\\\" ${HOME}\""
+        );
+        assert_eq!(
+            systemd_exec_path(Path::new("/tmp/af's\\bin")),
+            "/bin/sh -c 'exec \"$@\"' sh \"/tmp/af's\\\\bin\""
+        );
     }
 
     #[test]

@@ -3561,6 +3561,7 @@ pub struct Context<'a> {
     pub common: &'a Path,
     pub ctl: &'a Ctl,
     pub record: &'a KitRecord,
+    pub delegate: &'a std::cell::Cell<bool>,
     /// Parents whose host configuration names must not resolve into the
     /// writable set (HOME, leader, int ws).
     pub protect: Vec<PathBuf>,
@@ -4358,13 +4359,22 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         if scope_ctx.is_none() && root.is_dir() {
             cleanup_failed |= !sweep_scoped(cx.dir, cx.common, cx.run, &lock, &root, false);
         }
-        if scope_ctx.is_none() {
-            scope_ctx = Some(crate::scope::enter_control_scope_locked(
-                cx.dir, cx.leader, cx.common, cx.run, &lock, true,
-            )?);
+        let lock = if scope_ctx.is_none() {
+            let (context, lock) = crate::scope::enter_control_scope_locked(
+                cx.dir,
+                cx.leader,
+                cx.common,
+                cx.run,
+                lock,
+                true,
+                Some(cx.delegate),
+            )?;
+            scope_ctx = Some(context);
+            lock
         } else {
             crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
-        }
+            lock
+        };
         let n = members.len();
         let is_unscoped = matches!(
             scope_ctx.as_ref(),

@@ -82,7 +82,11 @@ fn executable(path: &Path) -> bool {
 
 /// First line of `<path> --version` (stdout, else stderr), bounded in time.
 fn probe_version(path: &Path) -> Option<String> {
-    let mut child = Command::new(path)
+    probe_version_command(&mut Command::new(path))
+}
+
+fn probe_version_command(cmd: &mut Command) -> Option<String> {
+    let mut child = cmd
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -119,6 +123,69 @@ fn pin(path: &Path) -> Value {
         "version": probe_version(path),
         "sha256": digest,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub const SYSTEMD_RUN_PATHS: [&str; 2] = ["/usr/bin/systemd-run", "/bin/systemd-run"];
+
+/// 고정 시스템 경로의 OS 소유 ELF를 연다. 마지막 구성요소의 심볼릭 링크는 따라가지 않는다.
+#[cfg(target_os = "linux")]
+pub fn open_systemd_run(path: &Path) -> std::io::Result<fs::File> {
+    use std::io::{Error, Seek};
+    use std::os::unix::fs::MetadataExt;
+
+    if !SYSTEMD_RUN_PATHS
+        .iter()
+        .any(|candidate| path == Path::new(candidate))
+    {
+        return Err(Error::other("invalid systemd-run pin path"));
+    }
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    let mut file = fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o6022 != 0 || meta.mode() & 0o111 == 0 {
+        return Err(Error::other("systemd-run is not an OS-owned executable"));
+    }
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    if magic != *b"\x7fELF" {
+        return Err(Error::other("systemd-run is not an ELF executable"));
+    }
+    file.rewind()?;
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_systemd_run(excluded: &Excluded) -> Value {
+    use std::os::fd::AsRawFd;
+
+    for candidate in SYSTEMD_RUN_PATHS {
+        let Ok(path) = fs::canonicalize(candidate) else {
+            continue;
+        };
+        if excluded.contains(&path).is_some() {
+            continue;
+        }
+        let Ok(mut file) = open_systemd_run(&path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let version = probe_version_command(
+            Command::new(format!("/proc/self/fd/{}", file.as_raw_fd())).env_clear(),
+        );
+        return json!({"path": path, "version": version, "sha256": crate::fsutil::sha256_hex(&bytes)});
+    }
+    Value::Null
 }
 
 /// Pins for `entries`; `explicit` holds `--toolchain name=<abs>` choices

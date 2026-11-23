@@ -6,7 +6,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use af_core::ledger::{Record, sha256_hex};
 use af_core::record::{ManagedAllocated, Payload};
@@ -474,7 +475,111 @@ fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result
     Ok(())
 }
 
-fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
+fn prepare_directory(path: &Path) -> Result<(), Fail> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(path).map_err(io_fail)?.is_dir() {
+                Ok(())
+            } else {
+                Err(fail(format!(
+                    "managed {} is not a directory",
+                    path.display()
+                )))
+            }
+        }
+        Err(err) => Err(io_fail(err)),
+    }
+}
+
+struct PendingAllocation<'a> {
+    seq: u64,
+    task: &'a str,
+    allocation: &'a ManagedAllocated,
+    cost: Option<&'a af_core::record::CostCall>,
+}
+
+impl<'a> PendingAllocation<'a> {
+    fn find(records: &'a [Record], task: &str, attempt: u64) -> Option<Self> {
+        use af_core::record::{CostKind, CostStatus};
+        let mut allocations = records.iter().filter_map(|r| match &r.payload {
+            Payload::ManagedAllocated(a)
+                if r.task.as_deref() == Some(task) && a.attempt == attempt =>
+            {
+                Some((r, a))
+            }
+            _ => None,
+        });
+        let (record, allocation) = allocations.next()?;
+        if allocations.next().is_some()
+            || check_current(records, task, allocation).is_err()
+            || records.iter().any(|r| {
+                r.task == record.task
+                    && r.attempt == Some(attempt)
+                    && matches!(
+                        r.payload,
+                        Payload::ManagedStarted(_)
+                            | Payload::ManagedStopped(_)
+                            | Payload::ManagedApplied(_)
+                    )
+            })
+        {
+            return None;
+        }
+        let mut costs = records.iter().filter_map(|r| match &r.payload {
+            Payload::CostCall(call)
+                if r.seq > record.seq
+                    && r.task == record.task
+                    && r.attempt == Some(attempt)
+                    && call.kind == CostKind::Worker
+                    && call.node_invocation.as_deref() == Some(&allocation.invocation) =>
+            {
+                Some(call)
+            }
+            _ => None,
+        });
+        let cost = costs.next();
+        if cost.is_some_and(|call| call.status != CostStatus::Incomplete) || costs.next().is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            seq: record.seq,
+            task: record.task.as_deref()?,
+            allocation,
+            cost,
+        })
+    }
+
+    fn pre_launch_records(&self, records: &[Record]) -> Vec<Record> {
+        records.iter().filter(|r| {
+            r.seq != self.seq && !matches!(&r.payload, Payload::CostCall(c) if self.cost.is_some_and(|cost| c.call_id == cost.call_id))
+        }).cloned().collect()
+    }
+
+    fn journal_unclaimed(&self) -> bool {
+        let parent = Path::new(&self.allocation.path).parent();
+        parent
+            .zip(matching_snapshot(self.allocation).ok())
+            .is_some_and(|(parent, (intent, allocation))| {
+                matches!(
+                    journal::observe_launch_owner(
+                        &parent.join(journal::MANAGED_JOURNAL),
+                        &intent,
+                        &allocation
+                    ),
+                    Ok(None)
+                )
+            })
+    }
+}
+
+fn launch(
+    cx: &Context,
+    provider: &str,
+    branch: Option<&str>,
+    resolved: Option<&crate::scope::ResolvedScope>,
+) -> Outcome {
     let backend = af_sandbox::probe();
     if !matches!(backend, af_sandbox::Backend::Landlock { abi } if abi >= 6) {
         return Err(fail(
@@ -486,12 +591,27 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)?;
     let records = cx.read()?;
     let fan = parallel(&records);
-    if runsel::ended(&records) || (!fan && allocated(&records).is_some()) {
+    let previous = if fan {
+        branch.and_then(|task| {
+            let attempt = crate::scope::latest_attempt_for_task(&records, task)?;
+            Some((task, allocation_of(&records, task, attempt)?))
+        })
+    } else {
+        allocated(&records)
+    };
+    let recovery = previous.and_then(|(task, allocation)| {
+        resolved.and_then(|_| PendingAllocation::find(&records, task, allocation.attempt))
+    });
+    if runsel::ended(&records) || (previous.is_some() && recovery.is_none()) {
         return Err(fail(
             "managed generation already allocated; never re-spawn it; use --collect or status",
         ));
     }
-    let state = af_core::next::fold(&records);
+    let pending_records = recovery
+        .as_ref()
+        .map(|pending| pending.pre_launch_records(&records));
+    let launch_records = pending_records.as_deref().unwrap_or(&records);
+    let state = af_core::next::fold(launch_records);
     // A branch launch (proposal parallel-fanout §3.2): only the attempt its
     // instance reserved and waits for, never a launched generation again,
     // within `policy.max_parallel` concurrent branches.
@@ -507,7 +627,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
                 .policy()
                 .and_then(|p| p.limits.max_parallel)
                 .unwrap_or(1) as usize;
-            if running(&records) >= max {
+            if running(launch_records) >= max {
                 return Err(fail(format!(
                     "max_parallel {max} branches are running; launch {task} after one stops"
                 )));
@@ -564,6 +684,12 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
             (attempt.task.clone(), attempt.attempt)
         }
     };
+    if resolved.is_some() && cancelled(&records, &task, n) {
+        return Err(fail(format!("attempt_cancelled: {task} attempt {n}")));
+    }
+    if resolved.is_some() && crate::scope::latest_attempt_for_task(&records, &task) != Some(n) {
+        return Err(fail(format!("stale_attempt: {task} attempt {n}")));
+    }
     let generation: u32 = if spawn.is_some() {
         u32::try_from(n).map_err(io_fail)?
     } else {
@@ -636,7 +762,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     let budget = state
         .policy()
         .and_then(|p| p.limits.controller_budget.clone());
-    af_core::budget::admission(&records, budget.as_ref(), 1)
+    af_core::budget::admission(launch_records, budget.as_ref(), 1)
         .map_err(|_| fail("managed worker budget admission refused"))?;
     let reserved = budget.as_ref().and_then(af_core::budget::reservation_usd);
     let parent = integration
@@ -649,6 +775,10 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(io_fail(e)),
+    }
+    let scratch = parent.join("scratch");
+    if resolved.is_some() {
+        prepare_directory(&scratch)?;
     }
     let journal_path = parent.join(journal::MANAGED_JOURNAL);
     match fs::create_dir(&journal_path) {
@@ -694,15 +824,26 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         expected_integration: expected.clone(),
         manifest_digest: digest,
     };
-    cx.append(
-        &lock,
-        "managed.allocated",
-        serde_json::to_value(&a).map_err(io_fail)?,
-        &task,
-        n,
-    )?;
-    for name in ["home", "scratch"] {
-        fs::create_dir(parent.join(name)).map_err(io_fail)?;
+    if recovery
+        .as_ref()
+        .is_some_and(|pending| pending.task != task || pending.allocation != &a)
+    {
+        return Err(unknown());
+    }
+    let mut allocation_fact = if recovery.is_none() {
+        Some(rec(
+            "managed.allocated",
+            serde_json::to_value(&a).map_err(io_fail)?,
+            &task,
+            n,
+        ))
+    } else {
+        None
+    };
+    let mut launch_facts = Vec::new();
+    prepare_directory(&parent.join("home"))?;
+    if resolved.is_none() {
+        prepare_directory(&scratch)?;
     }
     let view = match &spawn {
         Some((task, _, _)) => state.instance_view(task).ok_or_else(unknown)?,
@@ -710,8 +851,9 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     };
     let render = interp::render_now(&cx.dir, &cx.run, &view, &cx.root)
         .ok_or_else(|| fail("managed render unavailable"))?;
+    let launch_binding = binding(at_launch(&records, &task, n), &inv, n, &expected);
     let mut suffix = render.suffix.clone();
-    suffix.push_str(&format!("\nManaged task checkout: {}. Commit exact work history in its private Git. Leave a schema-1 final handoff at .agent-flow-scratch/handoff.json with binding {} (replace sha with the exact final commit), objective and open_decisions: []. This first unit does not support open decisions. The handoff is a candidate, never completion evidence. No external server or host broker is supported.\n", allocation.path.display(), binding(&records, &inv, n, &expected)));
+    suffix.push_str(&format!("\nManaged task checkout: {}. Commit exact work history in its private Git. Leave a schema-1 final handoff at .agent-flow-scratch/handoff.json with binding {} (replace sha with the exact final commit), objective and open_decisions: []. This first unit does not support open decisions. The handoff is a candidate, never completion evidence. No external server or host broker is supported.\n", allocation.path.display(), launch_binding));
     // One set of names per launch: a sibling branch's launch (another process
     // in the same run) or a later attempt never replaces the file this
     // worker's argv, its sandbox input rules and its `render_ref` name.
@@ -799,24 +941,36 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         return Err(fail("managed render_overflow; no worker launched"));
     }
     let (placement, channel, delivery, _) = af_review::launch::delivery(provider);
-    cx.append(&lock, "render.emitted", json!({"invocation": inv, "attempt": n, "role": "worker", "render_digest": sha256_hex(combined.as_bytes()), "prefix_digest": sha256_hex(render.prefix.as_bytes()), "suffix_digest": sha256_hex(suffix.as_bytes()), "prefix_bytes": render.prefix.len(), "suffix_bytes": suffix.len(), "est_tokens": estimated, "placement": placement, "delivery": delivery, "channel": channel, "suffix_delivery": "guaranteed", "render_ref": {"path": format!("runs/{}/render/{combined_name}", cx.run), "sha256": sha256_hex(combined.as_bytes())}, "prompt_ref": {"ref": prompt_ref, "sha256": bundle.graph.prompts.get(&prompt_ref)}, "skills": skills, "budget": {"per_node_max": 131072, "used": used, "over": used > 131072}, "truncated": [], "kit_version": VERSION}), &task, n)?;
+    launch_facts.push(rec("render.emitted", json!({"invocation": inv, "attempt": n, "role": "worker", "render_digest": sha256_hex(combined.as_bytes()), "prefix_digest": sha256_hex(render.prefix.as_bytes()), "suffix_digest": sha256_hex(suffix.as_bytes()), "prefix_bytes": render.prefix.len(), "suffix_bytes": suffix.len(), "est_tokens": estimated, "placement": placement, "delivery": delivery, "channel": channel, "suffix_delivery": "guaranteed", "render_ref": {"path": format!("runs/{}/render/{combined_name}", cx.run), "sha256": sha256_hex(combined.as_bytes())}, "prompt_ref": {"ref": prompt_ref, "sha256": bundle.graph.prompts.get(&prompt_ref)}, "skills": skills, "budget": {"per_node_max": 131072, "used": used, "over": used > 131072}, "truncated": [], "kit_version": VERSION}), &task, n));
     if af_core::secret::argv_secret(&args).is_some() {
         return Err(fail("secret_shaped managed argv rejected before launch"));
     }
     let argv_digest = sha256_hex(&serde_json::to_vec(&args).map_err(io_fail)?);
-    let mut call = json!({"call_id": start::nonce().map_err(io_fail)?, "kind": "worker", "model_requested": model, "model_observed": null, "kit_version": VERSION, "status": "incomplete", "attempt": n, "node_invocation": inv, "started": crate::now_rfc3339(), "ended": null, "usd": null});
-    if let Some(v) = reserved {
-        call["reserved_usd"] = json!(v);
-    }
-    if spawn.is_some() {
+    let prior_cost = recovery.as_ref().and_then(|pending| pending.cost);
+    let mut call = if let Some(cost) = prior_cost {
+        if spawn.is_none()
+            || cost.model_requested.as_deref() != Some(&model)
+            || cost.reserved_usd != reserved
+        {
+            return Err(unknown());
+        }
+        serde_json::to_value(cost).map_err(io_fail)?
+    } else {
+        let mut call = json!({"call_id": start::nonce().map_err(io_fail)?, "kind": "worker", "model_requested": model, "model_observed": null, "kit_version": VERSION, "status": "incomplete", "attempt": n, "node_invocation": inv, "started": crate::now_rfc3339(), "ended": null, "usd": null});
+        if let Some(v) = reserved {
+            call["reserved_usd"] = json!(v);
+        }
+        call
+    };
+    if spawn.is_some() && prior_cost.is_none() {
         // The durable pre-reservation under the same run lock as admission
         // (§16.3): a concurrent branch launch reads this debit.
-        cx.append(&lock, "cost.call", call.clone(), &task, n)?;
+        launch_facts.push(rec("cost.call", call.clone(), &task, n));
     }
     let paths = af_sandbox::ManagedWorkerPaths {
         checkout: allocation.path.clone(),
         provider_home: parent.join("home"),
-        scratch: parent.join("scratch"),
+        scratch: scratch.clone(),
         toolchain_dirs: vec![],
         input_files: vec![
             PathBuf::from(&provider_path),
@@ -835,10 +989,9 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     };
     let mut profile =
         af_sandbox::managed_worker_profile(&paths, &af_sandbox::system_view()).map_err(io_fail)?;
-    profile.env.push((
-        "AF_MANAGED_BINDING".into(),
-        binding(&records, &inv, n, &expected).to_string(),
-    ));
+    profile
+        .env
+        .push(("AF_MANAGED_BINDING".into(), launch_binding.to_string()));
     for key in af_review::launch::auth_env(provider) {
         if let Ok(value) = std::env::var(key) {
             profile.env.push(((*key).into(), value));
@@ -846,51 +999,164 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     }
     let mut argv: Vec<OsString> = vec![provider_path.clone().into()];
     argv.extend(args.iter().map(OsString::from));
-    drop(lock);
+    let leaf_name = format!("task-{task}-{n}");
+    if let Some(resolved) = resolved {
+        profile.env.retain(|(key, _)| key != "PATH");
+        profile
+            .env
+            .push(("PATH".into(), crate::scope::worker_path(&resolved.json)));
+        profile.env.push(("AF_RUN".into(), cx.run.clone()));
+        profile
+            .env
+            .push(("AF_SCOPE_LEAF".into(), leaf_name.clone()));
+        if let Some(state_root) = &resolved.json.state_root {
+            profile.env.push((
+                "AGENT_FLOW_STATE_ROOT".into(),
+                state_root.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    let scoped_task = if let Some(resolved) = resolved {
+        let previous_receipt =
+            crate::scope::read_receipt_checked(&cx.w.common, &cx.run, &leaf_name)
+                .map_err(io_fail)?;
+        if previous_receipt
+            .as_ref()
+            .is_some_and(|r| crate::scope::receipt_supervisor_alive(r) || r.state != "preparing")
+        {
+            return Err(fail(format!(
+                "already_running: {leaf_name} has a live supervisor"
+            )));
+        }
+        let leaf = resolved
+            .root
+            .scope(&cx.run)
+            .and_then(|scope| scope.leaf(&leaf_name))
+            .map_err(io_fail)?;
+        if leaf.populated().map_err(io_fail)? {
+            return Err(fail(format!("already_running: {leaf_name} is populated")));
+        }
+        if previous_receipt.is_some() {
+            crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, &leaf_name)
+                .map_err(io_fail)?;
+        }
+        let prepared = (|| {
+            let receipt = crate::scope::LeafReceipt::prepare_task(
+                &cx.w.common,
+                &cx.run,
+                &leaf_name,
+                &task,
+                n,
+            )?;
+            let runtime = crate::scope::WorkerRuntimeDir::prepare(
+                &cx.w.common,
+                &cx.run,
+                &leaf_name,
+                &scratch,
+            )?;
+            if let Some(runtime) = &runtime {
+                profile.env.push((
+                    "XDG_RUNTIME_DIR".into(),
+                    runtime.alias().to_string_lossy().into_owned(),
+                ));
+            }
+            Ok::<_, io::Error>((receipt, runtime))
+        })();
+        match prepared {
+            Ok((receipt, runtime)) => Some((leaf, receipt, runtime)),
+            Err(e) => {
+                if leaf.remove().unwrap_or(false) {
+                    let _ = crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, &leaf_name);
+                }
+                return Err(io_fail(e));
+            }
+        }
+    } else {
+        None
+    };
+    let mut admission_lock = Mutex::new(if scoped_task.is_some() {
+        Some(lock)
+    } else {
+        launch_facts.splice(0..0, allocation_fact.take());
+        verify::append_held(
+            &cx.dir,
+            &lock,
+            &cx.run,
+            std::mem::take(&mut launch_facts),
+            &[],
+        )?;
+        drop(lock);
+        None
+    });
     supervise::interrupt_handlers(true);
-    let outcome = af_sandbox::execute_admitted(
-        backend,
-        &profile,
-        &[],
-        &argv,
-        supervise::Limits {
-            timeout: Duration::from_secs(limit_from(
-                seam_value(|key| std::env::var(key).ok()).as_deref(),
-            )),
-            grace: Duration::from_secs(1),
-            output_limit: 1024 * 1024,
-        },
-        &mut |id| {
-            let lock = cx
+    let limits = supervise::Limits {
+        timeout: Duration::from_secs(limit_from(
+            seam_value(|key| std::env::var(key).ok()).as_deref(),
+        )),
+        grace: Duration::from_secs(1),
+        output_limit: 1024 * 1024,
+    };
+    let admitted_receipt = Mutex::new(None);
+    let mut admit = |id: supervise::ProcessIdentity| {
+        let scoped = admission_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let legacy;
+        let lock = if let Some(lock) = scoped.as_ref() {
+            crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, lock)
+                .map_err(|e| io::Error::other(e.0))?;
+            if cx.dir.has_checked("aborted.json")? {
+                return Err(io::Error::other("run is already aborted"));
+            }
+            lock
+        } else {
+            legacy = cx
                 .dir
                 .lock_timeout_with_stale_or_frozen(crate::seams::lock_deadline(
                     Duration::from_secs(60),
                 ))
                 .map_err(|e| io::Error::new(e.kind(), format!("busy: run {} lock: {e}", cx.run)))?;
+            &legacy
+        };
+        if scoped.is_none() || previous.is_some() {
             let records = cx.read().map_err(|e| io::Error::other(e.0))?;
             check_current(&records, &task, &a).map_err(|e| io::Error::other(e.0))?;
-            let me = std::process::id();
-            let start = supervise::start_time_of(me)
-                .ok_or_else(|| io::Error::other("supervisor start time unavailable"))?;
-            let owner = LaunchOwner {
-                boot_epoch: id.boot_epoch.to_string(),
-                attempt: n,
-                invocation: inv.clone(),
-                supervisor: Process {
-                    pid: me,
-                    start_time: start,
-                    pgid: rustix::process::getpgrp()
-                        .as_raw_nonzero()
-                        .get()
-                        .try_into()
-                        .map_err(io::Error::other)?,
-                },
-                child: Process {
-                    pid: id.pid,
-                    start_time: id.start_time,
-                    pgid: id.pgid,
-                },
-            };
+        }
+        let me = std::process::id();
+        let start = supervise::start_time_of(me)
+            .ok_or_else(|| io::Error::other("supervisor start time unavailable"))?;
+        let owner = LaunchOwner {
+            boot_epoch: id.boot_epoch.to_string(),
+            attempt: n,
+            invocation: inv.clone(),
+            supervisor: Process {
+                pid: me,
+                start_time: start,
+                pgid: rustix::process::getpgrp()
+                    .as_raw_nonzero()
+                    .get()
+                    .try_into()
+                    .map_err(io::Error::other)?,
+            },
+            child: Process {
+                pid: id.pid,
+                start_time: id.start_time,
+                pgid: id.pgid,
+            },
+        };
+        let publish = |receipt| {
+            if let Some(receipt) = receipt {
+                if let Some((_, _, Some(runtime))) = &scoped_task {
+                    runtime.publish_alias()?;
+                }
+                *admitted_receipt
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
+            }
+            if let Some(fact) = allocation_fact.take() {
+                verify::append_held(&cx.dir, lock, &cx.run, vec![fact], &[])
+                    .map_err(|e| io::Error::other(e.0))?;
+            }
             if journal
                 .claim_launch(&intent, &allocation, owner)
                 .map_err(io::Error::other)?
@@ -899,7 +1165,8 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
                 return Err(io::Error::other("generation already launched"));
             }
             let started = json!({"generation": generation, "invocation": inv, "attempt": n, "provider": provider, "model_requested": model, "provider_path": provider_path, "provider_version": provider_version, "provider_digest": provider_digest, "argv_digest": argv_digest, "boot_epoch": id.boot_epoch.to_string(), "namespace_dev": ns.0, "namespace_ino": ns.1, "supervisor_pid": me, "supervisor_start": start});
-            let mut facts = vec![
+            let mut facts = std::mem::take(&mut launch_facts);
+            facts.extend([
                 rec("managed.started", started, &task, n),
                 rec(
                     "worker.started",
@@ -907,19 +1174,107 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
                     &task,
                     n,
                 ),
-            ];
+            ]);
             if spawn.is_none() {
                 facts.push(rec("cost.call", call.clone(), &task, n));
             }
-            verify::append_held(&cx.dir, &lock, &cx.run, facts, &[])
+            verify::append_held(&cx.dir, lock, &cx.run, facts, &[])
                 .map_err(|e| io::Error::other(e.0))?;
-            cx.dir.confirm_durable(&lock)?;
-            Ok(())
-        },
-    );
+            cx.dir.confirm_durable(lock)
+        };
+        if let Some((_, preparing, _)) = &scoped_task {
+            let child = crate::scope::ProcessStamp {
+                pid: id.pid,
+                start_time: id.start_time,
+            };
+            preparing.admit_task_then(&cx.w.common, child, &provider_path, |receipt| {
+                publish(Some(receipt))
+            })
+        } else {
+            publish(None)
+        }
+    };
+
+    let mut after_admit = || {
+        let _ = admission_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    };
+    let mut post_cleanup = |leaf: &af_sandbox::cgroup::Leaf, _| {
+        let _lock = cx.dir.lock_timeout(crate::scope::GATE_LOCK_TIMEOUT)?;
+        let current = crate::scope::read_receipt_checked(&cx.w.common, &cx.run, leaf.name())?;
+        let expected = admitted_receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.is_none() || current != *expected {
+            let removed = leaf.is_gone()?;
+            return Ok(supervise::LeafCleanupStatus {
+                emptied: removed || !leaf.populated()?,
+                removed,
+            });
+        }
+        let emptied = crate::scope::kill_leaf(
+            leaf,
+            &cx.w.common,
+            &cx.run,
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        let removed = emptied && leaf.remove()?;
+        if removed {
+            crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, leaf.name())?;
+        }
+        Ok(supervise::LeafCleanupStatus { emptied, removed })
+    };
+    let outcome = match &scoped_task {
+        Some((leaf, _, _)) => af_sandbox::execute_admitted_in_leaf(
+            backend,
+            &profile,
+            &[],
+            &argv,
+            limits,
+            supervise::LeafAdmission::new(
+                leaf,
+                supervise::StdioMode::Pipe,
+                true,
+                Duration::from_secs(5),
+            )
+            .with_after_admit_byte(&mut after_admit)
+            .with_post_cleanup(&mut post_cleanup),
+            &mut admit,
+        ),
+        None => af_sandbox::execute_admitted(backend, &profile, &[], &argv, limits, &mut admit),
+    };
     supervise::interrupt_handlers(false);
+    if let Some((leaf, _, _)) = scoped_task
+        && admission_lock
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        && leaf.remove().unwrap_or(false)
+    {
+        let _ = crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, &leaf_name);
+    }
+    drop(admission_lock);
     drop(journal);
-    let outcome = outcome.map_err(|_| unknown())?;
+    let outcome = outcome.map_err(|e| {
+        if resolved.is_some() {
+            fail(format!("managed worker could not enter {leaf_name}: {e}"))
+        } else {
+            unknown()
+        }
+    })?;
+    if resolved.is_some()
+        && admitted_receipt
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    {
+        return Err(fail(format!(
+            "managed worker could not enter {leaf_name}: {:?}",
+            outcome.spawn_errno
+        )));
+    }
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     let records = cx.read()?;
     if runsel::ended(&records) {
@@ -2785,24 +3140,46 @@ pub(crate) fn collect_for_continue(run: &str) -> Result<Vec<Value>, Fail> {
 /// proposal parallel-fanout §3.2): launch every branch whose instance waits
 /// for its launch, in `task_id` order, at most `policy.max_parallel` running,
 /// each as its own `run-tasks --task` supervisor process; wait for all.
-fn schedule(cx: &Context, provider: &str) -> Outcome {
+fn schedule(cx: &Context, provider: &str, scoped: bool) -> Outcome {
     let records = cx.read()?;
     let state = af_core::next::fold(&records);
     let tasks = state.spawnable();
-    if tasks.is_empty() {
-        return Err(fail(format!(
-            "no branch waits for a launch (decision {}); use continue or status",
-            serde_json::to_string(&state.decide()).unwrap_or_default()
-        )));
-    }
     let max = state
         .policy()
         .and_then(|p| p.limits.max_parallel)
         .unwrap_or(1) as usize;
     let room = max.saturating_sub(running(&records));
+    let mut retry = Vec::new();
+    if scoped {
+        for record in &records {
+            let (Some(task), Payload::ManagedAllocated(allocation)) =
+                (&record.task, &record.payload)
+            else {
+                continue;
+            };
+            if let Some(pending) = PendingAllocation::find(&records, task, allocation.attempt) {
+                let projected = pending.pre_launch_records(&records);
+                if running(&projected) < max
+                    && af_core::next::fold(&projected).instance_spawn(task)
+                        == Some((allocation.invocation.clone(), allocation.attempt))
+                    && pending.journal_unclaimed()
+                {
+                    retry.push(task.clone());
+                }
+            }
+        }
+    }
+    if tasks.is_empty() && retry.is_empty() {
+        return Err(fail(format!(
+            "no branch waits for a launch (decision {}); use continue or status",
+            serde_json::to_string(&state.decide()).unwrap_or_default()
+        )));
+    }
+    retry.extend(tasks.into_iter().take(room));
+    retry.sort_unstable();
     let exe = std::env::current_exe().map_err(io_fail)?;
     let mut children = Vec::new();
-    for task in tasks.iter().take(room) {
+    for task in &retry {
         let child = std::process::Command::new(&exe)
             .args([
                 "run-tasks",
@@ -2842,11 +3219,41 @@ pub fn run(opts: &Options) -> Outcome {
     match opts {
         Options::Cancel { task, .. } => cancel(&cx, task.as_deref()),
         Options::Launch { provider, task, .. } => {
+            crate::scope::reexec_for_run(&cx.w.common, run)?;
             lifecycle::observe_for_managed(run)?;
+            let lock = crate::scope::lock_run_bounded(&cx.dir, run)?;
+            let (scope, lock) =
+                match crate::principal::classify_scope(Some(&cx.w.common), Some(run)) {
+                    crate::principal::ScopeClass::WorkerLeaf
+                    | crate::principal::ScopeClass::RoleScope
+                    | crate::principal::ScopeClass::StartScope => {
+                        return Err((
+                            "forbidden_in_leaf: run afx run-tasks outside the worker leaf"
+                                .to_owned(),
+                            2,
+                        ));
+                    }
+                    _ => crate::scope::enter_control_scope_locked(
+                        &cx.dir,
+                        &cx.w.leader,
+                        &cx.w.common,
+                        run,
+                        lock,
+                        false,
+                        None,
+                    )?,
+                };
+            drop(lock);
+            let resolved = match &scope {
+                crate::scope::WorkScopeContext::OutsideScoped { resolved, .. } => {
+                    Some(resolved.as_ref())
+                }
+                _ => None,
+            };
             if task.is_none() && parallel(&cx.read()?) {
-                return schedule(&cx, provider);
+                return schedule(&cx, provider, resolved.is_some());
             }
-            launch(&cx, provider, task.as_deref())
+            launch(&cx, provider, task.as_deref(), resolved)
         }
         Options::Collect { task, .. } => {
             lifecycle::observe_for_managed(run)?;
