@@ -47,7 +47,7 @@ def test_gl1_and_gl2_tracked_symlink_materializes_as_regular_file_without_checko
         vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["svc/gate.py"]),
     )
     sh.team(rp, f"schema: 1\nstacks:\n  - {{id: svc, profile: {vh.PROFILE}, root: svc}}\n")
-    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, rh.SPEC)))
     sh.to_work(rp, body["run"], ws=sh.ws_of(body))
     vh.work(rp, body, {"svc/work.txt": "done\n"})
     res = vh.cont(rp, body, extra_env=rh.config(tmp_path, {}))

@@ -32,11 +32,13 @@ def af_seam_bin() -> Path:
 
 def _setup_single(af_bin: Path, tmp_path: Path, *, extra_files: dict[str, str] | None = None):
     paths = rh.write_fixture(tmp_path)
+    spec_path = sh.write(tmp_path / "spec.md", rh.SPEC)
     rp, body = vh.setup(
         af_bin,
         tmp_path,
         [vh.gate("test", ["python3", "gate.py"])],
         files={"gate.py": rh.PASS_GATE, **(extra_files or {})},
+        start_args=("--spec", str(spec_path)),
         install_args=rh.install_args(paths),
         judge_inputs=["gate.py"],
     )
@@ -74,8 +76,17 @@ def test_1_to_7_and_12_reservation_batch_order_probes_reverify_and_task(af_bin: 
         rp_probe.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
         vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]),
     )
-    b_probe, _ = sh.ok_start(rp_probe, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp_probe)), composition="bugfix@1")
-    sh.to_work(rp_probe, b_probe["run"], ws=sh.ws_of(b_probe))
+    b_probe, _ = sh.ok_start(
+        rp_probe,
+        "--profile",
+        vh.PROFILE,
+        "--spec",
+        str(sh.spec_file(rp_probe, rh.SPEC)),
+        composition="bugfix@1",
+    )
+    bugfix_plan = sh.plan_body()
+    bugfix_plan["tasks"][0]["test_first"] = {"kind": "new", "test_ids": ["test_flag"]}
+    sh.to_work(rp_probe, b_probe["run"], bugfix_plan, ws=sh.ws_of(b_probe))
     sha_a = vh.work(rp_probe, b_probe, {"tests/test_repro.py": "pass\n"})
     sh.cont(rp_probe, b_probe["run"])
     assert not sh.of_type(rp_probe, b_probe["run"], "evidence.integrity")

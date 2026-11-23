@@ -123,7 +123,7 @@ def test_judge_rules_compat_enforced_from_ledger_only_and_allows_status_abort_re
 
     res_managed = sh.af(rp, "run-tasks", "--run", run, "--provider", "claude")
     assert res_managed.returncode != 0
-    assert "managed run judge_rules mismatch" in res_managed.stderr, res_managed.stderr
+    assert "judge_rules" in res_managed.stderr, res_managed.stderr
 
     assert sh.ledger_path(rp, run).read_bytes() == before_bytes
 

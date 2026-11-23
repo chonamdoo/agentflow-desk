@@ -358,7 +358,21 @@ pub fn parse_status_z(raw: &[u8]) -> Vec<String> {
 
 /// List declaration paths under `.agent-flow/` that are dirty or untracked in the leader working tree.
 pub fn dirty_declaration_paths(ctl: &Ctl, leader: &Path) -> Result<Vec<String>, String> {
-    let raw = ctl
+    let tracked = ctl
+        .observe(
+            leader,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--",
+                ".agent-flow/team.yaml",
+                ".agent-flow/profiles",
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    let local_overrides = ctl
         .observe(
             leader,
             &[
@@ -368,13 +382,14 @@ pub fn dirty_declaration_paths(ctl: &Ctl, leader: &Path) -> Result<Vec<String>, 
                 "--untracked-files=all",
                 "--ignored=matching",
                 "--",
-                ".agent-flow/team.yaml",
                 ".agent-flow/stacks.local.yaml",
-                ".agent-flow/profiles",
+                ".agent-flow/profiles/*.local.yaml",
             ],
         )
         .map_err(|e| e.to_string())?;
-    Ok(parse_status_z(&raw))
+    let mut paths: BTreeSet<String> = parse_status_z(&tracked).into_iter().collect();
+    paths.extend(parse_status_z(&local_overrides));
+    Ok(paths.into_iter().collect())
 }
 
 /// Format the warning banner noting uncommitted declaration files read from the leader working tree.

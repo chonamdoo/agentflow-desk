@@ -25,7 +25,7 @@ def _setup_svc_repo(af_bin: Path, tmp_path: Path, *, extra_files: dict[str, str]
         sh.commit_all(rp, "base links")
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
     sh.team(rp, f"schema: 1\nstacks:\n  - {{id: svc, profile: {vh.PROFILE}, root: svc}}\n")
-    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, rh.SPEC)))
     sh.to_work(rp, body["run"], ws=sh.ws_of(body))
     return rp, body, rh.config(tmp_path, {})
 
