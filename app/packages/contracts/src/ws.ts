@@ -37,7 +37,7 @@ export const SNAPSHOT_ARCHIVED_SESSIONS_DAYS = 7;
 /** ...and at most this many of them, the most recently archived. */
 export const SNAPSHOT_ARCHIVED_SESSIONS_MAX = 100;
 
-/** 서버 인스턴스 안에서 HTTP와 WS의 `af:` INBOX 조회 순서를 나타낸다. */
+/** Server-scoped monotonic version tracking HTTP and WS `af:` inbox visibility ordering. */
 const AfInboxVersion = z.object({
   serverId: z.string().min(1),
   revision: z.int().positive(),
@@ -64,6 +64,7 @@ export const Snapshot = z.object({
    */
   archivedSessionCounts: z.record(Id, z.int().nonnegative()).default({}),
   inbox: z.array(InboxItem),
+  /** Monotonic version identifying when this snapshot's `af:` inbox slice was computed. */
   afInboxVersion: AfInboxVersion.optional(),
   automations: z.array(Automation),
   /** Upcoming scheduled runs across projects (§8.4 Now / Next). */
@@ -144,10 +145,11 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
   }),
   /** Update check or self-update progress changed (ephemeral; not in the event log, §16). */
   z.object({ type: z.literal("update"), update: UpdateStatus }),
-  /** `items`는 열린 DB INBOX 항목 최대 1,000개와 실시간 `af` 항목을 담으며, 모두 해제되면 빈 배열(`[]`)이다. */
+  /** Up to 1,000 open DB inbox items merged with live computed `af:` items (`[]` when empty). */
   z.object({
     type: z.literal("inbox"),
     items: z.array(InboxItem),
+    /** Monotonic version identifying when this broadcast's `af:` inbox slice was computed. */
     afInboxVersion: AfInboxVersion.optional(),
   }),
   z.object({ type: z.literal("pong"), id: z.string() }),

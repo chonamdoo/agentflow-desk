@@ -7,7 +7,7 @@ import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-g
 import { AfPrObserver } from "../af/pr-observer";
 import { ProjectionDb } from "../af/projection-db";
 import { Projector } from "../af/projector";
-import type { AfInvokeFn, AfInvokerLike } from "../af/routes-table";
+import { type AfInvokerLike, toAfInvokeFn } from "../af/routes-table";
 import { createAfRuntime } from "../af/runtime";
 import {
   type AfdeskFlagOverrides,
@@ -475,7 +475,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     log: opts.log,
   });
   const projectionDb = opts.projectionDb ?? ProjectionDb.forHome(opts.paths.home);
-  const invoke: AfInvokeFn = typeof invoker === "function" ? invoker : (call) => invoker.af(call);
+  const invoke = toAfInvokeFn(invoker);
   const projectionShutdown = new AbortController();
   const projector = new Projector({
     db: projectionDb,

@@ -1,5 +1,5 @@
 import { backoffUntil, type CardPollState, type PollOutcome } from "./pr-observer-state";
-import type { AfInvokerLike } from "./routes-table";
+import { type AfInvokerLike, invokeAf } from "./routes-table";
 
 const AF_WRITE_TIMEOUT_MS = 60_000;
 
@@ -24,16 +24,14 @@ export class PrObserverMerge {
     const requestUrl = state.requestUrl;
     this.activeRuns.add(key);
     try {
-      const call = {
+      const result = await invokeAf(this.invoker, {
         argv: ["merge", "--run", state.run, "--observed"],
         cwd,
-        kind: "write" as const,
+        kind: "write",
         human: false,
         timeoutMs: AF_WRITE_TIMEOUT_MS,
         signal,
-      };
-      const invoker = this.invoker;
-      const result = await (typeof invoker === "function" ? invoker(call) : invoker.af(call));
+      });
       signal.throwIfAborted();
       if (result.code !== 0 || result.timedOut) {
         throw new Error(`af merge exited with code=${result.code} timedOut=${result.timedOut}`);

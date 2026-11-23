@@ -15,10 +15,7 @@ export class PrObserverInbox {
   private readonly pendingChanges = new Set<() => void>();
 
   constructor(
-    private readonly deps: Pick<
-      AfPrObserverDeps,
-      "inbox" | "log" | "onInboxRaise" | "onInboxChange"
-    >,
+    private readonly deps: Pick<AfPrObserverDeps, "log" | "onInboxRaise" | "onInboxChange">,
     private readonly unreachableThresholdMs: number,
     private readonly checkOutage: (state: CardPollState) => void,
   ) {
@@ -125,7 +122,12 @@ export class PrObserverInbox {
     }
     state.lastFailureAt = now;
     state.lastError = error instanceof Error ? error.message : String(error);
-    state.githubBackoffUntil = backoffUntil(now, intervalMs, state.consecutiveFailures);
+    state.githubBackoffUntil = backoffUntil(
+      now,
+      intervalMs,
+      state.consecutiveFailures,
+      this.unreachableThresholdMs,
+    );
     state.consecutiveFailures += 1;
     this.schedule(state, now);
     if (state.inboxRaised) this.emitChange();
@@ -138,7 +140,6 @@ export class PrObserverInbox {
     state.inboxRaised = true;
     this.clearTimer(state.compositeKey);
     this.deps.onInboxRaise?.(item);
-    this.deps.inbox?.put(item);
     this.emitChange();
   }
 

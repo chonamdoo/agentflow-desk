@@ -2,7 +2,7 @@ import { lstat } from "node:fs/promises";
 import { z } from "zod";
 import { conflict, ServiceError } from "../services/errors";
 import { parsePrUrl } from "./pr-observer-github";
-import type { AfInvokerLike } from "./routes-table";
+import { type AfInvokerLike, invokeAf } from "./routes-table";
 
 const PrBoard = z.object({
   schema: z.literal("af-board/1"),
@@ -59,8 +59,7 @@ function containsPr(board: z.infer<typeof PrBoard>, target: PrIdentity): boolean
 }
 
 async function readBoard(invoker: AfInvokerLike, cwd: string, argv: string[]): Promise<unknown> {
-  const call = { argv, cwd, kind: "read" as const };
-  const result = await (typeof invoker === "function" ? invoker(call) : invoker.af(call));
+  const result = await invokeAf(invoker, { argv, cwd, kind: "read" });
   if (result.code !== 0 || result.timedOut) throw new Error("AF status failed");
   return JSON.parse(result.stdout) as unknown;
 }

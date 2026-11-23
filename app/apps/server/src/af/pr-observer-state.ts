@@ -55,9 +55,7 @@ export interface AfPrObserverDeps {
     | string
     | (() => string | null | undefined | Promise<string | null | undefined>);
   readonly invalidateGithubToken?: (token: string) => void;
-  readonly getProjectPath?: (projectId: string) => string | undefined | Promise<string | undefined>;
   readonly log?: (message: string) => void;
-  readonly inbox?: { put: (item: InboxItem) => void };
   readonly onInboxRaise?: (item: InboxItem) => void;
   readonly onInboxChange?: () => void;
 }
@@ -86,6 +84,12 @@ export function setRateLimit(state: CardPollState, until: number | undefined, no
     state.firstFailureAt !== undefined && until !== undefined && until > now ? now : undefined;
 }
 
-export function backoffUntil(now: number, intervalMs: number, failures: number): number {
-  return now + intervalMs * 2 ** Math.min(failures, 6);
+export function backoffUntil(
+  now: number,
+  intervalMs: number,
+  failures: number,
+  maxDelayMs?: number,
+): number {
+  const delayMs = intervalMs * 2 ** Math.min(failures, 4);
+  return now + (maxDelayMs === undefined ? delayMs : Math.min(delayMs, maxDelayMs));
 }

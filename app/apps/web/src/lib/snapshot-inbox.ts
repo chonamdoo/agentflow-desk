@@ -1,5 +1,5 @@
 import type { InboxItem, Snapshot, UiServerMessage } from "@codeden/contracts";
-import { type QueryClient, queryOptions, replaceEqualDeep } from "@tanstack/react-query";
+import { type QueryClient, queryOptions } from "@tanstack/react-query";
 import type { CodeDenClient } from "./api/client";
 import { isAfInboxItem } from "./inbox";
 
@@ -7,7 +7,6 @@ export const snapshotKey = ["snapshot"] as const;
 
 const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
 const snapshotEpochByClient = new WeakMap<QueryClient, number>();
-const snapshotReads = new WeakMap<Snapshot, SnapshotReadGuard>();
 const retiredInboxServers = new WeakMap<QueryClient, Set<string>>();
 
 type LiveInbox = Extract<UiServerMessage, { type: "inbox" }>;
@@ -130,18 +129,9 @@ export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryCl
     queryKey: snapshotKey,
     queryFn: async () => {
       const read = snapshotReadGuard(queryClient);
-      const snap = { ...(await client.getSnapshot()) };
-      snapshotReads.set(snap, read);
-      return snap;
-    },
-    structuralSharing: (oldData, newData) => {
-      const prev = oldData as Snapshot | undefined;
-      const snap = newData as Snapshot;
-      const read = snapshotReads.get(snap);
-      if (!read) return replaceEqualDeep(prev, snap);
-
-      snapshotReads.delete(snap);
-      return replaceEqualDeep(prev, mergeGuardedSnapshot(prev, snap, queryClient, read));
+      const snap = await client.getSnapshot();
+      const prev = queryClient.getQueryData<Snapshot>(snapshotKey);
+      return mergeGuardedSnapshot(prev, snap, queryClient, read);
     },
   });
 }

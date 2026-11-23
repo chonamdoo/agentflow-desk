@@ -773,9 +773,15 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
 
   it("never reads ledger or control files directly and never passes human: true", async () => {
     const serverSrc = resolve(import.meta.dirname, "../../src/af");
-    const dbSource = readFileSync(join(serverSrc, "projection-db.ts"), "utf8");
-    const projectorSource = readFileSync(join(serverSrc, "projector.ts"), "utf8");
-    const combined = `${dbSource}\n${projectorSource}`;
+    const combined = [
+      "projection-types.ts",
+      "projection-validate.ts",
+      "projection-sqlite.ts",
+      "projection-db.ts",
+      "projector.ts",
+    ]
+      .map((file) => readFileSync(join(serverSrc, file), "utf8"))
+      .join("\n");
 
     expect(combined).not.toMatch(/ledger\.jsonl/);
     expect(combined).not.toMatch(/control\.jsonl/);
@@ -883,7 +889,7 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
       },
     };
 
-    expect(() => db.replaceProject(brokenProject)).toThrow();
+    expect(() => db.applySnapshot({ schema: "af-board/1", projects: [brokenProject] })).toThrow();
     expect(db.getRuns("proj-alpha")).toHaveLength(2);
     expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("WORKING");
 

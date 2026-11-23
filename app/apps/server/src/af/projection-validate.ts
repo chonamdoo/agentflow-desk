@@ -1,0 +1,140 @@
+import type { AfBoardAllSnapshot, AfBoardProjectEntry, AfBoardPrRow } from "./projection-types";
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === "string";
+}
+
+export function validatePrRows(prs: unknown, projectId: string): asserts prs is AfBoardPrRow[] {
+  if (!Array.isArray(prs)) {
+    throw new Error(`Invalid snapshot board.prs for ${projectId}`);
+  }
+  for (const [index, pr] of prs.entries()) {
+    if (
+      !isRecord(pr) ||
+      typeof pr.run !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(pr.run) ||
+      typeof pr.sha !== "string" ||
+      !pr.sha.trim() ||
+      typeof pr.url !== "string" ||
+      !pr.url.trim() ||
+      typeof pr.merged !== "boolean"
+    ) {
+      throw new Error(`Invalid snapshot PR row at index ${index} for ${projectId}`);
+    }
+  }
+}
+
+function validateRunActions(actions: unknown, projectId: string, runIndex: number): void {
+  if (actions === undefined || actions === null) return;
+  if (!Array.isArray(actions)) {
+    throw new Error(`Invalid snapshot run actions at index ${runIndex} for ${projectId}`);
+  }
+  for (let k = 0; k < actions.length; k += 1) {
+    const action = actions[k];
+    if (!isRecord(action) || typeof action.op !== "string") {
+      throw new Error(`Invalid snapshot run action at ${runIndex}.${k} for ${projectId}`);
+    }
+    if (action.argv !== undefined) {
+      if (!Array.isArray(action.argv) || action.argv.some((arg) => typeof arg !== "string")) {
+        throw new Error(`Invalid snapshot run action argv at ${runIndex}.${k} for ${projectId}`);
+      }
+    }
+    if (action.choices !== undefined) {
+      if (!Array.isArray(action.choices)) {
+        throw new Error(`Invalid snapshot run action choices at ${runIndex}.${k} for ${projectId}`);
+      }
+      for (const choice of action.choices) {
+        if (
+          !isRecord(choice) ||
+          typeof choice.label !== "string" ||
+          !Array.isArray(choice.argv) ||
+          choice.argv.some((arg) => typeof arg !== "string")
+        ) {
+          throw new Error(`Invalid snapshot run choice at ${runIndex}.${k} for ${projectId}`);
+        }
+      }
+    }
+  }
+}
+
+export function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntry {
+  if (!isRecord(entry)) {
+    throw new Error(`Invalid snapshot project at index ${index}`);
+  }
+  if (typeof entry.id !== "string" || entry.id.length === 0) {
+    throw new Error(`Invalid snapshot project id at index ${index}`);
+  }
+  if (typeof entry.path !== "string") {
+    throw new Error(`Invalid snapshot project path for ${entry.id}`);
+  }
+  if (!isRecord(entry.board)) {
+    throw new Error(`Invalid snapshot board object for ${entry.id}`);
+  }
+  if (!Array.isArray(entry.board.runs)) {
+    throw new Error(`Invalid snapshot board.runs for ${entry.id}`);
+  }
+  const seenRunIds = new Set<string>();
+  for (let j = 0; j < entry.board.runs.length; j += 1) {
+    const runItem = entry.board.runs[j];
+    if (
+      !isRecord(runItem) ||
+      typeof runItem.run !== "string" ||
+      runItem.run.length === 0 ||
+      typeof runItem.desired !== "string" ||
+      typeof runItem.card_state !== "string" ||
+      !isNullableString(runItem.origin)
+    ) {
+      throw new Error(`Invalid snapshot run row at index ${j} for ${entry.id}`);
+    }
+    if (seenRunIds.has(runItem.run)) {
+      throw new Error(`Duplicate run id ${runItem.run} at index ${j} for ${entry.id}`);
+    }
+    seenRunIds.add(runItem.run);
+    validateRunActions(runItem.actions, entry.id, j);
+  }
+  if (!Array.isArray(entry.board.cards)) {
+    throw new Error(`Invalid snapshot board.cards for ${entry.id}`);
+  }
+  if (entry.board.prs !== undefined) validatePrRows(entry.board.prs, entry.id);
+  const seenCardKeys = new Set<string>();
+  for (let j = 0; j < entry.board.cards.length; j += 1) {
+    const cardItem = entry.board.cards[j];
+    if (
+      !isRecord(cardItem) ||
+      typeof cardItem.key !== "string" ||
+      cardItem.key.length === 0 ||
+      typeof cardItem.card_state !== "string" ||
+      !isNullableString(cardItem.origin) ||
+      !isNullableString(cardItem.title) ||
+      !isNullableString(cardItem.provider) ||
+      !isNullableString(cardItem.host) ||
+      !isNullableString(cardItem.request_id) ||
+      !isNullableString(cardItem.run)
+    ) {
+      throw new Error(`Invalid snapshot card row at index ${j} for ${entry.id}`);
+    }
+    if (seenCardKeys.has(cardItem.key)) {
+      throw new Error(`Duplicate card key ${cardItem.key} at index ${j} for ${entry.id}`);
+    }
+    seenCardKeys.add(cardItem.key);
+  }
+  return entry as unknown as AfBoardProjectEntry;
+}
+
+export function parseBoardSnapshot(raw: string): AfBoardAllSnapshot {
+  const parsed: unknown = JSON.parse(raw.trim());
+  if (!isRecord(parsed)) {
+    throw new Error("Board snapshot must be a JSON object");
+  }
+  if (parsed.schema !== "af-board/1") {
+    throw new Error(`Unsupported board snapshot schema: ${String(parsed.schema)}`);
+  }
+  if (!Array.isArray(parsed.projects)) {
+    throw new Error("Board snapshot projects must be an array");
+  }
+  return parsed as unknown as AfBoardAllSnapshot;
+}

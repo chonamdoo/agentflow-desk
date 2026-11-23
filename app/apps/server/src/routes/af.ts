@@ -13,6 +13,7 @@ import {
   type AfResponseMode,
   extractRunActions,
   type ProjectionReader,
+  toAfInvokeFn,
 } from "../af/routes-table";
 import { badRequest, notFound } from "../services/errors";
 import { errorResponse } from "./validate";
@@ -205,10 +206,7 @@ const RESPONSE_EXECUTORS: Readonly<
 });
 
 export function afRoutes(deps: AfRouteDeps) {
-  const invokeFn: AfInvokeFn =
-    typeof deps.af === "function"
-      ? deps.af
-      : (call) => (deps.af as { readonly af: AfInvokeFn }).af(call);
+  const invokeFn = toAfInvokeFn(deps.af);
   const logFn = deps.log ? (message: string) => writeLog(deps.log, message) : undefined;
 
   return new Hono()

@@ -144,6 +144,23 @@ function parseMerged(data: unknown, expectedNumber: number): boolean {
   return data.merged;
 }
 
+export async function lookupGithubToken(
+  lookup: AfPrObserverDeps["githubToken"],
+  timeoutMs: number,
+  signal: AbortSignal,
+  log?: (message: string) => void,
+): Promise<string | null | undefined> {
+  if (typeof lookup !== "function") return lookup;
+  return withDeadline(signal, timeoutMs, async () => {
+    try {
+      return await lookup();
+    } catch {
+      log?.("GitHub token lookup failed");
+      return undefined;
+    }
+  });
+}
+
 export async function readGithubPr(
   request: PrApiRequest,
   options: PrReadOptions,

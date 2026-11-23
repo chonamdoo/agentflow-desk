@@ -35,6 +35,14 @@ export interface AfResult {
 export type AfInvokeFn = (call: AfCall) => Promise<AfResult>;
 export type AfInvokerLike = AfInvokeFn | { readonly af: AfInvokeFn };
 
+export function toAfInvokeFn(invoker: AfInvokerLike): AfInvokeFn {
+  return typeof invoker === "function" ? invoker : (call) => invoker.af(call);
+}
+
+export function invokeAf(invoker: AfInvokerLike, call: AfCall): Promise<AfResult> {
+  return typeof invoker === "function" ? invoker(call) : invoker.af(call);
+}
+
 export interface ProjectedProject {
   id: string;
   path: string;

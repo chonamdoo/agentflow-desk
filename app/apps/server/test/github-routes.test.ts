@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -460,7 +468,7 @@ describe("github routes", () => {
     expect(invoker).toHaveBeenLastCalledWith({
       argv: ["status", "--board"],
       kind: "read",
-      cwd: join(home, "widgets"),
+      cwd: realpathSync(join(home, "widgets")),
     });
     expect(pr.pr?.merged).toBe(false);
   });
@@ -506,7 +514,7 @@ describe("github routes", () => {
       {
         argv: ["status", "--board"],
         kind: "read",
-        cwd: join(home, "widgets"),
+        cwd: realpathSync(join(home, "widgets")),
       },
     ]);
     expect(gh.requests).not.toContainEqual(

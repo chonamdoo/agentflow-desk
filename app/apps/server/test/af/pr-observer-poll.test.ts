@@ -153,7 +153,7 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
   });
 
   it.each(["removed", "unreadable", "sqlite-open-error"])(
-    "observer rebuilds when the projection is %s",
+    "observer has no state: rebuilds when the projection is %s",
     async (mode) => {
       vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
       fx.projDb.applySnapshot(fx.boardSnapshot("MERGED", { merged: true }));

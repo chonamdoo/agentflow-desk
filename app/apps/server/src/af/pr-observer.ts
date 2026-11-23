@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { InboxItem, ListInboxQuery } from "@codeden/contracts";
 import {
   GITHUB_API,
+  lookupGithubToken,
   prApiRequest,
   readGithubPr,
   withAbort,
@@ -226,11 +227,7 @@ export class AfPrObserver {
     let outcome: PollOutcome = "skipped";
     try {
       const pr = db.getBoardMeta(state.project)?.prs.find((row) => row.run === state.run);
-      if (!db.canReadProjectSnapshot(state.project) || !pr) return "skipped";
-
-      const path =
-        projectedPath ?? (await withAbort(signal, () => this.deps.getProjectPath?.(state.project)));
-      if (!path) return "skipped";
+      if (!db.canReadProjectSnapshot(state.project) || !pr || !projectedPath) return "skipped";
 
       try {
         outcome = await this.observeGithub(pr.url, state, signal);
@@ -253,7 +250,7 @@ export class AfPrObserver {
       ) {
         return "polled";
       }
-      return this.merge.record(state, path, signal);
+      return this.merge.record(state, projectedPath, signal);
     } catch (error) {
       if (signal.aborted) return "skipped";
       this.deps.log?.(`PR observer local poll failed: ${String(error)}`);
@@ -270,7 +267,15 @@ export class AfPrObserver {
   ): Promise<PollOutcome> {
     const request = prApiRequest(url, this.options.githubBaseUrl);
     if (!request) throw new Error("Disallowed or invalid PR URL");
-    const token = request.url.origin === GITHUB_API ? await this.lookupToken(signal) : undefined;
+    const token =
+      request.url.origin === GITHUB_API
+        ? await lookupGithubToken(
+            this.deps.githubToken,
+            this.requestTimeoutMs,
+            signal,
+            this.deps.log,
+          )
+        : undefined;
     if (token && !/^[!-~]+$/.test(token)) {
       throw new Error("Invalid GitHub authentication token format");
     }
@@ -342,19 +347,6 @@ export class AfPrObserver {
     } catch (error) {
       this.deps.log?.(`PR observer projection sync failed: ${String(error)}`);
     }
-  }
-
-  private async lookupToken(signal: AbortSignal): Promise<string | null | undefined> {
-    const lookup = this.deps.githubToken;
-    if (typeof lookup !== "function") return lookup;
-    return withDeadline(signal, this.requestTimeoutMs, async () => {
-      try {
-        return await lookup();
-      } catch {
-        this.deps.log?.("GitHub token lookup failed");
-        return undefined;
-      }
-    });
   }
 
   private async readGithub(
