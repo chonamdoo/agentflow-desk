@@ -699,7 +699,6 @@ fn delegate_install(record: &af_install::kitjson::KitRecord, args: &[String]) ->
 fn legacy_relay_uses_local_status(common: &Path, verb: &str) -> Result<bool, (String, u8)> {
     let _publication =
         if cfg!(target_os = "linux") && matches!(verb, "start" | "continue" | "run-tasks") {
-            // 구형 위임은 호환 kit의 보류 기록이 공개되기 전후 어느 쪽인지 확정한다.
             Some(
                 control::TimedLock::acquire(
                     &control::control_lock_path(common),

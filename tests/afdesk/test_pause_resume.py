@@ -1178,3 +1178,108 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
     finally:
         _teardown_run(ctx_old, run_id_old, binary=af_bin)
         harness.cleanup_scope_root(sroot_old)
+
+
+def test_pause_and_resume_scope_and_principal_refusals(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started_a, _ = _setup_scoped_run(tmp_path, subdir="scope_refuse", binary=af_bin)
+    run_a = started_a.run_id
+    assert run_a
+    started_b = harness.start_run(
+        ctx,
+        request_id=_uuid(),
+        origin="card:scope-refuse-b",
+        binary=af_bin,
+        composition=harness.DEFAULT_COMPOSITION,
+        env=_merged_test_env(HUMAN_ENV),
+    )
+    run_b = started_b.run_id
+    assert run_b and run_b != run_a
+    probe = tmp_path / "inleaf_probe.py"
+    result_file = tmp_path / "inleaf_probe.json"
+    probe.write_text(
+        "import json, os, subprocess, sys\n"
+        "af, run_a, run_b, out_path = sys.argv[1:5]\n"
+        "env = dict(os.environ)\n"
+        "env['AF_HUMAN_SURFACE'] = '1'\n"
+        "cross = subprocess.run([af, 'pause', '--run', run_b], env=env, capture_output=True, text=True)\n"
+        "res = subprocess.run([af, 'resume', '--run', run_a], env=env, capture_output=True, text=True)\n"
+        "open(out_path, 'w').write(json.dumps({\n"
+        "    'cross_rc': cross.returncode, 'cross_err': cross.stderr,\n"
+        "    'resume_rc': res.returncode, 'resume_err': res.stderr,\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    wstatus = tmp_path / "probe.status"
+    try:
+        proc = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_a,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--status-file",
+                str(wstatus),
+                "--",
+                sys.executable,
+                str(probe),
+                str(af_bin),
+                run_a,
+                run_b,
+                str(result_file),
+            ],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(HUMAN_ENV),
+        )
+        proc.communicate(timeout=20.0)
+        assert proc.returncode == 0
+        out = json.loads(result_file.read_text(encoding="utf-8"))
+        assert out["cross_rc"] == 2 and "forbidden_in_leaf" in out["cross_err"], out
+        assert out["resume_rc"] == 2 and "forbidden_in_leaf" in out["resume_err"], out
+        assert not (ctx.common / "agent-flow" / "runs" / run_b / "pause.request").exists()
+
+        ci_env = _merged_test_env({"CI": "1", "AF_HUMAN_SURFACE": None})
+        ci_pause = harness.run_af_env(
+            ["pause", "--run", run_a],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=ci_env,
+            timeout=15.0,
+        )
+        assert ci_pause.returncode == 2 and "needs_human" in ci_pause.stderr, ci_pause.stderr
+
+        ok_pause = harness.run_af_env(
+            ["pause", "--run", run_a],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=_merged_test_env(HUMAN_ENV),
+            timeout=15.0,
+        )
+        assert ok_pause.returncode == 0, ok_pause.stderr
+
+        ci_resume = harness.run_af_env(
+            ["resume", "--run", run_a],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env=ci_env,
+            timeout=15.0,
+        )
+        assert ci_resume.returncode == 2 and "needs_human" in ci_resume.stderr, ci_resume.stderr
+        assert harness.ledger_records(ctx.common, run_a)[-1]["type"] == "run.paused"
+    finally:
+        _teardown_run(ctx, run_a, binary=af_bin)
+        _teardown_run(ctx, run_b, binary=af_bin)
+        harness.cleanup_scope_root(sroot)

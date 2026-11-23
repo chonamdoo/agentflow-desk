@@ -4767,7 +4767,6 @@ fn validate_start_fields(opts: &mut Options, check_reason_and_models: bool) -> R
 }
 
 fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<Option<Value>> {
-    // CONTRACTS.md §3.4: validate before sweep and before touching control.jsonl.
     validate_start_fields(opts, true)?;
     let decls = declarations(ctx).map_err(decl_refusal)?;
     let route = match (&opts.route, &opts.flow, &opts.reason) {

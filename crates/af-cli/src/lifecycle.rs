@@ -35,7 +35,7 @@ use serde_json::{Map, Value, json};
 
 use crate::gitctl::Ctl;
 use crate::observe;
-use crate::principal::{self, Principal, ScopeClass};
+use crate::principal::{self, Principal};
 use crate::project;
 use crate::runsel::{self, Implicit, RunView};
 use crate::scope::{self, RunScopeLookup};
@@ -5419,6 +5419,48 @@ pub fn perform_pause_procedure(
     ))
 }
 
+fn check_pause_resume_caller(
+    verb: &str,
+    scope_cls: principal::ScopeClass,
+    caller_scope: &principal::CallerScope,
+    caller_principal: principal::Principal,
+    run: &str,
+) -> Result<bool, (String, u8)> {
+    match scope_cls {
+        principal::ScopeClass::WorkerLeaf if verb == "pause" => {
+            if matches!(caller_scope, principal::CallerScope::Run(r) if r == run) {
+                Ok(true)
+            } else {
+                Err((
+                    format!("forbidden_in_leaf: worker in another run cannot pause {run}"),
+                    2,
+                ))
+            }
+        }
+        principal::ScopeClass::RoleScope => Err((
+            format!("forbidden_role: role scope caller cannot {verb} {run}"),
+            2,
+        )),
+        principal::ScopeClass::WorkerLeaf
+        | principal::ScopeClass::ControlOrTaskLeaf
+        | principal::ScopeClass::StartScope
+        | principal::ScopeClass::Error => Err((
+            format!("forbidden_in_leaf: caller scope cannot {verb} {run}"),
+            2,
+        )),
+        principal::ScopeClass::Outside => {
+            if caller_principal != principal::Principal::Human {
+                Err((
+                    format!("needs_human: {verb} requires a human principal (CONTRACTS.md §5.3)"),
+                    2,
+                ))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
 pub fn pause_cmd(opts: &PauseOpts) -> Outcome {
     let w = here()?;
     let views = runsel::all(&w.leader, &w.common);
@@ -5426,7 +5468,9 @@ pub fn pause_cmd(opts: &PauseOpts) -> Outcome {
     refuse_foreign(&w, &views, &run)?;
 
     let (scope_cls, _) = principal::classify_scope_detail(Some(&w.common), Some(&run));
-    if scope_cls == ScopeClass::WorkerLeaf {
+    let caller_scope = principal::caller_scope(Some(&w.common), Some(&run));
+    let caller_principal = principal::derive_scoped(Some(&w.common), Some(&run));
+    if check_pause_resume_caller("pause", scope_cls, &caller_scope, caller_principal, &run)? {
         let (leaf, rc) = scope::find_inleaf_worker_identity(&w.common, &run)
             .map_err(|e| (format!("cannot determine in-leaf worker identity: {e}"), 1))?;
         scope::publish_pause_request(&w.common, &run, &leaf, rc.supervisor, &rc.boot_id)
@@ -5452,6 +5496,11 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     let views = runsel::all(&w.leader, &w.common);
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(&w, &views, &run)?;
+
+    let (scope_cls, _) = principal::classify_scope_detail(Some(&w.common), Some(&run));
+    let caller_scope = principal::caller_scope(Some(&w.common), Some(&run));
+    let caller_principal = principal::derive_scoped(Some(&w.common), Some(&run));
+    check_pause_resume_caller("resume", scope_cls, &caller_scope, caller_principal, &run)?;
 
     let dir = open_run(&w.common, &run)?;
     let lock_dl = Instant::now() + Duration::from_secs(60);
@@ -5954,5 +6003,148 @@ mod tests {
         assert_eq!(read_records(&dir).unwrap().ledger.records.len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pause_and_resume_enforce_fail_closed_scope_and_human_principal() {
+        use super::check_pause_resume_caller;
+        use crate::principal;
+
+        let run = "0196f3a0-1111-7222-8333-444444444444";
+        let other = "0196f3a0-1111-7222-8333-555555555555";
+        let own_run = principal::CallerScope::Run(run.to_owned());
+        let other_run = principal::CallerScope::Run(other.to_owned());
+        let start_scope = principal::CallerScope::Start("req-1".to_owned());
+        let outside = principal::CallerScope::Outside;
+        let unowned = principal::CallerScope::UnownedOrError;
+
+        assert_eq!(
+            check_pause_resume_caller(
+                "pause",
+                principal::ScopeClass::WorkerLeaf,
+                &own_run,
+                principal::Principal::Worker,
+                run,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            check_pause_resume_caller(
+                "pause",
+                principal::ScopeClass::Outside,
+                &outside,
+                principal::Principal::Human,
+                run,
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            check_pause_resume_caller(
+                "resume",
+                principal::ScopeClass::Outside,
+                &outside,
+                principal::Principal::Human,
+                run,
+            ),
+            Ok(false)
+        );
+
+        for (verb, cls, scope, princ, expected_code) in [
+            (
+                "pause",
+                principal::ScopeClass::WorkerLeaf,
+                &other_run,
+                principal::Principal::Worker,
+                "forbidden_in_leaf",
+            ),
+            (
+                "pause",
+                principal::ScopeClass::WorkerLeaf,
+                &unowned,
+                principal::Principal::Worker,
+                "forbidden_in_leaf",
+            ),
+            (
+                "pause",
+                principal::ScopeClass::ControlOrTaskLeaf,
+                &own_run,
+                principal::Principal::Worker,
+                "forbidden_in_leaf",
+            ),
+            (
+                "pause",
+                principal::ScopeClass::StartScope,
+                &start_scope,
+                principal::Principal::Worker,
+                "forbidden_in_leaf",
+            ),
+            (
+                "pause",
+                principal::ScopeClass::RoleScope,
+                &unowned,
+                principal::Principal::Worker,
+                "forbidden_role",
+            ),
+            (
+                "pause",
+                principal::ScopeClass::Error,
+                &unowned,
+                principal::Principal::Worker,
+                "forbidden_in_leaf",
+            ),
+            (
+                "pause",
+                principal::ScopeClass::Outside,
+                &outside,
+                principal::Principal::Ci,
+                "needs_human",
+            ),
+            (
+                "resume",
+                principal::ScopeClass::WorkerLeaf,
+                &own_run,
+                principal::Principal::Worker,
+                "forbidden_in_leaf",
+            ),
+            (
+                "resume",
+                principal::ScopeClass::ControlOrTaskLeaf,
+                &own_run,
+                principal::Principal::Worker,
+                "forbidden_in_leaf",
+            ),
+            (
+                "resume",
+                principal::ScopeClass::StartScope,
+                &start_scope,
+                principal::Principal::Worker,
+                "forbidden_in_leaf",
+            ),
+            (
+                "resume",
+                principal::ScopeClass::RoleScope,
+                &unowned,
+                principal::Principal::Worker,
+                "forbidden_role",
+            ),
+            (
+                "resume",
+                principal::ScopeClass::Error,
+                &unowned,
+                principal::Principal::Worker,
+                "forbidden_in_leaf",
+            ),
+            (
+                "resume",
+                principal::ScopeClass::Outside,
+                &outside,
+                principal::Principal::Ci,
+                "needs_human",
+            ),
+        ] {
+            let (msg, code) = check_pause_resume_caller(verb, cls, scope, princ, run).unwrap_err();
+            assert_eq!(code, 2, "{verb} {cls:?}: {msg}");
+            assert!(msg.contains(expected_code), "{verb} {cls:?}: {msg}");
+        }
     }
 }
