@@ -219,6 +219,11 @@ def _teardown_run(ctx: harness.RepoContext, run_id: str, binary: Path) -> None:
 
 
 def test_pause_converges(tmp_path: Path) -> None:
+    _pause_converges(tmp_path / "normal", fail_sync=False)
+    _pause_converges(tmp_path / "durability", fail_sync=True)
+
+
+def _pause_converges(tmp_path: Path, *, fail_sync: bool) -> None:
     af_bin = harness.seam_af_bin()
     ctx, sroot, started, _ = _setup_scoped_run(tmp_path, binary=af_bin)
     run_id = started.run_id
@@ -249,15 +254,36 @@ def test_pause_converges(tmp_path: Path) -> None:
         lock_file.write_text("locked", encoding="utf-8")
         assert lock_file.is_file(), "index.lock must be created"
 
-        res = harness.run_af_env(
-            ["pause", "--run", run_id],
-            cwd=ctx.path,
-            binary=af_bin,
-            home=ctx.home,
-            state_root=ctx.state_root,
-            env=_merged_test_env(HUMAN_ENV),
-            timeout=20.0,
-        )
+        env = _merged_test_env(HUMAN_ENV)
+        if fail_sync:
+            env = _merged_test_env({
+                **HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch",
+                "AF_TEST_COMMAND_FAULT": "after_rename",
+            })
+
+        def af(verb, env):
+            return harness.run_af_env(
+                [verb, "--run", run_id], cwd=ctx.path, binary=af_bin, home=ctx.home,
+                state_root=ctx.state_root, env=env, timeout=20.0,
+            )
+
+        res = af("pause", env)
+        if fail_sync:
+            assert res.returncode == 4, res.stdout + res.stderr
+            body = harness.parse_report(res)
+            assert body["accepted"] and body["pending"][0]["what"] == "pause_durability"
+            ledger = ctx.common / "agent-flow" / "runs" / run_id / "ledger.jsonl"
+            paused = ledger.read_bytes()
+            scope_dir = sroot / f"run-{run_id}"
+            failed = af("reconcile", env)
+            assert failed.returncode == 4, failed.stdout + failed.stderr
+            body = harness.parse_report(failed)
+            assert not body["converged"] and body["pending"][0]["what"] == "pause_durability"
+            assert "populated 1" in (scope_dir / "cgroup.events").read_text().splitlines()
+            assert (scope_dir / "cgroup.freeze").read_text().strip() == "1"
+            assert all(_pid_alive(pid) for pid in pids) and lock_file.is_file()
+            res = af("reconcile", {**env, "AF_TEST_COMMAND_FAULT": None})
+            assert ledger.read_bytes() == paused
         assert res.returncode == 0, f"rc={res.returncode} out={res.stdout} err={res.stderr}"
         sup.wait(timeout=10.0)
 
@@ -2348,6 +2374,13 @@ def test_resume_collects_original_successful_single_managed_candidate(tmp_path: 
 
 
 def test_resume_replaces_a_running_single_managed_worker(tmp_path: Path) -> None:
+    for timed_out in (False, True):
+        case = tmp_path / ("timeout" if timed_out else "normal")
+        case.mkdir()
+        _resume_replaces_a_running_single_managed_worker(case, timed_out=timed_out)
+
+
+def _resume_replaces_a_running_single_managed_worker(tmp_path: Path, *, timed_out: bool) -> None:
     import install_helpers as ih
     import managed_helpers as mh
     import start_helpers as sh
@@ -2372,7 +2405,8 @@ def test_resume_replaces_a_running_single_managed_worker(tmp_path: Path) -> None
     run = body["run"]
     assert root is not None
     env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"}
-    worker = mh.start(repo, body, env)
+    worker = mh.start(repo, body, {**env, "AF_TEST_MANAGED_TIMEOUT_S": "6"} if timed_out else env)
+    pause_process = None
     replacement = None
     try:
         [allocation] = mh.wait(lambda: mh.records(repo, body, "managed.allocated"))
@@ -2394,9 +2428,41 @@ def test_resume_replaces_a_running_single_managed_worker(tmp_path: Path) -> None
         assert "populated 1" in (leaf / "cgroup.events").read_text().splitlines()
         assert worker.poll() is None and not mh.records(repo, body, "managed.stopped")
 
+        if timed_out:
+            fault_log = tmp_path / "pause.fault.log"
+            pause_process = subprocess.Popen(
+                [str(binary), "pause", "--run", run], cwd=repo.leader,
+                env=ih.env(repo.home, {
+                    **env, "AF_TEST_FAULT": "pause.frozen:hang", "AF_TEST_FAULT_LOG": str(fault_log),
+                }),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            assert harness.wait_fault(fault_log, "pause.frozen", timeout=10.0).pid == pause_process.pid
+            _wait_stopped(pause_process)
+            lock = (run_dir / "ledger.lock").stat()
+
+            def supervisor_waits_for_lock() -> tuple[bool, str]:
+                for line in Path("/proc/locks").read_text().splitlines():
+                    fields = line.split()
+                    if len(fields) < 7 or fields[1:3] != ["->", "FLOCK"] or fields[5] != str(worker.pid):
+                        continue
+                    major, minor, inode = fields[6].split(":")
+                    if (int(major, 16), int(minor, 16), int(inode)) == (
+                        os.major(lock.st_dev), os.minor(lock.st_dev), lock.st_ino,
+                    ):
+                        return True, "supervisor is waiting for the run lock"
+                return False, "waiting for the timed-out supervisor to request the run lock"
+
+            harness.wait_until(supervisor_waits_for_lock, timeout_s=10.0, interval_s=0.02)
+            assert "populated 1" in (leaf / "cgroup.events").read_text().splitlines()
         worker.send_signal(signal.SIGSTOP)
         _wait_stopped(worker)
-        paused = sh.af(repo, "pause", "--run", run, extra_env=env)
+        if pause_process is not None:
+            pause_process.send_signal(signal.SIGCONT)
+            out, err = pause_process.communicate(timeout=15)
+            paused = subprocess.CompletedProcess(pause_process.args, pause_process.returncode, out, err)
+        else:
+            paused = sh.af(repo, "pause", "--run", run, extra_env=env)
         assert paused.returncode == 4, paused.stdout + paused.stderr
         assert {"what": "receipt", "why": "managed_supervisor_cleanup"} in sh.report(paused)["pending"]
         assert not leaf.exists() and json.loads(receipt.read_bytes()) == admitted
@@ -2420,6 +2486,7 @@ def test_resume_replaces_a_running_single_managed_worker(tmp_path: Path) -> None
         assert stop["payload"]["generation"] == allocation["payload"]["generation"]
         assert stop["payload"]["invocation"] == allocation["payload"]["invocation"]
         assert stop["payload"]["quiescent"] and stop["payload"]["signal"] == signal.SIGKILL
+        assert stop["payload"]["timed_out"] is timed_out
         assert not _pid_alive(child_pid) and not leaf.exists()
         assert "populated 0" in (scope / "cgroup.events").read_text().splitlines()
         assert not mh.records(repo, body, "managed.collected")
@@ -2448,6 +2515,7 @@ def test_resume_replaces_a_running_single_managed_worker(tmp_path: Path) -> None
             assert record["attempt"] == second["attempt"]
         assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == result["candidate"]
     finally:
+        _kill_proc(pause_process)
         _kill_proc(replacement)
         _kill_proc(worker)
         sh.af(repo, "abort", "--run", run, extra_env=env)

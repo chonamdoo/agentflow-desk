@@ -3334,6 +3334,40 @@ fn finish_aborted_post_lock_with_guard(
     }
 }
 
+fn confirm_ledger_durable(
+    dir: &RunDir,
+    lock: &crate::store::RunLock,
+    what: &str,
+    pending: &mut Vec<Value>,
+) -> bool {
+    match dir.confirm_durable(lock) {
+        Ok(()) => true,
+        Err(e) => {
+            push_pending_item(pending, what, e.to_string());
+            false
+        }
+    }
+}
+
+fn confirm_resume_durable(
+    dir: &RunDir,
+    lock: &crate::store::RunLock,
+    records: &[Record],
+    done: &mut Vec<String>,
+    pending: &mut Vec<Value>,
+) -> bool {
+    if records
+        .iter()
+        .any(|r| matches!(r.payload, Payload::RunResumed(_)))
+    {
+        if !confirm_ledger_durable(dir, lock, "resume_durability", pending) {
+            return false;
+        }
+        push_done_once(done, "resume_durability");
+    }
+    true
+}
+
 fn read_paused_records(dir: &RunDir, rid: &str, pending: &mut Vec<Value>) -> Option<Vec<Record>> {
     if seams::disabled("relock_recheck") {
         return Some(Vec::new());
@@ -3397,6 +3431,10 @@ pub(crate) fn reconcile_paused(
     let Some(records) = read_paused_records(&dir, rid, pending_out) else {
         return;
     };
+
+    if !confirm_ledger_durable(&dir, &lock, "pause_durability", pending_out) {
+        return;
+    }
 
     let scope_lookup = scope::lookup_run_scope(common, rid);
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
@@ -3478,10 +3516,13 @@ pub(crate) fn reconcile_paused(
         }
     };
 
-    if read_paused_records(&dir, rid, pending_out).is_none() {
+    if read_paused_records(&dir, rid, pending_out).is_none()
+        || !confirm_ledger_durable(&dir, &lock2, "pause_durability", pending_out)
+    {
         return;
     }
 
+    push_done_once(done_out, "pause_durability");
     let scope_lookup = scope::lookup_run_scope(common, rid);
     let mut leaves_clean = true;
     match &scope_lookup {
@@ -3991,6 +4032,8 @@ fn reconcile_aborted(
         }
     }
 
+    confirm_resume_durable(&dir, &lock, &ledger_records, done_out, pending_out);
+
     drop(lock);
 
     // Bounded managed supervisor stop AFTER lock release so Step 2 never starves (#184 M19).
@@ -4183,6 +4226,9 @@ fn reconcile_done(
             return "live";
         }
         records = read.ledger.records;
+    }
+    if !confirm_resume_durable(&dir, &lock, &records, done_out, pending_out) {
+        return "done";
     }
     if let Err(why) = crate::leader_ff::reconcile_pending_for_run_until(common, rid, true, Some(dl))
     {
@@ -4601,16 +4647,6 @@ fn reconcile_live(
                     return "live";
                 }
                 records = read.ledger.records;
-                if matches!(records.last().map(|r| &r.payload), Some(Payload::AttemptReserved(r))
-                    if r.cause == af_core::record::AttemptCause::Resume)
-                {
-                    match dir.confirm_durable(&lock) {
-                        Ok(()) => push_done_once(done_out, "resume_durability"),
-                        Err(e) => {
-                            push_pending_item(pending_out, "resume_durability", e.to_string())
-                        }
-                    }
-                }
             }
             Err(e) => {
                 drop(lock);
@@ -4618,6 +4654,10 @@ fn reconcile_live(
                 return "unknown";
             }
         }
+    }
+
+    if !confirm_resume_durable(&dir, &lock, &records, done_out, pending_out) {
+        return "live";
     }
 
     let scope_lookup = scope::lookup_run_scope(common, rid);

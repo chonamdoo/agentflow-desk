@@ -279,8 +279,9 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
             Payload::AttemptCancelled(_) | Payload::ProviderError(_) | Payload::TaskFailed(_)
         )
     });
-    let stopped = records.iter().any(|r| matches!(&r.payload, Payload::ManagedStopped(s)
-        if s.quiescent && s.exit_code == Some(0) && s.signal.is_none() && !s.interrupted && !s.timed_out && !s.escaped && !s.output_truncated && s.spawn_errno.is_none()));
+    let stopped = records
+        .iter()
+        .any(|r| matches!(&r.payload, Payload::ManagedStopped(s) if s.serial_result_collectible()));
     let exhausted = allocation
         .and_then(|r| match &r.payload {
             Payload::ManagedAllocated(a) => Some(a),

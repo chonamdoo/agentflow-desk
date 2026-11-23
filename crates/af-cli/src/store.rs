@@ -1142,6 +1142,13 @@ impl RunDir {
                 "injected dir fsync EIO",
             )));
         }
+        if target == LEDGER
+            && std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename")
+        {
+            return Err(AppendError::DurabilityPending(io::Error::other(
+                "injected command directory sync failure",
+            )));
+        }
         if let Err(e) = fsync(&self.dir) {
             return Err(AppendError::DurabilityPending(e.into()));
         }
@@ -1343,7 +1350,7 @@ impl RunDir {
             let line = af_core::seal_next(&bytes, &self.run, record).map_err(io::Error::other)?;
             bytes.extend_from_slice(&line);
         }
-        self.rename_staged_file(LEDGER, &bytes, || {
+        self.replace_ledger(lock, &bytes, || {
             let gate = if kinds.iter().any(|k| k != "run.aborted") {
                 let gate = self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?;
                 if self.has_checked("abort.intent")? {
@@ -1363,17 +1370,6 @@ impl RunDir {
             }
             Ok(gate)
         })?;
-        // Deliberately return an ambiguous DurabilityPending after the real rename (`#83` B1).
-        if std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename") {
-            return Err(AppendError::DurabilityPending(io::Error::other(
-                "injected command directory sync failure",
-            )));
-        }
-        if let Err(e) = fsync(&self.dir) {
-            return Err(AppendError::DurabilityPending(e.into()));
-        }
-        // Bind the lock for the whole replacement, including the kill seam.
-        let _ = lock;
         for kind in &kinds {
             kill_seam("AF_TEST_KILL_AFTER", kind);
         }

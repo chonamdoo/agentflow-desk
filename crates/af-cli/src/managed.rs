@@ -431,6 +431,7 @@ pub(crate) fn legacy_pause_safe(records: &[Record]) -> bool {
 }
 
 pub(crate) fn serial_resume_safe(records: &[Record]) -> bool {
+    let current = af_core::next::session_reserved(records);
     records.iter().all(|r| {
         let Payload::ManagedAllocated(a) = &r.payload else {
             return true;
@@ -439,9 +440,12 @@ pub(crate) fn serial_resume_safe(records: &[Record]) -> bool {
             return false;
         };
         !af_core::next::is_unretired_managed_allocation(records, r)
+            || af_core::next::managed_stopped_during_pause(records, r)
             || af_core::next::managed_generation_stop(records, r)
-                .is_some_and(|(_, _, s)| s.quiescent && !s.escaped)
-            || allocation_never_admitted(records, task, a)
+                .is_some_and(|(_, _, stop)| stop.serial_result_collectible())
+            || (current.is_some_and(|attempt| attempt.task == task && attempt.attempt == a.attempt)
+                && !cancelled(records, task, a.attempt)
+                && allocation_never_admitted(records, task, a))
     })
 }
 
@@ -1298,15 +1302,7 @@ fn collect(cx: &Context) -> Outcome {
             _ => None,
         })
         .ok_or_else(unknown)?;
-    if !stopped.quiescent
-        || stopped.exit_code != Some(0)
-        || stopped.signal.is_some()
-        || stopped.interrupted
-        || stopped.timed_out
-        || stopped.escaped
-        || stopped.output_truncated
-        || stopped.spawn_errno.is_some()
-    {
+    if !stopped.serial_result_collectible() {
         return Err(unknown());
     }
     let started = records
@@ -2968,7 +2964,11 @@ pub(crate) fn has_collectible(records: &[Record]) -> bool {
     let closed = records
         .iter()
         .any(|r| r.attempt == Some(a.attempt) && matches!(r.payload, Payload::TaskFailed(_)));
-    !closed && !applied(records) && records.iter().any(|r| matches!(&r.payload, Payload::ManagedStopped(s) if s.quiescent && s.exit_code == Some(0) && !s.interrupted && !s.timed_out && !s.escaped && !s.output_truncated && s.spawn_errno.is_none()))
+    !closed
+        && !applied(records)
+        && records.iter().any(
+            |r| matches!(&r.payload, Payload::ManagedStopped(s) if s.serial_result_collectible()),
+        )
 }
 
 /// One branch's collection as a report row: `closed`/`closed_unknown` (a
@@ -3422,20 +3422,32 @@ mod tests {
             payload,
             hash: String::new(),
         };
-        let mut records = vec![fact(
-            1,
-            "managed.allocated",
-            Payload::ManagedAllocated(ManagedAllocated {
-                generation: 1,
-                invocation: "i1".into(),
-                attempt: 1,
-                path: path.display().to_string(),
-                base_oid: base.clone(),
-                task_ref: branch.clone(),
-                expected_integration: base.clone(),
-                manifest_digest: snapshot(&parent).unwrap().2,
-            }),
-        )];
+        let initial = fact(
+            0,
+            "attempt.reserved",
+            serde_json::from_value(serde_json::json!({
+                "task": "t1", "attempt": 1, "nonce": "fixture", "cause": "initial"
+            }))
+            .map(Payload::AttemptReserved)
+            .unwrap(),
+        );
+        let mut records = vec![
+            initial,
+            fact(
+                1,
+                "managed.allocated",
+                Payload::ManagedAllocated(ManagedAllocated {
+                    generation: 1,
+                    invocation: "i1".into(),
+                    attempt: 1,
+                    path: path.display().to_string(),
+                    base_oid: base.clone(),
+                    task_ref: branch.clone(),
+                    expected_integration: base.clone(),
+                    manifest_digest: snapshot(&parent).unwrap().2,
+                }),
+            ),
+        ];
         assert!(legacy_pause_safe(&records));
         assert!(can_supersede_session_attempt(&records, "t1", 1));
         assert!(super::serial_resume_safe(&records));
@@ -3473,10 +3485,10 @@ mod tests {
         assert!(!legacy_pause_safe(&records));
         stop.quiescent = true;
         stop.invocation = "another-invocation".into();
-        records[1].payload = Payload::ManagedStopped(stop.clone());
+        records[2].payload = Payload::ManagedStopped(stop.clone());
         assert!(!legacy_pause_safe(&records));
         stop.invocation = "i1".into();
-        records[1].payload = Payload::ManagedStopped(stop.clone());
+        records[2].payload = Payload::ManagedStopped(stop.clone());
         assert!(legacy_pause_safe(&records));
         assert!(can_supersede_session_attempt(&records, "t1", 1));
         assert!(!super::serial_resume_safe(&records));
@@ -3504,12 +3516,37 @@ mod tests {
             Payload::ManagedStarted(started.clone()),
         ));
         assert!(!super::serial_resume_safe(&records));
-        records.push(fact(3, "managed.stopped", Payload::ManagedStopped(stop)));
-        assert!(super::serial_resume_safe(&records));
-        started.generation = 2;
-        records[1].payload = Payload::ManagedStarted(started);
+        records.push(fact(
+            3,
+            "managed.stopped",
+            Payload::ManagedStopped(stop.clone()),
+        ));
         assert!(!super::serial_resume_safe(&records));
-        records.truncate(1);
+        let mut stopped_record = records.pop().unwrap();
+        stopped_record.seq = 4;
+        let pause = fact(
+            3,
+            "run.paused",
+            Payload::RunPaused(af_core::record::RunPaused {
+                cause: af_core::record::PauseCause::User,
+                hold_gen: None,
+            }),
+        );
+        let mut paused = records.clone();
+        paused.push(pause);
+        paused.push(stopped_record);
+        assert!(super::serial_resume_safe(&paused));
+        stop.timed_out = true;
+        paused[4].payload = Payload::ManagedStopped(stop.clone());
+        assert!(super::serial_resume_safe(&paused));
+        stop.quiescent = false;
+        paused[4].payload = Payload::ManagedStopped(stop);
+        assert!(!super::serial_resume_safe(&paused));
+        paused[4].payload = Payload::ManagedStopped(stopped(None, Some(9), true));
+        started.generation = 2;
+        paused[2].payload = Payload::ManagedStarted(started);
+        assert!(!super::serial_resume_safe(&paused));
+        records.truncate(2);
 
         std::fs::write(journal_path.join("launch.json"), b"broken").unwrap();
         assert!(!legacy_pause_safe(&records));

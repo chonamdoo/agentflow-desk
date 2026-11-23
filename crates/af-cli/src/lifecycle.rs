@@ -5316,7 +5316,22 @@ pub fn perform_pause_procedure(
             return rollback(frozen_scope, lock, request_lock, failure, append_busy);
         }
         Err(AppendError::DurabilityPending(e)) => {
-            return Err((format!("cannot confirm run.paused durability: {e}"), 1));
+            drop(request_lock);
+            drop(lock);
+            let mut recovery = recovery_list(common, run, dl);
+            recovery.push("reconcile");
+            return Ok((
+                line(&json!({
+                    "accepted": true,
+                    "run": run,
+                    "state": "paused",
+                    "cause": cause_str,
+                    "pending": [{"what": "pause_durability", "why": e.to_string()}],
+                    "recovery": recovery,
+                    "next_command": format!("af reconcile --run {run}"),
+                })),
+                4,
+            ));
         }
     }
     let request_cleanup = if let Some(worker) = supervised {
@@ -5743,6 +5758,12 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
             ));
         }
         Err(AppendError::DurabilityPending(e)) => {
+            drop(final_lock);
+            let guard_dl = Instant::now() + Duration::from_secs(2);
+            let _ = crate::reconcile::ensure_run_guard(&w.leader, &w.common, &run, guard_dl, true);
+            let _ = crate::reconcile::arm_os_timer_with_deadline(
+                &w.leader, &w.common, &run, guard_dl, false,
+            );
             return Ok((
                 line(&json!({
                     "accepted": true,

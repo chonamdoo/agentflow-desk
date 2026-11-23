@@ -2609,9 +2609,6 @@ fn managed_pause_retired(
     task: &str,
     a: &crate::record::ManagedAllocated,
 ) -> bool {
-    if session_task(records) != Some(task) {
-        return false;
-    }
     let Some((resume, _)) = records.windows(2).enumerate().find(|(_, batch)| {
         matches!(batch[0].payload, Payload::RunResumed(_))
             && matches!(&batch[1].payload, Payload::AttemptReserved(r)
@@ -2622,34 +2619,42 @@ fn managed_pause_retired(
     }) else {
         return false;
     };
-    let before_resume = &records[..resume];
-    let Some(pause) = before_resume
-        .iter()
-        .rev()
-        .find(|r| matches!(r.payload, Payload::RunPaused(_) | Payload::RunResumed(_)))
-    else {
+    managed_stopped_during_pause(&records[..resume], allocation)
+}
+
+pub fn managed_stopped_during_pause(records: &[Record], allocation: &Record) -> bool {
+    let Payload::ManagedAllocated(a) = &allocation.payload else {
         return false;
     };
-    if !matches!(pause.payload, Payload::RunPaused(_))
-        || before_resume.iter().any(|r| {
+    let Some(task) = allocation.task.as_deref() else {
+        return false;
+    };
+    if !session_reserved(records)
+        .is_some_and(|r| r.task == task && r.attempt == a.attempt)
+        || records.iter().any(|r| {
             matches!(&r.payload, Payload::AttemptCancelled(c) if c.task == task && c.attempt == a.attempt)
         })
     {
         return false;
     }
-    managed_generation_stop(before_resume, allocation).is_some_and(
-        |(started_at, stopped_at, stop)| {
-            started_at < pause.seq
-                && pause.seq < stopped_at
-                && stop.quiescent
-                && !stop.interrupted
-                && !stop.timed_out
-                && !stop.escaped
-                && stop.exit_code.is_none()
-                && stop.signal == Some(9)
-                && stop.spawn_errno.is_none()
-        },
-    )
+    let Some(pause) = records
+        .iter()
+        .rev()
+        .find(|r| matches!(r.payload, Payload::RunPaused(_) | Payload::RunResumed(_)))
+        .filter(|r| matches!(r.payload, Payload::RunPaused(_)))
+    else {
+        return false;
+    };
+    managed_generation_stop(records, allocation).is_some_and(|(started_at, stopped_at, stop)| {
+        started_at < pause.seq
+            && pause.seq < stopped_at
+            && stop.quiescent
+            && !stop.interrupted
+            && !stop.escaped
+            && stop.exit_code.is_none()
+            && stop.signal == Some(9)
+            && stop.spawn_errno.is_none()
+    })
 }
 
 pub fn managed_generation_stop<'a>(
@@ -4722,7 +4727,6 @@ mod tests {
             ("invocation", json!("other")),
             ("attempt", json!(2)),
             ("interrupted", json!(true)),
-            ("timed_out", json!(true)),
             ("escaped", json!(true)),
         ] {
             let mut altered = stop.clone();
@@ -4731,6 +4735,11 @@ mod tests {
             paused.push(fact("managed.stopped", altered));
             check(paused, reservation.clone(), false, false);
         }
+        let mut timed_out = stop.clone();
+        timed_out["timed_out"] = json!(true);
+        let mut timed_out_after_pause = facts.clone();
+        timed_out_after_pause.push(fact("managed.stopped", timed_out));
+        check(timed_out_after_pause, reservation.clone(), true, false);
         let mut success = stop.clone();
         success["exit_code"] = json!(0);
         success["signal"] = Value::Null;

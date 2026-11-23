@@ -696,6 +696,13 @@ impl ManagedStopped {
             && !self.output_truncated
             && self.spawn_errno.is_none()
     }
+
+    pub fn serial_result_collectible(&self) -> bool {
+        self.collector_accepts()
+            && self.exit_code == Some(0)
+            && self.signal.is_none()
+            && !self.timed_out
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
