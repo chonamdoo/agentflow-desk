@@ -1,0 +1,33 @@
+gates:
+  - id: test
+    command: ["./gradlew", "--offline", "test"]
+    required: true
+    phase: pre-push
+  - id: lint
+    command: ["./gradlew", "--offline", "lint"]
+    required: true
+    phase: pre-commit
+  - id: e2e
+    command: ["./gradlew", "--offline", "screenTest"]
+    mode: observe
+    timeout_s: 900
+test_paths:
+  - "**/src/test/**"
+  - "**/src/androidTest/**"
+  - "**/src/screenTest/**"
+test_config_paths:
+  - "**/build.gradle.kts"
+  - "**/build.gradle"
+  - "android.gradle"
+  - "settings.gradle.kts"
+  - "settings.gradle"
+  - "screen/settings.gradle"
+  - "gradle/libs.versions.toml"
+provision:
+  gradle:
+    ro_dep_cache: ~/.gradle/caches
+    wrapper_dists: ~/.gradle/wrapper/dists
+    init_scripts:
+      - ~/.gradle/af-robolectric-offline.gradle
+    read_dirs:
+      - ~/.m2/repository
