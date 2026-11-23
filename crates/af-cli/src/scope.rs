@@ -5244,6 +5244,22 @@ pub fn enter_control_scope_locked(
     )
 }
 
+fn ensure_same_run_owner(owner: &principal::CallerScope, run: &str) -> Result<(), (String, u8)> {
+    match owner {
+        principal::CallerScope::Run(caller_run) if caller_run == run => Ok(()),
+        principal::CallerScope::Run(caller_run) => Err((
+            format!(
+                "forbidden_in_leaf: cross-run scope reuse denied for caller run {caller_run} and target run {run}"
+            ),
+            2,
+        )),
+        _ => Err((
+            format!("forbidden_in_leaf: caller scope cannot prove ownership of run {run}"),
+            2,
+        )),
+    }
+}
+
 fn enter_control_scope_locked_for_caller(
     ControlScopeTarget {
         dir,
@@ -5264,29 +5280,14 @@ fn enter_control_scope_locked_for_caller(
         principal::ScopeClass::WorkerLeaf
         | principal::ScopeClass::RoleScope
         | principal::ScopeClass::StartScope => {
-            match owner {
-                principal::CallerScope::Run(caller_run) if caller_run == run => {}
-                principal::CallerScope::Run(caller_run) => {
-                    return Err((
-                        format!(
-                            "forbidden_in_leaf: cross-run scope reuse denied for caller run {caller_run} and target run {run}"
-                        ),
-                        2,
-                    ));
-                }
-                _ => {
-                    return Err((
-                        format!(
-                            "forbidden_in_leaf: caller scope cannot prove ownership of run {run}"
-                        ),
-                        2,
-                    ));
-                }
-            }
+            ensure_same_run_owner(&owner, run)?;
             check_intent_under_lock(dir, common, run, &lock)?;
             Ok((WorkScopeContext::InWorkerLeaf, lock))
         }
         principal::ScopeClass::Outside | principal::ScopeClass::ControlOrTaskLeaf => {
+            if matches!(cls, principal::ScopeClass::ControlOrTaskLeaf) {
+                ensure_same_run_owner(&owner, run)?;
+            }
             // Fast path for legacy unscoped runs (no `<run_dir>/scope.json`).
             let run_dir = common.join("agent-flow").join("runs").join(run);
             if !seams::disabled("run_scope_pin") {
@@ -6310,6 +6311,61 @@ mod tests {
         assert!(message.contains("cross-run"));
         assert!(message.contains(SAMPLE_RUN));
         assert!(message.contains(other_run));
+    }
+
+    #[test]
+    fn control_leaf_reuse_requires_the_target_run_owner() {
+        let other_run = "0194b8c0-1234-7000-8000-000000000002";
+        let common =
+            std::env::temp_dir().join(format!("af-scope-control-owner-{}", std::process::id()));
+        let enter = |run, caller| {
+            fs::create_dir_all(common.join("agent-flow").join("runs").join(run)).unwrap();
+            let dir = RunDir::open(&common, run).unwrap();
+            let lock = dir.lock().unwrap();
+            enter_control_scope_locked_for_caller(
+                ControlScopeTarget {
+                    dir: &dir,
+                    leader: &common,
+                    common: &common,
+                    run,
+                },
+                lock,
+                false,
+                None,
+                caller,
+            )
+            .map(|(ctx, _)| ctx)
+        };
+        let control = (
+            principal::ScopeClass::ControlOrTaskLeaf,
+            principal::CallerScope::Run(SAMPLE_RUN.to_owned()),
+        );
+        let unowned = (
+            principal::ScopeClass::ControlOrTaskLeaf,
+            principal::CallerScope::UnownedOrError,
+        );
+
+        let same_run = enter(SAMPLE_RUN, control.clone());
+        let cross_run = enter(other_run, control);
+        let unowned_err = enter(SAMPLE_RUN, unowned);
+        let _ = fs::remove_dir_all(&common);
+
+        assert!(matches!(same_run, Ok(WorkScopeContext::Unscoped)));
+        let (cross_msg, cross_code) = cross_run
+            .err()
+            .expect("cross-run control leaf must be refused");
+        assert_eq!(cross_code, 2);
+        assert!(cross_msg.starts_with("forbidden_in_leaf:"));
+        assert!(cross_msg.contains("cross-run"));
+        assert!(cross_msg.contains(SAMPLE_RUN));
+        assert!(cross_msg.contains(other_run));
+
+        let (unowned_msg, unowned_code) = unowned_err
+            .err()
+            .expect("unowned control leaf must be refused");
+        assert_eq!(unowned_code, 2);
+        assert!(unowned_msg.starts_with("forbidden_in_leaf:"));
+        assert!(unowned_msg.contains(SAMPLE_RUN));
     }
 
     #[test]
