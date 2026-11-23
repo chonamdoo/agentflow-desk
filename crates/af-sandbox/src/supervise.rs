@@ -1095,20 +1095,8 @@ pub fn dup_inherited_fd_to_file(fd: i32) -> io::Result<std::fs::File> {
     dup_fd_to_file(fd)
 }
 
-fn spawn_detached_with(cmd: &mut Command, input: Option<&[u8]>) -> io::Result<()> {
-    let writer = match input {
-        Some(_) => {
-            let (reader, writer) = io::pipe()?;
-            set_nonblocking(writer.as_raw_fd())?;
-            cmd.stdin(Stdio::from(reader));
-            Some(writer)
-        }
-        None => {
-            cmd.stdin(Stdio::null());
-            None
-        }
-    };
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+fn spawn_detached_stdio(cmd: &mut Command, stdin: Stdio) -> io::Result<std::process::Child> {
+    cmd.stdin(stdin).stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: `setsid()`, `fork()`, and `_exit()` are async-signal-safe with zero heap
     // allocation. The intermediate child exits 0 immediately after spawning the grandchild;
     // the parent reaps the intermediate child via `child.wait()` below.
@@ -1124,7 +1112,19 @@ fn spawn_detached_with(cmd: &mut Command, input: Option<&[u8]>) -> io::Result<()
             }
         });
     }
-    let mut intermediate = cmd.spawn()?;
+    cmd.spawn()
+}
+
+fn spawn_detached_with(cmd: &mut Command, input: Option<&[u8]>) -> io::Result<()> {
+    let (stdin, writer) = match input {
+        Some(_) => {
+            let (reader, writer) = io::pipe()?;
+            set_nonblocking(writer.as_raw_fd())?;
+            (Stdio::from(reader), Some(writer))
+        }
+        None => (Stdio::null(), None),
+    };
+    let mut intermediate = spawn_detached_stdio(cmd, stdin)?;
     cmd.stdin(Stdio::null());
     let write_res = match (writer, input) {
         (Some(mut w), Some(bytes)) => {
@@ -1158,20 +1158,7 @@ fn spawn_detached_with(cmd: &mut Command, input: Option<&[u8]>) -> io::Result<()
 }
 
 pub fn spawn_detached_with_stdio(cmd: &mut Command, stdin: Stdio) -> io::Result<()> {
-    cmd.stdin(stdin).stdout(Stdio::null()).stderr(Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            match libc::fork() {
-                -1 => Err(io::Error::last_os_error()),
-                0 => Ok(()),
-                _ => libc::_exit(0),
-            }
-        });
-    }
-    let mut intermediate = cmd.spawn()?;
+    let mut intermediate = spawn_detached_stdio(cmd, stdin)?;
     let _ = intermediate.wait();
     Ok(())
 }
