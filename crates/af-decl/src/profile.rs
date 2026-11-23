@@ -13,6 +13,7 @@
 //! key by key, lists and scalars are replaced, and the canonical digest of
 //! the merged profile is `local_override_digest`.
 
+use af_core::secret::{SECRET_MARKER, secret_shaped};
 use serde_json::Value as J;
 
 use crate::canonical_digest;
@@ -34,7 +35,48 @@ pub const GATE_KEYS: &[&str] = &[
     "execution",
     "ci_check",
     "network",
+    "mode",
 ];
+
+pub const GATE_MODES: &[&str] = &["enforce", "observe"];
+pub const DEFAULT_GATE_MODE: &str = "enforce";
+
+pub fn gate_is_required(gate: &J, observe_enabled: bool) -> bool {
+    (!observe_enabled || gate.get("mode").and_then(J::as_str) != Some("observe"))
+        && gate["required"].as_bool().unwrap_or(true)
+}
+
+pub fn required_gate_count(profile: &J) -> usize {
+    profile["gates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|gate| gate_is_required(gate, true))
+        .count()
+}
+
+pub fn gate_display_id(id: &str, observe: bool) -> &str {
+    if observe && secret_shaped(id).is_some() {
+        SECRET_MARKER
+    } else {
+        id
+    }
+}
+
+pub fn uses_gate_mode(profile: &J) -> bool {
+    let has_mode = |gates: Option<&J>| {
+        gates
+            .and_then(J::as_array)
+            .is_some_and(|list| list.iter().any(|g| g.get("mode").is_some()))
+    };
+    if has_mode(profile.get("gates")) {
+        return true;
+    }
+    profile
+        .get("gate_variants")
+        .and_then(J::as_array)
+        .is_some_and(|variants| variants.iter().any(|v| has_mode(v.get("gates"))))
+}
 
 /// `gates[].network` values (§9 G-P8); omitted = `none`.
 pub const NETWORK: &[&str] = &["none", "required"];
@@ -212,8 +254,9 @@ fn gradle(cx: &Cx, node: &Node, path: &str) -> R<()> {
 /// Check one gate mapping and return its normalized form.
 fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
     mapping(cx, node, path)?;
+    let observe = node.get("mode").and_then(Node::as_str) == Some("observe");
     let label = match node.get("id").and_then(Node::as_str) {
-        Some(gid) => format!("{path} ({pid}:{gid})"),
+        Some(id) => format!("{path} ({pid}:{})", gate_display_id(id, observe)),
         None => path.to_owned(),
     };
     let o = obj(cx, node, &label, GATE_KEYS)?;
@@ -223,10 +266,22 @@ fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
     if command.is_empty() {
         return Err(cx.err(command_node, &o.at("command"), "must be a non-empty list"));
     }
+    let required_specified = o.get("required").is_some();
     let required = match o.get("required") {
         Some(n) => boolean(cx, n, &o.at("required"))?,
         None => true,
     };
+    let mode_val = match o.get("mode") {
+        Some(n) => Some(one_of(cx, n, &o.at("mode"), GATE_MODES)?),
+        None => None,
+    };
+    let mode = mode_val.unwrap_or(DEFAULT_GATE_MODE);
+    if mode == "observe" && required_specified {
+        let id = gate_display_id(id, true);
+        cx.warn(format!(
+            "gate '{id}' has mode: observe but required is also set (required is ignored in observe mode)"
+        ));
+    }
     let phase = match o.get("phase") {
         None => DEFAULT_PHASE,
         Some(n) => match &n.value {
@@ -265,6 +320,9 @@ fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
             J::from(positive(cx, n, &o.at("timeout_s"))?),
         );
     }
+    if let Some(m) = mode_val {
+        out.insert("mode".into(), J::from(m));
+    }
     out.insert("id".into(), J::from(id));
     out.insert("command".into(), J::from(command));
     out.insert("required".into(), J::from(required));
@@ -280,6 +338,7 @@ fn gates(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<J> {
         let (id, normalized) = gate(cx, item, &index(path, i), pid)?;
         if seen.contains(&id) {
             let at = item.get("id").unwrap_or(item);
+            let id = gate_display_id(&id, normalized["mode"] == "observe");
             return Err(cx.err(
                 at,
                 &index(path, i),
@@ -845,6 +904,7 @@ pub struct Resolved {
     pub overrides: Vec<String>,
     pub local_override_digest: Option<String>,
     pub profile: J,
+    pub uses_gate_mode: bool,
 }
 
 pub fn no_such_profile(id: &str) -> String {
@@ -871,11 +931,13 @@ pub fn resolve(
     let src = cx.add(base.label.clone());
     let mut tree = yaml::load(&base.bytes, &base.label, src)?;
     let plain = validate(&cx, &tree, Some(id))?;
+    let mut any_uses_gate_mode = uses_gate_mode(&plain);
     let mut overrides = Vec::new();
     for over in [local, stack_local].into_iter().flatten() {
         let src = cx.add(over.label.clone());
         let node = yaml::load(&over.bytes, &over.label, src)?;
-        validate_override(&cx, &node, id)?;
+        let over_json = validate_override(&cx, &node, id)?;
+        any_uses_gate_mode |= uses_gate_mode(&over_json);
         merge(&mut tree, &node);
         overrides.push(over.label);
     }
@@ -883,6 +945,7 @@ pub fn resolve(
         (plain, None)
     } else {
         let merged = validate(&cx, &tree, Some(id))?;
+        any_uses_gate_mode |= uses_gate_mode(&merged);
         let digest = canonical_digest(&merged);
         (merged, Some(digest))
     };
@@ -894,6 +957,7 @@ pub fn resolve(
         overrides,
         local_override_digest,
         profile,
+        uses_gate_mode: any_uses_gate_mode,
     })
 }
 
@@ -915,6 +979,80 @@ mod tests {
             v["gates"][0],
             serde_json::json!({"id": "t", "command": ["pytest"], "required": true,
                                "phase": "pre-commit", "execution": "local"})
+        );
+        assert!(!uses_gate_mode(&v));
+    }
+
+    #[test]
+    fn gate_mode_observe_and_warning_on_required() {
+        let mut cx = Cx::new();
+        let src = cx.add("p.yaml");
+        let text = "id: p\ngates:\n  - {id: t, command: [pytest], mode: observe, required: true}\n";
+        let node = yaml::load(text.as_bytes(), "p.yaml", src).unwrap();
+        let v = validate(&cx, &node, Some("p")).unwrap();
+        assert_eq!(v["gates"][0]["mode"], "observe");
+        assert!(uses_gate_mode(&v));
+        assert!(!gate_is_required(&v["gates"][0], true));
+        assert!(gate_is_required(&v["gates"][0], false));
+        assert_eq!(cx.warnings().len(), 1);
+        assert!(cx.warnings()[0].contains("has mode: observe but required is also set"));
+
+        let mut cx_plain = Cx::new();
+        let src_plain = cx_plain.add("p.yaml");
+        let text_plain = "id: p\ngates:\n  - {id: t, command: [pytest], mode: observe}\n";
+        let node_plain = yaml::load(text_plain.as_bytes(), "p.yaml", src_plain).unwrap();
+        let v_plain = validate(&cx_plain, &node_plain, Some("p")).unwrap();
+        assert_eq!(v_plain["gates"][0]["mode"], "observe");
+        assert!(cx_plain.warnings().is_empty());
+
+        let mut cx_enf = Cx::new();
+        let src_enf = cx_enf.add("p.yaml");
+        let text_enf = "id: p\ngates:\n  - {id: t, command: [pytest], mode: enforce}\n";
+        let node_enf = yaml::load(text_enf.as_bytes(), "p.yaml", src_enf).unwrap();
+        let v_enf = validate(&cx_enf, &node_enf, Some("p")).unwrap();
+        assert_eq!(v_enf["gates"][0]["mode"], "enforce");
+        assert!(uses_gate_mode(&v_enf));
+        assert!(gate_is_required(&v_enf["gates"][0], true));
+        assert!(cx_enf.warnings().is_empty());
+
+        assert!(check("id: p\ngates:\n  - {id: t, command: [pytest], mode: warn}\n").is_err());
+        assert!(check("id: p\ngates:\n  - {id: t, command: [pytest], timeout: 2}\n").is_err());
+    }
+
+    #[test]
+    fn omitting_mode_preserves_legacy_local_override_digest() {
+        let src = |label: &str, text: &str| Source {
+            label: label.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let resolved = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\ngates:\n  - {id: t, command: [pytest]}\n",
+            )),
+            Some(src(
+                "p.local.yaml",
+                "gates:\n  - {id: t, command: [pytest, -q]}\n",
+            )),
+            None,
+        )
+        .unwrap();
+        let legacy_json = serde_json::json!({
+            "id": "p",
+            "gates": [{
+                "id": "t",
+                "command": ["pytest", "-q"],
+                "required": true,
+                "phase": "pre-commit",
+                "execution": "local",
+            }],
+        });
+        assert!(!uses_gate_mode(&resolved.profile));
+        assert_eq!(
+            resolved.local_override_digest,
+            Some(canonical_digest(&legacy_json))
         );
     }
 
@@ -1008,5 +1146,66 @@ mod tests {
         assert_eq!(id_from_file_name("python.yaml"), "python");
         assert_eq!(id_from_file_name("python.local.yaml"), "python");
         assert_eq!(id_from_file_name("python@api.local.yaml"), "python");
+    }
+
+    #[test]
+    fn uses_gate_mode_tracks_base_and_overridden_layers() {
+        let src = |label: &str, text: &str| Source {
+            label: label.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let base_with_mode = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\ngates:\n  - {id: obs, command: [pytest], mode: observe}\n",
+            )),
+            None,
+            Some(src(
+                "p@default.local.yaml",
+                "gates:\n  - {id: t, command: [pytest]}\n",
+            )),
+        )
+        .unwrap();
+        assert!(!uses_gate_mode(&base_with_mode.profile));
+        assert!(base_with_mode.uses_gate_mode);
+
+        let local_with_mode = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\ngates:\n  - {id: t, command: [pytest]}\n",
+            )),
+            Some(src(
+                "p.local.yaml",
+                "gates:\n  - {id: obs, command: [pytest], mode: observe}\n",
+            )),
+            Some(src(
+                "p@default.local.yaml",
+                "gates:\n  - {id: t, command: [pytest, -q]}\n",
+            )),
+        )
+        .unwrap();
+        assert!(!uses_gate_mode(&local_with_mode.profile));
+        assert!(local_with_mode.uses_gate_mode);
+
+        let no_mode = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\ngates:\n  - {id: t, command: [pytest]}\n",
+            )),
+            Some(src(
+                "p.local.yaml",
+                "gates:\n  - {id: t, command: [pytest, -q]}\n",
+            )),
+            None,
+        )
+        .unwrap();
+        assert!(!uses_gate_mode(&no_mode.profile));
+        assert!(!no_mode.uses_gate_mode);
     }
 }

@@ -18,21 +18,20 @@
 //! makes the result `error`; a required `fail` makes it `fail`; otherwise
 //! `green`. Optional `unavailable`/`fail` gates are recorded only.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Green,
-    Fail,
-    Error,
-    Unavailable,
+pub use af_core::record::GateOutcome as Outcome;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GateMode {
+    #[default]
+    Enforce,
+    Observe,
 }
 
-impl Outcome {
-    pub fn name(self) -> &'static str {
+impl GateMode {
+    pub fn as_str(self) -> &'static str {
         match self {
-            Outcome::Green => "green",
-            Outcome::Fail => "fail",
-            Outcome::Error => "error",
-            Outcome::Unavailable => "unavailable",
+            GateMode::Enforce => "enforce",
+            GateMode::Observe => "observe",
         }
     }
 }
@@ -139,6 +138,15 @@ pub fn aggregate(gates: &[(bool, Outcome)]) -> (Outcome, Option<&'static str>) {
     (Outcome::Green, None)
 }
 
+pub fn aggregate_with_mode(gates: &[(bool, Outcome, GateMode)]) -> (Outcome, Option<&'static str>) {
+    let enforceable: Vec<(bool, Outcome)> = gates
+        .iter()
+        .filter(|(_, _, mode)| *mode == GateMode::Enforce)
+        .map(|(req, out, _)| (*req, *out))
+        .collect();
+    aggregate(&enforceable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +202,19 @@ mod tests {
             ..Observed::default()
         };
         assert_eq!(classify(&killed), (Outcome::Fail, "signal_9".into()));
+        let without_receipt = Observed {
+            receipt: Receipt::Absent,
+            ..killed.clone()
+        };
+        assert_eq!(
+            classify(&without_receipt),
+            (Outcome::Fail, "signal_9".into())
+        );
+        let build = Observed {
+            receipt: Receipt::NotRequired,
+            ..killed
+        };
+        assert_eq!(classify(&build), (Outcome::Fail, "signal_9".into()));
         let unreaped = Observed {
             unreaped: true,
             ..exited(0)
@@ -270,5 +291,44 @@ mod tests {
         assert_eq!(aggregate(&[(true, Fail), (false, Error)]).0, Error);
         assert_eq!(aggregate(&[(true, Fail)]).0, Fail);
         assert_eq!(aggregate(&[]).0, Green);
+    }
+
+    #[test]
+    fn observe_gates_never_alter_stack_outcome() {
+        use Outcome::*;
+        assert_eq!(
+            aggregate_with_mode(&[
+                (true, Green, GateMode::Enforce),
+                (true, Fail, GateMode::Observe),
+                (true, Error, GateMode::Observe),
+                (true, Unavailable, GateMode::Observe),
+            ])
+            .0,
+            Green
+        );
+        assert_eq!(
+            aggregate_with_mode(&[
+                (true, Fail, GateMode::Enforce),
+                (true, Green, GateMode::Observe),
+            ])
+            .0,
+            Fail
+        );
+        assert_eq!(
+            aggregate_with_mode(&[
+                (true, Error, GateMode::Observe),
+                (false, Fail, GateMode::Enforce),
+            ])
+            .0,
+            Green
+        );
+        assert_eq!(
+            aggregate_with_mode(&[
+                (true, Green, GateMode::Observe),
+                (false, Error, GateMode::Enforce),
+            ])
+            .0,
+            Error
+        );
     }
 }

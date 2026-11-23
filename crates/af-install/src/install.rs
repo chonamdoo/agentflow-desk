@@ -2516,7 +2516,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 "version": origin.version,
                 "target": target_triple(),
                 "artifact_digest": origin_digest,
-                "capabilities": ["afdesk/1", "afdesk/3"],
+                "capabilities": ["afdesk/1", "afdesk/3", "afdesk/4"],
                 "start_checks_hold": true,
                 "build": build_provenance(),
             },

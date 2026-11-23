@@ -11,6 +11,7 @@ use crate::yaml::{Entry, Node, Value};
 #[derive(Debug, Default, Clone)]
 pub struct Cx {
     files: Vec<String>,
+    warnings: std::cell::RefCell<Vec<String>>,
 }
 
 impl Cx {
@@ -26,6 +27,14 @@ impl Cx {
 
     pub fn file(&self, src: usize) -> &str {
         &self.files[src]
+    }
+
+    pub fn warn(&self, message: impl Into<String>) {
+        self.warnings.borrow_mut().push(message.into());
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        self.warnings.borrow().clone()
     }
 
     pub fn err(&self, node: &Node, path: &str, message: impl std::fmt::Display) -> DeclError {

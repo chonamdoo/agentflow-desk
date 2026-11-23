@@ -102,6 +102,9 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "hold_obligation",
     "obligation_paused",
     "final_check_lock",
+    "observe_mode",
+    "disposable_checkout",
+    "observe_order",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -663,7 +666,7 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 49);
-        assert_eq!(devices.len(), 36);
+        assert_eq!(devices.len(), 39);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(points.contains("pause.locked"));
@@ -684,6 +687,9 @@ mod tests {
         assert!(devices.contains("hold_obligation"));
         assert!(devices.contains("obligation_paused"));
         assert!(devices.contains("final_check_lock"));
+        assert!(devices.contains("observe_mode"));
+        assert!(devices.contains("disposable_checkout"));
+        assert!(devices.contains("observe_order"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

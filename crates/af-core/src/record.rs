@@ -829,6 +829,36 @@ pub struct EvidenceVerify {
     /// written before this fact (§35 11). Absent in older runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<ReceiptRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed: Vec<ObservedGateResult>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedGateResult {
+    pub gate: String,
+    pub outcome: GateOutcome,
+    pub flaky: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateOutcome {
+    Green,
+    Fail,
+    Error,
+    Unavailable,
+}
+
+impl GateOutcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Fail => "fail",
+            Self::Error => "error",
+            Self::Unavailable => "unavailable",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -2363,6 +2393,33 @@ mod tests {
         assert!(parse_payload("task.failed", json!({"cause": "max_turns"})).is_ok());
         assert!(parse_payload("task.ready", json!({"a": 1})).is_err());
         assert!(parse_payload("task.ready", json!([])).is_err());
+    }
+
+    #[test]
+    fn evidence_verify_observations_are_typed_and_omitted_when_empty() {
+        let mut body = json!({
+            "sha": "s", "tree_hash": "t", "result": "green", "reason": null,
+            "stack_id": "web", "flaky": false, "rerun_seq": null,
+            "receipt": {"sha256": "digest", "bytes": 1},
+        });
+        let before = crate::ledger::canonical(&body);
+        let round_trip = |body: &Value| {
+            let Payload::EvidenceVerify(verify) =
+                parse_payload("evidence.verify", body.clone()).unwrap()
+            else {
+                panic!("expected evidence.verify");
+            };
+            crate::ledger::canonical(&serde_json::to_value(verify).unwrap())
+        };
+        assert_eq!(round_trip(&body), before);
+        body["observed"] = json!([]);
+        assert_eq!(round_trip(&body), before);
+        body["observed"] = json!([{"gate": "e2e", "outcome": "fail", "flaky": null}]);
+        assert_eq!(round_trip(&body), crate::ledger::canonical(&body));
+        body["observed"][0]["detail"] = json!("unexpected");
+        assert!(parse_payload("evidence.verify", body.clone()).is_err());
+        body["observed"] = json!([{"gate": "e2e", "outcome": "incomplete", "flaky": null}]);
+        assert!(parse_payload("evidence.verify", body).is_err());
     }
 
     #[test]
