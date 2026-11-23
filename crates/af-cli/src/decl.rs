@@ -141,6 +141,14 @@ pub(crate) fn profile_arg_uses_gate_mode(cwd: &Path, id: &str, stack: Option<&st
 }
 
 pub(crate) fn start_uses_gate_mode(cwd: &Path, opts: &crate::start::Options) -> bool {
+    relay_profile_uses_gate_mode(cwd, Some(opts))
+}
+
+pub(crate) fn stack_check_uses_gate_mode(cwd: &Path) -> bool {
+    relay_profile_uses_gate_mode(cwd, None)
+}
+
+fn relay_profile_uses_gate_mode(cwd: &Path, start: Option<&crate::start::Options>) -> bool {
     let Ok(location) = af_git::locate(cwd) else {
         return false;
     };
@@ -157,11 +165,19 @@ pub(crate) fn start_uses_gate_mode(cwd: &Path, opts: &crate::start::Options) -> 
     let Ok(decls) = crate::start::declarations_at(&leader, &location.common) else {
         return false;
     };
+    let top = if start.is_some() {
+        &location.top
+    } else {
+        &leader
+    };
+    if start.is_none() && crate::start::staged_profile_uses_gate_mode(top, &leader, &decls) {
+        return true;
+    }
     let env_profile = std::env::var("AGENT_FLOW_PROFILE").ok();
     crate::start::selected_profile_uses_gate_mode(
-        &location.top,
+        top,
         &leader,
-        opts.profile.as_deref(),
+        start.and_then(|opts| opts.profile.as_deref()),
         &decls,
         env_profile.as_deref(),
         || {
@@ -179,7 +195,7 @@ pub(crate) fn start_uses_gate_mode(cwd: &Path, opts: &crate::start::Options) -> 
             }
             let git = pinned_git.canonicalize().ok()?;
             let mut roots = af_install::toolchain::registered_worktrees(&location.common);
-            for path in [&leader, &location.top, &location.common] {
+            for path in [&leader, top, &location.common] {
                 roots.push((*path).to_path_buf());
                 if let Ok(canon) = path.canonicalize() {
                     roots.push(canon);
@@ -197,55 +213,15 @@ pub(crate) fn start_uses_gate_mode(cwd: &Path, opts: &crate::start::Options) -> 
             {
                 return None;
             }
-            crate::start::detect_stacks(&location.top, &leader, &git, &decls).ok()
+            crate::start::detect_stacks(top, &leader, &git, &decls).ok()
         },
     )
 }
 
 pub(crate) fn stacks_use_gate_mode(cwd: &Path) -> bool {
-    let Ok(root) = checkout_root(cwd) else {
-        return false;
-    };
-    let dir = root.join(".agent-flow");
-    let mut cx = Cx::new();
-    let load = |cx: &mut Cx, path: PathBuf| -> Result<Option<yaml::Node>, DeclError> {
-        let Some(source) = read_optional(&path)? else {
-            return Ok(None);
-        };
-        let src = cx.add(source.label.clone());
-        yaml::load(&source.bytes, &source.label, src).map(Some)
-    };
-    let team_res = load(&mut cx, dir.join("team.yaml"))
-        .ok()
-        .flatten()
-        .and_then(|n| team::validate(&cx, &n).ok());
-    let local_res = load(&mut cx, dir.join("stacks.local.yaml"))
-        .ok()
-        .flatten()
-        .and_then(|n| stacks::local(&cx, &n).ok());
-    if let Some(t) = &team_res
-        && let Some(pid) = t.json.get("profile").and_then(J::as_str)
-        && resolve_profile(&root, pid, None).is_ok_and(|resolved| resolved.uses_gate_mode)
-    {
-        return true;
-    }
-    let declared = team_res.as_ref().and_then(|t| t.stacks.clone());
-    let allow: Vec<String> = team_res
-        .as_ref()
-        .map(|t| t.envelope.allow_override.clone())
-        .unwrap_or_default();
-    let effective = match (&declared, &local_res) {
-        (Some(base), Some(l)) if allow.iter().any(|a| a == "local") => {
-            stacks::merge(&cx, base, l).unwrap_or_else(|_| base.clone())
-        }
-        (Some(base), _) => base.clone(),
-        (None, Some(l)) => stacks::merge(&cx, &[], l).unwrap_or_default(),
-        (None, None) => Vec::new(),
-    };
-    effective.iter().any(|s| {
-        resolve_profile(&root, &s.profile, Some(&s.id))
-            .is_ok_and(|resolved| resolved.uses_gate_mode)
-    })
+    let mut uses_mode = false;
+    let _ = stacks_at(cwd, &mut uses_mode);
+    uses_mode
 }
 
 fn line(value: &J) -> String {
@@ -522,9 +498,15 @@ fn lookup(cx: &Cx, root: &Path, s: &Stack) -> Result<Resolved, DeclError> {
 }
 
 fn stacks_view() -> Outcome {
-    let cwd = cwd()?;
-    let root = checkout_root(&cwd)?;
-    let common = af_git::common_dir(&cwd).map_err(|e| (e.to_string(), 2))?;
+    let mut uses_mode = false;
+    let out = stacks_at(&cwd()?, &mut uses_mode)?;
+    require_afdesk4_if_used(uses_mode)?;
+    Ok((line(&out), 0))
+}
+
+fn stacks_at(cwd: &Path, uses_mode: &mut bool) -> Result<J, (String, u8)> {
+    let root = checkout_root(cwd)?;
+    let common = af_git::common_dir(cwd).map_err(|e| (e.to_string(), 2))?;
     let mut cx = Cx::new();
     let dir = root.join(".agent-flow");
     let load = |cx: &mut Cx, path: PathBuf| -> Result<Option<yaml::Node>, DeclError> {
@@ -562,10 +544,9 @@ fn stacks_view() -> Outcome {
     };
     // One resolution per stack: what was checked is what is reported.
     let mut resolved = Vec::new();
-    let mut uses_mode = false;
     stacks::check_set(&cx, &final_stacks, &mut |s| {
         let r = lookup(&cx, &root, s)?;
-        uses_mode |= r.uses_gate_mode;
+        *uses_mode |= r.uses_gate_mode;
         let mut entry = s.to_json();
         entry["digest"] = J::from(r.digest);
         entry["local_override_digest"] = json!(r.local_override_digest);
@@ -573,12 +554,6 @@ fn stacks_view() -> Outcome {
         Ok(())
     })
     .map_err(refused)?;
-    if uses_mode
-        && !crate::seams::disabled("relay_capability")
-        && let Some(record) = installed_kit_record()
-    {
-        require_afdesk4_for_record(&record)?;
-    }
     let digest = stacks::declaration_digest(
         declared.as_deref().map(|d| (d, allow.as_slice())),
         local.as_ref(),
@@ -593,7 +568,7 @@ fn stacks_view() -> Outcome {
         "staging_entries": staging.entries.len(),
         "declaration_digest": digest,
     });
-    Ok((line(&out), 0))
+    Ok(out)
 }
 
 pub fn run(command: &DeclCommand) -> Outcome {
@@ -650,6 +625,25 @@ mod tests {
         .unwrap();
 
         assert!(profile_arg_uses_gate_mode(&root, "python", Some("default")));
+        assert!(stacks_use_gate_mode(&root));
+
+        std::fs::write(
+            root.join(".agent-flow").join("team.yaml"),
+            "schema: 1\nprofile: python\npolicy_envelope:\n  stacks:\n    allow_override: [local]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".agent-flow").join("stacks.local.yaml"),
+            "remove: [default]\n",
+        )
+        .unwrap();
+        assert!(!stacks_use_gate_mode(&root));
+
+        std::fs::write(
+            root.join(".agent-flow").join("team.yaml"),
+            "schema: 1\nstacks:\n  - {id: default, profile: python, root: .}\n",
+        )
+        .unwrap();
         assert!(stacks_use_gate_mode(&root));
 
         std::fs::remove_dir_all(&root).unwrap();

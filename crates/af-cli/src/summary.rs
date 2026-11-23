@@ -74,7 +74,6 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
                         if g.get("mode").and_then(Value::as_str) == Some("observe") {
                             stack_observed.push(json!({
                                 "gate": g.get("id").and_then(Value::as_str).unwrap_or(""),
-                                "mode": "observe",
                                 "outcome": g.get("outcome").and_then(Value::as_str).unwrap_or(""),
                                 "flaky": g.get("flaky").cloned().unwrap_or(Value::Null),
                             }));
@@ -198,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn observed_summary_includes_mode_verifies_pin_and_dedups_by_stack() {
+    fn observed_summary_projects_contract_fields_from_latest_pinned_receipts() {
         let base = std::env::temp_dir().join(format!("af-summary-obs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let common = base.join(".git");
@@ -296,7 +295,6 @@ mod tests {
             observed,
             &vec![json!({
                 "gate": "e2e",
-                "mode": "observe",
                 "outcome": "fail",
                 "flaky": null,
             })]

@@ -880,17 +880,33 @@ def test_observe_runs_after_required(tmp_path: Path):
         java = tmp_path / "order-jdk" / "bin" / "java"
         java.parent.mkdir(parents=True)
         java.write_text(
-            f"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'java fixture'; exit 0; fi\n"
-            f"printf '%s\\n' java >> {str(ord_c)!r}\nexit 1\n"
+            "#!/bin/sh\n"
+            f"case \"$PWD\" in *-disp-*) printf '%s\\n' java >> {str(ord_c)!r}; exit 1;; esac\n"
+            "echo 'java fixture'\n"
         )
         java.chmod(0o755)
         uv = tmp_path / "order-toolchain" / "uv"
         uv.parent.mkdir()
         uv.write_text(
             f"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'uv fixture'; exit 0; fi\n"
-            f"printf '%s\\n' uv >> {str(ord_c)!r}\nexit 1\n"
+            f"case \"$PWD\" in *-disp-*) printf '%s\\n' uv >> {str(ord_c)!r}; exit 1;; esac\n"
         )
         uv.chmod(0o755)
+        node_root = tmp_path / "order-node"
+        node = node_root / "bin" / "node"
+        node.parent.mkdir(parents=True)
+        node.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = --version ] || [ \"$1\" = -v ]; then echo 'v22.0.0'; exit 0; fi\n"
+            "if [ \"$1\" = -e ] && [ \"$2\" = 0 ]; then exit 0; fi\n"
+            "if [ \"$2\" != ci ]; then exit 99; fi\n"
+            f"case \"$PWD\" in *-disp-*) printf '%s\\n' npm >> {str(ord_c)!r}; exit 1;; esac\n"
+        )
+        node.chmod(0o755)
+        npm_bin = node_root / "lib" / "node_modules" / "npm" / "bin"
+        npm_bin.mkdir(parents=True)
+        for cli in ("npm-cli.js", "npx-cli.js"):
+            (npm_bin / cli).touch()
         observers = [
             {"id": "uv", "command": ["uv", "run", "pytest"], "mode": "observe"},
             {"id": "npm", "command": ["npx", "playwright", "test"], "mode": "observe"},
@@ -898,23 +914,30 @@ def test_observe_runs_after_required(tmp_path: Path):
         ]
         prep_files = {
             "uv.lock": "version = 1\n",
-            "package-lock.json": "invalid lock\n",
+            "package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {"": {}}}),
             "gradlew": "#!/bin/sh\nexit 99\n",
+            "required.sh": "#!/bin/sh\nexec \"$@\"\n",
         }
         for name, required_code, expected_order in [
             ("failed", 1, ["required", "required"]),
-            ("green", 0, ["required", "uv", "java"]),
+            ("green", 0, ["required", "uv", "npm", "java"]),
+            ("opaque", 0, ["required", "uv", "npm", "java"]),
         ]:
             command = [
                 "python3", "-c",
                 f"with open({str(ord_c)!r}, 'a') as log: log.write('required\\n')\n"
                 f"raise SystemExit({required_code})",
             ]
+            if name == "opaque":
+                command = ["./required.sh", "/bin/sh", "-c", f"echo required >> {str(ord_c)!r}"]
             prep_gates = [{"id": "required", "command": command, "required": True}, *observers]
             ctx_prep, started_prep, _ = _setup_run(
                 tmp_path, gates=prep_gates, gate_files=prep_files, binary=af, subdir=f"t6-prep-{name}",
-                provision={"gradle": {}}, executable_files=("gradlew",),
-                install_args=("--ci", "--toolchain", f"uv={uv}", "--toolchain", f"java={java.parent.parent}"),
+                provision={"gradle": {}}, executable_files=("gradlew", "required.sh"),
+                install_args=(
+                    "--ci", "--toolchain", f"uv={uv}", "--toolchain", f"node={node}",
+                    "--toolchain", f"java={java.parent.parent}",
+                ),
             )
             continued = harness.run_af_env(
                 ["continue", "--run", started_prep.run_id],
@@ -923,8 +946,9 @@ def test_observe_runs_after_required(tmp_path: Path):
             assert continued.returncode in (0, 2), continued.stdout + continued.stderr
             receipt_prep = _latest_verify_receipt(ctx_prep, started_prep.run_id)
             assert receipt_prep["result"] == ("fail" if required_code else "green"), receipt_prep
-            assert receipt_prep["provisioning"]["kind"] == "none"
-            assert receipt_prep["toolchain_probe"] is None
+            assert receipt_prep["provisioning"]["kind"] == "uv_lock"
+            assert receipt_prep["provisioning"]["npm"]["result"] == "ok"
+            assert receipt_prep["toolchain_probe"]["result"] == "ok"
             assert ord_c.read_text(encoding="utf-8").splitlines() == expected_order
             gates_observed = {g["id"]: g for g in receipt_prep["gates"] if g["mode"] == "observe"}
             if required_code:
@@ -939,12 +963,12 @@ def test_observe_runs_after_required(tmp_path: Path):
 
         unpinned_uv_gates = [
             {"id": "required", "command": ["python3", "-c", "import sys; sys.exit(0)"], "required": True},
-            {"id": "uv-obs", "command": ["uv", "run", "pytest"], "mode": "observe"},
+            {"id": "uv-obs", "command": ["pytest", "--version"], "mode": "observe"},
         ]
         ctx_uv, started_uv, _ = _setup_run(
             tmp_path,
             gates=unpinned_uv_gates,
-            gate_files={"uv.lock": "version = 1\n"},
+            gate_files={"README.md": "changed\n"},
             binary=af,
             subdir="t6-stdlib-uv-unpinned",
             install_args=("--ci", "--toolchain", f"java={java.parent.parent}"),
@@ -961,7 +985,7 @@ def test_observe_runs_after_required(tmp_path: Path):
         assert rec_uv["result"] == "green", rec_uv
         assert rec_uv["provisioning"]["kind"] == "none"
         uv_obs = next(g for g in rec_uv["gates"] if g["id"] == "uv-obs")
-        assert (uv_obs["outcome"], uv_obs["reason"]) == ("unavailable", "provisioning_failed")
+        assert (uv_obs["outcome"], uv_obs["reason"]) == ("unavailable", "undeclared_project_tool")
 
         nested_log = Path("/dev/shm") / f"af-k30-nested-{uuid.uuid4().hex}.log"
         try:
@@ -1014,7 +1038,7 @@ def test_observe_runs_after_required(tmp_path: Path):
                 assert res_n.returncode in (0, 2), res_n.stdout + res_n.stderr
                 rec_n = _latest_verify_receipt(ctx_n, started_n.run_id)
                 assert rec_n["result"] == ("fail" if req_code else "green"), rec_n
-                assert rec_n["toolchain_probe"] is None
+                assert rec_n["toolchain_probe"]["result"] == "ok"
                 assert nested_log.read_text(encoding="utf-8").splitlines() == want_log
                 nested_log.unlink()
         finally:
@@ -1052,6 +1076,129 @@ def test_observe_runs_after_required(tmp_path: Path):
         enf_b.unlink(missing_ok=True)
         obs_b.unlink(missing_ok=True)
         ord_c.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("with_observe", [False, True])
+def test_enforce_wrapper_keeps_locked_tools(tmp_path: Path, with_observe: bool):
+    af = harness.default_af_bin()
+    uv = tmp_path / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = --version ]; then echo 'uv fixture'; exit 0; fi\n"
+        "if [ \"$1\" != sync ]; then exit 99; fi\n"
+        "/bin/mkdir -p .venv/bin\n"
+        "printf '#!/bin/sh\\nexit 0\\n' > .venv/bin/pytest\n"
+        "/bin/chmod +x .venv/bin/pytest\n",
+    )
+    uv.chmod(0o755)
+    gates = [{
+        "id": "unit",
+        "command": ["python3", "-c", "import subprocess; subprocess.run(['pytest'], check=True)"],
+        "required": True,
+    }]
+    if with_observe:
+        gates.append({"id": "e2e", "command": ["python3", "-c", "pass"], "mode": "observe"})
+    ctx, started, _ = _setup_run(
+        tmp_path, gates=gates, gate_files={"uv.lock": "version = 1\n"}, binary=af,
+        install_args=("--ci", "--toolchain", f"uv={uv}"),
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green", receipt
+    assert receipt["provisioning"]["kind"] == "uv_lock"
+    assert (receipt["gates"][0]["id"], receipt["gates"][0]["exit_code"]) == ("unit", 0)
+
+
+@pytest.mark.parametrize("with_observe", [False, True])
+def test_enforce_wrapper_keeps_java_home(tmp_path: Path, with_observe: bool):
+    af = harness.default_af_bin()
+    java = tmp_path / "jdk" / "bin" / "java"
+    java.parent.mkdir(parents=True)
+    java.write_text("#!/bin/sh\necho 'java fixture'\n")
+    java.chmod(0o755)
+    gates = [{
+        "id": "unit",
+        "command": [
+            "python3", "-c",
+            "import os, subprocess; subprocess.run([os.environ['JAVA_HOME'] + '/bin/java'], check=True)",
+        ],
+        "required": True,
+    }]
+    if with_observe:
+        gates.append({"id": "e2e", "command": ["./gradlew"], "mode": "observe"})
+    ctx, started, _ = _setup_run(
+        tmp_path, gates=gates, gate_files={"gradlew": "#!/bin/sh\nexit 0\n"}, binary=af,
+        provision={"gradle": {}}, executable_files=("gradlew",),
+        install_args=("--ci", "--toolchain", f"java={java.parent.parent}"),
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green", receipt
+    assert receipt["toolchain_probe"]["result"] == "ok"
+    assert (receipt["gates"][0]["id"], receipt["gates"][0]["exit_code"]) == ("unit", 0)
+
+
+@pytest.mark.parametrize("changed_by", ["untracked", "lock", "self_import"])
+def test_observe_checks_tracked_tree_after_provisioning(tmp_path: Path, changed_by: str):
+    af = harness.default_af_bin()
+    uv = tmp_path / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = --version ]; then echo 'uv fixture'; exit 0; fi\n"
+        "case \"$PWD\" in *-disp-*) echo 'changed' > "
+        + ("README.md" if changed_by == "lock" else "untracked.txt")
+        + ";; esac\n",
+    )
+    uv.chmod(0o755)
+    gates = [
+        {"id": "unit", "command": ["python3", "-c", "pass"], "required": True},
+        {"id": "e2e", "command": ["python3", "observe.py"], "mode": "observe"},
+    ]
+    gate_files = {"observe.py": "print('observed')\n"}
+    provision = None
+    if changed_by == "self_import":
+        provision = {"packages": ["prepare_gate"]}
+        gate_files["prepare_gate.py"] = (
+            "from pathlib import Path\n"
+            "if '-disp-' in str(Path.cwd()):\n"
+            "    Path('README.md').write_text('changed\\n')\n"
+        )
+    else:
+        gate_files["uv.lock"] = "version = 1\n"
+    ctx, started, ws = _setup_run(
+        tmp_path, gates=gates, binary=af, gate_files=gate_files, provision=provision,
+        install_args=("--ci", "--toolchain", f"uv={uv}"),
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green", receipt
+    assert receipt["tree_hash"] == harness.run_git(ws, "rev-parse", "HEAD^{tree}").stdout.strip()
+    assert receipt["gates"][0]["outcome"] == "green"
+    observed = next(g for g in receipt["gates"] if g["id"] == "e2e")
+    assert observed["mode"] == "observe"
+    assert observed["provisioning"]["result"] == "ok"
+    if changed_by != "untracked":
+        assert (observed["outcome"], observed["reason"], observed["exit_code"]) == (
+            "error", "checkout_changed", None,
+        )
+        assert observed["changed_by"] == "provisioning"
+        assert observed["observed_tree"] and observed["observed_tree"] != receipt["tree_hash"]
+        assert observed["stdout"] == ""
+    else:
+        assert (observed["outcome"], observed["exit_code"]) == ("green", 0)
+        assert "observed" in observed["stdout"]
 
 
 def test_observe_no_rerun(tmp_path: Path):
@@ -1129,8 +1276,74 @@ def test_summary_lists_observed(tmp_path: Path):
     assert sum_res.returncode == 0, sum_res.stderr
     card = json.loads(sum_res.stdout)["summary"]
     assert card["observed"] == [
-        {"gate": "e2e", "mode": "observe", "outcome": "fail", "flaky": None}
+        {"gate": "e2e", "outcome": "fail", "flaky": None}
     ]
+
+
+def test_stack_commands_relay_only_when_queried_profiles_are_supported(tmp_path: Path):
+    af = harness.default_af_bin()
+    base_profile = _profile_yaml([{"id": "unit", "command": ["python3", "-c", "pass"]}])
+    override = 'gates:\n  - id: unit\n    command: ["python3", "-c", "pass"]\n    mode: enforce\n'
+    stack_team = f"schema: 1\nstacks:\n  - {{id: default, profile: {PROFILE_ID}, root: .}}\n"
+
+    def repo(name: str, team: str, *, local_override: bool = False, capable: bool = False) -> harness.RepoContext:
+        files = {
+            ".agent-flow/team.yaml": team,
+            f".agent-flow/profiles/{PROFILE_ID}.yaml": base_profile,
+        }
+        if local_override:
+            files[f".agent-flow/profiles/{PROFILE_ID}.local.yaml"] = override
+        if name == "removed":
+            files[".agent-flow/stacks.local.yaml"] = "remove: [default]\n"
+        ctx = harness.new_repo(tmp_path / name / "repo", binary=af, files=files)
+        if not capable:
+            kit_path = ctx.common / "agent-flow" / "kit" / "kit.json"
+            kit = json.loads(kit_path.read_text(encoding="utf-8"))
+            kit["kit"]["capabilities"].remove("afdesk/4")
+            kit_path.write_text(json.dumps(kit), encoding="utf-8")
+        return ctx
+
+    def run(ctx: harness.RepoContext, args: list[str]) -> subprocess.CompletedProcess:
+        return harness.run_af_env(
+            args, cwd=ctx.path, binary=af, home=ctx.home, state_root=ctx.state_root,
+        )
+
+    commands = (["stack", "check"], ["decl", "stacks"])
+    legacy = repo("legacy", stack_team)
+    for args in commands:
+        result = run(legacy, args)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    requires_mode = repo("requires-mode", stack_team, local_override=True)
+    for args in commands:
+        result = run(requires_mode, args)
+        assert result.returncode == 78, result.stdout + result.stderr
+        assert result.stderr.startswith("af: kit_too_old:")
+        assert "afdesk/4" in result.stderr
+        assert result.stdout == ""
+
+    missing = repo(
+        "missing", stack_team + "  - {id: missing, profile: nonexistent-profile, root: other}\n",
+        local_override=True,
+    )
+    for args in commands:
+        result = run(missing, args)
+        assert result.returncode == 78, result.stdout + result.stderr
+        assert result.stderr.startswith("af: kit_too_old:")
+
+    removed = repo(
+        "removed",
+        f"schema: 1\nprofile: {PROFILE_ID}\npolicy_envelope:\n  stacks:\n    allow_override: [local]\n",
+        local_override=True,
+    )
+    result = run(removed, ["decl", "stacks"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["stacks"] == []
+
+    capable = repo("capable", stack_team, local_override=True, capable=True)
+    for args in commands:
+        result = run(capable, args)
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_enforce_is_default(tmp_path: Path):

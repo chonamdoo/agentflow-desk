@@ -1536,8 +1536,6 @@ impl LockNeeds {
         checkout: &Path,
         root: &str,
         npm_bins: &BTreeSet<String>,
-        project_fallback: Self,
-        conservative_opaque: bool,
     ) -> Self {
         let Some(word) = gate.argv.first() else {
             return Self::default();
@@ -1558,11 +1556,11 @@ impl LockNeeds {
         let name = path.file_name().and_then(|name| name.to_str());
         if matches!(name, Some("sh" | "bash" | "dash" | "zsh")) {
             let info = inspect_shell_gate_argv(&gate.argv, checkout, root, npm_bins);
-            return Self::from_inspection(info, project_fallback, conservative_opaque);
+            return Self::from_inspection(info);
         }
         if word.contains('/') {
             let info = inspect_gate_script(word, checkout, root, npm_bins);
-            return Self::from_inspection(info, project_fallback, conservative_opaque);
+            return Self::from_inspection(info);
         }
         match name {
             Some("python" | "python3") => match python_inline_kind(&gate.argv) {
@@ -1630,67 +1628,18 @@ impl LockNeeds {
                 uv: false,
                 npm: true,
             },
-            _ if is_project_tool(&gate.argv) => project_fallback,
+            _ if is_project_tool(&gate.argv) => Self::BOTH,
             _ => Self::default(),
         }
     }
 
-    fn enforcing(
-        stack: &StackProfile,
-        observe_only: Option<Self>,
-        checkout: &Path,
-        npm_bins: &BTreeSet<String>,
-    ) -> Self {
-        let mut gates = stack.gates.iter().filter(|g| g.mode == GateMode::Enforce);
-        if let Some(observe_only) = observe_only {
-            let fallback = Self::BOTH.excluding(observe_only);
-            gates.fold(Self::default(), |needs, gate| {
-                needs.union(Self::for_gate_in_checkout(
-                    gate,
-                    checkout,
-                    &stack.pin.root,
-                    npm_bins,
-                    fallback,
-                    true,
-                ))
-            })
-        } else if gates.next().is_some() {
-            Self::BOTH
-        } else {
-            Self::default()
-        }
-    }
-
-    fn excluding(self, other: Self) -> Self {
-        Self {
-            uv: self.uv && !other.uv,
-            npm: self.npm && !other.npm,
-        }
-    }
-
-    fn from_inspection(
-        info: ScriptInspection,
-        project_fallback: Self,
-        conservative_opaque: bool,
-    ) -> Self {
-        if info.opaque && conservative_opaque {
+    fn from_inspection(info: ScriptInspection) -> Self {
+        if info.opaque || info.unknown_project_tool {
             return Self::BOTH;
         }
-        let base = Self {
+        Self {
             uv: info.uv,
             npm: info.npm,
-        };
-        if info.unknown_project_tool {
-            base.union(project_fallback)
-        } else {
-            base
-        }
-    }
-
-    fn union(self, other: Self) -> Self {
-        Self {
-            uv: self.uv || other.uv,
-            npm: self.npm || other.npm,
         }
     }
 }
@@ -1752,19 +1701,8 @@ fn gate_may_use_jvm(gate: &Gate, checkout: &Path, root: &str) -> bool {
     jvm || opaque
 }
 
-fn enforce_uses_gradle(stack: &StackProfile, checkout: &Path) -> bool {
-    let mut enforce = stack
-        .gates
-        .iter()
-        .filter(|g| g.mode == GateMode::Enforce)
-        .peekable();
-    stack.gradle.is_some()
-        && enforce.peek().is_some()
-        && (!stack
-            .gates
-            .iter()
-            .any(|g| g.mode == GateMode::Observe && gate_uses_jvm(g, checkout, &stack.pin.root))
-            || enforce.any(|g| gate_may_use_jvm(g, checkout, &stack.pin.root)))
+fn has_enforcing_gates(stack: &StackProfile) -> bool {
+    stack.gates.iter().any(|g| g.mode == GateMode::Enforce)
 }
 
 #[derive(Clone)]
@@ -2400,6 +2338,12 @@ struct GateRun {
     mode: GateMode,
 }
 
+struct ObserveTree<'a> {
+    ctl: &'a Ctl,
+    sha: &'a str,
+    expected_tree: &'a str,
+}
+
 struct Ctx<'a> {
     sb: &'a Sandbox<'a>,
     stack: &'a StackProfile,
@@ -2418,6 +2362,28 @@ struct Ctx<'a> {
     enforced: bool,
     /// This stack's verify-time isolation probe (`None`: not probed).
     net_probe: Option<bool>,
+    observe_tree: Option<ObserveTree<'a>>,
+}
+
+impl Ctx<'_> {
+    fn observed_checkout_change(&self, gate: &Gate) -> Option<GateRun> {
+        let tree = self.observe_tree.as_ref()?;
+        let observed = tracked_tree(
+            tree.ctl,
+            self.sb.common,
+            self.sb.layout,
+            tree.sha,
+            "tracked",
+        );
+        if observed.as_deref() == Some(tree.expected_tree) {
+            return None;
+        }
+        let mut run =
+            observe_error_gate(gate, self.stack, Outcome::Error, "checkout_changed", None);
+        run.receipt["observed_tree"] = json!(observed);
+        run.receipt["changed_by"] = json!("provisioning");
+        Some(run)
+    }
 }
 
 /// The network a gate runs with, or why it cannot run (§32.x
@@ -2479,6 +2445,9 @@ fn read_junit_file(path: &Path) -> JunitFile {
 }
 
 fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> GateRun {
+    if let Some(changed) = cx.observed_checkout_change(g) {
+        return changed;
+    }
     let layout = cx.sb.layout;
     let checkout = &layout.checkout;
     let cwd = checkout.join(&cx.stack.pin.root);
@@ -2539,6 +2508,9 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
             Some(py) => self_import(cx.sb, cx.stack, py, cx.base_env, cx.tools),
             None => cx.stack.packages.clone(),
         };
+        if let Some(changed) = cx.observed_checkout_change(g) {
+            return changed;
+        }
         if !outside.is_empty() {
             prov.ok = false;
             prov.receipt["result"] = json!("failed");
@@ -2845,7 +2817,8 @@ fn run_stack(
     for dir in [&layout.tmp, &layout.junit] {
         let _ = fs::create_dir_all(dir);
     }
-    if stack.gates.iter().any(|g| g.mode == GateMode::Enforce) {
+    let has_enforce = has_enforcing_gates(stack);
+    if has_enforce {
         let _ = fs::create_dir_all(&layout.cache);
     }
     let sb = Sandbox {
@@ -2871,10 +2844,7 @@ fn run_stack(
     if let (Some(_), Some(npm)) = (&prov.node_bin, &job.tools.npm) {
         read_dirs.push(npm.package.clone());
     }
-    let decl = stack
-        .gradle
-        .as_ref()
-        .filter(|_| enforce_uses_gradle(stack, &layout.checkout));
+    let decl = stack.gradle.as_ref().filter(|_| has_enforce);
     let (probe_receipt, mut toolchain_unreadable, gradle_build) = prepare_jvm(
         job,
         &sb,
@@ -2885,7 +2855,6 @@ fn run_stack(
         &mut read_dirs,
     );
     // The host toolchain probes (python, node), like the java one.
-    let has_enforce = stack.gates.iter().any(|g| g.mode == GateMode::Enforce);
     let mut probes = Vec::new();
     if has_enforce && prov.ok && !toolchain_unreadable {
         let (out, failed) = host_probes(
@@ -2937,6 +2906,7 @@ fn run_stack(
         gradle_build,
         enforced: job.enforced,
         net_probe: net_probe.as_ref().map(Result::is_ok),
+        observe_tree: None,
     };
     let run_observations = |out: &mut Vec<(usize, GateRun)>| {
         for &(i, g) in &observe_gates {
@@ -3007,6 +2977,7 @@ fn run_stack(
                 gradle_build: cx.gradle_build.clone(),
                 enforced: cx.enforced,
                 net_probe: net_probe.as_ref().map(Result::is_ok),
+                observe_tree: None,
             };
             for (i, g) in observe_gates {
                 if af_sandbox::interrupted() {
@@ -3080,7 +3051,6 @@ fn verify_pass(
     stacks: &[&StackProfile],
     tag: &str,
     allow_observe: bool,
-    group_members: &[StackProfile],
 ) -> Result<(Vec<StackRun>, Vec<usize>), Fail> {
     let layout = sb.layout;
     let all = |result: &'static str, reason: &str, extra: &dyn Fn(&mut Value)| {
@@ -3103,14 +3073,12 @@ fn verify_pass(
     for dir in [&layout.tmp, &layout.junit] {
         let _ = fs::create_dir_all(dir);
     }
-    let has_enforce = stacks
-        .iter()
-        .any(|s| s.gates.iter().any(|g| g.mode == GateMode::Enforce));
+    let has_enforce = stacks.iter().any(|s| has_enforcing_gates(s));
     let proxy_check = has_enforce.then(|| {
         venv::proxy::Proxies::read(job.inherited).and_then(|proxy| {
             if stacks
                 .iter()
-                .any(|s| enforce_uses_gradle(s, &layout.checkout))
+                .any(|s| s.gradle.is_some() && has_enforcing_gates(s))
             {
                 proxy
                     .java_tool_options(&format!("-Djava.io.tmpdir={}", path_str(&layout.tmp)))
@@ -3140,60 +3108,13 @@ fn verify_pass(
         }));
     }
     let root = &stacks[0].pin.provision_root;
-    let has_group_observe = group_members
-        .iter()
-        .any(|s| s.gates.iter().any(|g| g.mode == GateMode::Observe));
-    let npm_bins = if has_group_observe {
-        locked_npm_bins(&layout.checkout, root)
-    } else {
-        BTreeSet::new()
-    };
-    let observe_only = has_group_observe.then(|| {
-        let mut observe_named = LockNeeds::default();
-        let mut enforce_named = LockNeeds::default();
-        for member in group_members {
-            for gate in &member.gates {
-                match gate.mode {
-                    GateMode::Observe => {
-                        observe_named = observe_named.union(LockNeeds::for_gate_in_checkout(
-                            gate,
-                            &layout.checkout,
-                            &member.pin.root,
-                            &npm_bins,
-                            LockNeeds::default(),
-                            false,
-                        ));
-                    }
-                    GateMode::Enforce => {
-                        enforce_named = enforce_named.union(LockNeeds::for_gate_in_checkout(
-                            gate,
-                            &layout.checkout,
-                            &member.pin.root,
-                            &npm_bins,
-                            LockNeeds::default(),
-                            true,
-                        ));
-                    }
-                }
-            }
-        }
-        observe_named.excluding(enforce_named)
-    });
-    let needs: Vec<_> = stacks
-        .iter()
-        .map(|stack| LockNeeds::enforcing(stack, observe_only, &layout.checkout, &npm_bins))
-        .collect();
-    let shared = needs
-        .iter()
-        .copied()
-        .fold(LockNeeds::default(), LockNeeds::union);
-    let uv = shared
-        .uv
-        .then(|| provision_lock(sb, root, job.tools, &base_env))
-        .flatten();
-    let npm = shared
-        .npm
-        .then(|| provision_npm(sb, root, job.tools, &base_env))
+    let lock = has_enforce
+        .then(|| {
+            combine(
+                provision_lock(sb, root, job.tools, &base_env),
+                provision_npm(sb, root, job.tools, &base_env),
+            )
+        })
         .flatten();
     if let Some(err) = sb.take_refused() {
         return Err(err);
@@ -3213,7 +3134,7 @@ fn verify_pass(
         &format!("{tag}-tracked"),
     );
     if tracked.as_deref() != Some(job.expected_tree.as_str()) {
-        let receipt = combine(uv, npm)
+        let receipt = lock
             .as_ref()
             .map(|u| u.receipt.clone())
             .unwrap_or(Value::Null);
@@ -3237,12 +3158,7 @@ fn verify_pass(
     let mut runs = Vec::new();
     let mut rest = Vec::new();
     for (i, stack) in stacks.iter().enumerate() {
-        let needs = needs[i];
-        let lock = combine(
-            uv.as_ref().filter(|_| needs.uv).cloned(),
-            npm.as_ref().filter(|_| needs.npm).cloned(),
-        );
-        let prov = provisioned(lock.as_ref(), stack);
+        let prov = provisioned(lock.as_ref().filter(|_| has_enforcing_gates(stack)), stack);
         let (run, changed) = run_stack(job, sb, stack, prov, &baseline, tag, allow_observe);
         if let Some(err) = sb.take_refused() {
             return Err(err);
@@ -3422,14 +3338,7 @@ fn run_observe_gate(
     let mut read_dirs = job.tools.dirs();
     let root = &stack.pin.provision_root;
     let npm_bins = locked_npm_bins(&layout.checkout, root);
-    let needs = LockNeeds::for_gate_in_checkout(
-        g,
-        &layout.checkout,
-        &stack.pin.root,
-        &npm_bins,
-        LockNeeds::BOTH,
-        true,
-    );
+    let needs = LockNeeds::for_gate_in_checkout(g, &layout.checkout, &stack.pin.root, &npm_bins);
     let lock = combine(
         needs
             .uv
@@ -3495,6 +3404,11 @@ fn run_observe_gate(
         gradle_build,
         enforced: job.enforced,
         net_probe,
+        observe_tree: Some(ObserveTree {
+            ctl: job.ctl,
+            sha: job.sha,
+            expected_tree: &job.expected_tree,
+        }),
     };
     let mut run = run_gate(&cx, &mut prov, g, index);
     if let Some((_, code)) = sb.take_refused() {
@@ -4425,10 +4339,7 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             }
         }
         let cache = cx.common.join("agent-flow").join("cache").join(cx.run);
-        if members
-            .iter()
-            .any(|stack| stack.gates.iter().any(|g| g.mode == GateMode::Enforce))
-        {
+        if members.iter().any(has_enforcing_gates) {
             fs::create_dir_all(&cache).map_err(|e| (format!("verify cache: {e}"), 1))?;
         }
         let rerun_on_fail = records
@@ -4466,7 +4377,7 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                 leaf_cleanup_failed: &leaf_cleanup_failed,
                 refused: &refused,
             };
-            let out = verify_pass(&job_cx, &sb, only, &tag, allow_observe, &members);
+            let out = verify_pass(&job_cx, &sb, only, &tag, allow_observe);
             if !leaf_cleanup_failed.get() {
                 let _ = remove_tree(&layout.base);
             }
@@ -6923,39 +6834,6 @@ mod k30_r4_tests {
         }
     }
 
-    fn test_stack_profile(gates: Vec<Gate>, with_gradle: bool) -> StackProfile {
-        StackProfile {
-            pin: StackPin {
-                id: "default".to_owned(),
-                profile: "python".to_owned(),
-                digest: "d".repeat(64),
-                root: ".".to_owned(),
-                provision_root: ".".to_owned(),
-                depends_on: Vec::new(),
-                gates_always: false,
-                selected_by: af_core::record::StackSelectedBy::Explicit,
-                overrides_team: false,
-                ignored_overrides: Vec::new(),
-                signals: Vec::new(),
-                disagreement: None,
-                local_override_digest: None,
-                gradle_init: Vec::new(),
-            },
-            gates,
-            packages: Vec::new(),
-            test_paths: Vec::new(),
-            test_config_paths: Vec::new(),
-            gradle: with_gradle.then(|| GradleDecl {
-                ro_dep_cache: None,
-                wrapper_dists: None,
-                init_scripts: Vec::new(),
-                read_dirs: Vec::new(),
-                prefetch: false,
-            }),
-            uses_mode: true,
-        }
-    }
-
     fn write_exec(path: &Path, content: &[u8]) {
         use std::os::unix::fs::PermissionsExt as _;
         if let Some(parent) = path.parent() {
@@ -6973,12 +6851,10 @@ mod k30_r4_tests {
         let bins = BTreeSet::new();
         let check = |argv: &[&str]| {
             LockNeeds::for_gate_in_checkout(
-                &test_gate("g", argv, GateMode::Enforce),
+                &test_gate("g", argv, GateMode::Observe),
                 &dir,
                 ".",
                 &bins,
-                LockNeeds::default(),
-                true,
             )
         };
 
@@ -7078,21 +6954,8 @@ mod k30_r4_tests {
 
         let obs_gate = test_gate("obs", &["./obs.sh"], GateMode::Observe);
         let sh_obs_gate = test_gate("sh-obs", &["sh", "-ec", "./obs.sh"], GateMode::Observe);
-        let py_stdlib = test_gate(
-            "unit",
-            &["python3", "-c", "import sys; sys.exit(0)"],
-            GateMode::Enforce,
-        );
         assert!(gate_uses_jvm(&obs_gate, &dir, "."));
         assert!(gate_uses_jvm(&sh_obs_gate, &dir, "."));
-        let jvm_stack = test_stack_profile(
-            vec![
-                py_stdlib,
-                test_gate("obs", &["./obs.sh"], GateMode::Observe),
-            ],
-            true,
-        );
-        assert!(!enforce_uses_gradle(&jvm_stack, &dir));
 
         write_exec(&dir.join("a.sh"), b"#!/bin/sh\n./b.sh\n");
         write_exec(&dir.join("b.sh"), b"#!/bin/sh\n./a.sh\n");
@@ -7105,22 +6968,15 @@ mod k30_r4_tests {
         write_exec(&dir.join("d3.sh"), b"#!/bin/sh\n./d4.sh\n");
         write_exec(&dir.join("d4.sh"), b"#!/bin/sh\n./d5.sh\n");
         write_exec(&dir.join("d5.sh"), b"#!/bin/sh\nexit 0\n");
-        let deep_gate = test_gate("deep", &["./d0.sh"], GateMode::Enforce);
+        let deep_gate = test_gate("deep", &["./d0.sh"], GateMode::Observe);
         assert_eq!(
-            LockNeeds::for_gate_in_checkout(
-                &deep_gate,
-                &dir,
-                ".",
-                &BTreeSet::new(),
-                LockNeeds::default(),
-                true
-            ),
+            LockNeeds::for_gate_in_checkout(&deep_gate, &dir, ".", &BTreeSet::new()),
             LockNeeds::BOTH
         );
 
         write_exec(&dir.join("real.sh"), b"#!/bin/sh\nexit 0\n");
         std::os::unix::fs::symlink(dir.join("real.sh"), dir.join("link.sh")).unwrap();
-        let sym_gate = test_gate("sym", &["./link.sh"], GateMode::Enforce);
+        let sym_gate = test_gate("sym", &["./link.sh"], GateMode::Observe);
         assert!(gate_may_use_jvm(&sym_gate, &dir, "."));
         assert!(!gate_uses_jvm(&sym_gate, &dir, "."));
 
@@ -7135,37 +6991,9 @@ mod k30_r4_tests {
             &dir.join("scripts/check.sh"),
             b"#!/bin/sh\nmy-cli --check\n",
         );
-        let run_gate = test_gate("run", &["./run.sh"], GateMode::Enforce);
-        let obs_pw = test_gate("e2e", &["npx", "playwright", "test"], GateMode::Observe);
-        let enforce_named = LockNeeds::for_gate_in_checkout(
-            &run_gate,
-            &dir,
-            ".",
-            &bins,
-            LockNeeds::default(),
-            true,
-        );
-        let observe_named =
-            LockNeeds::for_gate_in_checkout(&obs_pw, &dir, ".", &bins, LockNeeds::default(), false);
-        let obs_only_npm = Some(observe_named.excluding(enforce_named));
-        assert_eq!(obs_only_npm, Some(LockNeeds::default()));
-        let npm_stack = test_stack_profile(
-            vec![
-                run_gate,
-                test_gate("e2e", &["npx", "playwright", "test"], GateMode::Observe),
-            ],
-            false,
-        );
+        let run_gate = test_gate("run", &["./run.sh"], GateMode::Observe);
         assert_eq!(
-            LockNeeds::enforcing(
-                &npm_stack,
-                Some(LockNeeds {
-                    uv: false,
-                    npm: true,
-                }),
-                &dir,
-                &bins,
-            ),
+            LockNeeds::for_gate_in_checkout(&run_gate, &dir, ".", &bins),
             LockNeeds {
                 uv: false,
                 npm: true,
@@ -7173,21 +7001,12 @@ mod k30_r4_tests {
         );
 
         write_exec(&dir.join("opaque-bin"), b"\x7fELF\x02\x01\x01\x00");
-        let opaque_gate = test_gate("bin", &["./opaque-bin"], GateMode::Enforce);
-        let opaque_stack = test_stack_profile(vec![opaque_gate, obs_pw], true);
+        let opaque_gate = test_gate("bin", &["./opaque-bin"], GateMode::Observe);
         assert_eq!(
-            LockNeeds::enforcing(
-                &opaque_stack,
-                Some(LockNeeds {
-                    uv: true,
-                    npm: true,
-                }),
-                &dir,
-                &bins,
-            ),
+            LockNeeds::for_gate_in_checkout(&opaque_gate, &dir, ".", &bins),
             LockNeeds::BOTH
         );
-        assert!(enforce_uses_gradle(&opaque_stack, &dir));
+        assert!(gate_may_use_jvm(&opaque_gate, &dir, "."));
 
         let _ = fs::remove_dir_all(&dir);
     }

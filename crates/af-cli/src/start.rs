@@ -1517,15 +1517,9 @@ fn resolve_stacks(top: &Path, leader: &Path, stacks: &[Chosen]) -> R<Vec<Pinned>
 /// a staged stack breaks (v2.10.12 §32.12, Codex 2), with `stacks.local.yaml`
 /// applied the same way. Empty = clean.
 pub(crate) fn staged_violations(top: &Path, leader: &Path, decls: &Decls) -> Vec<String> {
-    let base: Vec<Chosen> = decls
-        .team
-        .as_ref()
-        .and_then(|t| t.stacks.as_ref())
-        .map(|s| s.iter().map(|s| Chosen::of(s, "team")).collect())
-        .unwrap_or_default();
     // Each staged declaration on its own, before a local declaration can
     // replace it (re-review Codex 2).
-    let staged = apply_staging(&base, &decls.staging);
+    let staged = stacks_with_staging(decls);
     if let Err(r) = secret_free(&staged) {
         return vec![r.message];
     }
@@ -1546,6 +1540,25 @@ pub(crate) fn staged_violations(top: &Path, leader: &Path, decls: &Decls) -> Vec
         out.push(r.message);
     }
     out
+}
+
+fn stacks_with_staging(decls: &Decls) -> Vec<Chosen> {
+    let base: Vec<Chosen> = decls
+        .team
+        .as_ref()
+        .and_then(|t| t.stacks.as_ref())
+        .map(|s| s.iter().map(|s| Chosen::of(s, "team")).collect())
+        .unwrap_or_default();
+    apply_staging(&base, &decls.staging)
+}
+
+pub(crate) fn staged_profile_uses_gate_mode(top: &Path, leader: &Path, decls: &Decls) -> bool {
+    let staged = stacks_with_staging(decls);
+    secret_free(&staged).is_ok()
+        && staged
+            .iter()
+            .filter(|s| s.selected_by == "staging")
+            .any(|s| resolve_one(top, leader, s).is_ok_and(|p| p.resolved.uses_gate_mode))
 }
 
 /// The run-level profile sections every pinned stack must agree on (§32.x
@@ -3000,9 +3013,15 @@ pub(crate) fn selected_profile_uses_gate_mode(
         Ok(None) => detect().and_then(|report| detected_selection(&report).ok()),
         Err(_) => None,
     };
-    selection
-        .and_then(|selection| resolve_stacks(top, leader, &selection.stacks).ok())
-        .is_some_and(|stacks| stacks.iter().any(|stack| stack.resolved.uses_gate_mode))
+    selection.is_some_and(|selection| {
+        secret_free(&selection.stacks).is_ok()
+            && check_selection(&selection.stacks).is_ok()
+            && selection
+                .stacks
+                .iter()
+                .map_while(|stack| resolve_one(top, leader, stack).ok())
+                .any(|stack| stack.resolved.uses_gate_mode)
+    })
 }
 
 /// The stack pin of a `start` (R15 K-P2·V30·V31·W-P1–W-P5): detection is a
@@ -6258,9 +6277,26 @@ mod tests {
         ));
         fs::write(
             root.join(".agent-flow/team.yaml"),
+            "schema: 1\nprofile: python\n",
+        )
+        .unwrap();
+        let stack_check = [String::from("stack"), String::from("check")];
+        let capability = crate::required_relay_cap(&root, &stack_check);
+        assert_eq!(capability, Some("afdesk/4"));
+        assert!(matches!(
+            af_install::relay_with_cap(&root, capability),
+            af_install::Relay::KitTooOld { required, .. } if required == "afdesk/4"
+        ));
+
+        fs::write(
+            root.join(".agent-flow/team.yaml"),
             "schema: 1\nprofile: generic\n",
         )
         .unwrap();
+        assert_eq!(
+            crate::required_relay_cap(&root, &stack_check),
+            Some("afdesk/1")
+        );
         let capability = crate::required_relay_cap(&root, &args);
         assert_eq!(capability, Some("afdesk/1"));
         assert!(matches!(

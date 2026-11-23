@@ -959,6 +959,7 @@ fn required_relay_cap(cwd: &Path, args: &[String]) -> Option<&'static str> {
             decl::profile_arg_uses_gate_mode(cwd, id, Some(stack))
         }
         ["decl", "stacks"] => decl::stacks_use_gate_mode(cwd),
+        ["stack", "check"] => decl::stack_check_uses_gate_mode(cwd),
         ["start", ..] => {
             start::parse(&args[1..]).is_ok_and(|opts| decl::start_uses_gate_mode(cwd, &opts))
         }
