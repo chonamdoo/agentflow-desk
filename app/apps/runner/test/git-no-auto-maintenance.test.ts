@@ -53,4 +53,34 @@ describe("git auto-maintenance suppression", () => {
     expect(maint).toBe("false");
     expect(gc).toBe("0");
   });
+
+  it("ignores stripped process.env GIT_CONFIG_COUNT so runner git calls never fail with missing GIT_CONFIG_KEY_0", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "runner-git-env-strip-"));
+    dirs.push(repo);
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+
+    const prevCount = process.env.GIT_CONFIG_COUNT;
+    const prevKey = process.env.GIT_CONFIG_KEY_0;
+    const prevValue = process.env.GIT_CONFIG_VALUE_0;
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "user.name";
+    process.env.GIT_CONFIG_VALUE_0 = "Inherited";
+    try {
+      const envOut = await gitText(repo, [
+        "-c",
+        'alias.dump-env=!printf \'%s|%s=%s|%s=%s\' "$GIT_CONFIG_COUNT" "$GIT_CONFIG_KEY_0" "$GIT_CONFIG_VALUE_0" "$GIT_CONFIG_KEY_1" "$GIT_CONFIG_VALUE_1"',
+        "dump-env",
+      ]);
+      expect(envOut).toBe("2|maintenance.auto=false|gc.auto=0");
+      expect(await gitText(repo, ["config", "--get", "maintenance.auto"])).toBe("false");
+      expect(await gitText(repo, ["config", "--get", "gc.auto"])).toBe("0");
+    } finally {
+      if (prevCount === undefined) delete process.env.GIT_CONFIG_COUNT;
+      else process.env.GIT_CONFIG_COUNT = prevCount;
+      if (prevKey === undefined) delete process.env.GIT_CONFIG_KEY_0;
+      else process.env.GIT_CONFIG_KEY_0 = prevKey;
+      if (prevValue === undefined) delete process.env.GIT_CONFIG_VALUE_0;
+      else process.env.GIT_CONFIG_VALUE_0 = prevValue;
+    }
+  });
 });

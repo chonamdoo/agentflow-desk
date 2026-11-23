@@ -36,6 +36,7 @@ export {
   resolveExecutable,
   scriptRuntime,
 } from "./util/exec";
+export { noAutoMaintenanceOverrides, withNoAutoMaintenanceEnv } from "./util/git-env";
 export { acquireInstallLock, type InstallLockOptions } from "./util/install-lock";
 export { type KnownLocationOptions, knownLocations } from "./util/known-locations";
 export {
