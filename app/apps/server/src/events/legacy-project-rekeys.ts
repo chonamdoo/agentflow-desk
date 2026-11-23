@@ -7,8 +7,15 @@ import type { Tx } from "./projection-db";
 import type { EventStore } from "./store";
 
 export function backfillLegacyProjectRekeys(db: Db, store: EventStore): void {
+  const hasSortOrder = db
+    .all<{ name: string }>(sql`PRAGMA table_info("projects")`)
+    .some(({ name }) => name === "sort_order");
   const current = db
-    .select({ id: projects.id, path: projects.path, sortOrder: projects.sortOrder })
+    .select({
+      id: projects.id,
+      path: projects.path,
+      sortOrder: hasSortOrder ? projects.sortOrder : sql<null>`null`,
+    })
     .from(projects)
     .all();
   const currentById = new Map(current.map((project) => [project.id, project]));
@@ -98,10 +105,12 @@ export function backfillLegacyProjectRekeys(db: Db, store: EventStore): void {
     if (!target?.path) continue;
     const { path, sortOrder } = target;
     const last = lastLoggedProjects.get(toId);
-    const payload =
-      last?.type === "project.updated" && last.path === path
-        ? { fromId, toId, sortOrder }
-        : { fromId, toId, path, sortOrder };
+    const payload = {
+      fromId,
+      toId,
+      ...(last?.type === "project.updated" && last.path === path ? {} : { path }),
+      ...(sortOrder === null ? {} : { sortOrder }),
+    };
     missing.push({ type: "project.rekeyed", sessionId: null, payload });
   }
   store.append(missing);
