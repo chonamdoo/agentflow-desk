@@ -1863,6 +1863,77 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     expect(h.calls).toHaveLength(0);
   });
 
+  it("rejects a projected choice after a terminal answer without changing the emitted argv", async () => {
+    const project = "proj-1";
+    const run = "run-choice";
+    const choices = ["Fast", "Safe"].map((label, index) => ({
+      label,
+      argv: [
+        "decision",
+        "answer",
+        "--worktree",
+        "/tmp/af-repos/proj-1/run-choice",
+        "--run",
+        run,
+        "--option",
+        String(index + 1),
+        "--if-unanswered",
+        "--",
+        "d1",
+      ],
+    }));
+    const [fast, safe] = choices;
+    if (!fast || !safe) throw new Error("Missing projected choices");
+    const action = { op: "decide", decision: "d1", choices };
+    const h = createHarness();
+    h.setRun(project, run, { project, run, actions: [action] });
+    const alreadyAnswered = "af: action_unavailable: decision already answered";
+    let answer: string | undefined;
+    const answerFromCli = ({ argv }: Pick<AfCall, "argv">): AfResult => {
+      if (answer !== undefined && argv.at(-3) === "--if-unanswered") {
+        return { code: 2, stdout: "", stderr: `${alreadyAnswered}\n`, timedOut: false };
+      }
+      answer = argv[7];
+      return { code: 0, stdout: "", stderr: "", timedOut: false };
+    };
+    h.setResponder(answerFromCli);
+    const body = {
+      project,
+      run,
+      op: "decide",
+      index: 0,
+      action_key: afActionKey(action),
+      choice: 1,
+      choice_key: afActionChoiceKey(safe),
+    };
+    expect(answerFromCli(fast).code).toBe(0);
+    const stale = await postOp(h.app, "act", body);
+    expect(stale).toMatchObject({
+      status: 409,
+      json: { error: { code: "action_unavailable" } },
+    });
+    expect(answer).toBe("1");
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]).toMatchObject({ argv: safe.argv, human: true });
+    expect(h.calls[0]?.stdin).toBeUndefined();
+
+    for (const result of [
+      { code: 2, stderr: `af: invalid option\n${alreadyAnswered}\n`, timedOut: false },
+      { code: 2, stderr: `${alreadyAnswered} elsewhere\n`, timedOut: false },
+      { code: 1, stderr: `${alreadyAnswered}\n`, timedOut: false },
+      { code: 2, stderr: `${alreadyAnswered}\n`, timedOut: true },
+    ]) {
+      h.setResponder(() => ({ ...result, stdout: "" }));
+      expect(await postOp(h.app, "act", body)).toMatchObject({ status: 200, json: result });
+    }
+    const forged = await postOp(h.app, "act", {
+      ...body,
+      choice_key: afActionChoiceKey({ ...safe, argv: [...safe.argv, "--injected"] }),
+    });
+    expect(forged.status).toBe(409);
+    expect(h.calls).toHaveLength(5);
+  });
+
   it("act without action is 409", async () => {
     const approval = {
       op: "approve",

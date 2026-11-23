@@ -55,7 +55,7 @@ export function AfStartDialog({
         title: startTitle.trim(),
         task: startTask.trim(),
         provider: startProvider,
-        composition: "single",
+        composition: "core-stage1",
       },
       "작업을 시작했습니다.",
     );

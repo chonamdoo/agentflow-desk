@@ -17,7 +17,7 @@ import {
   extractRunActions,
   type ProjectionReader,
 } from "../af/routes-table";
-import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
+import { badRequest, notFound, ServiceError } from "../services/errors";
 import { errorResponse } from "./validate";
 
 export type AfLogger = ((message: string) => void) | { readonly error: (message: string) => void };
@@ -132,15 +132,6 @@ function notifyBackgroundError(
 
 async function invokeUntilExit(invoke: AfInvokeFn, call: AfCall): Promise<AfExecutionOutcome> {
   const result = await invoke({ ...call, human: true });
-  if (
-    call.stdin !== undefined &&
-    call.argv.at(-1) === "--text-stdin" &&
-    !result.timedOut &&
-    result.code === 2 &&
-    result.stderr.split(/\r?\n/, 1)[0] === "af: action_unavailable: decision already answered"
-  ) {
-    throw conflict("Action is no longer available", "action_unavailable");
-  }
   return {
     status: 200,
     body: {
@@ -356,7 +347,7 @@ export function afRoutes(deps: AfRouteDeps) {
       if (executed.status !== 200) {
         return c.json(executed.body, executed.status);
       }
-      const body = entry.mapResult?.(executed.body) ?? executed.body;
+      const body = entry.mapResult?.(executed.body, call) ?? executed.body;
       deps.onAfterOp?.(op);
       return c.json(body, 200);
     });

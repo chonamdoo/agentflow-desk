@@ -7,7 +7,7 @@ import { type E2eServer, startE2eServer } from "./support/server";
 let server: E2eServer;
 
 test.beforeAll(async () => {
-  server = await startE2eServer();
+  server = await startE2eServer({ useAfStub: true });
 });
 test.afterAll(async () => {
   await server?.stop();

@@ -56,16 +56,27 @@ export const AfStartReceipt = z.object({
 export type AfStartReceipt = z.infer<typeof AfStartReceipt>;
 
 const AfActionArgv = z.array(z.string().min(1)).min(1);
-export const AfTextDecisionArgv = z.tuple([
+const decisionAnswerPrefix = [
   z.literal("decision"),
   z.literal("answer"),
   z.literal("--worktree"),
   z.string().min(1),
   z.literal("--run"),
   z.string().min(1),
+] as const;
+export const AfTextDecisionArgv = z.tuple([
+  ...decisionAnswerPrefix,
   z.literal("--id"),
   z.string().min(1),
   z.literal("--text-stdin"),
+]);
+export const AfConditionalChoiceArgv = z.tuple([
+  ...decisionAnswerPrefix,
+  z.literal("--option"),
+  z.string().regex(/^[1-9][0-9]*$/),
+  z.literal("--if-unanswered"),
+  z.literal("--"),
+  z.string().min(1),
 ]);
 const AfBoardActionIdentity = z.object({
   op: z.enum(["approve", "spec_approve", "spec_confirm", "decide"]),

@@ -11,6 +11,7 @@ import { openDatabase } from "../../src/db/client";
 import { WsHub } from "../../src/realtime/hub";
 import type { Exec } from "../../src/services/exec";
 import { mountAfApi } from "../support/af-api";
+import { afAssemblyBoard } from "../support/af-assembly-board";
 import { removeTree } from "../support/remove-tree";
 
 it.each(["github", "origin", "doctor", "both"] as const)(
@@ -135,8 +136,12 @@ it.each(["github", "origin", "doctor", "both"] as const)(
       sent.length = 0;
       gitReady = true;
       doctorReady = true;
-      await vi.advanceTimersByTimeAsync(6_001);
-      expect(sent).toEqual([{ type: "resync", reason: "projection_updated", seq }]);
+      const resync = { type: "resync", reason: "projection_updated", seq };
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sent).toEqual(recovery === "doctor" ? [] : [resync]);
+      await vi.advanceTimersByTimeAsync(5_001);
+      const expected = recovery === "both" ? [resync, resync] : [resync];
+      expect(sent).toEqual(expected);
       const snapshot = Snapshot.parse(await (await app.request("/api/snapshot")).json());
       expect(snapshot.projects[0]).toMatchObject({ kind: "github", defaultBranch: "release" });
       expect(snapshot.af?.projects.map((project) => project.scope?.containment)).toEqual([
@@ -144,7 +149,7 @@ it.each(["github", "origin", "doctor", "both"] as const)(
         "landlock",
       ]);
       await vi.advanceTimersByTimeAsync(20_000);
-      expect(sent).toHaveLength(1);
+      expect(sent).toEqual(expected);
       expect(services.store.headSeq()).toBe(seq);
       expect(
         invoke.mock.calls
@@ -161,6 +166,93 @@ it.each(["github", "origin", "doctor", "both"] as const)(
     }
   },
 );
+
+it("serves cards and inbox during a hung doctor and resyncs Git before the scan ends", async () => {
+  const home = mkdtempSync(join(tmpdir(), "af-projection-doctor-hung-"));
+  const db = openDatabase(":memory:");
+  const projection = new ProjectionDb(":memory:");
+  const repo = join(home, "first");
+  const fallback = join(home, "second");
+  mkdirSync(repo);
+  mkdirSync(fallback);
+  const board = afAssemblyBoard(repo);
+  board.projects.push({ id: "second", path: fallback, board: { cards: [], runs: [] } });
+  const ok: AfResult = { code: 0, stdout: "", stderr: "", timedOut: false };
+  const gitProbe = Promise.withResolvers<Awaited<ReturnType<Exec>>>();
+  const hungDoctor = Promise.withResolvers<AfResult>();
+  const doctorSignals: AbortSignal[] = [];
+  const exec: Exec = async (_, args) => {
+    const git = { ...ok, notFound: false, path: "git" };
+    if (args[1] === fallback) return { ...git, code: 128 };
+    if (args[2] === "rev-parse") return { ...git, stdout: repo };
+    if (args[2] === "remote") return gitProbe.promise;
+    return { ...git, stdout: args.at(-1) === "HEAD" ? "feature" : "origin/release" };
+  };
+  const invoke = vi.fn<AfInvokeFn>(async (call) => {
+    if (call.argv.includes("--watch")) return new Promise(() => {});
+    if (call.argv.includes("--board")) return { ...ok, stdout: JSON.stringify(board) };
+    if (call.argv[0] === "reconcile") return ok;
+    expect(call.argv).toEqual(["doctor"]);
+    if (!call.signal) throw new Error("Doctor requires an abort signal");
+    doctorSignals.push(call.signal);
+    if (call.cwd === repo) return hungDoctor.promise;
+    return { ...ok, stdout: '{"doctor":{"scope":{"containment":"landlock"}}}' };
+  });
+  vi.useFakeTimers();
+  const { app, wiring, onProjectionUpdated } = mountAfApi({ home, db, projection, exec }, invoke);
+  const readSnapshot = async () =>
+    Snapshot.parse(await (await app.request("/api/snapshot")).json());
+  try {
+    wiring.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(doctorSignals).toHaveLength(1);
+    expect(onProjectionUpdated).toHaveBeenCalledTimes(1);
+
+    gitProbe.resolve({
+      ...ok,
+      path: "git",
+      notFound: false,
+      stdout: "git@github.com:Owner/Repo.git",
+    });
+    const initialSnapshot = vi.fn();
+    void readSnapshot().then(initialSnapshot);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(doctorSignals[0]?.aborted).toBe(false);
+    expect(initialSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projects: expect.arrayContaining([
+          expect.objectContaining({ id: "p1", kind: "github", defaultBranch: "release" }),
+        ]),
+        af: expect.objectContaining({
+          cards: expect.arrayContaining([
+            expect.objectContaining({ key: "card-1", card_state: "NEEDS_YOU" }),
+          ]),
+        }),
+        inbox: expect.arrayContaining([expect.objectContaining({ kind: "approval" })]),
+      }),
+    );
+    const beforeDoctor = initialSnapshot.mock.calls[0]?.[0] as Snapshot;
+    expect(beforeDoctor.af?.projects[0]?.scope?.containment).toBeUndefined();
+    expect(onProjectionUpdated).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(doctorSignals[0]?.aborted).toBe(true);
+    expect(doctorSignals).toHaveLength(2);
+    expect(onProjectionUpdated).toHaveBeenCalledTimes(3);
+    expect((await readSnapshot()).af?.projects[0]?.scope?.containment).toBe("landlock");
+
+    hungDoctor.resolve({ ...ok, stdout: '{"doctor":{"scope":{"containment":"none"}}}' });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await readSnapshot()).af?.projects[0]?.scope?.containment).toBe("landlock");
+    expect(onProjectionUpdated).toHaveBeenCalledTimes(3);
+  } finally {
+    wiring.stop();
+    vi.useRealTimers();
+    projection.close();
+    db.close();
+    await removeTree(home);
+  }
+});
 
 it("retries doctor while Git is pending and stops scanning on shutdown", async () => {
   const home = mkdtempSync(join(tmpdir(), "af-projection-doctor-stop-"));

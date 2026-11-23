@@ -1,5 +1,6 @@
 import {
   AfActionChoice,
+  AfConditionalChoiceArgv,
   type AfOperationResult,
   AfTextDecisionArgv,
   afActionChoiceKey,
@@ -108,7 +109,7 @@ export interface AfRouteEntry<TInput = unknown> {
   readonly schema: z.ZodType<TInput>;
   readonly cwdScope: AfCwdScope;
   readonly responseMode: AfResponseMode;
-  readonly mapResult?: (result: AfOperationResult) => AfOperationResult;
+  readonly mapResult?: (result: AfOperationResult, call: AfCall) => AfOperationResult;
   readonly buildCall: (input: TInput, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
 }
 
@@ -221,11 +222,24 @@ function resolveActionCall(
   return { argv: [...action.argv] };
 }
 
+function mapActionResult(result: AfOperationResult, call: AfCall): AfOperationResult {
+  if (
+    !result.timedOut &&
+    result.code === 2 &&
+    result.stderr.split(/\r?\n/, 1)[0] === "af: action_unavailable: decision already answered" &&
+    ((call.stdin !== undefined && call.argv.at(-1) === "--text-stdin") ||
+      AfConditionalChoiceArgv.safeParse(call.argv).success)
+  ) {
+    throw conflict("Action is no longer available", "action_unavailable");
+  }
+  return result;
+}
+
 function defineRoute<TSchema extends z.ZodType>(entry: {
   readonly schema: TSchema;
   readonly cwdScope: AfCwdScope;
   readonly responseMode: AfResponseMode;
-  readonly mapResult?: (result: AfOperationResult) => AfOperationResult;
+  readonly mapResult?: AfRouteEntry["mapResult"];
   readonly buildCall: (input: z.infer<TSchema>, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
 }): AfRouteEntry {
   return Object.freeze({
@@ -319,6 +333,7 @@ const ROUTE_DEFINITIONS = {
     schema: ActSchema,
     cwdScope: "project",
     responseMode: "exit",
+    mapResult: mapActionResult,
     buildCall: async (input, ctx) => {
       const actions = await ctx.readRunActions(input.project, input.run);
       return {

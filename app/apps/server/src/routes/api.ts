@@ -12,7 +12,7 @@ import {
 } from "@codeden/contracts";
 import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
-import { createContainmentReader } from "../af/containment";
+import type { createContainmentReader } from "../af/containment";
 import { getMergedInboxCounts, listMergedInbox } from "../af/inbox";
 import { af } from "../af/invoke";
 import {
@@ -66,7 +66,7 @@ export interface ApiContext {
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   projectionStatus?: () => "pending" | "unavailable" | "ready";
   refreshProjectDisplay?: () => Promise<void>;
-  getContainment?: ReturnType<typeof createContainmentReader>["read"];
+  getContainment?: ReturnType<typeof createContainmentReader>["cached"];
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
@@ -99,7 +99,6 @@ export function createApi(ctx: ApiContext) {
     typeof afInvoker === "function"
       ? afInvoker
       : (call) => (afInvoker as { readonly af: AfInvokeFn }).af(call);
-  const getContainment = ctx.getContainment ?? createContainmentReader(afInvokeFn).read;
   const getMachineStateRoot = async (): Promise<string | null> => {
     if (ctx.getMachineStateRoot) return ctx.getMachineStateRoot();
     return process.env.AGENT_FLOW_STATE_ROOT?.trim() || null;
@@ -148,9 +147,8 @@ export function createApi(ctx: ApiContext) {
         const projection = getProjectionDb();
         const showStateRoot =
           projection?.isInitialized() || ctx.projectionStatus?.() === "unavailable";
-        const [machineStateRoot, containment] = await Promise.all([
+        const [machineStateRoot] = await Promise.all([
           showStateRoot ? getMachineStateRoot() : null,
-          getContainment(projection),
           ctx.refreshProjectDisplay?.(),
         ]);
         lastSnapshotTime = Math.max(lastSnapshotTime + 1, Date.now());
@@ -160,18 +158,17 @@ export function createApi(ctx: ApiContext) {
             getProjectionDb(),
             new Date(lastSnapshotTime).toISOString(),
             machineStateRoot,
-            containment,
+            ctx.getContainment?.(),
           ),
         );
       })
       .get("/activity", (c) => c.json(buildActivity(s, getProjectionDb())))
       .route("/", afRoutes(afDeps))
       .get("/af/state", async (c) => {
-        const [machineStateRoot, containment] = await Promise.all([
-          getMachineStateRoot(),
-          getContainment(getProjectionDb()),
-        ]);
-        return c.json(buildAfState(getProjectionDb(), machineStateRoot, containment, ctx.log));
+        const machineStateRoot = await getMachineStateRoot();
+        return c.json(
+          buildAfState(getProjectionDb(), machineStateRoot, ctx.getContainment?.(), ctx.log),
+        );
       })
       // A session's transcript: whole, or its latest root turns a page at a time (`?turns=`).
       .get("/sessions/:id/snapshot", queryOf(SessionSnapshotQuery), (c) => {

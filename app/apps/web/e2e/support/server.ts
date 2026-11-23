@@ -1,7 +1,7 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { sweepProcesses } from "./process-sweep";
 
 export interface E2eServer {
@@ -28,20 +28,21 @@ export const E2E_CLAUDE_MD = "# Global rules\n\n- Keep answers short.\n";
 const repoRoot = resolve(here, "../../../..");
 
 /** A small committed git repo in a temp folder. */
-export function makeTempRepo(parent: string): string {
+export function makeTempRepo(parent: string, env?: NodeJS.ProcessEnv): string {
   const repo = join(parent, "demo-repo");
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
-  execFileSync("git", ["init", "-q", "-b", "main", repo], { stdio: "ignore" });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore", env });
+  execFileSync("git", ["init", "-q", "-b", "main", repo], { stdio: "ignore", env });
   git("config", "user.email", "e2e@codeden.test");
   git("config", "user.name", "CodeDen E2E");
   git("config", "core.autocrlf", "false");
   writeFileSync(join(repo, "README.md"), "# Demo repo\n\nUsed by the CodeDen end-to-end tests.\n");
   writeFileSync(join(repo, "package.json"), '{ "name": "demo-repo", "version": "1.0.0" }\n');
   git("add", ".");
-  const tree = execFileSync("git", ["write-tree"], { cwd: repo, encoding: "utf8" }).trim();
+  const tree = execFileSync("git", ["write-tree"], { cwd: repo, encoding: "utf8", env }).trim();
   const initialCommit = execFileSync("git", ["commit-tree", tree, "-m", "Initial commit"], {
     cwd: repo,
     encoding: "utf8",
+    env,
   }).trim();
   git("update-ref", "HEAD", initialCommit);
   return repo;
@@ -69,11 +70,14 @@ export interface E2eServerOptions {
  * provider on and the real adapters off (unless `builtin`). Resolves once it is listening.
  */
 export async function startE2eServer(opts: E2eServerOptions = {}): Promise<E2eServer> {
+  const seamBin = opts.useAfStub === false ? process.env.AF_SEAM_BIN : undefined;
+  if (opts.useAfStub === false && (!seamBin || !isAbsolute(seamBin))) {
+    throw new Error("Real AF E2E requires an absolute AF_SEAM_BIN");
+  }
   // Canonical path: the server stores realpaths, and CI temp dirs are 8.3 short names on
   // Windows and a symlink on macOS, so the specs could not find the project they added.
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), "codeden-e2e-")));
   const home = join(base, "home");
-  const repo = makeTempRepo(base);
   const userHome = join(base, "user-home");
   mkdirSync(join(userHome, ".claude"), { recursive: true });
   mkdirSync(join(userHome, ".codex"), { recursive: true });
@@ -83,11 +87,11 @@ export async function startE2eServer(opts: E2eServerOptions = {}): Promise<E2eSe
   const afStateDir = join(base, "af-state");
   mkdirSync(afBinDir, { recursive: true });
   mkdirSync(afStateDir, { recursive: true });
-  writeFileSync(join(afStateDir, "events.log"), "");
   mkdirSync(home, { recursive: true });
   const stubPath = join(afBinDir, "af");
-  const afBin = (opts.useAfStub ? undefined : process.env.AF_SEAM_BIN) || stubPath;
-  if (afBin === stubPath) {
+  const afBin = seamBin ?? stubPath;
+  if (!seamBin) {
+    writeFileSync(join(afStateDir, "events.log"), "");
     const script = [process.execPath, join(here, "af-stub.mjs"), afStateDir]
       .map((arg) => `'${arg.replaceAll("'", "'\\''")}'`)
       .join(" ");
@@ -115,6 +119,8 @@ exec ${script} "$@"
     XDG_STATE_HOME: join(base, "xdg", "state"),
     XDG_CACHE_HOME: join(base, "xdg", "cache"),
   };
+  const env = opts.env ? opts.env(base, baseEnv) : baseEnv;
+  const repo = makeTempRepo(base, seamBin ? env : undefined);
   const child: ChildProcess = spawn(
     process.execPath,
     [
@@ -135,7 +141,7 @@ exec ${script} "$@"
     {
       cwd: repoRoot,
       stdio: ["pipe", "pipe", "pipe"],
-      env: opts.env ? opts.env(base, baseEnv) : baseEnv,
+      env,
     },
   );
   let log = "";

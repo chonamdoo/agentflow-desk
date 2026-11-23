@@ -315,9 +315,15 @@ it("shares authoritative doctor containment across snapshots and registered proj
   const { app, wiring } = mount(invoke);
   wiring.start();
   await wiring.projector?.refresh();
-  const snapshot = app.request("/api/snapshot");
   await doctorStarted.promise;
-  const state = app.request("/api/af/state");
+  const readSnapshot = async () =>
+    Snapshot.parse(await (await app.request("/api/snapshot")).json());
+  const readState = async () => (await app.request("/api/af/state")).json();
+  const initialScopes = [{ ...first.board.scope }, null];
+  expect((await readSnapshot()).af?.projects.map((p) => p.scope)).toEqual(initialScopes);
+  expect(await readState()).toMatchObject({
+    projects: initialScopes.map((scope) => ({ scope })),
+  });
   diagnostics.resolve({
     code: 1,
     stdout: JSON.stringify({
@@ -337,15 +343,14 @@ it("shares authoritative doctor containment across snapshots and registered proj
     stderr: "",
     timedOut: false,
   });
-  const [snapshotResponse, stateResponse] = await Promise.all([snapshot, state]);
   const expectedScopes = [
     { ...first.board.scope, containment: "landlock" },
     { root: null, containment: "landlock" },
   ];
-  expect(Snapshot.parse(await snapshotResponse.json()).af?.projects.map((p) => p.scope)).toEqual(
-    expectedScopes,
+  await vi.waitFor(async () =>
+    expect((await readSnapshot()).af?.projects.map((p) => p.scope)).toEqual(expectedScopes),
   );
-  expect(await stateResponse.json()).toMatchObject({
+  expect(await readState()).toMatchObject({
     projects: expectedScopes.map((scope) => ({ scope })),
   });
   await wiring.projector?.refresh();

@@ -97,35 +97,27 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
   const projectionDb = openProjection(home, opts.projectionDb, callbacks.log);
   const containment = createContainmentReader(invoke);
   const refreshGithubDisplay = projectionDb && githubDisplayRefresh(projectionDb, callbacks);
-  const refreshProjectDisplay = async () => {
-    if (projectionStatus() !== "ready") return;
-    try {
-      await refreshGithubDisplay?.();
-    } catch (error) {
-      callbacks.log(`Failed to refresh registered GitHub display: ${errorMessage(error)}`);
-    }
-  };
   const displayJson = (projection: ProjectionDb) =>
     JSON.stringify({
       github: callbacks.projectView(projection).githubDisplay(),
       containment: projection.getProjects().length > 0 ? containment.cached() : undefined,
     });
   let lastDisplayJson: string | undefined;
-  let latestDisplayRefresh: Promise<unknown> | undefined;
-  const refreshDisplay = (projection: ProjectionDb) => {
-    const refresh = Promise.all([refreshProjectDisplay(), containment.read(projection)]);
-    latestDisplayRefresh = refresh;
-    void refresh
-      .then(() => {
-        if (refresh !== latestDisplayRefresh || projectionStatus() !== "ready") return;
-        const json = displayJson(projection);
-        if (json === lastDisplayJson) return;
-        lastDisplayJson = json;
-        callbacks.onProjectionUpdated();
-      })
-      .catch((error) =>
-        callbacks.log(`Failed to refresh projection display: ${errorMessage(error)}`),
-      );
+  const notifyDisplayUpdated = () => {
+    if (!projectionDb || projectionStatus() !== "ready") return;
+    const json = displayJson(projectionDb);
+    if (json === lastDisplayJson) return;
+    lastDisplayJson = json;
+    callbacks.onProjectionUpdated();
+  };
+  const refreshProjectDisplay = async () => {
+    if (projectionStatus() !== "ready") return;
+    try {
+      await refreshGithubDisplay?.();
+      notifyDisplayUpdated();
+    } catch (error) {
+      callbacks.log(`Failed to refresh registered GitHub display: ${errorMessage(error)}`);
+    }
   };
   let lastSnapshotJson: string | undefined;
   let lastRebuildCount: number | undefined;
@@ -140,12 +132,19 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
           const status = projectionStatus();
           const { rebuildCount } = projectionDb.getStats();
           const boardChanged = json !== lastSnapshotJson || status !== lastProjectionStatus;
-          if (boardChanged && status === "ready") {
-            callbacks.projectView(projectionDb).saveLinks();
-            lastDisplayJson = displayJson(projectionDb);
+          const projectionChanged = boardChanged || rebuildCount !== lastRebuildCount;
+          if (status === "ready") {
+            if (boardChanged) callbacks.projectView(projectionDb).saveLinks();
+            if (projectionChanged) lastDisplayJson = displayJson(projectionDb);
+            void refreshProjectDisplay();
+            void containment
+              .refresh(projectionDb)
+              .then(notifyDisplayUpdated)
+              .catch((error) =>
+                callbacks.log(`Failed to refresh containment display: ${errorMessage(error)}`),
+              );
           }
-          if (status === "ready") refreshDisplay(projectionDb);
-          if (!boardChanged && rebuildCount === lastRebuildCount) return;
+          if (!projectionChanged) return;
           lastSnapshotJson = json;
           lastProjectionStatus = status;
           lastRebuildCount = rebuildCount;
@@ -204,7 +203,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     getMachineStateRoot,
     projectionStatus,
     refreshProjectDisplay,
-    getContainment: containment.read,
+    getContainment: containment.cached,
     testMode: opts.testMode ?? process.env.AFDESK_TEST === "1",
     start() {
       if (projectionDb) callbacks.projectView(projectionDb).migrateLegacyLinks();

@@ -236,7 +236,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       "--provider",
       "claude",
       "--composition",
-      "single",
+      "core-stage1",
       "flow execution description",
     ]);
 
