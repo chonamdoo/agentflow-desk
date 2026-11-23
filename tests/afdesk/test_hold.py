@@ -987,8 +987,9 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
 def test_compatible_hold_blocks_verify_with_unidentified_stopped_install_owner(tmp_path: Path) -> None:
     binary = harness.seam_af_bin()
     gate = vh.gate_script("junit([('test_ok', 'passed')])")
+    reviewers = rh.write_fixture(tmp_path)
     rp, body = vh.setup(binary, tmp_path, [vh.gate("test", ["python3", "gate.py"])],
-                        files={"gate.py": gate})
+                        files={"gate.py": gate}, install_args=rh.install_args(reviewers))
     rid = body["run"]
     vh.work(rp, body, {"work.txt": "work\n"})
     env = {**HUMAN_ENV, "AF_TEST_DISABLE": "guard,timer"}
