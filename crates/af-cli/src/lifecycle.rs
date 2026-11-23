@@ -5059,42 +5059,45 @@ pub fn perform_pause_procedure(
     let eligible = || {
         if let Some(worker) = &supervised {
             if !crate::seams::disabled("req_owner_check") && !worker.still_owns_leaf(common, run)? {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(actual) = scope::read_pause_request(common, run)? else {
-                return Ok(false);
+                return Ok(None);
             };
             if !worker.request.matches(&actual)? {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let read = af_core::read(&dir.read_ledger_quiet()?, run);
         match scope::desired_state_checked(&dir, &read)? {
-            scope::DesiredState::Live => Ok(true),
+            scope::DesiredState::Live => Ok(Some(scope::DesiredState::Live)),
             scope::DesiredState::Aborted => {
-                scope::intent_pending_checked(&dir, &read.ledger.records)
+                Ok(scope::intent_pending_checked(&dir, &read.ledger.records)?
+                    .then_some(scope::DesiredState::Aborted))
             }
             scope::DesiredState::Unknown => Err(io::Error::other("ledger is corrupt")),
-            _ => Ok(false),
+            _ => Ok(None),
         }
     };
-    if !eligible().map_err(|e| (format!("cannot inspect pause eligibility: {e}"), 1))? {
+    let initial = eligible().map_err(|e| (format!("cannot inspect pause eligibility: {e}"), 1));
+    if supervised.is_none() {
+        let exclude = matches!(initial, Ok(Some(scope::DesiredState::Live))).then_some(run);
+        let sweep_dl = dl.min(Instant::now() + Duration::from_secs(2));
+        crate::reconcile::sweep_repo_until(leader, common, exclude, sweep_dl);
+    }
+    if initial?.is_none() {
         return Err((
             format!("run_not_live: pause no longer applies to run {run}"),
             2,
         ));
     }
-    let guard_dl = dl.min(Instant::now() + Duration::from_secs(2));
-    let _ = crate::reconcile::ensure_run_guard(leader, common, run, guard_dl, true);
-    let _ = crate::reconcile::arm_os_timer_with_deadline(leader, common, run, dl, false);
-
     let lock_wait = Duration::from_secs(5);
     let lock = dir
         .lock_timeout_while(
             lock_wait,
             dl.min(Instant::now() + lock_wait * 2),
             RunLockEviction::AfterWait,
-            eligible,
+            || eligible().map(|state| state.is_some()),
         )
         .map_err(|e| pause_run_lock_error(run, e))?
         .ok_or_else(|| {
@@ -5125,6 +5128,16 @@ pub fn perform_pause_procedure(
         scope::check_intent_under_lock(&dir, common, run, &lock)?;
         drop(lock);
         return Err((format!("run_not_live: run {run} is not live"), 2));
+    }
+
+    match scope::without_abort_intent(&dir, dl, || Ok(())) {
+        Ok(Some(())) => {}
+        Ok(None) => {
+            scope::check_intent_under_lock(&dir, common, run, &lock)?;
+            return Err((format!("run_not_live: run {run} is aborting"), 2));
+        }
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err((format!("busy: {e}"), 3)),
+        Err(e) => return Err((format!("cannot inspect pause commit gate: {e}"), 1)),
     }
 
     let request_lock = scope::PauseRequestLock::acquire(common, run, dl).map_err(|e| {
@@ -5176,19 +5189,53 @@ pub fn perform_pause_procedure(
             1,
         ));
     }
+    let guard_dl = dl.min(Instant::now() + Duration::from_secs(2));
+    let _ = crate::reconcile::ensure_run_guard(leader, common, run, guard_dl, true);
+    let _ = crate::reconcile::arm_os_timer_with_deadline(leader, common, run, dl, false);
     scope::check_intent_under_lock(&dir, common, run, &lock)?;
-    let thaw_unrecorded = |sc: &af_sandbox::cgroup::Scope| -> Result<(), (String, u8)> {
-        let rolled_back = scope::without_abort_intent(&dir, dl, || sc.thaw()).map_err(|e| {
-            (
-                format!("cannot roll back pause freeze for run {run}: {e}"),
-                1,
-            )
-        })?;
-        if rolled_back.is_some() {
-            return Ok(());
-        }
-        let _ = scope::check_intent_under_lock(&dir, common, run, &lock);
-        Err((format!("run_not_live: run {run} is aborting"), 2))
+
+    let rollback = |frozen: Option<&af_sandbox::cgroup::Scope>,
+                    lock: RunLock,
+                    request_lock: scope::PauseRequestLock,
+                    failure: (String, u8),
+                    append_busy: bool| {
+        let thaw_pending = if let Some(sc) = frozen {
+            match scope::without_abort_intent(&dir, dl, || sc.thaw()) {
+                Ok(Some(())) => None,
+                Ok(None) => {
+                    let _ = scope::check_intent_under_lock(&dir, common, run, &lock);
+                    return Err((format!("run_not_live: run {run} is aborting"), 2));
+                }
+                Err(e) => Some(json!({"what": "thaw", "why": e.to_string()})),
+            }
+        } else {
+            None
+        };
+        drop(request_lock);
+        drop(lock);
+        let (pending, recovery) = match thaw_pending {
+            Some(pending) => (
+                pending,
+                recovery_list(common, run, dl)
+                    .into_iter()
+                    .filter(|actor| *actor != "supervisor")
+                    .collect(),
+            ),
+            None if append_busy => (
+                json!({"what": "pause", "why": failure.0}),
+                vec!["retry_pause"],
+            ),
+            None => return Err(failure),
+        };
+        Ok((
+            line(&json!({
+                "accepted": false,
+                "run": run,
+                "pending": [pending],
+                "recovery": recovery,
+            })),
+            4,
+        ))
     };
     let frozen_scope = match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
@@ -5199,8 +5246,7 @@ pub fn perform_pause_procedure(
                 }
                 let freeze_dl = dl.min(Instant::now() + Duration::from_secs(5));
                 if let Some(err) = wait_frozen_outcome_error(run, sc.wait_frozen(freeze_dl)) {
-                    thaw_unrecorded(sc)?;
-                    return Err(err);
+                    return rollback(Some(sc), lock, request_lock, err, false);
                 }
                 Some(sc)
             } else {
@@ -5215,10 +5261,7 @@ pub fn perform_pause_procedure(
     };
 
     if let Err((msg, code)) = crate::seams::fault("pause.frozen") {
-        if let Some(sc) = frozen_scope {
-            thaw_unrecorded(sc)?;
-        }
-        return Err((msg, code));
+        return rollback(frozen_scope, lock, request_lock, (msg, code), false);
     }
 
     let paused_payload = json!({
@@ -5241,23 +5284,25 @@ pub fn perform_pause_procedure(
             return Err(("run_not_live: run has pending abort intent".to_string(), 2));
         }
         Err(AppendError::Conflict) => {
-            if let Some(sc) = frozen_scope {
-                thaw_unrecorded(sc)?;
-            }
-            drop(lock);
-            return Err((
-                "the ledger changed under the run lock; nothing more appended".to_string(),
-                1,
-            ));
+            return rollback(
+                frozen_scope,
+                lock,
+                request_lock,
+                (
+                    "the ledger changed under the run lock; nothing more appended".to_string(),
+                    1,
+                ),
+                false,
+            );
         }
         Err(AppendError::Io(e)) => {
-            if let Some(sc) = frozen_scope {
-                thaw_unrecorded(sc)?;
-            }
-            if e.kind() == io::ErrorKind::TimedOut {
-                return Err((format!("busy: {e}"), 3));
-            }
-            return Err((format!("cannot append run.paused: {e}"), 1));
+            let append_busy = e.kind() == io::ErrorKind::TimedOut;
+            let failure = if append_busy {
+                (format!("busy: {e}"), 3)
+            } else {
+                (format!("cannot append run.paused: {e}"), 1)
+            };
+            return rollback(frozen_scope, lock, request_lock, failure, append_busy);
         }
         Err(AppendError::DurabilityPending(e)) => {
             return Err((format!("cannot confirm run.paused durability: {e}"), 1));
@@ -5420,8 +5465,6 @@ pub fn pause_cmd(opts: &PauseOpts, request_lock: &mut Option<scope::PauseRequest
     if let Some(err) = scope_verb_refusal("pause", scope_cls, scope_detail, &run) {
         return Err(err);
     }
-
-    crate::reconcile::sweep_current_repo();
 
     let cause = opts.cause.as_deref().unwrap_or("user");
     let dl = Instant::now() + Duration::from_secs(20);
