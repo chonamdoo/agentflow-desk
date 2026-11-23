@@ -37,7 +37,7 @@ function allAfStatus(prs: AfBoardPrRow[]): AfResult {
       {
         id: "af-project",
         path: join(home, "another-checkout"),
-        board: { runs: [], cards: [], prs },
+        board: { schema: "af-board/1", runs: [], cards: [], prs },
       },
     ],
   });
@@ -219,6 +219,7 @@ describe("github routes", () => {
     ["malformed global board", 503, "af_pr_ownership_unavailable"],
     ["unresolved registration", 503, "af_pr_ownership_unavailable"],
     ["registration with an incomplete board", 503, "af_pr_ownership_unavailable"],
+    ["registration board without a schema", 503, "af_pr_ownership_unavailable"],
     ["incompatible project board schema", 503, "af_pr_ownership_unavailable"],
     ["invalid PR identity", 503, "af_pr_ownership_unavailable"],
   ])("handles %s after the checkout disappears", async (scenario, status, errorCode) => {
@@ -257,7 +258,19 @@ describe("github routes", () => {
       if (scenario === "registration with an incomplete board") {
         return afStatus({
           schema: "af-board/1",
-          projects: [{ id: "unresolved", path, board: { prs: [], error: "ledger unreadable" } }],
+          projects: [
+            {
+              id: "unresolved",
+              path,
+              board: { schema: "af-board/1", prs: [], error: "ledger unreadable" },
+            },
+          ],
+        });
+      }
+      if (scenario === "registration board without a schema") {
+        return afStatus({
+          schema: "af-board/1",
+          projects: [{ id: "unresolved", path, board: { prs: [] } }],
         });
       }
       if (scenario === "incompatible project board schema") {

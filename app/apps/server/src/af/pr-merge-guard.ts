@@ -5,11 +5,10 @@ import { parsePrUrl } from "./pr-observer-github";
 import type { AfInvokerLike } from "./routes-table";
 
 const PrBoard = z.object({
-  schema: z.literal("af-board/1").optional(),
+  schema: z.literal("af-board/1"),
   prs: z.array(z.object({ url: z.string(), number: z.number().int().positive().optional() })),
   error: z.never().optional(),
 });
-const ProjectBoard = PrBoard.extend({ schema: z.literal("af-board/1") });
 const AllBoards = z.object({
   schema: z.literal("af-board/1"),
   error: z.never().optional(),
@@ -91,7 +90,7 @@ export async function assertGenericPrMergeAllowed(
       all.projects.some(({ board }) => containsPr(board, target)) ||
       ((await checkoutPresent(checkout)) &&
         containsPr(
-          ProjectBoard.parse(await readBoard(invoker, checkout, ["status", "--board"])),
+          PrBoard.parse(await readBoard(invoker, checkout, ["status", "--board"])),
           target,
         ));
   } catch {
