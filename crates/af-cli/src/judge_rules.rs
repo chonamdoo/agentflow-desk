@@ -291,12 +291,17 @@ fn check_real_dirs(inputs: &[StackRulesInput], tree: &[TreeEntry]) -> Vec<DeclFi
     findings
 }
 
-fn check_base_links(inputs: &[StackRulesInput], tree: &[TreeEntry]) -> Vec<DeclFinding> {
-    let mut roots: Vec<&str> = Vec::new();
+fn stack_roots(inputs: &[StackRulesInput]) -> Vec<&str> {
+    let mut roots = Vec::with_capacity(inputs.len() * 2);
     for s in inputs {
         roots.push(s.root.as_str());
         roots.push(s.provision_root.as_str());
     }
+    roots
+}
+
+fn check_base_links(inputs: &[StackRulesInput], tree: &[TreeEntry]) -> Vec<DeclFinding> {
+    let roots = stack_roots(inputs);
     let mut findings = Vec::new();
     for entry in tree {
         if is_link(entry.mode) && in_link_scope(&entry.path, &roots) {
@@ -311,6 +316,72 @@ fn check_base_links(inputs: &[StackRulesInput], tree: &[TreeEntry]) -> Vec<DeclF
         }
     }
     findings
+}
+
+/// Count symlink/gitlink entries in `tree` that fall outside `LinkScope`.
+pub fn out_of_root_link_count(inputs: &[StackRulesInput], tree: &[TreeEntry]) -> usize {
+    let roots = stack_roots(inputs);
+    tree.iter()
+        .filter(|entry| is_link(entry.mode) && !in_link_scope(&entry.path, &roots))
+        .count()
+}
+
+/// Format the informational banner warning about out-of-root links materialized as regular files during verify.
+pub fn link_banner_text(count: usize) -> String {
+    format!(
+        "{count} out-of-root link(s) outside link scope — clean verify checkouts set core.symlinks=false and materialize out-of-root links as regular files"
+    )
+}
+
+/// Parse NUL-delimited `git status --porcelain=v1 -z` entries into percent-encoded relative paths.
+pub fn parse_status_z(raw: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for rec in raw.split(|b| *b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        if rec[0] == b'R' || rec[0] == b'C' {
+            skip_next = true;
+        }
+        out.push(af_core::paths::encode(&rec[3..]));
+    }
+    out
+}
+
+/// List declaration paths under `.agent-flow/` that are dirty or untracked in the leader working tree.
+pub fn dirty_declaration_paths(ctl: &Ctl, leader: &Path) -> Result<Vec<String>, String> {
+    let raw = ctl
+        .observe(
+            leader,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--",
+                ".agent-flow/team.yaml",
+                ".agent-flow/stacks.local.yaml",
+                ".agent-flow/profiles",
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(parse_status_z(&raw))
+}
+
+/// Format the warning banner noting uncommitted declaration files read from the leader working tree.
+pub fn decl_dirty_banner_text(paths: &[String]) -> String {
+    format!(
+        "uncommitted declaration file(s) in the working tree ({}) take effect while base commit / verify checkout stays at HEAD — commit them or expect working-tree declarations against committed code",
+        paths.join(", ")
+    )
 }
 
 fn stack_lock_candidates(s: &StackRulesInput, tree: &[TreeEntry]) -> Vec<TreeEntry> {
@@ -717,5 +788,53 @@ mod tests {
         assert_eq!(parsed[0].path, "svc");
         assert_eq!(parsed[1].mode, judge::MODE_SYMLINK);
         assert_eq!(parsed[1].path, "svc/%FF");
+    }
+
+    #[test]
+    fn out_of_root_link_count_and_parse_status_z_behave_as_specified() {
+        let s = StackRulesInput {
+            id: "web".into(),
+            profile: "node".into(),
+            root: "web".into(),
+            provision_root: "web".into(),
+            test_paths: vec![],
+            test_config_paths: vec![],
+            judge_inputs: vec![],
+            packages: vec![],
+            gates: vec![],
+        };
+        let tree = vec![
+            TreeEntry {
+                mode: judge::MODE_SYMLINK,
+                oid: "a".into(),
+                path: "docs/ext-link".into(),
+            },
+            TreeEntry {
+                mode: judge::MODE_GITLINK,
+                oid: "b".into(),
+                path: "vendor/sub".into(),
+            },
+            TreeEntry {
+                mode: judge::MODE_SYMLINK,
+                oid: "c".into(),
+                path: "web/in-scope".into(),
+            },
+            TreeEntry {
+                mode: judge::MODE_SYMLINK,
+                oid: "d".into(),
+                path: ".agent-flow/notes/link".into(),
+            },
+        ];
+        assert_eq!(out_of_root_link_count(&[s], &tree), 2);
+
+        let raw = b" M .agent-flow/team.yaml\x00?? .agent-flow/profiles/node.local.yaml\x00R  .agent-flow/profiles/a.yaml\x00.agent-flow/profiles/old.yaml\x00";
+        assert_eq!(
+            parse_status_z(raw),
+            vec![
+                ".agent-flow/team.yaml",
+                ".agent-flow/profiles/node.local.yaml",
+                ".agent-flow/profiles/a.yaml",
+            ]
+        );
     }
 }

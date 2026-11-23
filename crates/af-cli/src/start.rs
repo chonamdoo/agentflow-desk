@@ -3941,6 +3941,21 @@ fn plan(
             .join("\n");
         return Err(refuse(code, format!("{combined} — nothing was written")));
     }
+    let link_count = crate::judge_rules::out_of_root_link_count(&judge_inputs, &base_tree);
+    if link_count > 0 {
+        banners.push(banner(
+            "W-LINKS",
+            crate::judge_rules::link_banner_text(link_count),
+        ));
+    }
+    let dirty_decls = crate::judge_rules::dirty_declaration_paths(&ctx.ctl, &ctx.leader)
+        .map_err(|e| fail("git", e))?;
+    if !dirty_decls.is_empty() {
+        banners.push(banner(
+            "W-DECL-DIRTY",
+            crate::judge_rules::decl_dirty_banner_text(&dirty_decls),
+        ));
+    }
 
     // Spec, models, skills.
     let spec = match &opts.spec {
