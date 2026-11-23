@@ -789,7 +789,7 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
   };
 
   it("HTTP integration: /api/inbox routes without explicit state map track PATH_INBOX_STATES across requests", async () => {
-    let mockTimeMs = 1_000;
+    let mockTimeMs = Date.now();
     const testApp = new Hono().route(
       "/api/inbox",
       inboxRoutes(server.services, {
@@ -805,7 +805,7 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
     const cleanupFailed0 = items0.filter((i) => i.kind === "cleanup_failed");
     expect(cleanupFailed0.length).toBe(0);
 
-    mockTimeMs = 32_000;
+    mockTimeMs += 31_000;
     const res31 = await testApp.request("/api/inbox");
     expect(res31.status).toBe(200);
     const items31 = (await res31.json()) as InboxItem[];
