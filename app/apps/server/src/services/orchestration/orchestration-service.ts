@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type AfScope,
   type ConflictRecord,
   type InboxItem,
   isActiveSession,
@@ -13,6 +14,16 @@ import {
   type Session,
   type UserInput,
 } from "@codeden/contracts";
+import { resolveAfProjectId } from "../../af/pm-af";
+import type { AfBoardAllSnapshot, ProjectionDb } from "../../af/projection-db";
+import {
+  createWakeRoleHandler,
+  formatWorkerReport,
+  type PmStartPermission,
+  WakeProvenanceRecorder,
+  type WakeRoleEvent,
+  type WakeRoleResult,
+} from "../../af/wake";
 import type { Db } from "../../db/client";
 import type { EventStore } from "../../events/store";
 import type { SettingsStore } from "../../settings-store";
@@ -91,6 +102,11 @@ export interface OrchestrationDeps {
   readyProviders?: () => Promise<string[]>;
   /** The factory loop of a project, for the status digest (null outside the factory modes). */
   factoryLoop?: (projectId: string) => ProjectStatus["factory"];
+  projectionDb?: ProjectionDb | null;
+  resolveAfScope?: (
+    role: OrchestrationRole,
+    projectId: string | null,
+  ) => Promise<AfScope | undefined>;
   options?: OrchestrationOptions;
   log?: (message: string) => void;
 }
@@ -106,6 +122,12 @@ const WAKE_TEXT =
 export class OrchestrationService {
   readonly roles: RoleSessions;
   readonly notices: NoticeStore;
+  readonly wakeRecorder = new WakeProvenanceRecorder();
+  private readonly dispatchWake: (
+    role: OrchestrationRole,
+    projectId: string | null,
+    event: WakeRoleEvent,
+  ) => Promise<WakeRoleResult>;
   readonly conflicts: ConflictService;
   readonly notes: ProjectNotes;
   readonly asks: PmAsks;
@@ -123,10 +145,12 @@ export class OrchestrationService {
   constructor(private readonly deps: OrchestrationDeps) {
     this.roles = new RoleSessions({
       ...deps,
+      resolveAfScope: deps.resolveAfScope,
       // An `ask_pm` whose question moved with the queue gets its answer from the new session.
       onMoved: (from, to, why) => {
         this.asks.retarget(from.id, to.id);
         this.limits.moved(from, to, why);
+        this.wakeRecorder.moveSessionTurns(from.id, to.id);
       },
     });
     this.limits = new RoleLimitSwitch({
@@ -134,6 +158,11 @@ export class OrchestrationService {
       roles: this.roles,
       ready: deps.readyProviders,
       timezone: () => this.timezone(),
+    });
+    this.dispatchWake = createWakeRoleHandler({
+      ensureRole: (targetRole, pid) => this.roles.ensure(targetRole, pid),
+      sessions: deps.sessions,
+      recorder: this.wakeRecorder,
     });
     this.notices = new NoticeStore(deps.db, deps.store);
     this.cards = new NoticeCards(deps.store);
@@ -193,10 +222,14 @@ export class OrchestrationService {
 
   start(): void {
     this.unsubscribe = this.deps.store.subscribe((events) => this.onEvents(events));
-    this.deps.sessions.setInputDecorator((session, input, from) => {
+    this.deps.sessions.setQueuedSteerHook?.((sessionId, queuedMessageId) => {
+      this.wakeRecorder.promoteQueuedTurn(sessionId, queuedMessageId);
+    });
+    this.deps.sessions.setInputDecorator((session, input, from, queuedMessageId) => {
       // Who the turn is from counts once the runner takes it (the loop guard, #137).
       const turn = this.loops.beginTurn(session, from, input);
       this.limits.sending(session, input, from);
+      const provenanceTurn = this.wakeRecorder.beginTurn(session, input, queuedMessageId);
       try {
         // The status digest and undelivered notices, fresh at send time (§8.4, `NoticeDelivery`).
         const decorated = this.delivery.decorate(session, input);
@@ -205,15 +238,19 @@ export class OrchestrationService {
           delivered: () => {
             decorated.delivered?.();
             turn.accepted();
+            provenanceTurn.accepted();
           },
           failed: (error) => {
             decorated.failed?.(error);
-            turn.failed(mayHaveStarted(error));
+            const mayStarted = mayHaveStarted(error);
+            turn.failed(mayStarted);
+            provenanceTurn.failed(mayStarted);
           },
         };
       } catch (error) {
         // Nothing was sent.
         turn.failed(false);
+        provenanceTurn.failed(false);
         throw error;
       }
     });
@@ -287,6 +324,39 @@ export class OrchestrationService {
 
   // ---------------------------------------------------------------- messaging
 
+  async wakeRole(
+    role: OrchestrationRole,
+    projectId: string | null,
+    event: WakeRoleEvent,
+  ): Promise<WakeRoleResult> {
+    return this.dispatchWake(role, projectId, event);
+  }
+
+  canPmStartCard(sessionId: string | null): PmStartPermission {
+    return this.wakeRecorder.canStartCard(sessionId);
+  }
+
+  onProjectionSnapshot(snapshot: AfBoardAllSnapshot): void {
+    const projectionDb = this.deps.projectionDb;
+    if (!projectionDb) return;
+    const allProjects = this.deps.projects.list();
+    const transitions = this.wakeRecorder.collectSnapshotTransitions(snapshot, (afId, path) =>
+      resolveAfProjectId(projectionDb, afId, path, allProjects),
+    );
+    for (const transition of transitions) {
+      if (!this.roles.find("pm", transition.projectId)) continue;
+      void this.wakeRole("pm", transition.projectId, {
+        kind: "card_transition",
+        provenance: "ledger",
+        origin: transition.origin,
+        cardState: transition.cardState,
+        text: `Card ${transition.title ?? transition.origin} (${transition.origin}) transitioned to ${transition.cardState}.`,
+      }).catch((error) => {
+        this.deps.log?.(`orchestration projection wake: ${errorMessage(error)}`);
+      });
+    }
+  }
+
   /**
    * Send a message to the orchestrator or a project's PM, creating the session if needed.
    * `from` labels the message in the queue tray when it has to wait for a running turn.
@@ -297,10 +367,29 @@ export class OrchestrationService {
     input: UserInput,
     whenBusy: "queue" | "steer" | "reject" = "queue",
     from: QueueSender = "user",
+    fromSessionId: string | null = null,
   ): Promise<RoleMessageResponse> {
-    const session = await this.roles.ensure(role, projectId);
-    const res = await this.deps.sessions.send(session.id, { input, whenBusy }, from);
-    return { sessionId: session.id, status: res.status };
+    const res =
+      from === "user"
+        ? await this.wakeRole(role, projectId, {
+            kind: "user_message",
+            provenance: "user",
+            input,
+            whenBusy,
+            from,
+          })
+        : await this.wakeRole(role, projectId, {
+            kind: "relay",
+            provenance: from === "orchestrator" && input.relayedForUser ? "user" : "ledger",
+            input,
+            whenBusy,
+            from,
+            fromSessionId,
+          });
+    return {
+      sessionId: res.sessionId,
+      status: res.status === "steered" ? "steered" : res.status === "queued" ? "queued" : "sent",
+    };
   }
 
   /**
@@ -323,6 +412,7 @@ export class OrchestrationService {
       relayed(messageFrom("orchestrator", text), forUser),
       "queue",
       "orchestrator",
+      origin.sessionId,
     );
   }
 
@@ -355,14 +445,14 @@ export class OrchestrationService {
       opts.timeoutMs ?? this.deps.options?.askTimeoutMs ?? 180_000,
       opts.signal,
     );
-    await this.deps.sessions.send(
-      pm.id,
-      {
-        input: relayed({ text, attachments: [], from: "orchestrator" }, forUser),
-        whenBusy: "queue",
-      },
-      "orchestrator",
-    );
+    await this.wakeRole("pm", projectId, {
+      kind: "relay",
+      provenance: forUser ? "user" : "ledger",
+      input: relayed({ text, attachments: [], from: "orchestrator" }, forUser),
+      whenBusy: "queue",
+      from: "orchestrator",
+      fromSessionId: opts.origin.sessionId,
+    });
     return { ...(await answer), pmSessionId: pm.id };
   }
 
@@ -428,6 +518,21 @@ export class OrchestrationService {
   }
 
   private onEvents(events: RawEventEnvelope[]): void {
+    for (const e of events) {
+      if (e.type !== "message.dequeued") continue;
+      const payload = e.payload as {
+        sessionId?: string;
+        messageId?: string;
+        reason?: string;
+      };
+      if (
+        payload.sessionId &&
+        payload.messageId &&
+        (payload.reason === "deleted" || payload.reason === "dropped")
+      ) {
+        this.wakeRecorder.dropQueuedTurn(payload.sessionId, payload.messageId);
+      }
+    }
     this.asks.onEvents(events);
     const relevant = events.some(
       (e) =>
@@ -458,7 +563,26 @@ export class OrchestrationService {
           }),
           ...deriveGithubNotices(events, session, this.deps.trustedAuthors),
         ];
-        for (const { notice, wake } of derived) this.notify(notice, wake);
+        for (const { notice, wake } of derived) {
+          if (notice.type === "session.finished" || notice.type === "session.failed") {
+            const s = session(notice.data.sessionId);
+            if (s?.af_run || s?.afScope) continue;
+          }
+          if (notice.type === "session.needs_input") {
+            const s = session(notice.data.sessionId);
+            if (s?.af_run || s?.afScope) {
+              this.notify(
+                {
+                  ...notice,
+                  data: { ...notice.data, question: formatWorkerReport(notice.data.question) },
+                },
+                wake,
+              );
+              continue;
+            }
+          }
+          this.notify(notice, wake);
+        }
       } catch (error) {
         this.deps.log?.(`orchestration notices: ${errorMessage(error)}`);
       }
@@ -474,11 +598,13 @@ export class OrchestrationService {
     if (inArchivedProject(this.deps.projects, { projectId })) return "empty";
     const session = await this.roles.ensure(role, projectId);
     if (isActiveSession(session)) return "busy";
-    await this.deps.sessions.send(
-      session.id,
-      { input: { text: WAKE_TEXT, attachments: [] }, whenBusy: "reject" },
-      "codeden",
-    );
+    await this.wakeRole(role, projectId, {
+      kind: "notice_wake",
+      provenance: "ledger",
+      input: { text: WAKE_TEXT, attachments: [] },
+      whenBusy: "reject",
+      from: "codeden",
+    });
     return "sent";
   }
 

@@ -1,7 +1,11 @@
 import { z } from "zod";
+import { findAfProject, renderAfStatusBoardSummary } from "../../../af/pm-af";
+import { parseSingleOrAllBoardSnapshot } from "../../../af/projection-validate";
+import { AF_PM_ROUTES, invokeAf } from "../../../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../../../afdesk-flags";
 import { renderProjectDigest } from "../../../services/orchestration/digest";
 import { defineTool, ToolError } from "../../define";
+import { projectFor } from "../shared/helpers";
 
 /** `get_project_status` (§8.4, always loaded): the PM's digest on demand. */
 export const getProjectStatus = defineTool({
@@ -12,12 +16,41 @@ export const getProjectStatus = defineTool({
   scope: "project",
   alwaysLoad: true,
   input: z.object({}),
-  handler: async (_input, { services, projectId }) =>
-    renderProjectDigest(
+  handler: async (_input, { services, projectId }) => {
+    const project = projectFor(services, projectId);
+    const afProject = findAfProject(services.projectionDb, project);
+    if (afProject) {
+      const call = await AF_PM_ROUTES.status.buildCall(
+        { project: afProject.id },
+        {
+          cwd: afProject.path,
+          homeDir: services.paths.home,
+          getHostId: async () => (services.afHostId ? services.afHostId() : ""),
+          resolveStartTarget: () => {
+            throw new Error("unreachable");
+          },
+          readRunActions: async () => [],
+        },
+      );
+      const result = await invokeAf(services.afInvoker, { ...call, human: false });
+      if (result.code !== 0) {
+        throw new ToolError((result.stderr || result.stdout).trim() || "af status failed");
+      }
+      try {
+        return renderAfStatusBoardSummary(
+          parseSingleOrAllBoardSnapshot(result.stdout, afProject),
+          afProject.id,
+        );
+      } catch (error) {
+        throw new ToolError(error instanceof Error ? error.message : String(error));
+      }
+    }
+    return renderProjectDigest(
       services.orchestration.projectStatus(projectId),
       Date.now(),
       services.orchestration.timezone(),
-    ),
+    );
+  },
 });
 
 /** `list_scheduled_runs` (§8.4, always loaded). */

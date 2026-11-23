@@ -3,10 +3,11 @@ import { isAbsolute } from "node:path";
 import type { ScopedWorkerLaunch } from "./worker-launch";
 
 export interface AfScope {
-  run: string;
+  run?: string;
   task?: string;
-  role?: "worker" | "planner" | "reviewer";
-  attempt: number;
+  project?: string;
+  role?: "worker" | "planner" | "reviewer" | "pm" | "orchestrator";
+  attempt?: number;
   statusFile: string;
   afPath?: string;
   /** Fixed provider CLI arguments persisted in `start.requested.exec_args`. */
@@ -29,6 +30,42 @@ export function shellQuote(arg: string): string {
   return `'${arg.replaceAll("'", "'\\''")}'`;
 }
 
+/** Build the `af scope exec ... --` argument vector for either run or role scopes. */
+export function scopeExecPrefix(scope: AfScope): string[] {
+  const isRoleScope = scope.role === "pm" || scope.role === "orchestrator";
+  if (isRoleScope) {
+    const project = scope.project ?? "global";
+    if (project.length === 0 || project.includes("\0")) {
+      throw new Error("role scope project id is empty or contains NUL");
+    }
+    return [
+      "scope",
+      "exec",
+      "--role",
+      scope.role as string,
+      "--project",
+      project,
+      "--status-file",
+      scope.statusFile,
+      "--",
+    ];
+  }
+  return [
+    "scope",
+    "exec",
+    "--run",
+    scope.run ?? "",
+    "--role",
+    scope.role ?? "worker",
+    ...(scope.task && scope.task.length > 0 ? ["--task", scope.task] : []),
+    "--attempt",
+    String(scope.attempt ?? 0),
+    "--status-file",
+    scope.statusFile,
+    "--",
+  ];
+}
+
 export function wrapCommand(
   scope: AfScope,
   exe: string,
@@ -36,25 +73,9 @@ export function wrapCommand(
   afPath?: string,
 ): { command: string; args: string[] } {
   const binary = lockedAfBinary(scope, afPath);
-  const cmdArgs = [
-    "scope",
-    "exec",
-    "--run",
-    scope.run,
-    "--role",
-    scope.role ?? "worker",
-    ...(scope.task && scope.task.length > 0 ? ["--task", scope.task] : []),
-    "--attempt",
-    String(scope.attempt),
-    "--status-file",
-    scope.statusFile,
-    "--",
-    exe,
-    ...args,
-  ];
   return {
     command: binary,
-    args: cmdArgs,
+    args: [...scopeExecPrefix(scope), exe, ...args],
   };
 }
 
@@ -65,20 +86,7 @@ export function wrapperScript(
   launch?: ScopedWorkerLaunch,
 ): string {
   const binary = lockedAfBinary(scope, afPath);
-  const parts = [
-    "scope",
-    "exec",
-    "--run",
-    scope.run,
-    "--role",
-    scope.role ?? "worker",
-    ...(scope.task && scope.task.length > 0 ? ["--task", scope.task] : []),
-    "--attempt",
-    String(scope.attempt),
-    "--status-file",
-    scope.statusFile,
-    "--",
-  ];
+  const parts = scopeExecPrefix(scope);
   const prefix = parts.map(shellQuote).join(" ");
   const escapedBinary = shellQuote(binary);
   const execSuffix =

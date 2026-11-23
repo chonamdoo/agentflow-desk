@@ -4,6 +4,7 @@ import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
 import { createAfInvoker } from "../af/invoke";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
+import { resolveAfRoleScope } from "../af/pm-af";
 import { AfPrObserver } from "../af/pr-observer";
 import { ProjectionDb } from "../af/projection-db";
 import type { AfInvokerLike } from "../af/routes-table";
@@ -167,6 +168,7 @@ export interface AppServices {
   afLegacyGuard?: AfLegacyRouteGuard;
   projectionDb: ProjectionDb;
   afInvoker: AfInvokerLike;
+  afHostId?: () => string | Promise<string>;
   prObserver: AfPrObserver;
   afRuntime?: ReturnType<typeof createAfRuntime>;
   /** The home runner (global work). Session work goes through `runners.forSession`. */
@@ -446,6 +448,12 @@ export function createServices(opts: ServicesOptions): AppServices {
     billing: async () => (setup.lastStatus ? billingFromSetup(setup.lastStatus) : {}),
     log: opts.log,
   });
+  const resolveAfStateRoot =
+    opts.afRuntime?.invoker.resolveStateRoot ??
+    (typeof afInvoker === "object" ? afInvoker.resolveStateRoot : undefined);
+  const projectionDb =
+    (typeof opts.projectionDb === "function" ? opts.projectionDb() : opts.projectionDb) ??
+    ProjectionDb.forHome(opts.paths.home);
   const orchestration = new OrchestrationService({
     db: opts.db,
     store: opts.store,
@@ -464,6 +472,15 @@ export function createServices(opts: ServicesOptions): AppServices {
     readyProviders: async () =>
       (await factory.providerChoices()).flatMap((c) => (c.runnable ? [c.id] : [])),
     factoryLoop: (projectId) => factory.loopSummary(projectId),
+    projectionDb,
+    resolveAfScope: (role, projectId) =>
+      resolveAfRoleScope({
+        role,
+        projectId,
+        projects,
+        projectionDb,
+        resolveAfStateRoot,
+      }),
     options: opts.orchestration,
     log: opts.log,
   });
@@ -510,9 +527,6 @@ export function createServices(opts: ServicesOptions): AppServices {
     ...opts.unwatchedApprovals,
     log: opts.log,
   });
-  const projectionDb =
-    (typeof opts.projectionDb === "function" ? opts.projectionDb() : opts.projectionDb) ??
-    ProjectionDb.forHome(opts.paths.home);
   const prObserver =
     opts.prObserver ??
     new AfPrObserver({
@@ -533,6 +547,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     afLegacyGuard: opts.afLegacyGuard,
     projectionDb,
     afInvoker,
+    afHostId: opts.afRuntime?.getHostId,
     prObserver,
     afRuntime: opts.afRuntime
       ? createAfRuntime({

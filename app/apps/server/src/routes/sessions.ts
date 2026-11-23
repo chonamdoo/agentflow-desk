@@ -118,6 +118,18 @@ export function sessionRoutes(
         const session = s.sessionRepo.get(id);
         afGuard.assertAfSessionLive(session, "messages");
         const req = c.req.valid("json");
+        if (session.role === "pm" || session.role === "orchestrator") {
+          const woke = await s.orchestration.wakeRole(session.role, session.projectId, {
+            kind: "user_message",
+            provenance: "user",
+            input: req.input,
+            whenBusy: req.whenBusy,
+          });
+          return c.json({
+            status:
+              woke.status === "steered" ? "steered" : woke.status === "queued" ? "queued" : "sent",
+          });
+        }
         const effectiveReq =
           afGuard.sessionRun(session) !== null &&
           req.whenBusy === "steer" &&
@@ -131,6 +143,15 @@ export function sessionRoutes(
         const session = s.sessionRepo.get(id);
         afGuard.assertAfSessionLive(session, "steer");
         const { input } = c.req.valid("json");
+        if (session.role === "pm" || session.role === "orchestrator") {
+          await s.orchestration.wakeRole(session.role, session.projectId, {
+            kind: "user_message",
+            provenance: "user",
+            input,
+            whenBusy: "steer",
+          });
+          return c.json({ ok: true as const });
+        }
         if (
           afGuard.sessionRun(session) !== null &&
           isPureSlashCommand(input.text) &&

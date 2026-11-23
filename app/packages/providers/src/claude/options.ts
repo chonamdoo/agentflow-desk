@@ -75,10 +75,11 @@ export function executableOptions(
       scope.afPath ?? afPath,
       workerLaunch,
     );
-    const safeRun = scope.run.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const scopeLabel = scope.run ?? `${scope.role ?? "role"}-${scope.project ?? "global"}`;
+    const safeRun = scopeLabel.replace(/[^a-zA-Z0-9_-]/g, "_");
     const safeTask = (scope.task ?? "default").replace(/[^a-zA-Z0-9_-]/g, "_");
     const wrapperDir = mkdtempSync(
-      join(tmpdir(), `af-wrap-${safeRun}-${safeTask}-${scope.attempt}-`),
+      join(tmpdir(), `af-wrap-${safeRun}-${safeTask}-${scope.attempt ?? 0}-`),
     );
     const wrapperPath = join(wrapperDir, "wrapper.sh");
     writeFileSync(wrapperPath, script, { mode: 0o755 });

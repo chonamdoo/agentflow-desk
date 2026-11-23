@@ -20,6 +20,7 @@ export type InputDecorator = (
   session: Session,
   input: UserInput,
   from: QueueSender,
+  queuedMessageId?: string,
 ) => DecoratedInput;
 
 /**

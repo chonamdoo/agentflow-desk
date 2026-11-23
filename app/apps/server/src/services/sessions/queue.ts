@@ -63,8 +63,12 @@ export class QueueService {
     try {
       const isAf =
         this.deps.sessions.isAfSession?.(session) ?? Boolean(session.af_run || session.afScope);
-      await (isAf
-        ? this.deps.sessions.steer(sessionId, message.input, { queued: true })
+      const isRole = session.role === "pm" || session.role === "orchestrator";
+      await (isAf || isRole
+        ? this.deps.sessions.steer(sessionId, message.input, {
+            queued: isAf,
+            queuedMessageId: message.id,
+          })
         : this.deps.sessions.steer(sessionId, message.input));
       return { status: "steered" };
     } catch (error) {

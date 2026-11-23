@@ -226,16 +226,39 @@ export const INVALID_COPY_SUFFIX = ".invalid-";
  */
 export const CODEDEN_MCP_CONFIG_DIR = "runner/mcp";
 
-export const AfScope = z.object({
-  run: z.string(),
-  task: z.string().optional(),
-  role: z.enum(["worker", "planner", "reviewer"]).optional(),
-  attempt: z.number().int().nonnegative(),
-  statusFile: z.string(),
-  afPath: z.string().optional(),
-  /** Fixed provider CLI arguments persisted in `start.requested.exec_args`. */
-  execArgs: z.array(z.string()).optional(),
-});
+export const AfScope = z
+  .object({
+    run: z.string().optional(),
+    task: z.string().optional(),
+    project: z.string().optional(),
+    role: z.enum(["worker", "planner", "reviewer", "pm", "orchestrator"]).optional(),
+    attempt: z.number().int().nonnegative().optional(),
+    statusFile: z.string(),
+    afPath: z.string().optional(),
+    /** Fixed provider CLI arguments persisted in `start.requested.exec_args`. */
+    execArgs: z.array(z.string()).optional(),
+  })
+  .superRefine((val, ctx) => {
+    const isRoleScope = val.role === "pm" || val.role === "orchestrator";
+    if (isRoleScope) {
+      if (!val.project || val.project.length === 0) {
+        ctx.addIssue({ code: "custom", message: "project is required for role scope" });
+      }
+      if (val.run !== undefined || val.attempt !== undefined || val.task !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          message: "role scope cannot specify run, task, or attempt",
+        });
+      }
+      return;
+    }
+    if (!val.run || val.run.length === 0) {
+      ctx.addIssue({ code: "custom", message: "run is required for worker scope" });
+    }
+    if (val.attempt === undefined) {
+      ctx.addIssue({ code: "custom", message: "attempt is required for worker scope" });
+    }
+  });
 export type AfScope = z.infer<typeof AfScope>;
 
 /** Options for `ProviderAdapter.openSession`. */

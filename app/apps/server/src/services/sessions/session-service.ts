@@ -116,6 +116,7 @@ export class SessionService {
   readonly launching = new Map<string, Promise<void>>();
   /** Rewrites a turn's input at send time (the orchestration status digest, §8.4). */
   private inputDecorator: InputDecorator | undefined;
+  private queuedSteerHook: ((sessionId: string, queuedMessageId: string) => void) | undefined;
   private checkRuns: CheckRuns | undefined;
   private readonly holds: OutboxHolds;
   /**
@@ -139,6 +140,10 @@ export class SessionService {
 
   setInputDecorator(fn: InputDecorator): void {
     this.inputDecorator = fn;
+  }
+
+  setQueuedSteerHook(fn: (sessionId: string, queuedMessageId: string) => void): void {
+    this.queuedSteerHook = fn;
   }
 
   /** The checks loop (§9 Project checks): Stop and new messages end a check run. */
@@ -360,12 +365,33 @@ export class SessionService {
     this.launchInBackground(session.id, input, pending.workspace);
   }
 
+  async sendRoleInput(
+    id: string,
+    req: SendMessageRequest,
+    from: QueueSender = "user",
+  ): Promise<SendMessageResponse & { queuedMessageId?: string }> {
+    return this.dispatchSend(id, req, from);
+  }
+
+  async steerRoleInput(id: string, raw: UserInput): Promise<void> {
+    return this.steer(id, raw);
+  }
+
   /** Send now, steer or queue (`whenBusy`); `from` labels the message if it is queued. */
   async send(
     id: string,
     req: SendMessageRequest,
     from: QueueSender = "user",
   ): Promise<SendMessageResponse> {
+    const res = await this.dispatchSend(id, req, from);
+    return { status: res.status };
+  }
+
+  private async dispatchSend(
+    id: string,
+    req: SendMessageRequest,
+    from: QueueSender = "user",
+  ): Promise<SendMessageResponse & { queuedMessageId?: string }> {
     const session = this.deps.repo.get(id);
     this.deps.legacyGuard?.assertAfSessionLive(session, "messages");
     assertProjectActive(this.deps.projects, session);
@@ -412,7 +438,11 @@ export class SessionService {
     return { status: "sent" };
   }
 
-  async steer(id: string, raw: UserInput, options?: { queued: boolean }): Promise<void> {
+  async steer(
+    id: string,
+    raw: UserInput,
+    options?: { queued?: boolean; queuedMessageId?: string },
+  ): Promise<void> {
     const session = this.deps.repo.get(id);
     this.deps.legacyGuard?.assertAfSessionLive(session, "steer");
     assertProjectActive(this.deps.projects, session);
@@ -433,6 +463,9 @@ export class SessionService {
       .catch((e) => {
         throw toServiceError(e);
       });
+    if (options?.queuedMessageId) {
+      this.queuedSteerHook?.(id, options.queuedMessageId);
+    }
   }
 
   async interrupt(id: string): Promise<void> {
@@ -598,7 +631,7 @@ export class SessionService {
     }
     this.deps.outbox.remove(next, "sent");
     try {
-      await this.sendNow(session, next.input, next.from, !afSession);
+      await this.sendNow(session, next.input, next.from, !afSession, next.id);
     } catch (error) {
       if (isTurnRunningError(error)) {
         this.deps.outbox.restore(next);
@@ -674,13 +707,16 @@ export class SessionService {
     raw: UserInput,
     from: QueueSender,
     allowResume = true,
+    queuedMessageId?: string,
   ): Promise<void> {
     this.delivering.add(session.id);
     try {
       // A new message takes over from a check run; the loop's own message comes after its run.
       await this.checkRuns?.cancel(session.id, "superseded");
       this.countChecksRound(session.id, raw, from);
-      const decorated = this.inputDecorator?.(session, raw, from) ?? { input: raw };
+      const decorated = this.inputDecorator?.(session, raw, from, queuedMessageId) ?? {
+        input: raw,
+      };
       try {
         await this.deliver(session, this.forRunner(session, decorated.input), allowResume);
       } catch (error) {
@@ -769,10 +805,10 @@ export class SessionService {
     input: UserInput,
     from: QueueSender,
     at?: string,
-  ): SendMessageResponse {
+  ): SendMessageResponse & { queuedMessageId?: string } {
     const session = this.deps.repo.get(id);
-    this.deps.outbox.push(id, this.externalize(session, input), from, at);
-    return { status: "queued" };
+    const queued = this.deps.outbox.push(id, this.externalize(session, input), from, at);
+    return { status: "queued", queuedMessageId: queued.id };
   }
 
   /** Pasted images and files saved as artifacts: the form CodeDen stores (queued messages). */

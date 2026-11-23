@@ -1,5 +1,6 @@
 import type { Project, Session, WorkSummary } from "@codeden/contracts";
 import { and, eq, like } from "drizzle-orm";
+import { formatWorkerReport } from "../../../af/wake";
 import { sessions } from "../../../db/schema";
 import type { AppServices } from "../../../services/container";
 import { ToolError } from "../../define";
@@ -73,6 +74,17 @@ function byPrefix(services: AppServices, prefix: string, projectId: string): str
 
 /** A session as tools report it: enough to identify and judge the work. */
 export function compactSession(s: Session) {
+  const isAfWorker = Boolean(s.af_run || s.afScope);
+  const progress =
+    s.progress && isAfWorker
+      ? { ...s.progress, text: formatWorkerReport(s.progress.text) }
+      : s.progress;
+  const result = s.result
+    ? {
+        outcome: s.result.outcome,
+        summary: isAfWorker ? formatWorkerReport(s.result.summary) : s.result.summary,
+      }
+    : null;
   return {
     id: s.id,
     title: s.title,
@@ -80,14 +92,14 @@ export function compactSession(s: Session) {
     workKey: s.workKey,
     scope: { paths: s.scope.paths, area: s.scope.area },
     status: s.status,
-    progress: s.progress,
+    progress,
     startedBy: s.startedBy,
     provider: s.provider,
     model: s.model,
     branch: s.branch,
     issue: s.issue?.number ?? null,
     pr: s.pr ? { number: s.pr.number, state: s.pr.state, url: s.pr.url } : null,
-    result: s.result ? { outcome: s.result.outcome, summary: s.result.summary } : null,
+    result,
     createdAt: s.createdAt,
     updatedAt: s.updatedAt,
   };

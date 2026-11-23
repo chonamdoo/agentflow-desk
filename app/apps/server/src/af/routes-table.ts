@@ -17,6 +17,8 @@ import {
   type HoldMode,
   HoldSchema,
   MergeSchema,
+  type PmStartInput,
+  PmStartSchema,
   ProjectAddSchema,
   ProjectRemoveSchema,
   ProjectScopedSchema,
@@ -139,7 +141,7 @@ const HOLD_MODE_FLAGS: Readonly<Record<HoldMode, string>> = Object.freeze({
   clear: "--clear",
 });
 
-function buildStartS2Args(input: StartInput): string[] {
+function buildStartS2Args(input: StartInput | PmStartInput): string[] {
   const args: string[] = [];
   if (input.composition !== undefined) args.push("--composition", input.composition);
   if (input.route !== undefined) args.push("--route", input.route);
@@ -307,41 +309,48 @@ function cardScopedRoute(buildArgv: (card: string) => string[]): AfRouteEntry {
   });
 }
 
+async function buildStartCall(
+  input: StartInput | PmStartInput,
+  ctx: AfBuildContext,
+  human?: boolean,
+): Promise<AfCall> {
+  const resolved = resolveStartProvider(input.provider, ctx.homeDir);
+  const { requestId, origin } = ctx.resolveStartTarget(input.request_id, input.card);
+  const hostId = await ctx.getHostId();
+  if (!hostId || hostId.startsWith("-") || /[\s\0\p{Cc}]/u.test(hostId)) {
+    throw new ServiceError(500, "missing_host_id", "Host ID is unavailable");
+  }
+  const execArgFlags = resolved.execArgs.flatMap((arg) => ["--exec-arg", arg]);
+  return {
+    argv: [
+      "start",
+      "--request-id",
+      requestId,
+      "--origin",
+      origin,
+      "--host",
+      hostId,
+      "--title",
+      input.title,
+      "--provider",
+      resolved.provider,
+      ...execArgFlags,
+      ...buildStartS2Args(input),
+      input.task,
+    ],
+    cwd: ctx.cwd,
+    kind: "write",
+    timeoutMs: AF_START_TIMEOUT_MS,
+    ...(human !== undefined ? { human } : {}),
+  };
+}
+
 const ROUTE_DEFINITIONS = {
   start: defineRoute({
     schema: StartSchema,
     cwdScope: "project",
     responseMode: "on_requested_line",
-    buildCall: async (input, ctx) => {
-      const resolved = resolveStartProvider(input.provider, ctx.homeDir);
-      const { requestId, origin } = ctx.resolveStartTarget(input.request_id, input.card);
-      const hostId = await ctx.getHostId();
-      if (!hostId || hostId.startsWith("-") || /[\s\0\p{Cc}]/u.test(hostId)) {
-        throw new ServiceError(500, "missing_host_id", "Host ID is unavailable");
-      }
-      const execArgFlags = resolved.execArgs.flatMap((arg) => ["--exec-arg", arg]);
-      return {
-        argv: [
-          "start",
-          "--request-id",
-          requestId,
-          "--origin",
-          origin,
-          "--host",
-          hostId,
-          "--title",
-          input.title,
-          "--provider",
-          resolved.provider,
-          ...execArgFlags,
-          ...buildStartS2Args(input),
-          input.task,
-        ],
-        cwd: ctx.cwd,
-        kind: "write",
-        timeoutMs: AF_START_TIMEOUT_MS,
-      };
-    },
+    buildCall: (input, ctx) => buildStartCall(input, ctx),
   }),
   abort: defineRoute({
     schema: CardScopedSchema.or(ProjectScopedSchema.extend({ request_id: UuidSchema })),
@@ -459,3 +468,23 @@ const ROUTE_DEFINITIONS = {
 
 export type AfOp = keyof typeof ROUTE_DEFINITIONS;
 export const AF_ROUTES: Readonly<Record<AfOp, AfRouteEntry>> = Object.freeze(ROUTE_DEFINITIONS);
+
+export const AF_PM_ROUTES = Object.freeze({
+  start: defineRoute({
+    schema: PmStartSchema,
+    cwdScope: "project",
+    responseMode: "on_requested_line",
+    buildCall: (input, ctx) => buildStartCall(input, ctx, false),
+  }),
+  status: defineRoute({
+    schema: ProjectScopedSchema,
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: (_input, ctx) => ({
+      argv: ["status", "--board"],
+      cwd: ctx.cwd,
+      kind: "read",
+      human: false,
+    }),
+  }),
+});
