@@ -162,7 +162,7 @@ def _drive_work_and_handoff(
 
     ws = Path(run.ws_path)
     (ws / "flag.txt").write_text("ok\n", encoding="utf-8")
-    assert harness.run_git(ws, "add", "-f", "--", "flag.txt").returncode == 0
+    assert harness.run_git(ws, "add", "-f", "--", "flag.txt", ".agent-flow/spec.md").returncode == 0
     cm = harness.run_git(
         ws,
         "-c",

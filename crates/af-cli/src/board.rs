@@ -1059,6 +1059,13 @@ pub(crate) fn build_board_for_repo(
     common: &Path,
     select: &crate::lifecycle::Select,
 ) -> Result<Value, (String, u8)> {
+    if let (Ok(sr), Ok(pid)) = (
+        crate::capacity::resolve_effective_state_root(common),
+        crate::capacity::project_id_for_common(common),
+    ) {
+        crate::capacity::read_project_max_live_runs(&sr, &pid)
+            .map_err(|e| (format!("status --board: {e}"), 1))?;
+    }
     let selected_run = if let Some(ref wt) = select.worktree {
         let views = runsel::all_quiet(leader, common);
         let view = runsel::by_worktree(&views, wt, select.run.as_deref())
@@ -1759,7 +1766,7 @@ pub(crate) fn count_capacity_runs(
     ctl_state: &control::ControlState,
     exclude_run: Option<&str>,
 ) -> u64 {
-    let all_run_ids = collect_all_run_ids(common);
+    let all_run_ids = collect_all_run_ids(common).unwrap_or_default();
     let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
         .into_iter()
         .filter_map(|v| Some((v.run, v.records?)))

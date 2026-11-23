@@ -736,16 +736,35 @@ pub fn controller_step_argv(
     fallback_provider: Option<&str>,
 ) -> Option<Vec<String>> {
     match decision {
-        Decision::Verify { .. }
-        | Decision::Review
-        | Decision::Probe
-        | Decision::Merge
-        | Decision::Render
-        | Decision::Advance { .. } => Some(vec![
+        Decision::Verify { .. } | Decision::Review | Decision::Merge => Some(vec![
             "continue".to_owned(),
             "--run".to_owned(),
             run_id.to_owned(),
         ]),
+        Decision::Advance { node, .. }
+            if state
+                .graph()
+                .and_then(|g| g.node(node).map(|n| n.kind))
+                .is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        af_core::graph::Kind::Verify
+                            | af_core::graph::Kind::Review
+                            | af_core::graph::Kind::SpecCheck
+                            | af_core::graph::Kind::Integrate
+                            | af_core::graph::Kind::TestFirst
+                            | af_core::graph::Kind::Contract
+                            | af_core::graph::Kind::Findings
+                            | af_core::graph::Kind::FanOut
+                    )
+                }) =>
+        {
+            Some(vec![
+                "continue".to_owned(),
+                "--run".to_owned(),
+                run_id.to_owned(),
+            ])
+        }
         Decision::Wait {
             on: af_core::WaitOn::NoHandler,
         } if state.test_first_job().is_some()
@@ -1280,5 +1299,43 @@ mod closed_tests {
         assert_eq!(ci_wait.kind, "ci");
         assert_eq!(ci_wait.since, super::parse_ts_secs("2026-11-24T00:05:00Z"));
         assert!(!counts_against_capacity(ci_wait.kind));
+
+        let ci_state = af_core::next::fold(&ci_recs);
+        assert_eq!(
+            super::controller_step_argv(run, &ci_recs, &ci_state, &af_core::Decision::Render, None),
+            None
+        );
+        assert_eq!(
+            super::controller_step_argv(
+                run,
+                &ci_recs,
+                &ci_state,
+                &af_core::Decision::Advance {
+                    node: "spec".to_owned(),
+                    key: "baselined".to_owned(),
+                    to: "plan".to_owned(),
+                },
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            super::controller_step_argv(run, &ci_recs, &ci_state, &af_core::Decision::Review, None),
+            Some(vec![
+                "continue".to_owned(),
+                "--run".to_owned(),
+                run.to_owned(),
+            ])
+        );
+        assert_eq!(
+            super::controller_step_argv(run, &ci_recs, &ci_state, &af_core::Decision::Spawn, None),
+            Some(vec![
+                "run-tasks".to_owned(),
+                "--run".to_owned(),
+                run.to_owned(),
+                "--provider".to_owned(),
+                "codex".to_owned(),
+            ])
+        );
     }
 }
