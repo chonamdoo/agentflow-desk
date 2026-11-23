@@ -179,9 +179,13 @@ def test_unconfirmed_survivor_preserves_pid_receipts_for_supported_recovery(af_b
         assert receipts
         original = [(p, p.read_bytes()) for p in receipts]
         out = sh.af(rp, exit_command, "--run", body["run"], extra_env={"AF_TEST_BUDGET_STOP_FAIL": "1"})
-        assert out.returncode == 2 and "PID receipts preserved" in out.stderr
         if exit_command == "abort":
-            assert "abort" in out.stderr and "continue" not in out.stderr
+            assert out.returncode == 4, (out.stdout, out.stderr)
+            abort_body = json.loads(out.stdout.splitlines()[0])
+            assert abort_body["accepted"] is True and abort_body["run"] == body["run"], abort_body
+            assert abort_body["pending"], abort_body
+        else:
+            assert out.returncode == 2 and "PID receipts preserved" in out.stderr
         assert alive(survivor)
         assert all(p.read_bytes() == b for p, b in original)
         assert len(reviewer_costs(rp, body)) == 2
