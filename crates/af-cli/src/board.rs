@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use af_core::decision::{Decision, WaitOn};
@@ -262,6 +262,8 @@ fn inspect_run_scope_ro(
     run_dir: &Path,
     run_id: &str,
     inspection: ScopeInspection,
+    worktree: Option<&Path>,
+    deadline: Instant,
 ) -> RunScopeView {
     #[cfg(not(target_os = "macos"))]
     let _ = inspection;
@@ -278,14 +280,50 @@ fn inspect_run_scope_ro(
         is_grade_d: false,
     };
     let mut no_scope_json = false;
-    match af_sandbox::cgroup::read_scope_json(run_dir) {
+    match scope::read_run_scope_json(common, run_id) {
         Ok(Some(sj)) => {
             view.is_grade_d = cfg!(target_os = "macos") && sj.grade == af_sandbox::cgroup::GRADE_D;
-            view.grade = Some(sj.grade);
+            view.grade = Some(sj.grade.clone());
             if let Some(sr) = sj.state_root
                 && !sr.as_os_str().is_empty()
             {
                 view.state_root = Some(sr);
+            }
+            if sj.grade == af_sandbox::cgroup::GRADE_C {
+                view.scope_exists = false;
+                let Ok(receipts) = scope::list_grade_c_receipts_until(common, run_id, deadline)
+                else {
+                    view.scope_error = true;
+                    return view;
+                };
+                let mut any_members = false;
+                for (lname, receipt) in receipts {
+                    let supervisor_alive = scope::receipt_supervisor_alive(&receipt);
+                    let Ok(members) = scope::count_grade_c_leaf_members(
+                        common, run_id, &receipt, worktree, deadline,
+                    ) else {
+                        view.scope_error = true;
+                        break;
+                    };
+                    let populated = members > 0;
+                    if populated {
+                        any_members = true;
+                    }
+                    view.leaves.push(LeafInfo {
+                        name: lname,
+                        members,
+                        populated,
+                        membership_complete: true,
+                        supervisor_alive,
+                        owner_alive: supervisor_alive,
+                    });
+                }
+                view.has_members = any_members;
+                view.frozen = matches!(
+                    scope::grade_c_group_state(common, run_id, None, deadline),
+                    Ok((true, true))
+                );
+                return view;
             }
         }
         Ok(None) => {
@@ -413,8 +451,9 @@ fn inspect_run_scope_ro(
     view
 }
 
-fn run_verify_dir_or_cache_exists(common: &Path, run_id: &str, state_root: Option<&Path>) -> bool {
-    scope::has_residual_verify_or_cache(common, run_id, state_root)
+fn run_verify_dir_or_cache_exists(common: &Path, run_id: &str, view: &RunScopeView) -> bool {
+    (view.unscoped || view.state_root.is_some())
+        && scope::has_residual_verify_or_cache(common, run_id, view.state_root.as_deref())
 }
 
 fn run_orphaned_dead_receipts_exist(
@@ -774,7 +813,7 @@ fn run_cleanup_ro(
             if !matches!(crate::journal::exists_checked(common, run_id), Ok(false)) {
                 pending.push("start_journal".to_owned());
             }
-            if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref()) {
+            if run_verify_dir_or_cache_exists(common, run_id, scope_view) {
                 pending.push("verify_dir".to_owned());
             }
             if run_receipts_exist(common, run_id) {
@@ -807,8 +846,7 @@ fn run_cleanup_ro(
                 {
                     pending.push("rmdir".to_owned());
                 }
-                if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref())
-                {
+                if run_verify_dir_or_cache_exists(common, run_id, scope_view) {
                     pending.push("verify_dir".to_owned());
                 }
                 if run_receipts_exist(common, run_id) {
@@ -864,7 +902,7 @@ fn run_cleanup_ro(
                 pending.push("receipt".to_owned());
             }
             if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok()
-                || run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref())
+                || run_verify_dir_or_cache_exists(common, run_id, scope_view)
             {
                 pending.push("verify_dir".to_owned());
             }
@@ -916,18 +954,20 @@ fn template_scope_ro() -> Value {
     let Ok(state) = af_install::state_root::state_root(&env) else {
         return Value::Null;
     };
-    let Ok(Some(root)) = Root::from_template(&state) else {
+    let Ok(Some(sj)) = af_sandbox::cgroup::read_scope_json(&state) else {
         return Value::Null;
     };
-    let grade = root.grade();
-    let mut obj = json!({
-        "grade": grade,
-        "root": root.path().to_string_lossy(),
-    });
-    if grade == af_sandbox::cgroup::GRADE_D || grade == "C" {
-        obj["guarantee"] = json!("best_effort");
+    if sj.grade == af_sandbox::cgroup::GRADE_A {
+        let Ok(Some(root)) = Root::open_existing_path(&sj.root) else {
+            return Value::Null;
+        };
+        return json!({"grade": root.grade(), "root": root.path().to_string_lossy()});
     }
-    obj
+    json!({
+        "grade": sj.grade,
+        "root": sj.root.to_string_lossy(),
+        "guarantee": "best_effort",
+    })
 }
 
 /// Read-only list of per-run pending cleanups for `af doctor` §3.10 and `af reconcile`.
@@ -996,7 +1036,18 @@ pub(crate) fn pending_run_cleanup_row<R: AsRef<[Record]>>(
         .flatten();
     let recs = records.as_ref().map(AsRef::as_ref);
     let analysis = analyze_run_records(&run_dir, probe != GenesisProbe::Absent, recs, None, None);
-    let scope_view = inspect_run_scope_ro(common, &run_dir, run_id, ScopeInspection::Cleanup);
+    let deadline = Instant::now() + timer_cap;
+    let worktree = recs
+        .and_then(runsel::integration_ws)
+        .map(|(_, path, _, _)| path);
+    let scope_view = inspect_run_scope_ro(
+        common,
+        &run_dir,
+        run_id,
+        ScopeInspection::Cleanup,
+        worktree.as_deref(),
+        deadline,
+    );
     let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
     let (pending, recovery) = run_cleanup_ro(
         leader,
@@ -1006,7 +1057,11 @@ pub(crate) fn pending_run_cleanup_row<R: AsRef<[Record]>>(
         &scope_view,
         recs,
         &lock,
-        timer_cap,
+        if scope_view.grade.as_deref() == Some(af_sandbox::cgroup::GRADE_C) {
+            deadline.saturating_duration_since(Instant::now())
+        } else {
+            timer_cap
+        },
     );
     (!pending.is_empty()).then(|| {
         json!({
@@ -1260,7 +1315,17 @@ fn project_board_with_self<'a>(
         if analysis.has_genesis && analysis.desired == "live" && ctl_state.hold.is_some() {
             analysis.desired = "held";
         }
-        let scope_view = inspect_run_scope_ro(common, &run_dir, run_id, ScopeInspection::Board);
+        let worktree = recs
+            .and_then(runsel::integration_ws)
+            .map(|(_, path, _, _)| path);
+        let scope_view = inspect_run_scope_ro(
+            common,
+            &run_dir,
+            run_id,
+            ScopeInspection::Board,
+            worktree.as_deref(),
+            Instant::now() + Duration::from_secs(5),
+        );
         // Canonical run lock is `ledger.lock` (`store::LOCK_NAME`, CONTRACTS.md §1, §3.7, §6.5).
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
         let (pending, recovery) = run_cleanup_ro(
@@ -1316,19 +1381,30 @@ fn project_board_with_self<'a>(
                     leaf
                 })
                 .collect();
-            let mut run_scope_obj = json!({
+            let mut run_scope = json!({
                 "frozen": scope_view.frozen,
                 "leaves": leaves_json,
             });
             if scope_view.is_grade_d {
-                run_scope_obj["membership_complete"] =
+                run_scope["membership_complete"] =
                     json!(scope_view.membership_complete && !scope_view.scope_error);
             }
             if let Some(ref g) = scope_view.grade {
-                run_scope_obj["grade"] = json!(g);
-                if g == af_sandbox::cgroup::GRADE_D || g == "C" {
-                    run_scope_obj["guarantee"] = json!("best_effort");
-                }
+                run_scope["grade"] = json!(g);
+            }
+            let is_best_effort = scope_view
+                .grade
+                .as_deref()
+                .map(|g| g != af_sandbox::cgroup::GRADE_A)
+                .unwrap_or_else(|| {
+                    template_scope_ro()
+                        .get("grade")
+                        .and_then(Value::as_str)
+                        .map(|g| g != af_sandbox::cgroup::GRADE_A)
+                        .unwrap_or(false)
+                });
+            if is_best_effort {
+                run_scope["guarantee"] = json!("best_effort");
             }
 
             let ws_info = recs.and_then(runsel::integration_ws);
@@ -1531,7 +1607,7 @@ fn project_board_with_self<'a>(
                 "actions": actions,
                 "next_command": next_cmd_val,
                 "host": run_host,
-                "scope": run_scope_obj,
+                "scope": run_scope,
                 "cleanup": {
                     "pending": pending,
                     "recovery": recovery,
@@ -1823,7 +1899,14 @@ mod tests {
         fs::write(dir.join("verify.cleanup.pending"), []).unwrap();
         let mut analysis = analyze_run_records(&dir, true, Some(&[]), None, None);
         analysis.desired = "held";
-        let scope = inspect_run_scope_ro(&common, &dir, run, ScopeInspection::Cleanup);
+        let scope = inspect_run_scope_ro(
+            &common,
+            &dir,
+            run,
+            ScopeInspection::Cleanup,
+            None,
+            Instant::now() + Duration::from_secs(1),
+        );
         let (pending, _) = run_cleanup_ro(
             &leader,
             &common,

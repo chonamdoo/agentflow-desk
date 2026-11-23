@@ -92,21 +92,10 @@ pub fn parse_ppid(stat: &str) -> Option<u32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Parse the process group id (field 5) out of a `/proc/<pid>/stat` line.
-#[cfg(target_os = "linux")]
-fn parse_pgrp(stat: &str) -> Option<u32> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(2)?.parse().ok()
-}
-
 #[cfg(target_os = "linux")]
 fn ppid_and_pgrp_of(pid: u32) -> Option<(u32, u32, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    Some((
-        parse_ppid(&stat)?,
-        parse_pgrp(&stat)?,
-        parse_start_time(&stat)?,
-    ))
+    let stat = proc_stat_of(pid)?;
+    Some((stat.ppid, stat.pgrp, stat.start_time))
 }
 
 /// Pids whose parent is this process (including unreaped zombies).
@@ -119,12 +108,7 @@ fn own_children() -> Vec<libc::pid_t> {
     entries
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| parse_ppid(&stat))
-                == Some(me)
-        })
+        .filter(|pid| proc_stat_of(*pid).is_some_and(|stat| stat.ppid == me))
         .filter_map(|pid| libc::pid_t::try_from(pid).ok())
         .collect()
 }
@@ -182,8 +166,7 @@ fn no_children() -> bool {
 /// The start time of a live (or not yet reaped) process.
 #[cfg(target_os = "linux")]
 pub fn start_time_of(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_start_time(&stat)
+    Some(proc_stat_of(pid)?.start_time)
 }
 
 /// Whether `(pid, start_time)` still names a running process (§6: liveness
@@ -193,18 +176,120 @@ pub fn start_time_of(pid: u32) -> Option<u64> {
 /// killed supervisor), and its pid is not reused before that.
 #[cfg(target_os = "linux")]
 pub fn still_running(pid: u32, start_time: u64) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|stat| stat_is_running(&stat, start_time))
+    proc_stat_of(pid).is_some_and(|stat| stat.start_time == start_time && stat.live())
 }
 
-/// [`still_running`] on a `/proc/<pid>/stat` line.
 #[cfg(target_os = "linux")]
-fn stat_is_running(stat: &str, start_time: u64) -> bool {
-    let ended = stat
-        .rfind(')')
-        .and_then(|at| stat[at + 1..].split_whitespace().next())
-        .is_none_or(|state| matches!(state, "Z" | "X" | "x"));
-    !ended && parse_start_time(stat) == Some(start_time)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcStat {
+    pub pid: u32,
+    pub state: char,
+    pub ppid: u32,
+    pub pgrp: u32,
+    pub sid: u32,
+    pub start_time: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcStat {
+    pub fn live(&self) -> bool {
+        !matches!(self.state, 'Z' | 'X' | 'x')
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(pid: u32, stat: &[u8]) -> Option<ProcStat> {
+    let prefix_end = stat.iter().position(|&byte| byte == b' ')?;
+    if std::str::from_utf8(&stat[..prefix_end])
+        .ok()?
+        .parse::<u32>()
+        .ok()?
+        != pid
+    {
+        return None;
+    }
+    let comm_and_tail = stat[prefix_end..].strip_prefix(b" (")?;
+    let comm_end = comm_and_tail.iter().rposition(|&byte| byte == b')')?;
+    let rest = std::str::from_utf8(comm_and_tail[comm_end + 1..].strip_prefix(b" ")?).ok()?;
+    let mut fields = rest.split_ascii_whitespace();
+    let [state] = *fields.next()?.as_bytes() else {
+        return None;
+    };
+    if !state.is_ascii_alphabetic() {
+        return None;
+    }
+    let ppid = fields.next()?.parse().ok()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    let sid = fields.next()?.parse().ok()?;
+    for _ in 0..15 {
+        let field = fields.next()?;
+        let digits = field.strip_prefix('-').unwrap_or(field);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let start_time = fields.next()?.parse().ok()?;
+    Some(ProcStat {
+        pid,
+        state: char::from(state),
+        ppid,
+        pgrp,
+        sid,
+        start_time,
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn proc_stat_of(pid: u32) -> Option<ProcStat> {
+    read_proc_stat(pid).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat(pid: u32) -> io::Result<ProcStat> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    parse_proc_stat(pid, &stat)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid proc stat"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn proc_stat_checked(pid: u32) -> io::Result<Option<ProcStat>> {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+    match read_proc_stat(pid) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(error)
+            if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
+                && i32::try_from(pid)
+                    .ok()
+                    .and_then(Pid::from_raw)
+                    .is_some_and(|pid| {
+                        matches!(pidfd_open(pid, PidfdFlags::empty()), Err(Errno::SRCH))
+                    }) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn list_proc_stats(deadline: std::time::Instant) -> io::Result<Vec<ProcStat>> {
+    crate::groups::check_deadline(deadline)?;
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        crate::groups::check_deadline(deadline)?;
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if let Some(st) = proc_stat_of(pid) {
+            out.push(st);
+        }
+    }
+    Ok(out)
 }
 
 // --- macOS (§32.x feat/1b-darwin-port): libproc instead of /proc -----------------------
@@ -809,18 +894,26 @@ struct SigMaskGuard {
 
 #[cfg(target_os = "linux")]
 impl SigMaskGuard {
-    fn unblock(sig: libc::c_int) -> Option<Self> {
+    fn change(how: libc::c_int, sig: libc::c_int) -> Option<Self> {
         // SAFETY: Stack-allocated `sigset_t`; restores `prev` in `Drop` when unblock succeeds.
         unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
             let mut prev: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut set);
             libc::sigaddset(&mut set, sig);
-            if libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, &mut prev) != 0 {
+            if libc::pthread_sigmask(how, &set, &mut prev) != 0 {
                 return None;
             }
             Some(Self { prev })
         }
+    }
+
+    fn unblock(sig: libc::c_int) -> Option<Self> {
+        Self::change(libc::SIG_UNBLOCK, sig)
+    }
+
+    fn block(sig: libc::c_int) -> Option<Self> {
+        Self::change(libc::SIG_BLOCK, sig)
     }
 }
 
@@ -830,6 +923,49 @@ impl Drop for SigMaskGuard {
         // SAFETY: Restores original signal mask captured on this thread.
         unsafe {
             libc::pthread_sigmask(libc::SIG_SETMASK, &self.prev, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct TtyForegroundGuard {
+    prev_pgrp: rustix::process::Pid,
+    worker_pgrp: rustix::process::Pid,
+}
+
+#[cfg(target_os = "linux")]
+impl TtyForegroundGuard {
+    fn take(worker_pgid: u32) -> Option<Self> {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            return None;
+        }
+        let target = i32::try_from(worker_pgid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)?;
+        let _mask = SigMaskGuard::block(libc::SIGTTOU)?;
+        let stdin_fd = rustix::stdio::stdin();
+        let prev_pgrp = rustix::termios::tcgetpgrp(stdin_fd).ok()?;
+        if prev_pgrp != rustix::process::getpgrp() {
+            return None;
+        }
+        rustix::termios::tcsetpgrp(stdin_fd, target).ok()?;
+        Some(Self {
+            prev_pgrp,
+            worker_pgrp: target,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TtyForegroundGuard {
+    fn drop(&mut self) {
+        let Some(_mask) = SigMaskGuard::block(libc::SIGTTOU) else {
+            return;
+        };
+        let stdin_fd = rustix::stdio::stdin();
+        if rustix::termios::tcgetpgrp(stdin_fd) == Ok(self.worker_pgrp) {
+            let _ = rustix::termios::tcsetpgrp(stdin_fd, self.prev_pgrp);
         }
     }
 }
@@ -1193,6 +1329,7 @@ pub struct ProcessIdentity {
     pub pid: u32,
     pub start_time: u64,
     pub pgid: u32,
+    pub group_keeper: Option<crate::groups::GroupKeeperIdentity>,
 }
 
 impl ProcessIdentity {
@@ -1358,6 +1495,109 @@ impl<'a> LeafAdmission<'a> {
     }
 }
 
+pub type GroupPostCleanupHook<'a> =
+    &'a mut (dyn FnMut(PostCleanupReason) -> io::Result<LeafCleanupStatus> + Send);
+
+pub struct GroupAdmission<'a> {
+    pub stdio: StdioMode,
+    pub join_timeout: Duration,
+    pub expected_ppid: Option<u32>,
+    pub after_admit_byte: Option<&'a mut (dyn FnMut() + Send)>,
+    pub post_cleanup: Option<GroupPostCleanupHook<'a>>,
+    pub before_reap: Option<&'a mut (dyn FnMut(ProcessIdentity) + Send)>,
+    pub verified_exec_fd: Option<i32>,
+}
+
+impl<'a> GroupAdmission<'a> {
+    pub fn new(stdio: StdioMode) -> Self {
+        Self {
+            stdio,
+            join_timeout: Duration::from_secs(5),
+            expected_ppid: None,
+            after_admit_byte: None,
+            post_cleanup: None,
+            before_reap: None,
+            verified_exec_fd: None,
+        }
+    }
+
+    pub fn with_join_timeout(mut self, timeout: Duration) -> Self {
+        self.join_timeout = timeout;
+        self
+    }
+
+    pub fn with_expected_ppid(mut self, ppid: u32) -> Self {
+        self.expected_ppid = Some(ppid);
+        self
+    }
+
+    pub fn with_verified_exec_fd(mut self, fd: Option<i32>) -> Self {
+        self.verified_exec_fd = fd;
+        self
+    }
+
+    pub fn with_after_admit_byte(mut self, cb: &'a mut (dyn FnMut() + Send)) -> Self {
+        self.after_admit_byte = Some(cb);
+        self
+    }
+
+    pub fn with_post_cleanup(mut self, hook: GroupPostCleanupHook<'a>) -> Self {
+        self.post_cleanup = Some(hook);
+        self
+    }
+
+    pub fn with_before_reap(mut self, hook: &'a mut (dyn FnMut(ProcessIdentity) + Send)) -> Self {
+        self.before_reap = Some(hook);
+        self
+    }
+}
+
+pub fn run_admitted_in_group(
+    command: Command,
+    limits: Limits,
+    opts: GroupAdmission<'_>,
+    admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
+) -> io::Result<Outcome> {
+    run_admitted_in_group_confined(command, limits, opts, || Ok(()), admit)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_admitted_in_group_confined<F>(
+    command: Command,
+    limits: Limits,
+    opts: GroupAdmission<'_>,
+    confine_extra: F,
+    admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_target_inner(
+        command,
+        limits,
+        TargetAdmission::Group(opts),
+        confine_extra,
+        admit,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn run_admitted_in_group_confined<F>(
+    _command: Command,
+    _limits: Limits,
+    _opts: GroupAdmission<'_>,
+    _confine_extra: F,
+    _admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Grade C group admission is only supported on Linux",
+    ))
+}
+
 /// Run `command` admitted inside a Grade A cgroup v2 leaf (CONTRACTS.md §4.5,
 /// §5.1 steps 5–7, §5.4).
 ///
@@ -1407,7 +1647,13 @@ pub unsafe fn run_admitted_in_leaf_confined<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_leaf_inner(command, limits, opts, confine_extra, admit)
+    run_target_inner(
+        command,
+        limits,
+        TargetAdmission::Leaf(opts),
+        confine_extra,
+        admit,
+    )
 }
 
 /// # Safety
@@ -1530,7 +1776,7 @@ impl FdSweep {
             if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
                 return Err(error);
             }
-            sweep_proc_self_fd()
+            sweep_proc_self_fd(mark_cloexec)
         }
         #[cfg(target_os = "macos")]
         {
@@ -1583,11 +1829,8 @@ fn mark_cloexec(fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// Linux without close_range: enumerate `/proc/self/fd` with getdents64 into
-/// a stack buffer. Every listed descriptor (including the directory's own,
-/// closed right after) is marked.
 #[cfg(target_os = "linux")]
-fn sweep_proc_self_fd() -> io::Result<()> {
+fn sweep_proc_self_fd(mut visit: impl FnMut(RawFd) -> io::Result<()>) -> io::Result<()> {
     // SAFETY: open with a NUL-terminated path and constant flags.
     let dir = unsafe {
         libc::open(
@@ -1613,7 +1856,7 @@ fn sweep_proc_self_fd() -> io::Result<()> {
         while at + 19 <= n as usize {
             // struct linux_dirent64: d_ino u64, d_off i64, d_reclen u16, d_type u8, d_name.
             let reclen = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
-            if reclen == 0 || at + reclen > n as usize {
+            if reclen <= 19 || at + reclen > n as usize {
                 failed = Some(io::Error::from_raw_os_error(libc::EIO));
                 break;
             }
@@ -1633,7 +1876,8 @@ fn sweep_proc_self_fd() -> io::Result<()> {
                 digits += 1;
             }
             if digits > 0
-                && let Err(error) = mark_cloexec(fd)
+                && fd != dir
+                && let Err(error) = visit(fd)
             {
                 failed = Some(error);
                 break;
@@ -1645,8 +1889,35 @@ fn sweep_proc_self_fd() -> io::Result<()> {
         }
     };
     // SAFETY: `dir` was opened above and is closed exactly once.
-    unsafe { libc::close(dir) };
+    if unsafe { libc::close(dir) } != 0 && result.is_ok() {
+        return Err(io::Error::last_os_error());
+    }
     result
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn close_inherited_fds_except_lease() -> io::Result<()> {
+    for (first, last) in [(0_u32, 2_u32), (4_u32, u32::MAX)] {
+        // SAFETY: Valid unsigned descriptor ranges exclude the lease descriptor.
+        let rc = unsafe { libc::syscall(libc::SYS_close_range, first, last, 0_u32) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOSYS) {
+                return Err(error);
+            }
+            return sweep_proc_self_fd(|fd| {
+                if fd == 3 {
+                    return Ok(());
+                }
+                // SAFETY: The child owns this inherited descriptor from its own FD table.
+                if unsafe { libc::close(fd) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(())
 }
 
 // Only async-signal-safe syscalls run on the child side of this handshake.
@@ -1758,6 +2029,7 @@ fn spawn_admitted(
                     pid,
                     start_time,
                     pgid: pid,
+                    group_keeper: None,
                 })?;
                 if interrupted() {
                     return Err(io::Error::from_raw_os_error(libc::EINTR));
@@ -2131,6 +2403,7 @@ fn read_exact_child_pid(
 /// kernel rather than any post-join child notification).
 #[cfg(target_os = "linux")]
 fn wait_exact_pid_in_leaf(
+    leaf: &crate::cgroup::Leaf,
     params: &LeafSpawnParams<'_>,
     exact_pid: u32,
     my_pid: u32,
@@ -2141,7 +2414,7 @@ fn wait_exact_pid_in_leaf(
     let mut poll_step = Duration::from_micros(100);
     let max_step = Duration::from_millis(5);
     loop {
-        let members = params.leaf.members()?;
+        let members = leaf.members()?;
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -2157,6 +2430,7 @@ fn wait_exact_pid_in_leaf(
                 pid: exact_pid,
                 start_time,
                 pgid: if params.inherit_stdio { 0 } else { pgid },
+                group_keeper: None,
             });
         }
         if interrupted() || current_ppid() != params.initial_ppid {
@@ -2268,29 +2542,252 @@ impl Drop for SpawnDoneGuard<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
+enum TargetAdmission<'a> {
+    Leaf(LeafAdmission<'a>),
+    Group(GroupAdmission<'a>),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum TargetCleanupPolicy<'a> {
+    Leaf(LeafPostCleanup<'a>),
+    #[cfg(target_os = "linux")]
+    GroupDirect,
+    #[cfg(target_os = "linux")]
+    GroupVerified(GroupPostCleanupHook<'a>),
+}
+
+#[cfg(target_os = "linux")]
+fn signal_group_safe(pgid: u32, self_pgid: u32, sig: rustix::process::Signal) {
+    if pgid <= 1 || pgid == self_pgid {
+        return;
+    }
+    if let Ok(raw) = i32::try_from(pgid)
+        && let Some(p) = rustix::process::Pid::from_raw(raw)
+    {
+        let _ = rustix::process::kill_process_group(p, sig);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pgrp_is_empty(pgid: u32) -> bool {
+    if pgid <= 1 {
+        return true;
+    }
+    let Ok(pgid_t) = libc::pid_t::try_from(pgid) else {
+        return true;
+    };
+    let g = Group {
+        pid: pgid_t,
+        pgid,
+        status: None,
+    };
+    g.empty()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_exact_pid_in_group(
+    params: &LeafSpawnParams<'_>,
+    exact_pid: u32,
+    my_pid: u32,
+    channel_fd: RawFd,
+    spawn_done: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<ProcessIdentity> {
+    let mut poll_step = Duration::from_micros(100);
+    let max_step = Duration::from_millis(5);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for exact child pid group",
+            ));
+        }
+        if let Some(st) = proc_stat_of(exact_pid)
+            && st.ppid == my_pid
+            && st.pgrp == exact_pid
+            && st.pgrp != params.self_pgid
+        {
+            return Ok(ProcessIdentity {
+                boot_epoch: params.boot_epoch,
+                pid: exact_pid,
+                start_time: st.start_time,
+                pgid: st.pgrp,
+                group_keeper: None,
+            });
+        }
+        if interrupted() || current_ppid() != params.initial_ppid {
+            return Err(io::Error::from_raw_os_error(libc::EINTR));
+        }
+        if spawn_done.load(Ordering::Acquire) || channel_peer_closed(channel_fd) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "child exited before establishing process group",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for exact child pid group",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(poll_step.min(remaining));
+        poll_step = (poll_step * 2).min(max_step);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill_direct_child(pid: u32, start_time: u64, deadline: Instant) {
+    if let Some(stat) = proc_stat_of(pid)
+        && stat.ppid == std::process::id()
+        && start_time == stat.start_time
+    {
+        crate::groups::signal_verified_pid(
+            pid,
+            stat.start_time,
+            rustix::process::Signal::KILL,
+            deadline,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill_group_until_spawn_done(
+    exact_pid: Option<u32>,
+    self_pgid: u32,
+    spawn_done: &AtomicBool,
+    kill_deadline: Instant,
+) -> io::Result<bool> {
+    let mut step = Duration::from_micros(200);
+    let max_step = Duration::from_millis(5);
+    while !spawn_done.load(Ordering::Acquire) {
+        if Instant::now() >= kill_deadline {
+            return Ok(false);
+        }
+        if let Some(pid) = exact_pid
+            && let Some(st) = proc_stat_of(pid)
+            && st.ppid == std::process::id()
+        {
+            if st.pgrp == pid {
+                signal_group_safe(st.pgrp, self_pgid, rustix::process::Signal::KILL);
+            }
+            if let Ok(raw) = i32::try_from(pid)
+                && let Some(p) = rustix::process::Pid::from_raw(raw)
+            {
+                let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+            }
+        }
+        if spawn_done.load(Ordering::Acquire) {
+            break;
+        }
+        let rem = kill_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Ok(false);
+        }
+        std::thread::sleep(step.min(rem));
+        step = (step * 2).min(max_step);
+    }
+    if let Some(pid) = exact_pid {
+        signal_group_safe(pid, self_pgid, rustix::process::Signal::KILL);
+        return Ok(pgrp_is_empty(pid));
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn run_phase2_verified_loop<F>(
+    exact_pid: u32,
+    exact_start_time: u64,
+    spawn_done: &AtomicBool,
+    mut call_hook: F,
+) -> io::Result<LeafCleanupStatus>
+where
+    F: FnMut() -> io::Result<LeafCleanupStatus>,
+{
+    let budget_deadline = Instant::now() + Duration::from_secs(2);
+    let mut step = Duration::from_millis(20);
+    let max_step = Duration::from_millis(200);
+    let last_res = loop {
+        let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut call_hook));
+        let res = match call_res {
+            Ok(Ok(st)) => {
+                if st.emptied || spawn_done.load(Ordering::Acquire) {
+                    break Ok(st);
+                }
+                Ok(st)
+            }
+            Ok(Err(e)) => {
+                if spawn_done.load(Ordering::Acquire) {
+                    break Err(e);
+                }
+                Err(e)
+            }
+            Err(_) => {
+                // Never bypass §4.5 with blind leaf.kill() on hook panic!
+                break Err(io::Error::other("verified post-cleanup hook panicked"));
+            }
+        };
+        let now = Instant::now();
+        if now >= budget_deadline {
+            break res;
+        }
+        std::thread::sleep(step.min(budget_deadline.saturating_duration_since(now)));
+        step = (step * 2).min(max_step);
+    };
+
+    // If `Command::spawn()` is STILL blocked on the pre-exec CLOEXEC
+    // pipe after the bounded Verified budget, signal ONLY our own
+    // verified direct child PID (`ppid == self`) — NEVER the leaf —
+    // so `spawn()` unblocks cleanly without violating §4.5.
+    let unblock_deadline = Instant::now() + Duration::from_secs(2);
+    while !spawn_done.load(Ordering::Acquire) && Instant::now() < unblock_deadline {
+        kill_direct_child(exact_pid, exact_start_time, unblock_deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    last_res
+}
+
+#[cfg(target_os = "linux")]
+struct LeafSpawnParams<'a> {
+    leaf: Option<&'a crate::cgroup::Leaf>,
+    keeper_slot: &'a std::sync::Mutex<Option<crate::groups::GroupKeeper>>,
+    keeper_confirmation: Option<UnixStream>,
+    self_pgid: u32,
+    initial_ppid: libc::pid_t,
+    inherit_stdio: bool,
+    join_deadline: Instant,
+    overall_deadline: Instant,
+    boot_epoch: crate::epoch::BootEpoch,
+}
+
 /// Pre-admission RAII guard: if any fallible setup step before admission
 /// commits (byte `1` sent) returns early, kills and removes the leaf cleanly
 /// (CONTRACTS.md §5.1 step 5).
 #[cfg(target_os = "linux")]
 struct PreAdmitLeafGuard<'a> {
-    leaf: &'a crate::cgroup::Leaf,
+    leaf: Option<&'a crate::cgroup::Leaf>,
     admitted: &'a AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for PreAdmitLeafGuard<'_> {
     fn drop(&mut self) {
-        if !self.admitted.load(Ordering::Acquire) {
-            let _ = self.leaf.kill(Instant::now() + KILL_REAP_LIMIT);
-            let _ = self.leaf.remove();
+        if !self.admitted.load(Ordering::Acquire)
+            && let Some(leaf) = self.leaf
+        {
+            let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+            let _ = leaf.remove();
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 struct SpawnUnblockGuard<'a> {
-    leaf: &'a crate::cgroup::Leaf,
+    leaf: Option<&'a crate::cgroup::Leaf>,
     exact_pid: &'a std::sync::atomic::AtomicU32,
+    exact_start_time: &'a std::sync::atomic::AtomicU64,
     spawn_done: &'a AtomicBool,
     armed: bool,
 }
@@ -2300,12 +2797,20 @@ impl Drop for SpawnUnblockGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             let pid = self.exact_pid.load(Ordering::Acquire);
-            let _ = kill_leaf_until_spawn_done(
-                self.leaf,
-                (pid > 0).then_some(pid),
-                self.spawn_done,
-                Instant::now() + KILL_REAP_LIMIT,
-            );
+            if let Some(leaf) = self.leaf {
+                let _ = kill_leaf_until_spawn_done(
+                    leaf,
+                    (pid > 0).then_some(pid),
+                    self.spawn_done,
+                    Instant::now() + KILL_REAP_LIMIT,
+                );
+            } else {
+                kill_direct_child(
+                    pid,
+                    self.exact_start_time.load(Ordering::Acquire),
+                    Instant::now() + KILL_REAP_LIMIT,
+                );
+            }
         }
     }
 }
@@ -2316,22 +2821,47 @@ impl Drop for SpawnUnblockGuard<'_> {
 /// panics.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct PostCleanupRunner<'a> {
-    leaf: &'a crate::cgroup::Leaf,
+    leaf: Option<&'a crate::cgroup::Leaf>,
+    #[cfg(target_os = "linux")]
+    self_pgid: u32,
+    #[cfg(target_os = "linux")]
+    group_pgid: std::sync::atomic::AtomicU32,
     was_direct: AtomicBool,
-    policy: std::sync::Mutex<Option<LeafPostCleanup<'a>>>,
+    policy: std::sync::Mutex<Option<TargetCleanupPolicy<'a>>>,
     result: std::sync::Mutex<Option<io::Result<LeafCleanupStatus>>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<'a> PostCleanupRunner<'a> {
-    fn new(leaf: &'a crate::cgroup::Leaf, policy: LeafPostCleanup<'a>) -> Self {
-        let was_direct = matches!(policy, LeafPostCleanup::Direct);
+    fn new(
+        leaf: Option<&'a crate::cgroup::Leaf>,
+        self_pgid: u32,
+        policy: TargetCleanupPolicy<'a>,
+    ) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = self_pgid;
+        #[cfg(target_os = "linux")]
+        let was_direct = matches!(
+            policy,
+            TargetCleanupPolicy::Leaf(LeafPostCleanup::Direct) | TargetCleanupPolicy::GroupDirect
+        );
+        #[cfg(not(target_os = "linux"))]
+        let was_direct = matches!(policy, TargetCleanupPolicy::Leaf(LeafPostCleanup::Direct));
         Self {
             leaf,
+            #[cfg(target_os = "linux")]
+            self_pgid,
+            #[cfg(target_os = "linux")]
+            group_pgid: std::sync::atomic::AtomicU32::new(0),
             was_direct: AtomicBool::new(was_direct),
             policy: std::sync::Mutex::new(Some(policy)),
             result: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_group_pgid(&self, pgid: u32) {
+        self.group_pgid.store(pgid, Ordering::Release);
     }
 
     /// Execute Phase 2 post-admit cleanup while `Command::spawn()` has not yet
@@ -2362,71 +2892,49 @@ impl<'a> PostCleanupRunner<'a> {
         };
 
         let outcome = match policy {
-            LeafPostCleanup::Direct => {
+            TargetCleanupPolicy::Leaf(LeafPostCleanup::Direct) => {
+                let Some(leaf) = self.leaf else {
+                    return Ok(LeafCleanupStatus {
+                        emptied: false,
+                        removed: false,
+                    });
+                };
                 let emptied = kill_leaf_until_spawn_done(
-                    self.leaf,
+                    leaf,
                     Some(exact_pid),
                     spawn_done,
                     Instant::now() + KILL_REAP_LIMIT,
                 )
                 .unwrap_or(false);
-                let removed = self.leaf.remove().unwrap_or(false);
+                let removed = leaf.remove().unwrap_or(false);
                 Ok(LeafCleanupStatus { emptied, removed })
             }
-            LeafPostCleanup::Verified(hook) => {
-                let budget_deadline = Instant::now() + Duration::from_secs(2);
-                let mut step = Duration::from_millis(20);
-                let max_step = Duration::from_millis(200);
-                let last_res = loop {
-                    let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        hook(self.leaf, reason)
-                    }));
-                    let res = match call_res {
-                        Ok(Ok(st)) => {
-                            if st.emptied || spawn_done.load(Ordering::Acquire) {
-                                break Ok(st);
-                            }
-                            Ok(st)
-                        }
-                        Ok(Err(e)) => {
-                            if spawn_done.load(Ordering::Acquire) {
-                                break Err(e);
-                            }
-                            Err(e)
-                        }
-                        Err(_) => {
-                            // Never bypass §4.5 with blind leaf.kill() on hook panic!
-                            break Err(io::Error::other("verified post-cleanup hook panicked"));
-                        }
-                    };
-                    let now = Instant::now();
-                    if now >= budget_deadline {
-                        break res;
-                    }
-                    std::thread::sleep(step.min(budget_deadline.saturating_duration_since(now)));
-                    step = (step * 2).min(max_step);
+            TargetCleanupPolicy::GroupDirect => {
+                let emptied = kill_group_until_spawn_done(
+                    Some(exact_pid),
+                    self.self_pgid,
+                    spawn_done,
+                    Instant::now() + KILL_REAP_LIMIT,
+                )
+                .unwrap_or(false);
+                Ok(LeafCleanupStatus {
+                    emptied,
+                    removed: emptied,
+                })
+            }
+            TargetCleanupPolicy::Leaf(LeafPostCleanup::Verified(hook)) => {
+                let Some(leaf) = self.leaf else {
+                    return Ok(LeafCleanupStatus {
+                        emptied: false,
+                        removed: false,
+                    });
                 };
-
-                // If `Command::spawn()` is STILL blocked on the pre-exec CLOEXEC
-                // pipe after the bounded Verified budget, signal ONLY our own
-                // verified direct child PID (`ppid == self`) — NEVER the leaf —
-                // so `spawn()` unblocks cleanly without violating §4.5.
-                let unblock_deadline = Instant::now() + Duration::from_secs(2);
-                while !spawn_done.load(Ordering::Acquire) && Instant::now() < unblock_deadline {
-                    if let Some((ppid, _, _)) = ppid_and_pgrp_of(exact_pid)
-                        && ppid == std::process::id()
-                        && start_time_of(exact_pid) == Some(exact_start_time)
-                        && let Ok(raw) = libc::pid_t::try_from(exact_pid)
-                    {
-                        // SAFETY: signaling only our own verified pre-exec direct
-                        // child (matched by both ppid and start_time), never the leaf.
-                        unsafe {
-                            let _ = libc::kill(raw, libc::SIGKILL);
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                last_res
+                run_phase2_verified_loop(exact_pid, exact_start_time, spawn_done, || {
+                    hook(leaf, reason)
+                })
+            }
+            TargetCleanupPolicy::GroupVerified(hook) => {
+                run_phase2_verified_loop(exact_pid, exact_start_time, spawn_done, || hook(reason))
             }
         };
 
@@ -2470,10 +2978,11 @@ impl<'a> PostCleanupRunner<'a> {
                 }
             }
             if is_direct
+                && let Some(leaf) = self.leaf
                 && let Some(Ok(st)) = guard.as_mut()
                 && !st.removed
             {
-                st.removed = self.leaf.remove().unwrap_or(false);
+                st.removed = leaf.remove().unwrap_or(false);
             }
             return match guard.as_ref() {
                 Some(Ok(st)) => Ok(*st),
@@ -2486,11 +2995,14 @@ impl<'a> PostCleanupRunner<'a> {
         };
 
         let outcome = match policy {
-            LeafPostCleanup::Direct => {
-                let emptied = self
-                    .leaf
-                    .kill(Instant::now() + KILL_REAP_LIMIT)
-                    .unwrap_or(false);
+            TargetCleanupPolicy::Leaf(LeafPostCleanup::Direct) => {
+                let Some(leaf) = self.leaf else {
+                    return Ok(LeafCleanupStatus {
+                        emptied: false,
+                        removed: false,
+                    });
+                };
+                let emptied = leaf.kill(Instant::now() + KILL_REAP_LIMIT).unwrap_or(false);
                 if let Some(pid) = raw_pid {
                     let reap_deadline = Instant::now() + Duration::from_secs(2);
                     while child_status.is_none() && Instant::now() < reap_deadline {
@@ -2501,16 +3013,81 @@ impl<'a> PostCleanupRunner<'a> {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
-                let removed = self.leaf.remove().unwrap_or(false);
+                let removed = leaf.remove().unwrap_or(false);
                 Ok(LeafCleanupStatus { emptied, removed })
             }
-            LeafPostCleanup::Verified(hook) => {
+            #[cfg(target_os = "linux")]
+            TargetCleanupPolicy::GroupDirect => {
+                let pgid = self.group_pgid.load(Ordering::Acquire);
+                signal_group_safe(pgid, self.self_pgid, rustix::process::Signal::TERM);
+                let term_dl = Instant::now() + Duration::from_secs(2);
+                while !pgrp_is_empty(pgid) && Instant::now() < term_dl {
+                    if let Some(pid) = raw_pid {
+                        reap_direct_child(pid, child_status);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !pgrp_is_empty(pgid) {
+                    signal_group_safe(pgid, self.self_pgid, rustix::process::Signal::KILL);
+                    let kill_dl = Instant::now() + KILL_REAP_LIMIT;
+                    while !pgrp_is_empty(pgid) && Instant::now() < kill_dl {
+                        if let Some(pid) = raw_pid {
+                            reap_direct_child(pid, child_status);
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                if let Some(pid) = raw_pid {
+                    reap_direct_child(pid, child_status);
+                }
+                let emptied = pgrp_is_empty(pgid);
+                Ok(LeafCleanupStatus {
+                    emptied,
+                    removed: emptied,
+                })
+            }
+            TargetCleanupPolicy::Leaf(LeafPostCleanup::Verified(hook)) => {
+                let Some(leaf) = self.leaf else {
+                    return Ok(LeafCleanupStatus {
+                        emptied: false,
+                        removed: false,
+                    });
+                };
                 let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    hook(self.leaf, reason)
+                    hook(leaf, reason)
                 })) {
                     Ok(r) => r,
                     Err(_) => Err(io::Error::other("verified post-cleanup hook panicked")),
                 };
+                if let Some(pid) = raw_pid {
+                    let should_wait = matches!(res, Ok(LeafCleanupStatus { emptied: true, .. }));
+                    if should_wait {
+                        let reap_budget = if reason == PostCleanupReason::Interrupted {
+                            Duration::from_millis(200)
+                        } else {
+                            Duration::from_secs(2)
+                        };
+                        let reap_deadline = Instant::now() + reap_budget;
+                        while child_status.is_none() && Instant::now() < reap_deadline {
+                            reap_direct_child(pid, child_status);
+                            if child_status.is_some() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    } else {
+                        reap_direct_child(pid, child_status);
+                    }
+                }
+                res
+            }
+            #[cfg(target_os = "linux")]
+            TargetCleanupPolicy::GroupVerified(hook) => {
+                let res =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(reason))) {
+                        Ok(r) => r,
+                        Err(_) => Err(io::Error::other("verified post-cleanup hook panicked")),
+                    };
                 if let Some(pid) = raw_pid {
                     let should_wait = matches!(res, Ok(LeafCleanupStatus { emptied: true, .. }));
                     if should_wait {
@@ -2678,16 +3255,25 @@ const INHERIT_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 fn spawn_admitted_in_leaf(
     mut command: Command,
     channel: UnixStream,
-    params: LeafSpawnParams<'_>,
+    mut params: LeafSpawnParams<'_>,
     admitted_flag: &AtomicBool,
     post_cleanup: &PostCleanupRunner<'_>,
     mut after_admit_byte: Option<&mut (dyn FnMut() + Send)>,
     admit: Admission<'_>,
-) -> Result<(std::process::Child, ProcessIdentity, PostAdmitWatch), SpawnFailure> {
+) -> Result<
+    (
+        std::process::Child,
+        ProcessIdentity,
+        PostAdmitWatch,
+        Option<TtyForegroundGuard>,
+    ),
+    SpawnFailure,
+> {
     use std::io::Write;
     let my_pid = std::process::id();
     let spawn_done = AtomicBool::new(false);
     let observed_pid = std::sync::atomic::AtomicU32::new(0);
+    let observed_start_time = std::sync::atomic::AtomicU64::new(0);
     let leaf = params.leaf;
     let initial_ppid = params.initial_ppid;
     let overall_deadline = params.overall_deadline;
@@ -2697,37 +3283,58 @@ fn spawn_admitted_in_leaf(
     std::thread::scope(|scope| {
         let spawn_done_ref = &spawn_done;
         let observed_pid_ref = &observed_pid;
+        let observed_start_time_ref = &observed_start_time;
         let admit_thread = scope.spawn(
-            move || -> (bool, bool, bool, io::Result<(ProcessIdentity, PostAdmitWatch)>) {
+            move || {
                 // Drop order: `abort_guard` is declared BEFORE `channel` so
                 // `channel` drops FIRST on unwind/return, unblocking unfrozen
                 // children on EOF before `abort_guard` kills frozen children.
                 let mut abort_guard = SpawnUnblockGuard {
                     leaf,
                     exact_pid: observed_pid_ref,
+                    exact_start_time: observed_start_time_ref,
                     spawn_done: spawn_done_ref,
                     armed: true,
                 };
                 let mut channel = Some(channel);
+                let mut tty_guard: Option<TtyForegroundGuard> = None;
                 let mut callback_ran = false;
                 let mut callback_ok = false;
                 let mut admitted = false;
 
-                let res = (|| -> io::Result<(ProcessIdentity, PostAdmitWatch)> {
+                let res = (|| -> io::Result<(ProcessIdentity, PostAdmitWatch, Option<TtyForegroundGuard>)> {
                     let chan_fd = channel.as_ref().unwrap().as_raw_fd();
                     // 1. Read exact 4-byte child PID sent BEFORE `join_self()`.
                     let exact_pid =
                         read_exact_child_pid(chan_fd, initial_ppid, spawn_done_ref, join_deadline)?;
+                    if let Some(stat) = proc_stat_of(exact_pid)
+                        && stat.ppid == my_pid
+                    {
+                        observed_start_time_ref.store(stat.start_time, Ordering::Release);
+                    }
                     observed_pid_ref.store(exact_pid, Ordering::Release);
                     // 2. Observe that exact PID in kernel `leaf.members()`.
-                    let identity = wait_exact_pid_in_leaf(
-                        &params,
-                        exact_pid,
-                        my_pid,
-                        chan_fd,
-                        spawn_done_ref,
-                        join_deadline,
-                    )?;
+                    let mut identity = if let Some(leaf_ref) = params.leaf {
+                        wait_exact_pid_in_leaf(
+                            leaf_ref,
+                            &params,
+                            exact_pid,
+                            my_pid,
+                            chan_fd,
+                            spawn_done_ref,
+                            join_deadline,
+                        )?
+                    } else {
+                        wait_exact_pid_in_group(
+                            &params,
+                            exact_pid,
+                            my_pid,
+                            chan_fd,
+                            spawn_done_ref,
+                            join_deadline,
+                        )?
+                    };
+                    post_cleanup.set_group_pgid(identity.pgid);
                     if interrupted() || current_ppid() != initial_ppid {
                         return Err(io::Error::from_raw_os_error(libc::EINTR));
                     }
@@ -2737,6 +3344,17 @@ fn spawn_admitted_in_leaf(
                             "overall execution timeout elapsed before admission callback",
                         ));
                     }
+                    let keeper = if let Some(confirmation) = params.keeper_confirmation.take() {
+                        let (keeper, stamp) = crate::groups::GroupKeeper::start(
+                            identity,
+                            confirmation.as_raw_fd(),
+                            join_deadline.min(overall_deadline),
+                        )?;
+                        identity.group_keeper = Some(stamp);
+                        Some(keeper)
+                    } else {
+                        None
+                    };
                     callback_ran = true;
                     admit(identity)?;
                     callback_ok = true;
@@ -2749,10 +3367,21 @@ fn spawn_admitted_in_leaf(
                             "overall execution timeout elapsed during admission callback",
                         ));
                     }
+                    if params.leaf.is_none() && inherit_stdio {
+                        tty_guard = TtyForegroundGuard::take(identity.pgid);
+                    }
+                    if keeper.as_ref().is_some_and(|keeper| !keeper.live()) {
+                        return Err(io::Error::other("worker group keeper exited before admission"));
+                    }
                     channel.as_mut().unwrap().write_all(&[1])?;
                     admitted = true;
                     admitted_flag.store(true, Ordering::Release);
                     abort_guard.armed = false;
+                    if let Some(mut keeper) = keeper {
+                        keeper.retained = true;
+                        *params.keeper_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(keeper);
+                    }
                     drop(channel.take());
                     // CONTRACTS.md §5.1 step 7: post-admit-byte callback
                     // (e.g. K3 releasing `run.lock` strictly AFTER byte `1`).
@@ -2784,6 +3413,7 @@ fn spawn_admitted_in_leaf(
                                     interrupted: true,
                                     reason: PostCleanupReason::ParentDied,
                                 },
+                                tty_guard.take(),
                             ));
                         }
                         if interrupted() {
@@ -2804,6 +3434,7 @@ fn spawn_admitted_in_leaf(
                                             interrupted: true,
                                             reason: PostCleanupReason::Interrupted,
                                         },
+                                        tty_guard.take(),
                                     ));
                                 }
                             } else {
@@ -2820,6 +3451,7 @@ fn spawn_admitted_in_leaf(
                                         interrupted: true,
                                         reason: PostCleanupReason::Interrupted,
                                     },
+                                    tty_guard.take(),
                                 ));
                             }
                         } else if now >= overall_deadline {
@@ -2836,6 +3468,7 @@ fn spawn_admitted_in_leaf(
                                     interrupted: false,
                                     reason: PostCleanupReason::TimedOut,
                                 },
+                                tty_guard.take(),
                             ));
                         }
                         std::thread::sleep(step);
@@ -2846,9 +3479,11 @@ fn spawn_admitted_in_leaf(
                         PostAdmitWatch::Normal {
                             inherit_grace_deadline: inherit_grace_dl,
                         },
+                        tty_guard.take(),
                     ))
                 })();
 
+                drop(tty_guard);
                 drop(channel.take());
                 drop(abort_guard);
                 (callback_ran, callback_ok, admitted, res)
@@ -2870,11 +3505,24 @@ fn spawn_admitted_in_leaf(
                 // Only run direct leaf cleanup if admission had NOT committed;
                 // once admitted, NEVER bypass §4.5 `Verified` policy on panic.
                 if !admitted_flag.load(Ordering::Acquire) {
-                    let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+                    if let Some(leaf) = leaf {
+                        let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+                    } else {
+                        let pid = observed_pid.load(Ordering::Acquire);
+                        if pid > 0 {
+                            kill_direct_child(
+                                pid,
+                                observed_start_time.load(Ordering::Acquire),
+                                Instant::now() + KILL_REAP_LIMIT,
+                            );
+                        }
+                    }
                     if let Ok(mut child) = spawned {
                         let _ = reap_child_bounded(&mut child, Duration::from_secs(2));
                     }
-                    let _ = leaf.remove();
+                    if let Some(leaf) = leaf {
+                        let _ = leaf.remove();
+                    }
                 } else if let Ok(mut child) = spawned {
                     let _ = reap_child_bounded(&mut child, Duration::from_secs(2));
                 }
@@ -2883,11 +3531,12 @@ fn spawn_admitted_in_leaf(
         };
 
         match accepted {
-            Ok((identity, watch)) => match spawned {
+            Ok((identity, watch, tty_guard)) => match spawned {
                 Ok(mut child) => {
                     if child.id() != identity.pid {
                         let mut st = None;
                         let _ = post_cleanup.run_once(PostCleanupReason::SetupError, None, &mut st);
+                        drop(tty_guard);
                         let _ = reap_child_bounded(&mut child, Duration::from_secs(2));
                         return Err(SpawnFailure::Admission(io::Error::other(format!(
                             "leaf admission pid mismatch: observed {} != spawned {}",
@@ -2895,27 +3544,55 @@ fn spawn_admitted_in_leaf(
                             child.id()
                         ))));
                     }
-                    Ok((child, identity, watch))
+                    Ok((child, identity, watch, tty_guard))
                 }
                 Err(err) => {
                     if admitted {
                         let mut st = None;
                         let _ = post_cleanup.run_once(PostCleanupReason::SetupError, None, &mut st);
+                        drop(tty_guard);
                     } else {
-                        let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
-                        let _ = leaf.remove();
+                        drop(tty_guard);
+                        if let Some(leaf) = leaf {
+                            let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+                            let _ = leaf.remove();
+                        } else {
+                            let pid = observed_pid.load(Ordering::Acquire);
+                            if pid > 0 {
+                                kill_direct_child(
+                                    pid,
+                                    observed_start_time.load(Ordering::Acquire),
+                                    Instant::now() + KILL_REAP_LIMIT,
+                                );
+                            }
+                        }
                     }
                     Err(SpawnFailure::Spawn(err))
                 }
             },
             Err(error) => {
-                let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+                if let Some(leaf) = leaf {
+                    let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+                } else {
+                    let pid = observed_pid.load(Ordering::Acquire);
+                    if pid > 0 {
+                        kill_direct_child(
+                            pid,
+                            observed_start_time.load(Ordering::Acquire),
+                            Instant::now() + KILL_REAP_LIMIT,
+                        );
+                    }
+                }
                 if let Ok(mut child) = spawned {
                     let _ = reap_child_bounded(&mut child, Duration::from_secs(2));
-                    let _ = leaf.remove();
+                    if let Some(leaf) = leaf {
+                        let _ = leaf.remove();
+                    }
                     return Err(SpawnFailure::Admission(error));
                 }
-                let _ = leaf.remove();
+                if let Some(leaf) = leaf {
+                    let _ = leaf.remove();
+                }
                 if callback_ran && !callback_ok {
                     return Err(SpawnFailure::Admission(error));
                 }
@@ -2952,38 +3629,90 @@ fn reap_direct_child(pid: libc::pid_t, status: &mut Option<libc::c_int>) {
 }
 
 #[cfg(target_os = "linux")]
-fn run_leaf_inner<F>(
+fn run_target_inner<F>(
     mut command: Command,
     limits: Limits,
-    opts: LeafAdmission<'_>,
+    opts: TargetAdmission<'_>,
     mut confine_extra: F,
     admit: Admission<'_>,
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
+    let (
+        leaf_opt,
+        stdio,
+        confine,
+        join_timeout,
+        expected_ppid,
+        after_admit_byte,
+        verified_exec_fd,
+        cleanup_policy,
+        mut before_reap,
+    ) = match opts {
+        TargetAdmission::Leaf(leaf_opts) => {
+            let policy = match leaf_opts.post_cleanup {
+                LeafPostCleanup::Direct => TargetCleanupPolicy::Leaf(LeafPostCleanup::Direct),
+                LeafPostCleanup::Verified(h) => {
+                    TargetCleanupPolicy::Leaf(LeafPostCleanup::Verified(h))
+                }
+            };
+            (
+                Some(leaf_opts.leaf),
+                leaf_opts.stdio,
+                leaf_opts.confine,
+                leaf_opts.join_timeout,
+                leaf_opts.expected_ppid,
+                leaf_opts.after_admit_byte,
+                leaf_opts.verified_exec_fd,
+                policy,
+                None,
+            )
+        }
+        TargetAdmission::Group(group_opts) => {
+            let policy = match group_opts.post_cleanup {
+                Some(h) => TargetCleanupPolicy::GroupVerified(h),
+                None => TargetCleanupPolicy::GroupDirect,
+            };
+            (
+                None,
+                group_opts.stdio,
+                false,
+                group_opts.join_timeout,
+                group_opts.expected_ppid,
+                group_opts.after_admit_byte,
+                group_opts.verified_exec_fd,
+                policy,
+                group_opts.before_reap,
+            )
+        }
+    };
     // Capture observed parent PID and unified overall deadline at the VERY TOP
     // of entry (before `LeafSpawnLock` or `boot_epoch`) so parent death during
     // startup is never masked by reparenting.
     let observed_ppid = current_ppid();
-    let initial_ppid = match opts.expected_ppid {
+    let initial_ppid = match expected_ppid {
         Some(expected) => libc::pid_t::try_from(expected).unwrap_or(-1),
         None => observed_ppid,
     };
     let started = Instant::now();
     let overall_deadline = started + limits.timeout;
-    let join_deadline = (started + opts.join_timeout).min(overall_deadline);
+    let join_deadline = (started + join_timeout).min(overall_deadline);
 
     // Acquire full leaf-lifetime in-process lock BEFORE arming pre-admission
     // cleanup so we never disturb another live supervisor owning this leaf.
-    let leaf_dir_id = opts.leaf.dir_id()?;
-    let _leaf_lock = LeafSpawnLock::try_acquire(leaf_dir_id, join_deadline)?;
+    let _leaf_lock = if let Some(leaf) = leaf_opt {
+        let leaf_dir_id = leaf.dir_id()?;
+        Some(LeafSpawnLock::try_acquire(leaf_dir_id, join_deadline)?)
+    } else {
+        None
+    };
 
     // Pre-admission cleanup guard: covers EVERY fallible setup step below
     // until admission commits (byte `1` sent, setting `admitted = true`).
     let admitted_flag = AtomicBool::new(false);
     let _pre_admit_guard = PreAdmitLeafGuard {
-        leaf: opts.leaf,
+        leaf: leaf_opt,
         admitted: &admitted_flag,
     };
 
@@ -3000,9 +3729,13 @@ where
         return Err(io::Error::from_raw_os_error(libc::EINTR));
     }
 
+    if leaf_opt.is_none() {
+        let _ = become_subreaper();
+    }
+
     let landlock_disabled = crate::seam_disabled_checked("landlock")?;
-    let enforce_cgroup_block = opts.confine && !landlock_disabled;
-    if opts.stdio == StdioMode::Inherit
+    let enforce_cgroup_block = leaf_opt.is_some() && confine && !landlock_disabled;
+    if stdio == StdioMode::Inherit
         && enforce_cgroup_block
         && let Err(err) = check_no_cgroup2_stdio()
     {
@@ -3023,19 +3756,28 @@ where
         None
     };
 
-    let leaf_for_child = opts.leaf.try_clone()?;
+    let leaf_for_child = leaf_opt.map(|l| l.try_clone()).transpose()?;
 
     let (parent, child_gate) = UnixStream::pair()?;
     let parent = above_stdio(parent)?;
     let child_gate = above_stdio(child_gate)?;
     let parent_fd = parent.as_raw_fd();
+    let (keeper_confirmation, worker_confirmation) =
+        if matches!(cleanup_policy, TargetCleanupPolicy::GroupVerified(_)) {
+            let (keeper, worker) = UnixStream::pair()?;
+            (Some(above_stdio(keeper)?), Some(above_stdio(worker)?))
+        } else {
+            (None, None)
+        };
+    let keeper_confirmation_fd = keeper_confirmation.as_ref().map(AsRawFd::as_raw_fd);
     let mut sweep = FdSweep::new()?;
     let parent_pid = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
-    let make_session = opts.stdio == StdioMode::Pipe;
-    let verified_exec_fd = opts.verified_exec_fd;
-    let check_stdio_cgroup2 = opts.stdio == StdioMode::Inherit && enforce_cgroup_block;
+    let make_session = leaf_opt.is_some() && stdio == StdioMode::Pipe;
+    let make_pgrp = leaf_opt.is_none();
+    let check_stdio_cgroup2 = stdio == StdioMode::Inherit && enforce_cgroup_block;
+    let self_pgid = u32::try_from(rustix::process::getpgrp().as_raw_nonzero().get()).unwrap_or(0);
 
-    match opts.stdio {
+    match stdio {
         StdioMode::Inherit => {
             command
                 .stdin(Stdio::inherit())
@@ -3059,6 +3801,9 @@ where
     // `confine_extra`, and pre-allocated fd sweep.
     unsafe {
         command.pre_exec(move || {
+            if let Some(fd) = keeper_confirmation_fd {
+                libc::close(fd);
+            }
             if libc::prctl(
                 libc::PR_SET_PDEATHSIG,
                 libc::SIGKILL as libc::c_ulong,
@@ -3071,6 +3816,9 @@ where
             }
             if libc::getppid() != parent_pid {
                 libc::_exit(127);
+            }
+            if make_pgrp && libc::setpgid(0, 0) < 0 {
+                return Err(io::Error::last_os_error());
             }
             if make_session && libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
@@ -3094,11 +3842,34 @@ where
                     return Err(io::Error::last_os_error());
                 }
             }
-            leaf_for_child.join_self()?;
+            if let Some(ref leaf) = leaf_for_child {
+                leaf.join_self()?;
+            }
             if let Some(block) = &cgroup_block {
                 block.apply_in_child()?;
             }
             child_wait_admit(child_gate.as_raw_fd(), parent_fd)?;
+            if let Some(confirmation) = &worker_confirmation
+                && libc::send(
+                    confirmation.as_raw_fd(),
+                    [1_u8].as_ptr().cast(),
+                    1,
+                    libc::MSG_NOSIGNAL,
+                ) != 1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if make_pgrp
+                && libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
             confine_extra()?;
             sweep.inherit_only_standard_streams()?;
             if let Some(exec_fd) = verified_exec_fd {
@@ -3114,7 +3885,8 @@ where
         });
     }
 
-    let post_cleanup = PostCleanupRunner::new(opts.leaf, opts.post_cleanup);
+    let group_keeper = std::sync::Mutex::new(None);
+    let post_cleanup = PostCleanupRunner::new(leaf_opt, self_pgid, cleanup_policy);
     // Unified post-admission cleanup guard: covers post-admit unwinds inside
     // `spawn_admitted_in_leaf` as well as `set_nonblocking()` errors, strictly
     // honoring `opts.post_cleanup` (`Direct` or `Verified`) without blind kill.
@@ -3125,23 +3897,26 @@ where
         armed: true,
     };
 
-    let (mut child, identity, watch) = match spawn_admitted_in_leaf(
+    let (mut child, identity, watch, tty_guard) = match spawn_admitted_in_leaf(
         command,
         parent,
         LeafSpawnParams {
-            leaf: opts.leaf,
+            leaf: leaf_opt,
+            keeper_slot: &group_keeper,
+            keeper_confirmation,
+            self_pgid,
             initial_ppid,
-            inherit_stdio: opts.stdio == StdioMode::Inherit,
+            inherit_stdio: stdio == StdioMode::Inherit,
             join_deadline,
             overall_deadline,
             boot_epoch,
         },
         &admitted_flag,
         &post_cleanup,
-        opts.after_admit_byte,
+        after_admit_byte,
         admit,
     ) {
-        Ok(triple) => triple,
+        Ok(quad) => quad,
         Err(SpawnFailure::Admission(error)) => {
             post_guard.armed = false;
             return Err(error);
@@ -3189,7 +3964,23 @@ where
         } => loop {
             let (_, out_more) = out.drain_bounded(limits.output_limit, MAX_DRAIN_PER_TICK);
             let (_, err_more) = err.drain_bounded(limits.output_limit, MAX_DRAIN_PER_TICK);
-            reap_direct_child(raw_pid, &mut child_status);
+            if let Some(hook) = before_reap.as_mut() {
+                use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+                let exited = Pid::from_raw(raw_pid).is_some_and(|pid| {
+                    waitid(
+                        WaitId::Pid(pid),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                    )
+                    .is_ok_and(|status| status.is_some())
+                });
+                if exited {
+                    hook(identity);
+                    before_reap = None;
+                }
+            }
+            if before_reap.is_none() {
+                reap_direct_child(raw_pid, &mut child_status);
+            }
             let now = Instant::now();
             // Parent death -> immediate Grade A teardown (no 2s grace).
             if current_ppid() != initial_ppid {
@@ -3200,7 +3991,7 @@ where
             // child exit + SIGTERM ALWAYS uses the bounded Interrupted teardown (#165 M7).
             if interrupted() {
                 was_interrupted = true;
-                if opts.stdio == StdioMode::Inherit {
+                if stdio == StdioMode::Inherit {
                     if child_status.is_some() {
                         break PostCleanupReason::Interrupted;
                     }
@@ -3239,6 +4030,7 @@ where
         FINAL_DRAIN_BYTES_EACH,
     );
     drop(child);
+    drop(tty_guard);
 
     let (exit_code, signal) = match child_status {
         Some(status) if libc::WIFEXITED(status) => (Some(libc::WEXITSTATUS(status)), None),
@@ -3247,7 +4039,7 @@ where
     };
     Ok(Outcome {
         pid: Some(pid),
-        pgid: if opts.stdio == StdioMode::Inherit {
+        pgid: if leaf_opt.is_some() && stdio == StdioMode::Inherit {
             None
         } else {
             Some(identity.pgid)
@@ -3780,7 +4572,11 @@ where
     };
 
     let mut after_admit_byte = opts.after_admit_byte;
-    let post_cleanup = PostCleanupRunner::new(opts.leaf, opts.post_cleanup);
+    let post_cleanup = PostCleanupRunner::new(
+        Some(opts.leaf),
+        supervisor_pgid as u32,
+        TargetCleanupPolicy::Leaf(opts.post_cleanup),
+    );
     let spawn_done = AtomicBool::new(false);
     let spawn_done_ref = &spawn_done;
 
@@ -3840,6 +4636,7 @@ where
                             } else {
                                 supervisor_pgid as u32
                             },
+                            group_keeper: None,
                         })?;
                         if interrupted() || current_ppid() != initial_ppid {
                             return Err(io::Error::from_raw_os_error(libc::EINTR));
@@ -4098,13 +4895,31 @@ mod tests {
     #[test]
     fn a_zombie_is_no_longer_running() {
         let running = "4242 (fixture) odd) name) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
-        assert!(stat_is_running(running, 987_654));
-        assert!(!stat_is_running(running, 987_655));
+        assert!(parse_proc_stat(4242, running.as_bytes()).unwrap().live());
         for ended in ["Z", "X", "x"] {
             let line = running.replacen(") S ", &format!(") {ended} "), 1);
-            assert!(!stat_is_running(&line, 987_654), "{ended}");
+            assert!(
+                !parse_proc_stat(4242, line.as_bytes()).unwrap().live(),
+                "{ended}"
+            );
         }
-        assert!(!stat_is_running("no parenthesis", 987_654));
+        assert!(parse_proc_stat(4242, b"no parenthesis").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_stat_reads_byte_comm_and_requires_a_valid_identity_tail() {
+        let line = b"4242 (af ) Caf\xe9\n) S 1 4242 4220 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
+        let stat = parse_proc_stat(4242, line).unwrap();
+        assert_eq!(
+            (stat.ppid, stat.pgrp, stat.sid, stat.start_time),
+            (1, 4242, 4220, 987654)
+        );
+        assert!(parse_proc_stat(4243, line).is_none());
+        let mut malformed = line.to_vec();
+        let flag = malformed.iter().position(|&byte| byte == b'9').unwrap();
+        malformed[flag] = b'x';
+        assert!(parse_proc_stat(4242, &malformed).is_none());
     }
 
     #[test]

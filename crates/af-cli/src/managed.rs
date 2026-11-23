@@ -1030,6 +1030,8 @@ fn launch(
         }
         let leaf = resolved
             .root
+            .as_ref()
+            .ok_or_else(|| fail("no_scope: managed task requires a Grade A scope root"))?
             .scope(&cx.run)
             .and_then(|scope| scope.leaf(&leaf_name))
             .map_err(io_fail)?;

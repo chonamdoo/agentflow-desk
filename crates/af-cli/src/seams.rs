@@ -69,11 +69,11 @@ pub const FAULT_POINTS: &[&str] = &[
     "watch.ledger_read",
 ];
 
-/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
 pub const DISABLE_DEVICES: &[&str] = &[
     "sweep",
     "guard",
+    "guard_parallel_reconcile",
     "timer",
     "sup_watch",
     "spawn_gate",
@@ -686,8 +686,9 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 55);
-        assert_eq!(devices.len(), 40);
+        assert_eq!(devices.len(), 41);
         assert!(devices.contains("worker_dedicated_pgrp"));
+        assert!(devices.contains("guard_parallel_reconcile"));
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(points.contains("cleanup.prepared_unlinked"));

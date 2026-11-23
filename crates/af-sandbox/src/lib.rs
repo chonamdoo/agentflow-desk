@@ -85,6 +85,7 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "surface_neutral",
     "state_root_pin",
     "auto_register",
+    "guard_parallel_reconcile",
 ];
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
@@ -353,6 +354,53 @@ pub fn execute_admitted_in_leaf(
             admit,
         )
     }
+    .map_err(ExecError::Io)
+}
+
+pub fn execute_admitted_in_group(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    group_opts: supervise::GroupAdmission<'_>,
+    admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
+) -> Result<Outcome, ExecError> {
+    if profile.kind == ProfileKind::ManagedWorker
+        && (profile.protected_roots.is_empty() || profile.inherit_env)
+    {
+        return Err(ExecError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "managed worker requires pre-exec ownership, external protection and explicit environment",
+        )));
+    }
+    if !backend.is_available() {
+        return Err(ExecError::Unavailable(backend));
+    }
+    let Some((program, args)) = argv.split_first() else {
+        return Err(ExecError::Io(std::io::Error::other("empty argv")));
+    };
+    let mut prepared =
+        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
+    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
+    let (program, args) = prepared.command_line(program, args);
+    let mut command = Command::new(program);
+    command.args(args).current_dir(&profile.cwd);
+    if !profile.inherit_env {
+        command.env_clear();
+    }
+    for (key, value) in &profile.env {
+        command.env(key, value);
+    }
+    supervise::run_admitted_in_group_confined(
+        command,
+        limits,
+        group_opts,
+        move || prepared.confine_in_child(),
+        admit,
+    )
     .map_err(ExecError::Io)
 }
 

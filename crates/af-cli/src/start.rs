@@ -5475,6 +5475,9 @@ fn start_scope(
         else {
             return Ok((None, false));
         };
+        if config.grade == af_sandbox::cgroup::GRADE_C {
+            return Ok((None, false));
+        }
         config
     };
     #[cfg(target_os = "linux")]

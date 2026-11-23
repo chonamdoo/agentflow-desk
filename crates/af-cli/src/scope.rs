@@ -13,6 +13,7 @@
 //!   latest attempt under `run.lock`, holds the lock through the same gate, and
 //!   runs interactively (`--stdio inherit`) in the run's integration worktree.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
@@ -30,12 +31,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use af_core::ledger::Record;
 use af_core::record::AbortCause;
 use af_sandbox::cgroup::{
-    GRADE_A, GRADE_D, InitError, Leaf, Root, SCOPE_SCHEMA, Scope, ScopeJson, join_self_hint,
-    read_scope_json,
+    GRADE_A, GRADE_C, GRADE_D, InitError, Leaf, Root, SCOPE_SCHEMA, Scope, ScopeJson,
+    join_self_hint, read_scope_json, read_scope_json_in_dir,
+};
+use af_sandbox::groups::{
+    GroupKeeperIdentity, GroupMember, PinnedProcess, ProcessGroup, ProcessOrigin, ProcessTable,
+    check_deadline, pin_group_member, pin_verified_pid, process_stamp_live, retire_group_keeper,
+    retire_group_keeper_if, signal_group_member,
 };
 use af_sandbox::supervise::{
-    LeafAdmission, LeafCleanupStatus, Limits, PostCleanupReason, ProcessIdentity, StdioMode,
-    dup_fd_to_file, interrupt_handlers, run_admitted_in_leaf, start_time_of,
+    GroupAdmission, LeafAdmission, LeafCleanupStatus, Limits, PostCleanupReason, ProcessIdentity,
+    StdioMode, dup_fd_to_file, interrupt_handlers, run_admitted_in_group, run_admitted_in_leaf,
+    start_time_of,
 };
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, fstat, fsync, linkat, mkdirat, open, openat, renameat,
@@ -102,6 +109,7 @@ pub enum ScopeCommand {
     Init {
         root: Option<PathBuf>,
         delegate: bool,
+        grade: Option<String>,
     },
     Exec(ScopeExecOpts),
     Keeper,
@@ -142,6 +150,7 @@ pub fn parse(args: &[&str]) -> Option<ScopeCommand> {
 fn parse_init(rest: &[&str]) -> Option<ScopeCommand> {
     let mut root = None;
     let mut delegate = false;
+    let mut grade = None;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
@@ -154,16 +163,28 @@ fn parse_init(rest: &[&str]) -> Option<ScopeCommand> {
                 i += 2;
             }
             "--delegate" => {
-                if delegate || root.is_some() {
+                if delegate || root.is_some() || grade.is_some() {
                     return None;
                 }
                 delegate = true;
                 i += 1;
             }
+            "--grade" => {
+                let val = *rest.get(i + 1)?;
+                if val.is_empty() || val.starts_with("--") || grade.is_some() || delegate {
+                    return None;
+                }
+                grade = Some(val.to_owned());
+                i += 2;
+            }
             _ => return None,
         }
     }
-    Some(ScopeCommand::Init { root, delegate })
+    Some(ScopeCommand::Init {
+        root,
+        delegate,
+        grade,
+    })
 }
 
 fn parse_exec(rest: &[&str]) -> Option<ScopeExecOpts> {
@@ -295,7 +316,11 @@ pub fn parse_work(args: &[&str]) -> Option<WorkOpts> {
 
 pub fn run(command: &ScopeCommand) -> Outcome {
     match command {
-        ScopeCommand::Init { root, delegate } => run_init(root.as_deref(), *delegate),
+        ScopeCommand::Init {
+            root,
+            delegate,
+            grade,
+        } => run_init(root.as_deref(), *delegate, grade.as_deref()),
         ScopeCommand::Exec(opts) => run_exec(opts),
         ScopeCommand::Keeper => run_keeper(),
     }
@@ -333,6 +358,18 @@ pub struct LeafReceipt {
     pub worktree: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv0: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<ProcessStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_keeper: Option<GroupKeeperIdentity>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub witnessed_members: BTreeSet<(u32, u64)>,
 }
 
 impl LeafReceipt {
@@ -360,6 +397,12 @@ impl LeafReceipt {
             pgid_leader_start_time: None,
             worktree: None,
             argv0: None,
+            leader: None,
+            leader_start_time: None,
+            sid: None,
+            origin: None,
+            group_keeper: None,
+            witnessed_members: BTreeSet::new(),
         };
         write_receipt(common, run, &receipt)?;
         Ok(receipt)
@@ -428,7 +471,7 @@ pub enum ReconcileOutcome {
 
 #[derive(Debug)]
 pub struct ResolvedScope {
-    pub root: Root,
+    pub root: Option<Root>,
     pub json: ScopeJson,
 }
 
@@ -441,8 +484,13 @@ pub enum RunScopeLookup {
         state_root: Option<PathBuf>,
         scope: Scope,
     },
+    ActiveGradeC {
+        state_root: Option<PathBuf>,
+    },
     /// Run pins a scope root, but the cgroup root or `run-<id>` cgroup does not exist.
-    NoActiveScope { state_root: Option<PathBuf> },
+    NoActiveScope {
+        state_root: Option<PathBuf>,
+    },
     /// Run has no pinned `scope.json` (unscoped / legacy run).
     Unscoped,
     /// Resolving `scope.json` or opening `run-<id>` failed (fail-closed!).
@@ -453,6 +501,7 @@ impl RunScopeLookup {
     pub fn pinned_state_root(&self) -> Option<&Path> {
         match self {
             RunScopeLookup::Active { state_root, .. }
+            | RunScopeLookup::ActiveGradeC { state_root, .. }
             | RunScopeLookup::NoActiveScope { state_root } => state_root.as_deref(),
             RunScopeLookup::Unscoped | RunScopeLookup::Error(_) => None,
         }
@@ -476,13 +525,22 @@ pub fn lookup_run_scope(common: &Path, run: &str) -> RunScopeLookup {
     } else {
         common.join("agent-flow").join("runs").join(run)
     };
-    let json = match read_scope_json(&dir) {
+    let json = match if template {
+        read_scope_json(&dir)
+    } else {
+        read_run_scope_json(common, run)
+    } {
         Ok(json) => json,
         Err(e) if template => {
             return RunScopeLookup::Error(format!("read template scope.json: {e}"));
         }
         Err(e) => return RunScopeLookup::Error(format!("read scope.json: {e}")),
     };
+    if !cfg!(target_os = "macos") && json.as_ref().is_some_and(|j| j.grade == GRADE_C) {
+        return RunScopeLookup::ActiveGradeC {
+            state_root: json.and_then(|j| j.state_root),
+        };
+    }
     #[cfg(target_os = "macos")]
     {
         lookup_macos_run_scope(common, run, json, template)
@@ -565,6 +623,16 @@ pub fn confirm_empty_under_lock(
     run: &str,
     deadline: Instant,
 ) -> (bool, Vec<String>) {
+    confirm_empty_under_lock_with_mode(lookup, common, run, deadline, GradeCKillMode::Graceful)
+}
+
+pub(crate) fn confirm_empty_under_lock_with_mode(
+    lookup: &RunScopeLookup,
+    common: &Path,
+    run: &str,
+    deadline: Instant,
+    mode: GradeCKillMode<'_>,
+) -> (bool, Vec<String>) {
     match lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
             let empty = if !seams::disabled("empty_under_lock") {
@@ -587,6 +655,13 @@ pub fn confirm_empty_under_lock(
                 items.push("rmdir".to_owned());
             }
             (false, items)
+        }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if kill_grade_c_run(common, run, deadline, mode).unwrap_or(false) {
+                (true, Vec::new())
+            } else {
+                (false, vec!["rmdir".to_owned()])
+            }
         }
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => (true, Vec::new()),
         RunScopeLookup::Error(_) => (false, vec!["rmdir".to_owned()]),
@@ -661,21 +736,39 @@ fn dir_nofollow_flags() -> OFlags {
 }
 
 fn open_run_dirfd(common: &Path, run: &str) -> io::Result<OwnedFd> {
+    open_run_dirfd_at(&open_common_dirfd(common)?, run)
+}
+
+fn open_common_dirfd(common: &Path) -> io::Result<OwnedFd> {
+    open(
+        common,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+}
+
+fn open_run_dirfd_at(common: &OwnedFd, run: &str) -> io::Result<OwnedFd> {
     if !runsel::is_uuidv7(run) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid run id",
         ));
     }
-    let af_dir = open(
-        common.join("agent-flow"),
-        dir_nofollow_flags(),
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
+    let af_dir = openat(common, "agent-flow", dir_nofollow_flags(), Mode::empty())
+        .map_err(io::Error::from)?;
     let runs_dir =
         openat(&af_dir, "runs", dir_nofollow_flags(), Mode::empty()).map_err(io::Error::from)?;
     openat(&runs_dir, run, dir_nofollow_flags(), Mode::empty()).map_err(io::Error::from)
+}
+
+pub(crate) fn read_run_scope_json(common: &Path, run: &str) -> io::Result<Option<ScopeJson>> {
+    let common_fd = open_common_dirfd(common)?;
+    match open_run_dirfd_at(&common_fd, run) {
+        Ok(dir) => read_scope_json_in_dir(&dir, true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn open_scope_receipts_dirfd(run_fd: &OwnedFd, create: bool) -> io::Result<Option<OwnedFd>> {
@@ -699,7 +792,7 @@ fn open_scope_receipts_dirfd(run_fd: &OwnedFd, create: bool) -> io::Result<Optio
     }
 }
 
-fn valid_leaf_name(leaf: &str) -> bool {
+pub fn valid_leaf_name(leaf: &str) -> bool {
     !leaf.is_empty() && leaf != "." && leaf != ".." && !leaf.contains('/') && !leaf.contains('\0')
 }
 
@@ -715,31 +808,43 @@ pub fn pin_run_scope(
     root: Option<&str>,
     delegated: bool,
 ) -> io::Result<()> {
-    let Some(root) = root.map(PathBuf::from) else {
-        return Ok(());
-    };
     let env = af_install::state_root::Env::from_process();
     let Ok(state) = af_install::state_root::state_root(&env) else {
         return Ok(());
+    };
+    let (root, grade, delegated, template_path) = match root.map(PathBuf::from) {
+        Some(root) => {
+            let template = read_scope_json(&state)
+                .ok()
+                .flatten()
+                .filter(|config| config.root == root);
+            let grade = template
+                .as_ref()
+                .map(|config| config.grade.clone())
+                .unwrap_or_else(|| {
+                    if cfg!(target_os = "macos") {
+                        GRADE_D.to_owned()
+                    } else {
+                        GRADE_A.to_owned()
+                    }
+                });
+            let template_path = template.and_then(|config| config.path_env);
+            (root, grade, delegated, template_path)
+        }
+        None => {
+            let Some(template) = read_scope_json(&state)?.filter(|c| {
+                c.grade == GRADE_C || (cfg!(target_os = "macos") && c.grade == GRADE_D)
+            }) else {
+                return Ok(());
+            };
+            (template.root, template.grade, false, template.path_env)
+        }
     };
     let dir = RunDir::open(common, run)?;
     if dir.has("scope.json") {
         return Ok(());
     }
-    let template = read_scope_json(&state)
-        .ok()
-        .flatten()
-        .filter(|config| config.root == root);
-    let template_grade = template.as_ref().map(|config| config.grade.clone());
-    let template_path = template.and_then(|config| config.path_env);
     let path_env = crate::tools::resolved_path_env(&state).or(template_path);
-    let grade = template_grade.unwrap_or_else(|| {
-        if cfg!(target_os = "macos") {
-            GRADE_D.to_owned()
-        } else {
-            GRADE_A.to_owned()
-        }
-    });
     let sj = ScopeJson {
         schema: SCOPE_SCHEMA,
         root,
@@ -778,33 +883,55 @@ pub fn resolve_run_scope(common: &Path, run: &str) -> Result<Option<ResolvedScop
         let Some(sj) = read_scope_json(&state).map_err(map_scope_json_err)? else {
             return Ok(None);
         };
-        let valid_grade = sj.grade == GRADE_A || (cfg!(target_os = "macos") && sj.grade == GRADE_D);
+        let valid_grade = sj.grade == GRADE_A
+            || sj.grade == GRADE_C
+            || (cfg!(target_os = "macos") && sj.grade == GRADE_D);
         if !valid_grade {
             return Err(InitError::NoScope(format!(
                 "unsupported scope grade {:?}",
                 sj.grade
             )));
         }
+        if sj.grade == GRADE_C {
+            return Ok(Some(ResolvedScope {
+                root: None,
+                json: sj,
+            }));
+        }
         let Some(root) = Root::from_template(&state).map_err(map_scope_json_err)? else {
             return Ok(None);
         };
-        return Ok(Some(ResolvedScope { root, json: sj }));
+        return Ok(Some(ResolvedScope {
+            root: Some(root),
+            json: sj,
+        }));
     }
 
-    let Some(root) = Root::ensure_from_run(&run_dir)? else {
+    let Some(sj) = read_run_scope_json(common, run).map_err(map_scope_json_err)? else {
         return Ok(None);
     };
-    let Some(sj) = read_scope_json(&run_dir).map_err(map_scope_json_err)? else {
-        return Ok(None);
-    };
-    let valid_grade = sj.grade == GRADE_A || (cfg!(target_os = "macos") && sj.grade == GRADE_D);
+    let valid_grade = sj.grade == GRADE_A
+        || sj.grade == GRADE_C
+        || (cfg!(target_os = "macos") && sj.grade == GRADE_D);
     if !valid_grade {
         return Err(InitError::NoScope(format!(
             "unsupported scope grade {:?}",
             sj.grade
         )));
     }
-    Ok(Some(ResolvedScope { root, json: sj }))
+    if sj.grade == GRADE_C {
+        return Ok(Some(ResolvedScope {
+            root: None,
+            json: sj,
+        }));
+    }
+    let Some(root) = Root::ensure_from_run(&run_dir)? else {
+        return Ok(None);
+    };
+    Ok(Some(ResolvedScope {
+        root: Some(root),
+        json: sj,
+    }))
 }
 
 // --- Receipt I/O (CONTRACTS.md §4.4, strictly dirfd + O_NOFOLLOW + fsync) ------------------
@@ -936,6 +1063,12 @@ fn write_scope_entry(
     );
     let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_SMALL_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "scope receipt too large",
+        ));
+    }
 
     let tmp_fd = openat(
         &scope_fd,
@@ -1619,7 +1752,7 @@ pub fn publish_abort_intent_with_opts(
 ///
 /// Returns `Ok(true)` ONLY when `frozen 1` is confirmed (or scope is `NoActiveScope`/`Unscoped`,
 /// or `AF_TEST_DISABLE=frozen_wait` is active). Returns `Ok(false)` on `RunScopeLookup::Error`
-/// or if freeze write fails / `frozen 1` is not reached — caller MUST NOT record abort.
+/// or if freeze write fails or `frozen 1` is not reached before `deadline`.
 pub fn confirm_frozen_for_abort(
     lookup: &RunScopeLookup,
     common: &Path,
@@ -1628,6 +1761,9 @@ pub fn confirm_frozen_for_abort(
 ) -> Result<bool, (String, u8)> {
     let sc = match lookup {
         RunScopeLookup::Active { scope, .. } => scope,
+        RunScopeLookup::ActiveGradeC { .. } => {
+            return confirm_frozen_for_abort_grade_c(common, run, deadline);
+        }
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => return Ok(true),
         RunScopeLookup::Error(_) => return Ok(false),
     };
@@ -1637,8 +1773,6 @@ pub fn confirm_frozen_for_abort(
     if freeze_scope(sc, common, run).is_err() {
         return Ok(false);
     }
-    // Share caller's overall budget between initial wait (~60%) and retry kill + re-wait (~40%)
-    // so retry kill ALWAYS gets a turn inside `deadline` (#129 M4, #120 #5).
     let now0 = Instant::now();
     let total_rem = deadline.saturating_duration_since(now0);
     let first_budget = total_rem
@@ -1657,7 +1791,9 @@ pub fn confirm_frozen_for_abort(
     }
     let rem = deadline.saturating_duration_since(now);
     let kill_dl = now + rem.mul_f32(0.5).max(Duration::from_millis(100)).min(rem);
-    let _ = kill_scope(sc, common, run, kill_dl);
+    if let Err(error) = kill_scope(sc, common, run, kill_dl) {
+        eprintln!("af: cannot kill run scope during freeze retry: {error}");
+    }
     if freeze_scope(sc, common, run).is_err() {
         return Ok(false);
     }
@@ -1671,11 +1807,660 @@ pub fn confirm_frozen_for_abort(
     Ok(false)
 }
 
-/// Return true when the repository has an installed `<common>/agent-flow/kit/kit.json`
-/// (`Layout::kit_json`) lacking the `afdesk/1` capability (baseline kit `4543c89`), so
-/// promoted `run.aborted` records stay readable by baseline `#[serde(deny_unknown_fields)]`
-/// readers (#158 M17, #168 M1, #167 M4). Opened via `O_NOFOLLOW | O_NONBLOCK` dirfd chain
-/// with `fstat` regular check and 256 KiB cap so it never blocks on a FIFO under `run.lock`.
+fn confirm_frozen_for_abort_grade_c(
+    common: &Path,
+    run: &str,
+    deadline: Instant,
+) -> Result<bool, (String, u8)> {
+    if seams::disabled("frozen_wait") {
+        return Ok(true);
+    }
+    while Instant::now() < deadline {
+        let frozen =
+            grade_c_group_state(common, run, Some(rustix::process::Signal::STOP), deadline);
+        if matches!(frozen, Ok((_, true)))
+            && matches!(
+                grade_c_group_state(common, run, None, deadline),
+                Ok((_, true))
+            )
+        {
+            seams::fault("freeze.confirmed")?;
+            return Ok(true);
+        }
+        sleep_until(deadline, Duration::from_millis(25));
+    }
+    Ok(false)
+}
+
+pub fn list_grade_c_receipts_checked(
+    common: &Path,
+    run: &str,
+) -> io::Result<Vec<(String, LeafReceipt)>> {
+    list_grade_c_receipts_until(common, run, Instant::now() + KILL_TIMEOUT)
+}
+
+pub(crate) fn list_grade_c_receipts_until(
+    common: &Path,
+    run: &str,
+    deadline: Instant,
+) -> io::Result<Vec<(String, LeafReceipt)>> {
+    check_deadline(deadline)?;
+    let run_fd = match open_run_dirfd(common, run) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut leaf_names = Vec::new();
+    let dir_iter = Dir::read_from(&scope_fd).map_err(io::Error::from)?;
+    for entry in dir_iter {
+        check_deadline(deadline)?;
+        let entry = entry.map_err(io::Error::from)?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if let Some(leaf) = name.strip_suffix(".json")
+            && valid_leaf_name(leaf)
+        {
+            leaf_names.push(leaf.to_owned());
+        }
+    }
+    leaf_names.sort();
+    let mut out = Vec::with_capacity(leaf_names.len());
+    for lname in leaf_names {
+        check_deadline(deadline)?;
+        if let Some(r) = read_receipt_checked(common, run, &lname)? {
+            out.push((lname, r));
+        }
+    }
+    Ok(out)
+}
+
+fn grade_c_boot_id() -> io::Result<String> {
+    read_current_boot_id()
+        .filter(|boot| boot != "unknown")
+        .ok_or_else(|| io::Error::other("cannot read boot ID"))
+}
+
+fn grade_c_receipt_is_current(receipt: &LeafReceipt, boot_id: &str) -> bool {
+    receipt.boot_id == boot_id
+}
+
+fn grade_c_receipt_origin(receipt: &LeafReceipt) -> ProcessOrigin<'_> {
+    ProcessOrigin {
+        launch: receipt.origin.as_deref(),
+        run: &receipt.run,
+        leaf: &receipt.leaf,
+    }
+}
+
+fn grade_c_receipt_group(receipt: &LeafReceipt) -> io::Result<Option<ProcessGroup<'_>>> {
+    if receipt.role == "control" || receipt.leaf.starts_with("control-") {
+        return Ok(None);
+    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid worker group receipt");
+    let Some(child) = receipt.child else {
+        return if receipt.state == "preparing" {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    };
+    let pgid = receipt.pgid.unwrap_or(child.pid);
+    let leader = receipt.leader.unwrap_or(child);
+    let leader_start_time = receipt.leader_start_time.unwrap_or(leader.start_time);
+    if receipt.state != "admitted"
+        || pgid != child.pid
+        || leader != child
+        || leader_start_time != child.start_time
+        || receipt.group_keeper.is_some_and(|keeper| {
+            receipt.sid.is_none()
+                || keeper.pid <= 1
+                || keeper.pid == child.pid
+                || keeper.pid == receipt.supervisor.pid
+                || keeper.start_time < child.start_time
+        })
+    {
+        return Err(invalid());
+    }
+    let supervisor = receipt.role == "worker"
+        && receipt.pgid == Some(pgid)
+        && receipt.leader == Some(child)
+        && receipt.leader_start_time == Some(child.start_time)
+        && receipt.supervisor.pid > 1
+        && receipt.supervisor.pid != child.pid
+        && receipt.supervisor.start_time > 0
+        && receipt.supervisor.start_time <= child.start_time;
+    Ok(Some(ProcessGroup {
+        pgid,
+        leader_start_time,
+        sid: receipt.sid,
+        supervisor: supervisor.then_some((receipt.supervisor.pid, receipt.supervisor.start_time)),
+        keeper: receipt.group_keeper,
+        origin: grade_c_receipt_origin(receipt),
+        witnessed_members: &receipt.witnessed_members,
+    }))
+}
+
+fn checkpoint_grade_c_group(
+    dir: &RunDir,
+    run: &str,
+    leaf: &str,
+    supervisor: ProcessStamp,
+    child: ProcessIdentity,
+) -> io::Result<()> {
+    let common = dir.common();
+    let Some(mut receipt) = read_receipt_checked(common, run, leaf)? else {
+        return Ok(());
+    };
+    if receipt.supervisor != supervisor
+        || receipt.boot_id != grade_c_boot_id()?
+        || receipt.child
+            != Some(ProcessStamp {
+                pid: child.pid,
+                start_time: child.start_time,
+            })
+    {
+        return Ok(());
+    }
+
+    let Some(group) = grade_c_receipt_group(&receipt)? else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + KILL_TIMEOUT;
+    let table = ProcessTable::read(deadline)?;
+    let members = table.group_members(group, deadline)?.members;
+    if members.is_empty() {
+        return Ok(());
+    }
+    let _lock = dir.lock_timeout(CLEANUP_LOCK_TIMEOUT)?;
+    if read_receipt_checked(common, run, leaf)?.as_ref() != Some(&receipt) {
+        return Ok(());
+    }
+    receipt.witnessed_members.extend(
+        members
+            .into_iter()
+            .map(|member| (member.pid, member.start_time)),
+    );
+    write_receipt(common, run, &receipt)
+}
+
+fn grade_c_uncertain_group() -> io::Error {
+    io::Error::other("cannot verify worker group identity")
+}
+
+enum GradeCTarget<'a> {
+    Group(ProcessGroup<'a>, GroupMember),
+    Pid(u32, u64),
+}
+
+impl GradeCTarget<'_> {
+    fn stamp(&self) -> (u32, u64) {
+        match *self {
+            Self::Group(_, member) => (member.pid, member.start_time),
+            Self::Pid(pid, start_time) => (pid, start_time),
+        }
+    }
+
+    fn pin(&self) -> Option<PinnedProcess> {
+        match *self {
+            Self::Group(group, member) => pin_group_member(group, member),
+            Self::Pid(pid, start_time) => pin_verified_pid(pid, start_time),
+        }
+    }
+}
+
+#[derive(Default)]
+struct GradeCTargets<'a> {
+    members: Vec<GradeCTarget<'a>>,
+    keepers: Vec<ProcessGroup<'a>>,
+    uncertain: bool,
+}
+
+impl GradeCTargets<'_> {
+    fn count(&self) -> io::Result<usize> {
+        if self.uncertain {
+            return Err(grade_c_uncertain_group());
+        }
+        Ok(self.members.len())
+    }
+
+    fn needs_cleanup(&self) -> bool {
+        self.uncertain || !self.members.is_empty() || !self.keepers.is_empty()
+    }
+
+    fn retire_keepers(&self, deadline: Instant) -> io::Result<bool> {
+        if self.count()? != 0 {
+            return Ok(false);
+        }
+        for group in &self.keepers {
+            if !retire_group_keeper(*group, deadline)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn grade_c_targets<'a>(
+    receipts: &[&'a LeafReceipt],
+    roots: &[PathBuf],
+    deadline: Instant,
+) -> io::Result<GradeCTargets<'a>> {
+    let table = ProcessTable::read(deadline)?;
+    let mut seen = BTreeSet::new();
+    let mut targets = GradeCTargets::default();
+    for receipt in receipts {
+        check_deadline(deadline)?;
+        if receipt.role == "control" || receipt.leaf.starts_with("control-") {
+            if let Some(child) = receipt.child
+                && receipt.role == "control"
+                && receipt.leaf == format!("control-{}", child.pid)
+                && child == receipt.supervisor
+                && child.pid != std::process::id()
+            {
+                match process_stamp_live(child.pid, child.start_time) {
+                    Ok(true) if seen.insert(child.pid) => targets
+                        .members
+                        .push(GradeCTarget::Pid(child.pid, child.start_time)),
+                    Ok(_) => {}
+                    Err(_) => targets.uncertain = true,
+                }
+            }
+            continue;
+        }
+        let group = match grade_c_receipt_group(receipt) {
+            Ok(Some(group)) => group,
+            Ok(None) => continue,
+            Err(_) => {
+                targets.uncertain = true;
+                continue;
+            }
+        };
+        let scan = table.group_members(group, deadline)?;
+        targets.uncertain |= scan.uncertain;
+        if scan.keeper_live {
+            targets.keepers.push(group);
+        }
+        for member in scan.members {
+            if member.pid != receipt.supervisor.pid && seen.insert(member.pid) {
+                targets.members.push(GradeCTarget::Group(group, member));
+            }
+        }
+        let Some(child) = receipt.child else {
+            continue;
+        };
+        for (pid, start_time) in table.worktree_descendants(
+            roots,
+            (child.pid, child.start_time),
+            (receipt.supervisor.pid, receipt.supervisor.start_time),
+            grade_c_receipt_origin(receipt),
+            deadline,
+        )? {
+            if group
+                .keeper
+                .is_none_or(|keeper| keeper.pid != pid || keeper.start_time != start_time)
+                && seen.insert(pid)
+            {
+                targets.members.push(GradeCTarget::Pid(pid, start_time));
+            }
+        }
+    }
+    Ok(targets)
+}
+
+pub(crate) fn count_grade_c_leaf_members(
+    common: &Path,
+    run: &str,
+    receipt: &LeafReceipt,
+    worktree: Option<&Path>,
+    deadline: Instant,
+) -> io::Result<usize> {
+    grade_c_leaf_targets(common, run, receipt, worktree, deadline)?.count()
+}
+
+fn grade_c_leaf_targets<'a>(
+    common: &Path,
+    run: &str,
+    receipt: &'a LeafReceipt,
+    worktree: Option<&Path>,
+    deadline: Instant,
+) -> io::Result<GradeCTargets<'a>> {
+    check_deadline(deadline)?;
+    let boot_id = grade_c_boot_id()?;
+    if !grade_c_receipt_is_current(receipt, &boot_id) {
+        return Ok(GradeCTargets::default());
+    }
+    let roots = grade_c_search_roots(common, run, worktree);
+    grade_c_targets(&[receipt], &roots, deadline)
+}
+
+fn grade_c_leaf_has_members(
+    common: &Path,
+    run: &str,
+    wt_opt: Option<&Path>,
+    receipt: &LeafReceipt,
+) -> bool {
+    let deadline = Instant::now() + KILL_TIMEOUT;
+    grade_c_leaf_targets(common, run, receipt, wt_opt, deadline)
+        .map_or(true, |targets| targets.needs_cleanup())
+}
+
+fn grade_c_search_roots(common: &Path, run: &str, worktree: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<_> = worktree.map(Path::to_path_buf).into_iter().collect();
+    if let Some(candidate) = common
+        .parent()
+        .map(|parent| parent.join(format!("int-{run}")))
+        && !roots.contains(&candidate)
+    {
+        roots.push(candidate);
+    }
+    let sr = read_pinned_state_root_strict(common, run);
+    if let Some(state_root) = sr.as_path()
+        && let Ok(bytes) = crate::control::read_regular_file_limited(
+            &common.join("agent-flow").join("repo-id"),
+            128,
+        )
+        && let Ok(rid) = std::str::from_utf8(&bytes)
+    {
+        let trimmed = rid.trim();
+        if !trimmed.is_empty() {
+            let wt = state_root
+                .join("worktrees")
+                .join(trimmed)
+                .join(format!("int-{run}"));
+            if !roots.iter().any(|p| p == &wt) {
+                roots.push(wt);
+            }
+            roots.push(state_root.join("verify").join(trimmed).join(run));
+        }
+    }
+    roots
+}
+
+fn find_run_worktree_path(common: &Path, run: &str) -> Option<PathBuf> {
+    if let Ok(Some(bytes)) = crate::control::read_run_ledger_checked(common, run) {
+        let read = af_core::read(&bytes, run);
+        if let Some((_, path, _, _)) = runsel::integration_ws(&read.ledger.records) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+pub(crate) fn grade_c_group_state(
+    common: &Path,
+    run: &str,
+    signal: Option<rustix::process::Signal>,
+    deadline: Instant,
+) -> io::Result<(bool, bool)> {
+    check_deadline(deadline)?;
+    let receipts = list_grade_c_receipts_until(common, run, deadline)?;
+    let boot_id = grade_c_boot_id()?;
+    let mut populated = false;
+    let mut frozen = true;
+    let mut uncertain = false;
+    let table = ProcessTable::read(deadline)?;
+    for (_, receipt) in &receipts {
+        check_deadline(deadline)?;
+        if !grade_c_receipt_is_current(receipt, &boot_id) {
+            continue;
+        }
+        let group = match grade_c_receipt_group(receipt) {
+            Ok(Some(group)) => group,
+            Ok(None) => continue,
+            Err(_) => {
+                uncertain = true;
+                continue;
+            }
+        };
+        let scan = table.group_members(group, deadline)?;
+        uncertain |= scan.uncertain;
+        for member in scan.members {
+            if member.pid == receipt.supervisor.pid {
+                continue;
+            }
+            populated = true;
+            frozen &= member.stopped;
+            if let Some(sig) = signal {
+                signal_group_member(group, member, sig, deadline);
+            }
+        }
+    }
+    if uncertain {
+        return Err(grade_c_uncertain_group());
+    }
+    Ok((populated, frozen))
+}
+
+pub(crate) fn freeze_grade_c_run(common: &Path, run: &str, deadline: Instant) -> io::Result<()> {
+    let confirm_dl = deadline.min(Instant::now() + Duration::from_millis(200));
+    loop {
+        match grade_c_group_state(common, run, Some(rustix::process::Signal::STOP), deadline)? {
+            (false, _) | (true, true) => return Ok(()),
+            (true, false) if Instant::now() >= confirm_dl => return Ok(()),
+            (true, false) => sleep_until(confirm_dl, Duration::from_millis(10)),
+        }
+    }
+}
+
+pub(crate) fn is_grade_c_run_frozen(common: &Path, run: &str, deadline: Instant) -> bool {
+    matches!(
+        grade_c_group_state(common, run, None, deadline),
+        Ok((true, true))
+    )
+}
+
+pub(crate) fn thaw_grade_c_run(common: &Path, run: &str, deadline: Instant) -> io::Result<()> {
+    grade_c_group_state(common, run, Some(rustix::process::Signal::CONT), deadline).map(|_| ())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GradeCKillMode<'a> {
+    Graceful,
+    PreRecordGraceful,
+    Sweep { worktree: Option<&'a Path> },
+    Interrupted { worktree: Option<&'a Path> },
+}
+
+const GRADE_C_TERM_GRACE: Duration = Duration::from_secs(2);
+
+fn sleep_until(deadline: Instant, interval: Duration) {
+    std::thread::sleep(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(interval),
+    );
+}
+
+fn kill_grade_c_leaves(
+    common: &Path,
+    run: &str,
+    receipts: &[&LeafReceipt],
+    deadline: Instant,
+    mode: GradeCKillMode<'_>,
+) -> io::Result<bool> {
+    use rustix::process::Signal;
+
+    if receipts.is_empty() {
+        return Ok(true);
+    }
+    check_deadline(deadline)?;
+    let boot_id = grade_c_boot_id()?;
+    let receipts: Vec<_> = receipts
+        .iter()
+        .copied()
+        .filter(|receipt| grade_c_receipt_is_current(receipt, &boot_id))
+        .collect();
+    if receipts.is_empty() {
+        return Ok(true);
+    }
+    let resolved_worktree;
+    let worktree = match mode {
+        GradeCKillMode::Graceful | GradeCKillMode::PreRecordGraceful => {
+            resolved_worktree = find_run_worktree_path(common, run);
+            resolved_worktree.as_deref()
+        }
+        GradeCKillMode::Sweep { worktree } | GradeCKillMode::Interrupted { worktree } => worktree,
+    };
+    let roots = grade_c_search_roots(common, run, worktree);
+    let targets = loop {
+        let targets = match grade_c_targets(&receipts, &roots, deadline) {
+            Ok(targets) => targets,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !targets.members.is_empty() {
+            break targets;
+        }
+        match targets.retire_keepers(deadline) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        sleep_until(deadline, Duration::from_millis(25));
+    };
+    let mut tracked = BTreeMap::new();
+    pin_grade_c_targets(&targets, &mut tracked, deadline)?;
+    if matches!(mode, GradeCKillMode::Sweep { .. })
+        && Instant::now() + GRADE_C_TERM_GRACE >= deadline
+    {
+        return Ok(false);
+    }
+    for process in tracked.values() {
+        check_deadline(deadline)?;
+        process.signal(Signal::TERM, deadline);
+        if matches!(mode, GradeCKillMode::PreRecordGraceful) {
+            process.signal(Signal::CONT, deadline);
+        }
+    }
+    let now = Instant::now();
+    let term_deadline = if matches!(mode, GradeCKillMode::Interrupted { .. }) {
+        let reserve = (deadline.saturating_duration_since(now) / 2).min(Duration::from_millis(600));
+        (now + GRADE_C_TERM_GRACE).min(deadline - reserve)
+    } else {
+        now + GRADE_C_TERM_GRACE
+    };
+
+    let wait_deadline = term_deadline.min(deadline);
+    while Instant::now() < wait_deadline {
+        sleep_until(wait_deadline, Duration::from_millis(25));
+        if Instant::now() >= wait_deadline {
+            break;
+        }
+        match grade_c_targets(&receipts, &roots, wait_deadline) {
+            Ok(current) => {
+                pin_grade_c_targets(&current, &mut tracked, deadline)?;
+                if current.members.is_empty()
+                    && tracked.is_empty()
+                    && current.retire_keepers(wait_deadline).unwrap_or(false)
+                {
+                    return Ok(true);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if Instant::now() < term_deadline || Instant::now() >= deadline {
+        return Ok(false);
+    }
+
+    loop {
+        for process in tracked.values() {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            process.signal(Signal::KILL, deadline);
+        }
+        sleep_until(deadline, Duration::from_millis(25));
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        match grade_c_targets(&receipts, &roots, deadline) {
+            Ok(current) => {
+                pin_grade_c_targets(&current, &mut tracked, deadline)?;
+                if current.members.is_empty() && tracked.is_empty() {
+                    match current.retire_keepers(deadline) {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {}
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(false),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn pin_grade_c_targets(
+    targets: &GradeCTargets<'_>,
+    tracked: &mut BTreeMap<(u32, u64), PinnedProcess>,
+    deadline: Instant,
+) -> io::Result<()> {
+    tracked.retain(|_, process| process.live());
+    for target in &targets.members {
+        check_deadline(deadline)?;
+        let stamp = target.stamp();
+        if let std::collections::btree_map::Entry::Vacant(entry) = tracked.entry(stamp)
+            && let Some(process) = target.pin()
+        {
+            entry.insert(process);
+        }
+    }
+    Ok(())
+}
+
+pub fn kill_grade_c_leaf(
+    common: &Path,
+    run: &str,
+    receipt: &LeafReceipt,
+    deadline: Instant,
+) -> io::Result<bool> {
+    kill_grade_c_leaf_with_mode(common, run, receipt, deadline, GradeCKillMode::Graceful)
+}
+
+pub(crate) fn kill_grade_c_leaf_with_mode(
+    common: &Path,
+    run: &str,
+    receipt: &LeafReceipt,
+    deadline: Instant,
+    mode: GradeCKillMode<'_>,
+) -> io::Result<bool> {
+    kill_grade_c_leaves(common, run, &[receipt], deadline, mode)
+}
+
+pub(crate) fn kill_grade_c_run(
+    common: &Path,
+    run: &str,
+    deadline: Instant,
+    mode: GradeCKillMode<'_>,
+) -> io::Result<bool> {
+    let pairs = list_grade_c_receipts_until(common, run, deadline)?;
+    let receipts: Vec<_> = pairs.iter().map(|(_, receipt)| receipt).collect();
+    kill_grade_c_leaves(common, run, &receipts, deadline, mode)
+}
+
+pub(crate) fn kill_grade_c_run_for_abort(
+    common: &Path,
+    run: &str,
+    deadline: Instant,
+) -> Result<(), (String, u8)> {
+    if let Err(error) = freeze_grade_c_run(common, run, deadline) {
+        eprintln!("af: cannot freeze run scope before kill: {error}");
+    }
+    seams::fault("abort.frozen")?;
+    if let Err(error) = kill_grade_c_run(common, run, deadline, GradeCKillMode::PreRecordGraceful) {
+        eprintln!("af: cannot kill run scope before reconciliation: {error}");
+    }
+    Ok(())
+}
+
 pub(crate) fn kit_lacks_afdesk_cap(common: &Path) -> bool {
     let Ok(common_fd) = open(
         common,
@@ -1732,9 +2517,6 @@ fn aborted_promotion_record(
     baseline_compat: bool,
 ) -> Map<String, Value> {
     let actor = json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}});
-    // Omit default `cause: "user"` per CONTRACTS.md §2(1); omit `via`/`cause`
-    // only on baseline kits lacking `afdesk/1` so baseline readers can still
-    // parse the promoted ledger (#158 M17).
     let mut payload = json!({
         "authorized_by": principal.authorized_by(),
         "recorded_by": {"kind": "controller"},
@@ -1750,12 +2532,7 @@ fn aborted_promotion_record(
     record
 }
 
-/// Promote a pending `abort.intent` into `run.aborted{via: "promotion"}` while
-/// holding `run.lock` (CONTRACTS.md §6.5). Callers MUST be out-of-scope.
-///
-/// Returns `Ok(true)` if `run.aborted` was recorded (or already ended),
-/// `Ok(false)` if `frozen 1` could not be confirmed (caller MUST NOT treat the
-/// run as promoted).
+/// Outcome of promoting a pending `abort.intent` into `run.aborted`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromoteIntentOutcome {
     Promoted,
@@ -2601,41 +3378,6 @@ pub(crate) fn has_residual_verify_or_cache(
 /// Drive aborted-run convergence (`reconcile_one_run`): retries up to 60s when
 /// `LockHolderPending` (CONTRACTS.md §4.5, §12), and strictly bounds non-lock
 /// retries to 10s (passing `non_lock_cap` into each non-lock attempt, #129 M8).
-#[cfg(target_os = "linux")]
-fn is_live_non_stopped_abort_process(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some(close) = stat.rfind(')') else {
-        return false;
-    };
-    let state = stat[close + 1..].trim_start().as_bytes().first().copied();
-    if matches!(state, None | Some(b'Z' | b'X' | b'x' | b'T' | b't')) {
-        return false;
-    }
-    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-        return false;
-    };
-    cmdline.split(|&b| b == 0).any(|arg| arg == b"abort")
-}
-
-#[cfg(target_os = "macos")]
-fn is_live_non_stopped_abort_process(pid: u32) -> bool {
-    let Ok(raw_pid) = i32::try_from(pid) else {
-        return false;
-    };
-    if !af_sandbox::groups::proc_is_alive_not_stopped(raw_pid, None) {
-        return false;
-    }
-    af_sandbox::groups::proc_args_and_env(raw_pid)
-        .is_some_and(|(args, _)| args.iter().any(|a| a == "abort"))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn is_live_non_stopped_abort_process(_pid: u32) -> bool {
-    false
-}
-
 fn drive_intent_takeover(
     leader: &Path,
     common: &Path,
@@ -2649,18 +3391,34 @@ fn drive_intent_takeover(
         };
     }
     let lock_cap = Instant::now() + SUP_RECONCILE_CAP;
+    let grade_c = matches!(
+        lookup_run_scope(common, run),
+        RunScopeLookup::ActiveGradeC { .. }
+    );
     if yield_for_live_abort
         && let Ok(Some(intent)) = read_abort_intent(common, run)
         && intent.by.as_deref() != Some("worker")
         && let Some(ab_pid) = intent.pid
         && ab_pid != std::process::id()
+        && let Some(ab_start) = start_time_of(ab_pid)
     {
-        let yield_dl = lock_cap.min(Instant::now() + Duration::from_secs(2));
-        while Instant::now() < yield_dl
-            && !af_sandbox::interrupted()
-            && is_live_non_stopped_abort_process(ab_pid)
-        {
+        let live_abort = || {
+            crate::control::pid_is_alive_not_stopped(ab_pid, Some(ab_start), None)
+                && crate::control::is_live_abort_holder(ab_pid, Some(ab_start), None)
+        };
+        let yield_dl = if grade_c {
+            lock_cap
+        } else {
+            lock_cap.min(Instant::now() + Duration::from_secs(2))
+        };
+        while Instant::now() < yield_dl && !af_sandbox::interrupted() && live_abort() {
             std::thread::sleep(Duration::from_millis(20));
+        }
+        if grade_c && (af_sandbox::interrupted() || Instant::now() >= lock_cap) {
+            return LeafCleanupStatus {
+                emptied: false,
+                removed: false,
+            };
         }
     }
     let non_lock_cap = lock_cap.min(Instant::now() + Duration::from_secs(10));
@@ -2671,6 +3429,14 @@ fn drive_intent_takeover(
         } else {
             lock_cap.min(Instant::now() + Duration::from_secs(10))
         };
+        if grade_c
+            && crate::reconcile::grade_c_terminal_cleanup_complete(leader, common, run, attempt_dl)
+        {
+            return LeafCleanupStatus {
+                emptied: true,
+                removed: true,
+            };
+        }
         let mut done_items = Vec::new();
         let mut pending_items = Vec::new();
         let _ = crate::reconcile::reconcile_one_run(
@@ -2759,11 +3525,22 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
 
 // --- `af scope init` -----------------------------------------------------------------------
 
-fn run_init(root_arg: Option<&Path>, delegate: bool) -> Outcome {
+fn run_init(root_arg: Option<&Path>, delegate: bool, grade_arg: Option<&str>) -> Outcome {
+    if let Some(g) = grade_arg
+        && !matches!(g, GRADE_A | GRADE_C)
+    {
+        return Err((format!("no_scope: unsupported scope grade: {g}"), 78));
+    }
     let env = af_install::state_root::Env::from_process();
     let state = af_install::state_root::state_root(&env)
         .map_err(|e| (format!("scope init: cannot resolve state root: {e}"), 1))?;
     if delegate {
+        if grade_arg.is_some() || root_arg.is_some() {
+            return Err((
+                "no_scope: --delegate cannot be combined with --root or --grade".to_owned(),
+                78,
+            ));
+        }
         run_init_delegate(&state)
     } else {
         run_init_with(
@@ -2771,9 +3548,13 @@ fn run_init(root_arg: Option<&Path>, delegate: bool) -> Outcome {
             &state,
             root_arg,
             |st, r| {
-                let root = Root::init_checked(st, r)?;
-                let hint = join_self_hint(&root);
-                Ok((root.path().to_path_buf(), root.grade().to_owned(), hint))
+                if grade_arg == Some("C") {
+                    Root::init_grade_c(st, r)
+                } else {
+                    let root = Root::init_checked(st, r)?;
+                    let hint = join_self_hint(&root);
+                    Ok((root.path().to_path_buf(), root.grade().to_owned(), hint))
+                }
             },
         )
     }
@@ -3170,20 +3951,14 @@ fn run_init_with(
             if let Some(hint) = hint {
                 let _ = writeln!(io::stderr().lock(), "af: note: {hint}");
             }
-            let body = if grade == GRADE_D || grade == "C" {
-                json!({
-                    "schema": SCOPE_SCHEMA,
-                    "root": root_path,
-                    "grade": grade,
-                    "guarantee": "best_effort",
-                })
-            } else {
-                json!({
-                    "schema": SCOPE_SCHEMA,
-                    "root": root_path,
-                    "grade": grade,
-                })
-            };
+            let mut body = json!({
+                "schema": SCOPE_SCHEMA,
+                "root": root_path,
+                "grade": grade,
+            });
+            if grade == GRADE_C || grade == GRADE_D {
+                body["guarantee"] = json!("best_effort");
+            }
             Ok((line(&body), 0))
         }
         Err(InitError::NoScope(why)) => Err((format!("no_scope: {why}"), 78)),
@@ -4022,33 +4797,143 @@ fn execute_gated(
             };
 
             // Step 4: inspect existing `worker-*` leaves via `open_scope` (NO mkdir!).
-            let leaves = if resolved.json.grade == GRADE_D {
-                let names = list_receipt_names(&repo.common, req.run)
-                    .map_err(|e| (format!("scope exec: cannot list receipts: {e}"), 1))?;
-                let scope = resolved
-                    .root
-                    .scope(req.run)
-                    .map_err(|e| (format!("scope exec: open scope for leaves: {e}"), 1))?;
-                names
-                    .into_iter()
-                    .map(|name| scope.leaf(&name))
-                    .collect::<io::Result<Vec<_>>>()
-                    .map_err(|e| (format!("scope exec: open receipt leaf: {e}"), 1))?
-            } else {
-                let existing_scope = resolved
-                    .root
-                    .open_scope(req.run)
-                    .map_err(|e| (format!("scope exec: open scope: {e}"), 1))?;
-                match &existing_scope {
-                    Some(sc) => sc
-                        .leaves()
-                        .map_err(|e| (format!("scope exec: cannot list leaves: {e}"), 1))?,
-                    None => Vec::new(),
+            let leaves = if let Some(ref rt) = resolved.root {
+                if resolved.json.grade == GRADE_D {
+                    let names = list_receipt_names(&repo.common, req.run)
+                        .map_err(|e| (format!("scope exec: cannot list receipts: {e}"), 1))?;
+                    let scope = rt
+                        .scope(req.run)
+                        .map_err(|e| (format!("scope exec: open scope for leaves: {e}"), 1))?;
+                    names
+                        .into_iter()
+                        .map(|name| scope.leaf(&name))
+                        .collect::<io::Result<Vec<_>>>()
+                        .map_err(|e| (format!("scope exec: open receipt leaf: {e}"), 1))?
+                } else {
+                    let existing_scope = rt
+                        .open_scope(req.run)
+                        .map_err(|e| (format!("scope exec: open scope: {e}"), 1))?;
+                    match &existing_scope {
+                        Some(sc) => sc
+                            .leaves()
+                            .map_err(|e| (format!("scope exec: cannot list leaves: {e}"), 1))?,
+                        None => Vec::new(),
+                    }
                 }
+            } else {
+                Vec::new()
             };
 
             let mut need_wait_for_old_sup = false;
             let mut cleared_orphan = false;
+            if resolved.root.is_none() {
+                let wt_opt = find_run_worktree_path(&repo.common, req.run);
+                let receipts = list_grade_c_receipts_checked(&repo.common, req.run)
+                    .map_err(|e| (format!("scope exec: cannot list receipts: {e}"), 1))?;
+                for (existing_leaf_name, receipt) in receipts {
+                    if !existing_leaf_name.starts_with("worker-") {
+                        continue;
+                    }
+                    let sup_alive = receipt_supervisor_alive(&receipt);
+                    let deadline = Instant::now() + KILL_TIMEOUT;
+                    let scan = || {
+                        grade_c_leaf_targets(
+                            &repo.common,
+                            req.run,
+                            &receipt,
+                            wt_opt.as_deref(),
+                            deadline,
+                        )
+                    };
+                    let targets = scan();
+                    if sup_alive {
+                        let members_absent = |targets: &GradeCTargets<'_>| {
+                            matches!(targets.count(), Ok(0))
+                                && receipt.child.is_none_or(|child| {
+                                    matches!(
+                                        process_stamp_live(child.pid, child.start_time),
+                                        Ok(false)
+                                    )
+                                })
+                        };
+                        let Some(targets) = targets.ok().filter(members_absent) else {
+                            drop(lock);
+                            return refuse(
+                                req.status,
+                                "already_running",
+                                2,
+                                format!(
+                                    "worker leaf {} already has active members",
+                                    existing_leaf_name
+                                ),
+                            );
+                        };
+                        if !seams::disabled("gate_live_sup") {
+                            need_wait_for_old_sup = true;
+                        } else {
+                            for group in targets.keepers {
+                                let retired = match retire_group_keeper_if(group, deadline, || {
+                                    Ok(members_absent(&scan()?))
+                                }) {
+                                    Ok(retired) => retired,
+                                    Err(e) if e.kind() == io::ErrorKind::TimedOut => false,
+                                    Err(e) => {
+                                        return Err((
+                                            format!("scope exec: retire old worker keeper: {e}"),
+                                            1,
+                                        ));
+                                    }
+                                };
+                                if !retired {
+                                    drop(lock);
+                                    return refuse(
+                                        req.status,
+                                        "already_running",
+                                        2,
+                                        format!(
+                                            "worker leaf {existing_leaf_name} could not retire its keeper"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if targets.map_or(true, |targets| targets.needs_cleanup()) {
+                        if Instant::now() >= orphan_deadline {
+                            drop(lock);
+                            return Err((
+                                format!(
+                                    "scope exec: timed out clearing orphan leaf {}",
+                                    existing_leaf_name
+                                ),
+                                1,
+                            ));
+                        }
+                        let rem = orphan_deadline.saturating_duration_since(Instant::now());
+                        let emptied = kill_grade_c_leaf(
+                            &repo.common,
+                            req.run,
+                            &receipt,
+                            Instant::now() + rem,
+                        )
+                        .map_err(|e| (format!("scope exec: kill orphan leaf: {e}"), 1))?;
+                        if !emptied {
+                            drop(lock);
+                            return Err((
+                                format!(
+                                    "scope exec: failed to empty orphan leaf {}",
+                                    existing_leaf_name
+                                ),
+                                1,
+                            ));
+                        }
+                    }
+                    remove_receipt_checked(&repo.common, req.run, &existing_leaf_name)
+                        .map_err(|e| (format!("scope exec: remove orphan receipt: {e}"), 1))?;
+                    cleared_orphan = true;
+                }
+            }
             for existing in leaves {
                 if !existing.name().starts_with("worker-") {
                     continue;
@@ -4197,16 +5082,20 @@ fn execute_gated(
     retire_previous_worker_runtime(&repo.common, req.run, &leaf_name)
         .map_err(|e| (format!("scope exec: retire worker runtime: {e}"), 1))?;
     // Step 5: ONLY NOW create `run-<id>` scope and `worker-<attempt>` leaf, write `preparing` receipt.
-    let scope = resolved
-        .root
-        .scope(req.run)
-        .map_err(|e| (format!("scope exec: cannot create scope: {e}"), 1))?;
-    let leaf = scope.leaf(&leaf_name).map_err(|e| {
-        (
-            format!("scope exec: cannot create leaf {leaf_name}: {e}"),
-            1,
-        )
-    })?;
+    let leaf = if let Some(ref rt) = resolved.root {
+        let scope = rt
+            .scope(req.run)
+            .map_err(|e| (format!("scope exec: cannot create scope: {e}"), 1))?;
+        let l = scope.leaf(&leaf_name).map_err(|e| {
+            (
+                format!("scope exec: cannot create leaf {leaf_name}: {e}"),
+                1,
+            )
+        })?;
+        Some(l)
+    } else {
+        None
+    };
 
     let sup_stamp = self_process_stamp().map_err(|e| {
         (
@@ -4214,8 +5103,18 @@ fn execute_gated(
             1,
         )
     })?;
-    let boot_id = current_boot_id();
+    let boot_id = if leaf.is_none() {
+        grade_c_boot_id().map_err(|e| (format!("scope exec: {e}"), 1))?
+    } else {
+        current_boot_id()
+    };
     let created = now_unix_secs();
+    let origin = if leaf.is_none() {
+        let id = seams::uuidv7().map_err(|e| (format!("cannot identify worker launch: {e}"), 1))?;
+        Some(format!("{}:{}:{id}", sup_stamp.pid, sup_stamp.start_time))
+    } else {
+        None
+    };
     let safe_argv = safe_argv0(&req.argv[0]);
 
     // Hold `run.lock` across Step 5 receipt write and Step 6 `admit(...)`, releasing it
@@ -4275,9 +5174,15 @@ fn execute_gated(
         pgid_leader_start_time: None,
         worktree: leaf_worktree.clone(),
         argv0: safe_argv.clone(),
+        leader: None,
+        leader_start_time: None,
+        sid: None,
+        origin: origin.clone(),
+        group_keeper: None,
+        witnessed_members: BTreeSet::new(),
     };
     if let Err(e) = write_receipt(&repo.common, req.run, &preparing) {
-        let _ = leaf.remove();
+        let _ = leaf.as_ref().map(|l| l.remove());
         return Err((
             format!("scope exec: cannot write preparing receipt: {e}"),
             1,
@@ -4291,7 +5196,7 @@ fn execute_gated(
         &worker_runtime_parent(&repo.common, req.run),
     )
     .map_err(|e| {
-        let _ = leaf.remove();
+        let _ = leaf.as_ref().map(|l| l.remove());
         (format!("scope exec: worker runtime directory: {e}"), 1)
     })?;
 
@@ -4323,7 +5228,9 @@ fn execute_gated(
 
     let watcher_handle = if !seams::disabled("sup_watch") {
         let watch_leaf = leaf
-            .try_clone()
+            .as_ref()
+            .map(|l| l.try_clone())
+            .transpose()
             .map_err(|e| (format!("scope exec: clone leaf for watcher: {e}"), 1))?;
         let wa = Arc::clone(&watch_active);
         let ws = Arc::clone(&watch_stop);
@@ -4331,6 +5238,7 @@ fn execute_gated(
         let _ = &run_dir_path;
         let common_c = repo.common.clone();
         let run_c = req.run.to_owned();
+        let leaf_name_w = leaf_name.clone();
         let watch_dir = RunDir::open(&repo.common, req.run).ok();
         Some(std::thread::spawn(move || {
             let (lock, cv) = &*ws;
@@ -4342,13 +5250,30 @@ fn execute_gated(
                 if wa.load(Ordering::Acquire) && intent_present {
                     it.store(true, Ordering::Release);
                     drop(stopped);
-                    let emptied = kill_leaf(
-                        &watch_leaf,
-                        &common_c,
-                        &run_c,
-                        Instant::now() + KILL_TIMEOUT,
-                    )
-                    .unwrap_or(false);
+                    let emptied = if let Some(ref wl) = watch_leaf {
+                        kill_leaf(wl, &common_c, &run_c, Instant::now() + KILL_TIMEOUT)
+                            .unwrap_or(false)
+                    } else {
+                        match read_receipt_checked(&common_c, &run_c, &leaf_name_w)
+                            .ok()
+                            .flatten()
+                        {
+                            Some(rec) => kill_grade_c_leaf(
+                                &common_c,
+                                &run_c,
+                                &rec,
+                                Instant::now() + KILL_TIMEOUT,
+                            )
+                            .unwrap_or(false),
+                            None => kill_grade_c_run(
+                                &common_c,
+                                &run_c,
+                                Instant::now() + KILL_TIMEOUT,
+                                GradeCKillMode::Graceful,
+                            )
+                            .unwrap_or(false),
+                        }
+                    };
                     if emptied {
                         break;
                     }
@@ -4527,6 +5452,108 @@ fn execute_gated(
             Ok(LeafCleanupStatus { emptied, removed })
         };
 
+    let group_cleanup_fn = |reason: PostCleanupReason| -> io::Result<LeafCleanupStatus> {
+        {
+            let (lock, cv) = &*watch_stop;
+            if let Ok(mut stopped) = lock.lock() {
+                *stopped = true;
+            }
+            cv.notify_all();
+        }
+        let kill_leaf_rec = |rec_opt: Option<&LeafReceipt>| -> bool {
+            if let Some(r) = rec_opt {
+                kill_grade_c_leaf(&repo.common, req.run, r, Instant::now() + KILL_TIMEOUT)
+                    .unwrap_or(false)
+            } else if let Ok(Some(r)) = read_receipt_checked(&repo.common, req.run, &leaf_name) {
+                kill_grade_c_leaf(&repo.common, req.run, &r, Instant::now() + KILL_TIMEOUT)
+                    .unwrap_or(false)
+            } else {
+                true
+            }
+        };
+        let saw_intent = intent_triggered.load(Ordering::Acquire)
+            || dir.has_checked("abort.intent").unwrap_or(true);
+        if saw_intent && !seams::disabled("sup_watch") {
+            let _ = kill_leaf_rec(None);
+            return Ok(drive_intent_takeover(
+                &repo.leader,
+                &repo.common,
+                req.run,
+                true,
+            ));
+        }
+        if reason == PostCleanupReason::ChildExited {
+            seams::fault("sup.child_exited").map_err(|(m, _)| io::Error::other(m))?;
+        }
+        if seams::disabled("sup_identity") {
+            let emptied = kill_leaf_rec(None);
+            if emptied {
+                let _ = remove_receipt_checked(&repo.common, req.run, &leaf_name);
+            }
+            return Ok(LeafCleanupStatus {
+                emptied,
+                removed: emptied,
+            });
+        }
+        let Ok(cleanup_lock) = dir.lock_timeout(CLEANUP_LOCK_TIMEOUT) else {
+            return Ok(LeafCleanupStatus {
+                emptied: false,
+                removed: false,
+            });
+        };
+        if dir.has_checked("abort.intent").unwrap_or(true) && !seams::disabled("sup_watch") {
+            drop(cleanup_lock);
+            let _ = kill_leaf_rec(None);
+            return Ok(drive_intent_takeover(
+                &repo.leader,
+                &repo.common,
+                req.run,
+                true,
+            ));
+        }
+        let expected_child = admitted_child.lock().ok().and_then(|g| *g);
+        let rec = match read_receipt_checked(&repo.common, req.run, &leaf_name) {
+            Ok(Some(r)) => {
+                let mine = r.supervisor == sup_stamp
+                    && r.boot_id == boot_id
+                    && match (expected_child, r.child) {
+                        (Some(exp), Some(actual)) => exp == actual,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                if !mine {
+                    drop(cleanup_lock);
+                    return Ok(LeafCleanupStatus {
+                        emptied: true,
+                        removed: true,
+                    });
+                }
+                r
+            }
+            Ok(None) => {
+                drop(cleanup_lock);
+                return Ok(LeafCleanupStatus {
+                    emptied: true,
+                    removed: true,
+                });
+            }
+            Err(_) => {
+                drop(cleanup_lock);
+                return Ok(LeafCleanupStatus {
+                    emptied: false,
+                    removed: false,
+                });
+            }
+        };
+        let emptied = kill_leaf_rec(Some(&rec));
+        let mut removed = emptied;
+        if emptied && remove_receipt_checked(&repo.common, req.run, &leaf_name).is_err() {
+            removed = false;
+        }
+        drop(cleanup_lock);
+        Ok(LeafCleanupStatus { emptied, removed })
+    };
+
     let mut admit = |child: ProcessIdentity| -> io::Result<()> {
         // Step 5 completed (child PID observed in leaf.members()).
         seams::fault("scope.joined").map_err(|(m, _)| io::Error::other(m))?;
@@ -4584,6 +5611,18 @@ fn execute_gated(
             pgid: Some(child.pgid),
             pgid_leader_start_time: pgid_leader_start(child.pgid, child.pid, child.start_time),
             worktree: leaf_worktree.clone(),
+            leader: Some(child_stamp),
+            leader_start_time: Some(child.start_time),
+            sid: {
+                if let Some(pid) = rustix::process::Pid::from_raw(child.pid as i32) {
+                    rustix::process::getsid(Some(pid))
+                        .ok()
+                        .map(|s| s.as_raw_nonzero().get() as u32)
+                } else {
+                    None
+                }
+            },
+            group_keeper: child.group_keeper,
             ..preparing.clone()
         };
         write_receipt(&repo.common, req.run, &admitted_receipt)?;
@@ -4609,11 +5648,12 @@ fn execute_gated(
         use std::os::fd::AsRawFd;
         v.is_shebang.then(|| v.fd.as_raw_fd())
     });
-    let admission = LeafAdmission::new(&leaf, req.stdio, confine, JOIN_CONFIRM_TIMEOUT)
-        .with_expected_ppid(req.expected_ppid)
-        .with_after_admit_byte(&mut after_admit)
-        .with_post_cleanup(&mut post_cleanup)
-        .with_verified_exec_fd(verified_exec_fd);
+
+    if let Some(origin) = &origin {
+        cmd.env("AF_RUN", req.run);
+        cmd.env("AF_SCOPE_LEAF", &leaf_name);
+        cmd.env("AF_SCOPE_ORIGIN", origin);
+    }
 
     let limits = Limits {
         timeout: WORKER_RUN_TIMEOUT,
@@ -4621,7 +5661,27 @@ fn execute_gated(
         output_limit: PIPE_OUTPUT_LIMIT,
     };
 
-    let run_result = run_admitted_in_leaf(cmd, limits, admission, &mut admit);
+    let run_result = if let Some(leaf_ref) = leaf.as_ref() {
+        let admission = LeafAdmission::new(leaf_ref, req.stdio, confine, JOIN_CONFIRM_TIMEOUT)
+            .with_expected_ppid(req.expected_ppid)
+            .with_after_admit_byte(&mut after_admit)
+            .with_post_cleanup(&mut post_cleanup)
+            .with_verified_exec_fd(verified_exec_fd);
+        run_admitted_in_leaf(cmd, limits, admission, &mut admit)
+    } else {
+        let mut group_post_cleanup = group_cleanup_fn;
+        let mut before_reap = |child| {
+            let _ = checkpoint_grade_c_group(dir, req.run, &leaf_name, sup_stamp, child);
+        };
+        let admission = GroupAdmission::new(req.stdio)
+            .with_join_timeout(JOIN_CONFIRM_TIMEOUT)
+            .with_expected_ppid(req.expected_ppid)
+            .with_after_admit_byte(&mut after_admit)
+            .with_post_cleanup(&mut group_post_cleanup)
+            .with_before_reap(&mut before_reap)
+            .with_verified_exec_fd(verified_exec_fd);
+        run_admitted_in_group(cmd, limits, admission, &mut admit)
+    };
 
     receipt_guard.disarmed = lock_slot.lock().is_ok_and(|slot| slot.is_none());
     // Drop `receipt_guard` FIRST while `lock_slot` still holds `run.lock` (removes our
@@ -5080,10 +6140,7 @@ fn build_worker_command(
 
 /// Build the `scope` object for `af doctor` (strictly read-only, deterministic).
 pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
-    #[cfg(target_os = "linux")]
-    let lock_evidence = af_sandbox::cgroup::proc_locks_readable();
-    #[cfg(not(target_os = "linux"))]
-    let lock_evidence = false;
+    let lock_evidence = crate::control::lock_evidence_readable();
     #[cfg(target_os = "linux")]
     let landlock_ok = matches!(
         af_sandbox::landlock::probe(),
@@ -5098,8 +6155,7 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
     let views = runsel::all(leader, common);
     let mut run_scope_err: Option<String> = None;
     let pinned_sj = if let Some(v) = runsel::by_checkout(&views, cwd) {
-        let run_dir = common.join("agent-flow").join("runs").join(&v.run);
-        match read_scope_json(&run_dir) {
+        match read_run_scope_json(common, &v.run) {
             Ok(opt) => opt,
             Err(e) => {
                 run_scope_err = Some(format!("run {} scope.json: {e}", v.run));
@@ -5138,6 +6194,17 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
                     "can_kill": false,
                     "lock_evidence": false,
                     "containment": "none",
+                });
+            }
+            if sj.grade == GRADE_C {
+                return json!({
+                    "grade": GRADE_C,
+                    "root": sj.root,
+                    "can_freeze": false,
+                    "can_kill": false,
+                    "lock_evidence": lock_evidence,
+                    "containment": containment,
+                    "guarantee": "best_effort",
                 });
             }
             #[cfg(target_os = "linux")]
@@ -5235,7 +6302,9 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
             pending.push("receipt".to_owned());
         }
         let scope_lookup = lookup_run_scope(common, &run_id);
-        if has_residual_verify_or_cache(common, &run_id, scope_lookup.pinned_state_root()) {
+        if !matches!(scope_lookup, RunScopeLookup::Error(_))
+            && has_residual_verify_or_cache(common, &run_id, scope_lookup.pinned_state_root())
+        {
             pending.push("verify_dir".to_owned());
         }
         if !matches!(crate::journal::exists_checked(common, &run_id), Ok(false)) {
@@ -5263,6 +6332,16 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
             }
             RunScopeLookup::Error(_) => {
                 pending.push("rmdir".to_owned());
+            }
+            RunScopeLookup::ActiveGradeC { .. } => {
+                let wt_opt = find_run_worktree_path(common, &run_id);
+                if let Ok(receipts) = list_grade_c_receipts_checked(common, &run_id) {
+                    for (lname, r) in receipts {
+                        if grade_c_leaf_has_members(common, &run_id, wt_opt.as_deref(), &r) {
+                            pending.push(format!("leaf:{lname}"));
+                        }
+                    }
+                }
             }
             RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
         }
@@ -5555,62 +6634,13 @@ pub fn read_pinned_state_root_strict(common: &Path, run: &str) -> PinnedStateRoo
     if seams::disabled("run_scope_pin") {
         return PinnedStateRoot::Unscoped;
     }
-    let Ok(common_fd) = open(
-        common,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return PinnedStateRoot::Invalid;
-    };
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let af_fd = match openat(&common_fd, "agent-flow", dir_flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return PinnedStateRoot::Unscoped,
-        Err(_) => return PinnedStateRoot::Invalid,
-    };
-    let runs_fd = match openat(&af_fd, "runs", dir_flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return PinnedStateRoot::Unscoped,
-        Err(_) => return PinnedStateRoot::Invalid,
-    };
-    let run_fd = match openat(&runs_fd, run, dir_flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return PinnedStateRoot::Unscoped,
-        Err(_) => return PinnedStateRoot::Invalid,
-    };
-    let file_fd = match openat(
-        &run_fd,
-        "scope.json",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return PinnedStateRoot::Unscoped,
-        Err(_) => return PinnedStateRoot::Invalid,
-    };
-    let Ok(meta) = fstat(&file_fd) else {
-        return PinnedStateRoot::Invalid;
-    };
-    if !FileType::from_raw_mode(meta.st_mode).is_file() {
-        return PinnedStateRoot::Invalid;
-    }
-    let mut buf = Vec::new();
-    if File::from(file_fd)
-        .take(65536)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return PinnedStateRoot::Invalid;
-    }
-    let Ok(sj) = serde_json::from_slice::<ScopeJson>(&buf) else {
-        return PinnedStateRoot::Invalid;
-    };
-    if sj.schema != SCOPE_SCHEMA {
-        return PinnedStateRoot::Invalid;
-    }
-    match sj.state_root {
-        Some(sr) if sr.is_absolute() => PinnedStateRoot::Pinned(sr),
-        _ => PinnedStateRoot::Invalid,
+    match read_run_scope_json(common, run) {
+        Ok(Some(ScopeJson {
+            state_root: Some(root),
+            ..
+        })) => PinnedStateRoot::Pinned(root),
+        Ok(None) => PinnedStateRoot::Unscoped,
+        Ok(Some(_)) | Err(_) => PinnedStateRoot::Invalid,
     }
 }
 
@@ -5857,20 +6887,26 @@ pub struct ControlLeafGuard {
 
 impl ControlLeafGuard {
     fn leave_and_cleanup_inner(&mut self, lock_held: bool) {
-        let Some(leaf) = self.leaf.take() else {
+        let leaf_opt = self.leaf.take();
+        if leaf_opt.is_none() && !self.receipt_written {
             return;
-        };
-        #[cfg(target_os = "linux")]
-        let migrated = self
-            .orig_cgroup_procs
-            .as_deref()
-            .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok())
-            || self
-                .keeper_cgroup_procs
+        }
+        let migrated = if leaf_opt.is_some() {
+            #[cfg(target_os = "linux")]
+            let ok = self
+                .orig_cgroup_procs
                 .as_deref()
-                .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok());
-        #[cfg(not(target_os = "linux"))]
-        let migrated = true;
+                .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok())
+                || self
+                    .keeper_cgroup_procs
+                    .as_deref()
+                    .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok());
+            #[cfg(not(target_os = "linux"))]
+            let ok = true;
+            ok
+        } else {
+            true
+        };
 
         if !migrated {
             // Still inside `control-<pid>`: cannot rmdir ourselves; keep receipt intact
@@ -5901,18 +6937,21 @@ impl ControlLeafGuard {
         };
 
         if locked_ok {
-            let deadline = Instant::now() + rmdir_budget;
-            let mut removed = false;
-            loop {
-                if remove_leaf_strict(&leaf) {
-                    removed = true;
-                    break;
+            let removed = match leaf_opt {
+                Some(leaf) => {
+                    let deadline = Instant::now() + rmdir_budget;
+                    loop {
+                        if remove_leaf_strict(&leaf) {
+                            break true;
+                        }
+                        if Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+                None => true,
+            };
             if removed && self.receipt_written {
                 let _ = remove_receipt_checked(&self.common, &self.run, &self.leaf_name);
                 self.receipt_written = false;
@@ -5949,7 +6988,7 @@ pub enum WorkScopeContext {
     Unscoped,
     /// Caller is inside a worker/task/role/start leaf: NEVER open or write cgroup files,
     /// NEVER call `become_subreaper` or adopted-child kills, signal strictly `-pgid` only.
-    InWorkerLeaf,
+    InWorkerLeaf { scope_env: Vec<(String, String)> },
     PerInvocation {
         resolved: Box<ResolvedScope>,
         in_worker_leaf: bool,
@@ -5964,6 +7003,68 @@ struct ControlScopeTarget<'a> {
     leader: &'a Path,
     common: &'a Path,
     run: &'a str,
+}
+
+#[cfg(target_os = "linux")]
+fn worker_launch_scope_env(common: &Path, run: &str) -> Option<Vec<(String, String)>> {
+    use af_sandbox::supervise::proc_stat_of;
+
+    let leaf = std::env::var("AF_SCOPE_LEAF").ok()?;
+    if std::env::var("AF_RUN").ok()?.as_str() != run {
+        return None;
+    }
+    let receipt = read_receipt_checked(common, run, &leaf).ok()??;
+    let child = receipt.child?;
+    let boot_id = grade_c_boot_id().ok()?;
+    if receipt.state != "admitted"
+        || !grade_c_receipt_is_current(&receipt, &boot_id)
+        || receipt.origin.as_deref() != std::env::var("AF_SCOPE_ORIGIN").ok().as_deref()
+    {
+        return None;
+    }
+    let mut process = proc_stat_of(std::process::id())?;
+    for _ in 0..64 {
+        if process.pid == child.pid && process.start_time == child.start_time {
+            let mut env = vec![
+                ("AF_RUN".into(), receipt.run),
+                ("AF_SCOPE_LEAF".into(), receipt.leaf),
+            ];
+            if let Some(origin) = receipt.origin {
+                env.push(("AF_SCOPE_ORIGIN".into(), origin));
+            }
+            return Some(env);
+        }
+        if process.ppid <= 1 || process.ppid == process.pid {
+            break;
+        }
+        let parent = proc_stat_of(process.ppid)?;
+        if parent.start_time > process.start_time {
+            break;
+        }
+        process = parent;
+    }
+    None
+}
+
+fn worker_leaf_scope_env(common: &Path, run: &str) -> Vec<(String, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        if matches!(
+            lookup_run_scope(common, run),
+            RunScopeLookup::ActiveGradeC { .. }
+        ) {
+            return worker_launch_scope_env(common, run).unwrap_or_default();
+        }
+        if let Ok(Some(path)) = crate::control::self_cgroup_v2_path_opt()
+            && let Some(leaf) = path.rsplit('/').next()
+            && std::env::var("AF_SCOPE_LEAF").is_ok_and(|hint| hint == leaf)
+        {
+            return vec![("AF_SCOPE_LEAF".into(), leaf.into())];
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (common, run);
+    Vec::new()
 }
 
 /// Enter `control-<pid>` under an already-held `run.lock` (CONTRACTS.md §5.2 item 1).
@@ -6045,13 +7146,17 @@ fn enter_control_scope_locked_for_caller(
                     lock,
                 ));
             }
-            Ok((WorkScopeContext::InWorkerLeaf, lock))
+            Ok((
+                WorkScopeContext::InWorkerLeaf {
+                    scope_env: worker_leaf_scope_env(common, run),
+                },
+                lock,
+            ))
         }
         principal::ScopeClass::Outside | principal::ScopeClass::ControlOrTaskLeaf => {
             // Fast path for legacy unscoped runs (no `<run_dir>/scope.json`).
-            let run_dir = common.join("agent-flow").join("runs").join(run);
             if !seams::disabled("run_scope_pin") {
-                match read_scope_json(&run_dir) {
+                match read_run_scope_json(common, run) {
                     Ok(None) => {
                         check_intent_under_lock(dir, common, run, &lock)?;
                         return Ok((WorkScopeContext::Unscoped, lock));
@@ -6128,37 +7233,57 @@ fn enter_control_scope_locked_for_caller(
             }
 
             #[cfg(target_os = "linux")]
-            let orig_cgroup_procs = current_cgroup_procs_path(resolved.root.path());
+            let orig_cgroup_procs = resolved
+                .root
+                .as_ref()
+                .and_then(|rt| current_cgroup_procs_path(rt.path()));
             #[cfg(target_os = "linux")]
             let keeper_cgroup_procs = resolved
                 .root
-                .path()
-                .parent()
+                .as_ref()
                 .filter(|_| resolved.json.delegated)
+                .and_then(|rt| rt.path().parent())
                 .map(|service| service.join("keeper/cgroup.procs"));
-
             let my_pid = std::process::id();
             let my_start = start_time_of(my_pid).unwrap_or(0);
             let leaf_name = format!("control-{my_pid}");
-            let sc = resolved.root.scope(run).map_err(|e| {
-                (
-                    format!("run_not_live: cannot open scope for control leaf: {e}"),
-                    2,
-                )
-            })?;
-            let leaf = sc.leaf(&leaf_name).map_err(|e| {
-                (
-                    format!("run_not_live: cannot create control leaf {leaf_name}: {e}"),
-                    2,
-                )
-            })?;
-            if let Err(e) = leaf.join_self() {
-                let _ = remove_leaf_strict(&leaf);
-                return Err((
-                    format!("run_not_live: failed to join control leaf {leaf_name}: {e}"),
-                    2,
-                ));
-            }
+            let boot_id = if resolved.root.is_none() {
+                if my_start == 0 {
+                    return Err(("cannot determine control process start time".to_owned(), 1));
+                }
+                grade_c_boot_id().map_err(|e| (format!("cannot register control leaf: {e}"), 1))?
+            } else {
+                current_boot_id()
+            };
+            let registered_leaf = match resolved.root.as_ref() {
+                Some(rt) => {
+                    #[cfg(target_os = "linux")]
+                    let orig = current_cgroup_procs_path(rt.path());
+                    #[cfg(not(target_os = "linux"))]
+                    let orig: Option<PathBuf> = None;
+                    let sc = rt.scope(run).map_err(|e| {
+                        (
+                            format!("run_not_live: cannot open scope for control leaf: {e}"),
+                            2,
+                        )
+                    })?;
+                    let leaf = sc.leaf(&leaf_name).map_err(|e| {
+                        (
+                            format!("run_not_live: cannot create control leaf {leaf_name}: {e}"),
+                            2,
+                        )
+                    })?;
+                    if let Err(e) = leaf.join_self() {
+                        let _ = remove_leaf_strict(&leaf);
+                        return Err((
+                            format!("run_not_live: failed to join control leaf {leaf_name}: {e}"),
+                            2,
+                        ));
+                    }
+                    (Some(leaf), orig)
+                }
+                None => (None, None),
+            };
 
             let takeover_on_drop = Arc::new(AtomicBool::new(false));
             let mut guard = ControlLeafGuard {
@@ -6166,7 +7291,7 @@ fn enter_control_scope_locked_for_caller(
                 common: common.to_path_buf(),
                 run: run.to_owned(),
                 leaf_name: leaf_name.clone(),
-                leaf: Some(leaf),
+                leaf: registered_leaf.0,
                 #[cfg(target_os = "linux")]
                 orig_cgroup_procs,
                 #[cfg(target_os = "linux")]
@@ -6225,7 +7350,7 @@ fn enter_control_scope_locked_for_caller(
                     task: String::new(),
                     attempt: 0,
                     supervisor: my_stamp,
-                    boot_id: current_boot_id(),
+                    boot_id,
                     created: now_unix_secs(),
                     child: Some(my_stamp),
                     child_unique_id: None,
@@ -6233,6 +7358,12 @@ fn enter_control_scope_locked_for_caller(
                     pgid_leader_start_time: None,
                     worktree: None,
                     argv0: Some("af".to_owned()),
+                    leader: None,
+                    leader_start_time: None,
+                    sid: None,
+                    origin: None,
+                    witnessed_members: BTreeSet::new(),
+                    group_keeper: None,
                 };
                 write_receipt(common, run, &receipt)
                     .map_err(|e| (format!("cannot write control leaf receipt: {e}"), 1))?;
@@ -6247,6 +7378,12 @@ fn enter_control_scope_locked_for_caller(
 
                 if emit_verify_joined {
                     seams::fault("verify.joined")?;
+                }
+                if dir
+                    .has_checked("abort.intent")
+                    .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?
+                {
+                    return Err((format!("run_not_live: run {run} has an abort intent"), 2));
                 }
                 Ok(())
             })();
@@ -6382,26 +7519,91 @@ pub fn execute_in_run_leaf(
     }
 
     // Step 5: open/create run-<id> scope and per-invocation leaf, verifying clean reuse.
-    let scope = match resolved.root.scope(run) {
-        Ok(s) => s,
-        Err(e) => return refused_clean(format!("cannot open scope for {run}: {e}"), 1),
-    };
-    let mut leaf = match scope.leaf(leaf_name) {
-        Ok(l) => l,
-        Err(e) => return refused_clean(format!("cannot create leaf {leaf_name}: {e}"), 1),
-    };
-
+    let wt_opt = find_run_worktree_path(common, run);
     let my_stamp = match self_process_stamp() {
         Ok(s) => s,
         Err(e) => return refused_clean(format!("cannot determine supervisor stamp: {e}"), 1),
     };
-    let boot_id = current_boot_id();
+    let boot_id = if resolved.root.is_none() {
+        match grade_c_boot_id() {
+            Ok(boot_id) => boot_id,
+            Err(e) => return refused_clean(format!("cannot register {leaf_name}: {e}"), 1),
+        }
+    } else {
+        current_boot_id()
+    };
 
-    // Fail-closed check if the leaf already has live processes or an unreadable receipt.
-    match leaf_populated_for_run(common, run, &leaf) {
-        Ok(true) => {
-            match read_receipt_checked(common, run, leaf_name) {
-                Ok(Some(prev)) => {
+    let leaf = if let Some(ref rt) = resolved.root {
+        let scope = match rt.scope(run) {
+            Ok(s) => s,
+            Err(e) => return refused_clean(format!("cannot open scope for {run}: {e}"), 1),
+        };
+        let mut l = match scope.leaf(leaf_name) {
+            Ok(l) => l,
+            Err(e) => return refused_clean(format!("cannot create leaf {leaf_name}: {e}"), 1),
+        };
+
+        // Fail-closed check if the leaf already has live processes or an unreadable receipt.
+        match leaf_populated_for_run(common, run, &l) {
+            Ok(true) => {
+                match read_receipt_checked(common, run, leaf_name) {
+                    Ok(Some(prev)) => {
+                        if prev.supervisor == my_stamp && prev.boot_id == boot_id {
+                            return refused_dirty(
+                                format!("leaf {leaf_name} still populated from earlier invocation"),
+                                1,
+                            );
+                        }
+                        if receipt_supervisor_alive(&prev) {
+                            return refused_dirty(
+                                format!(
+                                    "already_running: {leaf_name} is owned by a live supervisor"
+                                ),
+                                2,
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return refused_dirty(
+                            format!("cannot read receipt for populated leaf {leaf_name}: {e}"),
+                            1,
+                        );
+                    }
+                }
+                let emptied = match kill_leaf(&l, common, run, Instant::now() + KILL_TIMEOUT) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return refused_dirty(
+                            format!("cannot empty abandoned leaf {leaf_name}: {e}"),
+                            1,
+                        );
+                    }
+                };
+                if !emptied || !remove_leaf_strict(&l) {
+                    return refused_dirty(
+                        format!("abandoned leaf {leaf_name} could not be emptied and removed"),
+                        1,
+                    );
+                }
+                let _ = remove_receipt_checked(common, run, leaf_name);
+                l = match scope.leaf(leaf_name) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return refused_clean(format!("cannot recreate leaf {leaf_name}: {e}"), 1);
+                    }
+                };
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return refused_dirty(format!("cannot inspect leaf {leaf_name}: {e}"), 1);
+            }
+        }
+        Some(l)
+    } else {
+        match read_receipt_checked(common, run, leaf_name) {
+            Ok(Some(prev)) => {
+                if grade_c_leaf_has_members(common, run, wt_opt.as_deref(), &prev) {
                     if prev.supervisor == my_stamp && prev.boot_id == boot_id {
                         return refused_dirty(
                             format!("leaf {leaf_name} still populated from earlier invocation"),
@@ -6414,50 +7616,45 @@ pub fn execute_in_run_leaf(
                             2,
                         );
                     }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return refused_dirty(
-                        format!("cannot read receipt for populated leaf {leaf_name}: {e}"),
-                        1,
-                    );
+                    let emptied = match kill_grade_c_leaf(
+                        common,
+                        run,
+                        &prev,
+                        Instant::now() + KILL_TIMEOUT,
+                    ) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            return refused_dirty(
+                                format!("cannot empty abandoned leaf {leaf_name}: {e}"),
+                                1,
+                            );
+                        }
+                    };
+                    if !emptied {
+                        return refused_dirty(
+                            format!("abandoned leaf {leaf_name} could not be emptied"),
+                            1,
+                        );
+                    }
+                    let _ = remove_receipt_checked(common, run, leaf_name);
+                } else if !receipt_supervisor_alive(&prev) {
+                    let _ = remove_receipt_checked(common, run, leaf_name);
                 }
             }
-            let emptied = match kill_leaf(&leaf, common, run, Instant::now() + KILL_TIMEOUT) {
-                Ok(e) => e,
-                Err(e) => {
-                    return refused_dirty(
-                        format!("cannot empty abandoned leaf {leaf_name}: {e}"),
-                        1,
-                    );
-                }
-            };
-            if !emptied || !remove_leaf_strict(&leaf) {
-                return refused_dirty(
-                    format!("abandoned leaf {leaf_name} could not be emptied and removed"),
-                    1,
-                );
+            Ok(None) => {}
+            Err(e) => {
+                return refused_dirty(format!("cannot read receipt for leaf {leaf_name}: {e}"), 1);
             }
-            let _ = remove_receipt_checked(common, run, leaf_name);
-            leaf = match scope.leaf(leaf_name) {
-                Ok(l) => l,
-                Err(e) => {
-                    return refused_clean(format!("cannot recreate leaf {leaf_name}: {e}"), 1);
-                }
-            };
         }
-        Ok(false) => {}
-        Err(e) => {
-            return refused_dirty(format!("cannot inspect leaf {leaf_name}: {e}"), 1);
-        }
-    }
+        None
+    };
 
     // Prepare watcher handles BEFORE admitting so watcher setup failures are fail-closed (#152 M5, #153 m7).
     let watch_setup = if !seams::disabled("sup_watch") {
-        let wleaf = match leaf.try_clone() {
+        let wleaf = match leaf.as_ref().map(|l| l.try_clone()).transpose() {
             Ok(l) => l,
             Err(e) => {
-                let cleaned = remove_leaf_strict(&leaf);
+                let cleaned = leaf.as_ref().is_none_or(remove_leaf_strict);
                 return LeafExecResult::Refused {
                     msg: format!("cannot clone leaf handle for watcher on {leaf_name}: {e}"),
                     code: 1,
@@ -6468,7 +7665,7 @@ pub fn execute_in_run_leaf(
         let wdir = match RunDir::open(common, run) {
             Ok(d) => d,
             Err(e) => {
-                let cleaned = remove_leaf_strict(&leaf);
+                let cleaned = leaf.as_ref().is_none_or(remove_leaf_strict);
                 return LeafExecResult::Refused {
                     msg: format!("cannot open run dir for watcher on {leaf_name}: {e}"),
                     code: 1,
@@ -6485,6 +7682,14 @@ pub fn execute_in_run_leaf(
         leaf_worktree = Some(profile.cwd.clone());
     }
     let created = now_unix_secs();
+    let origin = if leaf.is_none() {
+        match seams::uuidv7() {
+            Ok(id) => Some(format!("{}:{}:{id}", my_stamp.pid, my_stamp.start_time)),
+            Err(e) => return refused_clean(format!("cannot identify {leaf_name} launch: {e}"), 1),
+        }
+    } else {
+        None
+    };
     let preparing = LeafReceipt {
         schema: RECEIPT_SCHEMA,
         state: "preparing".to_owned(),
@@ -6502,9 +7707,15 @@ pub fn execute_in_run_leaf(
         pgid_leader_start_time: None,
         worktree: leaf_worktree.clone(),
         argv0: None,
+        leader: None,
+        leader_start_time: None,
+        sid: None,
+        origin: origin.clone(),
+        group_keeper: None,
+        witnessed_members: BTreeSet::new(),
     };
     if let Err(e) = write_receipt(common, run, &preparing) {
-        let cleaned = remove_leaf_strict(&leaf);
+        let cleaned = leaf.as_ref().is_none_or(remove_leaf_strict);
         return LeafExecResult::Refused {
             msg: format!("cannot write preparing receipt for {leaf_name}: {e}"),
             code: 1,
@@ -6523,7 +7734,7 @@ pub fn execute_in_run_leaf(
     let intent_triggered = Arc::new(AtomicBool::new(false));
     let watch_err_triggered = Arc::new(AtomicBool::new(false));
     let watcher_handle: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
-    let watch_setup_slot: Mutex<Option<(Leaf, RunDir)>> = Mutex::new(watch_setup);
+    let watch_setup_slot: Mutex<Option<(Option<Leaf>, RunDir)>> = Mutex::new(watch_setup);
 
     let mut admit = |id: ProcessIdentity| -> io::Result<()> {
         // Fault point right after child joined leaf, BEFORE Step 6 re-check (CONTRACTS.md §13).
@@ -6559,6 +7770,10 @@ pub fn execute_in_run_leaf(
             }
         }
 
+        let child_stamp = ProcessStamp {
+            pid: id.pid,
+            start_time: id.start_time,
+        };
         let admitted = LeafReceipt {
             schema: RECEIPT_SCHEMA,
             state: "admitted".to_owned(),
@@ -6570,18 +7785,20 @@ pub fn execute_in_run_leaf(
             supervisor: my_stamp,
             boot_id: boot_id.clone(),
             created,
-            child: Some(ProcessStamp {
-                pid: id.pid,
-                start_time: id.start_time,
-            }),
-            child_unique_id: child_unique_id(ProcessStamp {
-                pid: id.pid,
-                start_time: id.start_time,
-            }),
-            pgid: Some(id.pgid),
+            child: Some(child_stamp),
+            child_unique_id: child_unique_id(child_stamp),
+            pgid: (id.pgid > 0).then_some(id.pgid),
             pgid_leader_start_time: pgid_leader_start(id.pgid, id.pid, id.start_time),
             worktree: leaf_worktree.clone(),
             argv0: argv0_safe.clone(),
+            leader: (id.pgid > 0).then_some(child_stamp),
+            leader_start_time: (id.pgid > 0).then_some(id.start_time),
+            sid: rustix::process::Pid::from_raw(id.pid as i32)
+                .and_then(|p| rustix::process::getsid(Some(p)).ok())
+                .map(|s| s.as_raw_nonzero().get() as u32),
+            origin: origin.clone(),
+            group_keeper: id.group_keeper,
+            witnessed_members: BTreeSet::new(),
         };
         write_receipt(common, run, &admitted)?;
         on_start(id.pid, Some(id.start_time));
@@ -6610,6 +7827,7 @@ pub fn execute_in_run_leaf(
     };
     let watch_common = common.to_path_buf();
     let watch_run = run.to_owned();
+    let watch_leaf_name = leaf_name.to_owned();
     let mut after_admit_byte = || {
         // Step 7: release run.lock strictly AFTER admit byte `1` is transmitted.
         let _ = lock_slot
@@ -6627,6 +7845,7 @@ pub fn execute_in_run_leaf(
             let werr = Arc::clone(&watch_err_start);
             let wcommon = watch_common.clone();
             let wrun = watch_run.clone();
+            let wlname = watch_leaf_name.clone();
             let handle = std::thread::spawn(move || {
                 let (lock, cvar) = &*stop;
                 let mut done = lock
@@ -6635,33 +7854,36 @@ pub fn execute_in_run_leaf(
                 while !*done {
                     let (g, _) = cvar
                         .wait_timeout(done, SUP_WATCH_INTERVAL)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        .unwrap_or_else(|e| e.into_inner());
                     done = g;
                     if *done {
                         break;
                     }
                     // Release condvar lock before filesystem / cgroup I/O.
                     drop(done);
+                    let kill_watch = || {
+                        let dl = Instant::now() + watch_kill_timeout;
+                        if let Some(ref wl) = wleaf {
+                            let _ = kill_leaf(wl, &wcommon, &wrun, dl);
+                        } else if let Ok(Some(r)) = read_receipt_checked(&wcommon, &wrun, &wlname) {
+                            let _ = kill_grade_c_leaf(
+                                &wcommon,
+                                &wrun,
+                                &r,
+                                Instant::now() + KILL_TIMEOUT,
+                            );
+                        }
+                    };
                     match wdir.has_checked("abort.intent") {
                         Ok(true) => {
                             trig.store(true, Ordering::Release);
-                            let _ = kill_leaf(
-                                &wleaf,
-                                &wcommon,
-                                &wrun,
-                                Instant::now() + watch_kill_timeout,
-                            );
+                            kill_watch();
                             return;
                         }
                         Ok(false) => {}
                         Err(_) => {
                             werr.store(true, Ordering::Release);
-                            let _ = kill_leaf(
-                                &wleaf,
-                                &wcommon,
-                                &wrun,
-                                Instant::now() + watch_kill_timeout,
-                            );
+                            kill_watch();
                             return;
                         }
                     }
@@ -6678,11 +7900,8 @@ pub fn execute_in_run_leaf(
 
     let intent_triggered_post = Arc::clone(&intent_triggered);
     let watch_err_post = Arc::clone(&watch_err_triggered);
-    let mut post_cleanup =
-        |cleanup_leaf: &Leaf, reason: PostCleanupReason| -> io::Result<LeafCleanupStatus> {
-            let interrupt_dl = (reason == PostCleanupReason::Interrupted)
-                .then(|| Instant::now() + interrupt_timeout);
-
+    let run_leaf_post_cleanup =
+        |cleanup_leaf: Option<&Leaf>, reason: PostCleanupReason| -> io::Result<LeafCleanupStatus> {
             let has_intent = match dir.has_checked("abort.intent") {
                 Ok(true) => {
                     intent_triggered_post.store(true, Ordering::Release);
@@ -6690,23 +7909,46 @@ pub fn execute_in_run_leaf(
                 }
                 Ok(false) => false,
                 Err(_) => {
-                    // Fail closed with error code 1 (not abort code 2!) if `abort.intent` stat fails (#165 M5).
                     watch_err_post.store(true, Ordering::Release);
                     true
                 }
             };
+            let interrupt_dl = (reason == PostCleanupReason::Interrupted
+                && (cleanup_leaf.is_some() || !has_intent))
+                .then(|| Instant::now() + interrupt_timeout);
+
+            let kill_and_remove_target =
+                |dl: Instant, remove_receipt: bool| -> io::Result<(bool, bool)> {
+                    let (emptied, removed) = if let Some(cl) = cleanup_leaf {
+                        let e = kill_leaf(cl, common, run, dl)?;
+                        let r = if e { remove_leaf_strict(cl) } else { false };
+                        (e, r)
+                    } else {
+                        let e = match read_receipt_checked(common, run, leaf_name)? {
+                            Some(rec) => {
+                                let mode = if interrupt_dl.is_some() {
+                                    GradeCKillMode::Interrupted {
+                                        worktree: wt_opt.as_deref(),
+                                    }
+                                } else {
+                                    GradeCKillMode::Graceful
+                                };
+                                kill_grade_c_leaf_with_mode(common, run, &rec, dl, mode)?
+                            }
+                            None => true,
+                        };
+                        (e, e)
+                    };
+                    if remove_receipt && emptied && removed {
+                        let _ = remove_receipt_checked(common, run, leaf_name);
+                        leaf_cleaned_post.store(true, Ordering::Release);
+                    }
+                    Ok((emptied, removed))
+                };
+
             if has_intent {
                 let kill_dl = interrupt_dl.unwrap_or_else(|| Instant::now() + KILL_TIMEOUT);
-                let emptied = kill_leaf(cleanup_leaf, common, run, kill_dl)?;
-                let removed = if emptied {
-                    remove_leaf_strict(cleanup_leaf)
-                } else {
-                    false
-                };
-                if emptied && removed {
-                    let _ = remove_receipt_checked(common, run, cleanup_leaf.name());
-                    leaf_cleaned_post.store(true, Ordering::Release);
-                }
+                let (emptied, removed) = kill_and_remove_target(kill_dl, true)?;
                 return Ok(LeafCleanupStatus { emptied, removed });
             }
 
@@ -6721,7 +7963,7 @@ pub fn execute_in_run_leaf(
                 if let Some(dl) = interrupt_dl {
                     // On SIGTERM lock contention, STILL kill the leaf immediately so the gate/reviewer
                     // ends within 2s, while leaving leaf/receipt intact (leaf_cleaned stays false, #165 M7)!
-                    let emptied = kill_leaf(cleanup_leaf, common, run, dl)?;
+                    let (emptied, _) = kill_and_remove_target(dl, false)?;
                     return Ok(LeafCleanupStatus {
                         emptied,
                         removed: false,
@@ -6735,7 +7977,7 @@ pub fn execute_in_run_leaf(
             let _cleanup_lock = cleanup_lock;
             if !seams::disabled("sup_identity") {
                 let owned_by_me = matches!(
-                    read_receipt_checked(common, run, cleanup_leaf.name()),
+                    read_receipt_checked(common, run, leaf_name),
                     Ok(Some(r)) if r.supervisor == my_stamp && r.boot_id == boot_id
                 );
                 if !owned_by_me {
@@ -6746,35 +7988,68 @@ pub fn execute_in_run_leaf(
                 }
             }
             let kill_dl = interrupt_dl.unwrap_or_else(|| Instant::now() + KILL_TIMEOUT);
-            let emptied = kill_leaf(cleanup_leaf, common, run, kill_dl)?;
-            let removed = if emptied {
-                remove_leaf_strict(cleanup_leaf)
-            } else {
-                false
-            };
-            if emptied && removed {
-                let _ = remove_receipt_checked(common, run, cleanup_leaf.name());
-                leaf_cleaned_post.store(true, Ordering::Release);
-            }
+            let (emptied, removed) = kill_and_remove_target(kill_dl, true)?;
             Ok(LeafCleanupStatus { emptied, removed })
         };
 
     // `confine: false` because `verify_profile` / `reviewer_profile` already applies
     // strict allow-list Landlock confinement in `prepared.confine_in_child()`, forbidding
     // writes to `/sys/fs/cgroup`.
-    let leaf_opts = LeafAdmission::new(&leaf, StdioMode::Pipe, false, JOIN_CONFIRM_TIMEOUT)
-        .with_post_cleanup(&mut post_cleanup)
-        .with_after_admit_byte(&mut after_admit_byte);
+    let mut grade_c_profile;
+    let effective_profile = if let Some(origin) = &origin {
+        grade_c_profile = profile.clone();
+        grade_c_profile.env.push(("AF_RUN".into(), run.into()));
+        grade_c_profile
+            .env
+            .push(("AF_SCOPE_LEAF".into(), leaf_name.into()));
+        grade_c_profile
+            .env
+            .push(("AF_SCOPE_ORIGIN".into(), origin.into()));
+        &grade_c_profile
+    } else {
+        profile
+    };
+    let res = if let Some(ref l) = leaf {
+        let mut post_cleanup =
+            |cleanup_leaf: &Leaf, reason: PostCleanupReason| -> io::Result<LeafCleanupStatus> {
+                run_leaf_post_cleanup(Some(cleanup_leaf), reason)
+            };
+        let leaf_opts = LeafAdmission::new(l, StdioMode::Pipe, false, JOIN_CONFIRM_TIMEOUT)
+            .with_post_cleanup(&mut post_cleanup)
+            .with_after_admit_byte(&mut after_admit_byte);
 
-    let res = af_sandbox::execute_admitted_in_leaf(
-        backend,
-        profile,
-        protected_parents,
-        argv,
-        limits,
-        leaf_opts,
-        &mut admit,
-    );
+        af_sandbox::execute_admitted_in_leaf(
+            backend,
+            effective_profile,
+            protected_parents,
+            argv,
+            limits,
+            leaf_opts,
+            &mut admit,
+        )
+    } else {
+        let mut post_cleanup = |reason: PostCleanupReason| -> io::Result<LeafCleanupStatus> {
+            run_leaf_post_cleanup(None, reason)
+        };
+        let mut before_reap = |child| {
+            let _ = checkpoint_grade_c_group(dir, run, leaf_name, my_stamp, child);
+        };
+        let group_opts = GroupAdmission::new(StdioMode::Pipe)
+            .with_join_timeout(JOIN_CONFIRM_TIMEOUT)
+            .with_post_cleanup(&mut post_cleanup)
+            .with_before_reap(&mut before_reap)
+            .with_after_admit_byte(&mut after_admit_byte);
+
+        af_sandbox::execute_admitted_in_group(
+            backend,
+            effective_profile,
+            protected_parents,
+            argv,
+            limits,
+            group_opts,
+            &mut admit,
+        )
+    };
 
     // Stop and join the 0.5s `abort.intent` watcher cleanly.
     {
@@ -6800,11 +8075,25 @@ pub fn execute_in_run_leaf(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_some() {
-            let emptied =
-                kill_leaf(&leaf, common, run, Instant::now() + KILL_TIMEOUT).unwrap_or_default();
-            if emptied && remove_leaf_strict(&leaf) {
-                let _ = remove_receipt_checked(common, run, leaf_name);
-                leaf_cleaned.store(true, Ordering::Release);
+            if let Some(ref l) = leaf {
+                let emptied =
+                    kill_leaf(l, common, run, Instant::now() + KILL_TIMEOUT).unwrap_or_default();
+                if emptied && remove_leaf_strict(l) {
+                    let _ = remove_receipt_checked(common, run, leaf_name);
+                    leaf_cleaned.store(true, Ordering::Release);
+                }
+            } else {
+                let emptied = match read_receipt_checked(common, run, leaf_name) {
+                    Ok(Some(rec)) => {
+                        kill_grade_c_leaf(common, run, &rec, Instant::now() + KILL_TIMEOUT)
+                            .unwrap_or_default()
+                    }
+                    Ok(None) => true,
+                    Err(_) => false,
+                };
+                if emptied && remove_receipt_checked(common, run, leaf_name).is_ok() {
+                    leaf_cleaned.store(true, Ordering::Release);
+                }
             }
             let _ = guard.take();
         }
@@ -6924,6 +8213,11 @@ pub fn sweep_abandoned_verify_leaves(
     }
     let scope = match lookup_run_scope(common, run) {
         RunScopeLookup::Active { scope, .. } => scope,
+        RunScopeLookup::ActiveGradeC { .. } => {
+            return sweep_abandoned_grade_c_leaves(dir, common, run, |name| {
+                leaf_matches_verify_dir(name, dir_name)
+            });
+        }
         RunScopeLookup::Unscoped | RunScopeLookup::NoActiveScope { .. } => return true,
         RunScopeLookup::Error(_) => return false,
     };
@@ -6979,6 +8273,11 @@ pub fn sweep_abandoned_review_leaves(
     }
     let scope = match lookup_run_scope(common, run) {
         RunScopeLookup::Active { scope, .. } => scope,
+        RunScopeLookup::ActiveGradeC { .. } => {
+            return sweep_abandoned_grade_c_leaves(dir, common, run, |name| {
+                name.starts_with("review-")
+            });
+        }
         RunScopeLookup::Unscoped | RunScopeLookup::NoActiveScope { .. } => return true,
         RunScopeLookup::Error(_) => return false,
     };
@@ -7012,6 +8311,38 @@ pub fn sweep_abandoned_review_leaves(
             continue;
         }
         if remove_leaf_strict(&leaf) {
+            let _ = remove_receipt_checked(common, run, &name);
+        } else {
+            all_clear = false;
+        }
+    }
+    all_clear
+}
+
+fn sweep_abandoned_grade_c_leaves(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    matches_leaf: impl Fn(&str) -> bool,
+) -> bool {
+    if !desired_is_live_locked(dir, run) {
+        return false;
+    }
+    let Ok(receipts) = list_grade_c_receipts_checked(common, run) else {
+        return false;
+    };
+    let mut all_clear = true;
+    for (name, receipt) in receipts {
+        if !matches_leaf(&name) {
+            continue;
+        }
+        if receipt_supervisor_alive(&receipt) {
+            all_clear = false;
+            continue;
+        }
+        let emptied = kill_grade_c_leaf(common, run, &receipt, Instant::now() + KILL_TIMEOUT)
+            .unwrap_or_default();
+        if emptied {
             let _ = remove_receipt_checked(common, run, &name);
         } else {
             all_clear = false;
@@ -7104,7 +8435,10 @@ mod tests {
         let cross_run = enter(other_run, worker);
         let _ = fs::remove_dir_all(&common);
 
-        assert!(matches!(same_run, Ok(WorkScopeContext::InWorkerLeaf)));
+        assert!(matches!(
+            same_run,
+            Ok(WorkScopeContext::InWorkerLeaf { scope_env: _ })
+        ));
         let (message, code) = cross_run
             .err()
             .expect("cross-run worker leaf must be refused");
@@ -7121,29 +8455,41 @@ mod tests {
             parse(&["init"]),
             Some(ScopeCommand::Init {
                 root: None,
-                delegate: false
+                delegate: false,
+                grade: None,
             })
         );
         assert_eq!(
             parse(&["init", "--delegate"]),
             Some(ScopeCommand::Init {
                 root: None,
-                delegate: true
+                delegate: true,
+                grade: None,
             })
         );
         assert_eq!(parse(&["keeper"]), Some(ScopeCommand::Keeper));
         assert_eq!(
-            parse(&["init", "--root", "/sys/fs/cgroup/afdesk"]),
+            parse(&["init", "--grade", "C"]),
             Some(ScopeCommand::Init {
-                root: Some(PathBuf::from("/sys/fs/cgroup/afdesk")),
-                delegate: false
+                root: None,
+                delegate: false,
+                grade: Some("C".to_owned()),
             })
         );
         assert_eq!(
-            parse(&["init", "--root", "relative/path"]),
+            parse(&["init", "--root", "/sys/fs/cgroup/afdesk"]),
+            Some(ScopeCommand::Init {
+                root: Some(PathBuf::from("/sys/fs/cgroup/afdesk")),
+                delegate: false,
+                grade: None,
+            })
+        );
+        assert_eq!(
+            parse(&["init", "--root", "relative/path", "--grade", "C"]),
             Some(ScopeCommand::Init {
                 root: Some(PathBuf::from("relative/path")),
-                delegate: false
+                delegate: false,
+                grade: Some("C".to_owned()),
             })
         );
         for bad in [
@@ -7155,6 +8501,12 @@ mod tests {
             &["init", "--root", "/a", "--root", "/b"][..],
             &["init", "--root", "/a", "--delegate"][..],
             &["init", "--delegate", "--root", "/a"][..],
+            &["init", "--delegate", "--grade", "C"][..],
+            &["init", "--grade", "C", "--delegate"][..],
+            &["init", "--grade"][..],
+            &["init", "--grade", ""][..],
+            &["init", "--grade", "--bogus"][..],
+            &["init", "--grade", "A", "--grade", "C"][..],
             &["init", "--unknown"][..],
         ] {
             assert_eq!(parse(bad), None, "{bad:?}");
@@ -7567,6 +8919,67 @@ XDG_CONFIG_HOME=''
         assert_eq!(parse_work(&["--run", "not-a-uuid"]), None);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn grade_c_never_signals_a_previous_boots_worker_or_control() {
+        use std::os::unix::process::CommandExt;
+
+        let mut process = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = process.id();
+        let stamp = ProcessStamp {
+            pid,
+            start_time: start_time_of(pid).unwrap(),
+        };
+        let worker = LeafReceipt {
+            schema: RECEIPT_SCHEMA,
+            state: "admitted".to_owned(),
+            run: SAMPLE_RUN.to_owned(),
+            leaf: "worker-1".to_owned(),
+            role: "worker".to_owned(),
+            task: String::new(),
+            attempt: 1,
+            supervisor: self_process_stamp().unwrap(),
+            boot_id: "previous-boot".to_owned(),
+            created: 0,
+            child: Some(stamp),
+            argv0: None,
+            pgid: Some(pid),
+            leader: Some(stamp),
+            leader_start_time: Some(stamp.start_time),
+            sid: None,
+            origin: None,
+            group_keeper: None,
+            witnessed_members: BTreeSet::new(),
+        };
+        let control = LeafReceipt {
+            leaf: format!("control-{pid}"),
+            role: "control".to_owned(),
+            supervisor: stamp,
+            pgid: None,
+            leader: None,
+            leader_start_time: None,
+            ..worker.clone()
+        };
+        let result = kill_grade_c_leaves(
+            Path::new("/nonexistent"),
+            SAMPLE_RUN,
+            &[&worker, &control],
+            Instant::now() + KILL_TIMEOUT,
+            GradeCKillMode::Graceful,
+        );
+        let alive = process.try_wait().unwrap().is_none();
+        if alive {
+            process.kill().unwrap();
+            process.wait().unwrap();
+        }
+        assert!(result.unwrap());
+        assert!(alive);
+    }
+
     #[test]
     fn build_work_argv_appends_recorded_exec_args_and_defaults_provider() {
         assert_eq!(work_provider_for_request(None), "claude");
@@ -7622,6 +9035,12 @@ XDG_CONFIG_HOME=''
             pgid_leader_start_time: None,
             worktree: None,
             argv0: None,
+            leader: None,
+            leader_start_time: None,
+            sid: None,
+            origin: None,
+            group_keeper: None,
+            witnessed_members: BTreeSet::new(),
         };
         let s = serde_json::to_string(&prep).unwrap();
         assert!(!s.contains("child"));
@@ -7743,6 +9162,12 @@ XDG_CONFIG_HOME=''
             pgid_leader_start_time: pgid.map(|_| child.start_time),
             worktree: None,
             argv0: None,
+            leader: None,
+            leader_start_time: None,
+            sid: None,
+            origin: None,
+            group_keeper: None,
+            witnessed_members: BTreeSet::new(),
         }
     }
 
@@ -8003,6 +9428,38 @@ mod k4_post_r3_tests {
         assert_eq!(
             read_pinned_state_root_strict(&common, run),
             PinnedStateRoot::Pinned(target_state.clone())
+        );
+
+        let grade_c = json!({"schema": SCOPE_SCHEMA, "root": target_state, "grade": GRADE_C});
+        fs::write(run_dir.join("scope.json"), grade_c.to_string()).unwrap();
+        assert!(
+            read_scope_json(&run_dir)
+                .unwrap()
+                .unwrap()
+                .state_root
+                .is_none()
+        );
+        assert!(matches!(
+            lookup_run_scope(&common, run),
+            RunScopeLookup::Error(_)
+        ));
+        assert!(matches!(
+            resolve_run_scope(&common, run),
+            Err(InitError::Io(_))
+        ));
+
+        let mut grade_c = grade_c;
+        grade_c["state_root"] = json!(target_state);
+        fs::write(run_dir.join("scope.json"), grade_c.to_string()).unwrap();
+        assert_eq!(
+            lookup_run_scope(&common, run).pinned_state_root(),
+            Some(target_state.as_path())
+        );
+        let resolved = resolve_run_scope(&common, run).unwrap().unwrap();
+        assert!(resolved.root.is_none());
+        assert_eq!(
+            resolved.json.state_root.as_deref(),
+            Some(target_state.as_path())
         );
 
         let real_runs = base.join("real-runs");

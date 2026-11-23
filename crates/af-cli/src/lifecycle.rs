@@ -3729,8 +3729,14 @@ fn recovery_list(common: &Path, run: &str, dl: std::time::Instant) -> Vec<&'stat
     r
 }
 
+fn is_best_effort_scope(lookup: &crate::scope::RunScopeLookup) -> bool {
+    matches!(lookup, crate::scope::RunScopeLookup::ActiveGradeC { .. })
+}
+
 fn attach_guarantee(body: &mut Value, common: &Path, run: &str) {
-    if crate::scope::run_is_best_effort(common, Some(run)) {
+    if crate::scope::run_is_best_effort(common, Some(run))
+        || is_best_effort_scope(&crate::scope::lookup_run_scope(common, run))
+    {
         body["guarantee"] = json!("best_effort");
     }
 }
@@ -4483,6 +4489,31 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
                 return step5_fail_or_reconcile(&mut pending, "rmdir", msg, code);
             }
         }
+    } else if !crate::seams::disabled("pre_record_kill")
+        && let crate::scope::RunScopeLookup::ActiveGradeC { .. } =
+            crate::scope::lookup_run_scope(&w.common, &run)
+    {
+        if !intent_published {
+            let _ = crate::scope::freeze_grade_c_run(&w.common, &run, budget_dl);
+            if let Err((msg, code)) = crate::seams::fault("abort.frozen") {
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
+            }
+            let _ = crate::scope::thaw_grade_c_run(&w.common, &run, budget_dl);
+        } else if std::time::Instant::now() < budget_dl {
+            let kill_dl =
+                budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            if let Err((msg, code)) =
+                crate::scope::kill_grade_c_run_for_abort(&w.common, &run, kill_dl)
+            {
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
+            }
+            if let Err((msg, code)) = crate::seams::fault("abort.killed") {
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
+            }
+            if let Err((msg, code)) = crate::seams::fault("reconcile.killed") {
+                return step5_fail_or_reconcile(&mut pending, "rmdir", msg, code);
+            }
+        }
     }
 
     if intent_published && std::time::Instant::now() < budget_dl {
@@ -4823,14 +4854,14 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     pending.append(&mut leaf_items);
 
     let released = if empty_confirmed {
-        if claim::exists(&w.leader, &run)
-            && let Err((msg, code)) = crate::seams::fault("reconcile.claim")
-        {
-            drop(lock);
-            return step5_fail_or_reconcile(&mut pending, "claim", msg, code);
-        }
         match claim::release(&w.leader, &run) {
-            Ok(r) => r,
+            Ok(released) => {
+                if released && let Err((msg, code)) = crate::seams::fault("reconcile.claim") {
+                    drop(lock);
+                    return step5_fail_or_reconcile(&mut pending, "claim", msg, code);
+                }
+                released
+            }
             Err(e) => {
                 if intent_published {
                     pending.push("claim".to_owned());
@@ -4910,17 +4941,15 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         &mut all_pending,
     );
     if !all_pending.is_empty() {
-        let mut body = json!({
-            "accepted": true,
-            "run": run,
-            "action": action,
-            "appended": appended,
-            "claim_released": released,
-            "pending": all_pending,
-            "recovery": recovery_list(&w.common, &run, budget_dl),
-        });
-        attach_guarantee(&mut body, &w.common, &run);
-        return Ok((line(&body), 4));
+        return accepted_pending_outcome(
+            &w.common,
+            &run,
+            Some(action),
+            Some(&appended),
+            Some(released),
+            all_pending,
+            budget_dl,
+        );
     }
     if action == "already_done" {
         let mut body = json!({"already": "done"});
@@ -4940,7 +4969,11 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         // The sealed archive of a damaged ledger (`null`: no state root).
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
     }
-    attach_guarantee(&mut body, &w.common, &run);
+    if is_best_effort_scope(&scope_lookup) {
+        body["guarantee"] = json!("best_effort");
+    } else {
+        attach_guarantee(&mut body, &w.common, &run);
+    }
     Ok((line(&body), 0))
 }
 

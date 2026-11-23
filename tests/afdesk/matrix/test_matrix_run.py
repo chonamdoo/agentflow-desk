@@ -130,38 +130,7 @@ def test_x24_run_in_scope_self_abort(tmp_path: Path):
 
 def test_x26_run_orphan_setsid_reclaimed_on_reexec(tmp_path: Path):
     """X26: live run — SIGKILL worker & supervisor leaving setsid children -> new `af scope exec` -> admitted, old children dead, 1 worker leaf."""
-    with sc.open_cell(tmp_path / "x26") as cell:
-        run = cell.start_run(origin="card:x26")
-        assert run.run_id is not None
-        wproc, rep = cells._start_worker_and_wait(cell, run.run_id, ["--setsid-children", "2"], tag="x26")
-        try:
-            cells._wait_worker_leaf_live(cell, run.run_id)
-            for victim in (rep["pid"], wproc.pid):
-                try:
-                    os.kill(victim, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            wproc.wait(timeout=10)
-            st_file = cell.root_dir / "x26-new.status"
-            rep2_path = cell.root_dir / "x26-new-report.json"
-            wproc2 = cell.spawn_worker(
-                run.run_id,
-                ["--silent", "--exit-after", "10"],
-                report_path=rep2_path,
-                status_file=st_file,
-            )
-            try:
-                sc.wait_report(rep2_path, timeout_s=30.0)
-                assert "admitted" in st_file.read_text(encoding="utf-8")
-                ok, why = harness.p1a_members_dead(rep["child_pids"])
-                assert ok, f"old setsid children survived re-exec: {why}"
-                b = cell.board(run_id=run.run_id)
-                worker_leaves = [l for l in b["runs"][0]["scope"]["leaves"] if l["leaf"].startswith("worker-")]
-                assert len(worker_leaves) == 1, worker_leaves
-            finally:
-                sc.cleanup_proc(wproc2)
-        finally:
-            sc.cleanup_proc(wproc)
+    cells.run_x26(tmp_path / "x26")
 
 
 def test_x27_run_outside_continue_provision_killed_no_wake(tmp_path: Path):
@@ -261,12 +230,19 @@ def _assert_x47_grade_d_worker(status_file: Path, run_id: str, reported: dict) -
 
 def test_x47_inscope_pin_verbs_and_apply_guard(tmp_path: Path):
     """X47 (#65 DC-1a): 14 write pin verbs refused (rc 2 forbidden_in_leaf), 9 read verbs allowed, scope error fail-closed, apply != Human."""
-    darwin = sys.platform == "darwin"
-    open_cell = sc.open_cell
+    run_x47(tmp_path)
+
+
+def run_x47(tmp_path: Path, *, grade: str = "A"):
+    darwin = sys.platform == "darwin" and grade == "A"
     if darwin:
         from afdesk.test_grade_d import open_grade_d_cell
 
-        open_cell = open_grade_d_cell
+        def _open_cell(path: Path, **kwargs):
+            return open_grade_d_cell(path, **kwargs)
+    else:
+        def _open_cell(path: Path, **kwargs):
+            return sc.open_cell(path, grade=grade, **kwargs)
 
     pin_files = {
         "pyproject.toml": '[project]\nname = "x47-pin"\n',
@@ -277,7 +253,7 @@ def test_x47_inscope_pin_verbs_and_apply_guard(tmp_path: Path):
         ),
     }
 
-    with open_cell(tmp_path / "verbs", done_capable=True, extra_files=pin_files) as cell:
+    with _open_cell(tmp_path / "verbs", done_capable=True, extra_files=pin_files) as cell:
         run = cell.start_run(origin="card:x47-verbs")
         assert run.run_id is not None
         guarded = _guarded_pin_files(cell, run.run_id)
@@ -431,7 +407,7 @@ def test_x47_inscope_pin_verbs_and_apply_guard(tmp_path: Path):
         assert _snapshot_files(guarded) == before_files
         assert harness.ledger_records(cell.repo.common, run.run_id) == before_ledger
 
-    with open_cell(tmp_path / "scope_err", done_capable=True, extra_files=pin_files) as cell:
+    with _open_cell(tmp_path / "scope_err", done_capable=True, extra_files=pin_files) as cell:
         run = cell.start_run(origin="card:x47-err")
         assert run.run_id is not None
         if darwin:
@@ -493,6 +469,7 @@ def test_x47_inscope_pin_verbs_and_apply_guard(tmp_path: Path):
         for row in payload["rows"]:
             assert row["rc"] == 2, row
             assert _first_err_line(row["stderr"]).startswith("af: forbidden_in_leaf:"), row
+            assert "scope classification failed" in row["stderr"], row
             assert row["stdout"] == "", row
         assert _snapshot_files(guarded) == before_files
         if darwin:
@@ -548,7 +525,7 @@ def test_x47_inscope_pin_verbs_and_apply_guard(tmp_path: Path):
             assert _snapshot_files(guarded) == before_files
 
     apply_kit = {"binary": harness.seam_af_bin()} if darwin else {}
-    with open_cell(
+    with _open_cell(
         tmp_path / "apply_human", done_capable=True, extra_files=pin_files, **apply_kit,
     ) as cell:
         run = cell.start_run(origin="card:x47-apply")

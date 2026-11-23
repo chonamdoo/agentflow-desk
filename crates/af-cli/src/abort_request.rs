@@ -220,6 +220,15 @@ pub fn run_with_deadline(
     // if present (#125 B2). In-scope or scope-check-error callers stop here with rc 4 and
     // NEVER open or modify cgroup files (#114 #5).
     let run_dir = common.join("agent-flow").join("runs").join(&req.run);
+    let is_best_effort = crate::scope::run_is_best_effort(&common, Some(&req.run))
+        || matches!(
+            crate::scope::lookup_run_scope(&common, &req.run),
+            crate::scope::RunScopeLookup::ActiveGradeC { .. }
+        )
+        || state_dir
+            .as_deref()
+            .and_then(|s| af_sandbox::cgroup::read_scope_json(s).ok().flatten())
+            .is_some_and(|sj| sj.grade != af_sandbox::cgroup::GRADE_A);
     let scope_after = control::self_in_scope_checked(
         Some(&run_dir),
         state_dir.as_deref(),
@@ -234,7 +243,7 @@ pub fn run_with_deadline(
             "pending": pending,
             "recovery": ["next_af_call"],
         });
-        if crate::scope::run_is_best_effort(&common, Some(&req.run)) {
+        if is_best_effort {
             body["guarantee"] = json!("best_effort");
         }
         return Ok((crate::line(&body), 4));
@@ -271,7 +280,7 @@ pub fn run_with_deadline(
             "tombstoned": true,
             "converged": true,
         });
-        if crate::scope::run_is_best_effort(&common, Some(&req.run)) {
+        if is_best_effort {
             body["guarantee"] = json!("best_effort");
         }
         Ok((crate::line(&body), 0))
@@ -288,7 +297,7 @@ pub fn run_with_deadline(
             "pending": pending,
             "recovery": recovery,
         });
-        if crate::scope::run_is_best_effort(&common, Some(&req.run)) {
+        if is_best_effort {
             body["guarantee"] = json!("best_effort");
         }
         Ok((crate::line(&body), 4))

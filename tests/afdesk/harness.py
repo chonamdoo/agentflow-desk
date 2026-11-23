@@ -46,6 +46,7 @@ FORWARDED_TEST_VARS = (
     "AF_TEST_DISABLE",
     "AF_RUN",
     "AF_SCOPE_LEAF",
+    "AF_SCOPE_ORIGIN",
     "AF_BIN",
     "AF_SEAM_BIN",
     "AF_HUMAN_SURFACE",
@@ -827,6 +828,15 @@ def wait_until(predicate: Callable[[], tuple[bool, str]], timeout_s: float = 30.
         time.sleep(interval_s)
 
 
+def _proc_stat_fields(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return []
+    rparen = raw.rfind(")")
+    return raw[rparen + 1 :].split() if rparen != -1 else []
+
+
 def _proc_state(pid: int) -> str | None:
     if sys.platform == "darwin":
         lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
@@ -839,16 +849,8 @@ def _proc_state(pid: int) -> str | None:
             raise OSError(error, f"proc_pidinfo status lookup failed for {pid}")
         status = ctypes.c_uint32.from_buffer(buf, 4).value
         return {1: "I", 2: "R", 3: "S", 4: "T", 5: "Z"}.get(status, "?")
-    stat_path = Path(f"/proc/{pid}/stat")
-    try:
-        raw = stat_path.read_text(encoding="utf-8", errors="replace")
-    except (FileNotFoundError, ProcessLookupError):
-        return None
-    rparen = raw.rfind(")")
-    if rparen == -1:
-        return None
-    rest = raw[rparen + 1 :].lstrip()
-    return rest.split(None, 1)[0] if rest else None
+    fields = _proc_stat_fields(pid)
+    return fields[0] if fields else None
 
 
 def _macos_list_pids(kind: int, selector: int = 0) -> list[int]:
@@ -901,6 +903,7 @@ def p1a_members_dead(
     scope_dir: Path | None = None,
     *,
     worker_pgids: Sequence[int] = (),
+    pgids: set[int] | None = None,
 ) -> tuple[bool, str]:
     if worker_pgids:
         assert sys.platform == "darwin"
@@ -916,6 +919,13 @@ def p1a_members_dead(
             live.append((pid, st))
     if live:
         return False, f"live member pids remain: {live}"
+    if pgids:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            fields = _proc_stat_fields(int(entry.name))
+            if len(fields) >= 3 and fields[0] not in ("Z", "X", "x") and int(fields[2]) in pgids:
+                return False, f"live member {entry.name} remains in worker PGID {fields[2]}"
     if scope_dir is not None and scope_dir.exists():
         events_file = scope_dir / "cgroup.events"
         try:
