@@ -152,6 +152,8 @@ function targetRun(project) {
 }
 
 function abort(project) {
+  const grade = project.board.scope?.grade ?? process.env.AF_STUB_GRADE ?? "A";
+  const bestEffort = grade === "C" || grade === "D" ? { guarantee: "best_effort" } : {};
   const requestId = flag("--request");
   const origin = flag("--origin");
   const request = requestId
@@ -166,9 +168,10 @@ function abort(project) {
     request.state = "cancelled";
     const card = project.board.cards.find((row) => row.request_id === request.request_id);
     if (card) card.card_state = "CANCELLED";
-    return;
+    return { ok: true, accepted: true, ...bestEffort };
   }
   transition(project, run, "aborted", run.cleanup.pending.length > 0 ? "ABORTING" : "CANCELLED");
+  return { ok: true, accepted: true, ...bestEffort };
 }
 
 function hold(project) {
@@ -245,8 +248,7 @@ function applyCommand(board) {
   const project = targetProject(board);
   switch (command) {
     case "abort":
-      abort(project);
-      break;
+      return abort(project);
     case "pause":
       transition(project, targetRun(project), "paused", "PAUSED");
       break;
@@ -297,6 +299,8 @@ if (command === "state-root") {
   else process.exitCode = 1;
 } else if (command === "doctor" && args.length === 0) {
   const project = targetProject(readBoard());
+  const grade = project.board.scope?.grade ?? process.env.AF_STUB_GRADE ?? "A";
+  const isLimited = grade === "C" || grade === "D";
   output({
     doctor: {
       kit_version: kitVersion,
@@ -306,12 +310,12 @@ if (command === "state-root") {
       summary: { warning: 0, info: 0 },
       warnings: [],
       scope: {
-        grade: "A",
+        grade,
         root: project.board.scope?.root ?? null,
-        can_freeze: true,
-        can_kill: true,
-        lock_evidence: true,
-        containment: "landlock",
+        can_freeze: !isLimited,
+        can_kill: !isLimited,
+        lock_evidence: !isLimited,
+        containment: isLimited ? "none" : "landlock",
       },
       recovery: { timer: false },
       self: { exe: process.execPath, sha256: "stub-digest", version: kitVersion },

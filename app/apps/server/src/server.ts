@@ -265,6 +265,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     refreshProjectDisplay: af.refreshProjectDisplay,
     prepareProjectGit: af.prepareProjectGit,
     getContainment: af.getContainment,
+    getDoctorScope: af.getDoctorScope,
     onAfterOp: () => {
       void projector?.refresh();
     },

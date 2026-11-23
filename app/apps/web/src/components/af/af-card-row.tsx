@@ -1,5 +1,6 @@
 import type { AfCard, AfRun } from "@codeden/contracts";
 import {
+  AlertTriangle,
   GitPullRequest,
   Pause,
   Pin,
@@ -9,9 +10,11 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { AfCardActions, type ExecuteAf } from "./af-card-actions";
+import { ABORTING_SLOW_HEADING, ABORTING_THRESHOLD_MS } from "./af-scope-badge";
 
 export function cardStateBadgeClass(state: string): string {
   switch (state.toUpperCase()) {
@@ -75,6 +78,32 @@ export function AfCardRow({
     : card.run
       ? { op: "abort-run", body: { project: projectId, run: card.run } }
       : null;
+  const isAborting = card.card_state === "ABORTING";
+  const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
+  const [abortingSlow, setAbortingSlow] = useState(false);
+
+  useEffect(() => {
+    if (!isAborting) {
+      setLocalAbortingSince(null);
+      setAbortingSlow(false);
+      return;
+    }
+    const since = card.aborting_since ?? localAbortingSince ?? Date.now();
+    if (card.aborting_since === undefined && localAbortingSince === null) {
+      setLocalAbortingSince(since);
+    }
+    const remaining = ABORTING_THRESHOLD_MS + 1 - (Date.now() - since);
+    if (remaining <= 0) {
+      setAbortingSlow(true);
+      return;
+    }
+    setAbortingSlow(false);
+    const timer = setTimeout(() => setAbortingSlow(true), remaining);
+    return () => clearTimeout(timer);
+  }, [isAborting, card.aborting_since, localAbortingSince]);
+
+  const recoverySteps = matchingRun?.cleanup?.recovery ?? [];
+
   return (
     <div
       data-testid={`af-card-${cardKey}`}
@@ -150,6 +179,34 @@ export function AfCardRow({
           <span className="truncate font-mono">경로: {matchingRun.worktree}</span>
         )}
       </div>
+
+      {isAborting && abortingSlow && (
+        <div
+          role="alert"
+          data-testid="af-aborting-slow-notice"
+          className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500 space-y-1"
+        >
+          <div className="flex items-center gap-1.5 font-medium">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span>{ABORTING_SLOW_HEADING}</span>
+          </div>
+          <p className="text-2xs text-amber-500/90">
+            <code>af doctor</code> 및 <code>af status --all --board</code>
+            {card.run ? (
+              <>
+                {" "}
+                실행 후 필요하면 <code>af reconcile --run {card.run}</code> 또는 프로세스 목록을
+                확인하세요.
+              </>
+            ) : (
+              "로 잔류 프로세스와 정리 상태를 확인하세요."
+            )}
+          </p>
+          {recoverySteps.length > 0 && (
+            <div className="font-mono text-3xs text-amber-500/80">{recoverySteps.join(" · ")}</div>
+          )}
+        </div>
+      )}
 
       <div className="mt-3 flex flex-wrap items-center gap-1.5 pt-2 border-t border-border/40">
         {(card.card_state === "CANCELLED" || card.card_state === "MERGED") && (
