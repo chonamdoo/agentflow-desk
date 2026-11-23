@@ -1,9 +1,14 @@
 import { renameSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { Snapshot } from "@codeden/contracts";
 import { expect, it } from "vitest";
-import { resetAfInboxState } from "../../src/af/inbox";
+import { computeAfInboxItems, createAfInboxState, resetAfInboxState } from "../../src/af/inbox";
 import { AfPrObserver } from "../../src/af/pr-observer";
-import { type AfBoardProjectEntry, ProjectionDb } from "../../src/af/projection-db";
+import {
+  type AfBoardProjectEntry,
+  ProjectionDb,
+  SnapshotValidationError,
+} from "../../src/af/projection-db";
 import { startInProcessServer } from "../support/in-process-server";
 import { TestWsClient } from "../support/ws-client";
 import { createPrObserverFixture, PR_SERVER_TOKEN } from "./pr-observer-fixture";
@@ -195,7 +200,7 @@ it.each(transports)("%s keeps incomplete stored rows unverified on restart", asy
   let client: InboxClient | undefined;
 
   try {
-    apply(fx.projDb, verified, conflicting);
+    apply(fx.projDb, verified);
     server = await startInboxServer(transport, fx, fx.projDb);
     expect(() => apply(fx.projDb, verified, unverified, conflicting)).toThrow(
       /duplicate project id/,
@@ -257,3 +262,116 @@ it("does not reuse verification after a project-only replacement", () => {
     fx.close();
   }
 });
+
+it.each(["SQLite rollback", "duplicate project id"])(
+  "keeps the exact verified approval across a restart after %s",
+  (failure) => {
+    const fx = createPrObserverFixture();
+    const db = fx.projDb;
+    const a = project(fx, "WORKING", "a");
+    const b = project(fx, "NEEDS_YOU", "b");
+    const retired = project(fx, "NEEDS_YOU", "retired");
+    const originalRun = {
+      run: "run-1",
+      desired: "live",
+      intent_pending: false,
+      origin: "card:c1",
+      request_id: "req-1",
+      attempt: null,
+      waiting_on: "human_approval",
+      scope: { frozen: false, leaves: [] },
+      cleanup: { pending: [], recovery: [] },
+      lock: { held: false },
+      card_state: "NEEDS_YOU",
+      actions: [{ op: "approve", label: "Approve original", argv: ["continue", "--run", "run-1"] }],
+    } satisfies AfBoardProjectEntry["board"]["runs"][number];
+    b.board.runs = [originalRun];
+    const replacement = project(fx, "NEEDS_YOU", b.id);
+    replacement.path = `${b.path}-replacement`;
+    replacement.board.cards = replacement.board.cards.map((card) => ({
+      ...card,
+      title: "Replacement card",
+    }));
+    replacement.board.runs = [
+      {
+        ...originalRun,
+        actions: [
+          {
+            op: "approve",
+            label: "Approve replacement",
+            argv: ["continue", "--run", "replacement"],
+          },
+        ],
+      },
+    ];
+    replacement.board.prs = [];
+    const inbox = (projection: ProjectionDb) =>
+      computeAfInboxItems(projection, undefined, {
+        now: fx.simulatedTime,
+        state: createAfInboxState(),
+      });
+    const bRows = (projection: ProjectionDb) => ({
+      project: projection.getProjects().find(({ id }) => id === b.id),
+      runs: projection.getRuns(b.id),
+      cards: projection.getCards(b.id),
+      meta: projection.getBoardMeta(b.id),
+    });
+    let reopened: ProjectionDb | undefined;
+
+    try {
+      apply(db, a, b, retired);
+      const originalRows = bRows(db);
+      const [originalApproval] = inbox(db).filter(({ projectId }) => projectId === b.id);
+      expect(originalApproval).toMatchObject({
+        id: "af:b:c1:approval:0",
+        title: "Approve original",
+        resolution: { af: { argv: originalRun.actions[0]?.argv } },
+      });
+      const nextA = project(fx, "NEEDS_YOU", a.id);
+      const changes = [nextA, replacement];
+      if (failure === "SQLite rollback") {
+        const sqlite = new DatabaseSync(db.dbPath);
+        try {
+          sqlite.exec(`CREATE TRIGGER reject_b_metadata BEFORE INSERT ON meta
+            WHEN NEW.k = 'project_board:b' AND EXISTS (
+              SELECT 1 FROM cards WHERE project = 'b' AND title = 'Replacement card'
+            ) BEGIN
+              SELECT RAISE(ABORT, 'UNIQUE constraint failed: B refresh');
+            END;`);
+        } finally {
+          sqlite.close();
+        }
+      } else {
+        changes.push(b);
+      }
+
+      expect(() => apply(db, ...changes)).toThrow(
+        expect.objectContaining({
+          name: SnapshotValidationError.name,
+          message: expect.stringMatching(
+            failure === "SQLite rollback"
+              ? /UNIQUE constraint failed: B refresh/
+              : /duplicate project id/,
+          ),
+          committedSnapshot: expect.objectContaining({ projects: [nextA] }),
+        }),
+      );
+      expect(bRows(db)).toEqual(originalRows);
+      expect(db.getCard(a.id, "c1")?.card_state).toBe("NEEDS_YOU");
+      expect(db.hasAuthoritativeProject(retired.id)).toBe(true);
+      expect(db.getCard(retired.id, "c1")).toBeNull();
+      db.close();
+
+      reopened = new ProjectionDb(db.dbPath);
+      expect(bRows(reopened)).toEqual(originalRows);
+      expect(reopened.canReadProjectSnapshot(b.id)).toBe(true);
+      expect(inbox(reopened)).toEqual([
+        expect.objectContaining({ id: "af:a:c1:approval" }),
+        originalApproval,
+      ]);
+    } finally {
+      reopened?.close();
+      fx.close();
+    }
+  },
+);

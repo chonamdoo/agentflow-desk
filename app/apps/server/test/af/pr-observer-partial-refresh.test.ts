@@ -306,11 +306,13 @@ it.each(["TCP", "in-process"])(
 
       const needsApproval = withState(a, "NEEDS_YOU");
       const staleApproval = withState(b, "NEEDS_YOU");
+      const originalCard = fx.projDb.getCard(b.id, "c1");
+      expect(originalCard?.card_state).toBe("PR_OPEN");
       fx.simulatedTime = startedAt + 60_000;
       expect(() => apply(needsApproval, staleApproval, b)).toThrow(/duplicate project id/);
       expect(fx.projDb.hasAuthoritativeProject(a.id)).toBe(true);
       expect(fx.projDb.hasAuthoritativeProject(b.id)).toBe(false);
-      expect(fx.projDb.getCard(b.id, "c1")?.card_state).toBe("NEEDS_YOU");
+      expect(fx.projDb.getCard(b.id, "c1")).toEqual(originalCard);
       await expectInbox("partial refresh", [approvalA], 2);
 
       fx.simulatedTime = startedAt + 600_000;

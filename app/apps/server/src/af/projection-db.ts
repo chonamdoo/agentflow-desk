@@ -262,7 +262,8 @@ const EXPECTED_TABLES: Record<string, ReadonlyArray<{ name: string; type: string
 
 const SQLITE_HEADER = "SQLite format 3\0";
 const PROJECT_BOARD_PREFIX = "project_board:";
-const SNAPSHOT_VERIFIED_PATH = "$.snapshot_verified";
+const SNAPSHOT_VERIFIED_SQL =
+  "json_type(CASE WHEN json_valid(v) THEN v END, '$.snapshot_verified') = 'true'";
 
 export function projectionDbPath(home: string): string {
   return join(home, "projection.db");
@@ -514,11 +515,12 @@ function configureConnection(client: DatabaseSync): void {
   client.exec("PRAGMA busy_timeout = 5000;");
 }
 
-function runInTransaction(client: DatabaseSync, fn: () => void): void {
+function runInTransaction<T>(client: DatabaseSync, fn: () => T): T {
   client.exec("BEGIN IMMEDIATE;");
   try {
-    fn();
+    const result = fn();
     client.exec("COMMIT;");
+    return result;
   } catch (err) {
     try {
       if (client.isOpen) {
@@ -631,16 +633,15 @@ export class ProjectionDb {
     const { committedEntries, writeErrors } = this.withRecovery(() => {
       const attemptCommitted: AfBoardProjectEntry[] = [];
       const attemptErrors: string[] = [];
-      this.client
-        .prepare(`UPDATE meta SET v = json_remove(v, '${SNAPSHOT_VERIFIED_PATH}')
-          WHERE k GLOB ? AND json_type(CASE WHEN json_valid(v) THEN v END, '${SNAPSHOT_VERIFIED_PATH}') = 'true'`)
-        .run(`${PROJECT_BOARD_PREFIX}*`);
       for (const entry of validEntries) {
         try {
-          runInTransaction(this.client, () => {
-            this.writeProjectInActiveTxn(entry, !duplicateIds.has(entry.id));
+          const snapshotVerified = !duplicateIds.has(entry.id);
+          const committed = runInTransaction(this.client, () => {
+            if (!snapshotVerified && this.hasStoredProjectVerification(entry.id)) return false;
+            this.writeProjectInActiveTxn(entry, snapshotVerified);
+            return true;
           });
-          attemptCommitted.push(entry);
+          if (committed) attemptCommitted.push(entry);
         } catch (err) {
           if (!isConstraintError(err)) {
             throw err;
@@ -805,6 +806,14 @@ export class ProjectionDb {
     }
   }
 
+  private hasStoredProjectVerification(projectId: string): boolean {
+    return (
+      this.client
+        .prepare(`SELECT 1 FROM meta WHERE k = ? AND ${SNAPSHOT_VERIFIED_SQL}`)
+        .get(`${PROJECT_BOARD_PREFIX}${projectId}`) !== undefined
+    );
+  }
+
   private pruneUnregisteredProjects(activeIds: ReadonlySet<string>): void {
     const existingProjects = this.client.prepare("SELECT id FROM projects").all() as Array<{
       id: string;
@@ -955,7 +964,7 @@ export class ProjectionDb {
       const provenProjects = candidate
         .prepare(
           `SELECT projects.id FROM projects JOIN meta ON meta.k = ? || projects.id
-          WHERE json_type(CASE WHEN json_valid(meta.v) THEN meta.v END, '${SNAPSHOT_VERIFIED_PATH}') = 'true'`,
+          WHERE ${SNAPSHOT_VERIFIED_SQL}`,
         )
         .all(PROJECT_BOARD_PREFIX) as Array<{ id: string }>;
       this.snapshotCoverage = new Set(provenProjects.map(({ id }) => id));
