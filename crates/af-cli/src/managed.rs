@@ -585,6 +585,78 @@ fn check_current(
     Ok(())
 }
 
+fn check_current_for_admission(
+    records: &[Record],
+    task: &str,
+    a: &ManagedAllocated,
+    allocated_in_ledger: bool,
+    prepared_seq: u64,
+) -> Result<(), Fail> {
+    if allocated_in_ledger {
+        return check_current(records, task, a, ManagedAction::Admit);
+    }
+    if parallel(records) {
+        if runsel::ended(records)
+            || cancelled(records, task, a.attempt)
+            || resolved(records, task, a.attempt)
+            || allocation_of(records, task, a.attempt).is_some()
+        {
+            return Err(unknown());
+        }
+        let latest = records
+            .iter()
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::AttemptReserved(v) if v.task == task => Some(v.attempt),
+                _ => None,
+            })
+            .ok_or_else(unknown)?;
+        if latest != a.attempt {
+            return Err(unknown());
+        }
+        if af_core::next::fold(records).generation_kept(task, prepared_seq) != Some(true) {
+            return Err(unknown());
+        }
+        return Ok(());
+    }
+    if runsel::ended(records)
+        || cancelled(records, task, a.attempt)
+        || allocated(records).is_some()
+        || records.iter().any(|r| {
+            r.task.as_deref() == Some(task)
+                && r.attempt == Some(a.attempt)
+                && matches!(r.payload, Payload::TaskFailed(_))
+        })
+    {
+        return Err(unknown());
+    }
+    let state = af_core::next::fold(records);
+    if state.active().is_none_or(|i| i.id != a.invocation) {
+        return Err(unknown());
+    }
+    let latest = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::AttemptReserved(v) => Some(v),
+            _ => None,
+        })
+        .ok_or_else(unknown)?;
+    if latest.task != task || latest.attempt != a.attempt {
+        return Err(unknown());
+    }
+    if records.iter().any(|r| {
+        r.seq > prepared_seq
+            && matches!(
+                r.payload,
+                Payload::PlanValidated(_) | Payload::SpecDeltaConfirmed(_)
+            )
+    }) {
+        return Err(unknown());
+    }
+    Ok(())
+}
+
 pub(crate) fn unstarted_fanout_allocations(records: &[Record]) -> Vec<(&str, u64)> {
     if !parallel(records) {
         return Vec::new();
@@ -728,6 +800,7 @@ fn launch(
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)?;
     let records = cx.read()?;
+    let prepared_seq = records.last().map_or(0, |r| r.seq);
     let fan = parallel(&records);
     let previous = if fan {
         branch.and_then(|task| {
@@ -1184,7 +1257,7 @@ fn launch(
             "stale_attempt: {task} attempt {n} was superseded"
         )));
     }
-    check_current(&current, &task, &a, ManagedAction::Admit)?;
+    check_current_for_admission(&current, &task, &a, allocation_fact.is_none(), prepared_seq)?;
     if resolved.as_ref().is_some_and(|r| r.root.is_none()) {
         return Err(fail("no_scope: managed task requires a Grade A scope root"));
     }
@@ -1208,9 +1281,11 @@ fn launch(
         if scope::ledger_is_paused(&records) {
             return Err(fail(format!("run_not_live: run {} is paused", cx.run)));
         }
-        check_current(&records, &task, &a, ManagedAction::Admit)?;
-        let budget_records = prior_cost
-            .and_then(|_| PendingAllocation::find(&records, &task, n))
+        check_current_for_admission(&records, &task, &a, allocation_fact.is_none(), prepared_seq)?;
+        let budget_records = allocation_fact
+            .is_none()
+            .then(|| PendingAllocation::find(&records, &task, n))
+            .flatten()
             .map(|pending| pending.pre_launch_records(&records));
         af_core::budget::admission(
             budget_records.as_deref().unwrap_or(&records),
