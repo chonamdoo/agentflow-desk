@@ -4,6 +4,11 @@ import { thirdPartyNotices } from "../cli/scripts/third-party-notices.mjs";
 
 /** Installed on demand into `<home>/deps`; never shipped in the app. */
 const ON_DEMAND = ["@anthropic-ai/claude-agent-sdk"];
+const outDir = process.env.AFDESK_TSDOWN_OUT_DIR || "dist";
+const isTestVariant = process.env.AFDESK_BUILD_VARIANT === "test";
+const variantDefine: Record<string, string> = isTestVariant
+  ? {}
+  : { "process.env.AFDESK_TEST": "undefined" };
 
 /**
  * Bundles the desktop app (§17) into `dist/`:
@@ -23,12 +28,14 @@ export default defineConfig([
     format: "esm",
     platform: "node",
     target: "node24",
-    outDir: "dist",
+    outDir,
     clean: true,
     dts: false,
     fixedExtension: false,
     sourcemap: true,
     deps: { onlyBundle: false, neverBundle: ["electron"] },
+    outputOptions: { chunkFileNames: "chunks/main-[name].js" },
+    define: variantDefine,
     plugins: [thirdPartyNotices({ fileName: "THIRD-PARTY-NOTICES-APP.txt" })],
   },
   {
@@ -36,25 +43,28 @@ export default defineConfig([
     format: "cjs",
     platform: "node",
     target: "node24",
-    outDir: "dist",
+    outDir,
     clean: false,
     dts: false,
     fixedExtension: true,
     sourcemap: false,
     deps: { onlyBundle: false, neverBundle: ["electron"] },
+    outputOptions: { chunkFileNames: "chunks/preload-[name].cjs" },
+    define: variantDefine,
   },
   {
     entry: { server: "src/server/host.ts", runner: "src/server/runner.ts" },
     format: "esm",
     platform: "node",
     target: "node24",
-    outDir: "dist",
+    outDir,
     clean: false,
     dts: false,
     fixedExtension: false,
     sourcemap: true,
     deps: { onlyBundle: false, neverBundle: ON_DEMAND },
-    define: { __CODEDEN_CLAUDE_SDK_ON_DEMAND__: "true" },
+    outputOptions: { chunkFileNames: "chunks/server-[name].js" },
+    define: { __CODEDEN_CLAUDE_SDK_ON_DEMAND__: "true", ...variantDefine },
     plugins: [thirdPartyNotices({ forbidden: ON_DEMAND })],
   },
 ]);

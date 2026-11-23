@@ -4,13 +4,14 @@ import { cpSync, existsSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
+const outDir = process.env.AFDESK_TSDOWN_OUT_DIR || "dist";
 const assets = [
-  ["../server/drizzle", "dist/drizzle"],
-  ["../server/templates", "dist/templates"],
-  ["../web/dist", "dist/web"],
-  ["assets", "dist/assets"],
-  ["../../THIRD_PARTY_NOTICES.txt", "dist/THIRD_PARTY_NOTICES.txt"],
-  ["../../LICENSE", "dist/LICENSE"],
+  ["../server/drizzle", `${outDir}/drizzle`],
+  ["../server/templates", `${outDir}/templates`],
+  ["../web/dist", `${outDir}/web`],
+  ["assets", `${outDir}/assets`],
+  ["../../THIRD_PARTY_NOTICES.txt", `${outDir}/THIRD_PARTY_NOTICES.txt`],
+  ["../../LICENSE", `${outDir}/LICENSE`],
 ];
 for (const [from, to] of assets) {
   const src = resolve(root, from);
