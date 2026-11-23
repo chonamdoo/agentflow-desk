@@ -843,6 +843,7 @@ mod tests {
             title: None,
             provider: None,
             scope_root: None,
+            scope_delegated: None,
             by: "human".to_owned(),
         };
         assert!(!queued_start_scope_populated(&req).unwrap());

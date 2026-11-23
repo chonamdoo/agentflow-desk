@@ -1,0 +1,16 @@
+android {
+    namespace 'com.example.android'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.example.android'
+        minSdk 24
+        targetSdk 36
+        versionCode 1
+        versionName '1.0'
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}

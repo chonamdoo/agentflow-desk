@@ -935,7 +935,7 @@ def p2_no_residue(
             ):
                 return False, f"residue {entry.name} in {run_dir}"
         scope_dir = run_dir / "scope"
-        if scope_dir.is_dir() and any(scope_dir.glob("*.json")):
+        if scope_dir.is_dir() and any(p.suffix in {".json", ".runtime"} for p in scope_dir.iterdir()):
             return False, f"scope receipts remain in {scope_dir}"
 
     if index_lock is not None:

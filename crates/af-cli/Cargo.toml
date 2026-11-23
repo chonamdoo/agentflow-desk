@@ -22,7 +22,7 @@ af-host.workspace = true
 af-install.workspace = true
 af-review.workspace = true
 af-sandbox.workspace = true
-rustix = { workspace = true, features = ["std", "event", "fs", "process", "system", "time"] }
+rustix = { workspace = true, features = ["std", "event", "fs", "net", "process", "system", "time"] }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 

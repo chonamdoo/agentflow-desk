@@ -77,6 +77,9 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "relay_capability",
     "pin_verb_guard",
     "apply_human_only",
+    "reexec",
+    "worker_env",
+    "fixed_root",
 ];
 
 #[cfg(all(target_os = "linux", feature = "test-seams"))]

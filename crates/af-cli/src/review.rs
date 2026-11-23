@@ -1299,9 +1299,16 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             130,
         ));
     }
-    let scope_ctx = scope_ctx_slot.insert(crate::scope::enter_control_scope_locked(
-        cx.dir, cx.leader, cx.common, cx.run, &lock, false,
-    )?);
+    let (context, lock) = crate::scope::enter_control_scope_locked(
+        cx.dir,
+        cx.leader,
+        cx.common,
+        cx.run,
+        lock,
+        false,
+        Some(cx.delegate),
+    )?;
+    let scope_ctx = scope_ctx_slot.insert(context);
     verify::ensure_run_root(&root)?;
     verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
     let _claim = JobClaim(root.clone());

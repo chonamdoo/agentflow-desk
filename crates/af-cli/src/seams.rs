@@ -105,6 +105,9 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "observe_mode",
     "disposable_checkout",
     "observe_order",
+    "reexec",
+    "worker_env",
+    "fixed_root",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -339,6 +342,12 @@ mod imp {
         }
     }
 
+    pub fn log_fault_point(point: &str) {
+        if let Ok(Some(path)) = env_utf8("AF_TEST_FAULT_LOG") {
+            let _ = write_fault_log(Path::new(&path), point);
+        }
+    }
+
     pub fn try_record_ts_from(
         clock_path: Option<&str>,
         fallback: impl FnOnce() -> String,
@@ -523,6 +532,9 @@ mod imp {
     }
 
     #[inline]
+    pub fn log_fault_point(_point: &str) {}
+
+    #[inline]
     pub fn record_ts_or_else(fallback: impl FnOnce() -> String) -> String {
         fallback()
     }
@@ -581,6 +593,10 @@ pub fn fault_fail(point: &str) -> bool {
 #[allow(dead_code)]
 pub fn disabled(device: &str) -> bool {
     imp::disabled(device)
+}
+
+pub fn log_fault_point(point: &str) {
+    imp::log_fault_point(point);
 }
 
 /// Deterministic ledger record `ts` via `AF_TEST_CLOCK` when set, else real UTC RFC3339.
@@ -666,7 +682,7 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 49);
-        assert_eq!(devices.len(), 39);
+        assert_eq!(devices.len(), 42);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(points.contains("pause.locked"));

@@ -491,6 +491,37 @@ def test_a_token_of_an_earlier_report_never_approves_the_current_one(af_bin: Pat
     assert _approvals(rp, body)[-1]["display_sha256"] == _sha256(REPORT_B)
 
 
+def test_ledger_approval_survives_missing_delegate_keeper(af_bin: Path, tmp_path: Path):
+    rp, body, _, _ = _setup(af_bin, tmp_path)
+    run = body["run"]
+    _, first = _to_decide(rp, body, REPORT)
+    pin = lf.run_dir(rp.common, run) / "scope.json"
+    assert not pin.exists()
+    delegated = json.dumps({
+        "schema": 1,
+        "root": str(tmp_path / "missing" / "afdesk-root.service" / "afdesk"),
+        "grade": "A",
+        "delegated": True,
+        "state_root": str(rp.home / ".local/state/agent-flow"),
+    })
+    pin.write_text(delegated)
+
+    refused = _decide(rp, body, "reject", "invalid-token")
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert not _approvals(rp, body)
+    rejected = _decide(rp, body, "reject", _token(sh.lines(first)["approval_command"]))
+    assert rejected.returncode == 0, rejected.stdout + rejected.stderr
+    assert sh.report(rejected)["decision"] == {"decision": "render"}
+
+    pin.unlink()
+    _, second = _to_decide(rp, body, REPORT_B)
+    pin.write_text(delegated)
+    approved = _decide(rp, body, "approve", _token(sh.lines(second)["approval_command"]))
+    assert sh.report(approved)["decision"] == {"decision": "done"}, approved.stdout + approved.stderr
+    assert [a["decision"] for a in _approvals(rp, body)] == ["reject", "approve"]
+    assert not (tmp_path / "missing").exists()
+
+
 # --- guard 6: nobody to ask ---------------------------------------------------------------------------
 
 def test_a_ci_run_is_approval_unavailable_and_a_harness_run_waits_for_the_user(af_bin: Path, tmp_path: Path):

@@ -355,7 +355,8 @@ fn run_orphaned_dead_receipts_exist(
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
-        let Some(leaf_name) = name.strip_suffix(".json") else {
+        let lease = name.strip_suffix(".runtime");
+        let Some(leaf_name) = name.strip_suffix(".json").or(lease) else {
             continue;
         };
         if active_leaves.iter().any(|l| l.name == leaf_name) {
@@ -363,6 +364,7 @@ fn run_orphaned_dead_receipts_exist(
         }
         match scope::read_receipt_checked(common, run_id, leaf_name) {
             Ok(Some(receipt)) if !scope::receipt_supervisor_alive(&receipt) => return true,
+            Ok(None) if lease.is_some() => return true,
             _ => {}
         }
     }

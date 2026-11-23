@@ -2096,6 +2096,13 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         Ok(v) => v,
         Err(e) => return out.refuse(e),
     };
+    #[cfg(target_os = "linux")]
+    if let Some(map) = tools.as_object_mut() {
+        map.insert(
+            "systemd-run".to_owned(),
+            toolchain::probe_systemd_run(&excluded),
+        );
+    }
     // Explicit-only executables (`curl`, §32.x feat/1b-skill-sources).
     match toolchain::probe_explicit(&opts.toolchain, &excluded) {
         Ok(pins) => {
