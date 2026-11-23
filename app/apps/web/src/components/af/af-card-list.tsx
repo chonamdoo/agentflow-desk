@@ -25,7 +25,7 @@ export function AfCardList({
   const client = useClient();
   const queryClient = useQueryClient();
   const afState = useSnapshotData((s) => s.af, undefined);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState(() => new Set<string>());
   const [startCard, setStartCard] = useState<AfCard | null | undefined>(undefined);
   const project = afState?.projects.find((p) => p.id === projectId);
   const cards = project?.cards ?? afState?.cards.filter((card) => card.project === projectId) ?? [];
@@ -33,28 +33,36 @@ export function AfCardList({
   const runMap = new Map(runs.map((run) => [run.run, run]));
   const empty = cards.length === 0 && runs.length === 0;
 
-  const executeAf: ExecuteAf = async (op, body, successMsg) => {
-    setBusy(true);
-    try {
-      const result = await client.afOp(op, body);
-      await queryClient.refetchQueries({ queryKey: snapshotKey });
-      if (result.code === 4 && op === "resume") {
-        toast.warning("정리가 남아 있어 작업을 재개하지 못했습니다.");
-      } else if (result.code === 4) {
-        toast.info(afPendingMessage(op));
-      } else {
-        toast.success(successMsg);
+  const startKey = `${projectId}:start`;
+  const executeAf =
+    (actionKey: string, cancelKey = actionKey): ExecuteAf =>
+    async (op, body, successMsg) => {
+      const key = op === "abort" || op === "abort-run" ? cancelKey : actionKey;
+      setPending((current) => new Set(current).add(key));
+      try {
+        const result = await client.afOp(op, body);
+        await queryClient.refetchQueries({ queryKey: snapshotKey });
+        if (result.code === 4 && op === "resume") {
+          toast.warning("정리가 남아 있어 작업을 재개하지 못했습니다.");
+        } else if (result.code === 4) {
+          toast.info(afPendingMessage(op));
+        } else {
+          toast.success(successMsg);
+        }
+        return result.code === 0;
+      } catch (err) {
+        toast.error("조작 실패", {
+          description: err instanceof Error ? err.message : String(err),
+        });
+        return false;
+      } finally {
+        setPending((current) => {
+          const remaining = new Set(current);
+          remaining.delete(key);
+          return remaining;
+        });
       }
-      return result.code === 0;
-    } catch (err) {
-      toast.error("조작 실패", {
-        description: err instanceof Error ? err.message : String(err),
-      });
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  };
+    };
 
   const startButton = (
     <Button
@@ -85,6 +93,9 @@ export function AfCardList({
           </div>
           {cards.map((card) => {
             const run = card.run ? runMap.get(card.run) : undefined;
+            const actionKey = `${projectId}:card:${card.key}`;
+            const cancelKey = `${projectId}:cancel:${card.key}`;
+            const cancelBusy = pending.has(cancelKey);
             return (
               <AfCardRow
                 key={card.key}
@@ -96,8 +107,9 @@ export function AfCardList({
                 selectedRunId={selectedRunId}
                 onSelectRun={onSelectRun}
                 onRestart={() => setStartCard(card)}
-                busy={busy}
-                executeAf={executeAf}
+                busy={pending.has(actionKey) || cancelBusy}
+                cancelBusy={cancelBusy}
+                executeAf={executeAf(actionKey, cancelKey)}
               />
             );
           })}
@@ -107,8 +119,8 @@ export function AfCardList({
         <AfStartDialog
           projectId={projectId}
           card={startCard}
-          busy={busy}
-          executeAf={executeAf}
+          busy={pending.has(startKey)}
+          executeAf={executeAf(startKey)}
           onOpenChange={(open) => {
             if (!open) setStartCard(undefined);
           }}

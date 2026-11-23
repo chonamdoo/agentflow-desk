@@ -49,6 +49,7 @@ export function AfCardRow({
   onSelectRun,
   onRestart,
   busy,
+  cancelBusy = busy,
   executeAf,
 }: {
   projectId: string;
@@ -60,6 +61,7 @@ export function AfCardRow({
   onSelectRun?: (runId: string | null) => void;
   onRestart: () => void;
   busy: boolean;
+  cancelBusy?: boolean;
   executeAf: ExecuteAf;
 }) {
   const cardKey = card.key;
@@ -211,7 +213,7 @@ export function AfCardRow({
             <Button
               size="sm"
               variant="destructive"
-              disabled={busy}
+              disabled={cancelBusy}
               data-testid="af-action-abort"
               onClick={() => void executeAf(abort.op, abort.body, "작업 취소를 요청했습니다.")}
             >

@@ -1,5 +1,5 @@
 import { type AfProjectState, afActionKey, InboxItem } from "@codeden/contracts";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
@@ -59,6 +59,60 @@ afterEach(() => {
 });
 
 describe("AgentFlow UI operations", () => {
+  it("sends either card's cancel without waiting for a pending pause", async () => {
+    const otherRun = "run-2";
+    const snapshot = await snapshotResponse({
+      ...projectState,
+      cards: [
+        { key: "card:first", origin: "card:first", run, card_state: "WORKING" },
+        { key: `run:${otherRun}`, run: otherRun, card_state: "WORKING" },
+      ],
+    });
+    const pause = Promise.withResolvers<Response>();
+    const otherCancel = Promise.withResolvers<Response>();
+    const ops = vi.fn<(op: string, body: unknown) => void>();
+    const clientFetch = vi.fn(async (url: string, init: RequestInit) => {
+      if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+      const op = url.split("/").at(-1) ?? "";
+      ops(op, JSON.parse(String(init.body)));
+      if (op === "pause") return pause.promise;
+      if (op === "abort-run") return otherCancel.promise;
+      return Response.json(cliSuccess);
+    });
+    vi.stubGlobal("fetch", clientFetch);
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+    const first = within(await screen.findByTestId("af-card-card:first"));
+    const second = within(screen.getByTestId(`af-card-run:${otherRun}`));
+    const firstPause = first.getByTestId<HTMLButtonElement>("af-action-pause");
+    const secondAbort = second.getByTestId<HTMLButtonElement>("af-action-abort");
+
+    try {
+      fireEvent.click(firstPause);
+      expect(firstPause.disabled).toBe(true);
+      expect(secondAbort.disabled).toBe(false);
+      fireEvent.click(secondAbort);
+      expect(secondAbort.disabled).toBe(true);
+      fireEvent.click(secondAbort);
+      fireEvent.click(first.getByTestId("af-action-abort"));
+      await waitFor(() => {
+        expect(ops.mock.calls).toEqual([
+          ["pause", { project, run }],
+          ["abort-run", { project, run: otherRun }],
+          ["abort", { project, card: "first" }],
+        ]);
+      });
+
+      otherCancel.resolve(Response.json(cliSuccess));
+      await waitFor(() => expect(secondAbort.disabled).toBe(false));
+      expect(firstPause.disabled).toBe(true);
+    } finally {
+      pause.resolve(Response.json(cliSuccess));
+      otherCancel.resolve(Response.json(cliSuccess));
+    }
+    await waitFor(() => expect(firstPause.disabled).toBe(false));
+  });
+
   it("cancels a queued card by origin and retries its cleanup by request", () => {
     const executeAf = vi.fn(async () => true);
     const requestId = "19d80c32-a467-4f0d-9e95-3e7c287d24e4";
