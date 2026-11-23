@@ -26,11 +26,46 @@ pub struct Registration {
     pub btime_ns: Option<u64>,
 }
 
+impl Registration {
+    pub fn matches_opened(&self, entry_path: &Path, directory: &fs::File) -> bool {
+        let Ok(meta) = directory.metadata() else {
+            return false;
+        };
+        let (ino, birth) = effective_identity(entry_path, meta.ino(), opened_btime_ns(directory));
+        meta.is_dir() && self.dev == meta.dev() && self.ino == ino && self.btime_ns == birth
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn opened_btime_ns(directory: &fs::File) -> Option<u64> {
+    use rustix::fs::{AtFlags, StatxFlags};
+    birth_from_statx(rustix::fs::statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME).ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn opened_btime_ns(directory: &fs::File) -> Option<u64> {
+    let since = directory
+        .metadata()
+        .ok()?
+        .created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(since.as_nanos()).ok()
+}
+
 /// The birth time of `path` in nanoseconds, when the filesystem reports it.
 #[cfg(target_os = "linux")]
 pub fn btime_ns(path: &Path) -> Option<u64> {
     use rustix::fs::{AtFlags, CWD, StatxFlags};
-    let st = rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?;
+    birth_from_statx(
+        rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn birth_from_statx(st: rustix::fs::Statx) -> Option<u64> {
+    use rustix::fs::StatxFlags;
     if st.stx_mask & StatxFlags::BTIME.bits() == 0 {
         return None;
     }

@@ -18,6 +18,7 @@
 //! checkout is never removed).
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -44,7 +45,8 @@ pub const USAGE: &str = "usage: af start (--composition <id>[@<version>] [--rout
                          --flow <id>@<version> --reason <text>) [--spec <file>] \
                          [--profile <id>[:<root>]] [--model worker=<name>] [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed] \
-                         [--request-id <uuid>] [--origin <origin>] [--title <text>] [--provider claude|codex]";
+                         [--request-id <uuid>] [--origin <origin>] [--title <text>] [--provider claude|codex] \
+                         [<task>]";
 
 pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
 const LOADER_FORMAT: &str = af_core::graph::LOADER_FORMAT;
@@ -80,6 +82,9 @@ pub struct Options {
     origin: Option<String>,
     title: Option<String>,
     provider: Option<String>,
+    host: Option<String>,
+    task: Option<String>,
+    start_args: Vec<String>,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -115,7 +120,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--origin" if o.origin.is_none() => o.origin = Some(value(arg)?),
             "--title" if o.title.is_none() => o.title = Some(value(arg)?),
             "--provider" if o.provider.is_none() => o.provider = Some(value(arg)?),
-            other => return Err(format!("unexpected argument {other:?}")),
+            "--host" if o.host.is_none() => o.host = Some(value(arg)?),
+            task if it.as_slice().is_empty() && !task.trim_start().starts_with('-') => {
+                o.task = Some(task.to_owned());
+            }
+            _ => return Err("unexpected argument".to_owned()),
         }
     }
     if o.flow.is_some() || o.reason.is_some() {
@@ -200,25 +209,59 @@ fn route_refusal(r: crate::routing::Refused) -> Refusal {
     refusal
 }
 
+#[derive(Debug)]
+enum StartInputError {
+    Missing(Refusal),
+    Invalid(Refusal),
+}
+
+impl StartInputError {
+    fn read(error: io::Error, refusal: impl FnOnce(String) -> Refusal) -> Self {
+        let kind = error.kind();
+        let refusal = refusal(error.to_string());
+        if kind == io::ErrorKind::NotFound {
+            Self::Missing(refusal)
+        } else {
+            Self::Invalid(refusal)
+        }
+    }
+}
+
+impl From<Refusal> for StartInputError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Invalid(refusal)
+    }
+}
+
+impl From<StartInputError> for Refusal {
+    fn from(error: StartInputError) -> Self {
+        match error {
+            StartInputError::Missing(refusal) | StartInputError::Invalid(refusal) => refusal,
+        }
+    }
+}
+
 /// `--route <file>` (proposal work-type-router §3.1·§3.4): the file read once
 /// (at most 64 KiB) and checked against the kit routing table.
-fn read_route(ctx: &Ctx, path: &str) -> R<Value> {
+fn read_route(ctx: &Ctx, path: &str) -> Result<Value, StartInputError> {
     const MAX: u64 = 64 * 1024;
     let full = ctx.cwd.join(path);
     let invalid = |why: String| refuse("route_invalid", format!("--route {path}: {why}"));
-    let file = fs::File::open(&full).map_err(|e| invalid(e.to_string()))?;
+    let file = open_start_input(ctx.opened_checkout.as_ref(), &full)
+        .map_err(|e| StartInputError::read(e, invalid))?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(invalid("not a regular file".into()));
+        return Err(invalid("not a regular file".into()).into());
     }
     let mut bytes = Vec::new();
     file.take(MAX + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| invalid(e.to_string()))?;
     if bytes.len() as u64 > MAX {
-        return Err(invalid(format!("larger than {MAX} bytes")));
+        return Err(invalid(format!("larger than {MAX} bytes")).into());
     }
     let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-    crate::routing::read(&format!("--route {path}"), &bytes, &ids).map_err(route_refusal)
+    crate::routing::read(&format!("--route {path}"), &bytes, &ids)
+        .map_err(|error| route_refusal(error).into())
 }
 
 /// `--flow <id>@<v> --reason <text>`: the route record `start` builds itself,
@@ -293,6 +336,20 @@ fn start_command(opts: &Options, flow: Option<Value>) -> Option<Vec<Value>> {
         if on {
             words.push(json!(flag));
         }
+    }
+    if let Some(task) = &opts.task {
+        words.extend([json!("--request-id"), json!(opts.request_id.as_ref()?)]);
+        for (flag, value) in [
+            ("--origin", &opts.origin),
+            ("--host", &opts.host),
+            ("--title", &opts.title),
+            ("--provider", &opts.provider),
+        ] {
+            if let Some(value) = value {
+                words.extend([json!(flag), json!(value)]);
+            }
+        }
+        words.push(json!(task));
     }
     words
         .iter()
@@ -457,10 +514,14 @@ fn spec_dirty_exemption(
     let ([only], Some(spec), 1, false) = (paths, spec, raw_entries, non_utf8) else {
         return false;
     };
+    only == C0_SPEC && is_lexical_c0_spec(leader, cwd, spec)
+}
+
+fn is_lexical_c0_spec(leader: &Path, cwd: &Path, spec: &str) -> bool {
     let (Some(full), Some(leader)) = (lexical(&cwd.join(spec)), lexical(leader)) else {
         return false;
     };
-    only == C0_SPEC && full.strip_prefix(&leader).ok() == Some(Path::new(C0_SPEC))
+    full.strip_prefix(&leader).ok() == Some(Path::new(C0_SPEC))
 }
 
 /// The bytes of `<leader>/<rel>`, opened once: the leader directory with
@@ -469,6 +530,10 @@ fn spec_dirty_exemption(
 /// No path is resolved twice, so a swap of a component for a symlink after
 /// the snapshot cannot send the read elsewhere.
 fn read_nofollow(leader: &Path, rel: &str, max: u64) -> std::io::Result<Vec<u8>> {
+    read_nofollow_limited(leader, rel, Some(max))
+}
+
+fn read_nofollow_limited(leader: &Path, rel: &str, max: Option<u64>) -> std::io::Result<Vec<u8>> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
     let io = std::io::Error::from;
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -491,13 +556,20 @@ fn read_nofollow(leader: &Path, rel: &str, max: u64) -> std::io::Result<Vec<u8>>
     if !FileType::from_raw_mode(stat.st_mode).is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    if u64::try_from(stat.st_size).is_ok_and(|size| size > max) {
+    if let Some(limit) = max
+        && u64::try_from(stat.st_size).is_ok_and(|size| size > limit)
+    {
         return Err(std::io::Error::other("larger than the exempt spec limit"));
     }
     let mut bytes = Vec::new();
-    fs::File::from(fd).take(max + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(std::io::Error::other("larger than the exempt spec limit"));
+    let mut file = fs::File::from(fd);
+    if let Some(limit) = max {
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(std::io::Error::other("larger than the exempt spec limit"));
+        }
+    } else {
+        file.read_to_end(&mut bytes)?;
     }
     Ok(bytes)
 }
@@ -532,6 +604,9 @@ struct Ctx {
     record: KitRecord,
     ctl: Ctl,
     principal: Principal,
+    registration: crate::registry::StartRegistration,
+    reuse_checkout: Option<crate::control::StartCheckout>,
+    opened_checkout: Option<OpenedStartCheckout>,
 }
 
 fn context(opts: &Options) -> R<Ctx> {
@@ -604,6 +679,9 @@ fn context(opts: &Options) -> R<Ctx> {
         record,
         ctl,
         principal,
+        registration: crate::registry::StartRegistration::default(),
+        reuse_checkout: None,
+        opened_checkout: None,
     })
 }
 
@@ -2489,6 +2567,10 @@ fn state_root() -> R<PathBuf> {
 
 pub(crate) fn unsafe_dir(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
+    unsafe_dir_metadata(path, &meta)
+}
+
+fn unsafe_dir_metadata(path: &Path, meta: &fs::Metadata) -> Option<String> {
     if meta.file_type().is_symlink() {
         return Some(format!("{} is a symlink", path.display()));
     }
@@ -2504,7 +2586,7 @@ pub(crate) fn unsafe_dir(path: &Path) -> Option<String> {
     None
 }
 
-fn check_state_root(state: &Path, repo_id: &str) -> R<()> {
+fn check_state_root(state: &Path, repo_id: Option<&str>) -> R<()> {
     if let Some(parent) = state.parent()
         && let Ok(meta) = fs::metadata(parent)
     {
@@ -2519,12 +2601,22 @@ fn check_state_root(state: &Path, repo_id: &str) -> R<()> {
             ));
         }
     }
-    for path in [
-        state.to_path_buf(),
-        state.join("worktrees"),
-        state.join("worktrees").join(repo_id),
-    ] {
-        if let Some(why) = unsafe_dir(&path) {
+    let worktrees = state.join("worktrees");
+    for path in [state.to_path_buf(), worktrees.clone()]
+        .into_iter()
+        .chain(repo_id.map(|id| worktrees.join(id)))
+    {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(refuse(
+                    "state_root",
+                    format!("cannot inspect {}: {e}", path.display()),
+                ));
+            }
+        };
+        if let Some(why) = unsafe_dir_metadata(&path, &meta) {
             return Err(refuse(
                 "state_root",
                 format!("unsafe state root: {why} (the central workspace root is never shared)"),
@@ -3398,30 +3490,18 @@ fn reuse_spec_banner(
     ))
 }
 
-fn plan(
-    opts: &Options,
-    ctx: &Ctx,
-    preallocated_run: Option<String>,
-    scope_root: Option<String>,
-    scope_delegated: bool,
-) -> R<Plan> {
+fn plan_inputs(opts: &Options, ctx: &Ctx, decls: &Decls, route: Option<&Value>) -> R<Composition> {
     // Composition and declarations.
-    let decls = declarations(ctx).map_err(decl_refusal)?;
     // Proposal work-type-router §3.1·§3.4: the agent's route is checked
     // before the composition resolves (the routing table, V19 (a)), then
     // bound to it (choice = --composition, the team pin wins, supersedes an
     // aborted run). It changes only `selected_by` and adds `route.recorded`.
-    let route = match (&opts.route, &opts.flow, &opts.reason) {
-        (Some(path), _, _) => Some(read_route(ctx, path)?),
-        (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
-        _ => None,
-    };
-    if let Some(route) = &route
+    if let Some(route) = route
         && opts.composition.is_none()
     {
         return Err(route_refusal(crate::routing::without_composition(route)));
     }
-    let mut comp = composition(opts, &decls)?;
+    let mut comp = composition(opts, decls)?;
     // Design §6 `start` (a composition mismatch is rc 2), proposal
     // work-type-router §1: the team pin wins over an explicit --composition,
     // an opt-in graph included. With --route, `routing::bind` makes the same
@@ -3463,7 +3543,7 @@ fn plan(
             ),
         ));
     }
-    if let Some(route) = &route {
+    if let Some(route) = route {
         let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
         let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
         crate::routing::bind(
@@ -3482,6 +3562,35 @@ fn plan(
             .map_err(route_refusal)?;
         comp.selected_by = "agent";
     }
+    Ok(comp)
+}
+
+fn start_route(opts: &Options, ctx: &Ctx) -> Result<Option<Value>, StartInputError> {
+    match (&opts.route, &opts.flow, &opts.reason) {
+        (Some(path), _, _) => read_route(ctx, path).map(Some),
+        (None, Some(flow), Some(reason)) => Ok(Some(flow_route(flow, reason)?)),
+        _ => Ok(None),
+    }
+}
+
+fn detached_checkout() -> Refusal {
+    refuse(
+        "detached_head",
+        "the checkout has a detached HEAD; check out a branch first",
+    )
+}
+
+fn plan(
+    opts: &Options,
+    ctx: &Ctx,
+    preallocated_run: Option<String>,
+    scope_root: Option<String>,
+    scope_delegated: bool,
+) -> R<Plan> {
+    verify_opened_checkout(ctx)?;
+    let decls = declarations(ctx).map_err(decl_refusal)?;
+    let route = start_route(opts, ctx)?;
+    let comp = plan_inputs(opts, ctx, &decls, route.as_ref())?;
     if let Some(min) = decls
         .team
         .as_ref()
@@ -3498,6 +3607,8 @@ fn plan(
             ));
         }
     }
+
+    repository_checks(ctx)?;
 
     // The checkout the run will work in.
     let registry = gitctl::worktrees(&ctx.ctl, &ctx.leader).map_err(|e| {
@@ -3519,20 +3630,21 @@ fn plan(
                 ),
             ));
         }
-        let entry = registry
-            .iter()
-            .find(|r| canonical(&r.path) == ctx.top)
-            .ok_or_else(|| {
-                refuse(
-                    "unregistered",
-                    format!("{} is not a registered worktree", ctx.top.display()),
-                )
-            })?;
-        let Some(branch) = entry.branch.clone() else {
-            return Err(refuse(
-                "detached_head",
-                "the checkout has a detached HEAD; check out a branch first",
-            ));
+        let (branch, head) = if let Some(opened) = &ctx.opened_checkout {
+            let (branch, head) = opened.head(ctx)?;
+            (branch, head)
+        } else {
+            let entry = registry
+                .iter()
+                .find(|r| canonical(&r.path) == ctx.top)
+                .ok_or_else(|| {
+                    refuse(
+                        "unregistered",
+                        format!("{} is not a registered worktree", ctx.top.display()),
+                    )
+                })?;
+            let branch = entry.branch.clone().ok_or_else(detached_checkout)?;
+            (branch, entry.head.clone().unwrap_or_default())
         };
         if let Some(name) = branch.strip_prefix("refs/heads/")
             && PROTECTED_BRANCHES.contains(&name)
@@ -3555,7 +3667,6 @@ fn plan(
                 ),
             ));
         }
-        let head = entry.head.clone().unwrap_or_default();
         reused = Some((ctx.top.clone(), branch, head));
     } else if opts.reuse {
         return Err(refuse(
@@ -3579,8 +3690,6 @@ fn plan(
             ));
         }
     }
-
-    repository_checks(ctx)?;
 
     // The leader's three axes (one snapshot: dirty check and baseline).
     let measured = observe::measure(&ctx.leader, &ctx.common, &ctx.ctl).map_err(|e| {
@@ -3643,14 +3752,16 @@ fn plan(
         declaration_digest,
         effective_digest,
         mut banners,
-    } = pin_stacks(
-        &ctx.top,
-        &ctx.leader,
-        &ctx.ctl.path,
-        opts.profile.as_deref(),
-        &decls,
-        previous.as_ref(),
-    )
+    } = in_start_checkout(ctx, |top| {
+        pin_stacks(
+            top,
+            &ctx.leader,
+            &ctx.ctl.path,
+            opts.profile.as_deref(),
+            &decls,
+            previous.as_ref(),
+        )
+    })
     .map_err(|mut r| {
         finish_stack_ask(&mut r, opts);
         r
@@ -3792,12 +3903,13 @@ fn plan(
             // path was never resolved a second time).
             let (path, bytes) = match exempt_spec.take() {
                 Some(bytes) => (ctx.leader.join(C0_SPEC), bytes),
-                None => {
-                    let path = ctx.cwd.join(path);
-                    let bytes = fs::read(&path)
-                        .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-                    (path, bytes)
-                }
+                None => read_step0_spec(
+                    &ctx.leader,
+                    &ctx.cwd,
+                    path,
+                    opts.allow_dirty,
+                    ctx.opened_checkout.as_ref(),
+                )?,
             };
             let text = String::from_utf8(bytes.clone())
                 .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
@@ -3916,7 +4028,7 @@ fn plan(
         message: format!("the repository id: {e} (it is created once and never replaced)"),
         extra: Map::new(),
     })?;
-    check_state_root(&state, &repo_id)?;
+    check_state_root(&state, Some(&repo_id))?;
     // Gradle init scripts are code run inside verify: pinned here, once
     // (§32.x feat/1a-gradle-home-provision).
     let mut writable_roots: Vec<PathBuf> = vec![
@@ -4502,12 +4614,20 @@ fn make_dir(path: &Path, journal: &mut Journal, common: &Path) -> io::Result<()>
 /// Codex 1): `<ws>/.agent-flow` opened `O_NOFOLLOW|O_DIRECTORY` (made when
 /// absent), `spec.md` created `O_EXCL|O_NOFOLLOW` — a symlinked component
 /// is refused, never followed (INV-3).
-fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, common: &Path) -> R<()> {
+fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, ctx: &Ctx) -> R<()> {
     use rustix::fs::{Mode, OFlags};
+    let common = &ctx.common;
     let io_fail = |what: &str, e: io::Error| fail("io", format!("{what}: {e}"));
     let dir_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
-    let root = rustix::fs::open(ws, dir_flags, Mode::empty())
-        .map_err(|e| io_fail(&ws.display().to_string(), e.into()))?;
+    let fresh;
+    let root = if let Some(opened) = &ctx.opened_checkout {
+        verify_opened_checkout(ctx)?;
+        &opened.workspace
+    } else {
+        fresh = open_at(rustix::fs::CWD, ws, OFlags::DIRECTORY | OFlags::CLOEXEC)
+            .map_err(|e| io_fail(&ws.display().to_string(), e))?;
+        &fresh
+    };
     let unsafe_dir = |e: rustix::io::Errno| {
         refuse(
             "unsafe_path",
@@ -4517,17 +4637,16 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, common: &Path) -> R
             ),
         )
     };
-    let agent_flow = match rustix::fs::openat(&root, ".agent-flow", dir_flags, Mode::empty()) {
+    let agent_flow = match rustix::fs::openat(root, ".agent-flow", dir_flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => {
             journal.agent_flow_dir = true;
             journal
                 .save(common)
                 .map_err(|e| io_fail("start journal", e))?;
-            rustix::fs::mkdirat(&root, ".agent-flow", Mode::from_raw_mode(0o755))
+            rustix::fs::mkdirat(root, ".agent-flow", Mode::from_raw_mode(0o755))
                 .map_err(|e| io_fail(".agent-flow", e.into()))?;
-            rustix::fs::openat(&root, ".agent-flow", dir_flags, Mode::empty())
-                .map_err(unsafe_dir)?
+            rustix::fs::openat(root, ".agent-flow", dir_flags, Mode::empty()).map_err(unsafe_dir)?
         }
         Err(e) => return Err(unsafe_dir(e)),
     };
@@ -4607,6 +4726,7 @@ fn recheck_adoption(ctx: &Ctx, plan: &Plan) -> R<()> {
     if !plan.reuse {
         return Ok(());
     }
+    verify_opened_checkout(ctx)?;
     let views = crate::runsel::all(&ctx.leader, &ctx.common);
     if let Some(owner) = crate::runsel::owner_of_checkout(&views, &plan.ws_path) {
         return Err(refuse(
@@ -4628,10 +4748,22 @@ fn recheck_adoption(ctx: &Ctx, plan: &Plan) -> R<()> {
         ));
     }
     // Re-verify adopted checkout branch & HEAD did not drift while waiting for create lock (#114 #11).
-    let now_head = ctx
-        .ctl
-        .commit_of(&plan.ws_path, "HEAD")
-        .map_err(|e| fail("io", format!("recheck adoption HEAD: {e}")))?;
+    let (now_branch, now_head) = if let Some(opened) = &ctx.opened_checkout {
+        let (branch, head) = opened.head(ctx)?;
+        (branch, Some(head))
+    } else {
+        let head = ctx
+            .ctl
+            .commit_of(&plan.ws_path, "HEAD")
+            .map_err(|e| fail("io", format!("recheck adoption HEAD: {e}")))?;
+        let branch = ctx
+            .ctl
+            .observe(&plan.ws_path, &["symbolic-ref", "-q", "HEAD"])
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+            .unwrap_or_default();
+        (branch, head)
+    };
     if let Some(expected_head) = plan.adopted_head.as_deref()
         && !expected_head.is_empty()
         && now_head.as_deref() != Some(expected_head)
@@ -4644,12 +4776,6 @@ fn recheck_adoption(ctx: &Ctx, plan: &Plan) -> R<()> {
             ),
         ));
     }
-    let now_branch = ctx
-        .ctl
-        .observe(&plan.ws_path, &["symbolic-ref", "-q", "HEAD"])
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-        .unwrap_or_default();
     if now_branch != plan.branch {
         return Err(refuse(
             "conflict_state",
@@ -4678,18 +4804,7 @@ fn seam_fault(point: &str) -> R<()> {
 
 /// Step 0 (CONTRACTS.md §3.4): validate ALL text, request, route, model, spec, and policy
 /// arguments BEFORE sweep and BEFORE touching `control.jsonl` (#83 #10, #85 #3, Design Change #62).
-fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
-    if let Some(req_id) = opts.request_id.take() {
-        let Some(canon) = crate::control::canonicalize_uuid(&req_id) else {
-            return Err(refuse(
-                "invalid_request_id",
-                format!(
-                    "--request-id {req_id:?} is not a valid RFC 9562 36-char UUID — nothing was recorded"
-                ),
-            ));
-        };
-        opts.request_id = Some(canon);
-    }
+fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
     if let Some(origin) = &opts.origin
         && !crate::control::valid_origin(origin)
     {
@@ -4698,7 +4813,7 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             format!(
                 "--origin {origin:?} must match ^[a-z]+:[A-Za-z0-9_-]{{1,64}}$ — nothing was recorded"
             ),
-        ));
+        ).into());
     }
     if let Some(provider) = &opts.provider
         && !crate::control::valid_provider(provider)
@@ -4706,177 +4821,539 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
         return Err(refuse(
             "invalid_provider",
             format!("--provider {provider:?} must be `claude` or `codex` — nothing was recorded"),
-        ));
-    }
-    if let Some(title) = &opts.title
-        && af_core::secret::secret_shaped(title).is_some()
-    {
-        return Err(refuse(
-            "secret_shaped",
-            "--title is secret-shaped — nothing was recorded",
-        ));
+        )
+        .into());
     }
     // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
     // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
     // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
     // before seal_all secret check in `tests/test_auto_assemble.py`).
-    if opts.request_id.is_some() || opts.origin.is_some() {
-        let text_fields: [(&str, Option<&str>); 7] = [
-            ("--reason", opts.reason.as_deref()),
-            ("--origin", opts.origin.as_deref()),
-            ("--flow", opts.flow.as_deref()),
-            ("--composition", opts.composition.as_deref()),
-            ("--profile", opts.profile.as_deref()),
-            ("--spec", opts.spec.as_deref()),
-            ("--route", opts.route.as_deref()),
-        ];
-        for (flag, val) in text_fields {
-            if let Some(text) = val
-                && af_core::secret::secret_shaped(text).is_some()
-            {
-                return Err(refuse(
-                    "secret_shaped",
-                    format!("{flag} is secret-shaped — nothing was recorded"),
-                ));
-            }
-        }
-        for model in &opts.models {
-            if af_core::secret::secret_shaped(model).is_some() {
-                return Err(refuse(
-                    "secret_shaped",
-                    "--model is secret-shaped — nothing was recorded",
-                ));
-            }
-        }
-        let decls = declarations(ctx).map_err(decl_refusal)?;
-        let route = match (&opts.route, &opts.flow, &opts.reason) {
-            (Some(path), _, _) => Some(read_route(ctx, path)?),
-            (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
-            _ => None,
-        };
-        if let Some(route) = &route {
-            if let Some(reason_str) = route.get("reason").and_then(Value::as_str)
-                && af_core::secret::secret_shaped(reason_str).is_some()
-            {
-                return Err(refuse(
-                    "secret_shaped",
-                    "route.recorded.payload.reason is secret-shaped — nothing was recorded",
-                ));
-            }
-            if opts.composition.is_none() {
-                return Err(route_refusal(crate::routing::without_composition(route)));
-            }
-        }
-        let comp = composition(opts, &decls)?;
-        if route.is_none()
-            && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
+    let legacy = opts.request_id.is_none() && opts.origin.is_none();
+    let text_fields = [
+        ("--title", opts.title.as_deref()),
+        ("--origin", opts.origin.as_deref()),
+        ("--flow", opts.flow.as_deref()),
+        ("--composition", opts.composition.as_deref()),
+        ("--profile", opts.profile.as_deref()),
+        ("--spec", opts.spec.as_deref()),
+        ("--route", opts.route.as_deref()),
+        ("--host", opts.host.as_deref()),
+    ];
+    for (flag, val) in text_fields {
+        if let Some(text) = val
+            && af_core::secret::secret_shaped(text).is_some()
         {
-            let resolved = format!("{}@{}", comp.id, comp.version);
-            let pinned = crate::routing::pin_label(pin);
-            if pinned != resolved {
-                let hint = if pin.get("id").is_some() {
-                    format!(" (start without --composition, or with --composition {pinned})")
-                } else {
-                    " (af start does not run a path-pinned team graph yet: change or remove `composition` in                      .agent-flow/team.yaml to start a kit graph)"
-                        .to_owned()
-                };
-                let mut r = refuse(
-                    "composition_conflicts_team_pin",
-                    format!(
-                        "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins;                          --composition asked for {resolved}{hint} — nothing was written"
-                    ),
-                );
-                let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-                r.extra
-                    .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
-                return Err(r);
-            }
-        }
-        if opt_in(&comp.id, comp.version) && !opts.managed {
             return Err(refuse(
-                "managed_required",
-                format!(
-                    "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
-                    comp.id, comp.version
-                ),
-            ));
-        }
-        if let Some(route) = &route {
-            let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
-            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-            crate::routing::bind(
-                route,
-                opts.composition.as_deref(),
-                &format!("{}@{}", comp.id, comp.version),
-                team_pin,
-                &ids,
+                "secret_shaped",
+                format!("{flag} is secret-shaped — nothing was recorded"),
             )
-            .map_err(|r| {
-                let mut refusal = route_refusal(r);
-                pin_guidance(&mut refusal, opts);
-                refusal
+            .into());
+        }
+    }
+    let delayed_secret = if opts
+        .reason
+        .as_deref()
+        .is_some_and(|reason| af_core::secret::secret_shaped(reason).is_some())
+    {
+        Some("--reason")
+    } else if opts
+        .models
+        .iter()
+        .any(|model| af_core::secret::secret_shaped(model).is_some())
+    {
+        Some("--model")
+    } else {
+        None
+    };
+    let refuse_secret = |field| {
+        refuse(
+            "secret_shaped",
+            format!("{field} is secret-shaped — nothing was recorded"),
+        )
+    };
+    if let Some(field) = delayed_secret
+        && !legacy
+    {
+        return Err(refuse_secret(field).into());
+    }
+    let redact_on_error = |error| delayed_secret.map_or(error, refuse_secret);
+    let decls = declarations(ctx)
+        .map_err(decl_refusal)
+        .map_err(redact_on_error)?;
+    let route = start_route(opts, ctx)
+        .map_err(|error| delayed_secret.map_or(error, |field| refuse_secret(field).into()))?;
+    let secret_field = delayed_secret.or_else(|| {
+        route
+            .as_ref()
+            .and_then(|r| r.get("reason"))
+            .and_then(Value::as_str)
+            .filter(|reason| af_core::secret::secret_shaped(reason).is_some())
+            .map(|_| "route.recorded.payload.reason")
+    });
+    if let Some(field) = secret_field {
+        if legacy
+            && let Err(conflict) = plan_inputs(opts, ctx, &decls, route.as_ref())
+            && conflict.code == "route_conflicts_team_pin"
+        {
+            return Err(conflict.into());
+        }
+        return Err(refuse_secret(field).into());
+    }
+    plan_inputs(opts, ctx, &decls, route.as_ref())?;
+    providers(opts)?;
+    validate_spec_text(opts, ctx)?;
+    Ok(())
+}
+
+fn matches_saved_start_args(opts: &Options, request: &crate::control::StartRequested) -> bool {
+    opts.origin
+        .as_ref()
+        .is_none_or(|origin| *origin == request.origin)
+        && request.start_args.as_deref() == Some(opts.start_args.as_slice())
+}
+
+fn saved_start_replay(
+    opts: &Options,
+    common: &Path,
+) -> R<Option<(crate::control::StartRequested, bool)>> {
+    let Some(request_id) = &opts.request_id else {
+        return Ok(None);
+    };
+    let control = crate::control::read(common).map_err(|e| fail("io", format!("{e}")))?;
+    Ok(control.and_then(|state| {
+        let request = state.request(request_id)?;
+        matches_saved_start_args(opts, request)
+            .then(|| (request.clone(), state.cancellation(request_id).is_some()))
+    }))
+}
+
+struct OpenedStartCheckout {
+    path: PathBuf,
+    common: fs::File,
+    workspace: fs::File,
+    gitdir: fs::File,
+}
+
+fn open_at(
+    dir: impl rustix::fd::AsFd,
+    name: impl rustix::path::Arg,
+    kind: rustix::fs::OFlags,
+) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | kind;
+    Ok(fs::File::from(openat(dir, name, flags, Mode::empty())?))
+}
+
+fn opened_at(dir: impl rustix::fd::AsFd, path: &Path, file: &fs::File) -> bool {
+    use rustix::fs::{AtFlags, fstat, statat};
+    fstat(file).is_ok_and(|opened| {
+        statat(dir, path, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| opened.st_dev == st.st_dev && opened.st_ino == st.st_ino)
+    })
+}
+
+fn read_checkout_metadata(file: &fs::File) -> io::Result<String> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular Git metadata file"));
+    }
+    let mut value = String::new();
+    file.take(4097).read_to_string(&mut value)?;
+    if value.len() > 4096 {
+        return Err(io::Error::other("Git metadata exceeds its size limit"));
+    }
+    Ok(value)
+}
+
+fn read_checkout_pointer(dir: &fs::File, name: &str) -> io::Result<String> {
+    read_checkout_metadata(&open_at(dir, name, rustix::fs::OFlags::NONBLOCK)?)
+}
+
+impl OpenedStartCheckout {
+    fn open(common: &Path, checkout: &crate::control::StartCheckout) -> R<Self> {
+        use rustix::fs::{CWD, OFlags};
+        let workspace = open_at(CWD, &checkout.path, OFlags::DIRECTORY | OFlags::CLOEXEC)
+            .map_err(|_| unverified_reuse_checkout())?;
+        Self::with_workspace(common, checkout, workspace)
+    }
+
+    fn with_workspace(
+        common: &Path,
+        checkout: &crate::control::StartCheckout,
+        workspace: fs::File,
+    ) -> R<Self> {
+        use rustix::fs::{CWD, OFlags};
+        let dir_flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let opened = (|| -> io::Result<Self> {
+            let common = open_at(CWD, common, dir_flags)?;
+            let worktrees = open_at(&common, "worktrees", dir_flags)?;
+            let gitdir = open_at(&worktrees, checkout.registration.entry.as_str(), dir_flags)?;
+            Ok(Self {
+                path: checkout.path.clone(),
+                common,
+                workspace,
+                gitdir,
+            })
+        })()
+        .map_err(|_| unverified_reuse_checkout())?;
+        opened.verify(common, checkout)?;
+        Ok(opened)
+    }
+
+    fn verify(&self, common: &Path, checkout: &crate::control::StartCheckout) -> R<()> {
+        use rustix::fs::{CWD, OFlags};
+        let entry = Path::new("worktrees").join(&checkout.registration.entry);
+        let correct = (|| -> io::Result<bool> {
+            let dot_git = open_at(&self.workspace, ".git", OFlags::NONBLOCK)?;
+            let forward = read_checkout_metadata(&dot_git)?;
+            let Some(forward) = forward.trim_end().strip_prefix("gitdir: ") else {
+                return Ok(false);
+            };
+            let back = read_checkout_pointer(&self.gitdir, "gitdir")?;
+            let common_pointer = read_checkout_pointer(&self.gitdir, "commondir")?;
+            let git_common = open_at(&self.gitdir, common_pointer.trim_end(), OFlags::DIRECTORY)?;
+            let same_common = opened_at(&git_common, Path::new("."), &self.common);
+            Ok(self.path == checkout.path
+                && opened_at(CWD, &self.path, &self.workspace)
+                && opened_at(CWD, common, &self.common)
+                && opened_at(&self.common, &entry, &self.gitdir)
+                && checkout
+                    .registration
+                    .matches_opened(&common.join(entry), &self.gitdir)
+                && opened_at(&self.workspace, Path::new(forward), &self.gitdir)
+                && opened_at(&self.gitdir, Path::new(back.trim_end()), &dot_git)
+                && same_common)
+        })();
+        if matches!(correct, Ok(true)) {
+            Ok(())
+        } else {
+            Err(unverified_reuse_checkout())
+        }
+    }
+
+    fn branch(&self) -> R<String> {
+        let head =
+            read_checkout_pointer(&self.gitdir, "HEAD").map_err(|_| unverified_reuse_checkout())?;
+        let head = head.trim_end();
+        if let Some(branch) = head
+            .strip_prefix("ref: ")
+            .filter(|name| name.starts_with("refs/"))
+        {
+            return Ok(branch.to_owned());
+        }
+        if matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(detached_checkout());
+        }
+        Err(unverified_reuse_checkout())
+    }
+
+    fn head(&self, ctx: &Ctx) -> R<(String, String)> {
+        let branch = self.branch()?;
+        let head = ctx
+            .ctl
+            .commit_of(&ctx.leader, &branch)
+            .map_err(git_refusal)?
+            .ok_or_else(|| {
+                fail(
+                    "git_unavailable",
+                    "cannot resolve the linked checkout's HEAD",
+                )
             })?;
-            crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
-                .map_err(route_refusal)?;
-        }
-        let _ = providers(opts)?;
-        if let Some(spec_arg) = &opts.spec {
-            let path = ctx.cwd.join(spec_arg);
-            let bytes = fs::read(&path)
-                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
-            let doc = parse_spec_doc(&text)
-                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-            for (i, item) in doc.items.iter().enumerate() {
-                if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
-                    .is_some()
-                {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove                              the credential from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
+        Ok((branch, head))
+    }
+}
+
+fn in_start_checkout<T>(ctx: &Ctx, call: impl FnOnce(&Path) -> R<T>) -> R<T> {
+    use rustix::fs::{CWD, OFlags};
+    use rustix::process::fchdir;
+
+    let Some(opened) = &ctx.opened_checkout else {
+        return call(&ctx.top);
+    };
+    let cwd = open_at(CWD, ".", OFlags::DIRECTORY | OFlags::CLOEXEC)
+        .map_err(|e| fail("io", format!("open caller directory: {e}")))?;
+    fchdir(&opened.workspace).map_err(|_| unverified_reuse_checkout())?;
+    let result = call(Path::new("."));
+    fchdir(&cwd).map_err(|e| fail("io", format!("restore caller directory: {e}")))?;
+    result
+}
+
+fn open_start_input(opened: Option<&OpenedStartCheckout>, path: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{OFlags, readlinkat};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let Some(opened) = opened.filter(|opened| path.starts_with(&opened.path)) else {
+        return fs::File::open(path);
+    };
+    let mut target = path.to_path_buf();
+    'resolve: for _ in 0..40 {
+        let Ok(relative) = target.strip_prefix(&opened.path) else {
+            return fs::File::open(target);
+        };
+        let mut parts = relative.components();
+        let mut dir = opened.workspace.try_clone()?;
+        let mut prefix = opened.path.clone();
+        while let Some(part) = parts.next() {
+            let rest = parts.as_path();
+            let last = rest.as_os_str().is_empty();
+            if part == Component::ParentDir {
+                prefix.pop();
+                target = prefix.join(rest);
+                continue 'resolve;
+            }
+            let name = part.as_os_str();
+            let flags = if last {
+                OFlags::NONBLOCK | OFlags::CLOEXEC
+            } else {
+                OFlags::DIRECTORY | OFlags::CLOEXEC
+            };
+            match open_at(&dir, name, flags) {
+                Ok(file) if last => return Ok(file),
+                Ok(child) => {
+                    dir = child;
+                    prefix.push(name);
+                }
+                Err(error) => {
+                    let link = readlinkat(&dir, name, Vec::new()).map_err(|_| error)?;
+                    target = prefix.join(OsStr::from_bytes(link.to_bytes())).join(rest);
+                    continue 'resolve;
                 }
             }
-            let trace = doc
-                .assumptions
-                .iter()
-                .enumerate()
-                .flat_map(|(i, a)| {
-                    [
-                        (
-                            format!("assumptions[{i}].text"),
-                            a["text"].as_str().unwrap_or(""),
-                        ),
-                        (
-                            format!("assumptions[{i}].source"),
-                            a["source"].as_str().unwrap_or(""),
-                        ),
-                    ]
-                })
-                .chain(
-                    doc.decision_sources
-                        .iter()
-                        .enumerate()
-                        .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
-                );
-            for (field, text) in trace {
-                if af_core::secret::secret_shaped(text).is_some() {
-                    return Err(refuse(
-                        "secret_shaped",
-                        format!(
-                            "spec.baselined.payload.{field} is secret-shaped; remove the credential                              from the SPEC and start again — nothing was recorded"
-                        ),
-                    ));
-                }
+        }
+        return Ok(dir);
+    }
+    Err(rustix::io::Errno::LOOP.into())
+}
+
+fn pin_reuse_checkout(ctx: &mut Ctx, checkout: crate::control::StartCheckout) -> R<()> {
+    if let Some(opened) = &ctx.opened_checkout {
+        opened.verify(&ctx.common, &checkout)?;
+    } else {
+        ctx.opened_checkout = Some(OpenedStartCheckout::open(&ctx.common, &checkout)?);
+    }
+    ctx.top.clone_from(&checkout.path);
+    ctx.linked = true;
+    ctx.reuse_checkout = Some(checkout);
+    Ok(())
+}
+
+fn verify_opened_checkout(ctx: &Ctx) -> R<()> {
+    if let Some(checkout) = &ctx.reuse_checkout {
+        ctx.opened_checkout
+            .as_ref()
+            .ok_or_else(unverified_reuse_checkout)?
+            .verify(&ctx.common, checkout)?;
+    }
+    Ok(())
+}
+
+fn linked_start_registration(
+    common: &Path,
+    path: &Path,
+) -> Option<af_boundary::repo::Registration> {
+    if !path.is_absolute() || fs::canonicalize(path).ok().as_deref() != Some(path) {
+        return None;
+    }
+    let location = af_git::locate(path).ok()?;
+    if !location.linked || location.top != path || location.common != common {
+        return None;
+    }
+    af_boundary::repo::registration(common, path)
+}
+
+fn unverified_reuse_checkout() -> Refusal {
+    refuse(
+        "reuse_checkout_unverified",
+        "cannot verify the linked worktree recorded for this start request",
+    )
+}
+
+pub(crate) fn verify_reuse_checkout(
+    common: &Path,
+    path: &Path,
+    checkout: &crate::control::StartCheckout,
+) -> Option<af_boundary::repo::Registration> {
+    if path != checkout.path {
+        return None;
+    }
+    OpenedStartCheckout::open(common, checkout).ok()?;
+    Some(checkout.registration.clone())
+}
+
+pub(crate) fn reuse_checkout_matches_open_dir(
+    common: &Path,
+    path: &Path,
+    checkout: &crate::control::StartCheckout,
+    dir: &rustix::fd::OwnedFd,
+) -> bool {
+    if path != checkout.path {
+        return false;
+    }
+    let Ok(workspace) = dir.try_clone() else {
+        return false;
+    };
+    OpenedStartCheckout::with_workspace(common, checkout, fs::File::from(workspace)).is_ok()
+}
+
+fn recorded_reuse_checkout(
+    reuse: bool,
+    request: &crate::control::StartRequested,
+) -> R<Option<crate::control::StartCheckout>> {
+    let recorded_reuse = request
+        .start_args
+        .as_deref()
+        .is_some_and(|args| crate::has_cli_flag(args, "--reuse-existing-worktree"));
+    if !reuse && !recorded_reuse && request.reuse_checkout.is_none() {
+        return Ok(None);
+    }
+    let checkout = request
+        .reuse_checkout
+        .as_deref()
+        .filter(|_| reuse && recorded_reuse)
+        .ok_or_else(unverified_reuse_checkout)?;
+    Ok(Some(checkout.clone()))
+}
+
+fn capture_reuse_checkout(ctx: &Ctx) -> R<crate::control::StartCheckout> {
+    if !ctx.linked {
+        return Err(refuse(
+            "not_linked",
+            "--reuse-existing-worktree names a linked checkout; run it there",
+        ));
+    }
+    let registration =
+        linked_start_registration(&ctx.common, &ctx.top).ok_or_else(unverified_reuse_checkout)?;
+    let check = |text: &str| af_core::secret::secret_shaped(text).is_some();
+    if ctx.top.to_str().is_none_or(check)
+        || ctx.top.iter().filter_map(OsStr::to_str).any(check)
+        || check(&registration.entry)
+    {
+        return Err(refuse(
+            "invalid_args",
+            "the linked worktree path and registration must be UTF-8 and safe to record",
+        ));
+    }
+    Ok(crate::control::StartCheckout {
+        path: ctx.top.clone(),
+        registration,
+    })
+}
+
+fn registration_refusal((message, rc): (String, u8)) -> Refusal {
+    let code = if message.starts_with("project_moved:") {
+        "project_moved"
+    } else if message.starts_with("project_registration_changed:") {
+        "project_registration_changed"
+    } else if rc == 78 {
+        "state_root_mismatch"
+    } else {
+        "io"
+    };
+    Refusal {
+        rc,
+        code,
+        message,
+        extra: Map::new(),
+    }
+}
+
+fn verify_registration(ctx: &Ctx) -> R<()> {
+    crate::registry::verify_start_registration(&ctx.common, ctx.registration)
+        .map_err(registration_refusal)
+}
+
+fn check_hold(ctl: &crate::control::ControlState) -> R<()> {
+    if ctl.hold.is_some() {
+        return Err(refuse("on_hold", "the repository is on hold"));
+    }
+    Ok(())
+}
+
+fn read_step0_spec(
+    leader: &Path,
+    cwd: &Path,
+    spec_arg: &str,
+    allow_dirty: bool,
+    opened: Option<&OpenedStartCheckout>,
+) -> Result<(PathBuf, Vec<u8>), StartInputError> {
+    let (path, bytes) = if !allow_dirty && is_lexical_c0_spec(leader, cwd, spec_arg) {
+        (
+            leader.join(C0_SPEC),
+            read_nofollow_limited(leader, C0_SPEC, None),
+        )
+    } else {
+        let path = cwd.join(spec_arg);
+        let bytes = open_start_input(opened, &path).and_then(|mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        (path, bytes)
+    };
+    let bytes = bytes.map_err(|e| {
+        StartInputError::read(e, |why| {
+            refuse("spec_invalid", format!("{}: {why}", path.display()))
+        })
+    })?;
+    Ok((path, bytes))
+}
+
+fn validate_spec_text(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
+    if let Some(spec_arg) = &opts.spec {
+        let (path, bytes) = read_step0_spec(
+            &ctx.leader,
+            &ctx.cwd,
+            spec_arg,
+            opts.allow_dirty,
+            ctx.opened_checkout.as_ref(),
+        )?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
+        let doc = parse_spec_doc(&text)
+            .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+        for (i, item) in doc.items.iter().enumerate() {
+            if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or("")).is_some()
+            {
+                return Err(refuse(
+                    "secret_shaped",
+                    format!(
+                        "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
+                    ),
+                ).into());
             }
         }
-        let policy_val = policy_pinned(&decls)?;
-        let mut limits: af_core::policy::Limits = serde_json::from_value(policy_val)
-            .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
-        let _ = pin_controller_budget(opts, &mut limits)?;
+        let trace = doc
+            .assumptions
+            .iter()
+            .enumerate()
+            .flat_map(|(i, a)| {
+                [
+                    (
+                        format!("assumptions[{i}].text"),
+                        a["text"].as_str().unwrap_or(""),
+                    ),
+                    (
+                        format!("assumptions[{i}].source"),
+                        a["source"].as_str().unwrap_or(""),
+                    ),
+                ]
+            })
+            .chain(
+                doc.decision_sources
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
+            );
+        for (field, text) in trace {
+            if af_core::secret::secret_shaped(text).is_some() {
+                return Err(refuse(
+                    "secret_shaped",
+                    format!(
+                        "spec.baselined.payload.{field} is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
+                    ),
+                ).into());
+            }
+        }
     }
     Ok(())
 }
@@ -5002,12 +5479,22 @@ fn terminal_start_request(
     }
 }
 
-fn prepare_request(opts: &mut Options, ctx: &Ctx, state: &Path) -> R<PreparedRequest> {
+fn prepare_request(
+    opts: &mut Options,
+    ctx: &mut Ctx,
+    state: &Path,
+    missing_input: Option<Refusal>,
+    unanchored_args: Option<&[String]>,
+) -> R<PreparedRequest> {
     let classify = |root| {
         crate::control::self_in_scope_checked(None, None, root)
             .map_err(|e| no_start_scope(format!("scope check failed: {e}")))
     };
     if opts.request_id.is_none() && opts.origin.is_none() {
+        let ctl_state = crate::control::read(&ctx.common)
+            .map_err(|e| fail("io", format!("{e}")))?
+            .unwrap_or_default();
+        check_hold(&ctl_state)?;
         let (root, delegated) = start_scope(&ctx.common, state, None)?;
         let scope_root = root.map(|root| root.path().to_string_lossy().into_owned());
         let caller_in_scope = classify(scope_root.as_deref())?;
@@ -5040,19 +5527,28 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, state: &Path) -> R<PreparedReq
         crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
     })?;
 
+    verify_registration(ctx)?;
     let ctl_state = crate::control::read(&ctx.common)
         .map_err(|e| fail("io", format!("{e}")))?
         .unwrap_or_default();
-
-    if let Some(req_id) = &opts.request_id
-        && let Some(run) = terminal_start_request(&ctx.common, &ctl_state, req_id)?
-    {
-        return Ok(PreparedRequest::AlreadyCommitted(run));
-    }
     let existing = opts
         .request_id
         .as_deref()
         .and_then(|id| ctl_state.request(id));
+    let missing_input = match missing_input {
+        Some(refusal) if !existing.is_some_and(|req| matches_saved_start_args(opts, req)) => {
+            return Err(refusal);
+        }
+        other => other,
+    };
+
+    check_hold(&ctl_state)?;
+    if let Some(req_id) = &opts.request_id
+        && let Some(run) = terminal_start_request(&ctx.common, &ctl_state, req_id)?
+    {
+        drop(ctl_lock);
+        return Ok(PreparedRequest::AlreadyCommitted(run));
+    }
     if let Some(req) = existing {
         // Preserve recorded origin on retry; reject explicit mismatch (#83 #11, #85 #9).
         if let Some(ref caller_origin) = opts.origin
@@ -5067,6 +5563,17 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, state: &Path) -> R<PreparedReq
             ));
         }
         opts.origin = (!req.origin.is_empty()).then(|| req.origin.clone());
+        if unanchored_args.is_some() && unanchored_args == req.start_args.as_deref() {
+            return Err(Refusal {
+                rc: 3,
+                code: "busy",
+                message: "the start request was recorded while resolving inputs; retry it".into(),
+                extra: Map::new(),
+            });
+        }
+        if let Some(checkout) = recorded_reuse_checkout(opts.reuse, req)? {
+            pin_reuse_checkout(ctx, checkout)?;
+        }
     }
 
     // Step 4: origin conflict check (single pending request / single non-terminal run per origin).
@@ -5099,7 +5606,7 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, state: &Path) -> R<PreparedReq
             }
         }
         if !crate::seams::disabled("origin_single_run") {
-            let exclude = existing.as_ref().map(|r| r.run.as_str());
+            let exclude = existing.map(|r| r.run.as_str());
             if crate::control::has_live_run_for_origin(&ctx.common, &ctl_state, origin, exclude) {
                 return Err(refuse(
                     "conflict_state",
@@ -5107,6 +5614,18 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, state: &Path) -> R<PreparedReq
                 ));
             }
         }
+    }
+
+    if let (Some(refusal), Some(req)) = (missing_input, existing) {
+        verify_opened_checkout(ctx)?;
+        append_refusal_tombstone(
+            &ctx.common,
+            &ctl_lock,
+            ctx.principal.kind(),
+            &req.request_id,
+            refusal.code,
+        )?;
+        return Err(refusal);
     }
 
     let (root, request_delegated) = start_scope(&ctx.common, state, existing)?;
@@ -5154,6 +5673,17 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, state: &Path) -> R<PreparedReq
             }
             if let Some(provider) = &opts.provider {
                 payload["provider"] = json!(provider);
+            }
+            if let Some(host) = &opts.host {
+                payload["host"] = json!(host);
+            }
+            if !opts.start_args.is_empty() {
+                payload["start_args"] = json!(opts.start_args);
+            }
+            if opts.reuse {
+                let checkout = capture_reuse_checkout(ctx)?;
+                payload["reuse_checkout"] = json!(checkout);
+                pin_reuse_checkout(ctx, checkout)?;
             }
             if let Some(sr) = &scope_root {
                 crate::control::pin_start_scope(
@@ -5314,6 +5844,7 @@ fn write_with_lock(
         branch: plan.branch.clone(),
         base: plan.base.clone(),
         reuse: plan.reuse,
+        reuse_checkout: ctx.reuse_checkout.clone(),
         ..Journal::default()
     };
     j.save(&ctx.common)
@@ -5432,7 +5963,7 @@ fn write_journaled(
         ] {
             make_dir(&d, j, common).map_err(|e| io_fail("state root", e))?;
         }
-        check_state_root(&plan.state, &plan.repo_id)?;
+        check_state_root(&plan.state, Some(&plan.repo_id))?;
         if fs::symlink_metadata(&plan.ws_path).is_ok() {
             return Err(fail(
                 "io",
@@ -5468,12 +5999,17 @@ fn write_journaled(
         }
     }
     seam_fault("start.worktree")?;
-    let registration = af_boundary::repo::registration(common, &plan.ws_path).ok_or_else(|| {
-        fail(
-            "io",
-            format!("{} is not a registered worktree", plan.ws_path.display()),
-        )
-    })?;
+    let registration = if let Some(checkout) = &ctx.reuse_checkout {
+        verify_opened_checkout(ctx)?;
+        checkout.registration.clone()
+    } else {
+        af_boundary::repo::registration(common, &plan.ws_path).ok_or_else(|| {
+            fail(
+                "io",
+                format!("{} is not a registered worktree", plan.ws_path.display()),
+            )
+        })?
+    };
     let mut setup = if plan.reuse {
         json!({"copied": [], "skipped": []})
     } else {
@@ -5540,7 +6076,7 @@ fn write_journaled(
         return Err(injected("fail_after_carry"));
     }
     if let Some(spec) = &plan.spec {
-        write_spec(&plan.ws_path, spec, j, common)?;
+        write_spec(&plan.ws_path, spec, j, ctx)?;
     }
     if fault("delay_before_genesis") {
         std::thread::sleep(std::time::Duration::from_millis(2000));
@@ -5600,78 +6136,76 @@ fn write_journaled(
     // Step 7 (CONTRACTS.md §3.4): re-acquire control.lock before genesis, re-check
     // tombstone / idempotent genesis / origin conflict, then write genesis.
     // Note: run `<run_dir>/scope.json` is owned by Track A K3 (not written by K7, #85 #6).
-    if plan.request_id.is_some() || plan.origin.is_some() {
-        let ctl_policy = if caller_in_scope {
-            crate::control::HolderKillPolicy::Never
-        } else {
-            crate::control::HolderKillPolicy::AfterOwnerAge
-        };
-        let ctl_lock = crate::control::TimedLock::acquire(
-            &crate::control::control_lock_path(common),
-            "start-genesis",
-            std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
-            ctl_policy,
-        )
-        .map_err(|e| match e {
-            crate::control::LockError::Busy(m) => Refusal {
-                rc: 3,
-                code: "busy",
-                message: m,
-                extra: Map::new(),
-            },
-            crate::control::LockError::Io(ioe) => io_fail("control.lock", ioe),
-        })?;
-        let ctl_state = crate::control::read(common)
-            .map_err(|e| fail("io", format!("{e}")))?
-            .unwrap_or_default();
-        if let Some(req_id) = &plan.request_id
-            && ctl_state.cancellation(req_id).is_some()
-        {
-            return Err(refuse(
-                "start_cancelled",
-                format!("start request {req_id} was cancelled before genesis"),
-            ));
-        }
-        match crate::control::run_ledger_state(common, &plan.run) {
-            crate::control::LedgerState::Valid(_, _) => {
-                return Ok(WriteOutcome::AlreadyCommitted(plan.run.clone()));
-            }
-            crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
-            crate::control::LedgerState::Absent => {}
-        }
-        if let Some(origin) = &plan.origin
-            && !crate::seams::disabled("origin_single_run")
-            && crate::control::has_live_run_for_origin(common, &ctl_state, origin, Some(&plan.run))
-        {
-            return Err(refuse(
-                "conflict_state",
-                format!("origin {origin} already has a non-terminal run"),
-            ));
-        }
-        seam_fault("start.final_checked")?;
-        crate::scope::pin_run_scope(
-            common,
-            &plan.run,
-            run_lock,
-            plan.scope_root.as_deref(),
-            plan.scope_delegated,
-        )
-        .map_err(|e| io_fail("scope pin", e))?;
-        dir.write_genesis(run_lock, &genesis)
-            .map_err(|e| io_fail("ledger", e))?;
-        drop(ctl_lock);
+    let ctl_policy = if caller_in_scope {
+        crate::control::HolderKillPolicy::Never
     } else {
-        crate::scope::pin_run_scope(
-            common,
-            &plan.run,
-            run_lock,
-            plan.scope_root.as_deref(),
-            plan.scope_delegated,
-        )
-        .map_err(|e| io_fail("scope pin", e))?;
-        dir.write_genesis(run_lock, &genesis)
-            .map_err(|e| io_fail("ledger", e))?;
+        crate::control::HolderKillPolicy::AfterOwnerAge
+    };
+    let ctl_lock = crate::control::TimedLock::acquire(
+        &crate::control::control_lock_path(common),
+        "start-genesis",
+        std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+        ctl_policy,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => Refusal {
+            rc: 3,
+            code: "busy",
+            message: m,
+            extra: Map::new(),
+        },
+        crate::control::LockError::Io(ioe) => io_fail("control.lock", ioe),
+    })?;
+    verify_registration(ctx)?;
+    let ctl_state = crate::control::read(common)
+        .map_err(|e| fail("io", format!("{e}")))?
+        .unwrap_or_default();
+    if let Some(req_id) = &plan.request_id
+        && ctl_state.cancellation(req_id).is_some()
+    {
+        return Err(refuse(
+            "start_cancelled",
+            format!("start request {req_id} was cancelled before genesis"),
+        ));
     }
+    check_hold(&ctl_state)?;
+    match crate::control::run_ledger_state(common, &plan.run) {
+        crate::control::LedgerState::Valid(_, _) => {
+            return Ok(WriteOutcome::AlreadyCommitted(plan.run.clone()));
+        }
+        crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
+        crate::control::LedgerState::Absent => {}
+    }
+    if let Some(origin) = &plan.origin
+        && !crate::seams::disabled("origin_single_run")
+        && crate::control::has_live_run_for_origin(common, &ctl_state, origin, Some(&plan.run))
+    {
+        return Err(refuse(
+            "conflict_state",
+            format!("origin {origin} already has a non-terminal run"),
+        ));
+    }
+    if crate::seams::fault_fail("start.at_capacity") {
+        return Err(refuse("at_capacity", "the repository is at capacity"));
+    }
+    crate::scope::pin_run_scope(
+        common,
+        &plan.run,
+        run_lock,
+        plan.scope_root.as_deref(),
+        plan.scope_delegated,
+    )
+    .map_err(|e| io_fail("scope pin", e))?;
+    let mut refusal = None;
+    dir.write_genesis(run_lock, &genesis, || {
+        let checked = seam_fault("start.final_checked").and_then(|()| verify_opened_checkout(ctx));
+        checked.map_err(|cause| {
+            refusal = Some(cause);
+            io::Error::other("start publication check failed")
+        })
+    })
+    .map_err(|e| refusal.unwrap_or_else(|| io_fail("ledger", e)))?;
+    drop(ctl_lock);
     // The commit point (§6 v2.10.11): from here the run exists.
     if fault("kill_after_genesis") {
         std::process::abort();
@@ -5695,36 +6229,291 @@ fn write_journaled(
     Ok(WriteOutcome::Committed(setup, genesis))
 }
 
-pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
-    let has_k7_flag = args.iter().any(|a| {
-        a == "--request-id"
-            || a.starts_with("--request-id=")
-            || a == "--origin"
-            || a.starts_with("--origin=")
-    });
-    let mut opts = parse(args).map_err(|e| {
-        if has_k7_flag {
-            (format!("invalid_args: {e}\n{USAGE}"), 2)
-        } else {
-            (format!("start: {e}\n{USAGE}"), 2)
-        }
+fn tombstone_refused_request(ctx: &Ctx, req_id: &str, code: &str) -> R<()> {
+    let common = &ctx.common;
+    let ctl_lock = crate::control::TimedLock::acquire(
+        &crate::control::control_lock_path(common),
+        "start-refusal-tombstone",
+        std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+        crate::control::HolderKillPolicy::AfterOwnerAge,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => Refusal {
+            rc: 3,
+            code: "busy",
+            message: m,
+            extra: Map::new(),
+        },
+        crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
     })?;
+    let ctl = crate::control::read(common)
+        .map_err(|e| fail("io", format!("{e}")))?
+        .unwrap_or_default();
+    if let Some(r) = ctl.requests_by_id.get(req_id)
+        && !ctl.cancelled_by_id.contains_key(req_id)
+    {
+        match crate::control::run_ledger_state(common, &r.run) {
+            crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
+            crate::control::LedgerState::Valid(_, _) => {}
+            crate::control::LedgerState::Absent => {
+                if r.reuse_checkout.as_deref() != ctx.reuse_checkout.as_ref() {
+                    return Err(unverified_reuse_checkout());
+                }
+                verify_opened_checkout(ctx)?;
+                append_refusal_tombstone(common, &ctl_lock, ctx.principal.kind(), req_id, code)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_refusal_tombstone(
+    common: &Path,
+    lock: &crate::control::TimedLock,
+    principal_kind: &str,
+    req_id: &str,
+    code: &str,
+) -> R<()> {
+    crate::control::append_under_lock(
+        common,
+        lock,
+        "start.cancelled",
+        json!({
+            "request_id": req_id,
+            "cause": format!("refused:{code}"),
+            "by": principal_kind,
+        }),
+    )
+    .map_err(|e| fail("io", format!("append start.cancelled: {e}")))?;
+    Ok(())
+}
+
+fn resolve_replay_paths(opts: &mut Options, cwd: &Path, leader: &Path) -> R<()> {
+    let c0_spec = leader.join(C0_SPEC);
+    let mut args = opts.start_args.iter_mut();
+    while let Some(flag) = args.next() {
+        if !crate::flag_takes_val(flag) {
+            continue;
+        }
+        let Some(value) = args.next() else { break };
+        if !matches!(flag.as_str(), "--spec" | "--route") {
+            continue;
+        }
+        let path = Path::new(value);
+        let guarded_spec = flag == "--spec" && !opts.allow_dirty;
+        let absolute = cwd.join(path);
+        let resolved = if guarded_spec && is_lexical_c0_spec(leader, cwd, value) {
+            c0_spec.clone()
+        } else {
+            let canonical = canonical(&absolute);
+            if guarded_spec && canonical == c0_spec {
+                lexical(&absolute)
+                    .filter(|path| {
+                        fs::canonicalize(path)
+                            .as_ref()
+                            .is_ok_and(|p| p == &canonical)
+                    })
+                    .unwrap_or(absolute)
+            } else if path.is_absolute()
+                && !absolute.starts_with(leader)
+                && !canonical.starts_with(leader)
+            {
+                absolute
+            } else {
+                canonical
+            }
+        };
+        let text = resolved.to_str().ok_or_else(|| {
+            refuse(
+                "invalid_args",
+                format!("{flag} must resolve to a UTF-8 path"),
+            )
+        })?;
+        if std::iter::once(text)
+            .chain(resolved.iter().filter_map(|component| component.to_str()))
+            .any(|part| af_core::secret::secret_shaped(part).is_some())
+        {
+            return Err(refuse(
+                "secret_shaped",
+                format!("{flag} is secret-shaped — nothing was recorded"),
+            ));
+        }
+        let relative = resolved
+            .strip_prefix(leader)
+            .ok()
+            .filter(|path| {
+                !path.as_os_str().is_empty()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+            })
+            .map(|path| path.components().collect::<PathBuf>());
+        *value = relative
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or(text)
+            .to_owned();
+    }
+    if !start_args_fit(&opts.start_args) {
+        return Err(refuse(
+            "invalid_args",
+            "start: start_args exceeds 64 KiB cap",
+        ));
+    }
+    Ok(())
+}
+
+fn start_args_fit(args: &[String]) -> bool {
+    args.iter().map(|arg| arg.len() + 1).sum::<usize>() <= 64 * 1024
+}
+
+fn validate_task(opts: &Options, last_arg: Option<&OsStr>) -> R<()> {
+    let Some(task) = opts.task.as_deref() else {
+        return Ok(());
+    };
+    if last_arg.and_then(OsStr::to_str) != Some(task) {
+        return Err(refuse("invalid_args", "<task> must be UTF-8"));
+    }
+    if task.trim().is_empty() {
+        return Err(refuse("invalid_args", "<task> must be non-empty"));
+    }
+    if af_core::secret::secret_shaped(task).is_some() {
+        return Err(refuse(
+            "secret_shaped",
+            "<task> is secret-shaped — nothing was recorded",
+        ));
+    }
+    if opts.request_id.is_none() {
+        return Err(refuse("invalid_args", "<task> requires --request-id"));
+    }
+    Ok(())
+}
+
+fn parse_error(args: &[String], error: &str) -> (String, u8) {
+    let prefix =
+        if crate::has_cli_flag(args, "--request-id") || crate::has_cli_flag(args, "--origin") {
+            "invalid_args"
+        } else {
+            "start"
+        };
+    (format!("{prefix}: {error}\n{USAGE}"), 2)
+}
+
+pub(crate) fn validate_relay_task(
+    args: &[String],
+    last_arg: Option<&OsStr>,
+) -> Result<(), (String, u8)> {
+    match parse(args) {
+        Ok(opts) => validate_task(&opts, last_arg)
+            .map_err(|r| report_refusal(r, opts.request_id.is_some() || opts.origin.is_some())),
+        Err(error)
+            if args
+                .iter()
+                .any(|arg| af_core::secret::secret_shaped(arg).is_some()) =>
+        {
+            Err(parse_error(args, &error))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (String, u8)> {
+    let mut opts = parse(args).map_err(|error| parse_error(args, &error))?;
+    let mut start_args: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--request-id" || arg == "--origin" || arg == "--host" {
+            let _ = it.next();
+            continue;
+        }
+        if arg.starts_with("--request-id=")
+            || arg.starts_with("--origin=")
+            || arg.starts_with("--host=")
+        {
+            continue;
+        }
+        start_args.push(arg.clone());
+        if crate::flag_takes_val(arg)
+            && let Some(val) = it.next()
+        {
+            start_args.push(val.clone());
+        }
+    }
+    if !start_args_fit(&start_args) {
+        return Err(("start: start_args exceeds 64 KiB cap".to_owned(), 2));
+    }
+    opts.start_args = start_args;
     let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
     let outcome = (|| -> R<(String, u8)> {
-        let ctx = context(&opts)?;
+        validate_task(&opts, last_arg)?;
+        let mut ctx = context(&opts)?;
+        crate::registry::check_state_root_pin(&ctx.common, "start", &[])
+            .map_err(registration_refusal)?;
+        if let Some(req_id) = opts.request_id.as_deref() {
+            opts.request_id = Some(crate::control::canonicalize_uuid(req_id).ok_or_else(|| {
+                refuse(
+                    "invalid_request_id",
+                    format!(
+                        "--request-id {req_id:?} is not a valid RFC 9562 36-char UUID — nothing was recorded"
+                    ),
+                )
+            })?);
+        }
+        let saved = saved_start_replay(&opts, &ctx.common)?;
+        let replay = saved.is_some();
+        if replay {
+            ctx.cwd.clone_from(&ctx.leader);
+        }
+        if let Some((saved, false)) = saved
+            && let Some(checkout) = saved.reuse_checkout
+            && matches!(
+                crate::control::run_ledger_state(&ctx.common, &saved.run),
+                crate::control::LedgerState::Absent
+            )
+        {
+            pin_reuse_checkout(&mut ctx, *checkout)?;
+        }
+        let unanchored_args = (!replay
+            && opts.request_id.is_some()
+            && ctx.cwd != ctx.leader
+            && [opts.spec.as_deref(), opts.route.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|path| Path::new(path).is_relative()))
+        .then(|| opts.start_args.clone());
         // Step 0: validate ALL args (and canonicalize request_id) before sweep and control.jsonl.
-        validate_step0(&mut opts, &ctx)?;
+        let missing_input = match validate_step0(&opts, &ctx) {
+            Ok(()) => None,
+            Err(StartInputError::Missing(refusal)) if replay => Some(refusal),
+            Err(error) => return Err(error.into()),
+        };
         if let Some(req_id) = &opts.request_id
             && let Some(ctl_state) =
                 crate::control::read(&ctx.common).map_err(|e| fail("io", format!("{e}")))?
+            && ctl_state.hold.is_none()
             && let Some(run) = terminal_start_request(&ctx.common, &ctl_state, req_id)?
         {
             return existing_run_report(&ctx, &run);
         }
-        let state = state_root()?;
-        if let Some(why) = unsafe_dir(&state) {
-            return Err(refuse("state_root", why));
+        if opts.request_id.is_some() && !replay {
+            resolve_replay_paths(&mut opts, &ctx.cwd, &ctx.leader)?;
         }
+        let state = state_root()?;
+        let repo_id = match af_install::repoid::read(&ctx.common) {
+            Ok(id) => Some(id),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                None
+            }
+            Err(e) => return Err(fail("repo_id", format!("the repository id: {e}"))),
+        };
+        check_state_root(&state, repo_id.as_deref())?;
+        ctx.registration = crate::registry::auto_register(&ctx.common, ctx.principal)
+            .map_err(registration_refusal)?;
         // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
         crate::reconcile::sweep_repo_until_with_request(
             &ctx.leader,
@@ -5734,18 +6523,23 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
         // Steps 1-5 & 5a: request registration, origin conflict check, start scope.
-        let (pre_run, scope_root, scope_delegated, caller_in_scope) =
-            match prepare_request(&mut opts, &ctx, &state)? {
-                PreparedRequest::AlreadyCommitted(run_id) => {
-                    return existing_run_report(&ctx, &run_id);
-                }
-                PreparedRequest::Proceed {
-                    run_id,
-                    scope_root,
-                    scope_delegated,
-                    caller_in_scope,
-                } => (run_id, scope_root, scope_delegated, caller_in_scope),
-            };
+        let (pre_run, scope_root, scope_delegated, caller_in_scope) = match prepare_request(
+            &mut opts,
+            &mut ctx,
+            &state,
+            missing_input,
+            unanchored_args.as_deref(),
+        )? {
+            PreparedRequest::AlreadyCommitted(run_id) => {
+                return existing_run_report(&ctx, &run_id);
+            }
+            PreparedRequest::Proceed {
+                run_id,
+                scope_root,
+                scope_delegated,
+                caller_in_scope,
+            } => (run_id, scope_root, scope_delegated, caller_in_scope),
+        };
         let create_policy = if caller_in_scope {
             crate::control::HolderKillPolicy::Never
         } else {
@@ -5864,6 +6658,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                         }
                     }
                     if journal::exists(&ctx.common, rid) {
+                        verify_opened_checkout(&ctx)?;
                         let rb_deadline =
                             crate::control::deadline_from_secs(crate::control::DEFAULT_LOCK_SECS);
                         let undone = journal::rollback_request(
@@ -5899,12 +6694,27 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
 
         // Plan outside `worktree-create.lock` (avoids self-deadlock with `repoid::resolve`
         // and minimizes lock hold duration, #85 #13).
-        let plan = plan(&opts, &ctx, pre_run.clone(), scope_root, scope_delegated)?;
+        let plan = match plan(&opts, &ctx, pre_run.clone(), scope_root, scope_delegated) {
+            Ok(p) => p,
+            Err(refusal) => {
+                if let Some(ref req_id) = opts.request_id
+                    && pre_run.is_some()
+                    && refusal.rc == 2
+                    && refusal.code != "at_capacity"
+                    && refusal.code != "on_hold"
+                    && refusal.code != "busy"
+                    && refusal.code != "reuse_checkout_unverified"
+                {
+                    tombstone_refused_request(&ctx, req_id, refusal.code)?;
+                }
+                return Err(refusal);
+            }
+        };
 
         // Step 6: acquire worktree-create.lock (60s + .owner + >60s holder kill per §6.5(c)),
         // re-check tombstone/genesis, roll back any dead starter's journal, then write.
         let create_lock = acquire_create_lock()?;
-        if let Some(ref req_id) = opts.request_id {
+        {
             // S5 (#125 B1): hold `control.lock` under `worktree-create.lock` across tombstone check
             // and any Step-6 `rollback_request()` so cancellation cannot interleave!
             let s6_ctl_lock = crate::control::TimedLock::acquire(
@@ -5922,10 +6732,14 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 },
                 crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
             })?;
+            verify_registration(&ctx)?;
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
                 .unwrap_or_default();
-            if ctl_state.cancellation(req_id).is_some() {
+            check_hold(&ctl_state)?;
+            if let Some(req_id) = &opts.request_id
+                && ctl_state.cancellation(req_id).is_some()
+            {
                 drop(s6_ctl_lock);
                 drop(create_lock);
                 return Err(refuse(
@@ -5933,7 +6747,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                     format!("start request {req_id} was cancelled"),
                 ));
             }
-            if let Some(ref rid) = pre_run {
+            if let (Some(req_id), Some(rid)) = (&opts.request_id, &pre_run) {
                 match crate::control::run_ledger_state(&ctx.common, rid) {
                     crate::control::LedgerState::Valid(_, _) => {
                         drop(s6_ctl_lock);
@@ -5974,6 +6788,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                             }
                         }
                     }
+                    verify_opened_checkout(&ctx)?;
                     let rb_deadline =
                         crate::control::deadline_from_secs(crate::control::DEFAULT_LOCK_SECS);
                     let undone = journal::rollback_request(
@@ -6004,7 +6819,23 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             }
             drop(s6_ctl_lock);
         }
-        let write_outcome = write_with_lock(&ctx, &plan, &create_lock, caller_in_scope)?;
+        let write_outcome = match write_with_lock(&ctx, &plan, &create_lock, caller_in_scope) {
+            Ok(w) => w,
+            Err(refusal) => {
+                drop(create_lock);
+                if let Some(ref req_id) = opts.request_id
+                    && pre_run.is_some()
+                    && refusal.rc == 2
+                    && refusal.code != "at_capacity"
+                    && refusal.code != "on_hold"
+                    && refusal.code != "busy"
+                    && refusal.code != "reuse_checkout_unverified"
+                {
+                    tombstone_refused_request(&ctx, req_id, refusal.code)?;
+                }
+                return Err(refusal);
+            }
+        };
         drop(create_lock);
         let (setup, genesis) = match write_outcome {
             WriteOutcome::AlreadyCommitted(run_id) => {
@@ -6035,40 +6866,42 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     })();
     match outcome {
         Ok(out) => Ok(out),
-        Err(mut r) => {
-            scrub_report(&mut r);
-            let mut body = Map::new();
-            body.insert("refused".into(), json!(r.code));
-            body.insert("message".into(), json!(r.message));
-            for (k, v) in r.extra {
-                body.insert(k, v);
-            }
-            // The report goes to stdout (one JSON line, no v1 lines: nothing
-            // to bind), the reason to stderr.
-            let _ = std::io::Write::write_all(
-                &mut std::io::stdout().lock(),
-                crate::line(&Value::Object(body)).as_bytes(),
-            );
-            // CONTRACTS.md §3.1, §11 (#83 #18, #85 #5): use `af: <code>: <msg>` on stderr
-            // for K7 request/origin refusal codes while keeping legacy `af: start: ...` intact.
-            let is_k7_code = k7_mode
-                || matches!(
-                    r.code,
-                    "start_cancelled"
-                        | "conflict_state"
-                        | "busy"
-                        | "on_hold"
-                        | "no_scope"
-                        | "invalid_request_id"
-                        | "invalid_origin"
-                        | "invalid_provider"
-                );
-            if is_k7_code {
-                Err((format!("{}: {}", r.code, r.message), r.rc))
-            } else {
-                Err((format!("start: {}", r.message), r.rc))
-            }
-        }
+        Err(r) => Err(report_refusal(r, k7_mode)),
+    }
+}
+
+fn report_refusal(mut r: Refusal, k7_mode: bool) -> (String, u8) {
+    scrub_report(&mut r);
+    let mut body = Map::new();
+    body.insert("refused".into(), json!(r.code));
+    body.insert("message".into(), json!(r.message));
+    for (k, v) in r.extra {
+        body.insert(k, v);
+    }
+    let _ = std::io::Write::write_all(
+        &mut std::io::stdout().lock(),
+        crate::line(&Value::Object(body)).as_bytes(),
+    );
+    let is_k7_code = k7_mode
+        || matches!(
+            r.code,
+            "start_cancelled"
+                | "conflict_state"
+                | "busy"
+                | "on_hold"
+                | "at_capacity"
+                | "state_root_mismatch"
+                | "project_moved"
+                | "project_registration_changed"
+                | "no_scope"
+                | "invalid_request_id"
+                | "invalid_origin"
+                | "invalid_provider"
+        );
+    if is_k7_code {
+        (format!("{}: {}", r.code, r.message), r.rc)
+    } else {
+        (format!("start: {}", r.message), r.rc)
     }
 }
 
@@ -6137,6 +6970,189 @@ mod tests {
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn saved_start_inputs_use_the_leader_and_fresh_inputs_use_the_caller() {
+        use crate::control::{HolderKillPolicy, TimedLock, append_under_lock, control_lock_path};
+
+        let fixture = std::env::temp_dir().join(format!("af-start-inputs-{}", std::process::id()));
+        let repo = fixture.join("repo");
+        let common = repo.join(".git");
+        fs::create_dir_all(&common).unwrap();
+        fs::create_dir_all(repo.join("nested/nested")).unwrap();
+        fs::write(repo.join("nested/spec.md"), b"recorded input").unwrap();
+        fs::write(repo.join("nested/nested/spec.md"), b"caller input").unwrap();
+        let request_id = "7be6d03a-00ed-4834-a196-31e2b8295f5a";
+        let mut opts = Options {
+            request_id: Some(request_id.to_owned()),
+            origin: Some("card:replay".to_owned()),
+            spec: Some("nested/spec.md".to_owned()),
+            start_args: args(&["--spec", "nested/spec.md"]),
+            ..Options::default()
+        };
+        let lock = TimedLock::acquire(
+            &control_lock_path(&common),
+            "start-inputs-test",
+            std::time::Duration::from_secs(1),
+            HolderKillPolicy::Never,
+        )
+        .unwrap();
+        append_under_lock(
+            &common,
+            &lock,
+            "start.requested",
+            json!({
+                "request_id": request_id,
+                "origin": "card:replay",
+                "run": "0192f3a4-5b6c-7001-8000-000000000042",
+                "start_args": opts.start_args,
+                "by": "human",
+            }),
+        )
+        .unwrap();
+        drop(lock);
+        let moved = fixture.join("moved");
+        for leader in [&repo, &moved] {
+            if leader == &moved {
+                fs::rename(&repo, &moved).unwrap();
+            }
+            let caller = leader.join("nested");
+            let common = leader.join(".git");
+            let spec = opts.spec.as_deref().unwrap();
+            assert!(saved_start_replay(&opts, &common).unwrap().is_some());
+            assert_eq!(
+                read_step0_spec(leader, leader, spec, false, None)
+                    .unwrap()
+                    .1,
+                b"recorded input"
+            );
+            opts.request_id = Some("8be6d03a-00ed-4834-a196-31e2b8295f5a".to_owned());
+            assert!(saved_start_replay(&opts, &common).unwrap().is_none());
+            assert_eq!(
+                read_step0_spec(leader, &caller, spec, false, None)
+                    .unwrap()
+                    .1,
+                b"caller input"
+            );
+            opts.request_id = Some(request_id.to_owned());
+        }
+        fs::remove_file(moved.join("nested/spec.md")).unwrap();
+        let common = moved.join(".git");
+        assert!(saved_start_replay(&opts, &common).unwrap().is_some());
+        assert!(matches!(
+            read_step0_spec(&moved, &moved, "nested/spec.md", false, None),
+            Err(StartInputError::Missing(_))
+        ));
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn legacy_reuse_request_without_checkout_proof_is_refused() {
+        let request: crate::control::StartRequested = serde_json::from_value(json!({
+            "request_id": "7be6d03a-00ed-4834-a196-31e2b8295f5a",
+            "origin": "card:reuse",
+            "run": "0192f3a4-5b6c-7001-8000-000000000042",
+            "start_args": ["--reuse-existing-worktree", "--composition", "core-stage1"],
+            "by": "human",
+        }))
+        .unwrap();
+        for reuse in [true, false] {
+            let refusal = recorded_reuse_checkout(reuse, &request).unwrap_err();
+            assert_eq!((refusal.code, refusal.rc), ("reuse_checkout_unverified", 2));
+        }
+    }
+
+    #[test]
+    fn replay_paths_anchor_nested_inputs_without_changing_c0_spec_handling() {
+        let fixture = std::env::temp_dir().join(format!("af-replay-paths-{}", std::process::id()));
+        let cwd = fixture.join("nested");
+        fs::create_dir_all(&cwd).unwrap();
+        let leader = fs::canonicalize(&fixture).unwrap();
+        let cwd = leader.join("nested");
+        let c0_spec = leader.join(C0_SPEC);
+        fs::create_dir_all(c0_spec.parent().unwrap()).unwrap();
+        fs::write(&c0_spec, "").unwrap();
+        let spec_alias = cwd.join("alias.md");
+        std::os::unix::fs::symlink(&c0_spec, &spec_alias).unwrap();
+        let route = leader.join("route.json");
+        fs::write(&route, "{}").unwrap();
+        let mut options = Options {
+            start_args: args(&[
+                "--title",
+                "--spec",
+                "--spec",
+                "alias.md",
+                "--route",
+                "../route.json",
+            ]),
+            ..Options::default()
+        };
+        resolve_replay_paths(&mut options, &cwd, &leader).unwrap();
+        assert_eq!(
+            options.start_args,
+            args(&[
+                "--title",
+                "--spec",
+                "--spec",
+                "nested/alias.md",
+                "--route",
+                "route.json"
+            ])
+        );
+        options.start_args = args(&["--spec", "../.agent-flow/spec.md"]);
+        resolve_replay_paths(&mut options, &cwd, &leader).unwrap();
+        assert_eq!(options.start_args, args(&["--spec", C0_SPEC]));
+        options.start_args = args(&["--route", route.to_str().unwrap()]);
+        resolve_replay_paths(&mut options, &cwd, &leader).unwrap();
+        assert_eq!(options.start_args, args(&["--route", "route.json"]));
+
+        let synthetic = "APP_TOKEN=synthetic-fixture-only";
+        let secret_route = leader.join(synthetic);
+        fs::write(&secret_route, "{}").unwrap();
+        let route_alias = cwd.join("alias.json");
+        std::os::unix::fs::symlink(&secret_route, &route_alias).unwrap();
+        options.start_args = args(&["--route", "alias.json"]);
+        let refusal = resolve_replay_paths(&mut options, &cwd, &leader).unwrap_err();
+        assert_eq!(refusal.code, "secret_shaped");
+        assert!(!refusal.message.contains(synthetic));
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn replay_paths_preserve_external_inputs_and_follow_symlinks_before_normalizing() {
+        let fixture =
+            std::env::temp_dir().join(format!("af-replay-external-{}", std::process::id()));
+        fs::create_dir_all(fixture.join("external/child")).unwrap();
+        fs::create_dir(fixture.join("leader")).unwrap();
+        let fixture = fs::canonicalize(fixture).unwrap();
+        let leader = fixture.join("leader");
+        let external = fixture.join("external");
+        let spec = external.join("spec.md");
+        let route = external.join("child/../route.json");
+        fs::write(&spec, "").unwrap();
+        fs::write(&route, "{}").unwrap();
+        std::os::unix::fs::symlink(external.join("child"), leader.join("alias")).unwrap();
+        let mut options = Options {
+            start_args: args(&[
+                "--spec",
+                "alias/../spec.md",
+                "--route",
+                route.to_str().unwrap(),
+            ]),
+            ..Options::default()
+        };
+        resolve_replay_paths(&mut options, &leader, &leader).unwrap();
+        assert_eq!(
+            options.start_args,
+            args(&[
+                "--spec",
+                spec.to_str().unwrap(),
+                "--route",
+                route.to_str().unwrap()
+            ])
+        );
+        fs::remove_dir_all(fixture).unwrap();
     }
 
     #[test]
@@ -6240,6 +7256,36 @@ mod tests {
             json!(start_command(&odd, Some(json!({"answer_of": "c1"}))).unwrap()),
             json!(["af", "start", "--flow", {"answer_of": "c1"}, "--reason", "{c1}"])
         );
+    }
+
+    #[test]
+    fn start_guidance_keeps_task_and_request_arguments() {
+        let words = args(&[
+            "--flow",
+            "bugfix@1",
+            "--reason",
+            "initial",
+            "--request-id",
+            "7be6d03a-00ed-4834-a196-31e2b8295f5a",
+            "--origin",
+            "card:guidance",
+            "--host",
+            "desk-fixture",
+            "--title",
+            "--all",
+            "--provider",
+            "codex",
+            "Update the docs\nKeep the examples",
+        ]);
+        let mut opts = parse(&words).unwrap();
+        let expected = ["af", "start"]
+            .into_iter()
+            .chain(words.iter().map(String::as_str))
+            .map(|word| json!(word))
+            .collect();
+        assert_eq!(start_command(&opts, None), Some(expected));
+        opts.task = Some("Update token=fixture-only".to_owned());
+        assert!(start_command(&opts, None).is_none());
     }
 
     #[test]
@@ -6363,10 +7409,25 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("af-{name}-{}", std::process::id()));
+        let base = std::env::temp_dir();
+        let base = fs::canonicalize(&base).unwrap_or(base);
+        let dir = base.join(format!("af-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn install_test_kit_binary(layout: &af_install::kitjson::Layout) -> (PathBuf, String, bool) {
+        let exe = std::env::current_exe().unwrap();
+        let digest = af_core::ledger::sha256_hex(&fs::read(&exe).unwrap());
+        let bin = layout.binary();
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        let linked = fs::hard_link(&exe, &bin).is_ok();
+        if !linked {
+            fs::copy(&exe, &bin).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (bin, digest, linked)
     }
 
     #[test]
@@ -6382,8 +7443,8 @@ mod tests {
             "gates:\n  - id: observe\n    command: [python3, -c, pass]\n    mode: observe\n",
         )
         .unwrap();
-        let binary = std::env::current_exe().unwrap();
-        let digest = af_core::ledger::sha256_hex(&fs::read(&binary).unwrap());
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let (binary, digest, linked) = install_test_kit_binary(&layout);
         let record = json!({
             "schema": af_install::kitjson::SCHEMA, "generation": 1,
             "kit": {"version": "test", "target": "test", "artifact_digest": digest,
@@ -6392,7 +7453,6 @@ mod tests {
             "binary": {"path": binary, "sha256": digest},
             "hooks": {}, "managed_hooks": {}, "host_registrations": {}
         });
-        let layout = af_install::kitjson::Layout::new(&root, &common);
         let kit_json = layout.kit_json();
         fs::create_dir_all(kit_json.parent().unwrap()).unwrap();
         fs::write(kit_json, record.to_string()).unwrap();
@@ -6478,10 +7538,12 @@ mod tests {
         }
         let capability = crate::required_relay_cap(&root, &args);
         assert_eq!(capability, Some("afdesk/1"));
-        assert!(matches!(
-            af_install::relay_with_cap(&root, capability),
-            af_install::Relay::Here
-        ));
+        let relayed = af_install::relay_with_cap(&root, capability);
+        if linked {
+            assert!(matches!(relayed, af_install::Relay::Here));
+        } else {
+            assert!(matches!(relayed, af_install::Relay::Exec(..)));
+        }
         let decls = declarations_at(&root, &common).unwrap();
         assert!(!selected_profile_uses_gate_mode(
             &root,
@@ -6527,8 +7589,8 @@ mod tests {
             "gates:\n  - id: unit\n    command: [pytest]\n",
         )
         .unwrap();
-        let binary = std::env::current_exe().unwrap();
-        let digest = af_core::ledger::sha256_hex(&fs::read(&binary).unwrap());
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let (binary, digest, _) = install_test_kit_binary(&layout);
         let record = json!({
             "schema": af_install::kitjson::SCHEMA, "generation": 1,
             "kit": {"version": "test", "target": "test", "artifact_digest": digest,
@@ -6537,7 +7599,6 @@ mod tests {
             "binary": {"path": binary, "sha256": digest},
             "hooks": {}, "managed_hooks": {}, "host_registrations": {}
         });
-        let layout = af_install::kitjson::Layout::new(&root, &common);
         let kit_json = layout.kit_json();
         fs::create_dir_all(kit_json.parent().unwrap()).unwrap();
         fs::write(&kit_json, record.to_string()).unwrap();
@@ -6607,15 +7668,16 @@ mod tests {
         ]);
         let auto_common = auto_root.join(".git");
         let auto_layout = af_install::kitjson::Layout::new(&auto_root, &auto_common);
+        let (auto_binary, auto_digest, _) = install_test_kit_binary(&auto_layout);
         let auto_kit = auto_layout.kit_json();
         fs::create_dir_all(auto_kit.parent().unwrap()).unwrap();
         let write_kit_with_git = |git_path: &Path| {
             let rec = json!({
                 "schema": af_install::kitjson::SCHEMA, "generation": 1,
-                "kit": {"version": "test", "target": "test", "artifact_digest": digest,
+                "kit": {"version": "test", "target": "test", "artifact_digest": auto_digest,
                         "capabilities": ["afdesk/1"]},
                 "root": {"leader": auto_root, "common_dir": auto_common},
-                "binary": {"path": binary, "sha256": digest},
+                "binary": {"path": auto_binary, "sha256": auto_digest},
                 "toolchain": {"git": {"path": git_path, "sha256": "0".repeat(64)}},
                 "hooks": {}, "managed_hooks": {}, "host_registrations": {}
             });
@@ -6831,6 +7893,88 @@ mod tests {
             read_exempt_spec(&leader, Some(&format!("??:{sha}"))),
             Err("unreadable")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step0_spec_reads_lexical_c0_path_without_following_symlinks() {
+        let root = scratch("spec-step0");
+        let leader_dir = root.join("leader");
+        fs::create_dir_all(leader_dir.join(".agent-flow")).unwrap();
+        fs::create_dir_all(leader_dir.join("docs")).unwrap();
+        let leader_spec = b"- S1: leader spec (verify: manual)\n";
+        let real_spec = b"- S2: real spec (verify: manual)\n";
+        fs::write(leader_dir.join(C0_SPEC), leader_spec).unwrap();
+        fs::write(leader_dir.join("docs/real.md"), real_spec).unwrap();
+        std::os::unix::fs::symlink("docs/real.md", leader_dir.join("spec-alias.md")).unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(elsewhere.join(".agent-flow")).unwrap();
+        fs::create_dir_all(elsewhere.join("sub")).unwrap();
+        fs::write(
+            elsewhere.join(".agent-flow/spec.md"),
+            b"- S9: other spec (verify: manual)\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("sub"), leader_dir.join(".agent-flow/x"))
+            .unwrap();
+        let leader = canonical(&leader_dir);
+
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", false, None).unwrap(),
+            (leader.join(C0_SPEC), leader_spec.to_vec())
+        );
+        let abs = leader.join(C0_SPEC).to_string_lossy().into_owned();
+        assert_eq!(
+            read_step0_spec(&leader, &leader, &abs, false, None)
+                .unwrap()
+                .1,
+            leader_spec
+        );
+        assert_eq!(
+            read_step0_spec(&leader, &leader, ".agent-flow/x/../spec.md", false, None)
+                .unwrap()
+                .1,
+            leader_spec
+        );
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", true, None)
+                .map_err(Refusal::from)
+                .unwrap_err()
+                .code,
+            "spec_invalid"
+        );
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "./x/../docs/real.md", false, None)
+                .map_err(Refusal::from)
+                .unwrap_err()
+                .code,
+            "spec_invalid"
+        );
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "spec-alias.md", false, None)
+                .unwrap()
+                .1,
+            real_spec
+        );
+
+        let oversize = vec![b'z'; SPEC_EXEMPT_MAX as usize + 64];
+        fs::write(leader.join(C0_SPEC), &oversize).unwrap();
+        assert_eq!(
+            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", false, None)
+                .unwrap()
+                .1
+                .len(),
+            oversize.len()
+        );
+
+        fs::remove_file(leader.join(C0_SPEC)).unwrap();
+        assert!(matches!(
+            read_step0_spec(&leader, &leader, "./x/../.agent-flow/spec.md", false, None),
+            Err(StartInputError::Missing(Refusal {
+                code: "spec_invalid",
+                ..
+            }))
+        ));
         let _ = fs::remove_dir_all(&root);
     }
 
