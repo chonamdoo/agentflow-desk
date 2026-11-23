@@ -60,8 +60,6 @@ pub const FAULT_POINTS: &[&str] = &[
     "pause.frozen",
     "pause.recorded",
     "hold.recorded",
-    "hold.reconcile_delay",
-    "reconcile.aborted_marker_io",
 ];
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).

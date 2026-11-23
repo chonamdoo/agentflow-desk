@@ -1263,11 +1263,6 @@ pub fn valid_aborted_marker(common: &Path, run: &str) -> io::Result<bool> {
 }
 
 pub(crate) fn valid_aborted_marker_in_dirfd(run_fd: &OwnedFd, dir: &RunDir) -> io::Result<bool> {
-    if seams::fault_fail_quiet("reconcile.aborted_marker_io") {
-        return Err(io::Error::from_raw_os_error(
-            rustix::io::Errno::IO.raw_os_error(),
-        ));
-    }
     let run = dir.run();
     let marker_bytes = read_run_sidecar(run_fd, "aborted.json").map_err(|e| {
         if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {

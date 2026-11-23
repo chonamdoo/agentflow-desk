@@ -5556,7 +5556,9 @@ pub fn run_cmd(args: &[String]) -> Outcome {
                 }
             }
         }
-        Ok(_) => {}
+        Ok(_) => {
+            sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
+        }
         Err(e) => {
             push_pending_for_run(
                 &mut all_pending,

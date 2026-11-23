@@ -628,7 +628,12 @@ fn seal_control_line(seq: u64, prev_hash: &str, kind: &str, payload: Value) -> (
     (line, hash)
 }
 
-fn write_control_atomic(dir_fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
+fn write_control_atomic(
+    dir_fd: &OwnedFd,
+    bytes: &[u8],
+    before_rename: impl FnOnce() -> io::Result<()>,
+    after_rename: impl FnOnce(),
+) -> io::Result<()> {
     let pid = std::process::id();
     let (tmp_name, tmp_fd) = loop {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -649,7 +654,9 @@ fn write_control_atomic(dir_fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        before_rename()?;
         renameat(dir_fd, &tmp_name, dir_fd, CONTROL_LEDGER).map_err(io::Error::from)?;
+        after_rename();
         fsync(dir_fd).map_err(io::Error::from)?;
         Ok(())
     })();
@@ -663,9 +670,20 @@ fn write_control_atomic(dir_fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
 /// Caller MUST hold `control.lock`. Initializes `control.created` when absent.
 pub fn append_under_lock(
     common: &Path,
+    lock: &TimedLock,
+    kind: &str,
+    payload: Value,
+) -> Result<ControlState, ControlError> {
+    append_under_lock_observing_rename(common, lock, kind, payload, || Ok(()), || {})
+}
+
+pub(crate) fn append_under_lock_observing_rename(
+    common: &Path,
     _lock: &TimedLock,
     kind: &str,
     payload: Value,
+    before_rename: impl FnOnce() -> io::Result<()>,
+    after_rename: impl FnOnce(),
 ) -> Result<ControlState, ControlError> {
     let dir_fd = open_runtime_dir_fd(common, true).map_err(ControlError::Io)?;
     let existing = read(common)?;
@@ -694,7 +712,7 @@ pub fn append_under_lock(
     out.extend_from_slice(&rec_line);
 
     let parsed = parse_control_bytes(&out)?;
-    write_control_atomic(&dir_fd, &out).map_err(ControlError::Io)?;
+    write_control_atomic(&dir_fd, &out, before_rename, after_rename).map_err(ControlError::Io)?;
     Ok(parsed)
 }
 
@@ -2326,20 +2344,11 @@ pub fn start_scope_has_live_starter(common: &Path, leaf: &af_sandbox::cgroup::Le
         {
             return true;
         }
-        let Some(st) = af_sandbox::supervise::start_time_of(pid) else {
-            continue;
-        };
-        if !af_sandbox::supervise::still_running(pid, st) {
-            continue;
-        }
-        if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
-            let parts: Vec<&[u8]> = cmdline
-                .split(|b| *b == 0)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.len() >= 2 && parts[1] == b"start" {
-                return true;
-            }
+        match fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(cmdline) if cmdline.split(|b| *b == 0).nth(1) == Some(b"start") => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return true,
         }
     }
     false
@@ -2370,24 +2379,73 @@ pub fn start_scope_has_foreign_members(
     Ok(members.into_iter().any(|pid| pid != self_pid))
 }
 
+pub(crate) fn open_recorded_start_leaf(
+    req: &StartRequested,
+) -> Result<Option<af_sandbox::cgroup::Leaf>, String> {
+    let Some(scope_root) = req.scope_root.as_deref() else {
+        return Ok(None);
+    };
+    let Some(root) = af_sandbox::cgroup::Root::open_recorded_path(Path::new(scope_root))
+        .map_err(|e| format!("start scope root {scope_root:?}: {e}"))?
+    else {
+        return Ok(None);
+    };
+    root.open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
+        .map_err(|e| format!("open start scope: {e}"))
+}
+
+fn cleanup_queued_start_leaf(common: &Path, req: &StartRequested, deadline: Instant) {
+    if !matches!(open_recorded_start_leaf(req), Ok(Some(_))) {
+        return;
+    }
+    let lock_deadline = deadline.min(Instant::now() + Duration::from_millis(100));
+    let Ok(create_lock) = TimedLock::acquire_until(
+        &crate::journal::lock_path(common),
+        "cleanup-queued-start",
+        lock_deadline,
+        HolderKillPolicy::Never,
+    ) else {
+        return;
+    };
+    let Ok(ctl_lock) = TimedLock::acquire_until(
+        &control_lock_path(common),
+        "cleanup-queued-start",
+        lock_deadline,
+        HolderKillPolicy::Never,
+    ) else {
+        return;
+    };
+    let Ok(Some(ctl)) = read(common) else {
+        return;
+    };
+    if ctl.cancellation(&req.request_id).is_some()
+        || crate::board::probe_genesis_ro(common, &req.run) != crate::board::GenesisProbe::Absent
+    {
+        return;
+    }
+    let Ok(Some(leaf)) = open_recorded_start_leaf(req) else {
+        return;
+    };
+    if start_scope_has_live_starter(common, &leaf)
+        || ctl_lock.verify_lock_inode().is_err()
+        || create_lock.verify_lock_inode().is_err()
+        || Instant::now() >= deadline
+    {
+        return;
+    }
+    if leaf.populated().ok() == Some(true)
+        && (crate::seams::disabled("cgroup_kill") || leaf.kill(deadline).ok() != Some(true))
+    {
+        return;
+    }
+    let _ = leaf.remove();
+}
+
 /// Prove that a request's start scope is empty (or absent), killing members first if present.
 /// Returns `Ok(())` ONLY when proven absent or `populated == 0`; returns `Err` on any error
 /// or remaining live process (fail-closed per CONTRACTS.md §3.5(1)-(3), §4.6, #83 #1, #85 #1).
-fn prove_start_scope_empty(
-    state: Option<&Path>,
-    req: &StartRequested,
-    deadline: Instant,
-) -> Result<(), String> {
-    let Some(ref sr) = req.scope_root else {
-        return Ok(());
-    };
-    let root = open_root_for_scope_checked(state, Some(sr))?
-        .ok_or_else(|| format!("start scope root {sr:?} unavailable"))?;
-    let legacy = use_legacy_start_scope_prefix();
-    let leaf = root
-        .open_start_scope_with_prefix(&req.request_id, legacy)
-        .map_err(|e| format!("open start scope: {e}"))?;
-    let Some(leaf) = leaf else {
+fn prove_start_scope_empty(req: &StartRequested, deadline: Instant) -> Result<(), String> {
+    let Some(leaf) = open_recorded_start_leaf(req)? else {
         return Ok(());
     };
     if !crate::seams::disabled("cgroup_kill") {
@@ -2455,12 +2513,10 @@ pub fn cleanup_tombstoned_request(
     lock_policy: HolderKillPolicy,
 ) -> Vec<String> {
     let mut pending = Vec::new();
-    let state =
-        af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
 
     let has_journal = !matches!(crate::journal::exists_checked(common, &req.run), Ok(false));
     // 1. Fail-closed start scope kill + populated == 0 proof BEFORE any worktree/journal rollback!
-    if prove_start_scope_empty(state.as_deref(), req, deadline).is_err() {
+    if prove_start_scope_empty(req, deadline).is_err() {
         pending.push("start_scope".to_owned());
         if has_journal && !ledger_exists(common, &req.run) {
             pending.push("start_journal".to_owned());
@@ -2522,10 +2578,7 @@ pub fn cleanup_tombstoned_request(
     }
 
     // Final best-effort rmdir of empty start scope (including pre-join empty dirs, #113 #11).
-    if let Some(ref sr) = req.scope_root
-        && let Ok(Some(root)) = open_root_for_scope_checked(state.as_deref(), Some(sr))
-        && let Ok(Some(leaf)) =
-            root.open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
+    if let Ok(Some(leaf)) = open_recorded_start_leaf(req)
         && leaf.populated().ok() == Some(false)
     {
         let _ = leaf.remove();
@@ -2944,8 +2997,8 @@ fn sweep_tombstoned_requests_filtered_until(
     };
     drop(ctl_lock);
 
-    let legacy = use_legacy_start_scope_prefix();
     let mut tombstoned_targets: Vec<&StartRequested> = Vec::new();
+    let mut queued_targets = Vec::new();
     let mut need_guard = false;
     for req_id in &ctl_state.request_order {
         if Instant::now() >= work_deadline {
@@ -2972,9 +3025,7 @@ fn sweep_tombstoned_requests_filtered_until(
             continue;
         }
         if ledger_exists(common, &req.run) {
-            if let Some(ref sr) = req.scope_root
-                && let Ok(Some(root)) = open_root_for_scope_checked(state.as_deref(), Some(sr))
-                && let Ok(Some(leaf)) = root.open_start_scope_with_prefix(req_id, legacy)
+            if let Ok(Some(leaf)) = open_recorded_start_leaf(req)
                 && leaf.populated().ok() == Some(false)
             {
                 let _ = leaf.remove();
@@ -2982,22 +3033,13 @@ fn sweep_tombstoned_requests_filtered_until(
             continue;
         }
         if !ctl_state.cancelled_by_id.contains_key(req_id) {
+            if req.scope_root.is_some() {
+                queued_targets.push(req);
+            }
             continue;
         }
         let has_journal = !matches!(crate::journal::exists_checked(common, &req.run), Ok(false));
-        let has_scope_or_err = if let Some(ref sr) = req.scope_root {
-            match open_root_for_scope_checked(state.as_deref(), Some(sr)) {
-                Ok(Some(r)) => match r.open_start_scope_with_prefix(req_id, legacy) {
-                    Ok(Some(_)) | Err(_) => true,
-                    Ok(None) => false,
-                },
-                Ok(None) => false,
-                Err(_) => true,
-            }
-        } else {
-            false
-        };
-        if has_journal || has_scope_or_err {
+        if has_journal || !matches!(open_recorded_start_leaf(req), Ok(None)) {
             tombstoned_targets.push(req);
         }
     }
@@ -3032,6 +3074,13 @@ fn sweep_tombstoned_requests_filtered_until(
     if need_guard && Instant::now() < sweep_deadline {
         let _ = ensure_request_guard(leader, common, sweep_deadline);
     }
+    let queued_deadline = work_deadline.min(Instant::now() + Duration::from_secs(2));
+    for req in queued_targets {
+        if Instant::now() >= queued_deadline {
+            break;
+        }
+        cleanup_queued_start_leaf(common, req, queued_deadline);
+    }
 }
 
 /// Pending cleanup entries for tombstoned requests (read-only, fail-closed on scope errors).
@@ -3055,27 +3104,10 @@ pub(crate) fn pending_start_cleanup(
     check_cgroup: bool,
 ) -> Vec<String> {
     let mut pending = Vec::new();
-    if let Some(ref sr) = req.scope_root {
-        if !check_cgroup {
-            pending.push("start_scope".to_owned());
-        } else {
-            let state =
-                af_install::state_root::state_root(&af_install::state_root::Env::from_process())
-                    .ok();
-            match open_root_for_scope_checked(state.as_deref(), Some(sr)) {
-                Ok(Some(root)) => match root
-                    .open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
-                {
-                    Ok(Some(_leaf)) => {
-                        pending.push("start_scope".to_owned());
-                    }
-                    Ok(None) => {}
-                    Err(_) => pending.push("start_scope".to_owned()),
-                },
-                Ok(None) => {}
-                Err(_) => pending.push("start_scope".to_owned()),
-            }
-        }
+    if req.scope_root.is_some()
+        && (!check_cgroup || !matches!(open_recorded_start_leaf(req), Ok(None)))
+    {
+        pending.push("start_scope".to_owned());
     }
     if crate::journal::exists(common, &req.run) {
         pending.push("start_journal".to_owned());

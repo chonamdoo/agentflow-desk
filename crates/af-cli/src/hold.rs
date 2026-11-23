@@ -50,35 +50,55 @@ pub fn run(opts: &HoldOpts) -> Outcome {
         reconciliation_deadline(deadline)
     };
     let opts = opts.clone();
-    let result = reconcile::run_before_deadline(admission_deadline, move || {
-        prepare_hold(&opts, admission_deadline)
-    })
-    .map_err(|e| (format!("hold result could not be confirmed: {e}"), 1))??;
+    let publication = Arc::new(Mutex::new(None));
+    let record_publication = Arc::clone(&publication);
+    let prepared = reconcile::run_before_deadline(admission_deadline, move || {
+        prepare_hold(&opts, admission_deadline, &record_publication)
+    });
+    let result = match prepared
+        .unwrap_or_else(|e| Err((format!("hold result could not be confirmed: {e}"), 1)))
+    {
+        Ok(result) => result,
+        Err(err) => {
+            let published = publication.lock().unwrap_or_else(|e| e.into_inner()).take();
+            return match published {
+                Some(hold) => Ok(pending_hold(
+                    &hold,
+                    BTreeSet::new(),
+                    vec![json!({"what": "control_durability", "why": err.0})],
+                    deadline,
+                )),
+                None => Err(err),
+            };
+        }
+    };
     match result {
         HoldResult::Complete(output) => Ok(output),
-        HoldResult::Recorded {
-            leader,
-            common,
-            mode,
-            generation,
-        } => {
+        HoldResult::Recorded(hold) => {
             seams::fault("hold.recorded")?;
-            Ok(reconcile_hold(&leader, &common, mode, generation, deadline))
+            Ok(reconcile_hold(&hold, deadline))
         }
     }
 }
 
 enum HoldResult {
     Complete((String, u8)),
-    Recorded {
-        leader: PathBuf,
-        common: PathBuf,
-        mode: &'static str,
-        generation: u64,
-    },
+    Recorded(RecordedHold),
 }
 
-fn prepare_hold(opts: &HoldOpts, deadline: Instant) -> Result<HoldResult, (String, u8)> {
+#[derive(Clone)]
+struct RecordedHold {
+    leader: PathBuf,
+    common: PathBuf,
+    mode: &'static str,
+    generation: u64,
+}
+
+fn prepare_hold(
+    opts: &HoldOpts,
+    deadline: Instant,
+    publication: &Mutex<Option<RecordedHold>>,
+) -> Result<HoldResult, (String, u8)> {
     let here = lifecycle::here()?;
     let scope_cls = principal::classify_scope(Some(&here.common), None);
     if matches!(
@@ -122,19 +142,14 @@ fn prepare_hold(opts: &HoldOpts, deadline: Instant) -> Result<HoldResult, (Strin
             2,
         ));
     };
-    let (generation, already) = record_hold(&here.common, principal.kind(), mode, deadline)?;
-    if already {
-        return Ok(HoldResult::Complete((
-            crate::line(&json!({"hold": mode, "gen": generation, "already": true})),
-            0,
-        )));
-    }
-    Ok(HoldResult::Recorded {
-        leader: here.leader,
-        common: here.common,
+    record_hold(
+        &here.leader,
+        &here.common,
+        principal.kind(),
         mode,
-        generation,
-    })
+        deadline,
+        publication,
+    )
 }
 
 const STOP_LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -151,11 +166,13 @@ fn ensure_hold_budget(deadline: Instant) -> Result<(), (String, u8)> {
 }
 
 fn record_hold(
+    leader: &Path,
     common: &Path,
     by: &str,
-    mode: &str,
+    mode: &'static str,
     deadline: Instant,
-) -> Result<(u64, bool), (String, u8)> {
+    publication: &Mutex<Option<RecordedHold>>,
+) -> Result<HoldResult, (String, u8)> {
     let ctl_lock = control::TimedLock::acquire_until(
         &control::control_lock_path(common),
         "hold-set",
@@ -173,7 +190,10 @@ fn record_hold(
 
     if let Some(active) = ctl.active_hold() {
         if active.mode == mode {
-            return Ok((active.r#gen, true));
+            return Ok(HoldResult::Complete((
+                crate::line(&json!({"hold": mode, "gen": active.r#gen, "already": true})),
+                0,
+            )));
         }
         if active.mode == "cancel" {
             return Err((
@@ -183,34 +203,47 @@ fn record_hold(
         }
     }
 
-    let next_gen = ctl
+    let generation = ctl
         .latest_hold_gen
         .checked_add(1)
         .ok_or_else(|| ("control ledger: hold generation exhausted".to_owned(), 1))?;
     ensure_hold_budget(deadline)?;
-    control::append_under_lock(
+    let hold = RecordedHold {
+        leader: leader.to_path_buf(),
+        common: common.to_path_buf(),
+        mode,
+        generation,
+    };
+    control::append_under_lock_observing_rename(
         common,
         &ctl_lock,
         "hold.set",
-        json!({"gen": next_gen, "mode": mode, "by": by}),
+        json!({"gen": generation, "mode": mode, "by": by}),
+        || {
+            ctl_lock.verify_lock_inode()?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "hold deadline elapsed",
+                ));
+            }
+            Ok(())
+        },
+        || {
+            *publication.lock().unwrap_or_else(|e| e.into_inner()) = Some(hold.clone());
+        },
     )
     .map_err(|e| (format!("control append: {e}"), 1))?;
-    Ok((next_gen, false))
+    Ok(HoldResult::Recorded(hold))
 }
 
-fn reconcile_hold(
-    leader: &Path,
-    common: &Path,
-    mode: &str,
-    generation: u64,
-    deadline: Instant,
-) -> (String, u8) {
+fn reconcile_hold(hold: &RecordedHold, deadline: Instant) -> (String, u8) {
     let work_deadline = reconciliation_deadline(deadline);
-    let work_leader = leader.to_path_buf();
-    let work_common = common.to_path_buf();
+    let work_leader = hold.leader.clone();
+    let work_common = hold.common.clone();
     let known_pending = Arc::new(Mutex::new(BTreeSet::new()));
     let foreground_pending = Arc::clone(&known_pending);
-    let mut pending = reconcile::run_before_deadline(work_deadline, move || {
+    let pending = reconcile::run_before_deadline(work_deadline, move || {
         reconcile_hold_runs(
             &work_leader,
             &work_common,
@@ -220,16 +253,26 @@ fn reconcile_hold(
     })
     .unwrap_or_else(|e| vec![json!({"what": "reconcile", "why": format!("{e}")})]);
 
-    let mut body = json!({"hold": mode, "gen": generation});
     if pending.is_empty() {
-        return (crate::line(&body), 0);
+        return (
+            crate::line(&json!({"hold": hold.mode, "gen": hold.generation})),
+            0,
+        );
     }
-    let unconverged = Arc::new(std::mem::take(
-        &mut *known_pending.lock().unwrap_or_else(|e| e.into_inner()),
-    ));
+    let unconverged = std::mem::take(&mut *known_pending.lock().unwrap_or_else(|e| e.into_inner()));
+    pending_hold(hold, unconverged, pending, deadline)
+}
+
+fn pending_hold(
+    hold: &RecordedHold,
+    unconverged: BTreeSet<String>,
+    mut pending: Vec<Value>,
+    deadline: Instant,
+) -> (String, u8) {
+    let unconverged = Arc::new(unconverged);
     let runs = Arc::clone(&unconverged);
     if let Err(e) = reconcile::handoff_run_guards(
-        leader,
+        &hold.leader,
         None,
         None,
         move || runs.iter().cloned().collect::<Vec<_>>(),
@@ -237,7 +280,7 @@ fn reconcile_hold(
     ) {
         pending.push(json!({"what": "guard_handoff", "why": format!("{e}")}));
     }
-    let probe_common = common.to_path_buf();
+    let probe_common = hold.common.clone();
     let recovery = reconcile::run_before_deadline(deadline, move || {
         let mut recovery = vec!["next_af_call"];
         for run in unconverged.iter().take_while(|_| Instant::now() < deadline) {
@@ -250,9 +293,13 @@ fn reconcile_hold(
         recovery
     })
     .unwrap_or_else(|_| vec!["next_af_call"]);
-    body["accepted"] = json!(true);
-    body["pending"] = json!(pending);
-    body["recovery"] = json!(recovery);
+    let body = json!({
+        "hold": hold.mode,
+        "gen": hold.generation,
+        "accepted": true,
+        "pending": pending,
+        "recovery": recovery,
+    });
     (crate::line(&body), 4)
 }
 
@@ -284,9 +331,6 @@ fn reconcile_hold_runs(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(run.clone());
-        if seams::fault_fail("hold.reconcile_delay") {
-            std::thread::sleep(Duration::from_secs(12));
-        }
         let mut run_pending = Vec::new();
         reconcile::reconcile_one_run(
             leader,
@@ -559,18 +603,7 @@ fn check_cancel_fulfilled(
 }
 
 fn queued_start_scope_populated(req: &control::StartRequested) -> Result<bool, String> {
-    let Some(scope_root) = req.scope_root.as_deref() else {
-        return Ok(false);
-    };
-    let Some(root) = af_sandbox::cgroup::Root::open_recorded_path(Path::new(scope_root))
-        .map_err(|e| format!("start scope root {scope_root:?}: {e}"))?
-    else {
-        return Ok(false);
-    };
-    let leaf = root
-        .open_start_scope_with_prefix(&req.request_id, control::use_legacy_start_scope_prefix())
-        .map_err(|e| format!("open start scope: {e}"))?;
-    match leaf {
+    match control::open_recorded_start_leaf(req)? {
         None => Ok(false),
         Some(leaf) => leaf
             .populated()
@@ -795,9 +828,14 @@ mod tests {
         fs::write(common.join("agent-flow").join("runs"), b"not a directory").unwrap();
 
         let deadline = Instant::now() + STOP_LOCK_WAIT;
-        let (generation, already) = record_hold(&common, "human", "pause", deadline).unwrap();
-        assert!(!already);
-        let (out, code) = reconcile_hold(&common, &common, "pause", generation, deadline);
+        let publication = Mutex::new(None);
+        let HoldResult::Recorded(hold) =
+            record_hold(&common, &common, "human", "pause", deadline, &publication).unwrap()
+        else {
+            panic!("new hold was not recorded");
+        };
+        assert_eq!(publication.into_inner().unwrap().unwrap().generation, 1);
+        let (out, code) = reconcile_hold(&hold, deadline);
         let status: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(code, 4);
         assert_eq!(status["accepted"], true);
