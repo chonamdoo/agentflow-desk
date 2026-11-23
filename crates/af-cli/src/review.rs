@@ -66,10 +66,13 @@ fn kill_pid(pid: u32) {
 
 /// Deterministic scheduling seam, without marker writes.
 pub fn budget_pause(stage: &str) {
+    #[cfg(feature = "test-seams")]
     if std::env::var("AF_TEST_BUDGET_PAUSE").ok().as_deref() == Some(stage) {
         let _ =
             rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::STOP);
     }
+    #[cfg(not(feature = "test-seams"))]
+    let _ = stage;
 }
 
 type Fail = (String, u8);

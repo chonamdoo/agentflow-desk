@@ -38,18 +38,20 @@ esac
 
 # A build with the af-cli `test-seams` feature reads AF_TEST_MANAGED_TIMEOUT_S (a test-only managed time limit); it must
 # never be distributed. grep -a searches the binary as text; it is quiet and exits 0 only on a match (1 = absent).
-rc=0
-grep -aq 'AF_TEST_MANAGED_TIMEOUT_S' "$bin" || rc=$?
-case "$rc" in
-    0)
-        echo "check-release-binary: contains the test seam AF_TEST_MANAGED_TIMEOUT_S (a test-seams build); not releasable" >&2
-        status=1
-        ;;
-    1) ;;
-    *)
-        echo "check-release-binary: could not scan the binary for the test seam" >&2
-        status=1
-        ;;
-esac
+for seam in AF_TEST_MANAGED_TIMEOUT_S AF_TEST_BUDGET_PAUSE; do
+    rc=0
+    grep -aq "$seam" "$bin" || rc=$?
+    case "$rc" in
+        0)
+            echo "check-release-binary: contains the test seam $seam (a test-seams build); not releasable" >&2
+            status=1
+            ;;
+        1) ;;
+        *)
+            echo "check-release-binary: could not scan the binary for the test seam $seam" >&2
+            status=1
+            ;;
+    esac
+done
 
 exit "$status"
