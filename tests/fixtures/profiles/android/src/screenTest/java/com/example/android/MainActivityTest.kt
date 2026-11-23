@@ -16,8 +16,8 @@ class MainActivityTest {
     fun testButtonClickUpdatesText() {
         Robolectric.buildActivity(MainActivity::class.java).setup().use { controller ->
             val activity = controller.get()
-            val button = activity.findViewById<Button>(1001)
-            val text = activity.findViewById<TextView>(1002)
+            val button = activity.findViewById<Button>(R.id.click_button)
+            val text = activity.findViewById<TextView>(R.id.counter_text)
             button.performClick()
             assertEquals("Count: 1", text.text.toString())
         }

@@ -12,11 +12,11 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val button = Button(this).apply {
-            id = 1001
+            id = R.id.click_button
             text = "Click Me"
         }
         val text = TextView(this).apply {
-            id = 1002
+            id = R.id.counter_text
             this.text = "Count: 0"
         }
         button.setOnClickListener {

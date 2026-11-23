@@ -74,6 +74,9 @@ def afBuildDir = System.getenv('AF_VERIFY_GRADLE_BUILD_DIR')\n\
 if (afBuildDir != null) {\n\
     allprojects { p ->\n\
         def rel = p.path == ':' ? '_root' : p.path.substring(1).replace(':', '/')\n\
+        if (p.gradle.parent != null) {\n\
+            rel = '_included/' + p.rootProject.name + '/' + rel\n\
+        }\n\
         p.layout.buildDirectory.set(new File(afBuildDir, rel))\n\
     }\n\
 }\n\

@@ -1,0 +1,4 @@
+<resources>
+    <item type="id" name="click_button" />
+    <item type="id" name="counter_text" />
+</resources>
