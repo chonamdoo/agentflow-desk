@@ -54,8 +54,8 @@ def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, mon
                     ["systemctl", "--user", "show-environment"], env=env,
                 ).returncode == 0
             ):
-                cleanup.enter_context(delegate.delegate_service_restored())
-                root = delegate._init_delegate(repo.binary, env, repo.leader)
+                service = cleanup.enter_context(delegate.delegate_service_restored())
+                root = delegate._init_delegate(service, repo.binary, env, repo.leader, tmp_path)
             else:
                 root = harness.scope_root(
                     binary=repo.binary, state_root=repo.home / ".local/state/agent-flow",
@@ -91,16 +91,37 @@ def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, mon
             assert not mh.records(repo, started, "managed.allocated")
             runtime_parent.unlink()
 
+            receipt_path = run_dir / "scope" / "task-t1-1.json"
+            receipt_path.parent.mkdir(exist_ok=True)
+            receipt_path.write_text("invalid receipt\n")
+            refused = delegate._run_cmd(cmd, env=launch_env, cwd=repo.leader)
+            assert refused.returncode != 0, refused
+            assert receipt_path.read_text() == "invalid receipt\n"
+            assert not mh.records(repo, started, "managed.allocated")
+            assert not mh.records(repo, started, "managed.started")
+            assert not leaf.exists()
+            receipt_path.unlink()
+
+            cut = delegate._run_cmd(cmd, env={**launch_env, "AF_TEST_KILL_AFTER": "managed.allocated"}, cwd=repo.leader)
+            assert cut.returncode != 0, cut
+            [existing] = mh.records(repo, started, "managed.allocated")
+            checkout = Path(existing["payload"]["path"])
+            assert not (checkout / "ready.json").exists()
+            journal = checkout.parent / ".af-managed-task"
+            assert (journal / "manifest.json").is_file()
+            assert not (journal / "launch.json").exists()
+            assert not mh.records(repo, started, "managed.started")
+
             with delegate._running_command(cmd, launch_env, repo.leader) as (proc, _):
                 allocation = mh.allocated(repo, started)
                 worker = wait_report(Path(allocation["path"]) / "ready.json")
+                assert mh.records(repo, started, "managed.allocated") == [existing]
                 pid = worker["pid"]
                 worker["all_pids"] = [pid]
                 delegate._assert_worker_joined(proc, worker, leaf)
                 assert worker["path"] == f"{repo.binary.parent}:{config['path_env']}"
                 assert worker["empty"] and not worker["dbus"]
                 assert Path(worker["runtime"]).parent == runtime_parent
-                receipt_path = run_dir / "scope" / "task-t1-1.json"
                 receipt = json.loads(receipt_path.read_text())
                 assert receipt["state"] == "admitted"
                 assert (receipt["run"], receipt["task"], receipt["attempt"], receipt["leaf"]) == (run, "t1", 1, leaf.name)

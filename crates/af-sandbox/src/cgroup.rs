@@ -1472,6 +1472,91 @@ mod linux {
         })
     }
 
+    fn inspect_cgroup_controls(dir: &OwnedFd) -> io::Result<()> {
+        for control in [c"cgroup.kill", c"cgroup.freeze"] {
+            statat(dir, control, AtFlags::SYMLINK_NOFOLLOW)?;
+        }
+        parse_cgroup_event(&read_at(dir, c"cgroup.events")?, "populated")?;
+        Ok(())
+    }
+
+    fn inspect_cgroup_root_controls(
+        dir: &OwnedFd,
+        path: &Path,
+        mount_id: u64,
+        hierarchy_root: bool,
+    ) -> Result<(), InitError> {
+        match read_at(dir, c"cgroup.type") {
+            Ok(kind) if kind.trim() == "domain" => {}
+            Ok(_) => {
+                return Err(InitError::NoScope(format!(
+                    "{} cannot host domain cgroups",
+                    path.display()
+                )));
+            }
+            Err(err) if hierarchy_root && err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(InitError::Io(err)),
+        }
+        match inspect_cgroup_controls(dir) {
+            Ok(()) => return Ok(()),
+            Err(err) if hierarchy_root && err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(InitError::Io(err)),
+        }
+        let children = list_child_dirs(dir).map_err(InitError::Io)?;
+        if children.into_iter().any(|name| {
+            openat(dir, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty()).is_ok_and(|child| {
+                verify_child_cgroup2(mount_id, path, &name, &child).is_ok()
+                    && inspect_cgroup_controls(&child).is_ok()
+            })
+        }) {
+            return Ok(());
+        }
+        Err(InitError::NoScope(format!(
+            "{}: no visible cgroup controls",
+            path.display()
+        )))
+    }
+
+    fn inspect_cgroup_capacity(
+        dir: &OwnedFd,
+        path: &Path,
+        depth: u64,
+        hierarchy_root: bool,
+    ) -> Result<(), InitError> {
+        let limit =
+            |file| match read_at(dir, file) {
+                Ok(raw) if raw.trim() == "max" => Ok(None),
+                Err(err) if hierarchy_root && err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Ok(raw) => raw.trim().parse::<u64>().map(Some).map_err(|err| {
+                    InitError::NoScope(format!("{}: {file:?}: {err}", path.display()))
+                }),
+                Err(err) => Err(InitError::Io(err)),
+            };
+        if limit(c"cgroup.max.depth")?.is_some_and(|max| max < depth) {
+            return Err(InitError::NoScope(format!(
+                "{}: cgroup.max.depth does not allow a scope and leaf",
+                path.display()
+            )));
+        }
+        if let Some(max) = limit(c"cgroup.max.descendants")? {
+            let stat = read_at(dir, c"cgroup.stat").map_err(InitError::Io)?;
+            let count: u64 = stat
+                .lines()
+                .find_map(|line| line.strip_prefix("nr_descendants "))
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| {
+                    InitError::NoScope(format!("{}: missing nr_descendants", path.display()))
+                })?;
+            if max.saturating_sub(count) < 2 {
+                return Err(InitError::NoScope(format!(
+                    "{}: cgroup.max.descendants does not allow a scope and leaf",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn check_proc_locks_readable(path: &Path) -> Result<(), InitError> {
         let mut file = File::open(path)
             .map_err(|e| InitError::NoScope(format!("{} is not readable: {e}", path.display())))?;
@@ -1787,12 +1872,50 @@ mod linux {
             )
         }
 
-        pub fn probe_grade_a(cfg: &ScopeJson) -> Result<(), InitError> {
+        pub fn inspect_grade_a_root(cfg: &ScopeJson) -> Result<(), InitError> {
+            use rustix::fs::{Access, accessat};
             check_delegate_keeper(cfg)?;
-            check_grade_a_non_mutating(Path::new("/proc/locks"), crate::probe(), true)?;
-            let (fd, actual_path, _) =
+            let (fd, actual_path, mount_id) =
                 open_verified_cgroup2_root(&cfg.root).map_err(InitError::Io)?;
-            probe_cgroup2_controls(&fd, &actual_path)
+            accessat(
+                &fd,
+                c".",
+                Access::WRITE_OK | Access::EXEC_OK,
+                AtFlags::EACCESS,
+            )
+            .map_err(|err| InitError::NoScope(format!("{}: {err}", actual_path.display())))?;
+            let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(InitError::Io)?;
+            let mount = parse_mountinfo(&mountinfo)
+                .into_iter()
+                .find(|m| m.mount_id == mount_id)
+                .ok_or_else(|| {
+                    InitError::NoScope(format!("cgroup mount {mount_id} is no longer visible"))
+                })?;
+            let hierarchy_root = |path: &Path| mount.mount_root == "/" && path == mount.mount_point;
+            let at_hierarchy_root = hierarchy_root(&actual_path);
+            inspect_cgroup_root_controls(&fd, &actual_path, mount_id, at_hierarchy_root)?;
+            inspect_cgroup_capacity(&fd, &actual_path, 2, at_hierarchy_root)?;
+            let ancestors = actual_path
+                .ancestors()
+                .skip(1)
+                .take_while(|p| p.starts_with(&mount.mount_point));
+            for (generation, path) in ancestors.enumerate() {
+                let (parent, _, parent_mount) =
+                    open_verified_cgroup2_root(path).map_err(InitError::Io)?;
+                if parent_mount != mount_id {
+                    return Err(InitError::NoScope(format!(
+                        "{}: cgroup ancestor crosses mounts",
+                        path.display()
+                    )));
+                }
+                inspect_cgroup_capacity(
+                    &parent,
+                    path,
+                    generation as u64 + 3,
+                    hierarchy_root(path),
+                )?;
+            }
+            Ok(())
         }
 
         pub fn path(&self) -> &Path {

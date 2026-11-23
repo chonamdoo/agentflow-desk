@@ -82,10 +82,69 @@ def _unit_state() -> tuple[str, str]:
     return enabled.stdout.strip(), active.stdout.strip()
 
 
-@pytest.fixture(autouse=True)
-def _restore_delegate_service():
-    with delegate_service_restored():
-        yield
+def _unit_identity() -> tuple[str, int]:
+    properties = _assert_ok(_systemctl("show", UNIT, "-p", "InvocationID", "-p", "MainPID"))
+    values = dict(line.split("=", 1) for line in properties.stdout.splitlines())
+    return values["InvocationID"], int(values["MainPID"])
+
+
+class DelegateService:
+    def __init__(self, unit_path: Path):
+        self.unit_path = unit_path
+        self.marker = f"afdesk-k16-{uuid.uuid4().hex}"
+        self.executables: set[Path] = set()
+        self.invocation: str | None = None
+
+    def executable(self, binary: Path, directory: Path) -> Path:
+        target = directory / self.marker / binary.name
+        target.parent.mkdir()
+        shutil.copy2(binary, target)
+        target = target.resolve(strict=True)
+        self.executables.add(target)
+        return target
+
+    def claim(self, *, restarted_from: str | None = None) -> tuple[str, int]:
+        invocation, pid = _unit_identity()
+        assert len(invocation) == 32 and int(invocation, 16) and pid > 0
+        assert Path(f"/proc/{pid}/exe").resolve(strict=True) in self.executables, (
+            f"refusing unowned {UNIT} invocation {invocation}"
+        )
+        assert Path(_unit_value("FragmentPath")) == self.unit_path
+        assert _unit_identity() == (invocation, pid)
+        if restarted_from is not None:
+            assert self.invocation == restarted_from and invocation != restarted_from
+        else:
+            assert self.invocation in (None, invocation)
+        self.invocation = invocation
+        return invocation, pid
+
+    @contextmanager
+    def keeper(self):
+        identity = self.claim()
+        pidfd = os.pidfd_open(identity[1])
+        try:
+            assert self.claim() == identity
+            yield (*identity, pidfd)
+        finally:
+            os.close(pidfd)
+
+    def stop(self):
+        if _unit_state()[1] in {"inactive", "unknown"}:
+            return
+        with self.keeper() as (_, _, pidfd):
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+
+        def stopped():
+            state = _unit_state()[1]
+            return state in {"inactive", "unknown"}, f"{UNIT} is {state}"
+
+        harness.wait_until(stopped, timeout_s=10, interval_s=0.1)
+
+
+@pytest.fixture
+def delegate_service():
+    with delegate_service_restored() as service:
+        yield service
 
 
 @contextmanager
@@ -96,73 +155,51 @@ def delegate_service_restored():
     assert active in {"inactive", "unknown"}, (
         f"K16 requires a user manager without a running {UNIT}: {enabled}, {active}"
     )
+    service = DelegateService(unit_path)
     unit_path.parent.mkdir(parents=True, exist_ok=True)
     wants = unit_path.parent / "default.target.wants" / UNIT
-    had_wants = os.path.lexists(wants)
+    drop_in = unit_path.with_name(f"{UNIT}.d") / f"{service.marker}.conf"
     had_wants_dir = wants.parent.is_dir()
+    had_drop_in_dir = drop_in.parent.is_dir()
     backup_dir = Path(tempfile.mkdtemp(prefix=".afdesk-test-backup-", dir=unit_path.parent))
-    backup = backup_dir / UNIT
-    wants_backup = backup_dir / "wants"
-    if os.path.lexists(unit_path):
-        shutil.copy2(unit_path, backup, follow_symlinks=False)
-    if had_wants:
-        shutil.copy2(wants, wants_backup, follow_symlinks=False)
     (backup_dir / "state.json").write_text(json.dumps({"enabled": enabled, "active": active}))
-
-    def restore_file(source: Path, target: Path):
-        if os.path.lexists(source):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staging = backup_dir / f"restore-{source.name}"
-            shutil.copy2(source, staging, follow_symlinks=False)
-            staging.replace(target)
-        else:
-            target.unlink(missing_ok=True)
-
-    def stop_test_unit():
-        stopped = _systemctl("stop", UNIT)
-        assert stopped.returncode == 0 or (
-            stopped.returncode == 5 and "not loaded" in stopped.stderr.lower()
-        ), f"rc={stopped.returncode}: {stopped.stdout}{stopped.stderr}"
-
-    def restore_state():
-        current = _unit_state()[1]
-        if current not in {"inactive", "unknown", "failed"}:
-            stop_test_unit()
-        if _unit_state()[1] == "failed":
-            _assert_ok(_systemctl("reset-failed", UNIT))
-        assert _unit_state() == (enabled, active)
-
-    def restore_wants_dir():
-        if not had_wants_dir and wants.parent.is_dir() and not any(wants.parent.iterdir()):
-            wants.parent.rmdir()
-
-    test_unit_installed = False
+    saved = {}
+    added_drop_in = False
     try:
-        unit_path.unlink(missing_ok=True)
-        wants.unlink(missing_ok=True)
-        test_unit_installed = True
-        yield
+        for path in (unit_path, wants):
+            backup = backup_dir / ("wants" if path == wants else UNIT)
+            if os.path.lexists(path):
+                path.rename(backup)
+                saved[path] = backup
+            else:
+                saved[path] = None
+        drop_in.parent.mkdir(exist_ok=True)
+        with drop_in.open("x") as stream:
+            added_drop_in = True
+            stream.write("[Service]\nRestartPreventExitStatus=SIGTERM\n")
+        yield service
     finally:
-        errors = []
-
-        def attempt(action):
-            try:
-                action()
-            except Exception as err:
-                errors.append(err)
-                return False
-            return True
-
-        if test_unit_installed:
-            attempt(stop_test_unit)
-        unit_restored = attempt(lambda: restore_file(backup, unit_path))
-        attempt(lambda: restore_file(wants_backup, wants))
-        attempt(restore_wants_dir)
-        reloaded = attempt(lambda: _assert_ok(_systemctl("daemon-reload")))
-        if unit_restored and reloaded:
-            attempt(restore_state)
-        if errors:
-            raise ExceptionGroup(f"{UNIT} restoration errors. Backup: {backup_dir}", errors)
+        try:
+            if os.path.lexists(unit_path) and unit_path in saved:
+                assert not unit_path.is_symlink() and service.marker in unit_path.read_text()
+            if os.path.lexists(wants) and wants in saved:
+                assert wants.is_symlink() and wants.resolve() == unit_path
+            service.stop()
+            if added_drop_in:
+                drop_in.unlink()
+            if not had_drop_in_dir and drop_in.parent.is_dir() and not any(drop_in.parent.iterdir()):
+                drop_in.parent.rmdir()
+            for path, backup in saved.items():
+                if backup is not None:
+                    backup.replace(path)
+                else:
+                    path.unlink(missing_ok=True)
+            if not had_wants_dir and wants.parent.is_dir() and not any(wants.parent.iterdir()):
+                wants.parent.rmdir()
+            _assert_ok(_systemctl("daemon-reload"))
+            assert _unit_state() == (enabled, active)
+        except Exception as err:
+            raise RuntimeError(f"{UNIT} restoration failed. Backup: {backup_dir}") from err
         shutil.rmtree(backup_dir)
 
 
@@ -209,8 +246,10 @@ def _assert_ok(result):
     return result
 
 
-def _init_delegate(af_bin: Path, env: dict, cwd: Path) -> Path:
-    result = _assert_ok(_run_cmd([str(af_bin), "scope", "init", "--delegate"], env=env, cwd=cwd))
+def _init_delegate(service: DelegateService, af_bin: Path, env: dict, cwd: Path, directory: Path) -> Path:
+    keeper_bin = service.executable(af_bin, directory)
+    result = _assert_ok(_run_cmd([str(keeper_bin), "scope", "init", "--delegate"], env=env, cwd=cwd))
+    service.claim()
     return Path(json.loads(result.stdout)["root"])
 
 
@@ -268,10 +307,26 @@ def _run_login(argv: list[str], env: dict, cwd: Path, *, timeout: float = 45):
 
 
 @contextmanager
+def _manual_delegated_root():
+    unit = f"afdesk-k16-manual-{uuid.uuid4().hex}.service"
+    _assert_ok(_run_cmd([
+        "sudo", "-n", "systemd-run", "--system", "--quiet", "--collect", f"--unit={unit}",
+        "--property=Type=exec", "--property=RuntimeMaxSec=2min", "--property=Delegate=yes",
+        f"--property=User={os.getuid()}", "--", "/bin/sleep", "120",
+    ]))
+    try:
+        group = _assert_ok(_run_cmd(["systemctl", "show", unit, "-p", "ControlGroup", "--value"])).stdout.strip()
+        assert group.startswith("/") and Path(group).name == unit
+        yield Path("/sys/fs/cgroup") / group.lstrip("/")
+    finally:
+        _assert_ok(_run_cmd(["sudo", "-n", "systemctl", "stop", unit]))
+
+
+@contextmanager
 def _isolated_login_server(tmp_path: Path):
     sshd = Path(shutil.which("sshd") or "/usr/sbin/sshd")
     assert os.access(sshd, os.X_OK), "OpenSSH sshd is required for isolated PAM login tests"
-    owner = pwd.getpwuid(os.getuid()).pw_name
+    account = pwd.getpwuid(os.getuid())
     key_dir = tmp_path / "isolated-ssh"
     key_dir.mkdir(mode=0o700)
     host = key_dir / "host_ed25519"
@@ -282,27 +337,32 @@ def _isolated_login_server(tmp_path: Path):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
+    runtime = f"afdesk-k16-login-{uuid.uuid4().hex}"
+    unit = f"{runtime}.service"
     config = key_dir / "sshd.conf"
     config.write_text(
         f"Port {port}\nListenAddress 127.0.0.1\nHostKey {json.dumps(str(host))}\n"
         f"AuthorizedKeysFile {json.dumps(str(client.with_suffix('.pub')))}\n"
-        f"AllowUsers {owner}\n"
+        f"PidFile /run/{runtime}/sshd.pid\nAllowUsers {account.pw_name}\n"
         "UsePAM yes\nStrictModes no\nAuthenticationMethods publickey\n"
         "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
-        "PubkeyAuthentication yes\nPermitRootLogin no\nUseDNS no\n",
+        "PubkeyAuthentication yes\nPermitRootLogin no\nPermitUserRC no\nUseDNS no\n",
         encoding="utf-8",
     )
     hosts = key_dir / "known_hosts"
     public = host.with_suffix(".pub").read_text(encoding="utf-8").strip()
     hosts.write_text(f"[127.0.0.1]:{port} {public}\n", encoding="utf-8")
-    unit = f"afdesk-k16-login-{uuid.uuid4().hex}.service"
-    _assert_ok(_run_cmd(["sudo", "-n", str(sshd), "-t", "-f", str(config)]))
-    _assert_ok(_run_cmd([
-        "sudo", "-n", "systemd-run", "--system", "--quiet", "--collect", f"--unit={unit}",
-        "--property=Type=exec", "--property=RuntimeMaxSec=5min", "--",
-        str(sshd), "-D", "-e", "-f", str(config),
-    ]))
+    user_ssh = json.dumps(f"-{Path(account.pw_dir) / '.ssh'}")
     try:
+        _assert_ok(_run_cmd([
+            "sudo", "-n", "systemd-run", "--system", "--quiet", "--collect", f"--unit={unit}",
+            "--property=Type=exec", "--property=RuntimeMaxSec=5min",
+            f"--property=RuntimeDirectory={runtime}", "--property=RuntimeDirectoryMode=0700",
+            f"--property=InaccessiblePaths=-/etc/ssh {user_ssh}", *_systemd_literal_option(), "--",
+            "/bin/sh", "-c", '"$1" -t -f "$2" && exec "$1" -D -e -f "$2"',
+            "sh", str(sshd), str(config),
+        ]))
+
         def listening():
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.2):
@@ -312,17 +372,19 @@ def _isolated_login_server(tmp_path: Path):
 
         harness.wait_until(listening, timeout_s=5.0, interval_s=0.05)
         yield [
-            "ssh", "-F", "/dev/null", "-T", "-p", str(port), "-i", str(client),
+            "ssh", "-F", "/dev/null", "-T", "-p", str(port), "-o", f'IdentityFile="{client}"',
             "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5", "-o", "ControlMaster=no", "-o", "ControlPath=none",
             "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
-            "-o", f"UserKnownHostsFile={hosts}", f"{owner}@127.0.0.1",
+            "-o", "UpdateHostKeys=no", "-o", "HostKeyAlgorithms=ssh-ed25519",
+            "-o", f'UserKnownHostsFile="{hosts}"', f"{account.pw_name}@127.0.0.1",
         ]
     finally:
-        try:
-            _assert_ok(_run_cmd(["sudo", "-n", "systemctl", "stop", unit]))
-        finally:
-            shutil.rmtree(key_dir)
+        stopped = _run_cmd(["sudo", "-n", "systemctl", "stop", unit])
+        assert stopped.returncode == 0 or (
+            stopped.returncode == 5 and "not loaded" in stopped.stderr.lower()
+        ), stopped
+        shutil.rmtree(key_dir)
 
 
 def _pam_login(ssh_command: list[str], argv: list[str], env: dict, cwd: Path):
@@ -354,13 +416,13 @@ def _assert_worker_joined(proc, worker: dict, leaf: Path):
         assert _pid_group(pid) == expected
 
 
-def test_init_delegate_writes_fixed_root(tmp_path: Path):
+def test_init_delegate_writes_fixed_root(tmp_path: Path, delegate_service: DelegateService):
     af_bin = harness.default_af_bin()
     state_root, home, env = _delegate_env(tmp_path)
     repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
     spaced_bin = tmp_path / 'af path %i "quoted" ${HOME}'
     shutil.copy2(af_bin, spaced_bin)
-    root_path = _init_delegate(spaced_bin, env, repo.path)
+    root_path = _init_delegate(delegate_service, spaced_bin, env, repo.path, tmp_path)
 
     data = json.loads((state_root / "scope.json").read_text("utf-8"))
     assert data["schema"] == 1
@@ -370,10 +432,17 @@ def test_init_delegate_writes_fixed_root(tmp_path: Path):
     keeper = int(_unit_value("MainPID"))
     assert root_path == Path("/sys/fs/cgroup") / group.lstrip("/") / "afdesk"
     assert _pid_group(keeper) == f"{group}/keeper"
-    assert Path(f"/proc/{keeper}/exe").resolve(strict=True) == spaced_bin
+    assert Path(f"/proc/{keeper}/exe").resolve(strict=True) == tmp_path / delegate_service.marker / spaced_bin.name
     assert _unit_value("KillMode") == "control-group"
 
-    doc_res = _run_cmd([str(af_bin), "doctor"], env=env, cwd=repo.path)
+    stale = root_path / ".afdesk-init-probe-4294967295-1-0"
+    stale.mkdir()
+    try:
+        doc_res = _run_cmd([str(af_bin), "doctor"], env=env, cwd=repo.path)
+        assert stale.is_dir(), "doctor removed a cgroup"
+    finally:
+        if stale.is_dir():
+            stale.rmdir()
     assert doc_res.returncode in (0, 1), f"af doctor failed: {doc_res.stdout}{doc_res.stderr}"
     doc_json = json.loads(doc_res.stdout)
     warnings = doc_json["doctor"].get("warnings", [])
@@ -391,13 +460,22 @@ def test_init_delegate_writes_fixed_root(tmp_path: Path):
     assert scope_info["lock_evidence"] is True
     assert scope_info["containment"] == "landlock"
 
+    manual_state = tmp_path / "manual-state"
+    manual_env = {**env, "AGENT_FLOW_STATE_ROOT": str(manual_state)}
+    with _manual_delegated_root() as manual_root:
+        assert all((manual_root / name).stat().st_uid == 0 for name in ("cgroup.kill", "cgroup.freeze"))
+        _assert_ok(_run_cmd([str(af_bin), "scope", "init", "--root", str(manual_root)], env=manual_env, cwd=repo.path))
+        manual = _run_cmd([str(af_bin), "doctor"], env=manual_env, cwd=repo.path)
+        manual_info = json.loads(manual.stdout)["doctor"]["scope"]
+        assert manual_info == {**scope_info, "root": str(manual_root)}
 
-def _cross_session_run(tmp_path: Path, af_bin: Path, ssh_command: list[str], *, disable: bool):
+
+def _cross_session_run(service: DelegateService, tmp_path: Path, af_bin: Path, ssh_command: list[str], *, disable: bool):
     state_root, home, env = _delegate_env(tmp_path)
     if disable:
         env["AF_TEST_DISABLE"] = "fixed_root"
     repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
-    init = [str(af_bin), "scope", "init", "--delegate"]
+    init = [str(service.executable(af_bin, tmp_path)), "scope", "init", "--delegate"]
     spec = tmp_path / "spec.md"
     spec.write_text(harness.DEFAULT_SPEC, encoding="utf-8")
     report = tmp_path / "session-1.json"
@@ -426,6 +504,7 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, ssh_command: list[str], *, 
                 stdout, stderr = proc.communicate()
                 raise AssertionError(f"ssh localhost login failed: {proc.returncode} {stdout}{stderr}")
             raise
+        service.claim()
         root = Path(first["root"])
         run_id = first["started"]["run"]
         worktree = Path(first["started"]["ws"]["path"])
@@ -494,20 +573,20 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, ssh_command: list[str], *, 
             _run_cmd(abort_args, env=env, cwd=repo.path)
 
 
-def test_two_login_sessions_same_root(tmp_path: Path):
+def test_two_login_sessions_same_root(tmp_path: Path, delegate_service: DelegateService):
     assert os.getuid() != 0, "K16 sessions must run as a regular user"
     with _isolated_login_server(tmp_path) as ssh_command:
-        _cross_session_run(tmp_path / "fixed", harness.default_af_bin(), ssh_command, disable=False)
+        _cross_session_run(delegate_service, tmp_path / "fixed", harness.default_af_bin(), ssh_command, disable=False)
         with pytest.raises(AssertionError, match="different roots across login sessions"):
-            _cross_session_run(tmp_path / "unfixed", harness.seam_af_bin(), ssh_command, disable=True)
+            _cross_session_run(delegate_service, tmp_path / "unfixed", harness.seam_af_bin(), ssh_command, disable=True)
 
 
-def test_worker_joins_from_login_shell(tmp_path: Path):
+def test_worker_joins_from_login_shell(tmp_path: Path, delegate_service: DelegateService):
     af_bin = harness.default_af_bin()
     seam_bin = harness.seam_af_bin()
     state_root, home, env = _delegate_env(tmp_path)
     repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
-    root = _init_delegate(af_bin, env, repo.path)
+    root = _init_delegate(delegate_service, af_bin, env, repo.path, tmp_path)
     for disabled, binary in [(False, af_bin), (True, seam_bin)]:
         run = harness.start_run(repo, origin=f"card:login-shell-work-{disabled}", env=env)
         assert run.run_id is not None
@@ -537,7 +616,7 @@ def test_worker_joins_from_login_shell(tmp_path: Path):
                 proc.wait(timeout=10)
 
 
-def test_reexec_once(tmp_path: Path):
+def test_reexec_once(tmp_path: Path, delegate_service: DelegateService):
     af_bin = harness.default_af_bin()
     seam_bin = harness.seam_af_bin()
     state_root, home, env = _delegate_env(tmp_path)
@@ -553,7 +632,7 @@ def test_reexec_once(tmp_path: Path):
     assert json.loads(status_file.read_text()) == {"scope": "refused", "code": "no_scope"}
     _assert_ok(_run_cmd([str(af_bin), "abort", "--run", unscoped.run_id], env=env, cwd=repo.path))
 
-    root = _init_delegate(af_bin, env, repo.path)
+    root = _init_delegate(delegate_service, af_bin, env, repo.path, tmp_path)
     run = harness.start_run(repo, origin="card:reexec-once", env=env)
     assert run.run_id is not None
     fault_log = tmp_path / "fault.log"
@@ -583,11 +662,11 @@ def test_reexec_once(tmp_path: Path):
             proc.wait(timeout=10)
 
 
-def test_worker_cannot_reach_user_manager_by_env(tmp_path: Path):
+def test_worker_cannot_reach_user_manager_by_env(tmp_path: Path, delegate_service: DelegateService):
     seam_bin = harness.seam_af_bin()
     state_root, home, env = _delegate_env(tmp_path)
     repo = harness.new_repo(tmp_path / "repo", binary=seam_bin, state_root=state_root, home=home)
-    root = _init_delegate(seam_bin, env, repo.path)
+    root = _init_delegate(delegate_service, seam_bin, env, repo.path, tmp_path)
     run = harness.start_run(repo, origin="card:worker-env", env=env)
     assert run.run_id is not None
     probe = (
@@ -629,11 +708,11 @@ def test_worker_cannot_reach_user_manager_by_env(tmp_path: Path):
     assert not Path(observed["path"]).is_relative_to("/sys/fs/cgroup")
 
 
-def test_keeper_death_is_reboot(tmp_path: Path):
+def test_keeper_death_is_reboot(tmp_path: Path, delegate_service: DelegateService):
     af_bin = harness.default_af_bin()
     state_root, home, env = _delegate_env(tmp_path)
     repo = harness.new_repo(tmp_path / "repo", binary=af_bin, state_root=state_root, home=home)
-    root = _init_delegate(af_bin, env, repo.path)
+    root = _init_delegate(delegate_service, af_bin, env, repo.path, tmp_path)
     run = harness.start_run(repo, origin="card:keeper-reboot", env=env)
     assert run.run_id is not None
     scope = root / f"run-{run.run_id}"
@@ -648,23 +727,26 @@ def test_keeper_death_is_reboot(tmp_path: Path):
     with _login_scope(worker_command(first), env, repo.path) as (proc, _unit):
         worker = scenario.wait_report(first)
         _assert_worker_joined(proc, worker, leaf)
-        keeper = int(_unit_value("MainPID"))
-        assert _pid_group(keeper) == f"{group}/keeper"
-        os.kill(keeper, signal.SIGKILL)
+        restarts = int(_unit_value("NRestarts"))
+        with delegate_service.keeper() as (invocation, keeper, pidfd):
+            assert _pid_group(keeper) == f"{group}/keeper"
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
         harness.wait_until(lambda: harness.p1a_members_dead(worker["all_pids"], scope), timeout_s=15)
         proc.wait(timeout=15)
 
     def restarted():
-        new_pid = int(_unit_value("MainPID") or "0")
-        if new_pid in (0, keeper) or not root.is_dir():
+        new_invocation, new_pid = _unit_identity()
+        if new_invocation == invocation or new_pid in (0, keeper) or not root.is_dir():
             return False, f"keeper PID={new_pid}, root exists={root.is_dir()}"
         try:
-            ready = _pid_group(new_pid) == f"{group}/keeper" and not leaf.exists()
+            ready = (_pid_group(new_pid) == f"{group}/keeper" and not leaf.exists()
+                     and int(_unit_value("NRestarts")) > restarts)
         except (FileNotFoundError, ProcessLookupError):
             ready = False
         return ready, f"keeper PID={new_pid}, ready={ready}"
 
     harness.wait_until(restarted, timeout_s=15, interval_s=0.2)
+    delegate_service.claim(restarted_from=invocation)
     second = tmp_path / "after-reboot.json"
     with _login_scope(worker_command(second), env, repo.path) as (proc, _unit):
         try:
@@ -677,11 +759,11 @@ def test_keeper_death_is_reboot(tmp_path: Path):
             proc.wait(timeout=10)
 
 
-def test_matrix_run_column_as_user(tmp_path: Path):
+def test_matrix_run_column_as_user(tmp_path: Path, delegate_service: DelegateService):
     assert os.getuid() != 0, "K16 matrix must run as a regular user"
     af_bin = harness.default_af_bin()
     _state_root, _home, init_env = _delegate_env(tmp_path)
-    root = _init_delegate(af_bin, init_env, tmp_path)
+    root = _init_delegate(delegate_service, af_bin, init_env, tmp_path, tmp_path)
     matrix = Path(__file__).with_name("matrix") / "test_matrix_run.py"
     env = {
         **init_env,

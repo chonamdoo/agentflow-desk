@@ -1446,7 +1446,12 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     let dir = open_run(&w.common, &run)?;
     let root = w.common.join("agent-flow").join("runs").join(&run);
     let mut read = read_records(&dir)?;
-    if continue_can_reexec(opts, &read) && crate::scope::run_needs_systemd_reexec(&w.common, &run) {
+    let ledger_approval = (opts.approve.is_some() || opts.reject.is_some())
+        && crate::scope::run_uses_delegated_scope(&w.common, &run);
+    if !ledger_approval
+        && continue_can_reexec(opts, &read)
+        && crate::scope::run_needs_systemd_reexec(&w.common, &run)
+    {
         let lock = crate::scope::acquire_run_lock(&dir, &run)?;
         read = read_records(&dir)?;
         if continue_can_reexec(opts, &read) {
@@ -1459,7 +1464,8 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
             }
         }
     }
-    if !opts.observe_only
+    if !ledger_approval
+        && !opts.observe_only
         && !opts.take_over
         && read.error.is_none()
         && !runsel::ended(&read.ledger.records)
@@ -1985,12 +1991,12 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         crate::interp::advance(&mut wr, &dir, &root, &run)?
     };
     decision = decide(&wr.records);
+    let run_controller_jobs =
+        !(ledger_approval || opts.take_over || approval_refused || opts.observe_only);
     // A fan-out (proposal parallel-fanout §3.2·§3.3): each branch's task
     // verify, one at a time under the run's verify lock, then — after the
     // join — the controller integration in `task_id` order.
-    if !(opts.take_over || approval_refused || opts.observe_only)
-        && crate::managed::parallel(&wr.records)
-    {
+    if run_controller_jobs && crate::managed::parallel(&wr.records) {
         let mut ran_jobs: Vec<(String, u64, String)> = Vec::new();
         for _ in 0..16 {
             let reevaluate = matches!(
@@ -2079,9 +2085,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     // process group and records the stop receipt; the task's new attempt
     // waits for that receipt (INV-4). Asked again by every `continue` until
     // the receipt is recorded.
-    if !(opts.take_over || approval_refused || opts.observe_only)
-        && crate::managed::parallel(&wr.records)
-    {
+    if run_controller_jobs && crate::managed::parallel(&wr.records) {
         let due = af_core::next::fold(&wr.records).cancel_due();
         if !due.is_empty() {
             let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &wr.records);
@@ -2150,7 +2154,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     // contract probe (proposal refactor-contract-graph §3.2) is the same
     // wait at a `contract` invocation: the base and HEAD, one
     // `evidence.contract`.
-    let probe_job = if opts.take_over || approval_refused || opts.observe_only {
+    let probe_job = if !run_controller_jobs {
         None
     } else {
         af_core::next::test_first_job(&wr.records)
@@ -2225,7 +2229,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
             )
     ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
         if node == "verify" && key == "error");
-    let job = if reevaluate && !approval_refused && !opts.observe_only {
+    let job = if reevaluate && !ledger_approval && !approval_refused && !opts.observe_only {
         af_core::next::verify_job(&wr.records)
     } else {
         None
@@ -2317,9 +2321,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         }
         _ => false,
     };
-    let review_job = if !approval_refused
-        && !opts.observe_only
-        && !opts.take_over
+    let review_job = if run_controller_jobs
         && (respawn
             || matches!(
                 &decision,

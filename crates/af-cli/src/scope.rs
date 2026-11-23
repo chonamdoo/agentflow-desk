@@ -2589,12 +2589,16 @@ fn systemd_exec() -> Result<std::convert::Infallible, (String, u8)> {
     ))
 }
 
-pub(crate) fn run_needs_systemd_reexec(common: &Path, run: &str) -> bool {
+pub(crate) fn run_uses_delegated_scope(common: &Path, run: &str) -> bool {
     let dir = common.join("agent-flow").join("runs").join(run);
     read_scope_json(&dir)
         .ok()
         .flatten()
-        .is_some_and(|config| needs_systemd_reexec(config.delegated))
+        .is_some_and(|config| config.delegated)
+}
+
+pub(crate) fn run_needs_systemd_reexec(common: &Path, run: &str) -> bool {
+    needs_systemd_reexec(run_uses_delegated_scope(common, run))
 }
 
 pub(crate) fn reexec_for_run(common: &Path, run: &str) -> Result<(), (String, u8)> {
@@ -3738,21 +3742,6 @@ fn build_worker_command(
 
 /// Build the `scope` object for `af doctor` (strictly read-only, deterministic).
 pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
-    let (mut report, config) = doctor_scope_snapshot(leader, common, cwd);
-    #[cfg(target_os = "linux")]
-    if let Some(config) = config
-        && report["grade"] == GRADE_A
-        && let Err(err) = Root::probe_grade_a(&config)
-    {
-        report["grade"] = json!("none");
-        report["error"] = json!(err.to_string());
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (&mut report, config);
-    report
-}
-
-fn doctor_scope_snapshot(leader: &Path, common: &Path, cwd: &Path) -> (Value, Option<ScopeJson>) {
     #[cfg(target_os = "linux")]
     let lock_evidence = af_sandbox::cgroup::proc_locks_readable();
     #[cfg(not(target_os = "linux"))]
@@ -3783,8 +3772,7 @@ fn doctor_scope_snapshot(leader: &Path, common: &Path, cwd: &Path) -> (Value, Op
         None
     };
     if let Some(err) = run_scope_err {
-        return (
-            json!({
+        return json!({
                 "grade": "none",
                 "root": Value::Null,
                 "can_freeze": false,
@@ -3792,9 +3780,7 @@ fn doctor_scope_snapshot(leader: &Path, common: &Path, cwd: &Path) -> (Value, Op
                 "lock_evidence": lock_evidence,
                 "containment": containment,
                 "error": err,
-            }),
-            None,
-        );
+        });
     }
     let sj = pinned_sj.or_else(|| {
         let env = af_install::state_root::Env::from_process();
@@ -3804,60 +3790,34 @@ fn doctor_scope_snapshot(leader: &Path, common: &Path, cwd: &Path) -> (Value, Op
 
     match sj {
         Some(sj) => {
-            let writable = |control: &str| {
-                OpenOptions::new()
-                    .write(true)
-                    .open(sj.root.join(control))
-                    .is_ok()
-            };
-            let can_freeze = writable("cgroup.freeze");
-            let can_kill = writable("cgroup.kill");
-            let root_writable = Root::open_existing_path(&sj.root).is_ok_and(|root| root.is_some())
-                && rustix::fs::accessat(
-                    rustix::fs::CWD,
-                    &sj.root,
-                    rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
-                    AtFlags::EACCESS,
-                )
-                .is_ok();
-            let grade = if sj.grade == GRADE_A
-                && root_writable
-                && can_freeze
-                && can_kill
-                && writable("cgroup.procs")
-                && File::open(sj.root.join("cgroup.events"))
-                    .and_then(|mut file| file.read(&mut [0]))
-                    .is_ok()
-                && lock_evidence
-                && landlock_ok
-            {
-                GRADE_A
-            } else {
-                "none"
-            };
-            (
-                json!({
-                    "grade": grade,
-                    "root": sj.root,
-                    "can_freeze": can_freeze,
-                    "can_kill": can_kill,
-                    "lock_evidence": lock_evidence,
-                    "containment": containment,
-                }),
-                Some(sj),
-            )
+            #[cfg(target_os = "linux")]
+            let error = Root::inspect_grade_a_root(&sj)
+                .err()
+                .map(|err| err.to_string());
+            #[cfg(not(target_os = "linux"))]
+            let error = Some("Grade A requires Linux cgroup v2".to_owned());
+            let available = error.is_none();
+            let mut report = json!({
+                "grade": if available && lock_evidence && landlock_ok { GRADE_A } else { "none" },
+                "root": sj.root,
+                "can_freeze": available,
+                "can_kill": available,
+                "lock_evidence": lock_evidence,
+                "containment": containment,
+            });
+            if let Some(error) = error {
+                report["error"] = json!(error);
+            }
+            report
         }
-        None => (
-            json!({
+        None => json!({
                 "grade": "none",
                 "root": Value::Null,
                 "can_freeze": false,
                 "can_kill": false,
                 "lock_evidence": lock_evidence,
                 "containment": containment,
-            }),
-            None,
-        ),
+        }),
     }
 }
 
