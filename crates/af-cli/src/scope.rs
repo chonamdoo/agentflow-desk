@@ -1218,11 +1218,11 @@ pub fn confirm_frozen_for_abort(
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => return Ok(true),
         RunScopeLookup::Error(_) => return Ok(false),
     };
-    if sc.freeze_nowait().is_err() {
-        return Ok(false);
-    }
     if seams::disabled("frozen_wait") {
         return Ok(true);
+    }
+    if sc.freeze_nowait().is_err() {
+        return Ok(false);
     }
     // Share caller's overall budget between initial wait (~60%) and retry kill + re-wait (~40%)
     // so retry kill ALWAYS gets a turn inside `deadline` (#129 M4, #120 #5).
@@ -1527,6 +1527,16 @@ pub fn kill_scope(scope: &Scope, common: &Path, run: &str, deadline: Instant) ->
 
 // --- Verify / cache / stale residue cleanup (CONTRACTS.md §6.2) ----------------------------
 
+fn resolved_state_roots(pinned_state_root: Option<&Path>) -> io::Result<Vec<PathBuf>> {
+    if let Some(sr) = pinned_state_root {
+        return Ok(vec![sr.to_path_buf()]);
+    }
+    let env = af_install::state_root::Env::from_process();
+    af_install::state_root::state_root(&env)
+        .map(|sr| vec![sr])
+        .map_err(|e| io::Error::other(format!("state_root: {e}")))
+}
+
 pub fn remove_run_caches_only(
     common: &Path,
     run: &str,
@@ -1536,20 +1546,15 @@ pub fn remove_run_caches_only(
     if let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run) {
         first_err.get_or_insert(e);
     }
-    let state_roots: Vec<PathBuf> = if let Some(sr) = pinned_state_root {
-        vec![sr.to_path_buf()]
-    } else {
-        let env = af_install::state_root::Env::from_process();
-        match af_install::state_root::state_root(&env) {
-            Ok(sr) => vec![sr],
-            Err(e) => {
-                first_err.get_or_insert_with(|| io::Error::other(format!("state_root: {e}")));
-                Vec::new()
-            }
+    let state_roots = match resolved_state_roots(pinned_state_root) {
+        Ok(roots) => roots,
+        Err(e) => {
+            first_err.get_or_insert(e);
+            Vec::new()
         }
     };
     for sr in state_roots {
-        if let Err(e) = remove_dir_tree_nofollow(&sr, &["cache"], run) {
+        if let Err(e) = remove_under_sr_fd(&sr, None, run) {
             first_err.get_or_insert(e);
         }
     }
@@ -1562,11 +1567,7 @@ pub fn remove_run_caches_only(
 /// Dirfd-only removal of `<state_root>/verify/<repo_id>/<run>` and `<state_root>/cache/<run>`
 /// starting from a SINGLE pinned `sr_fd` (zero path reopen of `sr`, `O_NOFOLLOW` on every child
 /// segment; allows symlinked state root per #185 m4 while blocking symlink traversal inside it, #184 B2).
-fn remove_verify_and_cache_under_sr_fd(
-    sr: &Path,
-    repo_ids: &[String],
-    run: &str,
-) -> io::Result<()> {
+fn remove_under_sr_fd(sr: &Path, repo_ids: Option<&[String]>, run: &str) -> io::Result<()> {
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let sr_fd = match open(
         sr,
@@ -1579,72 +1580,77 @@ fn remove_verify_and_cache_under_sr_fd(
     };
     let mut first_err: Option<io::Error> = None;
 
-    match openat(&sr_fd, "verify", dir_flags, Mode::empty()) {
-        Ok(verify_fd) => {
-            let targets: Vec<String> = if !repo_ids.is_empty() {
-                repo_ids.to_vec()
-            } else {
-                let mut names = Vec::new();
-                match Dir::read_from(&verify_fd) {
-                    Ok(mut d) => {
-                        for entry in d.by_ref() {
-                            match entry {
-                                Ok(e) => match e.file_name().to_str() {
-                                    Ok(name) => {
-                                        if name == "." || name == ".." || name.contains('/') {
-                                            continue;
+    if let Some(repo_ids) = repo_ids {
+        match openat(&sr_fd, "verify", dir_flags, Mode::empty()) {
+            Ok(verify_fd) => {
+                let targets: Vec<String> = if !repo_ids.is_empty() {
+                    repo_ids.to_vec()
+                } else {
+                    let mut names = Vec::new();
+                    match Dir::read_from(&verify_fd) {
+                        Ok(mut d) => {
+                            for entry in d.by_ref() {
+                                match entry {
+                                    Ok(e) => match e.file_name().to_str() {
+                                        Ok(name) => {
+                                            if name == "." || name == ".." || name.contains('/') {
+                                                continue;
+                                            }
+                                            names.push(name.to_owned());
                                         }
-                                        names.push(name.to_owned());
+                                        Err(_) => {
+                                            first_err.get_or_insert_with(|| {
+                                                io::Error::new(
+                                                    io::ErrorKind::InvalidData,
+                                                    "non-utf8 entry in verify dir",
+                                                )
+                                            });
+                                        }
+                                    },
+                                    Err(e) => {
+                                        first_err.get_or_insert_with(|| e.into());
                                     }
-                                    Err(_) => {
-                                        first_err.get_or_insert_with(|| {
-                                            io::Error::new(
-                                                io::ErrorKind::InvalidData,
-                                                "non-utf8 entry in verify dir",
-                                            )
-                                        });
-                                    }
-                                },
-                                Err(e) => {
-                                    first_err.get_or_insert_with(|| e.into());
                                 }
                             }
                         }
-                    }
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| e.into());
-                    }
-                }
-                names
-            };
-            for repo_id in targets {
-                if repo_id.is_empty() || repo_id == "." || repo_id == ".." || repo_id.contains('/')
-                {
-                    continue;
-                }
-                match openat(&verify_fd, repo_id.as_str(), dir_flags, Mode::empty()) {
-                    Ok(repo_fd) => {
-                        if let Err(e) = remove_dir_tree_from_fd(&repo_fd, run) {
-                            first_err.get_or_insert(e);
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| e.into());
                         }
                     }
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-                        first_err.get_or_insert_with(|| {
-                            io::Error::other(format!(
-                                "refusing to traverse replaced verify repo dir {repo_id}"
-                            ))
-                        });
+                    names
+                };
+                for repo_id in targets {
+                    if repo_id.is_empty()
+                        || repo_id == "."
+                        || repo_id == ".."
+                        || repo_id.contains('/')
+                    {
+                        continue;
                     }
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| e.into());
+                    match openat(&verify_fd, repo_id.as_str(), dir_flags, Mode::empty()) {
+                        Ok(repo_fd) => {
+                            if let Err(e) = remove_dir_tree_from_fd(&repo_fd, run) {
+                                first_err.get_or_insert(e);
+                            }
+                        }
+                        Err(rustix::io::Errno::NOENT) => {}
+                        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                            first_err.get_or_insert_with(|| {
+                                io::Error::other(format!(
+                                    "refusing to traverse replaced verify repo dir {repo_id}"
+                                ))
+                            });
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| e.into());
+                        }
                     }
                 }
             }
-        }
-        Err(rustix::io::Errno::NOENT) => {}
-        Err(e) => {
-            first_err.get_or_insert_with(|| e.into());
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => {
+                first_err.get_or_insert_with(|| e.into());
+            }
         }
     }
 
@@ -1701,20 +1707,16 @@ pub fn remove_run_verify_and_caches(
     if !repo_ids.is_empty() && !repo_ids.iter().any(|x| x == "unknown") {
         repo_ids.push("unknown".to_owned());
     }
-    if let Some(sr) = pinned_state_root {
-        if let Err(e) = remove_verify_and_cache_under_sr_fd(sr, &repo_ids, run) {
-            first_err.get_or_insert(e);
-        }
-    } else {
-        match af_install::state_root::state_root(&af_install::state_root::Env::from_process()) {
-            Ok(sr) => {
-                if let Err(e) = remove_verify_and_cache_under_sr_fd(&sr, &repo_ids, run) {
+    match resolved_state_roots(pinned_state_root) {
+        Ok(roots) => {
+            for sr in roots {
+                if let Err(e) = remove_under_sr_fd(&sr, Some(&repo_ids), run) {
                     first_err.get_or_insert(e);
                 }
             }
-            Err(e) => {
-                first_err.get_or_insert_with(|| io::Error::other(format!("state_root: {e}")));
-            }
+        }
+        Err(e) => {
+            first_err.get_or_insert(e);
         }
     }
     if let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run) {
@@ -1726,7 +1728,7 @@ pub fn remove_run_verify_and_caches(
     }
 }
 
-pub(crate) fn has_residual_verify_or_cache(
+pub(crate) fn has_residual_cache(
     common: &Path,
     run: &str,
     pinned_state_root: Option<&Path>,
@@ -1734,19 +1736,21 @@ pub(crate) fn has_residual_verify_or_cache(
     if common.join("agent-flow").join("cache").join(run).exists() {
         return true;
     }
-    let state_roots: Vec<PathBuf> = if let Some(sr) = pinned_state_root {
-        vec![sr.to_path_buf()]
-    } else {
-        let env = af_install::state_root::Env::from_process();
-        af_install::state_root::state_root(&env)
-            .ok()
-            .into_iter()
-            .collect()
-    };
-    for sr in state_roots {
-        if sr.join("cache").join(run).exists() {
-            return true;
-        }
+    resolved_state_roots(pinned_state_root)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|sr| sr.join("cache").join(run).exists())
+}
+
+pub(crate) fn has_residual_verify_or_cache(
+    common: &Path,
+    run: &str,
+    pinned_state_root: Option<&Path>,
+) -> bool {
+    if has_residual_cache(common, run, pinned_state_root) {
+        return true;
+    }
+    for sr in resolved_state_roots(pinned_state_root).unwrap_or_default() {
         let verify_base = sr.join("verify");
         if let Ok(repos) = fs::read_dir(&verify_base) {
             for repo in repos.flatten() {
@@ -3302,16 +3306,35 @@ fn map_run_lock_err(run: &str, e: io::Error) -> (String, u8) {
     }
 }
 
+fn lock_run_bounded_inner(
+    dir: &RunDir,
+    run: &str,
+    check_interrupted: bool,
+) -> Result<crate::store::RunLock, (String, u8)> {
+    if check_interrupted && af_sandbox::interrupted() {
+        return Err(("interrupted; nothing was recorded".into(), 130));
+    }
+    let timeout = seams::lock_deadline(Duration::from_secs(60));
+    let locked = if check_interrupted {
+        dir.lock_timeout_with_stale_or_frozen(timeout)
+    } else {
+        dir.lock_timeout_with_stale_or_frozen_ignoring_interrupt(timeout)
+    };
+    locked.map_err(|e| map_run_lock_err(run, e))
+}
+
 pub(crate) fn lock_run_bounded(
     dir: &RunDir,
     run: &str,
 ) -> Result<crate::store::RunLock, (String, u8)> {
-    if af_sandbox::interrupted() {
-        return Err(("interrupted; nothing was recorded".into(), 130));
-    }
-    let timeout = seams::lock_deadline(Duration::from_secs(60));
-    dir.lock_timeout_with_stale_or_frozen(timeout)
-        .map_err(|e| map_run_lock_err(run, e))
+    lock_run_bounded_inner(dir, run, true)
+}
+
+pub(crate) fn lock_run_bounded_ignoring_interrupt(
+    dir: &RunDir,
+    run: &str,
+) -> Result<crate::store::RunLock, (String, u8)> {
+    lock_run_bounded_inner(dir, run, false)
 }
 
 /// Acquire non-gate `run.lock` with CONTRACTS.md §6.5 & §12's 60s ceiling (`busy`, exit 3)
@@ -3931,7 +3954,26 @@ pub fn enter_control_scope_locked(
     lock: &RunLock,
     emit_verify_joined: bool,
 ) -> Result<WorkScopeContext, (String, u8)> {
-    let cls = principal::classify_scope(Some(common), Some(run));
+    enter_control_scope_locked_for_caller(
+        dir,
+        leader,
+        common,
+        run,
+        lock,
+        emit_verify_joined,
+        principal::classify_scope_with_owner(Some(common), Some(run)),
+    )
+}
+
+fn enter_control_scope_locked_for_caller(
+    dir: &RunDir,
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    lock: &RunLock,
+    emit_verify_joined: bool,
+    (cls, owner): (principal::ScopeClass, principal::CallerScope),
+) -> Result<WorkScopeContext, (String, u8)> {
     match cls {
         principal::ScopeClass::Error => Err((
             "scope_error: failed to inspect cgroup scope; refusing to proceed".to_owned(),
@@ -3940,6 +3982,25 @@ pub fn enter_control_scope_locked(
         principal::ScopeClass::WorkerLeaf
         | principal::ScopeClass::RoleScope
         | principal::ScopeClass::StartScope => {
+            match owner {
+                principal::CallerScope::Run(caller_run) if caller_run == run => {}
+                principal::CallerScope::Run(caller_run) => {
+                    return Err((
+                        format!(
+                            "forbidden_in_leaf: cross-run scope reuse denied for caller run {caller_run} and target run {run}"
+                        ),
+                        2,
+                    ));
+                }
+                _ => {
+                    return Err((
+                        format!(
+                            "forbidden_in_leaf: caller scope cannot prove ownership of run {run}"
+                        ),
+                        2,
+                    ));
+                }
+            }
             check_intent_under_lock(dir, common, run, lock)?;
             Ok(WorkScopeContext::InWorkerLeaf)
         }
@@ -4854,6 +4915,37 @@ mod tests {
     const SAMPLE_RUN: &str = "0194b8c0-1234-7000-8000-000000000001";
 
     #[test]
+    fn worker_leaf_reuse_requires_the_target_run_owner() {
+        let other_run = "0194b8c0-1234-7000-8000-000000000002";
+        let common =
+            std::env::temp_dir().join(format!("af-scope-leaf-owner-{}", std::process::id()));
+        let enter = |run, caller| {
+            fs::create_dir_all(common.join("agent-flow").join("runs").join(run)).unwrap();
+            let dir = RunDir::open(&common, run).unwrap();
+            let lock = dir.lock().unwrap();
+            enter_control_scope_locked_for_caller(&dir, &common, &common, run, &lock, false, caller)
+        };
+        let worker = (
+            principal::ScopeClass::WorkerLeaf,
+            principal::CallerScope::Run(SAMPLE_RUN.to_owned()),
+        );
+
+        let same_run = enter(SAMPLE_RUN, worker.clone());
+        let cross_run = enter(other_run, worker);
+        let _ = fs::remove_dir_all(&common);
+
+        assert!(matches!(same_run, Ok(WorkScopeContext::InWorkerLeaf)));
+        let (message, code) = cross_run
+            .err()
+            .expect("cross-run worker leaf must be refused");
+        assert_eq!(code, 2);
+        assert!(message.starts_with("forbidden_in_leaf:"));
+        assert!(message.contains("cross-run"));
+        assert!(message.contains(SAMPLE_RUN));
+        assert!(message.contains(other_run));
+    }
+
+    #[test]
     fn parse_scope_init_variants() {
         assert_eq!(parse(&["init"]), Some(ScopeCommand::Init { root: None }));
         assert_eq!(
@@ -5302,5 +5394,81 @@ mod k4_post_r3_tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lock_run_bounded_ignoring_interrupt_acquires_and_times_out_cleanly() {
+        if let Some(root_raw) = std::env::var_os("AF_PARITY_R2_INT_LOCK_DIR") {
+            let root = PathBuf::from(root_raw);
+            let run = "0192f3a4-5b6c-7000-8000-000000000077";
+            fs::create_dir_all(root.join("agent-flow").join("runs").join(run)).unwrap();
+            let dir = crate::store::RunDir::open(&root, run).unwrap();
+            interrupt_handlers(true);
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
+                .unwrap();
+            for _ in 0..40 {
+                if af_sandbox::interrupted() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(af_sandbox::interrupted());
+
+            let normal = lock_run_bounded(&dir, run);
+            assert!(matches!(normal, Err((_, 130))));
+
+            let lock = lock_run_bounded_ignoring_interrupt(&dir, run).unwrap();
+            drop(lock);
+
+            let holder = std::fs::File::open(
+                root.join("agent-flow")
+                    .join("runs")
+                    .join(run)
+                    .join(crate::store::LOCK),
+            )
+            .unwrap();
+            holder.lock().unwrap();
+            #[cfg(feature = "test-seams")]
+            {
+                let Err((_, code)) = lock_run_bounded_ignoring_interrupt(&dir, run) else {
+                    panic!("expected busy exit 3 while holder holds flock");
+                };
+                assert_eq!(code, 3);
+            }
+            #[cfg(not(feature = "test-seams"))]
+            {
+                let Err(err) = dir.lock_timeout_with_stale_or_frozen_ignoring_interrupt(
+                    Duration::from_millis(60),
+                ) else {
+                    panic!("expected busy lock error while holder holds flock");
+                };
+                let mapped = map_run_lock_err(run, err);
+                assert_eq!(mapped.1, 3);
+            }
+            println!("PARITY_R2_INT_LOCK_OK");
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!("af-scope-int-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scope::k4_post_r3_tests::lock_run_bounded_ignoring_interrupt_acquires_and_times_out_cleanly",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AF_PARITY_R2_INT_LOCK_DIR", &tmp)
+            .env("AF_TEST_LOCK_DEADLINE_S", "1")
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("PARITY_R2_INT_LOCK_OK"),
+            "child test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

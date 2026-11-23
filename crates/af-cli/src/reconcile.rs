@@ -1950,7 +1950,7 @@ pub fn ensure_run_guard(
     if seams::disabled("guard") {
         return false;
     }
-    if principal::is_in_scope(Some(common), Some(run)) {
+    if !seams::disabled("inleaf_no_sweep") && principal::is_in_scope(Some(common), Some(run)) {
         return false;
     }
     if Instant::now() >= deadline {
@@ -2242,7 +2242,9 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
     let _ig = GuardInterruptCleanup;
 
     let w = lifecycle::here()?;
-    if caller_is_in_scope_fail_closed(&w.common, Some(run)).is_err() {
+    if !seams::disabled("inleaf_no_sweep")
+        && caller_is_in_scope_fail_closed(&w.common, Some(run)).is_err()
+    {
         return Ok((line(&json!({"guard": "in_scope_exit"})), 0));
     }
     let Ok(dir_fd) = open_run_dirfd_nofollow(&w.common, run) else {
@@ -2685,6 +2687,17 @@ fn caller_is_in_scope_fail_closed(
 // ---------------------------------------------------------------------------
 // Core per-run reconcile engine (CONTRACTS.md §6.1–§6.3)
 // ---------------------------------------------------------------------------
+
+fn verify_root_subdir_count(pin: &crate::scope::PinnedStateRoot, rid: &str) -> usize {
+    crate::verify::run_roots_by_id_with_pin(pin, rid)
+        .into_iter()
+        .map(|root| {
+            fs::read_dir(root)
+                .map(|entries| entries.flatten().count())
+                .unwrap_or(0)
+        })
+        .sum()
+}
 
 fn run_has_any_verify_or_cache(common: &Path, rid: &str, pinned_sr: Option<&Path>) -> bool {
     scope::has_residual_verify_or_cache(common, rid, pinned_sr)
@@ -3190,17 +3203,27 @@ fn finish_aborted_post_lock_with_guard(
 ) {
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
     if can_run_steps_3_to_7 {
-        let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
+        let unscoped_unreadable =
+            matches!(scope_lookup, RunScopeLookup::Unscoped) && ledger_records.is_empty();
+        let had_verify = if unscoped_unreadable {
+            scope::has_residual_cache(common, rid, pinned_sr.as_deref())
+        } else {
+            run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref())
+        };
         if had_verify {
             if Instant::now() >= dl {
                 push_pending_item(pending_out, "verify_dir", "budget_expired");
             } else {
-                let verify_res = scope::remove_run_verify_and_caches(
-                    common,
-                    rid,
-                    pinned_sr.as_deref(),
-                    ledger_records,
-                );
+                let verify_res = if unscoped_unreadable {
+                    scope::remove_run_caches_only(common, rid, pinned_sr.as_deref())
+                } else {
+                    scope::remove_run_verify_and_caches(
+                        common,
+                        rid,
+                        pinned_sr.as_deref(),
+                        ledger_records,
+                    )
+                };
                 if let Err(e) = verify_res {
                     push_pending_item(pending_out, "verify_dir", format!("{e}"));
                 } else {
@@ -3695,6 +3718,13 @@ fn reconcile_aborted(
             }
         } else if matches!(scope_lookup, RunScopeLookup::Unscoped) {
             let reviewers = crate::review::end_reviewers_by_id_until(Some(common), rid, dl);
+            let pin = crate::scope::read_pinned_state_root_strict(common, rid);
+            let before_entries = verify_root_subdir_count(&pin, rid);
+            crate::verify::remove_ended_run_dirs_by_id_with_pin(&pin, rid, &reviewers.unconfirmed);
+            let after_entries = verify_root_subdir_count(&pin, rid);
+            if after_entries < before_entries && reviewers.unconfirmed.is_empty() {
+                push_done_once(done_out, "verify_dir");
+            }
             if !reviewers.unconfirmed.is_empty() {
                 budget_orphans_ok = false;
                 push_pending_item(
@@ -5519,5 +5549,165 @@ mod k5_reconcile_unit_tests {
         let _ = cleanup.children[4].wait();
         assert!(abort_pending.is_empty(), "abort_pending={abort_pending:?}");
         assert!(!run_dir.join("guard.pid").exists());
+    }
+
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn run_unscoped_unreadable_reconcile_case(base: &Path, sr: &Path, check_done_no_cache: bool) {
+        let leader = base.join("leader");
+        let common = base.join("common");
+        let rid = "0192f3a4-5b6c-7000-8000-000000000088";
+        let run_dir = common.join("agent-flow").join("runs").join(rid);
+        let sr_cache = sr.join("cache").join(rid);
+        let common_cache = common.join("agent-flow").join("cache").join(rid);
+        let verify_root = sr.join("verify").join("unknown").join(rid);
+        let ended_ctl = verify_root.join("ended").join("ctl");
+        let running_ctl = verify_root.join("running").join("ctl");
+
+        fs::create_dir_all(&leader).unwrap();
+        fs::create_dir_all(run_dir.join("ledger.jsonl")).unwrap();
+        fs::write(
+            run_dir.join("aborted.json"),
+            format!("{{\"run\":\"{rid}\",\"kind\":\"corrupt\",\"corrupt\":true}}\n"),
+        )
+        .unwrap();
+        if !check_done_no_cache {
+            fs::create_dir_all(&sr_cache).unwrap();
+            fs::write(sr_cache.join("entry.json"), b"{}").unwrap();
+            fs::create_dir_all(&common_cache).unwrap();
+            fs::write(common_cache.join("entry.json"), b"{}").unwrap();
+        }
+        fs::create_dir_all(&ended_ctl).unwrap();
+        fs::write(ended_ctl.join("owner"), b"999999999:1").unwrap();
+        fs::create_dir_all(&running_ctl).unwrap();
+
+        let sleeper = KillOnDrop(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let spid = sleeper.0.id();
+        let sstart = af_sandbox::supervise::start_time_of(spid).unwrap();
+        fs::write(running_ctl.join("owner"), format!("{spid}:{sstart}")).unwrap();
+
+        let mut done = Vec::new();
+        let mut pending = Vec::new();
+        reconcile_aborted(
+            &leader,
+            &common,
+            rid,
+            Instant::now() + Duration::from_secs(5),
+            false,
+            &mut done,
+            &mut pending,
+        );
+        drop(sleeper);
+
+        assert!(pending.is_empty(), "pending={pending:?}");
+        assert!(done.iter().any(|d| d == "verify_dir"), "done={done:?}");
+        assert!(!sr_cache.exists());
+        assert!(!common_cache.exists());
+        assert!(!verify_root.join("ended").exists());
+        assert!(verify_root.join("running").is_dir());
+    }
+
+    #[test]
+    fn reconcile_aborted_unscoped_unreadable_removes_caches_and_ended_verify_keeping_live_owner() {
+        if let Some(base_raw) = std::env::var_os("AF_PARITY_R2_REC_DIR") {
+            let base = PathBuf::from(base_raw);
+            let sr = base.join("xdg").join("agent-flow");
+            run_unscoped_unreadable_reconcile_case(&base, &sr, false);
+            let base_no_cache = base.join("no-cache");
+            let sr_no_cache = base_no_cache.join("xdg").join("agent-flow");
+            fs::create_dir_all(base.join("xdg")).unwrap();
+            run_unscoped_unreadable_reconcile_case(&base_no_cache, &sr, true);
+            assert!(!sr_no_cache.exists());
+            println!("PARITY_R2_REC_OK");
+            return;
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("af-reconcile-unscoped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("xdg")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reconcile::k5_reconcile_unit_tests::reconcile_aborted_unscoped_unreadable_removes_caches_and_ended_verify_keeping_live_owner",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_remove("AGENT_FLOW_STATE_ROOT")
+            .env("AF_PARITY_R2_REC_DIR", &tmp)
+            .env("XDG_STATE_HOME", tmp.join("xdg"))
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("PARITY_R2_REC_OK"),
+            "child test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn reconcile_aborted_unscoped_unreadable_follows_symlinked_state_root_cleaning_caches() {
+        if let Some(mode) = std::env::var_os("AF_PARITY_R3_SYM_MODE") {
+            let base = PathBuf::from(std::env::var_os("AF_PARITY_R3_SYM_BASE").unwrap());
+            let real_sr = base.join("real-sr");
+            let sym_sr = if mode == "xdg" {
+                base.join("xdg").join("agent-flow")
+            } else {
+                base.join("env-sr-link")
+            };
+            fs::create_dir_all(&real_sr).unwrap();
+            if let Some(parent) = sym_sr.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(&real_sr, &sym_sr).unwrap();
+            run_unscoped_unreadable_reconcile_case(&base, &real_sr, false);
+            println!("PARITY_R3_SYM_OK");
+            return;
+        }
+
+        for mode in ["env", "xdg"] {
+            let tmp = std::env::temp_dir()
+                .join(format!("af-reconcile-sym-{mode}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(&tmp).unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "reconcile::k5_reconcile_unit_tests::reconcile_aborted_unscoped_unreadable_follows_symlinked_state_root_cleaning_caches",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AF_PARITY_R3_SYM_MODE", mode)
+            .env("AF_PARITY_R3_SYM_BASE", &tmp);
+            if mode == "env" {
+                cmd.env("AGENT_FLOW_STATE_ROOT", tmp.join("env-sr-link"))
+                    .env_remove("XDG_STATE_HOME");
+            } else {
+                cmd.env_remove("AGENT_FLOW_STATE_ROOT")
+                    .env("XDG_STATE_HOME", tmp.join("xdg"));
+            }
+            let out = cmd.output().unwrap();
+            let _ = fs::remove_dir_all(&tmp);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("PARITY_R3_SYM_OK"),
+                "symlink mode={mode} failed: {stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
