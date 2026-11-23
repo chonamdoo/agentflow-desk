@@ -1253,7 +1253,8 @@ def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str])
     assert node and uv, "Node and uv are required"
     source = (
         "require('node:child_process').execFileSync('python', ['-c', "
-        "'import os, sys; assert os.environ[\"VIRTUAL_ENV\"] == sys.prefix != sys.base_prefix; "
+        "'import os, sys; assert os.path.samefile(os.environ[\"VIRTUAL_ENV\"], sys.prefix); "
+        "assert not os.path.samefile(sys.prefix, sys.base_prefix); "
         "print(\"locked-python\")'], {stdio: 'inherit'}); 'node-finished'"
     )
     args = [*node_args, source]
