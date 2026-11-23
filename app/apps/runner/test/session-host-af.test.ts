@@ -248,4 +248,58 @@ describe("SessionHost afScope integration and leaf cleanup", () => {
       reason: "ended",
     });
   });
+
+  it("refuses queued delivery when a hosted worker has exited or another AF role is alive", async () => {
+    let workerAlive = true;
+    const send = vi.fn(async () => {});
+    const steer = vi.fn(async () => {});
+    class LingeringProvider extends FakeProvider {
+      override async openSession(opts: SessionOptions): Promise<ProviderSession> {
+        const session = await super.openSession(opts);
+        return {
+          events: session.events,
+          hasLiveWorker: () => opts.afScope?.role === "reviewer" || workerAlive,
+          send,
+          steer,
+          respond: session.respond.bind(session),
+          interrupt: session.interrupt.bind(session),
+          close: session.close.bind(session),
+          resumeToken: session.resumeToken.bind(session),
+        };
+      }
+    }
+
+    const { host } = hostWith(new LingeringProvider());
+    const input = { text: "queued work", attachments: [] };
+    try {
+      for (const role of ["worker", "reviewer"] as const) {
+        const opts = options(role, join(baseDir, `status-${role}.json`));
+        if (!opts.afScope) throw new Error("missing AF scope");
+        opts.afScope.role = role;
+        await host.start({
+          name: "session.start",
+          sessionId: role,
+          providerId: "fake",
+          options: opts,
+        });
+      }
+      expect(host.list().find((session) => session.sessionId === "worker")?.liveWorker).toBe(true);
+      workerAlive = false;
+      expect(host.list().map((session) => session.sessionId)).toEqual(["worker", "reviewer"]);
+      expect(host.list().some((session) => session.liveWorker)).toBe(false);
+
+      for (const sessionId of ["worker", "reviewer", "exited-worker"]) {
+        await expect(
+          host.send({ name: "session.send", sessionId, input, requireLiveWorker: true }),
+        ).rejects.toMatchObject({ code: "af_no_live_worker" });
+        await expect(
+          host.steer({ name: "session.steer", sessionId, input, requireLiveWorker: true }),
+        ).rejects.toMatchObject({ code: "af_no_live_worker" });
+      }
+      expect(send).not.toHaveBeenCalled();
+      expect(steer).not.toHaveBeenCalled();
+    } finally {
+      await host.closeAll();
+    }
+  });
 });

@@ -19,6 +19,8 @@ import { applyOrchestrationProjection } from "../services/orchestration/projecti
 import { indexUnfinishedItems } from "../services/search/index-writer";
 import type { StoredStartMeta } from "../services/sessions/repo";
 import { applyUsageReport } from "../services/usage/ledger";
+import { replayLegacyProjectUpdate } from "./legacy-project-rekeys";
+import { canonicalizeProjectInTx } from "./project-rekey";
 import { applyMutations, DbProjectionReader, derivedEvents, type Tx } from "./projection-db";
 import { reduceAgentEvent } from "./reducer/agent";
 import { applyRunnerProjection } from "./runner-projection";
@@ -40,11 +42,14 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
     case "project.created":
     case "project.updated": {
       const { project } = e.payload;
-      const before = tx
+      const current = tx
         .select({ github: projects.github })
         .from(projects)
         .where(eq(projects.id, project.id))
         .get();
+      const before =
+        current ??
+        (e.type === "project.updated" ? replayLegacyProjectUpdate(tx, project, e.ts) : undefined);
       // Another repository behind the project: its old issues and PRs don't belong to it.
       if (githubRepoChanged(before, project)) resetGithubProjection(tx, project.id);
       const row = projectToRow(project);
@@ -57,6 +62,14 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
         .where(eq(projects.id, e.payload.projectId))
         .run();
       return [];
+    case "project.rekeyed": {
+      const { fromId, toId, path, sortOrder } = e.payload;
+      canonicalizeProjectInTx(tx, fromId, toId, path, e.ts);
+      if (sortOrder !== undefined) {
+        tx.update(projects).set({ sortOrder }).where(eq(projects.id, toId)).run();
+      }
+      return [];
+    }
     case "projects.reordered":
       e.payload.projectIds.forEach((id, index) => {
         tx.update(projects).set({ sortOrder: index }).where(eq(projects.id, id)).run();

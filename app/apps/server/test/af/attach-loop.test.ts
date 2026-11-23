@@ -943,8 +943,9 @@ describe("AfAttachLoop", () => {
       );
     projDb.applySnapshot(snapshot("IDLE"));
 
+    const onBackoffChanged = vi.fn();
     const loop = createLoop(
-      {},
+      { onBackoffChanged },
       {
         fastExitThresholdMs: 10_000,
         maxFastExits: 3,
@@ -1017,6 +1018,7 @@ describe("AfAttachLoop", () => {
     expect(item.requestId).toBe("req-fast-id");
     expect(item.body).toContain("exit code 1");
     expect(item.body).toContain("stderr trace tail line 42");
+    expect(onBackoffChanged).toHaveBeenCalledTimes(1);
 
     const parsed = InboxItem.safeParse(item);
     expect(parsed.success).toBe(true);
@@ -1038,6 +1040,9 @@ describe("AfAttachLoop", () => {
     runnerCalls = [];
     const tick5 = await loop.tick();
     expect(tick5.attachedCardKeys).toEqual([`${env.githubProject.id}:card:c-fast`]);
+    expect(onBackoffChanged).toHaveBeenCalledTimes(2);
+    expect(getAttachFailedInboxItems(loop, projDb, localHost)).toEqual([]);
+    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(3);
   });
 
   it.each([

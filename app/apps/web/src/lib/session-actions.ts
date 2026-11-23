@@ -5,7 +5,7 @@ import {
   type Session,
   type UnpushedWork,
 } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { useUiStore } from "@/stores/ui";
@@ -13,7 +13,7 @@ import { useClient } from "./api";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveMarkdown } from "./download";
 import { platform } from "./platform";
-import { useProject, useSnapshotData } from "./queries";
+import { snapshotKey, useProject, useSnapshotData } from "./queries";
 import {
   canReview,
   canStop,
@@ -198,12 +198,20 @@ export const MARKDOWN_HINT = "Secrets redacted";
  */
 export function useSessionActions(session: Session) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const onError = (error: unknown) => toast.error(message(error));
 
   const stop = useMutation({
     mutationFn: () => client.stopSession(session.id),
-    onSuccess: () => toast("Session stopped"),
+    onSuccess: (result) => {
+      if (result === "pending") {
+        void queryClient.refetchQueries({ queryKey: snapshotKey });
+        toast.info("Stop requested. Cleanup is pending.");
+        return;
+      }
+      toast("Session stopped");
+    },
     onError,
   });
   const unarchive = useMutation({

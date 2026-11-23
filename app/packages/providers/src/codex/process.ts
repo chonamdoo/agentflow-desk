@@ -2,7 +2,7 @@ import { CODEDEN_VERSION } from "@codeden/contracts";
 import type { WorkerStarted } from "../adapter";
 import { agentEnv } from "../util/agent-env";
 import { type ResolvedCommand, spawnResolved } from "../util/exec";
-import { type AfScope, readScopeStatus } from "../util/scope";
+import { type AfScope, clearScopeStatus, readScopeStatus } from "../util/scope";
 import { ScopedWorkerLaunch } from "../util/worker-launch";
 import type { InitializeParams, InitializeResponse } from "./protocol";
 import { CodexRpc, type CodexRpcHandlers } from "./rpc";
@@ -33,6 +33,7 @@ export async function startAppServer(
   } = {},
 ): Promise<{ rpc: CodexRpc; info: InitializeResponse }> {
   const env = agentEnv(opts.env);
+  if (opts.scope) clearScopeStatus(opts.scope);
   const workerLaunch =
     opts.scope && opts.onWorkerStarted ? new ScopedWorkerLaunch(opts.onWorkerStarted) : undefined;
   const child = spawnResolved(

@@ -38,6 +38,121 @@ export const SNAPSHOT_ARCHIVED_SESSIONS_DAYS = 7;
 /** ...and at most this many of them, the most recently archived. */
 export const SNAPSHOT_ARCHIVED_SESSIONS_MAX = 100;
 
+export const AfHoldMode = z.enum(["pause", "cancel"]);
+export type AfHoldMode = z.infer<typeof AfHoldMode>;
+
+export const AfHoldStateSchema = z.object({
+  gen: z.number(),
+  mode: AfHoldMode,
+  scope: z.enum(["repo", "global"]).optional(),
+  drained: z.boolean().optional(),
+});
+export type AfHoldState = z.infer<typeof AfHoldStateSchema>;
+
+export const AfBoardKitSchema = z.object({
+  version: z.string().nullable(),
+  digest: z.string().nullable().optional(),
+  capabilities: z.array(z.string()).default([]),
+  differs_from_machine: z.boolean().nullable().default(false),
+});
+export type AfBoardKit = z.infer<typeof AfBoardKitSchema>;
+
+export const AfCardSchema = z.object({
+  key: z.string(),
+  origin: z.string().nullable().optional(),
+  title: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
+  host: z.string().nullable().optional(),
+  request_id: z.string().nullable().optional(),
+  run: z.string().nullable().optional(),
+  card_state: z.string(),
+  project: z.string().optional(),
+  refused: z.string().nullable().optional(),
+  cleanup: z.object({ pending: z.array(z.unknown()).default([]) }).optional(),
+});
+export type AfCard = z.infer<typeof AfCardSchema>;
+
+export const AfRunSchema = z.object({
+  run: z.string(),
+  project: z.string().optional(),
+  desired: z.string().optional(),
+  card_state: z.string(),
+  worktree: z.string().nullable().optional(),
+  attempt: z
+    .object({
+      task: z.string(),
+      n: z.number(),
+    })
+    .nullable()
+    .optional(),
+  lock: z
+    .object({
+      held: z.boolean(),
+      pid: z.number().optional(),
+      verb: z.string().optional(),
+      age_s: z.number().optional(),
+    })
+    .optional(),
+  cleanup: z
+    .object({
+      pending: z.array(z.unknown()).default([]),
+      recovery: z.array(z.string()).default([]),
+    })
+    .optional(),
+  scope: z
+    .object({
+      grade: z.string().optional(),
+      containment: z.string().optional(),
+      root: z.string().nullable().optional(),
+      frozen: z.boolean().optional(),
+      leaves: z.array(z.unknown()).optional(),
+    })
+    .optional(),
+  actions: z.array(z.record(z.string(), z.unknown())).optional(),
+  waiting: z
+    .object({
+      kind: z.string(),
+      since: z.number().optional(),
+      retry_at: z.number().nullable().optional(),
+      retries: z.number().optional(),
+      argv: z.array(z.string()).nullable().optional(),
+    })
+    .optional(),
+});
+export type AfRun = z.infer<typeof AfRunSchema>;
+
+export const AfProjectStateSchema = z.object({
+  id: z.string(),
+  path: z.string(),
+  kit: AfBoardKitSchema.nullable().optional(),
+  cards: z.array(AfCardSchema).default([]),
+  runs: z.array(AfRunSchema).default([]),
+  hold: AfHoldStateSchema.nullable().optional(),
+  scope: z
+    .object({
+      grade: z.string().optional(),
+      containment: z.string().optional(),
+      root: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+  state_root: z.string().optional(),
+  state_root_mismatch: z.boolean().optional(),
+});
+export type AfProjectState = z.infer<typeof AfProjectStateSchema>;
+
+export const AfStateSchema = z.object({
+  state_root: z.string().nullable().optional(),
+  host_state_root: z.string().nullable().optional(),
+  state_root_mismatch: z.boolean().optional(),
+  state_root_warning: z.string().nullable().optional(),
+  hold: AfHoldStateSchema.nullable().optional(),
+  projects: z.array(AfProjectStateSchema).default([]),
+  cards: z.array(AfCardSchema).default([]),
+  runs: z.array(AfRunSchema).default([]),
+});
+export type AfState = z.infer<typeof AfStateSchema>;
+
 /** Everything the app shell needs on load. Transcripts are loaded per session. */
 export const Snapshot = z.object({
   seq: z.int().nonnegative(),
@@ -68,6 +183,7 @@ export const Snapshot = z.object({
   runner: RunnerConnectionStatus,
   /** Every runner the server drives, the home runner first, with its live state. */
   runners: z.array(RunnerRecord).default([]),
+  af: AfStateSchema.optional(),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 
@@ -133,7 +249,7 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
   /** The client must reload its snapshot and resubscribe from `seq`. */
   z.object({
     type: z.literal("resync"),
-    reason: z.enum(["gap", "too_far_behind", "server_restarted"]),
+    reason: z.enum(["gap", "too_far_behind", "server_restarted", "projection_updated"]),
     seq: z.int().nonnegative(),
   }),
   /**

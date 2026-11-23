@@ -182,6 +182,7 @@ export class TerminalHost {
     const term = this.get(ptyId);
     return {
       pid: term.pty.pid,
+      cwd: term.cwd,
       cols: term.cols,
       rows: term.rows,
       scrollback: term.scrollback.toString(),

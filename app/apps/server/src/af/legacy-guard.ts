@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { InboxDismissFilter, Session, StartSessionRequest } from "@codeden/contracts";
-import { badRequest, conflict } from "../services/errors";
+import { badRequest, conflict, ServiceError } from "../services/errors";
 
 export type AfRunDesired = "live" | "paused" | "held" | "aborted" | "done" | "unknown";
 
@@ -21,11 +21,12 @@ export interface AfInboxOriginInfo {
 export interface AfLegacyGuardBacking {
   sessionRun?(session: Session): string | null | undefined;
   runStatus?(runId: string, session?: Session): AfRunStatus | null | undefined;
-  registeredWorktrees?(): readonly string[];
+  registeredWorktrees?(): readonly string[] | null;
   isAfProject?(projectId: string, projectPath?: string | null): boolean;
   inboxOrigin?(id: string): AfInboxOriginInfo | null | undefined;
   afInboxIdsForFilter?(filter: InboxDismissFilter): readonly string[];
-  abortRun?(runId: string, session: Session): Promise<void> | void;
+  workerIsHosted?(session: Session): Promise<boolean>;
+  abortRun?(runId: string, session: Session): Promise<boolean> | boolean;
   closeRun?(runId: string, session: Session): Promise<void> | void;
 }
 
@@ -36,13 +37,13 @@ export interface AfLegacyRouteGuard {
   runStatus(runId: string, session?: Session): AfRunStatus | null;
   isAfWorktreePath(targetPath: string): boolean;
   assertCreateSessionAllowed(req: StartSessionRequest, projectPath: string | null): void;
-  assertTerminalOpenAllowed(cwd: string): void;
+  assertTerminalOpenAllowed(cwd: string | null): void;
   assertNotAfSession(session: Session, action: AfGuardedSessionAction): void;
   assertAfSessionLive(session: Session, action: "messages" | "steer" | "compact"): void;
-  assertAfSendNowAllowed(session: Session): void;
-  canAutoDeliverQueue(session: Session): boolean;
+  assertAfSendNowAllowed(session: Session): Promise<void>;
+  canAutoDeliverQueue(session: Session): Promise<boolean>;
   assertAfArchiveAllowed(session: Session): string | null;
-  abortRun(runId: string, session: Session): Promise<void>;
+  abortRun(runId: string, session: Session): Promise<boolean>;
   closeRun(runId: string, session: Session): Promise<void>;
   assertInboxActionAllowed(id: string, action: "resolve" | "retry"): void;
   partitionInboxIds(ids: readonly string[]): { nonAfIds: string[]; skippedAfIds: string[] };
@@ -130,11 +131,25 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
   const runStatus = (runId: string, session?: Session): AfRunStatus | null =>
     backing.runStatus?.(runId, session) ?? null;
 
-  const isAfWorktreePath = (targetPath: string): boolean => {
-    if (!targetPath.trim()) return false;
-    const worktrees = backing.registeredWorktrees?.() ?? [];
+  const registeredWorktrees = (): readonly string[] => {
+    if (!backing.registeredWorktrees) return [];
+    try {
+      const worktrees = backing.registeredWorktrees();
+      if (worktrees?.every((path) => typeof path === "string")) return worktrees;
+    } catch (error) {
+      throw new ServiceError(503, "projection_unavailable", "Cannot read af worktrees", {
+        cause: error,
+      });
+    }
+    throw new ServiceError(503, "projection_unavailable", "af worktree projection is unavailable");
+  };
+
+  const containsWorktreePath = (worktrees: readonly string[], targetPath: string): boolean => {
     return worktrees.some((wt) => wt.trim().length > 0 && isPathInside(wt, targetPath));
   };
+
+  const isAfWorktreePath = (targetPath: string): boolean =>
+    containsWorktreePath(registeredWorktrees(), targetPath);
 
   const assertAfRunLive = (session: Session, action: string): AfRunStatus | null => {
     const runId = sessionRun(session);
@@ -147,6 +162,16 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
       );
     }
     return status;
+  };
+
+  const hasLiveWorker = async (runId: string, session: Session): Promise<boolean> => {
+    const eligible = () => {
+      const status = runStatus(runId, session);
+      return status?.desired === "live" && status.hasLiveWorker === true;
+    };
+    if (!eligible()) return false;
+    if (!backing.workerIsHosted) return true;
+    return (await backing.workerIsHosted(session)) && eligible();
   };
 
   return Object.freeze({
@@ -163,15 +188,23 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
       if (projectPath?.trim()) {
         candidates.push(projectPath);
       }
-      if (candidates.some((candidate) => isAfWorktreePath(candidate))) {
+      const worktrees = registeredWorktrees();
+      if (candidates.some((candidate) => containsWorktreePath(worktrees, candidate))) {
         throw conflict(
           "Cannot create a CodeDen session inside a registered af run worktree",
           "af_worktree_forbidden",
         );
       }
     },
-    assertTerminalOpenAllowed(cwd: string): void {
-      if (isAfWorktreePath(cwd)) {
+    assertTerminalOpenAllowed(cwd: string | null): void {
+      const worktrees = registeredWorktrees();
+      if (cwd === null) {
+        if (worktrees.length > 0) {
+          throw new ServiceError(503, "projection_unavailable", "Cannot verify terminal path");
+        }
+        return;
+      }
+      if (containsWorktreePath(worktrees, cwd)) {
         throw conflict(
           "Cannot open a terminal inside a registered af run worktree",
           "af_worktree_forbidden",
@@ -189,21 +222,19 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
     assertAfSessionLive(session: Session, action: "messages" | "steer" | "compact"): void {
       assertAfRunLive(session, action);
     },
-    assertAfSendNowAllowed(session: Session): void {
+    async assertAfSendNowAllowed(session: Session): Promise<void> {
       const status = assertAfRunLive(session, "send-now on");
       if (!status) return;
-      if (status.hasLiveWorker !== true) {
+      if (!(await hasLiveWorker(status.run, session))) {
         throw conflict(
           "Cannot send queued message: af session has no live worker",
           "af_no_live_worker",
         );
       }
     },
-    canAutoDeliverQueue(session: Session): boolean {
+    async canAutoDeliverQueue(session: Session): Promise<boolean> {
       const runId = sessionRun(session);
-      if (!runId) return true;
-      const status = runStatus(runId, session);
-      return status?.desired === "live" && status.hasLiveWorker === true;
+      return !runId || hasLiveWorker(runId, session);
     },
     assertAfArchiveAllowed(session: Session): string | null {
       const runId = sessionRun(session);
@@ -220,11 +251,11 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
       }
       return runId;
     },
-    async abortRun(runId: string, session: Session): Promise<void> {
+    async abortRun(runId: string, session: Session): Promise<boolean> {
       if (!backing.abortRun) {
         throw conflict("af abort-run handler is not configured", "af_guard_unconfigured");
       }
-      await backing.abortRun(runId, session);
+      return backing.abortRun(runId, session);
     },
     async closeRun(runId: string, session: Session): Promise<void> {
       if (!backing.closeRun) {

@@ -1,3 +1,11 @@
+import {
+  AfActionChoice,
+  AfConditionalChoiceArgv,
+  type AfOperationResult,
+  AfTextDecisionArgv,
+  afActionChoiceKey,
+  afActionKey,
+} from "@codeden/contracts";
 import type { z } from "zod";
 import { conflict, ServiceError } from "../services/errors";
 import {
@@ -12,7 +20,9 @@ import {
   RunScopedSchema,
   type StartInput,
   StartSchema,
+  UuidSchema,
 } from "./routes-schemas";
+import { parseProjectAddOutput } from "./tools";
 
 export interface AfCall {
   argv: string[];
@@ -22,6 +32,7 @@ export interface AfCall {
   human?: boolean;
   onLine?: (line: string) => void;
   signal?: AbortSignal;
+  stdin?: string;
 }
 
 export interface AfResult {
@@ -32,7 +43,9 @@ export interface AfResult {
 }
 
 export type AfInvokeFn = (call: AfCall) => Promise<AfResult>;
-export type AfInvokerLike = AfInvokeFn | { readonly af: AfInvokeFn };
+export type AfInvokerLike =
+  | AfInvokeFn
+  | { readonly af: AfInvokeFn; readonly resolveStateRoot?: () => Promise<string> };
 
 export interface ProjectedProject {
   id: string;
@@ -51,6 +64,7 @@ export interface BoardAction {
   delta?: string;
   decision?: string;
   question?: string;
+  input?: string;
   argv?: readonly string[];
   choices?: readonly BoardActionChoice[];
 }
@@ -68,6 +82,7 @@ export interface ProjectedRun {
 }
 
 export interface ProjectionReader {
+  isReady?(): boolean | "pending" | Promise<boolean | "pending">;
   getProjects(): readonly ProjectedProject[] | Promise<readonly ProjectedProject[]>;
   getRun(
     projectId: string,
@@ -78,11 +93,15 @@ export interface ProjectionReader {
 export type AfCwdScope = "project" | "home";
 export type AfResponseMode = "on_requested_line" | "exit";
 
+export interface AfStartTarget {
+  requestId: string;
+  origin: string;
+}
+
 export interface AfBuildContext {
   cwd: string;
   getHostId: () => Promise<string>;
-  resolveRequestId: (candidate: unknown) => string;
-  newCardId: () => string;
+  resolveStartTarget: (candidate: unknown, card: string | undefined) => AfStartTarget;
   readRunActions: (project: string, run: string) => Promise<readonly BoardAction[]>;
 }
 
@@ -90,6 +109,7 @@ export interface AfRouteEntry<TInput = unknown> {
   readonly schema: z.ZodType<TInput>;
   readonly cwdScope: AfCwdScope;
   readonly responseMode: AfResponseMode;
+  readonly mapResult?: (result: AfOperationResult, call: AfCall) => AfOperationResult;
   readonly buildCall: (input: TInput, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
 }
 
@@ -151,74 +171,83 @@ export function extractRunActions(run: ProjectedRun | null | undefined): readonl
   return [];
 }
 
-function isValidChoice(choice: unknown): choice is BoardActionChoice {
-  return (
-    Boolean(choice) &&
-    typeof choice === "object" &&
-    !Array.isArray(choice) &&
-    isValidArgv((choice as { argv?: unknown }).argv)
-  );
-}
-
-function findChoiceByLabel(
+function resolveActionChoice(
+  input: ActInput,
   choices: readonly unknown[],
-  label: string | undefined,
-): BoardActionChoice | undefined {
-  if (label === undefined) return undefined;
-  for (const item of choices) {
-    if (
-      item &&
-      typeof item === "object" &&
-      !Array.isArray(item) &&
-      (item as { label?: unknown }).label === label &&
-      isValidChoice(item)
-    ) {
-      return item;
-    }
+): AfActionChoice | undefined {
+  const selector = input.choice ?? input.text;
+  const candidates = typeof selector === "number" ? [choices[selector]] : choices;
+  for (const candidate of candidates) {
+    const choice = AfActionChoice.safeParse(candidate);
+    if (!choice.success || afActionChoiceKey(choice.data) !== input.choice_key) continue;
+    if (typeof selector === "number" || choice.data.label === selector) return choice.data;
   }
-  return undefined;
 }
 
-function resolveActionArgv(input: ActInput, actions: readonly BoardAction[]): string[] {
+function resolveActionCall(
+  input: ActInput,
+  actions: readonly BoardAction[],
+): Pick<AfCall, "argv" | "stdin"> {
   const action = actions[input.index];
-  if (!action || typeof action !== "object" || Array.isArray(action) || action.op !== input.op) {
+  if (!action || action.op !== input.op || afActionKey(action) !== input.action_key) {
     throw conflict("Action is not available in projection", "action_unavailable");
   }
   if (input.op === "decide") {
+    if (action.input === "text") {
+      const parsed = AfTextDecisionArgv.safeParse(action.argv);
+      if (
+        input.text === undefined ||
+        input.choice_key !== undefined ||
+        !parsed.success ||
+        !isValidArgv(parsed.data) ||
+        parsed.data[5] !== input.run ||
+        parsed.data[7] !== action.decision
+      ) {
+        throw conflict("Text action is not available in projection", "action_unavailable");
+      }
+      return { argv: parsed.data, stdin: input.text };
+    }
     if (!Array.isArray(action.choices)) {
       throw conflict("Action choices are not available in projection", "action_unavailable");
     }
-    const choices: readonly unknown[] = action.choices;
-    if (typeof input.choice === "number") {
-      const matched = choices[input.choice];
-      if (!isValidChoice(matched)) {
-        throw conflict("Action choice is not available in projection", "action_unavailable");
-      }
-      return [...matched.argv];
-    }
-    const targetLabel = typeof input.choice === "string" ? input.choice : input.text;
-    const matched = findChoiceByLabel(choices, targetLabel);
-    if (!matched) {
+    const matched = resolveActionChoice(input, action.choices);
+    const parsed = AfConditionalChoiceArgv.safeParse(matched?.argv);
+    if (!parsed.success || parsed.data[5] !== input.run || parsed.data[10] !== action.decision) {
       throw conflict("Action choice is not available in projection", "action_unavailable");
     }
-    return [...matched.argv];
+    return { argv: parsed.data };
   }
   if (!isValidArgv(action.argv)) {
     throw conflict("Action argv is not available in projection", "action_unavailable");
   }
-  return [...action.argv];
+  return { argv: [...action.argv] };
+}
+
+function mapActionResult(result: AfOperationResult, call: AfCall): AfOperationResult {
+  if (
+    !result.timedOut &&
+    result.code === 2 &&
+    result.stderr.split(/\r?\n/, 1)[0] === "af: action_unavailable: decision already answered" &&
+    ((call.stdin !== undefined && call.argv.at(-1) === "--text-stdin") ||
+      AfConditionalChoiceArgv.safeParse(call.argv).success)
+  ) {
+    throw conflict("Action is no longer available", "action_unavailable");
+  }
+  return result;
 }
 
 function defineRoute<TSchema extends z.ZodType>(entry: {
   readonly schema: TSchema;
   readonly cwdScope: AfCwdScope;
   readonly responseMode: AfResponseMode;
+  readonly mapResult?: AfRouteEntry["mapResult"];
   readonly buildCall: (input: z.infer<TSchema>, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
 }): AfRouteEntry {
   return Object.freeze({
     schema: entry.schema,
     cwdScope: entry.cwdScope,
     responseMode: entry.responseMode,
+    mapResult: entry.mapResult,
     buildCall: entry.buildCall as (input: unknown, ctx: AfBuildContext) => AfCall | Promise<AfCall>,
   });
 }
@@ -257,19 +286,18 @@ const ROUTE_DEFINITIONS = {
     cwdScope: "project",
     responseMode: "on_requested_line",
     buildCall: async (input, ctx) => {
-      const requestId = ctx.resolveRequestId(input.request_id);
+      const { requestId, origin } = ctx.resolveStartTarget(input.request_id, input.card);
       const hostId = await ctx.getHostId();
       if (!hostId || hostId.startsWith("-") || /[\s\0\p{Cc}]/u.test(hostId)) {
         throw new ServiceError(500, "missing_host_id", "Host ID is unavailable");
       }
-      const card = input.card ?? ctx.newCardId();
       return {
         argv: [
           "start",
           "--request-id",
           requestId,
           "--origin",
-          `card:${card}`,
+          origin,
           "--host",
           hostId,
           "--title",
@@ -285,7 +313,20 @@ const ROUTE_DEFINITIONS = {
       };
     },
   }),
-  abort: cardScopedRoute((card) => ["abort", "--origin", `card:${card}`]),
+  abort: defineRoute({
+    schema: CardScopedSchema.or(ProjectScopedSchema.extend({ request_id: UuidSchema })),
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv:
+        "request_id" in input
+          ? ["abort", "--request", input.request_id]
+          : ["abort", "--origin", `card:${input.card}`],
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  }),
   "abort-run": runScopedRoute((run) => ["abort", "--run", run]),
   pause: runScopedRoute((run) => ["pause", "--run", run]),
   resume: runScopedRoute((run) => ["resume", "--run", run]),
@@ -293,10 +334,11 @@ const ROUTE_DEFINITIONS = {
     schema: ActSchema,
     cwdScope: "project",
     responseMode: "exit",
+    mapResult: mapActionResult,
     buildCall: async (input, ctx) => {
       const actions = await ctx.readRunActions(input.project, input.run);
       return {
-        argv: resolveActionArgv(input, actions),
+        ...resolveActionCall(input, actions),
         cwd: ctx.cwd,
         kind: "write",
         timeoutMs: AF_WRITE_TIMEOUT_MS,
@@ -323,6 +365,19 @@ const ROUTE_DEFINITIONS = {
     schema: ProjectAddSchema,
     cwdScope: "home",
     responseMode: "exit",
+    mapResult: (result) => {
+      if (result.timedOut || result.code !== 0) return result;
+      try {
+        const registration = parseProjectAddOutput(result);
+        return registration.ok ? { ...result, registration } : result;
+      } catch (error) {
+        throw new ServiceError(
+          502,
+          "invalid_project_add_output",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    },
     buildCall: (input, ctx) => ({
       argv: ["project", "add", input.path],
       cwd: ctx.cwd,

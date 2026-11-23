@@ -1,4 +1,5 @@
-import type { ChildProcess } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -215,6 +216,49 @@ describe("Claude worker under af scope exec", () => {
     expect(onWorkerStarted).not.toHaveBeenCalled();
   });
 
+  it("refuses queued turns after the admitted worker exits while the AF wrapper lives", async () => {
+    const sdk = stubSdk();
+    const { session } = open(sdk, scoped("/opt/af/bin/af"));
+    const spawnWrapper = sdk.launches[0]?.spawnClaudeCodeProcess;
+    if (!spawnWrapper) throw new Error("spawner missing");
+    const wrapper = spawnWrapper({
+      command: process.execPath,
+      args: ["-e", "process.stdin.resume()"],
+      cwd: dir,
+      env: {},
+      signal: new AbortController().signal,
+    }) as unknown as ChildProcess;
+    const worker = spawn(process.execPath, ["-e", "process.stdin.resume()"], { cwd: dir });
+    const wrapperExit = once(wrapper, "exit");
+    const workerExit = once(worker, "exit");
+    const input = { text: "queued work", attachments: [] };
+    try {
+      await Promise.all([once(wrapper, "spawn"), once(worker, "spawn")]);
+      expect(worker.pid).not.toBe(wrapper.pid);
+      writeFileSync(statusFile, JSON.stringify({ scope: "admitted", pid: worker.pid }));
+      expect(session.hasLiveWorker()).toBe(true);
+      worker.stdin.end();
+      expect(await workerExit).toEqual([0, null]);
+
+      expect(wrapper.exitCode).toBeNull();
+      expect(session.hasLiveWorker()).toBe(false);
+      await expect(session.send(input, { requireLiveWorker: true })).rejects.toMatchObject({
+        code: "af_no_live_worker",
+      });
+    } finally {
+      worker.stdin.end();
+      wrapper.stdin?.end();
+      await Promise.all([workerExit, wrapperExit]);
+    }
+
+    sdk.exit();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(session.send(input, { requireLiveWorker: true })).rejects.toMatchObject({
+      code: "af_no_live_worker",
+    });
+    expect(sdk.launches).toHaveLength(1);
+  });
+
   it("confirms a silent worker exit before the scoped SDK stream closes", async () => {
     const fakeAf = join(import.meta.dirname, "fixtures", "fake-af", "af");
     const provider = join(dir, "claude");
@@ -299,7 +343,6 @@ describe("Claude worker under af scope exec", () => {
       else expect(session.processExit?.error.detail).toContain("MODULE_NOT_FOUND");
     },
   );
-
   it("opens a regular session with the SDK's own spawn and no wrapper", () => {
     const sdk = stubSdk();
     process.env.AFDESK_TEST = "";

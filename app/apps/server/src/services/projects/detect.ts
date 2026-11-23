@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { PackageManager, ProjectDetection } from "@codeden/contracts";
+import type { GitHubRepo, PackageManager, ProjectDetection } from "@codeden/contracts";
 import { badRequest } from "../errors";
 import type { Exec } from "../exec";
 
@@ -102,9 +102,57 @@ export function sameRealPath(a: string, b: string): boolean {
   return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
 }
 
-async function git(exec: Exec, cwd: string, args: string[]): Promise<string | null> {
+async function git(
+  exec: Exec,
+  cwd: string,
+  args: string[],
+  absentCode?: number,
+): Promise<string | null | undefined> {
   const result = await exec("git", ["-C", cwd, ...args], { timeoutMs: 10_000 });
-  return result.code === 0 ? result.stdout.trim() || null : null;
+  if (result.timedOut || result.notFound) return undefined;
+  if (result.code === 0) return result.stdout.trim() || null;
+  return result.code === absentCode ? null : undefined;
+}
+
+function githubCloneCoordinates(url: string): string | null {
+  if (/[\r\n]/.test(url)) return null;
+  const repo = parseGitHubRemote(url);
+  if (!repo) return null;
+  const coordinates = `${repo.owner}/${repo.repo}`;
+  if (!/^[\w.-]+\/[\w.-]+$/.test(coordinates) || /(^|\/)\.{1,2}(\/|$)/.test(coordinates)) {
+    return null;
+  }
+  if (!/^git@github\.com:/i.test(url)) {
+    const remote = URL.parse(url);
+    if (remote?.hostname.toLowerCase() !== "github.com") return null;
+    if (remote.pathname.replace(/\/$/, "").replace(/\.git$/i, "") !== `/${coordinates}`) {
+      return null;
+    }
+  }
+  return coordinates.toLowerCase();
+}
+
+export async function matchesExistingGitHubClone(
+  exec: Exec,
+  folder: string,
+  url: string,
+): Promise<boolean> {
+  const requested = githubCloneCoordinates(url);
+  if (!requested || !lstatSync(join(folder, ".git"), { throwIfNoEntry: false })?.isDirectory()) {
+    return false;
+  }
+  const [root, rawOrigin] = await Promise.all([
+    git(exec, folder, ["rev-parse", "--show-toplevel"]),
+    git(exec, folder, ["config", "--local", "--null", "--get-all", "remote.origin.url"]),
+  ]);
+  const originValues = rawOrigin?.split("\0");
+  const originUrl = originValues?.length === 2 && originValues[1] === "" ? originValues[0] : null;
+  return Boolean(
+    root &&
+      sameRealPath(root, folder) &&
+      originUrl &&
+      githubCloneCoordinates(originUrl) === requested,
+  );
 }
 
 /** A folder's git root (null: none) and package manager, before any remote or branch is read. */
@@ -137,26 +185,51 @@ export function detectPlainFolder(dir: string): ProjectDetection | null {
   }
 }
 
-/** Inspect a folder: git checkout, remote, GitHub coordinates, branches, package manager. */
-export async function detectProject(exec: Exec, dir: string): Promise<ProjectDetection> {
+export interface RegisteredProjectGit {
+  github?: GitHubRepo | null;
+  defaultBranch?: string | null;
+  retry: boolean;
+}
+
+async function inspectProject(
+  exec: Exec,
+  dir: string,
+): Promise<{ detected: ProjectDetection; registeredGit?: RegisteredProjectGit }> {
   const root = await git(exec, dir, ["rev-parse", "--show-toplevel"]);
-  const base = baseDetection(dir, root);
-  if (!root) return base;
+  const base = baseDetection(dir, root ?? null);
+  if (!root) return { detected: base };
 
   const [rawRemote, originHead, current] = await Promise.all([
-    git(exec, dir, ["remote", "get-url", "origin"]),
-    git(exec, dir, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]),
-    git(exec, dir, ["symbolic-ref", "--short", "HEAD"]),
+    git(exec, dir, ["remote", "get-url", "origin"], 2),
+    git(exec, dir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], 1),
+    git(exec, dir, ["symbolic-ref", "--quiet", "--short", "HEAD"], 1),
   ]);
-  // A token embedded in the remote URL must never reach the event log or the UI.
   const remoteUrl = rawRemote ? redactUrls(rawRemote) : null;
-  const defaultBranch = originHead?.replace(/^origin\//, "") ?? current;
+  const defaultBranch = originHead?.replace(/^origin\//, "") ?? current ?? null;
   const gh = remoteUrl ? parseGitHubRemote(remoteUrl) : null;
+  const github =
+    gh && remoteUrl ? { ...gh, remoteUrl, defaultBranch: defaultBranch ?? "main" } : null;
+  const registeredBranch =
+    originHead === undefined || (originHead === null && current === undefined)
+      ? undefined
+      : defaultBranch;
   return {
-    ...base,
-    remoteUrl,
-    currentBranch: current,
-    defaultBranch,
-    github: gh && remoteUrl ? { ...gh, remoteUrl, defaultBranch: defaultBranch ?? "main" } : null,
+    detected: { ...base, remoteUrl, currentBranch: current ?? null, defaultBranch, github },
+    registeredGit: {
+      github:
+        rawRemote === undefined || (github && registeredBranch === undefined) ? undefined : github,
+      defaultBranch: registeredBranch,
+      retry: !github || originHead === null,
+    },
   };
+}
+
+/** Inspect a folder: git checkout, remote, GitHub coordinates, branches, package manager. */
+export async function detectProject(exec: Exec, dir: string): Promise<ProjectDetection> {
+  return (await inspectProject(exec, dir)).detected;
+}
+
+export async function detectRegisteredProjectGit(exec: Exec, path: string) {
+  const { detected, registeredGit } = await inspectProject(exec, path);
+  return detected.gitRoot && sameRealPath(detected.gitRoot, path) ? registeredGit : undefined;
 }

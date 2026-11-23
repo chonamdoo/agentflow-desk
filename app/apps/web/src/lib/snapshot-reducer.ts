@@ -24,13 +24,13 @@ function upsertProject(list: Project[], project: Project): Project[] {
 /** Move a project's archived agent session count by `delta`; projects at zero are left out. */
 function shiftArchivedCount(
   counts: Record<string, number>,
-  session: Session,
+  projectId: string | null,
   delta: number,
 ): Record<string, number> {
-  if (delta === 0 || session.role !== "agent" || !session.projectId) return counts;
-  const { [session.projectId]: current = 0, ...rest } = counts;
+  if (delta === 0 || !projectId) return counts;
+  const { [projectId]: current = 0, ...rest } = counts;
   const next = Math.max(0, current + delta);
-  return next > 0 ? { ...rest, [session.projectId]: next } : rest;
+  return next > 0 ? { ...rest, [projectId]: next } : rest;
 }
 
 /**
@@ -42,6 +42,7 @@ function applySession(
   snap: Snapshot,
   session: Session,
   created: boolean,
+  originalProjectId?: string,
 ): Pick<Snapshot, "sessions" | "archivedSessionCounts"> {
   const prev = snap.sessions.find((s) => s.id === session.id);
   if (!prev && !created && session.archivedAt) {
@@ -49,9 +50,22 @@ function applySession(
   }
   const wasArchived = prev ? Boolean(prev.archivedAt) : !created;
   const delta = Number(Boolean(session.archivedAt)) - Number(wasArchived);
+  const counts = snap.archivedSessionCounts;
+  const archivedProjectId =
+    prev?.projectId ??
+    (originalProjectId && Object.hasOwn(counts, originalProjectId)
+      ? originalProjectId
+      : session.projectId);
+  const nextSession =
+    originalProjectId && prev?.archivedAt && session.archivedAt
+      ? { ...session, projectId: prev.projectId }
+      : session;
   return {
-    sessions: upsert(snap.sessions, session),
-    archivedSessionCounts: shiftArchivedCount(snap.archivedSessionCounts, session, delta),
+    sessions: upsert(snap.sessions, nextSession),
+    archivedSessionCounts:
+      session.role === "agent"
+        ? shiftArchivedCount(counts, delta < 0 ? archivedProjectId : session.projectId, delta)
+        : counts,
   };
 }
 
@@ -60,7 +74,7 @@ function applySession(
  * copy is the server's latest). The event still applies when it arrives: the seq is unchanged.
  */
 export function withCreatedProject(snap: Snapshot, project: Project): Snapshot {
-  if (snap.projects.some((p) => p.id === project.id)) return snap;
+  if (snap.af || snap.projects.some((p) => p.id === project.id)) return snap;
   return { ...snap, projects: upsertProject(snap.projects, project) };
 }
 
@@ -73,18 +87,92 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
   const next: Snapshot = { ...snap, seq: env.seq };
   switch (env.type) {
     case "project.created":
-    case "project.updated":
-      next.projects = upsertProject(snap.projects, env.payload.project);
+    case "project.updated": {
+      const isAfMode = snap.af !== undefined;
+      if (isAfMode) {
+        const matchingAf = snap.af?.projects?.find((p) => p.id === env.payload.project.id);
+        if (matchingAf) {
+          const idx = snap.projects.findIndex((p) => p.id === matchingAf.id);
+          if (idx !== -1) {
+            const copy = [...snap.projects];
+            copy[idx] = {
+              ...env.payload.project,
+              id: matchingAf.id,
+              path: matchingAf.path,
+            };
+            next.projects = copy;
+          }
+        }
+      } else {
+        next.projects = upsertProject(snap.projects, env.payload.project);
+      }
       break;
+    }
+    case "project.rekeyed": {
+      const { fromId, toId, path } = env.payload;
+      if (snap.af !== undefined) {
+        const matchingAf = snap.af.projects?.find((p) => p.id === toId);
+        const alreadyHasTarget = snap.projects.some((p) => p.id === toId);
+        if (matchingAf && !alreadyHasTarget) {
+          next.projects = snap.projects.map((p) =>
+            p.id === fromId ? { ...p, id: matchingAf.id, path: matchingAf.path } : p,
+          );
+        } else {
+          next.projects = snap.projects.filter((p) => p.id !== fromId);
+        }
+      } else {
+        const alreadyHasTarget = snap.projects.some((p) => p.id === toId);
+        if (alreadyHasTarget) {
+          next.projects = sortProjects(
+            snap.projects
+              .filter((p) => p.id !== fromId)
+              .map((p) => (p.id === toId && path ? { ...p, path } : p)),
+          );
+        } else {
+          next.projects = sortProjects(
+            snap.projects.map((p) =>
+              p.id === fromId ? { ...p, id: toId, ...(path ? { path } : {}) } : p,
+            ),
+          );
+        }
+      }
+      next.sessions = snap.sessions.map((s) =>
+        s.projectId === fromId || s.scope?.projectId === fromId
+          ? {
+              ...s,
+              projectId: s.projectId === fromId ? toId : s.projectId,
+              scope: s.scope?.projectId === fromId ? { ...s.scope, projectId: toId } : s.scope,
+            }
+          : s,
+      );
+      if (fromId in snap.archivedSessionCounts) {
+        const { [fromId]: moved = 0, ...rest } = snap.archivedSessionCounts;
+        const combined = (rest[toId] ?? 0) + moved;
+        next.archivedSessionCounts = combined > 0 ? { ...rest, [toId]: combined } : rest;
+      }
+      next.inbox = snap.inbox.map((item) =>
+        item.projectId === fromId ? { ...item, projectId: toId } : item,
+      );
+      break;
+    }
     case "project.archived":
-      next.projects = snap.projects.filter((p) => p.id !== env.payload.projectId);
+      if (!snap.af) next.projects = snap.projects.filter((p) => p.id !== env.payload.projectId);
       break;
-    case "projects.reordered":
-      next.projects = withOrder(snap.projects, env.payload.projectIds);
+    case "projects.reordered": {
+      const isAfMode = snap.af !== undefined;
+      if (!isAfMode) {
+        next.projects = withOrder(snap.projects, env.payload.projectIds);
+      }
       break;
+    }
     case "session.created":
     case "session.updated": {
-      const applied = applySession(snap, env.payload.session, env.type === "session.created");
+      const applied = applySession(
+        snap,
+        env.payload.session,
+        env.type === "session.created",
+        env.type === "session.updated" ? env.payload.originalProjectId : undefined,
+      );
       next.sessions = applied.sessions;
       next.archivedSessionCounts = applied.archivedSessionCounts;
       break;

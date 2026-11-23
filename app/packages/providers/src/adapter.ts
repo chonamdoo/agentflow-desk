@@ -104,7 +104,8 @@ export interface ProviderSession {
   readonly events: AsyncIterable<AgentEvent>;
   readonly processExit?: { exitCode: number | null; error: ErrorInfo };
   /** Start a turn. Rejects if a turn is already running. */
-  send(input: UserInput): Promise<void>;
+  send(input: UserInput, options?: { requireLiveWorker: boolean }): Promise<void>;
+  hasLiveWorker?(): boolean;
   /** Inject input into the running turn. Present only when `capabilities().steer`. */
   steer?(input: UserInput): Promise<void>;
   /** Stop the running turn; emits `turn.interrupted`. No-op when idle. */

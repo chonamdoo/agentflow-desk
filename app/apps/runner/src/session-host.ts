@@ -4,6 +4,7 @@ import type {
   RunnerCommandOf,
   RunnerEvent,
   RunnerSessionInfo,
+  SessionOptions,
 } from "@codeden/contracts";
 import {
   type ProviderRegistry,
@@ -26,7 +27,7 @@ interface Hosted {
   rootThreadId: string | undefined;
   cwd: string;
   checkpoints: boolean;
-  afScope?: boolean;
+  afScope?: SessionOptions["afScope"];
   worker: { execution?: WorkerExecution };
   /** Serializes checkpoint writes for this session. */
   checkpointChain: Promise<void>;
@@ -82,6 +83,7 @@ export class SessionHost {
       providerId: h.providerId,
       state: h.state,
       resumeToken: h.session.resumeToken() ?? null,
+      ...(h.afScope ? { liveWorker: this.hasLiveWorker(h) } : {}),
     }));
   }
 
@@ -216,7 +218,7 @@ export class SessionHost {
         rootThreadId: undefined,
         cwd: cmd.options.cwd,
         checkpoints,
-        afScope: Boolean(cmd.options.afScope),
+        afScope: cmd.options.afScope,
         worker,
         checkpointChain: Promise.resolve(),
         drainInterrupted: false,
@@ -249,25 +251,37 @@ export class SessionHost {
   }
 
   async send(cmd: RunnerCommandOf<"session.send">): Promise<void> {
-    const hosted = this.get(cmd.sessionId);
+    const hosted = this.get(cmd.sessionId, cmd.requireLiveWorker);
     await hosted.checkpointChain;
+    if (cmd.requireLiveWorker) this.assertLiveWorker(hosted);
     // A message's turn is work, never a compaction.
     const compactPending = hosted.compactPending;
     hosted.compactPending = false;
     try {
-      await hosted.session.send(cmd.input);
+      if (cmd.requireLiveWorker) {
+        await hosted.session.send(cmd.input, { requireLiveWorker: true });
+      } else {
+        await hosted.session.send(cmd.input);
+      }
     } catch (error) {
       // The server queues the message behind the running turn instead of failing the session.
       if (error instanceof ProviderSessionError && error.code === "turn_running") {
         hosted.compactPending = compactPending;
         throw new CommandError("turn_running", error.message);
       }
+      if (
+        cmd.requireLiveWorker &&
+        error instanceof ProviderSessionError &&
+        error.code === "af_no_live_worker"
+      ) {
+        throw new CommandError(error.code, error.message);
+      }
       throw error;
     }
   }
 
   async steer(cmd: RunnerCommandOf<"session.steer">): Promise<void> {
-    const hosted = this.get(cmd.sessionId);
+    const hosted = this.get(cmd.sessionId, cmd.requireLiveWorker);
     const { session } = hosted;
     if (!session.steer) throw new CommandError("unsupported", "This provider cannot steer turns");
     // A compaction has no conversation turn to fold a message into (Codex refuses outright).
@@ -393,10 +407,29 @@ export class SessionHost {
     }
   }
 
-  private get(sessionId: string): Hosted {
+  private get(sessionId: string, requireLiveWorker?: boolean): Hosted {
     const hosted = this.sessions.get(sessionId);
+    if (requireLiveWorker) this.assertLiveWorker(hosted);
     if (!hosted) throw new CommandError("unknown_session", `Session ${sessionId} is not running`);
     return hosted;
+  }
+
+  private hasLiveWorker(hosted: Hosted): boolean {
+    return (
+      hosted.state !== "closing" &&
+      hosted.afScope !== undefined &&
+      (hosted.afScope.role ?? "worker") === "worker" &&
+      hosted.session.hasLiveWorker?.() === true
+    );
+  }
+
+  private assertLiveWorker(hosted: Hosted | undefined): void {
+    if (!hosted || !this.hasLiveWorker(hosted)) {
+      throw new CommandError(
+        "af_no_live_worker",
+        "Cannot send queued message: af session has no live worker",
+      );
+    }
   }
 
   /**

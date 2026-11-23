@@ -1,6 +1,8 @@
 import { closeSync, existsSync, mkdirSync, openSync, readSync, rmSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { GitHubRepo } from "@codeden/contracts";
+import { z } from "zod";
 
 export interface AfBoardSelf {
   exe: string;
@@ -9,10 +11,10 @@ export interface AfBoardSelf {
 }
 
 export interface AfBoardKit {
-  version: string;
-  digest: string;
+  version: string | null;
+  digest: string | null;
   capabilities: string[];
-  differs_from_machine: boolean;
+  differs_from_machine: boolean | null;
 }
 
 export interface AfBoardLeaf {
@@ -49,6 +51,7 @@ export type AfBoardAction =
       decision: string;
       question: string;
       choices: AfBoardActionChoice[];
+      input?: "text";
       argv?: string[];
     }
   | {
@@ -131,7 +134,7 @@ export interface AfBoardProjectBoard {
   runs: AfBoardRunRow[];
   requests?: AfBoardRequestRow[];
   prs?: AfBoardPrRow[];
-  scope?: { grade: string; root: string | null; [key: string]: unknown };
+  scope?: { grade: string; root: string | null; [key: string]: unknown } | null;
   self?: AfBoardSelf;
   control?: { hold: AfHoldState | null };
   project?: { id: string; path: string; registered: boolean; state_root: string };
@@ -274,6 +277,34 @@ function isNullableString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
 }
 
+export function isValidWorktreePath(value: unknown): value is string {
+  return (
+    typeof value === "string" && value.length > 0 && isAbsolute(value) && !value.includes("\0")
+  );
+}
+
+export function runRequiresWorktree(run: { readonly card_state: string }): boolean {
+  return run.card_state === "WORKING";
+}
+
+export function hasCompleteWorktreeProjection(snapshot: AfBoardAllSnapshot): boolean {
+  if (!Array.isArray(snapshot.projects)) return false;
+  for (const entry of snapshot.projects) {
+    if (!isRecord(entry) || !isRecord(entry.board) || !Array.isArray(entry.board.runs)) {
+      return false;
+    }
+    for (const run of entry.board.runs) {
+      if (!isRecord(run) || typeof run.card_state !== "string") return false;
+      if (run.worktree != null) {
+        if (!isValidWorktreePath(run.worktree)) return false;
+      } else if (runRequiresWorktree(run as { card_state: string })) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function validateRunActions(actions: unknown, projectId: string, runIndex: number): void {
   if (actions === undefined || actions === null) return;
   if (!Array.isArray(actions)) {
@@ -338,6 +369,13 @@ function validateProjectEntry(entry: unknown, index: number): AfBoardProjectEntr
     }
     if (seenRunIds.has(runItem.run)) {
       throw new Error(`Duplicate run id ${runItem.run} at index ${j} for ${entry.id}`);
+    }
+    if (runItem.worktree != null) {
+      if (!isValidWorktreePath(runItem.worktree)) {
+        throw new Error(`Invalid worktree for run ${runItem.run} in ${entry.id}`);
+      }
+    } else if (runRequiresWorktree(runItem as { card_state: string })) {
+      throw new Error(`Missing worktree for WORKING run ${runItem.run} in ${entry.id}`);
     }
     seenRunIds.add(runItem.run);
     validateRunActions(runItem.actions, entry.id, j);
@@ -498,12 +536,32 @@ function runInTransaction(client: DatabaseSync, fn: () => void): void {
   }
 }
 
+const DISPLAY_PROJECT_LINK_PREFIX = "display_project_link:";
+const PROJECT_GIT_RETRY_MS = 60_000;
+const ProjectGitCache = z.object({
+  path: z.string(),
+  github: GitHubRepo.nullable(),
+  defaultBranch: z.string().nullable().optional(),
+  retryAfter: z.number().nullable(),
+});
+
+function isProjectGitFresh(cache: z.infer<typeof ProjectGitCache> | undefined): boolean {
+  return (
+    cache?.defaultBranch !== undefined &&
+    (cache.retryAfter === null || Date.now() < cache.retryAfter)
+  );
+}
+
 export class ProjectionDb {
   readonly dbPath: string;
   private client!: DatabaseSync;
   private openedIno: number | null = null;
   private rebuildCount = 0;
   private rebuiltOnOpen = false;
+  private readonly pendingProjectGit = new Map<
+    string,
+    { path: string; github?: GitHubRepo | null; defaultBranch?: string | null; retryAfter: number }
+  >();
   private closed = false;
 
   constructor(dbPath: string) {
@@ -527,6 +585,9 @@ export class ProjectionDb {
     this.withRecovery(() => {
       runInTransaction(this.client, () => {
         this.writeProjectInActiveTxn(entry);
+        this.client
+          .prepare("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)")
+          .run("board_schema", "af-board/1");
       });
     });
   }
@@ -565,6 +626,9 @@ export class ProjectionDb {
       }
     }
 
+    const wasInitialized = this.isInitialized();
+    const completeWorktrees = hasCompleteWorktreeProjection(snapshot);
+
     const { committedEntries, writeErrors } = this.withRecovery(() => {
       const attemptCommitted: AfBoardProjectEntry[] = [];
       const attemptErrors: string[] = [];
@@ -593,14 +657,25 @@ export class ProjectionDb {
             this.client.prepare("DELETE FROM cards WHERE project = ?").run(row.id);
             this.client.prepare("DELETE FROM projects WHERE id = ?").run(row.id);
             this.client.prepare("DELETE FROM meta WHERE k = ?").run(`project_board:${row.id}`);
+            this.client.prepare("DELETE FROM meta WHERE k = ?").run(`github_display:${row.id}`);
+            this.pendingProjectGit.delete(row.id);
           }
         }
 
         const upsertMeta = this.client.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)");
-        upsertMeta.run("board_schema", snapshot.schema);
+        if (
+          wasInitialized ||
+          (completeWorktrees && validationErrors.length === 0 && attemptErrors.length === 0)
+        ) {
+          upsertMeta.run("board_schema", snapshot.schema);
+        }
         upsertMeta.run("state_root", snapshot.state_root ?? "");
         upsertMeta.run("global_json", JSON.stringify(snapshot.global ?? null));
         upsertMeta.run("self_json", JSON.stringify(snapshot.self ?? null));
+        const snapshotOrder = snapshot.projects
+          .map((p) => (isRecord(p) && typeof p.id === "string" ? p.id : null))
+          .filter((id): id is string => Boolean(id));
+        upsertMeta.run("project_order_json", JSON.stringify(snapshotOrder));
       });
       return { committedEntries: attemptCommitted, writeErrors: attemptErrors };
     });
@@ -613,6 +688,19 @@ export class ProjectionDb {
       };
       throw new SnapshotValidationError(allErrors, committedSnapshot);
     }
+  }
+
+  isInitialized(): boolean {
+    return this.getMeta("board_schema") !== null;
+  }
+
+  getLegacyProjectDisplayLinks(): ReadonlyMap<string, string> {
+    return this.withRecovery(() => {
+      const rows = this.client
+        .prepare("SELECT k, v FROM meta WHERE k GLOB ?")
+        .all(`${DISPLAY_PROJECT_LINK_PREFIX}*`) as Array<{ k: string; v: string }>;
+      return new Map(rows.map(({ k, v }) => [k.slice(DISPLAY_PROJECT_LINK_PREFIX.length), v]));
+    });
   }
 
   getProjects(): ProjectionProjectRecord[] {
@@ -675,6 +763,82 @@ export class ProjectionDb {
     });
   }
 
+  rememberProjectGit(
+    project: ProjectionProjectRecord,
+    canonical: string,
+    display:
+      | { github?: GitHubRepo | null; defaultBranch?: string | null; retry: boolean }
+      | undefined,
+  ): void {
+    const retryAfter = Date.now() + PROJECT_GIT_RETRY_MS;
+    this.withRecovery(() => {
+      if (display?.github === undefined || display.defaultBranch === undefined) {
+        const current = this.client
+          .prepare("SELECT path FROM projects WHERE id = ? AND path = ?")
+          .get(project.id, project.path);
+        if (current) {
+          const previous = this.pendingProjectGit.get(project.id);
+          const pending = previous?.path === canonical ? previous : undefined;
+          this.pendingProjectGit.set(project.id, {
+            path: canonical,
+            github: display?.github === undefined ? pending?.github : display.github,
+            defaultBranch:
+              display?.defaultBranch === undefined ? pending?.defaultBranch : display.defaultBranch,
+            retryAfter,
+          });
+        }
+        return;
+      }
+      const saved = this.client
+        .prepare(
+          `INSERT INTO meta (k, v) SELECT ?, ? FROM projects WHERE id = ? AND path = ?
+           ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+        )
+        .run(
+          `github_display:${project.id}`,
+          JSON.stringify({
+            path: canonical,
+            github: display.github,
+            defaultBranch: display.defaultBranch,
+            retryAfter: display.retry ? retryAfter : null,
+          }),
+          project.id,
+          project.path,
+        );
+      if (saved.changes) this.pendingProjectGit.delete(project.id);
+    });
+  }
+
+  private readProjectGit(id: string, path: string) {
+    const raw = this.getMeta(`github_display:${id}`);
+    if (!raw) return undefined;
+    try {
+      const saved = ProjectGitCache.safeParse(JSON.parse(raw));
+      return saved.success && saved.data.path === path ? saved.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  getProjectGit(id: string, path: string) {
+    const cached = this.readProjectGit(id, path);
+    const defaultBranch =
+      cached?.defaultBranch === undefined ? cached?.github?.defaultBranch : cached.defaultBranch;
+    if (defaultBranch !== undefined) {
+      return { github: cached?.github, defaultBranch, ready: isProjectGitFresh(cached) };
+    }
+    const pending = this.pendingProjectGit.get(id);
+    return pending?.path === path
+      ? { github: pending.github, defaultBranch: pending.defaultBranch, ready: false }
+      : undefined;
+  }
+
+  needsProjectGitRefresh(id: string, path: string): boolean {
+    const pending = this.pendingProjectGit.get(id);
+    if (pending?.path === path) return Date.now() >= pending.retryAfter;
+    return !isProjectGitFresh(this.readProjectGit(id, path));
+  }
+
   getBoardMeta(projectId: string): ProjectionProjectBoardMeta | null {
     return this.withRecovery(() => {
       const row = this.client
@@ -693,8 +857,8 @@ export class ProjectionDb {
         const runs = this.readRuns(this.client);
         const cards = this.readCards(this.client);
         const metaRows = this.client
-          .prepare("SELECT k, v FROM meta ORDER BY k ASC")
-          .all() as Array<{
+          .prepare("SELECT k, v FROM meta WHERE k NOT GLOB ? ORDER BY k ASC")
+          .all(`${DISPLAY_PROJECT_LINK_PREFIX}*`) as Array<{
           k: string;
           v: string;
         }>;
@@ -725,9 +889,21 @@ export class ProjectionDb {
   }
 
   private readProjects(client: DatabaseSync): ProjectionProjectRecord[] {
+    const orderRaw = client.prepare("SELECT v FROM meta WHERE k = 'project_order_json'").get() as
+      | { v: string }
+      | undefined;
+    const order = orderRaw?.v ? (JSON.parse(orderRaw.v) as string[]) : null;
     const rows = client
-      .prepare("SELECT id, path, kit_json FROM projects ORDER BY id ASC")
+      .prepare("SELECT id, path, kit_json FROM projects ORDER BY rowid ASC")
       .all() as Array<{ id: string; path: string; kit_json: string | null }>;
+    if (order && order.length > 0) {
+      const orderMap = new Map(order.map((id, index) => [id, index]));
+      rows.sort((a, b) => {
+        const ai = orderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+        const bi = orderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+        return ai - bi;
+      });
+    }
     return rows.map((row) => ({
       id: row.id,
       path: row.path,

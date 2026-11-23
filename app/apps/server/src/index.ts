@@ -14,6 +14,12 @@ export {
   setDefaultAfHome,
 } from "./af/invoke";
 export {
+  type AfBoardAllSnapshot,
+  type AfBoardProjectEntry,
+  ProjectionDb,
+  projectionDbPath,
+} from "./af/projection-db";
+export {
   type AfToolDiagnostic,
   AfToolsError,
   type AfToolsErrorCode,
@@ -58,7 +64,13 @@ export {
   openExecTransport,
   spawnLinkProcess,
 } from "./runner/transport-exec";
-export { type AppType, type RunningServer, type StartServerOptions, startServer } from "./server";
+export {
+  type AppType,
+  createLiveAfLegacyGuard,
+  type RunningServer,
+  type StartServerOptions,
+  startServer,
+} from "./server";
 export { FILE_RESET_NOTICES, fileResetMessage } from "./services/file-reset-notice";
 export { checkSetup } from "./services/setup/check-setup";
 export {

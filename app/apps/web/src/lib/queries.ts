@@ -12,22 +12,18 @@ import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient } from "./api";
 import { sessionLoader } from "./session-batch";
+import { snapshotQuery } from "./snapshot-query";
 import {
   hasEarlierTurns,
   type TranscriptState,
   transcriptFromSnapshot,
 } from "./transcript/reducer";
 
-export const snapshotKey = ["snapshot"] as const;
+export { snapshotKey } from "./snapshot-query";
 
 /** The app snapshot (projects, sessions, inbox, automations, settings), kept live by realtime. */
 export function useSnapshot() {
-  const client = useClient();
-  return useQuery({
-    queryKey: snapshotKey,
-    queryFn: () => client.getSnapshot(),
-    staleTime: Infinity,
-  });
+  return useQuery(snapshotQuery(useClient()));
 }
 
 /**
@@ -145,7 +141,15 @@ export function useSession(sessionId: string | undefined): Session | undefined {
 }
 
 export function useProject(projectId: string | null | undefined): Project | undefined {
-  return useSnapshotData((s) => s.projects.find((x) => x.id === projectId), undefined);
+  return useSnapshotData(
+    (s) =>
+      s.projects.find((x) => x.id === projectId) ??
+      s.projects.find((x) => {
+        const afProj = s.af?.projects?.find((af) => af.id === projectId);
+        return Boolean(afProj && x.path === afProj.path);
+      }),
+    undefined,
+  );
 }
 
 const NO_CHECKS: ProjectCheck[] = [];

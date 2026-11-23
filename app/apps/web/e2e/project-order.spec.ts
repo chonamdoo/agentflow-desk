@@ -1,18 +1,23 @@
-import { mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 
-const env = (name: string) => {
-  const value = process.env[name];
-  if (!value) throw new Error(`global setup did not set ${name}`);
-  return value;
-};
+import { type E2eServer, startE2eServer } from "./support/server";
+
+let server: E2eServer;
+
+test.beforeAll(async () => {
+  server = await startE2eServer({ useAfStub: true });
+});
+test.afterAll(async () => {
+  await server?.stop();
+});
 
 /** JSON call to the server under test with the install token. */
 async function api<T>(page: Page, method: string, path: string, body?: unknown): Promise<T> {
-  const res = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api${path}`, {
+  const res = await page.request.fetch(`${server.url}/api${path}`, {
     method,
-    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+    headers: { authorization: `Bearer ${server.token}` },
     data: body,
   });
   expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
@@ -20,13 +25,13 @@ async function api<T>(page: Page, method: string, path: string, body?: unknown):
 }
 
 /** Add a plain folder as a project; new projects go to the end of the unpinned group. */
-async function addProject(page: Page, name: string): Promise<string> {
-  const folder = join(env("CODEDEN_E2E_USER_HOME"), "order-projects", name);
+async function addProject(page: Page, name: string): Promise<{ id: string; path: string }> {
+  const folder = join(server.userHome, "order-projects", name);
   mkdirSync(folder, { recursive: true });
-  const created = await api<{ project: { id: string } }>(page, "POST", "/projects", {
+  const created = await api<{ project: { id: string; path: string } }>(page, "POST", "/projects", {
     source: { type: "local", path: folder },
   });
-  return created.project.id;
+  return created.project;
 }
 
 /** Ids of the project rows inside a sidebar group, top to bottom. */
@@ -48,12 +53,12 @@ async function dragRow(page: Page, from: Locator, to: Locator) {
 }
 
 test("pin a project, reorder by drag, and keep the order after a reload", async ({ page }) => {
-  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+  await page.goto(server.launchUrl);
   await api(page, "POST", "/setup/complete");
-  const alpha = await addProject(page, "order-alpha");
-  const beta = await addProject(page, "order-beta");
-  const gamma = await addProject(page, "order-gamma");
-  await page.goto(new URL("/", env("CODEDEN_E2E_URL")).href);
+  const { id: alpha } = await addProject(page, "order-alpha");
+  const { id: beta } = await addProject(page, "order-beta");
+  const { id: gamma } = await addProject(page, "order-gamma");
+  await page.goto(new URL("/", server.url).href);
 
   const sidebar = page.locator("aside").first();
   const projects = sidebar.getByRole("region", { name: "Projects", exact: true });
@@ -102,4 +107,52 @@ test("pin a project, reorder by drag, and keep the order after a reload", async 
   await test.step("tidy up: unpin so later specs see a plain list", async () => {
     await api(page, "PATCH", `/projects/${gamma}`, { pinned: false });
   });
+});
+
+test("AF registration defines the project order and an empty registry hides SQLite rows", async ({
+  page,
+}) => {
+  await page.goto(server.launchUrl);
+  await api(page, "POST", "/setup/complete");
+  const first = await addProject(page, "af-alpha");
+  const second = await addProject(page, "af-zeta");
+  const legacy = await addProject(page, "sqlite-only");
+  await api(page, "PATCH", `/projects/${first.id}`, { pinned: true });
+  const registered: string[] = [];
+  for (const project of [second, first]) {
+    const result = await api<{ registration: { project: { id: string } } }>(
+      page,
+      "POST",
+      "/af/project-add",
+      { path: project.path },
+    );
+    registered.push(result.registration.project.id);
+  }
+
+  await page.goto(server.url);
+  const sidebar = page.locator("aside").first();
+  const projects = sidebar.getByRole("region", { name: "Projects", exact: true });
+  await expect.poll(() => rowIds(projects)).toEqual(registered);
+  await expect(sidebar.locator(`[data-project-id="${legacy.id}"]`)).toHaveCount(0);
+  const listIds = async () =>
+    (await api<{ id: string }[]>(page, "GET", "/projects")).map((project) => project.id);
+  const snapshotIds = async () =>
+    (await api<{ projects: { id: string }[] }>(page, "GET", "/snapshot")).projects.map(
+      (project) => project.id,
+    );
+  expect(await listIds()).toEqual(registered);
+  expect(await snapshotIds()).toEqual(registered);
+
+  writeFileSync(
+    join(server.afStateDir, "board.json"),
+    JSON.stringify({ schema: "af-board/1", projects: [] }),
+  );
+  appendFileSync(
+    join(server.afStateDir, "events.log"),
+    `${JSON.stringify({ event: "projects_removed" })}\n`,
+  );
+  await expect.poll(listIds).toEqual([]);
+  expect(await snapshotIds()).toEqual([]);
+  await expect.poll(() => rowIds(sidebar)).toEqual([]);
+  expect((await api<{ id: string }>(page, "GET", `/projects/${legacy.id}`)).id).toBe(legacy.id);
 });

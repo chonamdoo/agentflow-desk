@@ -1,8 +1,8 @@
-import type { CreateProjectRequest, Snapshot } from "@codeden/contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import type { ProjectSource } from "@codeden/contracts";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { FolderOpen, GitBranch } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,8 +16,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { platform } from "@/lib/platform";
-import { snapshotKey } from "@/lib/queries";
-import { withCreatedProject } from "@/lib/snapshot-reducer";
+import { snapshotQuery } from "@/lib/snapshot-query";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
@@ -32,31 +31,45 @@ export function ProjectSourcePicker({
   submitLabel?: string;
 }) {
   const client = useClient();
-  const queryClient = useQueryClient();
   const [source, setSource] = useState<"folder" | "clone">("folder");
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
+  const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
+  const { data: projectedProjectId } = useQuery({
+    ...snapshotQuery(client),
+    enabled: pendingProjectId !== null,
+    refetchInterval: pendingProjectId !== null ? 500 : false,
+    select: (snapshot) =>
+      pendingProjectId &&
+      snapshot.projects.some((project) => project.id === pendingProjectId) &&
+      snapshot.af?.projects.some((project) => project.id === pendingProjectId)
+        ? pendingProjectId
+        : null,
+  });
   const create = useMutation({
-    mutationFn: (input: CreateProjectRequest) => client.createProject(input),
-    onSuccess: ({ project, detected }) => {
-      // Known before its live event arrives, so the page `onCreated` opens never says "not found".
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s ? withCreatedProject(s, project) : s,
-      );
-      const facts = [
-        detected.github ? `GitHub ${detected.github.owner}/${detected.github.repo}` : null,
-        detected.packageManager ? `Detected ${detected.packageManager}` : null,
-        detected.suggestedSetupCommands.length
-          ? `suggested setup: ${detected.suggestedSetupCommands.join(" && ")}`
-          : null,
-      ].filter(Boolean);
-      toast.success(`Added ${project.name}`, {
-        description: facts.length ? facts.join(" · ") : undefined,
-      });
-      onCreated(project.id);
+    mutationFn: async (input: ProjectSource) => {
+      const path =
+        input.type === "local" ? input.path : (await client.cloneProject({ url: input.url })).path;
+      const { registration } = await client.afOp("project-add", { path });
+      if (!registration) throw new Error("AgentFlow did not return project registration");
+      if (registration.kit.action === "blocked") {
+        throw new Error("Kit upgrade is blocked: unresolved runs exist");
+      }
+      return registration;
+    },
+    onSuccess: ({ project, kit }) => {
+      const name = project.path.split(/[/\\]/).filter(Boolean).at(-1) ?? project.id;
+      toast.success(`Added ${name}`);
+      toast.info(`Kit: ${kit.action}`);
+      setPendingProjectId(project.id);
     },
     onError: (e) => toast.error("Couldn't add the project", { description: e.message }),
   });
+  useEffect(() => {
+    if (!projectedProjectId) return;
+    setPendingProjectId(null);
+    onCreated(projectedProjectId);
+  }, [projectedProjectId, onCreated]);
   const valid =
     source === "folder"
       ? Boolean(folder)
@@ -67,12 +80,7 @@ export function ProjectSourcePicker({
       <div className="grid grid-cols-2 gap-2">
         {(
           [
-            [
-              "folder",
-              FolderOpen,
-              "Local folder",
-              "Any folder; GitHub features turn on when it has a GitHub remote.",
-            ],
+            ["folder", FolderOpen, "Local folder", "Choose a repository on this machine."],
             [
               "clone",
               GitBranch,
@@ -118,14 +126,20 @@ export function ProjectSourcePicker({
           autoFocus
         />
       )}
-      <div className="flex justify-end">
+      <div className="flex items-center justify-end gap-3">
+        {pendingProjectId ? (
+          <p role="status" className="text-sm text-muted-foreground">
+            Waiting for the project list to refresh…
+          </p>
+        ) : null}
         <Button
-          disabled={!valid || create.isPending}
+          disabled={!valid || create.isPending || pendingProjectId !== null}
+          data-testid="add-project-submit"
           onClick={() =>
             create.mutate(
               source === "folder"
-                ? { source: { type: "local", path: folder ?? "" } }
-                : { source: { type: "clone", url: url.trim() } },
+                ? { type: "local", path: folder ?? "" }
+                : { type: "clone", url: url.trim() },
             )
           }
         >
@@ -149,13 +163,16 @@ export function AddProjectDialog() {
             GitHub repos get issues, PRs and evidence. Local folders work too.
           </DialogDescription>
         </DialogHeader>
-        <ProjectSourcePicker
-          onCreated={(projectId) => {
-            setOpen(false);
-            // A new project's next step is a session: open its New session view.
-            void navigate({ to: "/projects/$projectId/new", params: { projectId } });
-          }}
-        />
+        {open ? (
+          <ProjectSourcePicker
+            onCreated={(projectId) => {
+              if (!useUiStore.getState().addProjectOpen) return;
+              setOpen(false);
+              // A new project's next step is a session: open its New session view.
+              void navigate({ to: "/projects/$projectId/new", params: { projectId } });
+            }}
+          />
+        ) : null}
         <DialogFooter className="hidden" />
       </DialogContent>
     </Dialog>

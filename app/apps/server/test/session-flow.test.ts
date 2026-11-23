@@ -14,7 +14,12 @@ import {
 } from "@codeden/contracts";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { isProcessAlive, type RunningServer, readLiveRunnerLock, startServer } from "../src";
-import { RUNNER_REQUEST_TIMEOUT_FLOOR_MS, waitUntil } from "./support/harness";
+import {
+  createEmptyAfInvoker,
+  RUNNER_REQUEST_TIMEOUT_FLOOR_MS,
+  waitForAfProjectionReady,
+  waitUntil,
+} from "./support/harness";
 import { removeTree } from "./support/remove-tree";
 import { TestWsClient } from "./support/ws-client";
 
@@ -71,7 +76,9 @@ beforeAll(async () => {
     userHome: home,
     realtimeFlushMs: 10,
     runnerRequestTimeoutFloorMs: RUNNER_REQUEST_TIMEOUT_FLOOR_MS,
+    afInvoker: createEmptyAfInvoker(join(home, "af-state")),
   });
+  await waitForAfProjectionReady(server);
   ws = await TestWsClient.connect(server.url, TOKEN);
 });
 

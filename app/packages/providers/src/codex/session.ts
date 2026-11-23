@@ -18,7 +18,7 @@ import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
 import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
-import { readScopeStatus } from "../util/scope";
+import { readScopeStatus, scopedWorkerIsAlive } from "../util/scope";
 import { handleServerRequest } from "./approvals";
 import {
   codexConfigOverrides,
@@ -136,14 +136,25 @@ export class CodexSession implements ProviderSession {
     this.autonomyChanged = true;
   }
 
-  async send(input: UserInput): Promise<void> {
+  hasLiveWorker(): boolean {
+    return this.liveWorkerRpc() !== undefined;
+  }
+
+  async send(input: UserInput, options?: { requireLiveWorker: boolean }): Promise<void> {
+    const liveRpc = options?.requireLiveWorker ? this.liveWorkerRpc() : undefined;
+    if (options?.requireLiveWorker && !liveRpc) {
+      throw new ProviderSessionError(
+        "af_no_live_worker",
+        "Cannot send queued message: af session has no live worker",
+      );
+    }
     if (this.closed) throw new ProviderSessionError("closed", "Session is closed");
     if (this.turnPending || this.mapper.currentTurnId) {
       throw new ProviderSessionError("turn_running", "A turn is already running");
     }
     this.turnPending = true;
     try {
-      const rpc = await this.ensureServer();
+      const rpc = liveRpc ?? (await this.ensureServer());
       await this.unpark(rpc);
       const model = await this.turnModel(rpc);
       const inUse = model ?? explicitModel(this.opts.model) ?? this.threadModel;
@@ -312,6 +323,13 @@ export class CodexSession implements ProviderSession {
       this.starting = undefined;
     });
     return this.starting;
+  }
+
+  private liveWorkerRpc(): CodexRpc | undefined {
+    if (this.closed || !this.rpc || this.rpc.isClosed || !scopedWorkerIsAlive(this.opts.afScope)) {
+      return undefined;
+    }
+    return this.rpc;
   }
 
   /**

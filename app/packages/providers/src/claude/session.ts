@@ -1,3 +1,4 @@
+import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import os from "node:os";
@@ -28,7 +29,7 @@ import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
 import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
-import { readScopeStatus } from "../util/scope";
+import { readScopeStatus, scopedWorkerIsAlive } from "../util/scope";
 import { str, toJson } from "../util/text";
 import { ScopedWorkerLaunch } from "../util/worker-launch";
 import { policyHook, type ShellState } from "./hook";
@@ -95,6 +96,7 @@ export class ClaudeSession implements ProviderSession {
   private readonly policy: ClaudePolicy;
   private q: Query | undefined;
   private prompts: AsyncQueue<SDKUserMessage> | undefined;
+  private child: ChildProcess | undefined;
   private abort: AbortController | undefined;
   private stderrTail = "";
   private closed = false;
@@ -211,12 +213,37 @@ export class ClaudeSession implements ProviderSession {
     }
   }
 
-  async send(input: UserInput): Promise<void> {
-    if (this.closed) throw new ProviderSessionError("closed", "Session is closed");
+  hasLiveWorker(): boolean {
+    const child = this.child;
+    return Boolean(
+      !this.closed &&
+        this.prompts &&
+        child?.pid &&
+        !child.killed &&
+        child.exitCode === null &&
+        child.signalCode === null &&
+        scopedWorkerIsAlive(this.opts.afScope),
+    );
+  }
+
+  async send(input: UserInput, options?: { requireLiveWorker: boolean }): Promise<void> {
+    if (this.closed && !options?.requireLiveWorker) {
+      throw new ProviderSessionError("closed", "Session is closed");
+    }
     if (this.mapper.turnId)
       throw new ProviderSessionError("turn_running", "A turn is already running");
     const message = toSdkUserMessage(input);
-    const prompts = this.ensureQuery();
+    const prompts = options?.requireLiveWorker
+      ? this.hasLiveWorker()
+        ? this.prompts
+        : undefined
+      : this.ensureQuery();
+    if (!prompts) {
+      throw new ProviderSessionError(
+        "af_no_live_worker",
+        "Cannot send queued message: af session has no live worker",
+      );
+    }
     this.steered.clear();
     const turnId = this.mapper.beginTurn();
     this.emitUserMessage(turnId, input);
@@ -383,6 +410,11 @@ export class ClaudeSession implements ProviderSession {
         abortController: abort,
         resume: this.resumeToken(),
         mcpConfigFile: this.mcpConfig.file(),
+        onSpawn: this.opts.afScope
+          ? (child) => {
+              if (!abort.signal.aborted) this.child = child;
+            }
+          : undefined,
         workerLaunch,
         stderr: (data) => {
           this.stderrTail = (this.stderrTail + data).slice(-4000);
@@ -450,6 +482,7 @@ export class ClaudeSession implements ProviderSession {
     if (this.q === q) {
       this.q = undefined;
       this.prompts = undefined;
+      this.child = undefined;
     }
     if (this.closed) return;
     this.broker.cancelAll();

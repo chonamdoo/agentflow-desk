@@ -16,6 +16,7 @@ const GROUPS: { id: InboxItemKind; title: string; filter: Exclude<InboxFilter, "
   { id: "pr_review", title: "Pull requests ready", filter: "reviews" },
   { id: "spot_check", title: "Spot-checks", filter: "reviews" },
   { id: "run_failed", title: "Failed runs", filter: "problems" },
+  { id: "attach_failed", title: "Worker attachment failures", filter: "problems" },
   { id: "cleanup_failed", title: "Worktrees not removed", filter: "problems" },
   { id: "triage", title: "Triage decisions", filter: "asks" },
   { id: "automation_result", title: "Automation results", filter: "reviews" },
@@ -51,6 +52,10 @@ export function splitForDismiss(items: InboxItem[]): { dismiss: InboxItem[]; sta
   const stay: InboxItem[] = [];
   for (const item of items) {
     if (item.status !== "open") continue;
+    if (typeof item.id === "string" && item.id.startsWith("af:")) {
+      stay.push(item);
+      continue;
+    }
     (inboxWaitsOnYou(item) ? stay : dismiss).push(item);
   }
   return { dismiss, stay };

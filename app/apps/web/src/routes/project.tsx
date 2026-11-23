@@ -8,7 +8,11 @@ import {
   GitBranch,
   MessageSquarePlus,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { AfCardList } from "@/components/af/af-card-list";
+import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
+import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
+import { AfRunPanel } from "@/components/af/af-run-panel";
 import { AutomationsPanel } from "@/components/automations/automations-panel";
 import { SectionLabel } from "@/components/common/bits";
 import { AutonomyModeButton } from "@/components/factory/autonomy-dialog";
@@ -53,11 +57,18 @@ export function ProjectPage({
   const navigate = useNavigate();
   const { work } = useProjectStatus(projectId);
   const sessionsRef = useRef<HTMLElement>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const showArchived = sessionView === "archived";
   useEffect(() => {
     if (showArchived) sessionsRef.current?.scrollIntoView({ block: "start" });
   }, [showArchived]);
-  const project = data?.projects.find((p) => p.id === projectId);
+  const normPath = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const project =
+    data?.projects.find((p) => p.id === projectId) ??
+    data?.projects.find((p) => {
+      const afProj = data.af?.projects?.find((af) => af.id === projectId);
+      return Boolean(afProj && normPath(p.path) === normPath(afProj.path));
+    });
   if (!data || !project) return null;
   const counts = sessionCounts(data, projectId);
   const active = activeSessions(data.sessions, projectId);
@@ -69,6 +80,18 @@ export function ProjectPage({
     ...(tab === "overview" ? {} : { tab }),
     ...(showArchived ? { archived: true } : {}),
   };
+
+  const afProject = data.af?.projects?.find(
+    (p) =>
+      p.id === projectId || Boolean(project?.path && normPath(p.path) === normPath(project.path)),
+  );
+  const effectiveAfProjId = afProject?.id ?? projectId;
+  const kit = afProject?.kit;
+  const runs =
+    afProject?.runs ??
+    data.af?.runs?.filter((r) => r.project === effectiveAfProjId || r.project === projectId) ??
+    [];
+  const selectedRun = selectedRunId ? runs.find((r) => r.run === selectedRunId) : null;
 
   return (
     <>
@@ -98,10 +121,30 @@ export function ProjectPage({
               </span>
             )}
             <AutonomyModeButton project={project} />
+            {kit && (
+              <span className="flex items-center gap-1.5 ml-2 border-l border-border/40 pl-2">
+                <span
+                  data-testid="af-kit-version"
+                  className="font-mono text-2xs text-muted-foreground"
+                >
+                  {kit.version === null ? "kit 없음" : `kit v${kit.version}`}
+                </span>
+                {kit.differs_from_machine && (
+                  <span
+                    data-testid="af-kit-differs"
+                    className="rounded bg-amber-500/15 px-1.5 py-0.5 text-3xs font-medium text-amber-500"
+                  >
+                    기계와 다름
+                  </span>
+                )}
+                <AfKitInstallButton projectId={effectiveAfProjId} testId="af-kit-install" />
+              </span>
+            )}
           </span>
         }
         actions={
           <>
+            <AfHoldButton projectId={effectiveAfProjId} />
             {factory && <OpenFactoryViewButton projectId={projectId} />}
             <Button size="sm" variant="ghost" asChild>
               <Link to="/projects/$projectId/vision" params={{ projectId }}>
@@ -143,6 +186,7 @@ export function ProjectPage({
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
         <div className="mx-auto w-full max-w-6xl space-y-8 px-6 py-6">
+          <AfHoldBanner projectId={effectiveAfProjId} />
           {tab === "github" ? (
             <ProjectGithub project={project} />
           ) : tab === "settings" ? (
@@ -153,6 +197,19 @@ export function ProjectPage({
           ) : (
             <>
               <NowNext work={work} projectId={projectId} titleOf={titleOf} />
+              <section className="space-y-3" aria-label="AgentFlow Cards">
+                <div className="flex items-center justify-between">
+                  <SectionLabel>AgentFlow 작업 (Cards)</SectionLabel>
+                </div>
+                <AfCardList
+                  projectId={effectiveAfProjId}
+                  selectedRunId={selectedRunId}
+                  onSelectRun={setSelectedRunId}
+                />
+                {selectedRun && (
+                  <AfRunPanel run={selectedRun} onClose={() => setSelectedRunId(null)} />
+                )}
+              </section>
               {factory && <FactoryPanel project={project} />}
               <ProjectSpendCard projectId={projectId} />
               <section ref={sessionsRef} className="scroll-mt-6" aria-label="Sessions">

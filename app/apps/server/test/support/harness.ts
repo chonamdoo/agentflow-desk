@@ -10,7 +10,43 @@ import {
   type StartServerOptions,
   startServer,
 } from "../../src";
+import type { AfInvokerLike } from "../../src/af/routes-table";
 import { removeTree } from "./remove-tree";
+
+export function createEmptyAfInvoker(stateRoot: string): AfInvokerLike {
+  const emptyBoard = JSON.stringify({
+    schema: "af-board/1",
+    state_root: stateRoot,
+    projects: [],
+  });
+  return {
+    resolveStateRoot: async () => stateRoot,
+    af: async (call) => {
+      if (call.argv[0] === "status" && call.argv.includes("--watch")) {
+        return new Promise((resolve) => {
+          const done = () => resolve({ code: 0, stdout: "", stderr: "", timedOut: false });
+          if (call.signal?.aborted) {
+            done();
+            return;
+          }
+          call.signal?.addEventListener("abort", done, { once: true });
+        });
+      }
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        return { code: 0, stdout: `${emptyBoard}\n`, stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "host" && call.argv[1] === "id") {
+        return { code: 0, stdout: "test-host\n", stderr: "", timedOut: false };
+      }
+      return { code: 0, stdout: '{"ok":true}\n', stderr: "", timedOut: false };
+    },
+  };
+}
+
+export async function waitForAfProjectionReady(server: RunningServer): Promise<void> {
+  if (!server.projector) return;
+  await waitUntil(() => (server.projector?.isWorktreeProjectionReady() ? true : undefined));
+}
 
 export const TOKEN = "d".repeat(64);
 
@@ -72,6 +108,7 @@ export async function startHarness(
   git("add", ".");
   git("commit", "-q", "-m", "init");
 
+  const useDefaultAf = !extra.afLegacyGuard && !extra.afInvoker;
   const server = await startServer({
     port: 0,
     dataDir: join(home, "data"),
@@ -83,8 +120,12 @@ export async function startHarness(
     userHome: home,
     realtimeFlushMs: 10,
     runnerRequestTimeoutFloorMs: RUNNER_REQUEST_TIMEOUT_FLOOR_MS,
+    ...(useDefaultAf ? { afInvoker: createEmptyAfInvoker(join(home, "af-state")) } : {}),
     ...extra,
   });
+  if (useDefaultAf) {
+    await waitForAfProjectionReady(server);
+  }
   const api = async (method: string, path: string, body?: unknown) => {
     const send = () =>
       fetch(`${server.url}/api${path}`, {

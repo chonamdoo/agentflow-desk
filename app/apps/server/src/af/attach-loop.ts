@@ -21,6 +21,9 @@ export interface AfAttachLoopDeps {
   readonly launcher: Pick<SessionLauncher, "sessionOptions">;
   readonly repo?: SessionRepo;
   readonly stateRoot?: string;
+  readonly getHostId?: () => string;
+  readonly isProjectionReady?: () => boolean;
+  readonly onBackoffChanged?: () => void;
   readonly log?: (message: string) => void;
 }
 
@@ -150,15 +153,36 @@ export class AfAttachLoop {
 
   resetBackoff(project: string, cardKey: string): void {
     const compositeKey = `${project}:${cardKey}`;
-    this.backoffStates.delete(compositeKey);
+    this.deleteBackoffState(compositeKey);
   }
 
   getBackoffStates(): CardBackoffState[] {
     return Array.from(this.backoffStates.values());
   }
 
+  private deleteBackoffState(compositeKey: string): void {
+    const hadDeadline = this.backoffStates.get(compositeKey)?.backoffUntil !== undefined;
+    this.backoffStates.delete(compositeKey);
+    if (hadDeadline) this.deps.onBackoffChanged?.();
+  }
+
+  private clearExpiredBackoffDeadlines(now: number): void {
+    let changed = false;
+    for (const [key, state] of this.backoffStates) {
+      if (state.backoffUntil !== undefined && state.backoffUntil <= now) {
+        this.backoffStates.set(key, { ...state, backoffUntil: undefined });
+        changed = true;
+      }
+    }
+    if (changed) this.deps.onBackoffChanged?.();
+  }
+
   async tick(): Promise<AttachTickResult> {
     if (this.inFlightTick || this.shutdown.signal.aborted) {
+      return { attachedCardKeys: [], skippedCardKeys: [], backedOffCardKeys: [] };
+    }
+    this.clearExpiredBackoffDeadlines(this.now());
+    if (this.deps.isProjectionReady?.() === false) {
       return { attachedCardKeys: [], skippedCardKeys: [], backedOffCardKeys: [] };
     }
     this.inFlightTick = this.doTick();
@@ -173,7 +197,6 @@ export class AfAttachLoop {
     const attachedCardKeys: string[] = [];
     const skippedCardKeys: string[] = [];
     const backedOffCardKeys: string[] = [];
-
     const localHostId = await this.resolveLocalHostId();
     if (!localHostId || this.shutdown.signal.aborted) {
       return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
@@ -182,7 +205,11 @@ export class AfAttachLoop {
     const statusRequestedAt = this.now();
     const statusRequestedMonotonicMs = Number(process.hrtime.bigint()) / 1e6;
     const hostedSessions = await this.getHostedSessionIds();
-    if (!hostedSessions || this.shutdown.signal.aborted) {
+    if (
+      !hostedSessions ||
+      this.shutdown.signal.aborted ||
+      this.deps.isProjectionReady?.() === false
+    ) {
       return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
     }
 
@@ -194,7 +221,7 @@ export class AfAttachLoop {
         (card.run ?? undefined) !== state.run ||
         (card.card_state !== "IDLE" && card.card_state !== "WORKING")
       ) {
-        this.backoffStates.delete(key);
+        this.deleteBackoffState(key);
         continue;
       }
       const sessionId = this.cardToSessionMap.get(key);
@@ -205,7 +232,7 @@ export class AfAttachLoop {
           ? statusRequestedMonotonicMs - start.monotonicMs
           : start && statusRequestedAt - start.observedAt;
       if (elapsed !== undefined && elapsed > this.fastExitThresholdMs) {
-        this.backoffStates.delete(key);
+        this.deleteBackoffState(key);
       }
     }
 
@@ -216,20 +243,27 @@ export class AfAttachLoop {
         }
       }
     }
-    const allCards = this.deps.db.getCards();
-    const idleLocalCards = allCards.filter(
-      (c) => c.card_state === "IDLE" && c.host === localHostId,
-    );
-
     const tools = await this.resolveAfTools();
     if (!tools) {
       return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
     }
 
+    const idleLocalCards = this.deps.db
+      .getCards()
+      .filter((c) => c.card_state === "IDLE" && c.host === localHostId);
     const currentTime = this.now();
 
     for (const card of idleLocalCards) {
-      if (this.shutdown.signal.aborted) break;
+      if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) break;
+      const currentCard = this.deps.db.getCard(card.project, card.key);
+      if (
+        !currentCard ||
+        currentCard.run !== card.run ||
+        currentCard.card_state !== "IDLE" ||
+        currentCard.host !== localHostId
+      ) {
+        continue;
+      }
       const compositeKey = `${card.project}:${card.key}`;
       this.cardDetails.set(compositeKey, {
         project: card.project,
@@ -247,7 +281,7 @@ export class AfAttachLoop {
         continue;
       }
 
-      if (this.isLiveWorkerPresent(card, compositeKey, hostedSessions)) {
+      if (this.isLiveWorkerPresent(currentCard, compositeKey, hostedSessions)) {
         skippedCardKeys.push(compositeKey);
         continue;
       }
@@ -262,7 +296,7 @@ export class AfAttachLoop {
       this.inFlightLaunches.add(compositeKey);
       try {
         const attached = await this.launchWorkerForCard(
-          card,
+          currentCard,
           compositeKey,
           worktree,
           runRecord,
@@ -282,6 +316,7 @@ export class AfAttachLoop {
   }
 
   private async resolveLocalHostId(): Promise<string | null> {
+    if (this.deps.getHostId) return this.deps.getHostId() || null;
     if (this.cachedHostId) return this.cachedHostId;
     try {
       const res = await this.deps.invoker.af({
@@ -608,7 +643,7 @@ export class AfAttachLoop {
         : (info.workerMonotonicMs ?? NaN) - start.monotonicMs;
     if (!(elapsed >= 0)) return;
     if (elapsed > this.fastExitThresholdMs) {
-      this.backoffStates.delete(compositeKey);
+      this.deleteBackoffState(compositeKey);
       return;
     }
     this.recordWorkerExit(compositeKey, info);
@@ -642,6 +677,7 @@ export class AfAttachLoop {
       lastFailedAt: currentTime,
     };
     this.backoffStates.set(compositeKey, newState);
+    if (shouldBackoff) this.deps.onBackoffChanged?.();
   }
 
   private cleanupSession(sessionId: string, compositeKey?: string, statusFile?: string): void {

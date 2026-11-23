@@ -2,8 +2,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
-import { createAfInvoker } from "../af/invoke";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
+import type { ProjectionDb } from "../af/projection-db";
+import type { AfInvokerLike } from "../af/routes-table";
 import { createAfRuntime } from "../af/runtime";
 import {
   type AfdeskFlagOverrides,
@@ -41,6 +42,7 @@ import {
   OrchestrationService,
 } from "./orchestration/orchestration-service";
 import type { AutomationPort, GithubPort } from "./orchestration/ports";
+import { afProjectView } from "./projects/af-projects";
 import { ProjectService } from "./projects/project-service";
 import { ProjectRedetector } from "./projects/redetector";
 import { ProviderHistoryService } from "./providers/history";
@@ -141,7 +143,12 @@ export interface ServicesOptions {
   autoRetry?: Pick<AutoRetryDeps, "delaysMs" | "usageMarginMs">;
   afdeskFlags?: AfdeskFlagOverrides;
   afLegacyGuard?: AfLegacyRouteGuard;
-  enableAfRuntime?: boolean;
+  projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
+  afInvoker?: AfInvokerLike;
+  afRuntime?: Pick<
+    Parameters<typeof createAfRuntime>[0],
+    "db" | "invoker" | "getHostId" | "isProjectionReady" | "onBackoffChanged"
+  >;
   log?: (message: string) => void;
 }
 
@@ -153,6 +160,8 @@ export interface AppServices {
   paths: HomePaths;
   flags: Readonly<AfdeskFlags>;
   afLegacyGuard?: AfLegacyRouteGuard;
+  projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
+  afInvoker?: AfInvokerLike;
   afRuntime?: ReturnType<typeof createAfRuntime>;
   /** The home runner (global work). Session work goes through `runners.forSession`. */
   runner: RunnerPort;
@@ -229,9 +238,6 @@ export function createServices(opts: ServicesOptions): AppServices {
   const flags = resolveAfdeskFlags(opts.afdeskFlags);
   const exec = opts.exec ?? runTool;
   const userHome = opts.userHome ?? homedir();
-  const afInvoker = opts.enableAfRuntime
-    ? createAfInvoker({ home: opts.paths.home, userHome })
-    : undefined;
   const runners = opts.runners ?? singleRunner(opts.runner);
   const sandboxes = opts.sandboxes ?? noSandboxes(opts.db, opts.runner);
   const utility =
@@ -240,11 +246,34 @@ export function createServices(opts: ServicesOptions): AppServices {
       settings: () => opts.settings.get(),
       oneShot: runnerOneShot(opts.runner),
     });
-  const projects = new ProjectService({
+  const baseProjects = new ProjectService({
     db: opts.db,
     store: opts.store,
     exec,
     projectsDir: opts.projectsDir ?? join(userHome, "codeden-projects"),
+  });
+  const projects = new Proxy(baseProjects, {
+    get(target, prop, receiver) {
+      if (prop === "get") {
+        return (id: string) => {
+          const pdb =
+            typeof opts.projectionDb === "function" ? opts.projectionDb() : opts.projectionDb;
+          if (!pdb) return target.get(id);
+          const view = afProjectView(
+            target.list({ includeArchived: true }),
+            pdb,
+            opts.db,
+            opts.store,
+          );
+          const af = view.projected(id);
+          if (!af) return target.get(id);
+          const stored = view.storageProject(id);
+          if (stored) return { ...stored, path: af.path };
+          return view.get(id) ?? target.get(id);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
   });
   const sessionRepo = new SessionRepo(opts.db, opts.store);
   const artifacts = new ArtifactService(opts.db, opts.store, opts.paths.artifacts);
@@ -280,7 +309,9 @@ export function createServices(opts: ServicesOptions): AppServices {
     worktreesDir: opts.paths.worktrees,
     orchestratorDir: opts.paths.orchestrator,
     tokens: mcpTokens,
-    resolveAfStateRoot: afInvoker?.resolveStateRoot,
+    resolveAfStateRoot:
+      opts.afRuntime?.invoker.resolveStateRoot ??
+      (typeof opts.afInvoker === "object" ? opts.afInvoker.resolveStateRoot : undefined),
     git: gitBroker,
     sandboxes,
     log: opts.log,
@@ -470,11 +501,11 @@ export function createServices(opts: ServicesOptions): AppServices {
     paths: opts.paths,
     flags,
     afLegacyGuard: opts.afLegacyGuard,
-    afRuntime: afInvoker
+    projectionDb: opts.projectionDb,
+    afInvoker: opts.afInvoker,
+    afRuntime: opts.afRuntime
       ? createAfRuntime({
-          home: opts.paths.home,
-          userHome,
-          invoker: afInvoker,
+          ...opts.afRuntime,
           runner: opts.runner,
           tokens: mcpTokens,
           launcher,

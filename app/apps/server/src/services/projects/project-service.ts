@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  type CloneProjectRequest,
   type CreateProjectRequest,
   type CreateProjectResponse,
   DEFAULT_VISION_PATH,
@@ -24,7 +25,9 @@ import type { Exec } from "../exec";
 import {
   detectPlainFolder,
   detectProject,
+  detectRegisteredProjectGit,
   isDirectory,
+  matchesExistingGitHubClone,
   normalizeCloneUrl,
   redactUrls,
   sameRealPath,
@@ -98,6 +101,10 @@ export class ProjectService {
     return rowToProject(row);
   }
 
+  detectRegisteredProjectGit(path: string) {
+    return detectRegisteredProjectGit(this.deps.exec, path);
+  }
+
   async create(req: CreateProjectRequest): Promise<CreateProjectResponse> {
     const folder =
       req.source.type === "local" ? resolve(req.source.path) : await this.clone(req.source);
@@ -128,8 +135,8 @@ export class ProjectService {
     return { project, detected };
   }
 
-  update(id: string, patch: UpdateProjectRequest): Project {
-    const current = this.get(id);
+  update(project: string | Project, patch: UpdateProjectRequest): Project {
+    const current = typeof project === "string" ? this.get(project) : project;
     const next = { ...current, updatedAt: new Date().toISOString() } as Project;
     if (patch.name !== undefined) next.name = patch.name;
     Object.assign(next, defaultAgent(current, patch));
@@ -346,11 +353,19 @@ export class ProjectService {
     }
   }
 
-  private async clone(source: Extract<CreateProjectRequest["source"], { type: "clone" }>) {
+  async clone(source: CloneProjectRequest, { reuseExisting = false } = {}): Promise<string> {
     const { url, name } = normalizeCloneUrl(source.url);
     const dest = resolve(source.path ?? join(source.parentDir ?? this.deps.projectsDir, name));
-    if (existsSync(dest) && readdirSync(dest).length > 0) {
-      throw conflict(`${dest} already exists and is not empty`, "destination_exists");
+    const existing = lstatSync(dest, { throwIfNoEntry: false });
+    if (existing && (!existing.isDirectory() || readdirSync(dest).length > 0)) {
+      if (
+        reuseExisting &&
+        existing.isDirectory() &&
+        (await matchesExistingGitHubClone(this.deps.exec, dest, url))
+      ) {
+        return dest;
+      }
+      throw conflict(`${dest} already exists and is not an empty folder`, "destination_exists");
     }
     mkdirSync(dirname(dest), { recursive: true });
     const result = await this.deps.exec("git", ["clone", "--", url, dest], {

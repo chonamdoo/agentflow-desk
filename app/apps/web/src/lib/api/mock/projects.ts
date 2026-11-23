@@ -8,6 +8,7 @@ import type { MockWorld } from "./world";
 type MockProjectApi = Pick<
   CodeDenClient,
   | "createProject"
+  | "cloneProject"
   | "updateProject"
   | "executionBackends"
   | "reorderProjects"
@@ -39,6 +40,50 @@ function mockBackends(project?: Project): BackendStatus[] {
 const later = <T>(value: T, ms: number): Promise<T> =>
   new Promise((resolve) => setTimeout(() => resolve(structuredClone(value)), ms));
 
+function mockClonePath(url: string): string {
+  const name = url
+    .split("/")
+    .at(-1)
+    ?.replace(/\.git$/, "");
+  return `C:\\Users\\leon\\Code\\${name}`;
+}
+
+export function mockProjectAtPath(world: MockWorld, path: string, label?: string): Project {
+  const name = label ?? path.split(/[\\/]/).at(-1) ?? "project";
+  const slug =
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .slice(0, 40) || "project";
+  const now = new Date().toISOString();
+  const last = Math.max(-1, ...world.snapshot.projects.map((p) => p.sortOrder));
+  return {
+    id: uid("p"),
+    kind: "local",
+    name,
+    slug,
+    path,
+    isGitRepo: true,
+    defaultBranch: "main",
+    defaultProvider: null,
+    defaultModel: null,
+    defaultEffort: null,
+    autonomy: null,
+    autonomyMode: "assisted",
+    visionPath: ".codeden/VISION.md",
+    factoryLimits: defaultFactoryLimits,
+    killSwitch: false,
+    timezone: null,
+    agentCiEnv: true,
+    execution: { backend: "local" },
+    pinned: false,
+    sortOrder: last + 1,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+  };
+}
+
 /** Projects in the mock: add, update (and pin), reorder. Mirrors the server's validation. */
 export function mockProjectApi(world: MockWorld): MockProjectApi {
   const find = (id: string) => {
@@ -48,48 +93,15 @@ export function mockProjectApi(world: MockWorld): MockProjectApi {
   };
 
   return {
+    async cloneProject(input) {
+      return later({ path: input.path ?? mockClonePath(input.url) }, 180);
+    },
     async createProject(input) {
       const { source } = input;
       const path =
-        source.type === "local"
-          ? source.path
-          : `C:\\Users\\leon\\Code\\${source.url
-              .split("/")
-              .at(-1)
-              ?.replace(/\.git$/, "")}`;
-      const name = input.name ?? path.split("\\").at(-1) ?? "project";
-      const slug =
-        name
-          .toLowerCase()
-          .replace(/[^a-z0-9-]+/g, "-")
-          .slice(0, 40) || "project";
-      const now = new Date().toISOString();
-      const last = Math.max(-1, ...world.snapshot.projects.map((p) => p.sortOrder));
-      const project: Project = {
-        id: uid("p"),
-        kind: "local",
-        name,
-        slug,
-        path,
-        isGitRepo: true,
-        defaultBranch: "main",
-        defaultProvider: null,
-        defaultModel: null,
-        defaultEffort: null,
-        autonomy: null,
-        autonomyMode: "assisted",
-        visionPath: ".codeden/VISION.md",
-        factoryLimits: defaultFactoryLimits,
-        killSwitch: false,
-        timezone: null,
-        agentCiEnv: true,
-        execution: { backend: "local" },
-        pinned: false,
-        sortOrder: last + 1,
-        createdAt: now,
-        updatedAt: now,
-        archivedAt: null,
-      };
+        source.type === "local" ? source.path : (source.path ?? mockClonePath(source.url));
+      const project = mockProjectAtPath(world, path, input.name);
+      world.addedProjects.set(path, project);
       world.emitDomain({ type: "project.created", sessionId: null, payload: { project } });
       return later(
         {

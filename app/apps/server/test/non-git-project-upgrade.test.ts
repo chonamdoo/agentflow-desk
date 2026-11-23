@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Project, SessionDetail, StartSessionResponse } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type RunningServer, startServer } from "../src";
+import { createAfLegacyRouteGuard } from "../src/af/legacy-guard";
 import { findMigrationsDir, openDatabase } from "../src/db/client";
 import { type Exec, runTool } from "../src/services/exec";
 import { waitUntil } from "./support/harness";
@@ -109,6 +110,7 @@ async function startUpgraded(): Promise<void> {
     userHome: home,
     exec,
     github: { sync: false },
+    afLegacyGuard: createAfLegacyRouteGuard({ registeredWorktrees: () => [] }),
   });
   await waitUntil(() => (held.length > 0 ? true : undefined));
 }

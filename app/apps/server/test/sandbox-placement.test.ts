@@ -9,7 +9,7 @@ import { BackendError } from "../src/execution/backend";
 import { CREDENTIALS_UNAVAILABLE } from "../src/execution/sandboxes";
 import { type Exec, runTool } from "../src/services/exec";
 import type { GitBroker } from "../src/services/git-broker";
-import { waitUntil } from "./support/harness";
+import { createEmptyAfInvoker, waitForAfProjectionReady, waitUntil } from "./support/harness";
 import { storedReply } from "./support/link-turn";
 import { removeTree } from "./support/remove-tree";
 import { ScriptedBackend } from "./support/scripted-backend";
@@ -69,6 +69,7 @@ function serverOptions(): StartServerOptions {
     gitBroker,
     executionBackends: { docker: backend },
     afdeskFlags: { dockerBackend: true },
+    afInvoker: createEmptyAfInvoker(join(serverHome, "af-state")),
   };
 }
 
@@ -134,6 +135,7 @@ beforeEach(async () => {
   });
   backend = new ScriptedBackend(runnerHome);
   server = await startServer(serverOptions());
+  await waitForAfProjectionReady(server);
   const { project } = await server.services.projects.create({
     source: { type: "local", path: work },
   });
@@ -193,6 +195,7 @@ describe("sessions in a docker project", () => {
     backend.sandboxState = "exited";
     backend.calls = [];
     server = await startServer(serverOptions());
+    await waitForAfProjectionReady(server);
     await server.services.sandboxes.reattached;
     expect(backend.calls).toEqual(["state", "start"]);
     const client = server.runners.client(record?.id as string);

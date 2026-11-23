@@ -128,9 +128,6 @@ export class RealtimeSocket {
         if (sub) for (const e of msg.events) sub.seq = Math.max(sub.seq, e.seq);
         break;
       }
-      case "resync":
-        if (this.subscription) this.subscription.seq = msg.seq;
-        break;
       case "transcript":
       case "transcript_resync": {
         const watch = this.watches.get(msg.sessionId);

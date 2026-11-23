@@ -1,23 +1,36 @@
 import {
   type ActivitySummary,
+  type AfHoldState,
+  type AfState,
   CODEDEN_VERSION,
   type HealthResponse,
-  type InboxItem,
   type Session,
   SessionSnapshotQuery,
   type SettingsPatch,
   type Snapshot,
   summarizeActivity,
 } from "@codeden/contracts";
-import { eq, inArray } from "drizzle-orm";
+import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
+import type { createContainmentReader } from "../af/containment";
+import { type AfInboxState, getMergedInboxCounts, listMergedInbox } from "../af/inbox";
+import { af } from "../af/invoke";
+import {
+  type AfLegacyRouteGuard,
+  canonicalPath,
+  DEFAULT_AF_LEGACY_GUARD,
+} from "../af/legacy-guard";
+import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
+import type { AfCall, AfInvokeFn, AfInvokerLike } from "../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import { rowToAutomation } from "../db/rows";
-import { automations, inboxItems, sessions } from "../db/schema";
+import { automations, sessions } from "../db/schema";
 import type { AppServices } from "../services/container";
 import { badRequest } from "../services/errors";
+import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
+import { type AfRouteDeps, afRoutes } from "./af";
 import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
@@ -49,6 +62,18 @@ export interface ApiContext {
   shutdown: (opts: { stopRunner: boolean }) => void;
   /** Network access (§15.1). */
   network: NetworkRouteContext;
+  afGuard?: AfLegacyRouteGuard;
+  projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
+  inboxState?: AfInboxState;
+  projectionStatus?: () => "pending" | "unavailable" | "ready";
+  refreshProjectDisplay?: (project?: ProjectionProjectRecord) => void;
+  prepareProjectGit?: PrepareProjectGit;
+  getContainment?: ReturnType<typeof createContainmentReader>["cached"];
+  afInvoker?: AfInvokerLike;
+  hostId?: string | (() => string | Promise<string>);
+  getMachineStateRoot?: () => string | null | Promise<string | null>;
+  onAfterOp?: (op: string) => void;
+  testMode?: boolean;
   log?: (message: string) => void;
 }
 
@@ -59,6 +84,55 @@ export interface ApiContext {
  */
 export function createApi(ctx: ApiContext) {
   const s = ctx.services;
+  const afGuard = ctx.afGuard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
+  const getConfiguredProjectionDb = (): ProjectionDb | null | undefined => {
+    if (typeof ctx.projectionDb === "function") return ctx.projectionDb();
+    if (ctx.projectionDb !== undefined) return ctx.projectionDb;
+    if (typeof s.projectionDb === "function") return s.projectionDb();
+    return s.projectionDb;
+  };
+  const getProjectionDb = (): ProjectionDb | null | undefined =>
+    ctx.projectionStatus && ctx.projectionStatus() !== "ready" ? null : getConfiguredProjectionDb();
+  const projectView = () =>
+    afProjectView(s.projects.list({ includeArchived: true }), getProjectionDb(), s.db, s.store);
+  let lastSnapshotTime = Number.NEGATIVE_INFINITY;
+  const afInvoker = ctx.afInvoker ?? s.afInvoker ?? ((call: AfCall) => af(call));
+  const afInvokeFn: AfInvokeFn =
+    typeof afInvoker === "function"
+      ? afInvoker
+      : (call) => (afInvoker as { readonly af: AfInvokeFn }).af(call);
+  const getMachineStateRoot = async (): Promise<string | null> => {
+    if (ctx.getMachineStateRoot) return ctx.getMachineStateRoot();
+    return process.env.AGENT_FLOW_STATE_ROOT?.trim() || null;
+  };
+
+  const afDeps: AfRouteDeps = {
+    af: afInvokeFn,
+    projection: {
+      isReady: () =>
+        ctx.projectionStatus?.() === "pending"
+          ? "pending"
+          : Boolean(getProjectionDb()?.isInitialized()),
+      getProjects: async () => {
+        const pdb = getProjectionDb();
+        return pdb?.isInitialized() ? pdb.getProjects() : [];
+      },
+      getRun: async (project, run) => {
+        const pdb = getProjectionDb();
+        return pdb?.isInitialized() ? pdb.getRun(project, run) : null;
+      },
+    },
+    resolveProjectPath: async (idOrPath: string) => {
+      const view = projectView();
+      return view.active ? view.projected(idOrPath)?.path : undefined;
+    },
+    hostId: ctx.hostId ?? "",
+    homeDir: s.paths.home,
+    testMode: ctx.testMode ?? process.env.AFDESK_TEST === "1",
+    onAfterOp: ctx.onAfterOp,
+    log: ctx.log,
+  };
+
   return (
     new Hono()
       .onError((error, c) => errorResponse(error, c, ctx.log))
@@ -71,13 +145,45 @@ export function createApi(ctx: ApiContext) {
         };
         return c.json(body);
       })
-      .get("/snapshot", (c) => c.json(buildSnapshot(ctx)))
-      .get("/activity", (c) => c.json(buildActivity(s)))
+      .get("/snapshot", async (c) => {
+        const projection = getProjectionDb();
+        const showStateRoot =
+          projection?.isInitialized() || ctx.projectionStatus?.() === "unavailable";
+        const machineStateRoot = showStateRoot ? await getMachineStateRoot() : null;
+        lastSnapshotTime = Math.max(lastSnapshotTime + 1, Date.now());
+        return c.json(
+          buildSnapshot(
+            ctx,
+            getProjectionDb(),
+            new Date(lastSnapshotTime).toISOString(),
+            machineStateRoot,
+            ctx.getContainment?.(),
+          ),
+        );
+      })
+      .get("/activity", (c) => c.json(buildActivity(s, getProjectionDb(), ctx.inboxState)))
+      .route("/", afRoutes(afDeps))
+      .get("/af/state", async (c) => {
+        const machineStateRoot = await getMachineStateRoot();
+        return c.json(
+          buildAfState(getProjectionDb(), machineStateRoot, ctx.getContainment?.(), ctx.log),
+        );
+      })
       // A session's transcript: whole, or its latest root turns a page at a time (`?turns=`).
-      .get("/sessions/:id/snapshot", queryOf(SessionSnapshotQuery), (c) =>
-        c.json(sessionSnapshot(s, c.req.param("id"), c.req.valid("query"))),
+      .get("/sessions/:id/snapshot", queryOf(SessionSnapshotQuery), (c) => {
+        const snapshot = sessionSnapshot(s, c.req.param("id"), c.req.valid("query"));
+        return c.json({ ...snapshot, session: projectView().publicSession(snapshot.session) });
+      })
+      .route(
+        "/projects",
+        projectRoutes(
+          s,
+          afGuard,
+          getProjectionDb,
+          ctx.refreshProjectDisplay,
+          ctx.prepareProjectGit,
+        ),
       )
-      .route("/projects", projectRoutes(s))
       .route("/execution", executionRoutes(s))
       .route("/projects", projectGithubRoutes(s))
       .route("/projects", projectFactoryRoutes(s))
@@ -85,8 +191,8 @@ export function createApi(ctx: ApiContext) {
       .route("/prs", prRoutes(s))
       .route("/github", githubRoutes(s))
       .route("/sessions", sessionGithubRoutes(s))
-      .route("/sessions", sessionRoutes(s, ctx.network.token))
-      .route("/sessions", workbenchRoutes(s))
+      .route("/sessions", sessionRoutes(s, ctx.network.token, afGuard, ctx.prepareProjectGit))
+      .route("/sessions", workbenchRoutes(s, afGuard))
       .route("/sessions", sessionBrowserRoutes(s))
       .route("/browser", browserRoutes(s))
       .route("/images", imageRoutes(s))
@@ -96,7 +202,13 @@ export function createApi(ctx: ApiContext) {
       .route("/sessions", sessionAgentConfigRoutes(s))
       .route("/sessions", sessionFileRoutes(s))
       .route("/utility", utilityRoutes(s))
-      .route("/inbox", inboxRoutes(s))
+      .route(
+        "/inbox",
+        inboxRoutes(s, afGuard, {
+          projectionDb: () => getProjectionDb() ?? undefined,
+          computeOptions: { state: ctx.inboxState },
+        }),
+      )
       .route("/orchestration", orchestrationRoutes(s))
       .route("/conflicts", conflictRoutes(s))
       .route("/automations", automationRoutes(s))
@@ -138,19 +250,163 @@ export function createApi(ctx: ApiContext) {
 
 export type ApiRoutes = ReturnType<typeof createApi>;
 
-function buildSnapshot(ctx: ApiContext): Snapshot {
+function buildAfState(
+  projectionDb: ProjectionDb | null | undefined,
+  machineStateRoot: string | null,
+  containment: string | undefined,
+  log?: ApiContext["log"],
+): AfState {
+  if (!projectionDb?.isInitialized()) {
+    return {
+      state_root: null,
+      host_state_root: machineStateRoot,
+      state_root_mismatch: false,
+      state_root_warning: null,
+      hold: null,
+      projects: [],
+      cards: [],
+      runs: [],
+    };
+  }
+  const dump = projectionDb.dumpSnapshot();
+  const globalMetaRaw = projectionDb.getMeta("global_json");
+  let globalHold: AfHoldState | null = null;
+  if (globalMetaRaw) {
+    try {
+      const parsed = JSON.parse(globalMetaRaw);
+      globalHold = parsed?.hold ?? null;
+    } catch (err) {
+      log?.(`Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const stateRootFromMeta = projectionDb.getMeta("state_root") || null;
+  const canonMachineRoot = machineStateRoot ? canonicalPath(machineStateRoot) : null;
+
+  let anyProjectMismatch = false;
+  const projects = dump.projects.map((p) => {
+    const boardMeta = projectionDb.getBoardMeta(p.id);
+    const hold = boardMeta?.control?.hold ?? null;
+    const scope =
+      boardMeta?.scope || containment !== undefined
+        ? {
+            grade: boardMeta?.scope?.grade,
+            containment,
+            root: boardMeta?.scope?.root ?? null,
+          }
+        : null;
+    const projectStateRoot = boardMeta?.project?.state_root;
+    const projectMismatch = Boolean(
+      canonMachineRoot && projectStateRoot && canonicalPath(projectStateRoot) !== canonMachineRoot,
+    );
+    if (projectMismatch) {
+      anyProjectMismatch = true;
+    }
+    const cards = dump.cards
+      .filter((c) => c.project === p.id)
+      .map((c) => {
+        const req = c.request_id
+          ? boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id)
+          : undefined;
+        return {
+          ...c,
+          cleanup: req?.cleanup ?? undefined,
+          refused: req?.refused,
+        };
+      });
+    const runs = dump.runs.filter((r) => r.project === p.id).map((r) => r.row);
+    return {
+      id: p.id,
+      path: p.path,
+      kit: p.kit,
+      cards,
+      runs,
+      hold,
+      scope,
+      state_root: projectStateRoot ?? stateRootFromMeta ?? undefined,
+      state_root_mismatch: projectMismatch,
+    };
+  });
+
+  let mismatchedPath: string | null = null;
+  const globalMismatch = Boolean(
+    canonMachineRoot && stateRootFromMeta && canonicalPath(stateRootFromMeta) !== canonMachineRoot,
+  );
+  if (globalMismatch) {
+    mismatchedPath = stateRootFromMeta;
+  } else if (anyProjectMismatch) {
+    const projMismatch = dump.projects.find((p) => {
+      const bm = projectionDb.getBoardMeta(p.id);
+      const sr = bm?.project?.state_root;
+      return canonMachineRoot && sr && canonicalPath(sr) !== canonMachineRoot;
+    });
+    if (projMismatch) {
+      const bm = projectionDb.getBoardMeta(projMismatch.id);
+      mismatchedPath = bm?.project?.state_root ?? stateRootFromMeta;
+    }
+  }
+  const stateRootMismatch = globalMismatch || anyProjectMismatch;
+  const stateRootWarning = stateRootMismatch
+    ? `Host state root (${machineStateRoot}) differs from af state root (${mismatchedPath ?? stateRootFromMeta}). Run \`af doctor\` to resolve.`
+    : null;
+
+  const allCards = dump.cards.map((c) => {
+    const boardMeta = projectionDb.getBoardMeta(c.project);
+    const req = c.request_id
+      ? boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id)
+      : undefined;
+    return {
+      ...c,
+      cleanup: req?.cleanup ?? undefined,
+      refused: req?.refused,
+    };
+  });
+  const allRuns = dump.runs.map((r) => ({ ...r.row, project: r.project }));
+
+  return {
+    state_root: stateRootFromMeta,
+    host_state_root: machineStateRoot,
+    state_root_mismatch: stateRootMismatch,
+    state_root_warning: stateRootWarning,
+    hold: globalHold,
+    projects,
+    cards: allCards,
+    runs: allRuns,
+  };
+}
+
+function buildSnapshot(
+  ctx: ApiContext,
+  projectionDb: ProjectionDb | null | undefined,
+  generatedAt: string,
+  machineStateRoot: string | null,
+  containment: string | undefined,
+): Snapshot {
   const s = ctx.services;
   // Read the head first: anything appended later arrives through the WebSocket.
   const seq = s.store.headSeq();
+  const projects = afProjectView(
+    s.projects.list({ includeArchived: true }),
+    projectionDb,
+    s.db,
+    s.store,
+  );
+  const mappedArchivedCounts: Record<string, number> = {};
+  for (const [id, count] of Object.entries(archivedSessionCounts(s.db))) {
+    const projectId = projects.publicId(id);
+    mappedArchivedCounts[projectId] = (mappedArchivedCounts[projectId] ?? 0) + count;
+  }
   return {
     seq,
     serverVersion: CODEDEN_VERSION,
-    generatedAt: new Date().toISOString(),
+    generatedAt,
     settings: s.settings.get(),
-    projects: s.projects.list(),
-    sessions: snapshotSessions(s.db),
-    archivedSessionCounts: archivedSessionCounts(s.db),
-    inbox: s.inbox.list({ status: "open" }),
+    projects: projects.active ? projects.list() : s.projects.list(),
+    sessions: snapshotSessions(s.db).map(projects.publicSession),
+    archivedSessionCounts: mappedArchivedCounts,
+    inbox: listMergedInbox(s, { status: "open" }, () => projectionDb, {
+      state: ctx.inboxState,
+      attachLoop: s.afRuntime?.attachLoop,
+    }),
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
       ? s.db.select().from(automations).all().map(rowToAutomation)
       : [],
@@ -158,21 +414,31 @@ function buildSnapshot(ctx: ApiContext): Snapshot {
       ? s.orchestration.automation.listScheduledRuns(null, 20)
       : [],
     roleSessions: s.orchestration.roles.refs(),
+    af:
+      projects.active || machineStateRoot !== null
+        ? buildAfState(projectionDb, machineStateRoot, containment, ctx.log)
+        : undefined,
     ...ctx.runnerStatus(),
   };
 }
 
 /** Running and waiting sessions and open inbox items, for the desktop tray and badge (§17). */
-function buildActivity(s: AppServices): ActivitySummary {
+function buildActivity(
+  s: AppServices,
+  projectionDb?: ProjectionDb | null,
+  inboxState?: AfInboxState,
+): ActivitySummary {
   const active = s.db
     .select({ status: sessions.status })
     .from(sessions)
     .where(inArray(sessions.status, ["starting", "running", "waiting"]))
     .all() as Array<{ status: Session["status"] }>;
-  const open = s.db
-    .select({ status: inboxItems.status })
-    .from(inboxItems)
-    .where(eq(inboxItems.status, "open"))
-    .all() as Array<{ status: InboxItem["status"] }>;
+  const mergedCounts = getMergedInboxCounts(s, () => projectionDb, {
+    state: inboxState,
+    attachLoop: s.afRuntime?.attachLoop,
+  });
+  const open = Array.from({ length: mergedCounts.open }, () => ({
+    status: "open" as const,
+  }));
   return summarizeActivity(active, open);
 }

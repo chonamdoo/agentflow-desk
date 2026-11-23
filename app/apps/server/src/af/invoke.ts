@@ -21,6 +21,7 @@ export interface AfCall {
   human?: boolean;
   onLine?: (line: string) => void;
   signal?: AbortSignal;
+  stdin?: string;
 }
 
 export interface AfResult {
@@ -389,7 +390,7 @@ function appendBounded(current: string, chunk: string, maxChars: number): string
   return combined.slice(combined.length - maxChars);
 }
 
-function raceWithAbort<T>(
+export function raceWithAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
 ): Promise<{ aborted: true } | { aborted: false; value: T }> {
@@ -447,6 +448,7 @@ function spawnAfProcess(
     let lineBuffer = "";
     let timedOut = false;
     let aborted = false;
+    let stdinFailed = false;
     let childExited = false;
     let settled = false;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
@@ -509,6 +511,15 @@ function spawnAfProcess(
         safeEmitLine(call.onLine, lineBuffer);
         lineBuffer = "";
       }
+      if (code === 0 && stdinFailed) {
+        resolve({
+          code: 1,
+          stdout,
+          stderr: appendBounded(stderr, "af stdin write failed\n", maxChars),
+          timedOut,
+        });
+        return;
+      }
       resolve({ code, stdout, stderr, timedOut });
     };
 
@@ -516,7 +527,7 @@ function spawnAfProcess(
       child = spawn(exe, call.argv, {
         cwd: call.cwd,
         env,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [call.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       });
     } catch (error) {
       stderr = error instanceof Error ? error.message : String(error);
@@ -585,6 +596,13 @@ function spawnAfProcess(
       const code = exitCode !== null ? exitCode : signalExitCode(signal);
       finish(code);
     });
+
+    if (call.stdin !== undefined) {
+      child.stdin?.on("error", () => {
+        stdinFailed = true;
+      });
+      child.stdin?.end(call.stdin, "utf8");
+    }
   });
 }
 
@@ -622,6 +640,16 @@ function validateExplicitStateRoot(value: string, sourceLabel: string): string {
     );
   }
   return trimmed;
+}
+
+function isSecretStartRefusal(result: AfResult): boolean {
+  if (result.code !== 2) return false;
+  try {
+    const refusal = JSON.parse(result.stdout) as { refused?: unknown } | null;
+    return refusal?.refused === "secret_shaped";
+  } catch {
+    return false;
+  }
 }
 
 export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
@@ -695,18 +723,22 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
     return cachedStateRootPromise;
   };
 
-  const appendCallRecord = (call: AfCall, exe: string, code: number): void => {
+  const appendCallRecord = (call: AfCall, exe: string, result: AfResult): void => {
     const home = currentHome();
     const logPath = join(home, "af-calls.jsonl");
     try {
       mkdirSync(dirname(logPath), { recursive: true });
       const seq = peekNextSeq(logPath, reportLogError);
+      const argv =
+        resolveAfVerb(call.argv) === "start" && isSecretStartRefusal(result)
+          ? ["start", "[redacted]"]
+          : [...call.argv];
       const entry = {
         seq,
         kind: call.kind,
-        argv: [...call.argv],
+        argv,
         exe,
-        code,
+        code: result.code,
         human: call.human === true,
       };
       appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf8");
@@ -756,7 +788,7 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
       killGraceMs,
       maxStreamingOutputBytes,
     );
-    appendCallRecord(call, exe, result.code);
+    appendCallRecord(call, exe, result);
     return result;
   };
 

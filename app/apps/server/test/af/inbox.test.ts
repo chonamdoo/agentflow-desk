@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InboxItem } from "@codeden/contracts";
 import { Hono } from "hono";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type RunningServer, startServer } from "../../src";
 import {
   type AfInboxState,
@@ -479,7 +479,13 @@ describe("C12 computed af INBOX module", () => {
       af: {
         op: "act",
         endpoint: "/api/af/act",
-        body: { project: "proj-1", run: "run-needs-approval", op: "approve", index: 0 },
+        body: {
+          project: "proj-1",
+          run: "run-needs-approval",
+          op: "approve",
+          index: 0,
+          action_key: expect.stringContaining("tok-xyz"),
+        },
         project: "proj-1",
         run: "run-needs-approval",
         argv: ["continue", "--run", "run-needs-approval", "--approve", "tok-xyz"],
@@ -494,7 +500,13 @@ describe("C12 computed af INBOX module", () => {
       af: {
         op: "act",
         endpoint: "/api/af/act",
-        body: { project: "proj-1", run: "run-needs-decision", op: "decide", index: 0 },
+        body: {
+          project: "proj-1",
+          run: "run-needs-decision",
+          op: "decide",
+          index: 0,
+          action_key: expect.stringContaining("choose_db"),
+        },
         project: "proj-1",
         run: "run-needs-decision",
       },
@@ -757,6 +769,26 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
   let projDb: ProjectionDb;
   let testSnapshot: AfBoardAllSnapshot;
 
+  async function startInboxServer(): Promise<RunningServer> {
+    const running = await startServer({
+      port: 0,
+      dataDir: serverHome,
+      token: TOKEN,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      afInvoker: {
+        af: async (call) => {
+          if (!call.argv.includes("--board")) return new Promise(() => {});
+          return { code: 0, stdout: JSON.stringify(testSnapshot), stderr: "", timedOut: false };
+        },
+        resolveStateRoot: async () => testSnapshot.state_root ?? join(serverHome, "af-state"),
+      },
+    });
+    await vi.waitFor(() => expect(running.getProjectionSnapshot?.()?.projects).toBeDefined());
+    return running;
+  }
+
   beforeEach(async () => {
     resetAfInboxState();
     serverHome = mkdtempSync(join(tmpdir(), "af-inbox-server-"));
@@ -764,14 +796,7 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
     testSnapshot = buildTestSnapshot();
     projDb.applySnapshot(testSnapshot);
 
-    server = await startServer({
-      port: 0,
-      dataDir: serverHome,
-      token: TOKEN,
-      runner: false,
-      secrets: "memory",
-      checkSetupOnStart: false,
-    });
+    server = await startInboxServer();
   });
 
   afterEach(async () => {
@@ -856,14 +881,7 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
     });
     await projector.refresh();
 
-    server = await startServer({
-      port: 0,
-      dataDir: serverHome,
-      token: TOKEN,
-      runner: false,
-      secrets: "memory",
-      checkSetupOnStart: false,
-    });
+    server = await startInboxServer();
 
     const secondRes = await apiGet("/inbox");
     expect(secondRes.status).toBe(200);

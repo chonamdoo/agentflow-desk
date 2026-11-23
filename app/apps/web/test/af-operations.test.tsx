@@ -1,0 +1,687 @@
+import { type AfProjectState, afActionKey, InboxItem } from "@codeden/contracts";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AfCardList } from "@/components/af/af-card-list";
+import { AfCardRow } from "@/components/af/af-card-row";
+import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
+import { AfInboxCard } from "@/components/af/af-inbox-card";
+import { ApiRequestError, createFetcher } from "@/lib/api/http";
+import { createHttpClient } from "@/lib/api/http-client";
+import { createMockClient } from "@/lib/api/mock";
+import { renderWithClient } from "./utils";
+
+const project = "project-1";
+const run = "run-1";
+const projectState: AfProjectState = {
+  id: project,
+  path: "/repos/project-1",
+  runs: [],
+  cards: [],
+};
+const cliSuccess = { code: 0, stdout: "", stderr: "", timedOut: false };
+const cliPending = { ...cliSuccess, code: 4 };
+const missingReceipt = "af start did not confirm the requested run";
+
+async function snapshotResponse(state: AfProjectState) {
+  const snapshot = await createMockClient().getSnapshot();
+  return {
+    ...snapshot,
+    af: { projects: [state], cards: state.cards, runs: state.runs },
+  };
+}
+
+function inboxItem(kind: InboxItem["kind"], resolution: InboxItem["resolution"]) {
+  return InboxItem.parse({
+    id: `af:${project}:${run}:${kind}`,
+    kind,
+    status: "open",
+    title: "AgentFlow action",
+    body: null,
+    projectId: project,
+    sessionId: null,
+    threadId: null,
+    itemId: null,
+    requestId: null,
+    issue: null,
+    pr: null,
+    automationRunId: null,
+    createdAt: "2026-11-21T12:00:00.000Z",
+    updatedAt: "2026-11-21T12:00:00.000Z",
+    resolvedAt: null,
+    resolution,
+  });
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("AgentFlow UI operations", () => {
+  it("sends either card's cancel without waiting for a pending pause", async () => {
+    const otherRun = "run-2";
+    const snapshot = await snapshotResponse({
+      ...projectState,
+      cards: [
+        { key: "card:first", origin: "card:first", run, card_state: "WORKING" },
+        { key: `run:${otherRun}`, run: otherRun, card_state: "WORKING" },
+      ],
+    });
+    const pause = Promise.withResolvers<Response>();
+    const otherCancel = Promise.withResolvers<Response>();
+    const ops = vi.fn<(op: string, body: unknown) => void>();
+    const clientFetch = vi.fn(async (url: string, init: RequestInit) => {
+      if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+      const op = url.split("/").at(-1) ?? "";
+      ops(op, JSON.parse(String(init.body)));
+      if (op === "pause") return pause.promise;
+      if (op === "abort-run") return otherCancel.promise;
+      return Response.json(cliSuccess);
+    });
+    vi.stubGlobal("fetch", clientFetch);
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+    const first = within(await screen.findByTestId("af-card-card:first"));
+    const second = within(screen.getByTestId(`af-card-run:${otherRun}`));
+    const firstPause = first.getByTestId<HTMLButtonElement>("af-action-pause");
+    const secondAbort = second.getByTestId<HTMLButtonElement>("af-action-abort");
+
+    try {
+      fireEvent.click(firstPause);
+      expect(firstPause.disabled).toBe(true);
+      expect(secondAbort.disabled).toBe(false);
+      fireEvent.click(secondAbort);
+      expect(secondAbort.disabled).toBe(true);
+      fireEvent.click(secondAbort);
+      fireEvent.click(first.getByTestId("af-action-abort"));
+      await waitFor(() => {
+        expect(ops.mock.calls).toEqual([
+          ["pause", { project, run }],
+          ["abort-run", { project, run: otherRun }],
+          ["abort", { project, card: "first" }],
+        ]);
+      });
+
+      otherCancel.resolve(Response.json(cliSuccess));
+      await waitFor(() => expect(secondAbort.disabled).toBe(false));
+      expect(firstPause.disabled).toBe(true);
+    } finally {
+      pause.resolve(Response.json(cliSuccess));
+      otherCancel.resolve(Response.json(cliSuccess));
+    }
+    await waitFor(() => expect(firstPause.disabled).toBe(false));
+  });
+
+  it("allows cancelling a replacement request on the same card while an earlier cancel is pending", async () => {
+    const req1 = "req-1";
+    const req2 = "req-2";
+    const run2 = "run-2";
+    const firstSnapshot = await snapshotResponse({
+      ...projectState,
+      cards: [
+        { key: "card:task", origin: "card:task", request_id: req1, run, card_state: "WORKING" },
+      ],
+    });
+    const replacementSnapshot = await snapshotResponse({
+      ...projectState,
+      cards: [
+        {
+          key: "card:task",
+          origin: "card:task",
+          request_id: req2,
+          run: run2,
+          card_state: "WORKING",
+        },
+      ],
+    });
+    const firstAbort = Promise.withResolvers<Response>();
+    const secondAbort = Promise.withResolvers<Response>();
+    let abortCount = 0;
+    const ops = vi.fn<(op: string, body: unknown) => void>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) {
+          return Response.json(abortCount === 0 ? firstSnapshot : replacementSnapshot);
+        }
+        const op = url.split("/").at(-1) ?? "";
+        ops(op, JSON.parse(String(init.body)));
+        abortCount += 1;
+        return abortCount === 1 ? firstAbort.promise : secondAbort.promise;
+      }),
+    );
+    const view = renderWithClient(
+      <AfCardList projectId={project} />,
+      createHttpClient("http://desk"),
+    );
+
+    const row = within(await screen.findByTestId("af-card-card:task"));
+    const firstBtn = row.getByTestId<HTMLButtonElement>("af-action-abort");
+    fireEvent.click(firstBtn);
+    expect(firstBtn.disabled).toBe(true);
+    fireEvent.click(firstBtn);
+    expect(ops).toHaveBeenCalledTimes(1);
+
+    await view.queryClient.refetchQueries();
+    await waitFor(() => {
+      const btn = screen.getByTestId<HTMLButtonElement>("af-action-abort");
+      expect(btn.disabled).toBe(false);
+    });
+    const secondBtn = screen.getByTestId<HTMLButtonElement>("af-action-abort");
+    fireEvent.click(secondBtn);
+    expect(secondBtn.disabled).toBe(true);
+    expect(ops.mock.calls).toEqual([
+      ["abort", { project, card: "task" }],
+      ["abort", { project, card: "task" }],
+    ]);
+
+    firstAbort.resolve(Response.json(cliSuccess));
+    secondAbort.resolve(Response.json(cliSuccess));
+    await waitFor(() => expect(secondBtn.disabled).toBe(false));
+  });
+
+  it("cancels a queued card by origin and retries its cleanup by request", () => {
+    const executeAf = vi.fn(async () => true);
+    const requestId = "19d80c32-a467-4f0d-9e95-3e7c287d24e4";
+    const card = {
+      key: "card:task",
+      origin: "card:task",
+      request_id: requestId,
+      run: null,
+    };
+    const row = { projectId: project, onRestart: vi.fn(), executeAf, busy: false };
+    const { rerender } = render(<AfCardRow {...row} card={{ ...card, card_state: "QUEUED" }} />);
+
+    fireEvent.click(screen.getByTestId("af-action-abort"));
+    expect(executeAf).toHaveBeenCalledExactlyOnceWith(
+      "abort",
+      { project, card: "task" },
+      expect.any(String),
+    );
+
+    rerender(
+      <AfCardRow
+        {...row}
+        card={{ ...card, card_state: "ABORTING", cleanup: { pending: ["start_journal"] } }}
+      />,
+    );
+    expect(screen.queryByTestId("af-action-abort")).toBeNull();
+    fireEvent.click(screen.getByTestId("af-action-reconcile"));
+    expect(executeAf).toHaveBeenCalledTimes(2);
+    expect(executeAf).toHaveBeenLastCalledWith(
+      "abort",
+      { project, request_id: requestId },
+      expect.any(String),
+    );
+  });
+
+  it("shows a cancelled request's AF refusal from a snapshot with a missing kit", async () => {
+    const snapshot = await snapshotResponse({
+      ...projectState,
+      kit: { version: null, digest: null, capabilities: [], differs_from_machine: false },
+      cards: [
+        {
+          key: "card:refused",
+          title: "Refused start",
+          card_state: "CANCELLED",
+          refused: "dirty_leader",
+        },
+      ],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json(snapshot)),
+    );
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+    expect(await screen.findByText("CANCELLED")).toBeTruthy();
+    expect(screen.getByText(/dirty_leader/)).toBeTruthy();
+  });
+
+  it.each([
+    [
+      "HTTP 502 missing receipt",
+      () =>
+        Response.json(
+          { error: { code: "invalid_start_response", message: missingReceipt } },
+          { status: 502 },
+        ),
+      missingReceipt,
+    ],
+    [
+      "HTTP 502 non-zero exit",
+      () =>
+        Response.json(
+          {
+            error: { code: "af_start_failed", message: "af start failed (exit 2): on_hold" },
+            code: 2,
+            stdout: "",
+            stderr: "on_hold",
+            timedOut: false,
+          },
+          { status: 502 },
+        ),
+      "af start failed (exit 2): on_hold",
+    ],
+    [
+      "HTTP 502 raw non-zero exit body",
+      () =>
+        Response.json(
+          { code: 2, stdout: "", stderr: "repo is held", timedOut: false },
+          { status: 502 },
+        ),
+      "POST /af/start failed (exit 2): repo is held",
+    ],
+    [
+      "HTTP 504 timeout",
+      () =>
+        Response.json(
+          {
+            error: { code: "af_start_timeout", message: "af start timed out" },
+            code: 124,
+            stdout: "",
+            stderr: "",
+            timedOut: true,
+          },
+          { status: 504 },
+        ),
+      "af start timed out (exit 124)",
+    ],
+    ["missing receipt on HTTP 200", () => Response.json(cliSuccess), missingReceipt],
+  ] as const)(
+    "keeps Start open on %s until a valid receipt arrives",
+    async (_, failure, expectedMessage) => {
+      const snapshot = await snapshotResponse(projectState);
+      const error = vi.spyOn(toast, "error");
+      const success = vi.spyOn(toast, "success");
+      const valid = {
+        ...cliSuccess,
+        requested: "00000000-0000-4000-8000-000000000001",
+        origin: "card:card-1",
+        run,
+      };
+      const start = vi
+        .fn()
+        .mockImplementationOnce(failure)
+        .mockImplementationOnce(() => Response.json(valid));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+          expect(url).toBe("http://desk/api/af/start");
+          return start();
+        }),
+      );
+      renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+      fireEvent.click(screen.getByTestId("af-action-new-task"));
+      fireEvent.change(screen.getByTestId("af-task-title-input"), {
+        target: { value: "New task" },
+      });
+      fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Run it" } });
+      fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith("조작 실패", { description: expectedMessage }),
+      );
+      expect(success).not.toHaveBeenCalled();
+      expect(screen.getByTestId("af-start-dialog")).toBeTruthy();
+      expect((screen.getByTestId("af-task-title-input") as HTMLInputElement).value).toBe(
+        "New task",
+      );
+
+      fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
+      await waitFor(() => expect(screen.queryByTestId("af-start-dialog")).toBeNull());
+      expect(start).toHaveBeenCalledTimes(2);
+      expect(success).toHaveBeenCalledExactlyOnceWith("작업을 시작했습니다.");
+    },
+  );
+
+  it("refreshes and shows pending feedback when hold is recorded with exit 4", async () => {
+    const before = await snapshotResponse(projectState);
+    const after = await snapshotResponse({
+      ...projectState,
+      hold: { gen: 1, mode: "pause", scope: "repo", drained: false },
+    });
+    const info = vi.spyOn(toast, "info");
+    const error = vi.spyOn(toast, "error");
+    const fetchSnapshot = vi
+      .fn()
+      .mockImplementationOnce(() => Response.json(before))
+      .mockImplementationOnce(() => Response.json(after));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) return fetchSnapshot();
+        expect(url).toBe("http://desk/api/af/hold");
+        expect(JSON.parse(String(init.body))).toEqual({ project, mode: "pause" });
+        return Response.json(cliPending);
+      }),
+    );
+    renderWithClient(
+      <>
+        <AfHoldBanner projectId={project} />
+        <AfHoldButton projectId={project} />
+      </>,
+      createHttpClient("http://desk"),
+    );
+
+    await waitFor(() => expect(fetchSnapshot).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByTestId("af-hold-button-pause"));
+    expect((await screen.findByTestId("af-hold-banner")).textContent).toContain("저장소 보류 중");
+    await waitFor(() => expect(fetchSnapshot).toHaveBeenCalledTimes(2));
+    expect(info).toHaveBeenCalledExactlyOnceWith("보류 변경이 접수되었습니다 (조정 대기 중)");
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("upgrades a pause hold directly to cancel hold while keeping cancel hold clear-only", async () => {
+    const pauseHoldSnapshot = await snapshotResponse({
+      ...projectState,
+      hold: { gen: 1, mode: "pause", scope: "repo", drained: false },
+    });
+    const cancelHoldSnapshot = await snapshotResponse({
+      ...projectState,
+      hold: { gen: 2, mode: "cancel", scope: "repo", drained: false },
+    });
+    const holdCalls: unknown[] = [];
+    let snapshotIndex = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) {
+          const snap = snapshotIndex === 0 ? pauseHoldSnapshot : cancelHoldSnapshot;
+          snapshotIndex += 1;
+          return Response.json(snap);
+        }
+        expect(url).toBe("http://desk/api/af/hold");
+        holdCalls.push(JSON.parse(String(init.body)));
+        return Response.json(cliSuccess);
+      }),
+    );
+    renderWithClient(<AfHoldButton projectId={project} />, createHttpClient("http://desk"));
+
+    expect(await screen.findByTestId("af-hold-button-clear")).toBeTruthy();
+    const cancelTrigger = screen.getByTestId("af-hold-button-cancel-trigger");
+    fireEvent.click(cancelTrigger);
+    fireEvent.click(await screen.findByTestId("af-cancel-hold-confirm"));
+
+    await waitFor(() => expect(holdCalls).toEqual([{ project, mode: "cancel" }]));
+    await waitFor(() => expect(screen.queryByTestId("af-hold-button-cancel-trigger")).toBeNull());
+    expect(screen.getByTestId("af-hold-button-clear")).toBeTruthy();
+  });
+
+  it.each(["card", "inbox"] as const)(
+    "refreshes and shows pending feedback after %s reconcile exits 4",
+    async (surface) => {
+      const before = await snapshotResponse({
+        ...projectState,
+        cards: [{ key: "card:task", run, card_state: "ABORTING", title: "Before cleanup" }],
+      });
+      const after = await snapshotResponse({
+        ...projectState,
+        cards: [{ key: "card:task", run, card_state: "ABORTING", title: "Cleanup still pending" }],
+      });
+      const item = inboxItem("cleanup_failed", { af: { op: "reconcile", body: { project, run } } });
+      const info = vi.spyOn(toast, "info");
+      const error = vi.spyOn(toast, "error");
+      const fetchSnapshot = vi
+        .fn()
+        .mockImplementationOnce(() => Response.json(before))
+        .mockImplementationOnce(() => Response.json(after));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          if (url.endsWith("/api/snapshot")) return fetchSnapshot();
+          expect(url).toBe("http://desk/api/af/reconcile");
+          expect(JSON.parse(String(init.body))).toEqual({ project, run });
+          return Response.json(cliPending);
+        }),
+      );
+      renderWithClient(
+        <>
+          <AfCardList projectId={project} />
+          {surface === "inbox" && <AfInboxCard item={item} />}
+        </>,
+        createHttpClient("http://desk"),
+      );
+
+      await screen.findByText("Before cleanup");
+      fireEvent.click(
+        screen.getByTestId(surface === "card" ? "af-action-reconcile" : "af-inbox-reconcile"),
+      );
+      expect(await screen.findByText("Cleanup still pending")).toBeTruthy();
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      expect(info).toHaveBeenCalledExactlyOnceWith("정리할 작업이 남아 있습니다.");
+      expect(error).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["card", "inbox"] as const)(
+    "sends the displayed %s decision and choice identity",
+    async (surface) => {
+      const action = {
+        op: "decide",
+        decision: "decision-one",
+        question: "Proceed?",
+        choices: [{ label: "Yes", argv: ["decision", "answer", "yes-original"] }],
+      };
+      const snapshot = await snapshotResponse({
+        ...projectState,
+        cards: [{ key: "card:task", run, card_state: "NEEDS_YOU", title: "Decision test" }],
+        runs: [{ run, card_state: "NEEDS_YOU", actions: [action] }],
+      });
+      const body = { project, run, op: "decide", index: 0, action_key: afActionKey(action) };
+      const item = inboxItem("question", { af: { op: "act", body, action } });
+      const error = vi.spyOn(toast, "error");
+      const act = vi.fn((_body: unknown) =>
+        Response.json(
+          { error: { code: "action_unavailable", message: "Stale target" } },
+          { status: 409 },
+        ),
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+          expect(url).toBe("http://desk/api/af/act");
+          return act(JSON.parse(String(init.body)));
+        }),
+      );
+      renderWithClient(
+        surface === "card" ? <AfCardList projectId={project} /> : <AfInboxCard item={item} />,
+        createHttpClient("http://desk"),
+      );
+
+      fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(expect.any(String), { description: "Stale target" }),
+      );
+      expect(act).toHaveBeenCalledExactlyOnceWith({
+        ...body,
+        action_key: expect.stringContaining("decision-one"),
+        choice: "Yes",
+        choice_key: expect.stringContaining("yes-original"),
+      });
+    },
+  );
+
+  it.each(["card", "inbox"] as const)("sends a free-text answer from the %s", async (surface) => {
+    const text = "  --literal\n한글 답변  ";
+    const action = {
+      op: "decide",
+      decision: "d1",
+      question: "How should we proceed?",
+      input: "text",
+      argv: [
+        "decision",
+        "answer",
+        "--worktree",
+        "/tmp/worktree",
+        "--run",
+        run,
+        "--id",
+        "d1",
+        "--text-stdin",
+      ],
+      choices: [],
+    };
+    const snapshot = await snapshotResponse({
+      ...projectState,
+      cards: [{ key: "card:task", run, card_state: "NEEDS_YOU", title: "Decision test" }],
+      runs: [{ run, card_state: "NEEDS_YOU", actions: [action] }],
+    });
+    const body = { project, run, op: "decide", index: 0, action_key: afActionKey(action) };
+    const item = inboxItem("question", { af: { op: "act", body, action } });
+    const act = vi.fn((_body: unknown) => Response.json(cliSuccess));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        expect(url).toBe("http://desk/api/af/act");
+        return act(JSON.parse(String(init.body)));
+      }),
+    );
+    renderWithClient(
+      surface === "card" ? <AfCardList projectId={project} /> : <AfInboxCard item={item} />,
+      createHttpClient("http://desk"),
+    );
+    const input = await screen.findByRole("textbox");
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "답변 전달" }));
+    await waitFor(() => expect(act).toHaveBeenCalledExactlyOnceWith({ ...body, text }));
+    await waitFor(() => expect((input as HTMLTextAreaElement).value).toBe(""));
+  });
+
+  it.each([
+    {
+      label: "non-zero exit 502",
+      status: 502,
+      body: {
+        error: { code: "af_start_failed", message: "af start failed (exit 2): af: on_hold" },
+        code: 2,
+        stdout: "",
+        stderr: "af: on_hold\n",
+        timedOut: false,
+      },
+      expectedCode: "af_start_failed",
+      expectedExitCode: 2,
+      expectedTimedOut: false,
+      expectedStderr: "af: on_hold\n",
+      expectedParts: ["exit 2", "af: on_hold"],
+    },
+    {
+      label: "timeout 504 with exit 143 and stderr",
+      status: 504,
+      body: {
+        error: {
+          code: "af_start_timeout",
+          message: "af start timed out (exit 143): lock wait timed out",
+        },
+        code: 143,
+        stdout: "",
+        stderr: "lock wait timed out\n",
+        timedOut: true,
+      },
+      expectedCode: "af_start_timeout",
+      expectedExitCode: 143,
+      expectedTimedOut: true,
+      expectedStderr: "lock wait timed out\n",
+      expectedParts: ["143", "lock wait timed out"],
+    },
+    {
+      label: "timeout 504 with minimal error message still preserves exit 143 and stderr",
+      status: 504,
+      body: {
+        error: { code: "af_start_timeout", message: "af start timed out" },
+        code: 143,
+        stdout: "",
+        stderr: "lock wait timed out\n",
+        timedOut: true,
+      },
+      expectedCode: "af_start_timeout",
+      expectedExitCode: 143,
+      expectedTimedOut: true,
+      expectedStderr: "lock wait timed out\n",
+      expectedParts: ["143", "lock wait timed out"],
+    },
+    {
+      label: "exit 0 missing confirmation line 502 with stderr",
+      status: 502,
+      body: {
+        error: {
+          code: "invalid_start_response",
+          message: "af start did not confirm the requested run (exit 0): missing receipt detail",
+        },
+        code: 0,
+        stdout: "diagnostic\n",
+        stderr: "missing receipt detail\n",
+        timedOut: false,
+      },
+      expectedCode: "invalid_start_response",
+      expectedExitCode: 0,
+      expectedTimedOut: false,
+      expectedStderr: "missing receipt detail\n",
+      expectedParts: ["exit 0", "missing receipt detail"],
+    },
+    {
+      label:
+        "exit 0 missing confirmation line 502 with minimal error message preserves exit 0 and stderr",
+      status: 502,
+      body: {
+        error: {
+          code: "invalid_start_response",
+          message: "af start did not confirm the requested run",
+        },
+        code: 0,
+        stdout: "diagnostic\n",
+        stderr: "missing receipt detail\n",
+        timedOut: false,
+      },
+      expectedCode: "invalid_start_response",
+      expectedExitCode: 0,
+      expectedTimedOut: false,
+      expectedStderr: "missing receipt detail\n",
+      expectedParts: ["exit 0", "missing receipt detail"],
+    },
+  ])(
+    "preserves exitCode, stderr, and timedOut in ApiRequestError for /af/start $label",
+    async ({
+      status,
+      body,
+      expectedCode,
+      expectedExitCode,
+      expectedTimedOut,
+      expectedStderr,
+      expectedParts,
+    }) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => Response.json(body, { status })),
+      );
+      const fetcher = createFetcher("http://desk", () => {});
+      const client = createHttpClient("http://desk");
+
+      for (const invoke of [
+        () => fetcher.post("/af/start", { project }),
+        () => client.afOp("start", { project }),
+      ]) {
+        let caught: unknown;
+        try {
+          await invoke();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(ApiRequestError);
+        const apiErr = caught as ApiRequestError;
+        expect(apiErr.status).toBe(status);
+        expect(apiErr.code).toBe(expectedCode);
+        expect(apiErr.exitCode).toBe(expectedExitCode);
+        expect(apiErr.timedOut).toBe(expectedTimedOut);
+        expect(apiErr.stderr).toBe(expectedStderr);
+        for (const part of expectedParts) {
+          expect(apiErr.message).toContain(part);
+        }
+      }
+    },
+  );
+});

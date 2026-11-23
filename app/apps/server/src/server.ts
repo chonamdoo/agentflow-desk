@@ -1,190 +1,46 @@
 import { rmSync } from "node:fs";
-import {
-  CODEDEN_VERSION,
-  HOME_RUNNER_ID,
-  type ServerLock,
-  TerminalQuery,
-} from "@codeden/contracts";
+import { CODEDEN_VERSION, HOME_RUNNER_ID, type ServerLock } from "@codeden/contracts";
 import { ImageEngineRegistry } from "@codeden/providers";
 import { createAdaptorServer, upgradeWebSocket } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
-import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "./af/legacy-guard";
-import {
-  type AfdeskFlagOverrides,
-  isAfdeskFeatureEnabled,
-  resolveAfdeskFlags,
-} from "./afdesk-flags";
+import { presentAfDomainEvents } from "./af/realtime";
+import { wireAfServer } from "./af/server-wiring";
+import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
 import { contentSecurityPolicy } from "./content-security";
-import { type Database, openDatabase } from "./db/client";
+import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
-import type { ExecutionBackend } from "./execution/backend";
 import { DockerBackend } from "./execution/docker/backend";
 import { SandboxService } from "./execution/sandboxes";
 import { writeJsonFile } from "./json-file";
 import { createMcpHandler } from "./mcp/endpoint";
 import { NetworkAccess } from "./network/access";
-import type { InterfaceMap } from "./network/addresses";
 import { HttpListener } from "./network/listener";
 import { RemoteAccessStore } from "./network/store";
-import { ensureHome, type HomePaths } from "./paths";
+import { ensureHome } from "./paths";
 import { BROWSER_LOOPBACK_ONLY_PATHS, mountBrowserSockets } from "./realtime/browser-routes";
 import { WsHub } from "./realtime/hub";
+import { mountTerminalSocket } from "./realtime/terminal-routes";
 import { TerminalBridge } from "./realtime/terminals";
 import { createApi } from "./routes/api";
 import { findWebDir, mountWeb } from "./routes/static";
 import type { RunnerClient } from "./runner/client";
 import { RunnerHub } from "./runner/hub";
-import {
-  defaultRunnerLaunch,
-  type RunnerLaunchConfig,
-  type RunnerStartTimeouts,
-} from "./runner/launcher";
+import { defaultRunnerLaunch } from "./runner/launcher";
 import { loopbackOrigins, securityMiddleware } from "./security";
-import { type AppServices, createServices, type ServicesOptions } from "./services/container";
-import { ServiceError } from "./services/errors";
+import type { RunningServer, StartServerOptions } from "./server-types";
+import { createServices } from "./services/container";
 import { type Exec, runTool } from "./services/exec";
 import { FILE_RESET_NOTICES, reportFileReset } from "./services/file-reset-notice";
+import { afProjectView } from "./services/projects/af-projects";
+import { runnerHasLiveAfWorker } from "./services/runner-port";
 import { SearchBackfill } from "./services/search/backfill";
-import { createSecretStore, MemorySecretStore, type SecretStore } from "./services/secrets";
+import { createSecretStore, MemorySecretStore } from "./services/secrets";
 import { sessionWorkdir } from "./services/sessions/workdir";
-import type { Locate } from "./services/setup/tool-lookup";
-import type { UtilityService } from "./services/utility";
 import { SettingsStore } from "./settings-store";
 
-export interface StartServerOptions {
-  /**
-   * Port to listen on: 127.0.0.1, or 0.0.0.0 while network access is on (§15.1). 0 picks a
-   * free port; a later switch keeps the port.
-   */
-  port: number;
-  /** Data directory (`~/.codeden` by default; resolve it with `resolveHome`). */
-  dataDir: string;
-  /** Per-install token required on every request (§15). */
-  token: string;
-  /**
-   * How to start the runner. `undefined` = auto-detect (bundle or monorepo source),
-   * `false` = don't use a runner (tests, UI-only work).
-   */
-  runner?: RunnerLaunchConfig | false;
-  /** How long to wait for a runner this server spawns (tests shorten the slow-start note). */
-  runnerStartTimeouts?: RunnerStartTimeouts;
-  /**
-   * No command to the runner gives up sooner than this (tests on a busy machine raise it above
-   * the product's 5-30 s deadlines). Default: each command's own deadline.
-   */
-  runnerRequestTimeoutFloorMs?: number;
-  /** Load the scripted Fake provider in the runner (development and tests). */
-  enableFakeProvider?: boolean;
-  /**
-   * Load the real Claude Code, Codex and OpenCode adapters in a runner this server starts.
-   * Default true, unless `CODEDEN_BUILTIN_PROVIDERS=0` (the server test suite sets it).
-   */
-  builtinProviders?: boolean;
-  /**
-   * Run OpenCode from this executable in a runner this server starts (`--opencode`): an
-   * install outside PATH, or the fake OpenCode in tests.
-   */
-  openCodeExecutable?: string;
-  /** Built web assets to serve; auto-detected when omitted. */
-  webDir?: string;
-  /** Extra allowed origins, e.g. the Vite dev server. */
-  allowedOrigins?: string[];
-  /** Drizzle migrations folder; auto-detected when omitted. */
-  migrationsDir?: string;
-  /** Wait for the runner handshake before resolving. Default false. */
-  waitForRunner?: boolean;
-  /** Called when a client requests shutdown via the API (the CLI exits the process). */
-  onShutdownRequest?: () => void;
-  /** Secret storage: the OS keychain by default; `"memory"` for tests. */
-  secrets?: SecretStore | "memory";
-  /** Utility-model jobs (§7.4); one-shots through the runner's providers by default. */
-  utility?: UtilityService;
-  /** Runs CLI tools (detection, git); injectable for tests. */
-  exec?: Exec;
-  /** Finds claude, codex and gh for the setup checks; injectable for tests. */
-  locate?: Locate;
-  /**
-   * Picks up PATH changes before a setup re-check (default: the Windows registry's `Path`).
-   * Tests that pin PATH pass a no-op.
-   */
-  refreshPath?: () => Promise<unknown>;
-  /** User home for provider config files and the default clone folder. */
-  userHome?: string;
-  /** Where clones go by default (`~/codeden-projects`). */
-  projectsDir?: string;
-  /** How long `ask_user` waits for an answer before returning "pending" (default 4 min). */
-  askUserWaitMs?: number;
-  /** Batching window for live UI updates (default 40ms). */
-  realtimeFlushMs?: number;
-  /**
-   * Image engines for `generate_image` (§12.5). Default: Codex, Gemini and OpenAI, or none
-   * when built-in providers are off (`CODEDEN_BUILTIN_PROVIDERS=0`, the server test suite).
-   */
-  imageEngines?: ImageEngineRegistry;
-  /** Cloud voice API base URLs (tests). */
-  voice?: { elevenLabsBaseUrl?: string; openAiBaseUrl?: string };
-  /** Local Whisper downloads and runtime (tests). */
-  localStt?: ServicesOptions["localStt"];
-  /** Orchestration seams and timings (§8): GitHub/automation ports, wake debounce, ask_pm wait. */
-  orchestration?: ServicesOptions["orchestration"];
-  /**
-   * GitHub (§9): API transport and poll intervals for tests, and `sync: false` to skip
-   * background polling (default on unless `CODEDEN_GITHUB_SYNC=0`).
-   */
-  github?: ServicesOptions["github"] & { sync?: boolean };
-  /** Automations (§10): clock, scheduler timings and file rescans for tests. */
-  automations?: ServicesOptions["automations"];
-  /** Factory loop (§10.1): tick interval, background ticking, a scripted GitHub for tests. */
-  factory?: ServicesOptions["factory"];
-  /** Run first-run detection in the background on launch (default true). */
-  checkSetupOnStart?: boolean;
-  /**
-   * How the hosting process was started and how it restarts into another CodeDen version
-   * (§16). The `codeden` CLI passes it; without it the server counts as running from source.
-   */
-  selfUpdate?: ServicesOptions["selfUpdate"];
-  /** Update check transport and interval (tests). */
-  updates?: ServicesOptions["updates"];
-  /** Worktree cleanup clock and sweep timings (tests). */
-  worktreeCleanup?: ServicesOptions["worktreeCleanup"];
-  /** Automatic retry waits (tests). */
-  autoRetry?: ServicesOptions["autoRetry"];
-  /** Clone URLs and brokered git credentials for sandbox runners (tests inject one). */
-  gitBroker?: ServicesOptions["gitBroker"];
-  /**
-   * Execution backends for projects whose sessions run in sandboxes (`docs/remote-runners.md`
-   * §5): Docker through the `docker` CLI by default; tests script one.
-   */
-  executionBackends?: { docker?: ExecutionBackend };
-  /** How long a new sandbox's runner may take to answer (default 2 minutes). */
-  sandboxConnectTimeoutMs?: number;
-  /** Network interfaces for the address list (tests). */
-  networkInterfaces?: () => InterfaceMap;
-  afdeskFlags?: AfdeskFlagOverrides;
-  afLegacyGuard?: AfLegacyRouteGuard;
-  log?: (message: string) => void;
-}
-
-export interface RunningServer {
-  port: number;
-  /** Base URL, e.g. `http://127.0.0.1:4317`. */
-  url: string;
-  /** URL that authenticates the browser on first load. */
-  launchUrl: string;
-  paths: HomePaths;
-  store: EventStore;
-  database: Database;
-  services: AppServices;
-  /** The home runner's client (none when the runner is off). */
-  runner: RunnerClient | undefined;
-  /** Every runner the server drives, and which one serves each session. */
-  runners: RunnerHub;
-  /** Network access (§15.1): the switch, password, remote sessions and the listener binding. */
-  network: NetworkAccess;
-  /** Stop listening and disconnect from the runner (which keeps running). */
-  close(opts?: { stopRunner?: boolean }): Promise<void>;
-}
+export { createLiveAfLegacyGuard } from "./af/live-legacy-guard";
+export type { RunningServer, StartServerOptions } from "./server-types";
 
 /**
  * Start the CodeDen server (§4.1). This is the only entry point; it imports nothing
@@ -231,6 +87,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     flushMs: opts.realtimeFlushMs,
     updateStatus: () => services.updates.snapshot(),
     artifacts: { artifactForPath: (path) => services.artifacts.artifactForPath(path) },
+    presentDomainEvents: (events) =>
+      presentAfDomainEvents(
+        events,
+        af.projectionStatus() === "ready" ? projectionDb : null,
+        services,
+      ),
   });
   const secrets =
     opts.secrets === "memory"
@@ -251,6 +113,23 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     connectTimeoutMs: opts.sandboxConnectTimeoutMs,
     log,
   });
+
+  const af = wireAfServer(opts, paths.home, {
+    log,
+    detectRegisteredProjectGit: (path) => services.projects.detectRegisteredProjectGit(path),
+    projectView: (projection) =>
+      afProjectView(
+        services.projects.list({ includeArchived: true }),
+        projection,
+        database.db,
+        store,
+      ),
+    onProjectionUpdated: () => hub.broadcastResync("projection_updated"),
+    workerIsActive: (session) => runnerHasLiveAfWorker(runners.forSession(session.id), session.id),
+    getAttachLoop: () => services.afRuntime?.attachLoop,
+  });
+  const { afInvoker, projectionDb, projector, afGuard } = af;
+
   const services = createServices({
     db: database.db,
     store,
@@ -280,10 +159,22 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     autoRetry: opts.autoRetry,
     gitBroker: opts.gitBroker,
     afdeskFlags: opts.afdeskFlags,
-    afLegacyGuard: opts.afLegacyGuard,
-    enableAfRuntime: opts.runner !== false,
+    afLegacyGuard: afGuard,
+    projectionDb: projectionDb ?? undefined,
+    afInvoker,
+    afRuntime:
+      opts.runner !== false && projectionDb
+        ? {
+            db: projectionDb,
+            invoker: af.attachInvoker,
+            getHostId: af.hostId,
+            isProjectionReady: () => af.projectionStatus() === "ready",
+            onBackoffChanged: () => hub.broadcastResync("projection_updated"),
+          }
+        : undefined,
     log,
   });
+  const afStarted = af.start();
   // Find out early whether `generate_image` can be offered to agents.
   void services.images.refresh();
   services.lifecycle.start();
@@ -364,6 +255,20 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         void close({ stopRunner }).then(() => opts.onShutdownRequest?.());
       }, 50);
     },
+    afGuard,
+    projectionDb: projectionDb ?? undefined,
+    inboxState: af.inboxState,
+    afInvoker,
+    hostId: af.hostId,
+    getMachineStateRoot: af.getMachineStateRoot,
+    projectionStatus: af.projectionStatus,
+    refreshProjectDisplay: af.refreshProjectDisplay,
+    prepareProjectGit: af.prepareProjectGit,
+    getContainment: af.getContainment,
+    onAfterOp: () => {
+      void projector?.refresh();
+    },
+    testMode: af.testMode,
   });
   app.route("/api", api);
   const mcp = createMcpHandler({ tokens: services.mcpTokens, registry: services.tools, log });
@@ -372,7 +277,6 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     "/ws",
     upgradeWebSocket(() => hub.handlers()),
   );
-  const afGuard = opts.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const terminals = new TerminalBridge({
     runner: services.runner,
     runners,
@@ -384,37 +288,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     log,
   });
   const stopTerminalEvents = store.subscribe((events) => terminals.onEvents(events));
-  app.get("/ws/pty", async (c, next) => {
-    const query = TerminalQuery.safeParse(c.req.query());
-    if (!query.success)
-      return c.json({ error: { code: "bad_request", message: "Invalid terminal query" } }, 400);
-    if (!query.data.ptyId) {
-      const explicitCwd = c.req.query("cwd");
-      const session = query.data.sessionId
-        ? services.sessionRepo.find(query.data.sessionId)?.session
-        : undefined;
-      const candidateCwds = [
-        ...(explicitCwd ? [explicitCwd] : []),
-        ...(session?.worktreePath ? [session.worktreePath] : []),
-        ...(session ? [session.cwd] : !explicitCwd ? [paths.home] : []),
-      ];
-      try {
-        for (const candidate of candidateCwds) afGuard.assertTerminalOpenAllowed(candidate);
-      } catch (error) {
-        if (error instanceof ServiceError) {
-          return c.json({ error: { code: error.code, message: error.message } }, error.status);
-        }
-        throw error;
-      }
-    }
-    return upgradeWebSocket(() => terminals.handlers(query.data))(c, next);
-  });
+  mountTerminalSocket(app, terminals, services, afGuard);
   const browserBridge = mountBrowserSockets(app, services, log);
   mountWeb(app, findWebDir(opts.webDir));
 
   if (network.store.enabled && !network.store.passwordSet) {
     log("network access is on but no password is set: listening on 127.0.0.1 only");
   }
+  await af.prepareHost();
   port = await listener.listen(opts.port, network.desiredHost());
   baseOrigins = new Set([...loopbackOrigins(port), ...(opts.allowedOrigins ?? [])]);
   const url = `http://127.0.0.1:${port}`;
@@ -466,7 +347,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     else started.catch((error: unknown) => log(`runner: ${String(error)}`));
   }
 
-  void services.afRuntime?.start();
+  void services.afRuntime?.start(afStarted);
 
   // Sessions in containers from before this start continue there, through new links.
   if (isAfdeskFeatureEnabled(flags, "dockerBackend")) void sandboxes.reattach();
@@ -474,6 +355,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   async function close(closeOpts: { stopRunner?: boolean } = {}): Promise<void> {
     closing ??= (async () => {
       const afStopped = services.afRuntime?.stop();
+      af.stop();
       services.lifecycle.stop();
       services.orchestration.stop();
       services.github.stop();
@@ -501,7 +383,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       wss.close();
       await listener.close();
       if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
-      services.afRuntime?.projectionDb.close();
+      af.close();
       database.close();
       rmSync(paths.serverLock, { force: true });
     })();
@@ -519,6 +401,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     runner,
     runners,
     network,
+    projectionDb,
+    afInvoker,
+    afGuard,
+    projector,
+    broadcastResync: (
+      reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",
+    ) => hub.broadcastResync(reason),
+    getProjectionSnapshot: af.getProjectionSnapshot,
     close,
   };
 }

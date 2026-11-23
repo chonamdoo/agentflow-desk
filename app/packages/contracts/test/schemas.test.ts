@@ -7,6 +7,8 @@ import {
   agentEventToNewEvent,
   ClaudeSdkStatus,
   ClientToServerMessage,
+  CloneProjectRequest,
+  CloneProjectResponse,
   CODEDEN_VERSION,
   compareProjects,
   defaultSettings,
@@ -46,6 +48,13 @@ function roundTrip<T>(schema: { parse: (v: unknown) => T }, value: unknown): T {
   expect(second).toEqual(first);
   return second;
 }
+
+it("round-trips standalone project cloning without a project ID", () => {
+  const request = { url: "owner/repo" };
+  const response = { path: "/work/repo" };
+  expect(roundTrip(CloneProjectRequest, request)).toEqual(request);
+  expect(roundTrip(CloneProjectResponse, response)).toEqual(response);
+});
 
 describe("agent events", () => {
   it("round-trips one of every event type", () => {
@@ -193,8 +202,23 @@ describe("persisted events", () => {
         sessionId: null,
         payload: { project: { ...sampleProject, pinned: true, sortOrder: 3 } },
       },
+      {
+        type: "project.rekeyed",
+        sessionId: null,
+        payload: { fromId: "legacy-id", toId: "af-a", path: "/repos/a", sortOrder: 0 },
+      },
+      {
+        type: "project.rekeyed",
+        sessionId: null,
+        payload: { fromId: "legacy-id", toId: "af-a" },
+      },
       { type: "projects.reordered", sessionId: null, payload: { projectIds: ["p2", "p1"] } },
       { type: "session.created", sessionId: "s1", payload: { session: sampleSession } },
+      {
+        type: "session.updated",
+        sessionId: "s1",
+        payload: { session: sampleSession, originalProjectId: "pre-rekey-project" },
+      },
       { type: "inbox.created", sessionId: "s1", payload: { item: sampleInboxItem } },
       { type: "automation.saved", sessionId: null, payload: { automation: sampleAutomation } },
       {
@@ -564,7 +588,8 @@ describe("ui websocket", () => {
     roundTrip(ServerToClientMessage, { type: "resync", reason: "gap", seq: 10 });
   });
 
-  it("round-trips a snapshot", () => {
+  it.each([true, false, null])("round-trips a snapshot with kit difference %s", (differs) => {
+    const card = { key: "card:refused", card_state: "CANCELLED", refused: "dirty_leader" };
     roundTrip(Snapshot, {
       seq: 3,
       serverVersion: CODEDEN_VERSION,
@@ -575,6 +600,19 @@ describe("ui websocket", () => {
       archivedSessionCounts: { [sampleProject.id]: 4 },
       inbox: [sampleInboxItem],
       automations: [sampleAutomation],
+      af: {
+        projects: [
+          {
+            id: sampleProject.id,
+            path: sampleProject.path,
+            kit: { version: null, digest: null, capabilities: [], differs_from_machine: differs },
+            cards: [card],
+            runs: [],
+          },
+        ],
+        cards: [card],
+        runs: [],
+      },
       runner: {
         state: "connected",
         runnerId: "r",

@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import {
   type AfBoardAllSnapshot,
+  hasCompleteWorktreeProjection,
   type ProjectionDb,
   parseBoardSnapshot,
   SnapshotValidationError,
@@ -71,6 +72,8 @@ export interface ProjectorStats {
   lastRefreshAt: number | null;
   lastReconcileAt: number | null;
 }
+
+type ProjectionStatus = "pending" | "unavailable" | "ready";
 
 export interface ProjectorOptions {
   db: ProjectionDb;
@@ -145,6 +148,7 @@ export class Projector {
   private watchStartCount = 0;
   private lastRefreshAt: number | null = null;
   private lastReconcileAt: number | null = null;
+  private boardStatus: ProjectionStatus = "pending";
 
   constructor(options: ProjectorOptions) {
     this.db = options.db;
@@ -175,6 +179,8 @@ export class Projector {
     const epoch = this.lifecycleEpoch;
     this.started = true;
     this.stopped = false;
+    this.boardStatus = "pending";
+    this.lastRefreshAt = null;
     this.watchStatus = "idle";
     this.consecutiveErrors = 0;
     this.inboxAlert = false;
@@ -205,6 +211,7 @@ export class Projector {
     this.lifecycleEpoch += 1;
     this.stopped = true;
     this.started = false;
+    this.boardStatus = "unavailable";
     this.startPromise = null;
     this.watchStatus = "stopped";
     this.pendingRefresh = false;
@@ -284,6 +291,14 @@ export class Projector {
       this.inFlightReconcile = reconcilePromise;
     }
     return reconcilePromise;
+  }
+
+  isWorktreeProjectionReady(): boolean {
+    return this.boardStatus === "ready";
+  }
+
+  projectionStatus(): ProjectionStatus {
+    return this.boardStatus;
   }
 
   getWatchState(): WatchState {
@@ -382,6 +397,7 @@ export class Projector {
       });
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
       if (result.timedOut || result.code !== 0) {
+        this.boardStatus = "unavailable";
         this.safeReportError(
           new Error(
             `af status --all --board failed (code=${result.code}, timedOut=${result.timedOut}): ${result.stderr}`,
@@ -393,9 +409,11 @@ export class Projector {
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
       try {
         this.db.applySnapshot(snapshot);
+        this.boardStatus = hasCompleteWorktreeProjection(snapshot) ? "ready" : "unavailable";
         this.lastRefreshAt = Date.now();
         this.safeNotifySnapshot(snapshot);
       } catch (applyErr) {
+        this.boardStatus = "unavailable";
         if (applyErr instanceof SnapshotValidationError) {
           this.lastRefreshAt = Date.now();
           this.safeNotifySnapshot(applyErr.committedSnapshot);
@@ -404,6 +422,7 @@ export class Projector {
       }
     } catch (err) {
       if (!this.stopped && this.lifecycleEpoch === epoch) {
+        this.boardStatus = "unavailable";
         this.safeReportError(err);
       }
     }

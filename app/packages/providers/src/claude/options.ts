@@ -21,8 +21,7 @@ import {
 import { agentEnv } from "../util/agent-env";
 import { logSpawn, ownNodeEnv, type ResolvedCommand } from "../util/exec";
 import { explicitModel } from "../util/model";
-import type { AfScope } from "../util/scope";
-import { wrapperScript } from "../util/scope";
+import { type AfScope, clearScopeStatus, wrapperScript } from "../util/scope";
 import type { ScopedWorkerLaunch } from "../util/worker-launch";
 import { permissionModeFor } from "./permissions";
 import { EDIT_TOOLS } from "./tools";
@@ -118,6 +117,7 @@ export interface QueryOptionsInput {
   abortController?: AbortController;
   resume?: string;
   stderr?: (data: string) => void;
+  onSpawn?: (child: ChildProcess) => void;
   workerLaunch?: ScopedWorkerLaunch;
   /**
    * The session's MCP servers as a private file (`writePrivateMcpConfig` with `{ mcpServers }`),
@@ -184,9 +184,10 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
       ...(session.systemPrompt ? { append: session.systemPrompt } : {}),
     },
     env: claudeEnv(session.env),
-    ...(input.workerLaunch || pinnedPath || process.env.AFDESK_TEST === "1"
+    ...(input.workerLaunch || pinnedPath || process.env.AFDESK_TEST === "1" || input.onSpawn
       ? {
           spawnClaudeCodeProcess: (spawnOpts: SpawnOptionsLike) => {
+            if (session.afScope) clearScopeStatus(session.afScope);
             const env = pinnedPath ? withoutPath(spawnOpts.env) : spawnOpts.env;
             const child: ChildProcess = spawn(spawnOpts.command, spawnOpts.args, {
               cwd: spawnOpts.cwd,
@@ -201,6 +202,7 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
             if (input.stderr) {
               child.stderr?.on("data", (chunk: Buffer | string) => input.stderr?.(String(chunk)));
             }
+            input.onSpawn?.(child);
             logSpawn(child.pid, spawnOpts.command, session.sessionId);
             return child as unknown as ReturnType<NonNullable<Options["spawnClaudeCodeProcess"]>>;
           },

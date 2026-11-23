@@ -1,7 +1,7 @@
 import type { AfdeskFeature } from "../afdesk-flags";
 
 /** HTTP status codes services may signal. */
-export type ServiceStatus = 400 | 403 | 404 | 409 | 413 | 415 | 422 | 500 | 502 | 503;
+export type ServiceStatus = 400 | 403 | 404 | 409 | 413 | 415 | 422 | 500 | 502 | 503 | 504;
 
 /**
  * An expected failure with a machine-readable code. Routes turn it into
@@ -12,8 +12,9 @@ export class ServiceError extends Error {
     readonly status: ServiceStatus,
     readonly code: string,
     message: string,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "ServiceError";
   }
 }

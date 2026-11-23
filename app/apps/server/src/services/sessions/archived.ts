@@ -75,7 +75,7 @@ function parseCursor(cursor: string): { at: string; id: string } {
  */
 export function archivedSessionsPage(
   db: Db,
-  projectId: string,
+  projectIds: string[],
   query: ArchivedSessionsQuery,
 ): ArchivedSessionsPage {
   const after = query.cursor ? parseCursor(query.cursor) : null;
@@ -84,7 +84,7 @@ export function archivedSessionsPage(
     .from(sessions)
     .where(
       and(
-        eq(sessions.projectId, projectId),
+        inArray(sessions.projectId, projectIds),
         eq(sessions.role, "agent"),
         isNotNull(sessions.archivedAt),
         after
