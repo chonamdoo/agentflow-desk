@@ -200,7 +200,7 @@ describe("AfAttachLoop worker execution", () => {
     },
   );
 
-  it("preserves the count when delayed startup evidence leaves runtime uncertain", async () => {
+  it("counts a fast exit after execution starts more than 10 seconds after admission", async () => {
     await loop.tick();
     signal(latestSession, "exited");
     start = (sessionId) => {
@@ -209,6 +209,6 @@ describe("AfAttachLoop worker execution", () => {
     };
     await loop.tick();
     signal(latestSession, "exited");
-    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
+    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(2);
   });
 });

@@ -2,11 +2,13 @@ import type { ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import type { Options, Query } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvent, SessionOptions } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildQueryOptions } from "../src/claude/options";
 import { ClaudeSession } from "../src/claude/session";
+import { shellQuote } from "../src/util/scope";
 
 function stubSdk() {
   const launches: Options[] = [];
@@ -242,6 +244,57 @@ describe("Claude worker under af scope exec", () => {
     expect(onWorkerStarted).toHaveBeenCalledTimes(1);
     expect(session.processExit?.error.detail).toBe("worker error");
   });
+
+  it.each([false, true])(
+    "uses CLI startup messages for npm execution evidence (entry exists: %s)",
+    async (exists) => {
+      const fakeAf = join(import.meta.dirname, "fixtures", "fake-af", "af");
+      const pinnedAf = join(dir, "af");
+      writeFileSync(
+        pinnedAf,
+        `#!/bin/sh\nPATH=${shellQuote(dirname(process.execPath))} exec ${shellQuote(fakeAf)} "$@"\n`,
+        { mode: 0o700 },
+      );
+      const script = join(dir, "claude.mjs");
+      if (exists) {
+        writeFileSync(
+          script,
+          'console.log(JSON.stringify({ type: "system", subtype: "init" }));\n',
+        );
+      }
+      const sdk = stubSdk();
+      const onWorkerStarted = vi.fn();
+      const session = new ClaudeSession(base(scoped(pinnedAf)), {
+        executable: { kind: "node-script", path: script, script },
+        query: (params) => {
+          const q = sdk.query(params);
+          const command = params.options?.pathToClaudeCodeExecutable;
+          const spawn = params.options?.spawnClaudeCodeProcess;
+          if (!command || !spawn) throw new Error("Expected the scoped worker launcher");
+          const child = spawn({
+            command,
+            args: [],
+            cwd: dir,
+            env: {},
+            signal: new AbortController().signal,
+          });
+          const stdout = child.stdout;
+          if (!stdout) throw new Error("Expected CLI stdout");
+          const lines = createInterface({ input: stdout });
+          q[Symbol.asyncIterator] = async function* () {
+            for await (const line of lines) yield JSON.parse(line);
+          };
+          return q;
+        },
+        onWorkerStarted,
+      });
+      sessions.push(session);
+
+      await vi.waitFor(() => expect(session.events.isClosed).toBe(true));
+      expect(onWorkerStarted).toHaveBeenCalledTimes(exists ? 1 : 0);
+      if (!exists) expect(session.processExit?.error.detail).toContain("MODULE_NOT_FOUND");
+    },
+  );
 
   it("opens a regular session with the SDK's own spawn and no wrapper", () => {
     const sdk = stubSdk();

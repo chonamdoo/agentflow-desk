@@ -51,6 +51,8 @@ export interface TreeCleanup {
   rootEndedAt?: number;
   windowsRootTerminationRequested?: true;
   windowsUnverified?: number[];
+  /** Live census candidates with unresolved ancestry. They block takeover and cannot be signaled. */
+  windowsCensusUnverified?: number[];
   sessionObservedAt?: number;
 }
 

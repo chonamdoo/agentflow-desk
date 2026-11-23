@@ -1,5 +1,6 @@
 import type { ConfirmTreeOptions, KillTreeOps, VerifyProcess } from "./kill-tree";
 import { hasPending, type ProcessEntry, sameProcessStart, treeIn } from "./tree-inventory";
+import { possibleWindowsSurvivors } from "./windows-census";
 import {
   WINDOWS_TREE_TIMEOUT_MS,
   windowsAncestryRows,
@@ -92,6 +93,7 @@ async function confirmWindowsTree(
   const verifiedPrevious = windowsRootTerminationRequested || rootEndedAt !== undefined;
   const known = new Map(verifiedPrevious ? previous?.known.map((row) => [identity(row), row]) : []);
   const unverified = new Set(verifiedPrevious ? previous?.windowsUnverified : []);
+  let censusUnverified = new Set(previous?.windowsCensusUnverified);
   const save = (root: ProcessEntry) =>
     confirm.cleanup?.save({
       platform: "win32",
@@ -101,6 +103,7 @@ async function confirmWindowsTree(
       rootEndedAt,
       windowsRootTerminationRequested,
       windowsUnverified: [...unverified],
+      ...(censusUnverified.size > 0 ? { windowsCensusUnverified: [...censusUnverified] } : {}),
     });
   if (expected && !previous) {
     if (
@@ -118,6 +121,13 @@ async function confirmWindowsTree(
   const root = expected ?? rows?.find((row) => row.pid === pid);
   if (!rows || !root || root.startedAt === null) return false;
   known.set(identity(root), root);
+  const checkCensus = (current: ReadonlyMap<number, ProcessEntry>) => {
+    const possible = possibleWindowsSurvivors(current, root, known.values(), rootEndedAt);
+    for (const candidate of censusUnverified) {
+      if (!current.has(candidate) && ops.isAlive(candidate)) possible.add(candidate);
+    }
+    censusUnverified = possible;
+  };
   const collect = (
     inventory: readonly ProcessEntry[],
     at: number,
@@ -181,6 +191,8 @@ async function confirmWindowsTree(
       rootObservedAt = Math.max(rootObservedAt, rootRecheckedAt);
       collect(firstRows, firstObservedAt, new Map(rows.map((row) => [row.pid, row])));
       if (firstRows !== rows) collect(rows, observedAt);
+      checkCensus(current);
+      if (firstRows !== rows) checkCensus(new Map(rows.map((row) => [row.pid, row])));
       if (root.windowsCreationTime) windowsRootTerminationRequested = true;
       save(root);
       if (deadline.remaining() <= 0) return false;
@@ -202,7 +214,9 @@ async function confirmWindowsTree(
       const mayStillBeAlive = (candidate: number) =>
         current.has(candidate) || ops.isAlive(candidate);
       const descendants = [...known.values()].filter((row) => row.pid !== pid);
+      checkCensus(current);
       if (
+        censusUnverified.size > 0 ||
         [...unverified].some(mayStillBeAlive) ||
         hasPending(descendants, current, mayStillBeAlive)
       ) {
@@ -244,11 +258,15 @@ async function confirmWindowsTree(
       const mayStillBeAlive = (candidate: number) =>
         current.has(candidate) || ops.isAlive(candidate);
       for (const child of unverified) if (!mayStillBeAlive(child)) unverified.delete(child);
+      checkCensus(current);
       save(root);
       if (deadline.remaining() <= 0) return false;
       const descendants = [...known.values()].filter((row) => row.pid !== pid);
       const empty =
-        !sameRoot && unverified.size === 0 && !hasPending(descendants, current, mayStillBeAlive);
+        !sameRoot &&
+        unverified.size === 0 &&
+        censusUnverified.size === 0 &&
+        !hasPending(descendants, current, mayStillBeAlive);
       if (empty && sawEmptyRecoveryInventory) return;
       sawEmptyRecoveryInventory = empty;
       const targets = descendants.filter(

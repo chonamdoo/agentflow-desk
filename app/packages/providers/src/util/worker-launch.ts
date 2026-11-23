@@ -10,13 +10,11 @@ const [, , proof, electron, command, ...args] = process.argv;
 const env = { ...process.env };
 if (electron !== 'true') delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(command, args, { env, stdio: 'inherit' });
-const forwards = new Map();
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']) {
-  const forward = () => child.kill(signal);
-  forwards.set(signal, forward);
-  process.on(signal, forward);
-}
-child.once('spawn', () => {
+const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'];
+// Terminal signals already reach the worker, and af owns scoped descendant cleanup.
+const waitForChild = () => {};
+for (const signal of signals) process.on(signal, waitForChild);
+if (proof) child.once('spawn', () => {
   try { writeSync(2, proof); } catch {}
 });
 child.once('error', (error) => {
@@ -24,7 +22,7 @@ child.once('error', (error) => {
   process.exitCode = 127;
 });
 child.once('exit', (code, signal) => {
-  for (const [name, forward] of forwards) process.off(name, forward);
+  for (const name of signals) process.off(name, waitForChild);
   process.exitCode = signal ? 128 + constants.signals[signal] : code;
   if (signal) process.kill(process.pid, signal);
 });
@@ -32,14 +30,33 @@ child.once('exit', (code, signal) => {
 
 export class ScopedWorkerLaunch {
   private readonly proof = `\n${randomUUID()}\n`;
+  private started = false;
   finished?: Promise<void>;
 
-  constructor(private readonly onStarted: () => void) {}
+  constructor(
+    private readonly onStarted: () => void,
+    private readonly nativeSpawn: boolean,
+  ) {}
+
+  reportStarted(): void {
+    if (this.started) return;
+    this.started = true;
+    this.onStarted();
+  }
 
   command(file: string, args: readonly string[], keepElectron = false): [string, string[]] {
     return [
       process.execPath,
-      ["-e", launchWorker, "--", "worker", this.proof, String(keepElectron), file, ...args],
+      [
+        "-e",
+        launchWorker,
+        "--",
+        "worker",
+        this.nativeSpawn ? this.proof : "",
+        String(keepElectron),
+        file,
+        ...args,
+      ],
     ];
   }
 
@@ -51,7 +68,7 @@ export class ScopedWorkerLaunch {
     const proof = this.proof;
     let pending = "";
     let confirmed = false;
-    const onStarted = this.onStarted;
+    const reportStarted = () => this.reportStarted();
     stderr.setEncoding("utf8");
     const filtered = new Transform({
       decodeStrings: false,
@@ -63,7 +80,7 @@ export class ScopedWorkerLaunch {
           confirmed = true;
           const diagnostic = pending.slice(0, index) + pending.slice(index + proof.length);
           pending = "";
-          onStarted();
+          reportStarted();
           complete.resolve();
           return done(null, diagnostic);
         }

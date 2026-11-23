@@ -22,6 +22,7 @@ export const RunnerEvent = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("session.process"),
     sessionId: Id,
+    /** `worker_started` timestamps the runner's first execution witness for this scoped session. */
     state: z.enum(["starting", "ready", "worker_started", "exited", "crashed"]),
     exitCode: z.int().nullable().optional(),
     error: ErrorInfo.optional(),

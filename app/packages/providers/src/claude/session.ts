@@ -366,7 +366,10 @@ export class ClaudeSession implements ProviderSession {
     const preToolUse = policyHook(this.policy, this.shell);
     const workerLaunch =
       this.opts.afScope && this.config.onWorkerStarted
-        ? new ScopedWorkerLaunch(this.config.onWorkerStarted)
+        ? new ScopedWorkerLaunch(
+            this.config.onWorkerStarted,
+            this.config.executable.kind === "native",
+          )
         : undefined;
     let q: Query;
     try {
@@ -428,10 +431,12 @@ export class ClaudeSession implements ProviderSession {
         this.mapper.handle(message);
         this.afterMessage(message);
         const type = str(message, "type");
+        const initialized = type === "system" && str(message, "subtype") === "init";
+        if (initialized) workerLaunch?.reportStarted();
         if (type === "rate_limit_event") this.planUsage.noteEvent(message);
         if (type === "result") this.reportPlanUsage(q);
         // Init lists the servers without errors, often while some still connect.
-        if (type === "result" || (type === "system" && str(message, "subtype") === "init")) {
+        if (type === "result" || initialized) {
           this.mcpStatus.refresh();
         }
       }

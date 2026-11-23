@@ -33,7 +33,9 @@ export async function startAppServer(
 ): Promise<{ rpc: CodexRpc; info: InitializeResponse }> {
   const env = agentEnv(opts.env);
   const workerLaunch =
-    opts.scope && opts.onWorkerStarted ? new ScopedWorkerLaunch(opts.onWorkerStarted) : undefined;
+    opts.scope && opts.onWorkerStarted
+      ? new ScopedWorkerLaunch(opts.onWorkerStarted, exe.kind === "native")
+      : undefined;
   const child = spawnResolved(
     exe,
     ["app-server"],
@@ -63,6 +65,7 @@ export async function startAppServer(
   };
   try {
     const info = await rpc.request<InitializeResponse>("initialize", params);
+    if (typeof info?.userAgent === "string") workerLaunch?.reportStarted();
     rpc.notify("initialized");
     return { rpc, info };
   } catch (error) {

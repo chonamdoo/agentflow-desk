@@ -109,16 +109,22 @@ describe("Codex worker under af scope exec", () => {
     expect(onWorkerStarted).toHaveBeenCalled();
   });
 
-  it.each(["no exec", "failed exec", "silent provider exit"] as const)(
+  it.each(["no exec", "failed exec", "missing npm entry", "silent provider exit"] as const)(
     "distinguishes worker execution from an admitted start (%s)",
     async (scenario) => {
       const onWorkerStarted = vi.fn();
       const path = join(dir, "provider");
-      if (scenario !== "failed exec") writeFileSync(path, "#!/bin/sh\nexit 7\n", { mode: 0o700 });
+      const script = join(dir, "missing.mjs");
+      if (scenario === "no exec" || scenario === "silent provider exit") {
+        writeFileSync(path, "#!/bin/sh\nexit 7\n", { mode: 0o700 });
+      }
       const env: Record<string, string> =
         scenario === "no exec" ? { FAKE_AF_STOP_AFTER_ADMISSION: "1" } : {};
       const session = new CodexSession(options(true, env), {
-        executable: { kind: "native", path },
+        executable:
+          scenario === "missing npm entry"
+            ? { kind: "node-script", path: process.execPath, script }
+            : { kind: "native", path },
         onWorkerStarted,
       });
       open.push(session);
@@ -126,6 +132,9 @@ describe("Codex worker under af scope exec", () => {
       await expect(session.start()).rejects.toThrow("codex app-server exited");
       expect(JSON.parse(readFileSync(statusFile, "utf8"))).toEqual({ scope: "admitted" });
       expect(initializes()).toBe(0);
+      if (scenario === "missing npm entry") {
+        expect(session.processExit?.error.detail).toContain("MODULE_NOT_FOUND");
+      }
       expect(onWorkerStarted).toHaveBeenCalledTimes(scenario === "silent provider exit" ? 1 : 0);
     },
   );

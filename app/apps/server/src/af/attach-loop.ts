@@ -84,7 +84,7 @@ export class AfAttachLoop {
   private readonly sessionToCardMap = new Map<string, string>();
   private readonly cardToSessionMap = new Map<string, string>();
   private readonly sessionStatusFiles = new Map<string, string>();
-  private readonly workerStarts = new Map<string, { admittedAt: number; observedAt: number }>();
+  private readonly workerStarts = new Map<string, number>();
   private readonly sessionTokens = new Map<string, string>();
   private readonly cardDetails = new Map<string, CardIdentity>();
   private readonly statusDir: string;
@@ -197,7 +197,7 @@ export class AfAttachLoop {
       }
       const sessionId = this.cardToSessionMap.get(key);
       if (!sessionId || !hostedSessions.has(sessionId)) continue;
-      const startedAt = this.workerStarts.get(sessionId)?.observedAt;
+      const startedAt = this.workerStarts.get(sessionId);
       if (startedAt !== undefined && statusRequestedAt - startedAt > this.fastExitThresholdMs) {
         this.backoffStates.delete(key);
       }
@@ -566,7 +566,7 @@ export class AfAttachLoop {
         Math.floor(status.admittedAt) <= observedAt &&
         !this.workerStarts.has(event.sessionId)
       ) {
-        this.workerStarts.set(event.sessionId, { admittedAt: status.admittedAt, observedAt });
+        this.workerStarts.set(event.sessionId, observedAt);
       }
       return;
     }
@@ -589,13 +589,12 @@ export class AfAttachLoop {
   }
 
   private recordScopedExit(sessionId: string, compositeKey: string, info: WorkerExitInfo): void {
-    const start = this.workerStarts.get(sessionId);
-    if (!start || !(start.observedAt <= info.exitedAt)) return;
-    if (info.exitedAt - start.observedAt > this.fastExitThresholdMs) {
+    const startedAt = this.workerStarts.get(sessionId);
+    if (startedAt === undefined || !(startedAt <= info.exitedAt)) return;
+    if (info.exitedAt - startedAt > this.fastExitThresholdMs) {
       this.backoffStates.delete(compositeKey);
       return;
     }
-    if (info.exitedAt - start.admittedAt > this.fastExitThresholdMs) return;
     this.recordWorkerExit(compositeKey, info);
   }
 

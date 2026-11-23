@@ -80,6 +80,10 @@ export function readTreeCleanup(lockFile: string, lock: RunnerLock): TreeCleanup
     (tree.windowsUnverified !== undefined &&
       (!Array.isArray(tree.windowsUnverified) ||
         !tree.windowsUnverified.every((pid) => Number.isSafeInteger(pid) && pid > 1))) ||
+    (tree.windowsCensusUnverified !== undefined &&
+      (tree.platform !== "win32" ||
+        !Array.isArray(tree.windowsCensusUnverified) ||
+        !tree.windowsCensusUnverified.every((pid) => Number.isSafeInteger(pid) && pid > 1))) ||
     (tree.platform !== undefined && tree.platform !== "win32") ||
     (tree.sessionObservedAt !== undefined && !Number.isFinite(tree.sessionObservedAt))
   )
