@@ -4953,7 +4953,9 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     }
     if action == "already_done" {
         let mut body = json!({"already": "done"});
-        attach_guarantee(&mut body, &w.common, &run);
+        if cfg!(target_os = "macos") && crate::scope::run_is_grade_d(&w.common, &run) {
+            body["guarantee"] = json!("best_effort");
+        }
         return Ok((line(&body), 0));
     }
     let mut body = json!({

@@ -130,6 +130,7 @@ class GradeDCell:
     seam_bin: Path
     default_bin: Path
     done_capable: bool = False
+    grade: str = "D"
     _procs: list[subprocess.Popen] = field(default_factory=list)
     _extra_pids: dict[int, int] = field(default_factory=dict)
     origins: dict[str, str] = field(default_factory=dict)
