@@ -5892,16 +5892,11 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
     let mut args = args.iter().skip(1).map(String::as_str).peekable();
     let mut source = None;
     let mut preloads = LockNeeds::default();
-    let mut can_inspect_inline = true;
+    let mut test_runner = false;
     while let Some(arg) = args.next() {
-        if arg == "-" || arg == "--" {
-            if source.is_none() && arg == "--" && args.peek().is_some_and(|v| *v != "-") {
-                return NodeInvocation::File;
-            }
-            break;
-        }
-        if !arg.starts_with('-') {
-            if source.is_none() {
+        if arg == "--" || !arg.starts_with('-') || arg == "-" {
+            let entry = if arg == "--" { args.next() } else { Some(arg) };
+            if source.is_none() && entry.is_some_and(|v| !v.is_empty() && v != "-") {
                 return NodeInvocation::File;
             }
             break;
@@ -5916,79 +5911,88 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
         } else {
             flag
         };
+        let boolean_name = flag
+            .strip_prefix("--no-")
+            .or_else(|| flag.strip_prefix("--"));
+        let mut option_value = || match value {
+            Some("") => None,
+            Some(value) => Some(value),
+            None => args.next_if(|arg| !arg.starts_with('-')),
+        };
         match (flag, value) {
-            ("-v", None) | ("--version", _) if can_inspect_inline => {
-                return NodeInvocation::Version;
-            }
-            ("--run" | "--prof-process" | "--experimental-sea-config", _) => {
-                return NodeInvocation::Other;
-            }
+            ("-v", None) | ("--version", _) => return NodeInvocation::Version,
+            ("--test", _) => test_runner = true,
+            ("--no-test", _) => test_runner = false,
+            ("--inspect", None) => {}
             (
-                "--no-warnings"
-                | "--enable-source-maps"
-                | "--trace-deprecation"
-                | "--trace-sync-io"
-                | "--trace-uncaught"
-                | "--trace-warnings"
-                | "--no-deprecation"
-                | "--pending-deprecation"
-                | "--throw-deprecation",
-                None,
-            ) => {}
-            ("-C", None) | ("--conditions" | "--disable-warning" | "--redirect-warnings", _) => {
-                if value
-                    .or_else(|| args.next_if(|v| !v.starts_with('-')))
-                    .is_none_or(str::is_empty)
-                {
+                "--inspect"
+                | "--max-old-space-size"
+                | "--max-semi-space-size"
+                | "--stack-trace-limit",
+                Some(v),
+            ) if !v.is_empty() => {}
+            ("-C", None)
+            | (
+                "--conditions"
+                | "--disable-warning"
+                | "--inspect-port"
+                | "--redirect-warnings"
+                | "--title"
+                | "--trace-require-module"
+                | "--unhandled-rejections",
+                _,
+            ) => {
+                if option_value().is_none() {
                     return NodeInvocation::Other;
                 }
             }
             ("--input-type", _) => {
                 if !matches!(
-                    value.or_else(|| args.next()),
+                    option_value(),
                     Some("module" | "commonjs" | "module-typescript" | "commonjs-typescript")
                 ) {
-                    can_inspect_inline = false;
+                    return NodeInvocation::Other;
                 }
             }
-            ("--print", Some(_)) => {}
-            ("-p" | "--print", None) => {
-                if let Some(code) = args.next_if(|v| !v.starts_with('-')) {
+            ("-p", None) | ("--print", _) => {
+                if let Some(code) = args.next_if(|v| !v.is_empty() && !v.starts_with('-')) {
                     source = Some(code);
                 }
             }
             ("-e" | "-pe", None) | ("--eval", _) => {
-                let Some(code) = value.or_else(|| args.next_if(|v| !v.starts_with('-'))) else {
+                let Some(code) = option_value() else {
                     return NodeInvocation::Other;
                 };
                 source = Some(code);
             }
             ("-r", None) | ("--require" | "--import" | "--loader" | "--experimental-loader", _) => {
-                let Some(module) = value.or_else(|| args.next_if(|v| !v.starts_with('-'))) else {
+                let Some(module) = option_value().filter(|v| !v.is_empty()) else {
                     return NodeInvocation::Other;
                 };
                 preloads.add_node_module(module);
             }
-            (
-                "--build-snapshot"
-                | "--build-snapshot-config"
-                | "--check"
-                | "--completion-bash"
-                | "--help"
-                | "--test"
-                | "--v8-options"
-                | "--watch"
-                | "--watch-path",
-                _,
-            ) => {
-                can_inspect_inline = false;
-            }
-            (flag, Some(_)) if flag.starts_with("--") && flag.len() > 2 => {}
-            _ => can_inspect_inline = false,
+            _ if matches!(
+                boolean_name,
+                Some(
+                    "deprecation"
+                        | "enable-source-maps"
+                        | "pending-deprecation"
+                        | "throw-deprecation"
+                        | "trace-deprecation"
+                        | "trace-exit"
+                        | "trace-sync-io"
+                        | "trace-tls"
+                        | "trace-uncaught"
+                        | "trace-warnings"
+                        | "warnings"
+                )
+            ) => {}
+            (_, None) if matches!(boolean_name, Some("expose-gc" | "jitless")) => {}
+            _ => return NodeInvocation::Other,
         }
     }
     match source {
-        Some(code) if can_inspect_inline => NodeInvocation::Inline(code, preloads),
+        Some(code) if !test_runner => NodeInvocation::Inline(code, preloads),
         _ => NodeInvocation::Other,
     }
 }
@@ -7242,6 +7246,96 @@ mod k30_r4_tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_option_prefixes_preserve_source_and_argument_boundaries() {
+        let python = "require('node:child_process').execFileSync('python')";
+        let builtin = "require('node:path')";
+        let cases: &[(&[&str], LockNeeds)] = &[
+            (
+                &["--trace-exit", "--require", "node:path", "-e", python],
+                LockNeeds::BOTH,
+            ),
+            (
+                &[
+                    "--no-trace_exit",
+                    "--jitless",
+                    "--title",
+                    "k30",
+                    "--unhandled-rejections",
+                    "strict",
+                    "--max-old-space-size=128",
+                    "--eval",
+                    python,
+                ],
+                LockNeeds::BOTH,
+            ),
+            (
+                &["--trace-require-module", "all", "-e", builtin],
+                LockNeeds::default(),
+            ),
+            (
+                &["--print=ignored", builtin, "arg", "-e", python],
+                LockNeeds::default(),
+            ),
+            (
+                &["--trace-exit", "gate.cjs", "--run", "lint"],
+                LockNeeds::BOTH,
+            ),
+            (
+                &["--trace-exit", "--", "gate.cjs", "-e", python],
+                LockNeeds::BOTH,
+            ),
+            (&["--input-type=commonjs", "gate.cjs"], LockNeeds::BOTH),
+            (&["-e", builtin, "--", "-e", python], LockNeeds::default()),
+            (
+                &["--title", "k30", "-e", builtin, "arg", "-e", python],
+                LockNeeds::default(),
+            ),
+            (&["--title", "", "-e", python], LockNeeds::BOTH),
+            (&["--title=", "-e", python], LockNeeds::NPM),
+            (&["-c", "gate.cjs"], LockNeeds::NPM),
+            (&["--watch-path", "src", "gate.cjs"], LockNeeds::NPM),
+            (&["--build-snapshot", "--", "gate.cjs"], LockNeeds::NPM),
+            (&["--test", "-e", python], LockNeeds::NPM),
+            (
+                &["--experimental-default-config-file", "-e", python],
+                LockNeeds::NPM,
+            ),
+            (&["--unknown-mode=config", "-e", python], LockNeeds::NPM),
+            (&["--unknown-mode", "config", "-e", python], LockNeeds::NPM),
+            (&["--title", "--", "gate.cjs"], LockNeeds::NPM),
+            (
+                &["--max-old-space-size", "128", "-e", python],
+                LockNeeds::NPM,
+            ),
+            (&["--", "-", "-e", python], LockNeeds::NPM),
+        ];
+        for &(args, expected) in cases {
+            let argv: Vec<_> = std::iter::once("node")
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(LockNeeds::for_node_argv(&argv), expected, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn shell_node_option_prefix_keeps_observe_lock_projection() {
+        let gate = test_gate(
+            "observe",
+            &[
+                "sh",
+                "-ec",
+                "node --trace-exit --title k30 -e 'require(\"node:child_process\").execFileSync(\"python\")'",
+            ],
+            GateMode::Observe,
+        );
+        assert_eq!(
+            LockNeeds::for_gate_in_checkout(&gate, Path::new("."), ".", &BTreeSet::new()),
+            LockNeeds::BOTH
+        );
     }
 
     #[test]
