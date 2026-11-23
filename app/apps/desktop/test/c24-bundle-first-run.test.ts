@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -20,7 +21,7 @@ import {
   vendorPlatformKey,
   verifyVendorAfBundle,
 } from "../scripts/af-bundle.mjs";
-import { ensureBundledAfInstalled } from "../src/main/first-run";
+import { ensureBundledAfInstalled, resolveBundledAfBinary } from "../src/main/first-run";
 import {
   boundedQuitStopBudget,
   QUIT_SERVER_WAIT_MS,
@@ -208,6 +209,12 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     expect(second?.installedBinary).toBe(expectedAf);
     expect(second?.pathHint).toBeNull();
     expect(second?.scopeInitPrompt).toBeNull();
+    expect(second?.toolsResolveOk).toBe(true);
+    const allCalls = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[] });
+    expect(allCalls.filter((call) => call.args[0] === "tools")).toHaveLength(1);
   });
 
   it("merges login-shell PATH before state-root and tools resolve, replaces directory targets, and enforces runtime sha256", async () => {
@@ -362,6 +369,11 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     expect(exactLock.af?.path).toBe(exactSpaceResult?.installedBinary);
     expect(exactLock.af?.path).toContain("상태 루트 with spaces");
 
+    const versionedAfx = join(dirname(exactSpaceResult?.installedBinary ?? ""), "afx");
+    const currentAfx = join(exactSpaceResult?.currentLink ?? "", "afx");
+    expect(execFileSync(versionedAfx, ["--version"], { encoding: "utf8" }).trim()).toBe("af 0.9.1");
+    expect(execFileSync(currentAfx, ["--version"], { encoding: "utf8" }).trim()).toBe("af 0.9.1");
+
     const cliPkg = JSON.parse(
       readFileSync(join(import.meta.dirname, "../../cli/package.json"), "utf8"),
     ) as { bin?: Record<string, string> };
@@ -400,6 +412,84 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     expect(readdirSync(binDir).sort()).toEqual(["af", "afx"]);
     expect(readFileSync(join(binDir, "af"), "utf8")).toBe("arm64-af");
     expect(readlinkSync(join(binDir, "afx"))).toBe("af");
+    const stagedSums = readFileSync(join(resources, "SHA256SUMS"), "utf8");
+    expect(stagedSums).toBe(`${sha256Hex(join(binDir, "af"))}  bin/af\n`);
+  });
+
+  it("packaged resolution ignores AFDESK_BUNDLED_AF and explicitPath and fails closed on missing or mismatched SHA256SUMS", async () => {
+    const root = createTempDir("c24-packaged-sec-");
+    const homeDir = join(root, "home");
+    const stateRoot = join(root, "state");
+    const resources = join(root, "Packed.app", "Contents", "Resources");
+    const evilBin = join(root, "evil", "af");
+    const logFile = join(root, "af-calls.jsonl");
+    const evilLog = join(root, "evil-calls.jsonl");
+    mkdirSync(homeDir, { recursive: true });
+    writeFakeAfBinary(evilBin, evilLog);
+
+    const vendorDir = join(root, "vendor", "af");
+    const vendorBin = join(vendorDir, "darwin-arm64", "af");
+    writeFakeAfBinary(vendorBin, logFile);
+    writeFileSync(
+      join(vendorDir, "SHA256SUMS"),
+      `${sha256Hex(vendorBin)}  darwin-arm64/af\n`,
+      "utf8",
+    );
+    const staged = stageBundledAf({
+      resourcesDir: resources,
+      vendorDir,
+      platform: "darwin",
+      arch: "arm64",
+    });
+
+    const resolved = resolveBundledAfBinary({
+      isPackaged: true,
+      resourcesPath: resources,
+      platform: "darwin",
+      env: { AFDESK_BUNDLED_AF: evilBin },
+      explicitPath: evilBin,
+    });
+    expect(resolved).toBe(staged.afDest);
+
+    const installed = await ensureBundledAfInstalled({
+      isPackaged: true,
+      resourcesPath: resources,
+      bundledBinary: evilBin,
+      platform: "darwin",
+      env: {
+        HOME: homeDir,
+        AGENT_FLOW_STATE_ROOT: stateRoot,
+        AFDESK_BUNDLED_AF: evilBin,
+        PATH: "/usr/bin",
+      },
+      readLoginShellPath: async () => null,
+    });
+    expect(installed?.installedBinary).toBe(
+      join(stateRoot, "install", `0.9.1-${staged.sha256.slice(0, 8)}`, "af"),
+    );
+    expect(existsSync(evilLog)).toBe(false);
+
+    writeFileSync(join(resources, "SHA256SUMS"), `${"a".repeat(64)}  bin/other\n`, "utf8");
+    await expect(
+      ensureBundledAfInstalled({
+        isPackaged: true,
+        resourcesPath: resources,
+        platform: "darwin",
+        env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: "/usr/bin" },
+        readLoginShellPath: async () => null,
+      }),
+    ).rejects.toThrow(/Missing .* entry in .*SHA256SUMS/);
+
+    rmSync(join(resources, "SHA256SUMS"));
+    await expect(
+      ensureBundledAfInstalled({
+        isPackaged: true,
+        resourcesPath: resources,
+        platform: "darwin",
+        env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: "/usr/bin" },
+        readLoginShellPath: async () => null,
+      }),
+    ).rejects.toThrow(/Missing SHA256SUMS/);
   });
 
   it("resolves first-run af state-root through the user login shell so GUI launches honor rc-exported XDG_STATE_HOME", async () => {

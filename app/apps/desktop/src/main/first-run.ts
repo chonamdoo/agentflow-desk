@@ -14,7 +14,7 @@ import {
   statSync,
   symlinkSync,
 } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { mergeShellPath, readLoginShellPath, usesLoginShellPath } from "@codeden/providers";
 import { resolveAfBootstrapStateRoot, runAfBootstrap } from "@codeden/server/af-bootstrap";
 
@@ -41,6 +41,7 @@ export interface InstallBinaryOptions {
   version: string;
   sha256?: string;
   expectedSha256?: string;
+  requireManifest?: boolean;
   platform?: NodeJS.Platform;
 }
 
@@ -84,17 +85,19 @@ function sha256Hex(filePath: string): string {
 
 export function resolveBundledAfBinary(opts: ResolveBundledOptions): string | null {
   const platform = opts.platform ?? process.platform;
+  if (opts.isPackaged) {
+    const resources = opts.resourcesPath ?? process.resourcesPath;
+    if (!resources) return null;
+    const { exeName } = binaryNames(platform);
+    const bundled = join(resources, "bin", exeName);
+    return existsSync(bundled) ? bundled : null;
+  }
   const env = opts.env ?? process.env;
   const candidate = opts.explicitPath ?? env.AFDESK_BUNDLED_AF;
   if (candidate?.trim()) {
     return resolve(candidate.trim());
   }
-  if (!opts.isPackaged) return null;
-  const resources = opts.resourcesPath ?? process.resourcesPath;
-  if (!resources) return null;
-  const { exeName } = binaryNames(platform);
-  const bundled = join(resources, "bin", exeName);
-  return existsSync(bundled) ? bundled : null;
+  return null;
 }
 
 export function parseAfVersionOutput(stdout: string): string {
@@ -170,17 +173,36 @@ function replaceSymlinkAtomic(target: string, linkPath: string): void {
   }
 }
 
-function verifyBundledDigest(bundledBinary: string, expectedSha256?: string): string {
+function findBundledSumsFile(bundledBinary: string): string | null {
+  const candidates = [
+    join(dirname(bundledBinary), "SHA256SUMS"),
+    join(dirname(dirname(bundledBinary)), "SHA256SUMS"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && lstatSync(candidate).isFile()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function verifyBundledDigest(
+  bundledBinary: string,
+  expectedSha256?: string,
+  requireManifest = false,
+): string {
   const actual = sha256Hex(bundledBinary);
   if (expectedSha256 && actual !== expectedSha256.trim().toLowerCase()) {
     throw new Error(
       `Bundled binary SHA-256 mismatch: expected ${expectedSha256.trim().toLowerCase()}, got ${actual}`,
     );
   }
-  const sumsFile = join(dirname(bundledBinary), "SHA256SUMS");
-  if (existsSync(sumsFile) && lstatSync(sumsFile).isFile()) {
+  const sumsFile = findBundledSumsFile(bundledBinary);
+  if (sumsFile) {
     const targetName = basename(bundledBinary);
+    const relFromSums = relative(dirname(sumsFile), bundledBinary).replaceAll("\\", "/");
     const content = readFileSync(sumsFile, "utf8");
+    let matched = false;
     for (const rawLine of content.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line || line.startsWith("#")) continue;
@@ -190,12 +212,20 @@ function verifyBundledDigest(bundledBinary: string, expectedSha256?: string): st
       }
       const sumHex = match[1].toLowerCase();
       const rel = match[2].trim().replace(/^\.\//, "").replaceAll("\\", "/");
-      if (rel === targetName && sumHex !== actual) {
-        throw new Error(
-          `Bundled binary SHA-256 mismatch in ${sumsFile}: expected ${sumHex}, got ${actual}`,
-        );
+      if (rel === targetName || rel === relFromSums) {
+        matched = true;
+        if (sumHex !== actual) {
+          throw new Error(
+            `Bundled binary SHA-256 mismatch in ${sumsFile}: expected ${sumHex}, got ${actual}`,
+          );
+        }
       }
     }
+    if (!matched) {
+      throw new Error(`Missing ${relFromSums} entry in ${sumsFile}`);
+    }
+  } else if (requireManifest && !expectedSha256) {
+    throw new Error(`Missing SHA256SUMS for bundled binary: ${bundledBinary}`);
   }
   return actual;
 }
@@ -217,7 +247,11 @@ export function installBundledAfBinary(opts: InstallBinaryOptions): {
   if (!existsSync(opts.bundledBinary) || !statSync(opts.bundledBinary).isFile()) {
     throw new Error(`Bundled binary is missing: ${opts.bundledBinary}`);
   }
-  const verifiedDigest = verifyBundledDigest(opts.bundledBinary, opts.expectedSha256);
+  const verifiedDigest = verifyBundledDigest(
+    opts.bundledBinary,
+    opts.expectedSha256,
+    opts.requireManifest ?? false,
+  );
   const digest = (opts.sha256 ?? verifiedDigest).toLowerCase();
   if (digest !== verifiedDigest) {
     throw new Error(`Bundled binary SHA-256 mismatch: expected ${digest}, got ${verifiedDigest}`);
@@ -307,19 +341,39 @@ async function resolveChildPath(
   return merged || undefined;
 }
 
+function isToolsLockCurrent(stateRoot: string, targetBinary: string, sha256: string): boolean {
+  const lockPath = join(stateRoot, "tools.lock.json");
+  if (!existsSync(lockPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as {
+      af?: { path?: unknown; sha256?: unknown };
+    };
+    if (parsed?.af?.path !== targetBinary) return false;
+    if (typeof parsed.af.sha256 === "string" && parsed.af.sha256.toLowerCase() !== sha256) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function ensureBundledAfInstalled(
   opts: EnsureBundledOptions = {},
 ): Promise<FirstRunAfResult | null> {
   const platform = opts.platform ?? process.platform;
   const env = opts.env ?? process.env;
+  const isPackaged = opts.isPackaged ?? false;
   const bundledBinary = resolveBundledAfBinary({
-    isPackaged: opts.isPackaged ?? false,
+    isPackaged,
     resourcesPath: opts.resourcesPath,
     platform,
     env,
     explicitPath: opts.bundledBinary,
   });
   if (!bundledBinary) return null;
+
+  const preverifiedSha256 = verifyBundledDigest(bundledBinary, opts.expectedSha256, isPackaged);
 
   const explicitRoot = env.AGENT_FLOW_STATE_ROOT?.trim();
   if (explicitRoot && !isAbsolute(explicitRoot)) {
@@ -356,21 +410,26 @@ export async function ensureBundledAfInstalled(
     bundledBinary,
     stateRoot,
     version,
+    sha256: preverifiedSha256,
     expectedSha256: opts.expectedSha256,
+    requireManifest: isPackaged,
     platform,
   });
 
   const childEnv: NodeJS.ProcessEnv = { ...bootstrapEnv, AGENT_FLOW_STATE_ROOT: stateRoot };
-  const resolveResult = await runAfBootstrap({
-    executable: paths.targetBinary,
-    argv: ["tools", "resolve", "--af", paths.targetBinary],
-    env: childEnv,
-  });
-
-  const toolsResolveOk = !resolveResult.timedOut && resolveResult.code === 0;
-  const toolsResolveMessage = toolsResolveOk
-    ? null
-    : (resolveResult.stderr || resolveResult.stdout || `exit ${resolveResult.code}`).trim();
+  let toolsResolveOk = true;
+  let toolsResolveMessage: string | null = null;
+  if (!isToolsLockCurrent(stateRoot, paths.targetBinary, sha256)) {
+    const resolveResult = await runAfBootstrap({
+      executable: paths.targetBinary,
+      argv: ["tools", "resolve", "--af", paths.targetBinary],
+      env: childEnv,
+    });
+    toolsResolveOk = !resolveResult.timedOut && resolveResult.code === 0;
+    toolsResolveMessage = toolsResolveOk
+      ? null
+      : (resolveResult.stderr || resolveResult.stdout || `exit ${resolveResult.code}`).trim();
+  }
 
   const pathHint = buildPathHint(paths.currentLink, platform, childEnv);
   const scopeInitPrompt = existsSync(join(stateRoot, "scope.json"))

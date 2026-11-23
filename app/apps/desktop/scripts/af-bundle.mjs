@@ -9,6 +9,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -104,10 +105,13 @@ export function stageBundledAf({ resourcesDir, vendorDir, platform, arch }) {
   } else {
     symlinkSync(verified.exeName, linkDest);
   }
+  const sha256SumsPath = join(resourcesDir, "SHA256SUMS");
+  writeFileSync(sha256SumsPath, `${verified.sha256}  bin/${verified.exeName}\n`, "utf8");
   return {
     binDir,
     afDest: targetDest,
     afxDest: linkDest,
     sha256: verified.sha256,
+    sha256SumsPath,
   };
 }

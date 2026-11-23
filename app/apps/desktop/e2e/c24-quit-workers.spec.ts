@@ -178,7 +178,7 @@ process.exit(0);
   const quitElapsedMs = Date.now() - quitStarted;
   app = undefined;
 
-  expect(quitElapsedMs).toBeLessThan(8_000);
+  expect(quitElapsedMs).toBeLessThan(5_000);
   expect(processesMentioning(home).some((p) => p.pid === runnerPid)).toBe(true);
 
   expect(existsSync(desktopLogPath)).toBe(true);
