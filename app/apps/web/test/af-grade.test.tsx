@@ -1,11 +1,25 @@
-import type { AfProjectState, Snapshot } from "@codeden/contracts";
+import { type AfProjectState, InboxItem, type Snapshot } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
+import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { ProjectPage } from "@/routes/project";
 import { renderWithClient } from "./utils";
+
+function ProjectSwitchHarness({ initial, next }: { initial: string; next: string }) {
+  const [projectId, setProjectId] = useState(initial);
+  return (
+    <>
+      <button type="button" data-testid="switch-project-btn" onClick={() => setProjectId(next)}>
+        switch
+      </button>
+      <AfCardList projectId={projectId} />
+    </>
+  );
+}
 
 const BEST_EFFORT_TEXT =
   "이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다.";
@@ -361,5 +375,133 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     const slowNotice = await screen.findByTestId("af-aborting-slow-notice");
     expect(slowNotice.textContent).toContain(ABORTING_SLOW_TEXT);
     expect(slowNotice.textContent).toContain("af reconcile --run run-ab2");
+  });
+
+  it("resets start and cancel notice state when projectId switches", async () => {
+    const base = await createMockClient().getSnapshot();
+    const baseProject = base.projects[0];
+    if (!baseProject) {
+      throw new Error("Expected mock client fixture to include at least one project");
+    }
+    const proj1: AfProjectState = {
+      id: "proj-switch-1",
+      path: "/repos/proj-switch-1",
+      scope: { grade: "C", containment: "none", root: null },
+      recovery: { timer: false },
+      cards: [{ key: "card:s1", origin: "card:s1", run: "run-s1", card_state: "WORKING" }],
+      runs: [],
+    };
+    const proj2: AfProjectState = {
+      id: "proj-switch-2",
+      path: "/repos/proj-switch-2",
+      scope: { grade: "C", containment: "none", root: null },
+      recovery: { timer: false },
+      cards: [],
+      runs: [],
+    };
+    const snapshot: Snapshot = {
+      ...base,
+      projects: [
+        { ...baseProject, id: "proj-switch-1", name: "P1", path: proj1.path },
+        { ...baseProject, id: "proj-switch-2", name: "P2", path: proj2.path },
+      ],
+      sessions: [],
+      inbox: [],
+      af: {
+        projects: [proj1, proj2],
+        cards: [...proj1.cards, ...proj2.cards],
+        runs: [],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        return Response.json({
+          code: 0,
+          stdout: JSON.stringify({ accepted: true, guarantee: "best_effort" }),
+          stderr: "",
+          timedOut: false,
+        });
+      }),
+    );
+
+    renderWithClient(
+      <ProjectSwitchHarness initial="proj-switch-1" next="proj-switch-2" />,
+      createHttpClient("http://desk"),
+    );
+
+    const card1 = within(await screen.findByTestId("af-card-card:s1"));
+    fireEvent.click(card1.getByTestId("af-action-abort"));
+    expect((await screen.findByTestId("af-best-effort-notice")).textContent).toContain(
+      BEST_EFFORT_TEXT,
+    );
+
+    fireEvent.click(screen.getByTestId("switch-project-btn"));
+    await screen.findByTestId("af-cards-empty");
+    expect(screen.queryByTestId("af-best-effort-notice")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("af-action-new-task"));
+    expect((await screen.findByTestId("af-start-best-effort-notice")).textContent).toContain(
+      BEST_EFFORT_TEXT,
+    );
+  });
+
+  it("shows best-effort notice when cancelling via inbox card under grade C", async () => {
+    const gradeCSnapshot = await buildSnapshot("proj-inbox-c", {
+      id: "proj-inbox-c",
+      path: "/repos/proj-inbox-c",
+      scope: { grade: "C", containment: "none", root: null },
+      recovery: { timer: false },
+      cards: [],
+      runs: [],
+    });
+    const item = InboxItem.parse({
+      id: "af:proj-inbox-c:run-1:cleanup_failed",
+      kind: "cleanup_failed",
+      status: "open",
+      title: "Cleanup needed",
+      body: null,
+      projectId: "proj-inbox-c",
+      sessionId: null,
+      threadId: null,
+      itemId: null,
+      requestId: null,
+      issue: null,
+      pr: null,
+      automationRunId: null,
+      createdAt: "2026-11-23T12:00:00.000Z",
+      updatedAt: "2026-11-23T12:00:00.000Z",
+      resolvedAt: null,
+      resolution: {
+        af: {
+          op: "abort",
+          endpoint: "/api/af/abort",
+          body: { project: "proj-inbox-c", card: "c1" },
+          project: "proj-inbox-c",
+        },
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(gradeCSnapshot);
+        if (url.endsWith("/api/af/abort")) {
+          return Response.json({
+            code: 0,
+            stdout: JSON.stringify({ accepted: true, guarantee: "best_effort" }),
+            stderr: "",
+            timedOut: false,
+          });
+        }
+        return Response.json(CLI_OK);
+      }),
+    );
+
+    renderWithClient(<AfInboxCard item={item} />, createHttpClient("http://desk"));
+    fireEvent.click(screen.getByTestId("af-inbox-abort"));
+
+    const notice = await screen.findByTestId("af-inbox-best-effort-notice");
+    expect(notice.textContent).toContain(BEST_EFFORT_TEXT);
   });
 });

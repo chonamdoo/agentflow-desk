@@ -1,24 +1,39 @@
 import { AfActionChoice, afActionChoiceKey, type InboxItem } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import { Check, CheckCircle2, GitPullRequest, HelpCircle, RefreshCw, XCircle } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  GitPullRequest,
+  HelpCircle,
+  RefreshCw,
+  ShieldAlert,
+  XCircle,
+} from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
-import { snapshotKey } from "@/lib/queries";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { afPendingMessage } from "./af-feedback";
+import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
 import { AfTextDecision } from "./af-text-decision";
 
 export function AfInboxCard({ item }: { item: InboxItem }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const afState = useSnapshotData((s) => s.af, undefined);
   const [busy, setBusy] = useState(false);
+  const [bestEffortNotice, setBestEffortNotice] = useState(false);
 
   const afPayload = (item.resolution as unknown as { af?: Record<string, unknown> })?.af;
   const op = typeof afPayload?.op === "string" ? afPayload.op : null;
   const body = (afPayload?.body as Record<string, unknown>) ?? null;
   const action = (afPayload?.action as Record<string, unknown>) ?? null;
   const choices = Array.isArray(action?.choices) ? action.choices : [];
+  const projectGrade =
+    (item.projectId
+      ? afState?.projects.find((p) => p.id === item.projectId)?.scope?.grade
+      : undefined) ?? afState?.scope?.grade;
 
   const handleAction = async (overrideBody?: Record<string, unknown>) => {
     if (!op || !body) return false;
@@ -26,6 +41,13 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
     try {
       const result = await client.afOp(op, overrideBody ?? body);
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
+      if (
+        (op === "abort" || op === "abort-run") &&
+        (isBestEffortStdout(result.stdout) || isBestEffortGrade(projectGrade))
+      ) {
+        setBestEffortNotice(true);
+        toast.warning(BEST_EFFORT_NOTICE);
+      }
       if (result.code === 4) toast.info(afPendingMessage(op));
       else toast.success("처리가 완료되었습니다.");
       return true;
@@ -77,6 +99,17 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         <p className="text-xs text-muted-foreground whitespace-pre-wrap leading-relaxed">
           {item.body}
         </p>
+      )}
+
+      {bestEffortNotice && (
+        <div
+          role="alert"
+          data-testid="af-inbox-best-effort-notice"
+          className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500"
+        >
+          <ShieldAlert className="mt-0.5 size-4 shrink-0" />
+          <span>{BEST_EFFORT_NOTICE}</span>
+        </div>
       )}
 
       {op && body && (

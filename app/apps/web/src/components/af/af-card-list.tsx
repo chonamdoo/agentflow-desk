@@ -29,10 +29,18 @@ export function AfCardList({
   const [pending, setPending] = useState(() => new Set<string>());
   const [startCard, setStartCard] = useState<AfCard | null | undefined>(undefined);
   const [hasShownStartNotice, setHasShownStartNotice] = useState(false);
+  const [trackedProjectId, setTrackedProjectId] = useState(projectId);
   const [bestEffortNotice, setBestEffortNotice] = useState<{
     seq: number;
     trigger: "start" | "cancel";
   } | null>(null);
+
+  if (trackedProjectId !== projectId) {
+    setTrackedProjectId(projectId);
+    setStartCard(undefined);
+    setHasShownStartNotice(false);
+    setBestEffortNotice(null);
+  }
   const project = afState?.projects.find((p) => p.id === projectId);
   const cards = project?.cards ?? afState?.cards.filter((card) => card.project === projectId) ?? [];
   const runs = project?.runs ?? afState?.runs.filter((run) => run.project === projectId) ?? [];
@@ -147,7 +155,7 @@ export function AfCardList({
             const cancelBusy = pending.has(cancelKey);
             return (
               <AfCardRow
-                key={card.key}
+                key={`${projectId}:${card.key}`}
                 projectId={projectId}
                 card={card}
                 matchingRun={run}

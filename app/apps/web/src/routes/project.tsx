@@ -205,6 +205,7 @@ export function ProjectPage({
                   <SectionLabel>AgentFlow 작업 (Cards)</SectionLabel>
                 </div>
                 <AfCardList
+                  key={effectiveAfProjId}
                   projectId={effectiveAfProjId}
                   selectedRunId={selectedRunId}
                   onSelectRun={setSelectedRunId}
