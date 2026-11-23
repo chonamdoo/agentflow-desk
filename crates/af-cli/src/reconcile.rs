@@ -8458,9 +8458,33 @@ mod k5_reconcile_unit_tests {
         assert_eq!(board::run_desired_ro(&common, rid), "paused");
 
         let earlier = "0192f3a4-5b6c-7001-8000-000000000095";
-        let earlier_dir = common.join("agent-flow/runs").join(earlier);
-        fs::create_dir(&earlier_dir).unwrap();
-        fs::write(earlier_dir.join("aborted.json"), b"{}\n").unwrap();
+        let earlier_path = common.join("agent-flow/runs").join(earlier);
+        fs::create_dir(&earlier_path).unwrap();
+        let earlier_dir = RunDir::open(&common, earlier).unwrap();
+        let earlier_lock = earlier_dir.lock().unwrap();
+        let earlier_unsealed = |kind, payload| {
+            let mut entry = record(kind, payload, controller_actor(), None, None);
+            entry.insert("run".into(), json!(earlier));
+            entry
+        };
+        let earlier_genesis = af_core::ledger::seal_genesis(
+            earlier,
+            earlier_unsealed(
+                "run.created",
+                json!({
+                    "kit_version": "v", "render_format": "r", "pricing_digest": "p",
+                    "prompt_protocol_digest": "q", "providers": [],
+                    "host_compat": {"host": "generic", "registered": false, "roles": []},
+                    "enforcement": "none", "integration_base_oid": "a",
+                    "cost": {"coverage": "controller_spawned_only"}
+                }),
+            ),
+        )
+        .unwrap();
+        earlier_dir
+            .write_genesis(&earlier_lock, &earlier_genesis, || Ok(()))
+            .unwrap();
+        drop(earlier_lock);
         fs::write(&index_lock, b"stale index").unwrap();
         File::open(&index_lock)
             .unwrap()

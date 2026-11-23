@@ -6719,7 +6719,17 @@ mod tests {
             host: None,
             start_args: None,
             reuse_checkout: None,
-            scope_root: Some(common.join("missing-root").to_str().unwrap().to_owned()),
+            scope_root: Some(
+                Path::new("/sys/fs/cgroup")
+                    .join(format!(
+                        "afdesk-tombstone-missing-{}-{}",
+                        std::process::id(),
+                        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+                    ))
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
             scope_delegated: None,
             exec_args: None,
             by: "human".to_owned(),
