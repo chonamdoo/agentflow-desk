@@ -18,7 +18,12 @@
 import { existsSync } from "node:fs";
 import { chmod, cp, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { resolveVendorAfDir, stageBundledAf } from "./scripts/af-bundle.mjs";
+import {
+  refreshBundledAfSums,
+  resealMacAppAfterSumsUpdate,
+  resolveVendorAfDir,
+  stageBundledAf,
+} from "./scripts/af-bundle.mjs";
 import {
   DESKTOP_APP_ID,
   DESKTOP_COPYRIGHT,
@@ -90,6 +95,18 @@ export async function stageAfAfterPack(context) {
     platform,
     arch,
   });
+}
+
+export async function refreshAfSumsAfterSign(context) {
+  const { platform, resources } = packPlatformAndResources(context);
+  const refreshed = refreshBundledAfSums({ resourcesDir: resources, platform });
+  if (platform === "darwin" && refreshed.changed) {
+    const appPath = join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`);
+    resealMacAppAfterSumsUpdate({
+      appPath,
+      entitlementsPath: join(import.meta.dirname, "build", "entitlements.mac.plist"),
+    });
+  }
 }
 
 const macSigning = Boolean(process.env.CSC_LINK || process.env.CSC_NAME);

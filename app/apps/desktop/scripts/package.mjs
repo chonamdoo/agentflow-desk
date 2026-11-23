@@ -16,7 +16,11 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Arch, build, Platform } from "electron-builder";
-import config, { keyringBinary, stageAfAfterPack } from "../electron-builder.config.mjs";
+import config, {
+  keyringBinary,
+  refreshAfSumsAfterSign,
+  stageAfAfterPack,
+} from "../electron-builder.config.mjs";
 import { DESKTOP_HOMEPAGE, DESKTOP_PRODUCT_NAME } from "../src/shared/app-identity.mjs";
 import { resolveVendorAfDir, verifyVendorAfBundle } from "./af-bundle.mjs";
 
@@ -133,6 +137,10 @@ const artifacts = await build({
     afterPack: async (context) => {
       await config.afterPack?.(context);
       await stageAfAfterPack(context);
+    },
+    afterSign: async (context) => {
+      await config.afterSign?.(context);
+      await refreshAfSumsAfterSign(context);
     },
     electronVersion,
     // The installed Electron for host builds; electron-builder downloads other architectures.

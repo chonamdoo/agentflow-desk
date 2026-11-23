@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -11,10 +12,24 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { _electron, type ElectronApplication, expect, test } from "@playwright/test";
 import { processesMentioning, sweepProcesses } from "../../web/e2e/support/process-sweep";
 import { appLaunch, makeRepo } from "./support";
+
+function packagedBundledAf(executablePath: string): string {
+  const exeDir = dirname(executablePath);
+  if (process.platform === "darwin") {
+    return resolve(exeDir, "..", "Resources", "bin", "af");
+  }
+  return join(exeDir, "resources", "bin", process.platform === "win32" ? "af.exe" : "af");
+}
+
+function parseVersion(stdout: string): string {
+  const match = /\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?/.exec(stdout);
+  if (!match?.[0]) throw new Error(`Could not parse version from: ${stdout}`);
+  return match[0];
+}
 
 let base: string;
 let home: string;
@@ -84,7 +99,19 @@ process.exit(0);
     "utf8",
   );
   chmodSync(bundledAf, 0o755);
-  const sha8 = createHash("sha256").update(readFileSync(bundledAf)).digest("hex").slice(0, 8);
+  const launch = appLaunch(["--home", home, "--port", "0", "--fake"]);
+  if (process.platform === "linux") launch.args.push("--no-sandbox");
+  if (process.platform === "darwin") launch.args.push("--use-mock-keychain");
+  const isDevLaunch = process.env.CODEDEN_DESKTOP_DEV === "1";
+  const effectiveBundledAf = isDevLaunch ? bundledAf : packagedBundledAf(launch.executablePath);
+  expect(existsSync(effectiveBundledAf)).toBe(true);
+  const expectedVersion = isDevLaunch
+    ? "0.9.1"
+    : parseVersion(execFileSync(effectiveBundledAf, ["--version"], { encoding: "utf8" }));
+  const sha8 = createHash("sha256")
+    .update(readFileSync(effectiveBundledAf))
+    .digest("hex")
+    .slice(0, 8);
 
   const env = {
     ...process.env,
@@ -96,9 +123,7 @@ process.exit(0);
     AGENT_FLOW_STATE_ROOT: spacedStateRoot,
     AFDESK_BUNDLED_AF: bundledAf,
   };
-  const args = ["--home", home, "--port", "0", "--fake"];
-  if (process.platform === "linux") args.push("--no-sandbox");
-  app = await _electron.launch({ ...appLaunch(args), env });
+  app = await _electron.launch({ ...launch, env });
   const electronApp = app;
   const page = await electronApp.firstWindow();
   await expect(page).toHaveURL(/^http:\/\/127\.0\.0\.1:\d+\/setup$/, { timeout: 90_000 });
@@ -111,13 +136,14 @@ process.exit(0);
   );
 
   const desktopLogPath = join(home, "logs", "desktop.log");
-  const expectedAf = join(spacedStateRoot, "install", `0.9.1-${sha8}`, "af");
+  const expectedDirName = `${expectedVersion}-${sha8}`;
+  const expectedAf = join(spacedStateRoot, "install", expectedDirName, "af");
   const bootLog = existsSync(desktopLogPath)
     ? readFileSync(desktopLogPath, "utf8")
     : "(no desktop.log)";
   expect(existsSync(expectedAf), bootLog).toBe(true);
-  expect(readlinkSync(join(spacedStateRoot, "install", "current"))).toBe(`0.9.1-${sha8}`);
-  expect(lstatSync(join(spacedStateRoot, "install", `0.9.1-${sha8}`, "afx")).isSymbolicLink()).toBe(
+  expect(readlinkSync(join(spacedStateRoot, "install", "current"))).toBe(expectedDirName);
+  expect(lstatSync(join(spacedStateRoot, "install", expectedDirName, "afx")).isSymbolicLink()).toBe(
     true,
   );
   const lockJson = JSON.parse(readFileSync(join(spacedStateRoot, "tools.lock.json"), "utf8")) as {

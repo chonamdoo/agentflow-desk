@@ -19,3 +19,6 @@ apps/cli/README.md
 # Desktop app packaging (apps/desktop/scripts/package.mjs)
 apps/desktop/.stage/
 apps/desktop/release/
+apps/desktop/release-test/
+vendor/af/*/af
+vendor/af/*/af.exe

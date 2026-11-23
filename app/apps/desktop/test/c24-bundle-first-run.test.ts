@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   parseSha256Sums,
+  refreshBundledAfSums,
   stageBundledAf,
   vendorPlatformKey,
   verifyVendorAfBundle,
@@ -142,6 +143,15 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     expect(lstatSync(staged.afxDest).isSymbolicLink()).toBe(true);
     expect(readlinkSync(staged.afxDest)).toBe("af");
     expect(staged.sha256).toBe(sha256Hex(join(vendorDir, "darwin-arm64", "af")));
+
+    expect(refreshBundledAfSums({ resourcesDir, platform: "darwin" }).changed).toBe(false);
+    writeFileSync(staged.afDest, "darwin-arm64-af-signed-bytes", "utf8");
+    const refreshed = refreshBundledAfSums({ resourcesDir, platform: "darwin" });
+    expect(refreshed.changed).toBe(true);
+    expect(refreshed.sha256).toBe(sha256Hex(staged.afDest));
+    expect(parseSha256Sums(readFileSync(staged.sha256SumsPath, "utf8")).get("bin/af")).toBe(
+      refreshed.sha256,
+    );
 
     const corruptVendor = setupVendorDir(createTempDir("c24-corrupt-"), [
       { platform: "darwin", arch: "arm64", content: "tampered", corruptSum: true },

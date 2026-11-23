@@ -11,6 +11,18 @@ export interface StagedBundledAf {
   afDest: string;
   afxDest: string;
   sha256: string;
+  sha256SumsPath: string;
+}
+
+export interface RefreshedBundledAfSums {
+  sha256: string;
+  sha256SumsPath: string;
+  changed: boolean;
+}
+
+export interface ResealedMacAppResult {
+  resealed: boolean;
+  identity: string | null;
 }
 
 export function vendorPlatformKey(platform: string, arch: string): string;
@@ -33,3 +45,13 @@ export function stageBundledAf(opts: {
   platform: string;
   arch: string;
 }): StagedBundledAf;
+
+export function refreshBundledAfSums(opts: {
+  resourcesDir: string;
+  platform: string;
+}): RefreshedBundledAfSums;
+
+export function resealMacAppAfterSumsUpdate(opts: {
+  appPath: string;
+  entitlementsPath?: string;
+}): ResealedMacAppResult;
