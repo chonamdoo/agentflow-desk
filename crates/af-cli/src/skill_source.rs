@@ -511,7 +511,6 @@ impl Tools {
     }
 }
 
-// SPEC Issue #150: inherits proxy, CA bundle (incl. `GIT_SSL_CA*`), `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, and `USER` (`git()` also passes `HOME`; `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_NOSYSTEM` and `curl -q` isolate config).
 const NET_ENV: [&str; 17] = [
     "HTTPS_PROXY",
     "https_proxy",
@@ -3137,11 +3136,8 @@ mod tests {
         )
         .unwrap();
 
-        let git_bin = if Path::new("/usr/bin/git").is_file() {
-            PathBuf::from("/usr/bin/git")
-        } else {
-            return;
-        };
+        let git_bin = PathBuf::from("/usr/bin/git");
+        assert!(git_bin.is_file(), "/usr/bin/git required");
         let run_raw = |args: &[&str]| {
             let out = Command::new(&git_bin).args(args).output().unwrap();
             assert!(
