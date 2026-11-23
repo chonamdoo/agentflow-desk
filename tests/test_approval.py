@@ -288,6 +288,10 @@ def test_spec_recorder_writes_only_the_active_run_of_its_checkout(af_bin: Path, 
     for cwd in (rp.leader, sibling, sh.ws_of(b)):
         refused = _approve(rp, a["ws"]["name"], "S2", 1, cwd)
         assert refused.returncode == 2, (cwd, refused.stdout, refused.stderr)
+    for cwd in (sibling, sh.ws_of(b)):
+        refused = sh.af(rp, "spec", "approve", "S2", "--worktree", a["ws"]["name"], "--run", a["run"],
+                        "--spec-rev", "1", cwd=cwd, extra_env=HOST)
+        assert refused.returncode == 2, (cwd, refused.stdout, refused.stderr)
     assert _approve(rp, b["ws"]["name"], "S2", 1, sh.ws_of(a)).returncode == 2
     assert {r: sh.ledger_path(rp, r).read_bytes() for r in ledgers} == ledgers
     ok = _approve(rp, a["ws"]["name"], "S2", 1, sh.ws_of(a))

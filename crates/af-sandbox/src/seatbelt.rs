@@ -93,6 +93,7 @@ pub fn sbpl_for_kind(
     out.push_str("(allow sysctl-read)\n");
     if kind != ProfileKind::ManagedWorker {
         out.push_str("(allow ipc-posix-shm* ipc-posix-sem)\n");
+        out.push_str("(allow file-read-data (literal \"/\"))\n");
     }
     out.push_str("(allow file-read-metadata)\n");
     out.push_str("(allow mach-lookup\n");
@@ -335,6 +336,24 @@ mod tests {
             !managed.contains("(allow ipc-posix-shm* ipc-posix-sem)"),
             "{managed}"
         );
+    }
+
+    #[test]
+    fn only_verify_and_review_allow_listing_the_root_directory() {
+        for kind in [
+            ProfileKind::Verify,
+            ProfileKind::Reviewer,
+            ProfileKind::ManagedWorker,
+        ] {
+            let policy = sbpl_for_kind(&[], Network::Inherit, &[], kind);
+            assert!(policy.contains("(allow file-read-metadata)"));
+            assert_eq!(
+                policy.contains("(allow file-read-data (literal \"/\"))"),
+                kind != ProfileKind::ManagedWorker,
+            );
+            assert!(!policy.contains("(allow file-read* (literal \"/\"))"));
+            assert!(!policy.contains("(subpath \"/\")"));
+        }
     }
 
     #[test]

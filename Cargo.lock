@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "af-boundary"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "af-core",
  "rustix",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "af-cli"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "af-boundary",
  "af-core",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "af-core"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "hex",
  "hmac",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "af-decl"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "af-core",
  "rustix",
@@ -53,14 +53,14 @@ dependencies = [
 
 [[package]]
 name = "af-evidence"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "af-core",
 ]
 
 [[package]]
 name = "af-git"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "af-sandbox",
  "rustix",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "af-host"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "af-core",
  "hex",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "af-install"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "af-boundary",
  "af-core",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "af-review"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "af-core",
  "serde_json",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "af-sandbox"
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 dependencies = [
  "landlock",
  "libc",

@@ -29,6 +29,7 @@
 
 mod abort_request;
 mod board;
+mod capacity;
 mod claim;
 mod compose;
 mod conformance;
@@ -36,6 +37,11 @@ mod contract;
 mod control;
 mod cost;
 mod decl;
+mod diag;
+mod diag_state;
+mod diag_store;
+#[cfg(test)]
+mod diag_tests;
 mod doctor;
 mod events;
 mod export;
@@ -45,6 +51,7 @@ mod gradle;
 mod hold;
 mod hook;
 mod host;
+mod incident;
 mod integrate;
 mod interp;
 mod journal;
@@ -61,6 +68,7 @@ mod project;
 mod publish;
 mod reconcile;
 mod recorder;
+mod registry;
 mod render_cmd;
 mod review;
 mod review_excerpt;
@@ -85,7 +93,7 @@ mod tools;
 mod verify;
 mod watch;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -110,22 +118,25 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af run-tasks --run <uuidv7> --provider claude|codex \
                      | af run-tasks --collect --run <uuidv7> \
                      | af cancel --run <uuidv7> (--task <id>|--all) \
-                     | af status [--run <uuidv7> | --worktree int-<run>] [--summary] \
-                     | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
+                     | af status [--run <uuidv7>] [--worktree <int-<run>|path>] [--summary] | af status --board [--run <uuidv7>] \
+                     | af continue [--run <uuidv7>] [--worktree <int-<run>|path>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] \
                      | af continue --command <file|-> | af continue --resolve-command <uuidv7> \
                      | af continue --inspect-action approve|takeover | af continue --command-schema \
                      | af cost (--run <uuidv7> | --since <UTC timestamp>) [--by kind|attempt|task|node|path|stage|model|composition|strata|run] \
                      | af abort [--run <uuidv7>] \
+                     | af pause [--run <uuidv7>] [--cause user|hold|request] \
+                     | af resume [--run <uuidv7>] \
                      | af merge --run <run> (--expect <sha> | --observed) \
                      | af verify-done [--run <uuidv7> | --worktree int-<run>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
                      | af gc [--apply] | af doctor [--refresh] \
                      | af plan schema | af plan submit <file|-> [--run <uuidv7>|--worktree int-<run>] \
-                     | af spec confirm --worktree int-<run> --spec-rev <n> --delta <digest> \
-                     | af spec approve <spec-id> --worktree int-<run> --spec-rev <n> \
-                     | af policy override <key> <value> --worktree int-<run> [--run <uuidv7>] \
-                     | af decision answer <id> --worktree int-<run> (--option <n> | --text <answer>) \
+                     | af spec confirm --worktree <int-<run>|path> [--run <uuidv7>] --spec-rev <n> --delta <digest> \
+                     | af spec approve <spec-id> --worktree <int-<run>|path> [--run <uuidv7>] --spec-rev <n> \
+                     | af spec approve --worktree <int-<run>|path> [--run <uuidv7>] --spec-rev <n> -- <spec-id> \
+                     | af policy override <key> <value> --worktree <int-<run>|path> [--run <uuidv7>] \
+                     | af decision answer (<id> | --id <id>) --worktree <int-<run>|path> [--run <uuidv7>] (--option <n> [--text <answer> | --if-unanswered] | --text <answer> | --text-stdin) \
                      | af review show [--seq <n>] [--run <uuidv7>|--worktree int-<run>] \
                      | af handoff schema | af render --task <id> [--run <uuidv7>|--worktree int-<run>] \
                      | af hook <name> [--host <host>] \
@@ -141,11 +152,13 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af stack confirm|set|remove … [--dry-run] | af stack apply [--drop <seq>] [--dry-run] \
                      | af skill attach|detach <name> --node <path> [--composition <id@ver>] [--local] [--dry-run] \
                      | af skill add <path> [<path> …] [--node <path>] [--dry-run] \
-                     | af skill list [--node <path>] [--run <uuidv7>] [--json] | af skill show <name> | af skill check";
+                     | af skill list [--node <path>] [--run <uuidv7>] [--json] | af skill show <name> | af skill check\n\
+                     At the project root, spec confirm and spec approve require --run <uuidv7>. \
+                     For spec IDs starting with --, put -- <spec-id> after the options.";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 47] = [
+const KNOWN: [&str; 50] = [
     "abort",
     "boundary",
     "cancel",
@@ -162,6 +175,7 @@ const KNOWN: [&str; 47] = [
     "hold",
     "hook",
     "host",
+    "incident",
     "install",
     "kit",
     "merge",
@@ -170,6 +184,7 @@ const KNOWN: [&str; 47] = [
     "pause",
     "plan",
     "policy",
+    "project",
     "render",
     "replay",
     "resume",
@@ -182,6 +197,7 @@ const KNOWN: [&str; 47] = [
     "spec",
     "stack",
     "start",
+    "state-root",
     "status",
     "supervise",
     "uninstall",
@@ -198,7 +214,7 @@ const KNOWN: [&str; 47] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 15] = [
+const SELF_HANDLED: [&str; 18] = [
     "--version",
     "install",
     "uninstall",
@@ -206,6 +222,7 @@ const SELF_HANDLED: [&str; 15] = [
     "help",
     "boundary",
     "host",
+    "incident",
     "scope",
     "work",
     "abort",
@@ -214,6 +231,8 @@ const SELF_HANDLED: [&str; 15] = [
     "hold",
     "reconcile",
     "tools",
+    "project",
+    "state-root",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -268,6 +287,7 @@ enum Command {
     Publish(publish::PublishOpts),
     Merge(merge::MergeOpts),
     Tools(tools::ToolsCommand),
+    ProjectSet(capacity::ProjectSetOpts),
     Reconcile(Vec<String>),
     Schema(&'static str),
     PlanSubmit(plan::PlanOpts),
@@ -276,13 +296,24 @@ enum Command {
     Hook(String, Option<String>),
     StackDetect(Vec<String>),
     Host(host::HostCommand),
+    Incident(incident::Verb),
     Stack(Vec<String>),
     Skill(Vec<String>),
     Recorder(recorder::Recorder),
     Gc(bool),
     Doctor(bool),
+    DoctorAll,
+    ProjectAdd {
+        path: Option<String>,
+        rebind: bool,
+    },
+    ProjectRemove(String),
+    ProjectList,
+    StateRoot,
     #[cfg(feature = "test-seams")]
     DoctorSeamSelftest,
+    #[cfg(feature = "test-seams")]
+    TestSetRepoHold(String),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -369,7 +400,10 @@ fn parse(args: &[String]) -> Option<Command> {
         ["help", "sandbox", ..] => Some(Command::Help(sandbox_cmd::USAGE)),
         ["help", "install", ..] => Some(Command::Help(inst::USAGE)),
         ["help", "merge", ..] | ["merge", "--help" | "-h"] => Some(Command::Help(merge::USAGE)),
+        ["help", "incident", ..] => Some(Command::Help(incident::USAGE)),
         ["help", "uninstall", ..] => Some(Command::Help(af_install::uninstall::USAGE)),
+        ["help", "pause", ..] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
+        ["help", "resume", ..] => Some(Command::Help(lifecycle::RESUME_USAGE)),
         ["help", ..] => Some(Command::Help(USAGE)),
         ["kit", "assets", "--list"] => Some(Command::KitAssetsList),
         ["composition", "list", "--routing"] => Some(Command::RoutingTable),
@@ -393,6 +427,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["scope", rest @ ..] => scope::parse(rest).map(Command::Scope),
         ["work", rest @ ..] => scope::parse_work(rest).map(Command::Work),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
+        ["pause", "--help" | "-h"] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
+        ["resume", "--help" | "-h"] => Some(Command::Help(lifecycle::RESUME_USAGE)),
         ["pause", rest @ ..] => lifecycle::parse_pause(rest).map(Command::Pause),
         ["resume", rest @ ..] => lifecycle::parse_resume(rest).map(Command::Resume),
         ["hold", rest @ ..] => hold::parse(rest).map(Command::Hold),
@@ -404,6 +440,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["publish", rest @ ..] => publish::parse(rest).map(Command::Publish),
         ["merge", rest @ ..] => merge::parse(rest).map(Command::Merge),
         ["tools", rest @ ..] => tools::parse_tools(rest).map(Command::Tools),
+        ["project", "set", ..] => capacity::parse_project(&words[1..]).map(Command::ProjectSet),
         ["reconcile", ..] => Some(Command::Reconcile(args[1..].to_vec())),
         ["spec", rest @ ..] => recorder::parse_spec(rest).map(Command::Recorder),
         ["policy", rest @ ..] => recorder::parse_policy(rest).map(Command::Recorder),
@@ -425,11 +462,35 @@ fn parse(args: &[String]) -> Option<Command> {
             w.get(3).map(|h| (*h).to_owned()),
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
+        ["incident", ..] if incident::is_help_args(&args[1..]) => {
+            Some(Command::Help(incident::USAGE))
+        }
+        ["incident", rest @ ..] => incident::parse(rest).map(Command::Incident),
         ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
         ["doctor"] => Some(Command::Doctor(false)),
         ["doctor", "--refresh"] => Some(Command::Doctor(true)),
+        ["doctor", "--all"] => Some(Command::DoctorAll),
         #[cfg(feature = "test-seams")]
         ["doctor", "--seam-selftest"] => Some(Command::DoctorSeamSelftest),
+        #[cfg(feature = "test-seams")]
+        ["__test_set_repo_hold", mode] => Some(Command::TestSetRepoHold((*mode).to_owned())),
+        ["project", "add", rest @ ..] => {
+            let mut rebind = false;
+            let mut path = None;
+            for arg in rest {
+                if *arg == "--rebind" {
+                    rebind = true;
+                } else if path.is_none() {
+                    path = Some((*arg).to_owned());
+                } else {
+                    return None;
+                }
+            }
+            Some(Command::ProjectAdd { path, rebind })
+        }
+        ["project", "remove", target] => Some(Command::ProjectRemove((*target).to_owned())),
+        ["project", "list"] => Some(Command::ProjectList),
+        ["state-root"] => Some(Command::StateRoot),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
         ["skill", ..] => Some(Command::Skill(args[1..].to_vec())),
         _ => None,
@@ -443,7 +504,10 @@ fn relayable(args: &[String]) -> bool {
     }
     match args.first().map(String::as_str) {
         None => false,
+        #[cfg(feature = "test-seams")]
+        Some("__test_set_repo_hold") => false,
         Some(first) if SELF_HANDLED.contains(&first) => false,
+        Some("status") if has_cli_flag(args, "--all") => false,
         Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
         // §32.x feat/1b-export: an export archive is checked without a repository.
         Some("replay") if args.get(1).is_some_and(|a| a == "--export") => false,
@@ -492,6 +556,11 @@ fn is_help_request(args: &[String]) -> bool {
         Some("merge") => matches!(args, [_, flag] if matches!(flag.as_str(), "--help" | "-h")),
         Some("skill") => skill_cmd::is_help_args(&args[1..]),
         Some("stack") => stack_staging::is_help_args(&args[1..]),
+        Some("pause" | "resume") => {
+            args.get(1).map(String::as_str) == Some("--help")
+                || args.get(1).map(String::as_str) == Some("-h")
+        }
+        Some("incident") => incident::is_help_args(&args[1..]),
         _ => false,
     }
 }
@@ -530,6 +599,7 @@ fn pin_write_verb_label(args: &[String]) -> Option<&'static str> {
             Some("apply") => Some("stack apply"),
             _ => None,
         },
+        Some("incident") => incident::is_write_subcommand(eff.get(1).map(String::as_str)),
         _ => None,
     }
 }
@@ -583,10 +653,12 @@ fn exec_fd(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Err
         }
         Err(e) => return e.into(),
     };
-    std::process::Command::new(path)
-        .arg0(argv0)
-        .args(args)
-        .exec()
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg0(argv0).args(args);
+    if let Some(pinned) = af_install::state_root::pinned_state_root() {
+        cmd.env("AGENT_FLOW_STATE_ROOT", pinned);
+    }
+    cmd.exec()
 }
 
 /// A command's outcome: stdout text and exit code, or an error for stderr.
@@ -740,6 +812,19 @@ fn install(args: &[String]) -> Outcome {
         Ok(Parsed::Run(opts)) => opts,
         Err(e) => return Err((format!("install: {e}"), 2)),
     };
+    let cwd = cwd()?;
+    let env = af_install::state_root::Env::from_process();
+    if let Ok(target) = af_install::target::resolve(
+        opts.root.as_deref(),
+        &cwd,
+        af_install::state_root::home(&env).as_deref().ok(),
+    ) {
+        let common = match &target {
+            af_install::target::Target::Leader { common, .. }
+            | af_install::target::Target::Linked { common, .. } => common,
+        };
+        registry::check_state_root_pin(common, "install", args)?;
+    }
     match af_install::self_installation() {
         Some(af_install::kitjson::Installed::Present(record))
             if af_install::launcher::running_installed(&record) =>
@@ -757,7 +842,6 @@ fn install(args: &[String]) -> Outcome {
         }
         None => {}
     }
-    let cwd = cwd()?;
     let exe =
         af_install::self_exe_resolved().map_err(|e| (format!("this executable's path: {e}"), 1))?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -769,8 +853,9 @@ fn install(args: &[String]) -> Outcome {
         bytes: &bytes,
         version: VERSION,
     };
-    let env = af_install::state_root::Env::from_process();
-    let outcome = inst::install(&opts, &cwd, &env, &origin);
+    let outcome = inst::install_with_pin_check(&opts, &cwd, &env, &origin, |common| {
+        registry::check_state_root_pin(common, "install", args).map(|_| ())
+    });
     let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
     if outcome.code == 0 {
         Ok((outcome.stdout, 0))
@@ -813,9 +898,13 @@ fn uninstall(args: &[String]) -> Outcome {
     };
     let cwd = cwd()?;
     let env = af_install::state_root::Env::from_process();
-    let outcome = un::uninstall(&opts, &cwd, &env, |common, run| {
-        RunDir::open(common, run)?.lock_timeout(std::time::Duration::from_secs(10))
-    });
+    let outcome = un::uninstall(
+        &opts,
+        &cwd,
+        &env,
+        |common| registry::check_state_root_pin(common, "uninstall", args).map(|_| ()),
+        |common, run| RunDir::open(common, run)?.lock_timeout(std::time::Duration::from_secs(10)),
+    );
     let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
     if outcome.code == 0 {
         Ok((outcome.stdout, 0))
@@ -891,7 +980,12 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
     if decision.is_blocked() { 2 } else { 0 }
 }
 
-fn run(command: &Command) -> Outcome {
+fn run(
+    command: &Command,
+    global_all: bool,
+    last_arg: Option<&OsStr>,
+    pause_request_lock: &mut Option<scope::PauseRequestLock>,
+) -> Outcome {
     // Out-of-scope tombstoned-request sweep before all lock-taking commands (CONTRACTS.md §6.6).
     // `Start` invokes sweep after Step 0 argument validation (#83 #10), and `Abort` accounts
     // sweep inside its single `--budget` deadline (#83 #7).
@@ -917,7 +1011,9 @@ fn run(command: &Command) -> Outcome {
         Command::Export(opts) => export::run(opts),
         Command::Cost(opts) => cost::run(opts),
         Command::Managed(opts) => managed::run(opts),
-        Command::Start(args) => start::run(args).map(|(t, c)| (with_receipt("start", t, c), c)),
+        Command::Start(args) => {
+            start::run(args, last_arg).map(|(t, c)| (with_receipt("start", t, c), c))
+        }
         Command::Continue(opts) => {
             lifecycle::continue_entry(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
         }
@@ -946,7 +1042,7 @@ fn run(command: &Command) -> Outcome {
                 )
             }
         }
-        Command::Pause(opts) => lifecycle::pause_cmd(opts),
+        Command::Pause(opts) => lifecycle::pause_cmd(opts, pause_request_lock),
         Command::Resume(opts) => lifecycle::resume_cmd(opts),
         Command::Hold(opts) => hold::run(opts),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
@@ -957,7 +1053,8 @@ fn run(command: &Command) -> Outcome {
         Command::Publish(opts) => publish::run(opts),
         Command::Merge(opts) => merge::run(opts),
         Command::Tools(cmd) => tools::run(cmd),
-        Command::Reconcile(args) => reconcile::run_cmd(args),
+        Command::ProjectSet(opts) => capacity::run_project_set(opts),
+        Command::Reconcile(args) => reconcile::run_cmd(args, global_all),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
@@ -970,12 +1067,32 @@ fn run(command: &Command) -> Outcome {
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
         Command::StackDetect(args) => stack::detect_command(args),
         Command::Host(command) => host::run(command),
+        Command::Incident(verb) => incident::run(verb.clone()),
         Command::Stack(args) => stack_staging::run(args),
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
         Command::Doctor(refresh) => doctor::run(*refresh),
+        Command::DoctorAll => doctor::doctor_all(),
+        Command::ProjectAdd { path, rebind } => registry::project_add(path.as_deref(), *rebind),
+        Command::ProjectRemove(target) => registry::project_remove(target),
+        Command::ProjectList => registry::project_list(),
+        Command::StateRoot => {
+            let env = af_install::state_root::Env::from_process();
+            match af_install::state_root::state_root_and_source(&env) {
+                Ok((sr, source)) => {
+                    let out = json!({
+                        "resolved": sr.display().to_string(),
+                        "source": source,
+                    });
+                    Ok((line(&out), 0))
+                }
+                Err(e) => Err((format!("state-root: {e}"), 1)),
+            }
+        }
         #[cfg(feature = "test-seams")]
         Command::DoctorSeamSelftest => seams::selftest(),
+        #[cfg(feature = "test-seams")]
+        Command::TestSetRepoHold(mode) => control::set_repo_hold_for_test(&[mode]),
         Command::RoutingTable => routing::table_bytes()
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .map(|text| (text.to_owned(), 0))
@@ -1032,15 +1149,235 @@ fn required_relay_cap(cwd: &Path, args: &[String]) -> Option<&'static str> {
     })
 }
 
+fn required_relay_caps(cwd: &Path, args: &[String]) -> Vec<&'static str> {
+    let Some(primary) = required_relay_cap(cwd, args) else {
+        return Vec::new();
+    };
+    let mut caps = vec!["afdesk/1"];
+    let needs_afdesk3 = match args.first().map(String::as_str) {
+        Some("merge") => true,
+        Some("start") => start::parse(&args[1..]).is_ok_and(|o| !o.exec_args.is_empty()),
+        _ => false,
+    };
+    if needs_afdesk3 {
+        caps.push("afdesk/3");
+    }
+    if primary == "afdesk/4" {
+        caps.push("afdesk/4");
+    }
+    caps
+}
+
+pub(crate) fn flag_takes_val(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--title"
+            | "--reason"
+            | "--origin"
+            | "--request-id"
+            | "--request"
+            | "--run"
+            | "--host"
+            | "--provider"
+            | "--budget"
+            | "--task"
+            | "--worktree"
+            | "--expect"
+            | "--internal-controller"
+            | "--role"
+            | "--grade"
+            | "--root"
+            | "--timeout"
+            | "--max-events"
+            | "--max-live-runs"
+            | "--approve"
+            | "--decision"
+            | "--choice"
+            | "--cause"
+            | "--flow"
+            | "--composition"
+            | "--profile"
+            | "--spec"
+            | "--route"
+            | "--action"
+            | "--by"
+            | "--port"
+            | "--config"
+            | "--repo"
+            | "--output"
+            | "--format"
+            | "--gen"
+            | "--mode"
+            | "--target"
+            | "--project"
+            | "--exec-arg"
+            | "--author"
+            | "--message"
+            | "--tag"
+            | "--model"
+            | "--transcript"
+            | "--path"
+            | "--status-file"
+            | "--status-fd"
+            | "--toolchain"
+            | "--after-seq"
+            | "--attempt"
+            | "--stdio"
+            | "--af"
+            | "--key"
+            | "--cert"
+            | "--skill"
+            | "--stack"
+            | "--text"
+            | "--reject"
+            | "--command"
+            | "--resolve-command"
+            | "--inspect-action"
+            | "--base"
+            | "--cache"
+            | "--checkout"
+            | "--claude"
+            | "--codex"
+            | "--delta"
+            | "--depends-on"
+            | "--drop"
+            | "--exit-code"
+            | "--export"
+            | "--hosts"
+            | "--internal-guard-spawner"
+            | "--kind"
+            | "--launcher-as-bare"
+            | "--max-depth"
+            | "--node"
+            | "--option"
+            | "--out"
+            | "--output-limit"
+            | "--protect-parent"
+            | "--provider-state"
+            | "--provision-root"
+            | "--ref"
+            | "--restore-backup"
+            | "--scratch"
+            | "--select"
+            | "--seq"
+            | "--sha256"
+            | "--since"
+            | "--signal"
+            | "--spec-rev"
+            | "--timeout-ms"
+            | "--to"
+            | "--toolchain-dir"
+            | "--until"
+            | "--url"
+    )
+}
+
+fn cli_tokens(args: &[String]) -> impl Iterator<Item = (usize, &str)> {
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        let word = args.get(index)?.as_str();
+        if word == "--" {
+            return None;
+        }
+        let start = index;
+        index += if flag_takes_val(word) { 2 } else { 1 };
+        Some((start, word))
+    })
+}
+
+pub(crate) fn has_cli_flag(args: &[String], flag: &str) -> bool {
+    cli_tokens(args).any(|(_, word)| word == flag)
+}
+
+fn managed_checkout_refusal(args: &[String]) -> Option<ExitCode> {
+    if !is_help_request(args) && args.first().map(String::as_str) != Some("--version") {
+        let scope = std::env::current_dir()
+            .map_err(|_| ())
+            .and_then(|cwd| af_git::task::journal::managed_cwd(&cwd).map_err(|_| ()));
+        let why = match scope {
+            Ok(Some(scope)) => Some(format!("managed_task_workspace: controller commands must run from the registered controller or integration workspace; there use af status, af continue, or af abort --run {}", scope.run)),
+            Err(()) => Some("managed_task_workspace: external task registration is unavailable; use the controller workspace for status, continue, or abort".to_owned()),
+            Ok(None) => None,
+        };
+        if let Some(why) = why {
+            if args.first().is_some_and(|arg| arg == "hook") {
+                return Some(write_all(
+                    "",
+                    &format!("af hook: {why}; no judgement made\n"),
+                    0,
+                ));
+            }
+            return Some(write_all("", &format!("af: {why}\n"), 2));
+        }
+    }
+    None
+}
+
 fn main() -> ExitCode {
-    let raw: Vec<OsString> = std::env::args_os().collect();
-    let argv0 = raw.first().cloned().unwrap_or_else(|| OsString::from("af"));
-    let args: Vec<String> = raw
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if raw_args.len() == 2 && raw_args[1] == "--internal-diag-writer" {
+        let mut buf = Vec::new();
+        let _ = io::Read::read_to_end(
+            &mut io::Read::take(io::stdin().lock(), 32 * 1024 + 1),
+            &mut buf,
+        );
+        if buf.len() <= 32 * 1024 {
+            diag::run_internal_writer(&buf);
+        }
+        return ExitCode::SUCCESS;
+    }
+    if raw_args
+        .get(1)
+        .is_some_and(|arg| arg == reconcile::ENTRY_SWEEP)
+    {
+        if let Some(code) = managed_checkout_refusal(&["reconcile".to_owned()]) {
+            return code;
+        }
+        return ExitCode::from(if reconcile::run_entry_sweep(&raw_args[2..]) {
+            0
+        } else {
+            4
+        });
+    }
+    let argv0 = raw_args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| OsString::from("af"));
+    let raw_words: Vec<String> = raw_args
         .iter()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    if args.first().map(String::as_str) == Some("hold") {
+
+    let mut project_target = None;
+    let mut args = Vec::new();
+    let mut raw = Vec::new();
+    raw.push(argv0.clone());
+    let mut copied = 0;
+    for (index, word) in cli_tokens(&raw_words) {
+        let (target, end) = if word == "--project" {
+            let Some(target) = raw_words.get(index + 1) else {
+                return write_all("", "af: missing argument for --project\n", 2);
+            };
+            (target.as_str(), index + 2)
+        } else if let Some(target) = word.strip_prefix("--project=") {
+            (target, index + 1)
+        } else {
+            continue;
+        };
+        if target.is_empty() {
+            return write_all("", "af: empty argument for --project\n", 2);
+        }
+        project_target = Some(target);
+        args.extend_from_slice(&raw_words[copied..index]);
+        raw.extend_from_slice(&raw_args[copied + 1..index + 1]);
+        copied = end;
+    }
+    args.extend_from_slice(&raw_words[copied..]);
+    raw.extend_from_slice(&raw_args[copied + 1..]);
+
+    let verb = args.first().map(String::as_str).unwrap_or("");
+    if verb == "hold" {
         let scope_cls = principal::classify_scope(None, None);
         if matches!(
             scope_cls,
@@ -1057,44 +1394,85 @@ fn main() -> ExitCode {
             );
         }
     }
-    // A managed checkout is mutable worker data, including its private Git.
-    // Refuse before self-handled mutations and before either relay shortcut.
-    // This external, read-only lookup never trusts task-local kit metadata.
-    if !is_help_request(&args) && args.first().map(String::as_str) != Some("--version") {
-        let scope = std::env::current_dir()
-            .map_err(|_| ())
-            .and_then(|cwd| af_git::task::journal::managed_cwd(&cwd).map_err(|_| ()));
-        let why = match scope {
-            Ok(Some(scope)) => Some(format!("managed_task_workspace: controller commands must run from the registered controller or integration workspace; there use af status, af continue, or af abort --run {}", scope.run)),
-            Err(()) => Some("managed_task_workspace: external task registration is unavailable; use the controller workspace for status, continue, or abort".to_owned()),
-            Ok(None) => None,
-        };
-        if let Some(why) = why {
-            if args.first().is_some_and(|arg| arg == "hook") {
-                return write_all("", &format!("af hook: {why}; no judgement made\n"), 0);
-            }
-            return write_all("", &format!("af: {why}\n"), 2);
+    let diagnostic = |message: &str| {
+        if verb == "reconcile"
+            || (verb == "project" && args.get(1).is_some_and(|word| word == "add"))
+        {
+            registry::public_diagnostic(message).to_owned()
+        } else {
+            message.to_owned()
         }
+    };
+    let all_target = matches!(verb, "status" | "doctor" | "install" | "reconcile")
+        && has_cli_flag(&args, "--all");
+    if all_target && project_target.is_some() && verb != "reconcile" {
+        return write_all("", "af: --project and --all cannot be used together\n", 2);
     }
+    let global_all = all_target && project_target.is_none();
+
+    if let Some(code) = managed_checkout_refusal(&args) {
+        return code;
+    }
+
     if !seams::disabled("pin_verb_guard")
         && let Some((code, why)) =
             gate_pin_verb(&args, || principal::classify_scope_detail(None, None))
     {
         return write_all("", &format!("af: {why}\n"), code);
     }
+
+    if let Some(target_str) = project_target {
+        let recovery = registry::is_pin_recovery_verb(verb, &args);
+        let target = match registry::resolve_project_target(target_str, recovery) {
+            Ok(p) => p,
+            Err((msg, code)) => return write_all("", &format!("af: {}\n", diagnostic(&msg)), code),
+        };
+        if let Err(e) = std::env::set_current_dir(&target) {
+            return write_all(
+                "",
+                &format!(
+                    "af: {}\n",
+                    diagnostic(&format!(
+                        "cannot change directory to {}: {e}",
+                        target.display()
+                    ))
+                ),
+                2,
+            );
+        }
+        if let Some(code) = managed_checkout_refusal(&args) {
+            return code;
+        }
+    }
+
+    let is_install = verb == "install"
+        || (verb == "run" && args.get(1).is_some_and(|arg| arg == "install"))
+        || is_dir_shorthand(&args);
+    if verb != "project"
+        && verb != "state-root"
+        && args.as_slice() != ["--version"]
+        && !is_install
+        && verb != "uninstall"
+        && !global_all
+        && !is_help_request(&args)
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(common) = af_git::common_dir(&cwd)
+    {
+        match registry::check_state_root_pin(&common, verb, &args) {
+            Ok(Some(pinned)) => {
+                af_install::state_root::pin_process_state_root(pinned);
+            }
+            Ok(None) => {}
+            Err((msg, code)) => return write_all("", &format!("af: {}\n", diagnostic(&msg)), code),
+        }
+    }
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
         // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
         let relay = match std::env::current_dir() {
             Ok(cwd) => {
-                if seams::disabled("relay_capability") {
-                    af_install::relay_with_caps(&cwd, &[])
-                } else if args[0] == "merge" {
-                    af_install::relay_with_caps(&cwd, &["afdesk/1", "afdesk/3"])
-                } else {
-                    let required_cap = required_relay_cap(&cwd, &args);
-                    af_install::relay_with_cap(&cwd, required_cap)
-                }
+                let required_caps = required_relay_caps(&cwd, &args);
+                af_install::relay_with_caps(&cwd, &required_caps)
             }
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
         };
@@ -1108,6 +1486,12 @@ fn main() -> ExitCode {
                 hold_protocol,
                 start_args_m0,
             } => {
+                if verb == "start"
+                    && let Err((message, code)) =
+                        start::validate_relay_task(&args[1..], raw.last().map(OsString::as_os_str))
+                {
+                    return write_all("", &format!("af: {message}\n"), code);
+                }
                 let mut recover_status_here = false;
                 if !hold_protocol {
                     if args[0] == "start"
@@ -1241,30 +1625,68 @@ fn main() -> ExitCode {
         let _ = writeln!(stderr, "{USAGE}");
         return ExitCode::from(2);
     };
-    match run(&command) {
+    let mut pause_request_lock = None;
+    let exit_code = match run(
+        &command,
+        global_all,
+        raw.last().map(OsString::as_os_str),
+        &mut pause_request_lock,
+    ) {
         Ok((text, code)) => {
-            let mut stdout = io::stdout().lock();
-            match stdout
-                .write_all(text.as_bytes())
-                .and_then(|()| stdout.flush())
-            {
-                Ok(()) => ExitCode::from(code),
-                Err(_) => {
-                    if matches!(command, Command::Abort(_)) && (code == 0 || code == 4) {
-                        ExitCode::from(code)
-                    } else {
-                        ExitCode::from(1)
-                    }
-                }
+            let written = {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(text.as_bytes())
+                    .and_then(|()| stdout.flush())
+            };
+            let exit_code = exit_code_for_stdout_result(
+                &command,
+                pause_request_lock.is_some(),
+                code,
+                written.is_ok(),
+            );
+            if pause_request_lock.is_some() {
+                std::process::exit(i32::from(exit_code));
             }
+            ExitCode::from(exit_code)
         }
         Err((message, code)) => {
             if !message.is_empty() {
-                let _ = writeln!(io::stderr().lock(), "af: {message}");
+                let _ = writeln!(io::stderr().lock(), "af: {}", diagnostic(&message));
             }
             ExitCode::from(code)
         }
+    };
+    if matches!(
+        command,
+        Command::Start(_) | Command::Continue(_) | Command::Abort(_)
+    ) && let Some(common) = diag::resolve_common_dir_best_effort()
+    {
+        diag::evict_on_write_exit(&common);
     }
+    exit_code
+}
+
+fn exit_code_for_stdout_result(
+    command: &Command,
+    pause_request_held: bool,
+    code: u8,
+    write_ok: bool,
+) -> u8 {
+    if write_ok {
+        return code;
+    }
+    if pause_request_held && code == 4 {
+        return code;
+    }
+    if matches!(
+        command,
+        Command::Abort(_) | Command::Pause(_) | Command::Resume(_)
+    ) && (code == 0 || code == 4)
+    {
+        return code;
+    }
+    1
 }
 
 /// `kit.min_version` of the leader's tracked team pin file, if it parses.
@@ -1282,6 +1704,99 @@ fn team_min_version(cwd: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn x47_grade_d_pin_verbs_refuse_when_run_pin_is_missing_or_invalid() {
+        use af_sandbox::cgroup::{GRADE_D, SCOPE_SCHEMA, ScopeJson, read_scope_json};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        const RUN: &str = "0194b8c0-1234-7000-8000-000000000047";
+        if std::env::var("AF_RUN").as_deref() == Ok(RUN) {
+            let common = af_git::common_dir(&std::env::current_dir().unwrap()).unwrap();
+            assert_eq!(
+                principal::caller_scope(Some(&common), Some(RUN)),
+                principal::CallerScope::Run(RUN.to_owned())
+            );
+            for args in [
+                ["skill", "attach", "house-rules"],
+                ["stack", "set", "default"],
+            ] {
+                let (code, text) = gate_pin_verb(&args.map(str::to_owned), || {
+                    principal::classify_scope_detail(None, None)
+                })
+                .unwrap();
+                assert_eq!(code, 2);
+                assert!(text.starts_with("forbidden_in_leaf:"), "{text}");
+            }
+            return;
+        }
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!("af-x47-pin-{suffix}"));
+        let common = repo.join(".git");
+        std::fs::create_dir_all(common.join("objects")).unwrap();
+        std::fs::write(common.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let dir = crate::store::RunDir::create(&common, RUN).unwrap();
+        let lock = dir.lock().unwrap();
+        let run_dir = common.join("agent-flow/runs").join(RUN);
+        let cfg = ScopeJson {
+            schema: SCOPE_SCHEMA,
+            grade: GRADE_D.to_owned(),
+            delegated: false,
+            root: common.join("scope"),
+            state_root: Some(common.join("state")),
+            path_env: None,
+        };
+        dir.write_sidecar(&lock, "scope.json", &serde_json::to_vec(&cfg).unwrap())
+            .unwrap();
+        drop(lock);
+        assert_eq!(read_scope_json(&run_dir).unwrap(), Some(cfg));
+        let assert_refusal = || {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::x47_grade_d_pin_verbs_refuse_when_run_pin_is_missing_or_invalid",
+                ])
+                .current_dir(&repo)
+                .env("AF_SCOPE_LEAF", "worker-1")
+                .env("AF_RUN", RUN)
+                .env("AGENT_FLOW_STATE_ROOT", common.join("state"))
+                .env_remove("AF_TEST_DISABLE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+        };
+        assert_refusal();
+
+        let renamed = common.join("displaced-pin");
+        std::fs::rename(run_dir.join("scope.json"), &renamed).unwrap();
+        assert!(read_scope_json(&run_dir).unwrap().is_none());
+        assert_refusal();
+
+        std::fs::create_dir(run_dir.join("scope.json")).unwrap();
+        let invalid = read_scope_json(&run_dir).unwrap_err();
+        assert_eq!(invalid.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            invalid.to_string().contains("not a regular file"),
+            "{invalid}"
+        );
+        assert_refusal();
+        assert!(run_dir.join("scope.json").is_dir());
+        std::fs::remove_dir(run_dir.join("scope.json")).unwrap();
+        std::fs::write(run_dir.join("scope.json"), b"{corrupt-pin").unwrap();
+        assert!(read_scope_json(&run_dir).is_err());
+        assert_refusal();
+        std::fs::remove_dir_all(repo).unwrap();
+    }
 
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
@@ -1395,11 +1910,9 @@ mod tests {
             );
         }
         for active_hold in [Some(active_hold), None] {
-            let state = control::ControlState {
-                active_hold,
-                latest_hold_gen: 1,
-                ..Default::default()
-            };
+            let mut state = control::ControlState::default();
+            state.active_hold = active_hold;
+            state.latest_hold_gen = 1;
             assert_eq!(
                 legacy_relay_status_policy("status", Ok(Some(state.clone()))),
                 Ok(true)
@@ -1682,9 +2195,108 @@ mod tests {
             (&["stack", "detect", "--help"][..], stack_staging::USAGE),
         ] {
             let cmd = parse(&words(argv)).expect("help command must parse");
-            let (out, code) = run(&cmd).expect("help command must succeed");
+            let (out, code) = run(&cmd, false, None, &mut None).expect("help command must succeed");
             assert_eq!(code, 0, "{argv:?}");
             assert_eq!(out, format!("{expected}\n"), "{argv:?}");
         }
+
+        assert!(USAGE.contains(
+            "af status [--run <uuidv7>] [--worktree <int-<run>|path>] [--summary] | af status --board [--run <uuidv7>]"
+        ));
+        assert!(USAGE.contains(
+            "af decision answer (<id> | --id <id>) --worktree <int-<run>|path> [--run <uuidv7>] (--option <n> [--text <answer> | --if-unanswered] | --text <answer> | --text-stdin)"
+        ));
+        assert!(matches!(
+            parse(&words(&[
+                "status",
+                "--run",
+                ID,
+                "--worktree",
+                "/abs/ws",
+                "--summary"
+            ])),
+            Some(Command::Status(_))
+        ));
+        assert!(matches!(
+            parse(&words(&[
+                "decision",
+                "answer",
+                "--id",
+                "d1",
+                "--worktree",
+                "/abs/ws",
+                "--run",
+                ID,
+                "--option",
+                "1",
+                "--text",
+                "note"
+            ])),
+            Some(Command::Recorder(_))
+        ));
+    }
+
+    #[test]
+    fn pause_and_resume_preserve_0_and_4_on_stdout_write_error() {
+        for cmd in [
+            Command::Pause(lifecycle::PauseOpts::default()),
+            Command::Resume(lifecycle::ResumeOpts::default()),
+            Command::Abort(lifecycle::AbortOpts::default()),
+        ] {
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 0, false), 0);
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 4, false), 4);
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 2, false), 1);
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 0, true), 0);
+        }
+        assert_eq!(
+            exit_code_for_stdout_result(&Command::Version, false, 0, false),
+            1
+        );
+    }
+
+    #[test]
+    fn start_exec_arg_requires_afdesk_3_capability() {
+        let cwd = std::env::temp_dir();
+        assert_eq!(
+            required_relay_caps(&cwd, &words(&["start", "--composition", "bugfix@1"])),
+            vec!["afdesk/1"]
+        );
+        assert_eq!(
+            required_relay_caps(
+                &cwd,
+                &words(&[
+                    "start",
+                    "--composition",
+                    "bugfix@1",
+                    "--title",
+                    "--exec-arg"
+                ])
+            ),
+            vec!["afdesk/1"]
+        );
+        assert_eq!(
+            required_relay_caps(
+                &cwd,
+                &words(&[
+                    "start",
+                    "--composition",
+                    "bugfix@1",
+                    "--exec-arg",
+                    "--model"
+                ])
+            ),
+            vec!["afdesk/1", "afdesk/3"]
+        );
+        assert_eq!(
+            required_relay_caps(
+                &cwd,
+                &words(&["start", "--composition", "bugfix@1", "--exec-arg=--model"])
+            ),
+            vec!["afdesk/1", "afdesk/3"]
+        );
+        assert_eq!(
+            required_relay_caps(&cwd, &words(&["merge"])),
+            vec!["afdesk/1", "afdesk/3"]
+        );
     }
 }

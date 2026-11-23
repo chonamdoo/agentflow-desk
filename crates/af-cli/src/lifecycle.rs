@@ -27,19 +27,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use af_boundary::repo::Registration;
 use af_core::ledger::Record;
-use af_core::record::{BundleState, Payload, SubmitScope, UnmeasuredReason, WsState};
+use af_core::record::{BundleState, Payload, SubmitScope, UnmeasuredReason, WsKind, WsState};
 use af_core::{Blocked, Decision};
 use af_install::kitjson::Installed;
 use serde_json::{Map, Value, json};
 
+use crate::control;
 use crate::gitctl::Ctl;
 use crate::observe;
-use crate::principal::{self, Principal};
+use crate::principal::{self, CallerScope, Principal, ScopeClass};
 use crate::project;
 use crate::runsel::{self, Implicit, RunView};
 use crate::scope::{self, RunScopeLookup};
-use crate::store::{AppendError, RunDir, RunLock};
+use crate::store::{AppendError, RunDir, RunLock, RunLockEviction};
 use crate::{VERSION, claim, line, start, verify};
 
 type Outcome = Result<(String, u8), (String, u8)>;
@@ -86,21 +88,9 @@ pub(crate) fn resolve(
     required: bool,
 ) -> Result<Option<String>, (String, u8)> {
     if let Some(name) = &sel.worktree {
-        let Some(view) = runsel::by_worktree(views, name) else {
-            return Err((
-                format!(
-                    "no run has the integration workspace {name:?} (an int ws is named int-<run>)"
-                ),
-                2,
-            ));
-        };
-        if sel.run.as_ref().is_some_and(|r| *r != view.run) {
-            return Err((
-                format!("--run and --worktree {name} name different runs"),
-                2,
-            ));
-        }
-        return Ok(Some(view.run.clone()));
+        return runsel::by_worktree(views, name, sel.run.as_deref())
+            .map(|view| Some(view.run.clone()))
+            .map_err(|message| (message, 2));
     }
     if let Some(run) = &sel.run {
         return Ok(Some(run.clone()));
@@ -274,47 +264,177 @@ fn latest_ws_state(records: &[Record], ws: &str) -> WsState {
         .unwrap_or(WsState::Present)
 }
 
-/// The int ws as it is now: present (with its registration), absent, or
-/// replaced (registered under a different identity than `ws.allocated`
-/// recorded — v2.10.10; a ledger without one falls back to the claim).
-fn ws_now(
+enum WorktreeObservationError {
+    HistoricalProofMissing,
+    RegistrationUnverified,
+}
+
+enum WorktreeObservation {
+    Exact(Registration),
+    LegacyClaim(Registration),
+    Replaced(Registration),
+    Absent,
+}
+
+impl WorktreeObservation {
+    fn state_and_record_change(
+        &self,
+        records: &[Record],
+        ws: &str,
+    ) -> (WsState, Option<Map<String, Value>>) {
+        let (state, reg) = match self {
+            Self::Exact(reg) | Self::LegacyClaim(reg) => (WsState::Present, Some(reg)),
+            Self::Replaced(reg) => (WsState::Replaced, Some(reg)),
+            Self::Absent => (WsState::Absent, None),
+        };
+        let change = (state != latest_ws_state(records, ws)).then(|| {
+            let identity =
+                reg.map_or_else(String::new, |r| format!("{}:{}:{}", r.entry, r.dev, r.ino));
+            rec(
+                "ws.observed",
+                json!({"ws": ws, "state": state, "identity": identity}),
+                None,
+                None,
+            )
+        });
+        (state, change)
+    }
+
+    fn recreate_claim(
+        &self,
+        common: &Path,
+        leader: &Path,
+        run: &str,
+        ws: &str,
+        path: &Path,
+        seq: u64,
+    ) -> Result<bool, (String, u8)> {
+        let Self::Exact(reg) = self else {
+            return Ok(false);
+        };
+        if claim::exists(leader, run) {
+            return Ok(false);
+        }
+        if reg.btime_ns.is_none()
+            || af_boundary::repo::registration(common, path).as_ref() != Some(reg)
+        {
+            return Err((
+                format!(
+                    "run {run}: worktree or claim changed during recovery — retry `af continue --run {run}`"
+                ),
+                2,
+            ));
+        }
+        let bytes = claim::body(run, ws, path, reg, seq);
+        claim::publish(leader, run, &bytes)
+            .map_err(|e| (format!("cannot re-create the claim of run {run}: {e}"), 1))?;
+        Ok(true)
+    }
+}
+
+fn observe_worktree(
     common: &Path,
     leader: &Path,
     run: &str,
     path: &Path,
     records: &[Record],
-) -> (WsState, Option<af_boundary::repo::Registration>) {
-    let Some(reg) = af_boundary::repo::registration(common, path) else {
-        return (WsState::Absent, None);
-    };
-    let recorded = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::WsAllocated(a) if Path::new(&a.path) == path => Some(a.identity.clone()),
+) -> Result<WorktreeObservation, WorktreeObservationError> {
+    let Some((seq, allocation)) = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::WsAllocated(a) if a.kind == WsKind::Integration => Some((r.seq, a)),
         _ => None,
-    });
-    if let Some(Some(id)) = recorded {
-        let same = id.entry == reg.entry
-            && id.dev == reg.dev
-            && id.ino == reg.ino
-            && id.btime_ns == reg.btime_ns;
-        let state = if same {
-            WsState::Present
-        } else {
-            WsState::Replaced
-        };
-        return (state, Some(reg));
+    }) else {
+        return Ok(WorktreeObservation::Absent);
+    };
+    if Path::new(&allocation.path) != path {
+        return Ok(WorktreeObservation::Absent);
     }
-    let claimed = std::fs::read(claim::path(leader, run))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    if let Some(c) = claimed {
-        let id = &c["checkout_identity"];
-        if id["ino"].as_u64().is_some_and(|ino| ino != reg.ino)
-            || id["dev"].as_u64().is_some_and(|dev| dev != reg.dev)
-        {
-            return (WsState::Replaced, Some(reg));
+    let Some(reg) = af_boundary::repo::registration(common, path) else {
+        return match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WorktreeObservation::Absent),
+            _ => Err(WorktreeObservationError::RegistrationUnverified),
+        };
+    };
+    observe_registered_worktree(run, seq, allocation, reg, || claim::read(leader, run))
+}
+
+fn observe_registered_worktree(
+    run: &str,
+    seq: u64,
+    allocation: &af_core::record::WsAllocated,
+    reg: Registration,
+    read_claim: impl FnOnce() -> Option<Value>,
+) -> Result<WorktreeObservation, WorktreeObservationError> {
+    if let Some(id) = &allocation.identity {
+        if id.entry != reg.entry || id.dev != reg.dev || id.ino != reg.ino {
+            return Ok(WorktreeObservation::Replaced(reg));
+        }
+        if let (Some(expected), Some(actual)) = (id.btime_ns, reg.btime_ns) {
+            return Ok(if expected == actual {
+                WorktreeObservation::Exact(reg)
+            } else {
+                WorktreeObservation::Replaced(reg)
+            });
         }
     }
-    (WsState::Present, Some(reg))
+    let claim = read_claim().ok_or(WorktreeObservationError::HistoricalProofMissing)?;
+    let id = &claim["checkout_identity"];
+    if claim["schema"].as_u64() != Some(claim::SCHEMA)
+        || claim["run"].as_str() != Some(run)
+        || claim["ws"].as_str() != Some(&allocation.ws)
+        || claim["ws_allocated_seq"].as_u64() != Some(seq)
+        || id["path"].as_str() != Some(&allocation.path)
+    {
+        return Err(WorktreeObservationError::HistoricalProofMissing);
+    }
+    let (Some(entry), Some(dev), Some(ino)) =
+        (id["entry"].as_str(), id["dev"].as_u64(), id["ino"].as_u64())
+    else {
+        return Err(WorktreeObservationError::HistoricalProofMissing);
+    };
+    if entry == reg.entry && dev == reg.dev && ino == reg.ino {
+        Ok(WorktreeObservation::LegacyClaim(reg))
+    } else if allocation.identity.is_some() {
+        Err(WorktreeObservationError::HistoricalProofMissing)
+    } else {
+        Ok(WorktreeObservation::Replaced(reg))
+    }
+}
+
+fn observe_continue_worktree(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    path: &Path,
+    records: &[Record],
+) -> Result<WorktreeObservation, (String, u8)> {
+    observe_worktree(common, leader, run, path, records).map_err(|error| {
+        let message = match error {
+            WorktreeObservationError::HistoricalProofMissing => format!(
+                "worktree_identity_unproven: run {run} has a registered integration workspace \
+                 at {} but lacks historical registration proof — to keep the checkout, run \
+                 `af abort --run {run}` then `af start --reuse-existing-worktree` from that checkout",
+                path.display()
+            ),
+            WorktreeObservationError::RegistrationUnverified => format!(
+                "worktree_registration_unverified: cannot verify the integration workspace of run {run} at {} — retry `af continue --run {run}` once the Git registration is available",
+                path.display()
+            ),
+        };
+        (message, 2)
+    })
+}
+
+pub(crate) fn verified_ws_registration(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    path: &Path,
+    records: &[Record],
+) -> Option<Registration> {
+    match observe_worktree(common, leader, run, path, records).ok()? {
+        WorktreeObservation::Exact(reg) | WorktreeObservation::LegacyClaim(reg) => Some(reg),
+        _ => None,
+    }
 }
 
 pub(crate) fn read_records(dir: &RunDir) -> Result<af_core::Read, (String, u8)> {
@@ -325,36 +445,42 @@ pub(crate) fn read_records(dir: &RunDir) -> Result<af_core::Read, (String, u8)> 
 }
 
 pub(crate) fn secret(dir: &RunDir) -> Option<Vec<u8>> {
-    dir.read_sidecar("secret").ok().flatten()
+    const MAX_SECRET_BYTES: u64 = 4096;
+    dir.read_sidecar_bounded("secret", MAX_SECRET_BYTES)
 }
 
 /// The token `approval_command` carries: a `revision_cap` with acks left
 /// (bound to the revision count and delta, §10.2), else the latest leader
 /// status report (§7.2).
-fn token_of(dir: &RunDir, run: &str, records: &[Record]) -> Option<String> {
+pub(crate) fn token_of(dir: &RunDir, run: &str, records: &[Record]) -> Option<String> {
     let state = af_core::next::fold(records);
-    if state.decide() == Decision::Blocked(Blocked::RevisionCap) {
-        // No token once the acks are used up (the cap is final, §6 상한 계열).
-        let (count, digest) = state.revision_ack_due()?;
-        return Some(af_core::token::revision_cap_token(
-            &secret(dir)?,
-            run,
-            count,
-            &digest,
-        ));
+    match state.decide() {
+        Decision::Blocked(Blocked::RevisionCap) => {
+            let (count, digest) = state.revision_ack_due()?;
+            Some(af_core::token::revision_cap_token(
+                &secret(dir)?,
+                run,
+                count,
+                &digest,
+            ))
+        }
+        Decision::Wait {
+            on: af_core::WaitOn::UserDecisionPending,
+        } => {
+            let due = state.approval_due()?;
+            Some(af_core::token::display_token(
+                &secret(dir)?,
+                run,
+                &due.node,
+                &due.sha256,
+            ))
+        }
+        Decision::Blocked(Blocked::LeaderStatusDrift) => {
+            let (_, digest) = project::latest_report(records)?;
+            Some(af_core::token::approval_token(&secret(dir)?, run, &digest))
+        }
+        _ => None,
     }
-    // A figure-out report waiting for the person (proposal figure-out-graph
-    // §3.4): the token of exactly the displayed report digest.
-    if let Some(due) = state.approval_due() {
-        return Some(af_core::token::display_token(
-            &secret(dir)?,
-            run,
-            &due.node,
-            &due.sha256,
-        ));
-    }
-    let (_, digest) = project::latest_report(records)?;
-    Some(af_core::token::approval_token(&secret(dir)?, run, &digest))
 }
 
 /// The most bytes a reject reason carries (like a §35 decision answer).
@@ -811,6 +937,54 @@ fn decision_hints(
         _ => {}
     }
     out
+}
+
+fn target_changed_paths(records: &[Record]) -> Option<Vec<String>> {
+    if runsel::ended(records) {
+        return None;
+    }
+    let tree = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::EvidenceTree(t) => Some(t),
+        _ => None,
+    })?;
+    if !tree.clean || tree.sha != tree.diff.target_oid || tree.diff.target_oid == tree.diff.base_oid
+    {
+        return None;
+    }
+    let tree_hash = tree.tree_hash.as_deref().unwrap_or(&tree.sha);
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::EvidenceIntegrity(i)
+            if i.sha == tree.sha && i.tree_hash.as_deref().unwrap_or(&i.sha) == tree_hash =>
+        {
+            Some(
+                i.flags
+                    .verification_target_changed
+                    .as_ref()
+                    .map(|f| f.paths.clone()),
+            )
+        }
+        _ => None,
+    })?
+}
+
+fn target_changed_exit(selector: &str, run: &str) -> String {
+    format!(
+        "restore the changed target paths to their base state in a new commit in the int ws \
+         (e.g. `git revert` or restore from base); the new HEAD makes this verdict stale and \
+         `af continue {selector}` re-verifies it (consumes rework and graph_fuel; once the cap \
+         is exhausted, run `af abort --run {run}` and start a new run)"
+    )
+}
+
+fn target_changed_notice(paths: &[String], selector: &str, run: &str) -> String {
+    let named: Vec<String> = paths.iter().map(|p| format!("{p:?}")).collect();
+    format!(
+        "integrity: verification_target_changed — {} changed in the verified commits (a stack profile or \
+         .agent-flow/stacks.local.yaml: this run is judged by its pinned copy, but a merge would make the \
+         change the next run's pin), so done stays blocked on integrity. Exit: {}",
+        named.join(", "),
+        target_changed_exit(selector, run)
+    )
 }
 
 fn stale_lock_min_age(records: &[Record]) -> Option<u64> {
@@ -1542,6 +1716,49 @@ fn continue_may_run_controller_jobs(opts: &ContinueOpts, read: &af_core::Read) -
         && !runsel::ended(&read.ledger.records)
 }
 
+fn continue_preflight(
+    w: &Where,
+    opts: &ContinueOpts,
+    run: &str,
+    records: &[Record],
+    live_path: Option<&Path>,
+    read_attempt: Option<&(String, u64)>,
+) -> Result<bool, (String, u8)> {
+    if let Some(path) = live_path {
+        observe_continue_worktree(&w.common, &w.leader, run, path, records)?;
+    }
+    let has_done = records
+        .iter()
+        .any(|r| matches!(r.payload, Payload::RunDone(_)));
+    crate::leader_ff::reconcile_pending_for_run(&w.common, run, has_done)
+        .map_err(|e| (format!("leader_ff recovery failed: {e}"), 1))?;
+    // A start that died after its commit point left its journal: the run's
+    // own `continue` closes it under the run lock (§6 3차 리뷰).
+    if crate::journal::exists(&w.common, run) {
+        crate::journal::close_committed(&w.common, run)
+            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
+    }
+    if opts.take_over && latest_attempt(records).as_ref() != read_attempt {
+        // Another take-over rotated first (§6 v2.10.11): one rotation per race.
+        return Err((
+            format!(
+                "run {run}: another call already took over (attempt {}) — nothing was written; \
+                 `af status --run {run}` shows the current attempt",
+                latest_attempt(records).map_or(0, |(_, a)| a)
+            ),
+            2,
+        ));
+    }
+    Ok(has_done)
+}
+
+fn kit_record() -> Option<af_install::kitjson::KitRecord> {
+    match af_install::self_installation() {
+        Some(af_install::kitjson::Installed::Present(k)) => Some(k),
+        _ => None,
+    }
+}
+
 fn continue_run(
     opts: &ContinueOpts,
     resumed: Option<&Path>,
@@ -1559,6 +1776,7 @@ fn continue_run_in(
     progress: &mut ContinueProgress,
     appends: &Arc<Mutex<Vec<u64>>>,
 ) -> Outcome {
+    let diag_start = crate::diag::monotonic_ns();
     // Out-of-scope sweep of ALL runs with pending cleanup BEFORE `--command` / target lock (#189 #16).
     if resumed.is_none()
         && (!principal::is_in_scope(Some(&w.common), None)
@@ -1602,9 +1820,8 @@ fn continue_run_in(
         && crate::managed::has_collectible(&read.ledger.records)
     {
         observe_for_managed(&run)?;
-        progress
-            .collected
-            .extend(crate::managed::collect_for_continue(&run)?);
+        crate::seams::fault("continue.before_collect")?;
+        crate::managed::collect_for_continue(&run, &mut progress.collected)?;
         read = read_records(&dir)?;
     }
     if read.error.is_some() {
@@ -1707,43 +1924,20 @@ fn continue_run_in(
     // Out-of-scope callers resolve scope strictly under lock and promote; in-scope refuse directly.
     crate::scope::check_intent_under_lock(&dir, &w.common, &run, wr.lock())?;
     wr.reload()?;
-    let has_done = wr
-        .records
-        .iter()
-        .any(|r| matches!(r.payload, Payload::RunDone(_)));
-    crate::leader_ff::reconcile_pending_for_run(&w.common, &run, has_done)
-        .map_err(|e| (format!("leader_ff recovery failed: {e}"), 1))?;
+    let ended = runsel::ended(&wr.records);
+    let ws = runsel::integration_ws(&wr.records);
+    let live_path = ws
+        .as_ref()
+        .filter(|(_, _, live, _)| *live && !ended)
+        .map(|(_, path, _, _)| path.as_path());
+    let has_done =
+        continue_preflight(w, opts, &run, &wr.records, live_path, read_attempt.as_ref())?;
     let mut observed = Map::new();
-    // A start that died after its commit point left its journal: the run's
-    // own `continue` closes it under the run lock (§6 3차 리뷰).
-    if crate::journal::exists(&w.common, &run) {
-        crate::journal::close_committed(&w.common, &run)
-            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
-    }
-    if opts.take_over && latest_attempt(&wr.records) != read_attempt {
-        // Another take-over rotated first (§6 v2.10.11): one rotation per race.
-        return Err((
-            format!(
-                "run {run}: another call already took over (attempt {}) — nothing was written; \
-                 `af status --run {run}` shows the current attempt",
-                latest_attempt(&wr.records).map_or(0, |(_, a)| a)
-            ),
-            2,
-        ));
-    }
-    crate::scope::check_not_held(&w.common, &run)?;
-    let mut is_paused = false;
-    for r in &wr.records {
-        if matches!(r.payload, Payload::RunPaused(_)) {
-            is_paused = true;
-        } else if matches!(r.payload, Payload::RunResumed(_)) {
-            is_paused = false;
-        }
-    }
-    if is_paused {
+    if scope::ledger_is_paused(&wr.records) {
         return Err((format!("run_not_live: run {run} is paused"), 2));
     }
-    if runsel::ended(&wr.records) {
+    crate::scope::check_not_held(&w.common, &run)?;
+    if ended {
         let released = if !principal::is_in_scope(Some(&w.common), Some(&run)) {
             claim::release(&w.leader, &run)
                 .map_err(|e| (format!("cannot release the claim: {e}"), 1))?
@@ -1764,29 +1958,16 @@ fn continue_run_in(
 
     // The int ws and its claim (D-M16: the claim is the ledger's projection;
     // the checkout identity is the one `ws.allocated` recorded).
-    let mut ws_state = None;
-    if let Some((name, path, true, seq)) = ws.clone() {
-        let (state, reg) = ws_now(&w.common, &w.leader, &run, &path, &wr.records);
-        ws_state = Some((state, reg.clone()));
-        if state != latest_ws_state(&wr.records, &name) {
-            let identity = reg
-                .as_ref()
-                .map_or_else(String::new, |r| format!("{}:{}:{}", r.entry, r.dev, r.ino));
-            wr.push(rec(
-                "ws.observed",
-                json!({"ws": name, "state": state, "identity": identity}),
-                None,
-                None,
-            ))?;
+    let ws_state = live_path
+        .map(|path| observe_continue_worktree(&w.common, &w.leader, &run, path, &wr.records))
+        .transpose()?;
+    if let (Some((name, path, true, seq)), Some(observation)) = (ws.as_ref(), ws_state.as_ref()) {
+        let (state, change) = observation.state_and_record_change(&wr.records, name);
+        if let Some(change) = change {
+            wr.push(change)?;
         }
         observed.insert("ws".into(), json!(state));
-        if state == WsState::Present
-            && !claim::exists(&w.leader, &run)
-            && let Some(reg) = reg
-        {
-            let bytes = claim::body(&run, &name, &path, &reg, seq);
-            claim::publish(&w.leader, &run, &bytes)
-                .map_err(|e| (format!("cannot re-create the claim of run {run}: {e}"), 1))?;
+        if observation.recreate_claim(&w.common, &w.leader, &run, name, path, *seq)? {
             observed.insert("claim".into(), json!("recreated"));
         }
     }
@@ -1848,8 +2029,10 @@ fn continue_run_in(
     // --clear-stale-lock preconditions: a refusal writes nothing more.
     let mut clear: Option<StaleLock> = None;
     if opts.clear_stale_lock {
-        let (Some((_, ws_path, true, _)), Some((WsState::Present, Some(reg)))) =
-            (ws.as_ref(), ws_state.clone())
+        let (
+            Some((_, ws_path, true, _)),
+            Some(WorktreeObservation::Exact(reg) | WorktreeObservation::LegacyClaim(reg)),
+        ) = (ws.as_ref(), ws_state.as_ref())
         else {
             return Err((format!("run {run} has no live integration workspace"), 2));
         };
@@ -1861,7 +2044,7 @@ fn continue_run_in(
                 2,
             ));
         };
-        clear = stale_lock(w, &reg, ws_path, min)?;
+        clear = stale_lock(w, reg, ws_path, min)?;
     }
 
     // The bundle copy (#224): a ledger fact on change (v2.10.10).
@@ -1965,10 +2148,26 @@ fn continue_run_in(
         .map(|(_, p, _, _)| p.clone())
         .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
     let run_root = w.common.join("agent-flow").join("runs").join(&run);
+    let mut collector_diag = Vec::new();
     // Collect the existing attempt before approval and any rotation (§35 4):
     // a refused token must never rotate or execute the next action.
     // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
-    crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+    if let Err(err) = crate::interp::collect_with_diag(
+        &mut wr,
+        &run_root,
+        ws_live.as_deref(),
+        &mut observed,
+        Some(&mut collector_diag),
+    ) {
+        wr.release();
+        crate::diag::emit_collector_events(
+            &w.common,
+            kit_record().as_ref(),
+            collector_diag,
+            crate::diag::monotonic_ns().saturating_sub(diag_start),
+        );
+        return Err(err);
+    }
     // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
     crate::review::end_budget_orphans(
         &dir,
@@ -2123,7 +2322,22 @@ fn continue_run_in(
             "{next}:{}",
             af_core::ledger::sha256_hex(nonce.as_bytes())
         ));
-        crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+        if let Err(err) = crate::interp::collect_with_diag(
+            &mut wr,
+            &run_root,
+            ws_live.as_deref(),
+            &mut observed,
+            Some(&mut collector_diag),
+        ) {
+            wr.release();
+            crate::diag::emit_collector_events(
+                &w.common,
+                kit_record().as_ref(),
+                collector_diag,
+                crate::diag::monotonic_ns().saturating_sub(diag_start),
+            );
+            return Err(err);
+        }
     }
 
     // The interpreter's effects (§6 continue 전체): edges, the host
@@ -2491,6 +2705,12 @@ fn continue_run_in(
     } else {
         None
     };
+    if let Some(paths) = target_changed_paths(&wr.records) {
+        let selector = ws
+            .as_ref()
+            .map_or_else(|| format!("--run {run}"), |w| format!("--worktree {}", w.0));
+        eprintln!("{}", target_changed_notice(&paths, &selector, &run));
+    }
     if let Some((invocation, sha, min)) = review_job {
         check_delegated_interrupt()?;
         match (ctl.as_ref(), af_install::self_installation()) {
@@ -2587,6 +2807,14 @@ fn continue_run_in(
     let records = wr.records.clone();
     let appended = wr.appended.clone();
     wr.release();
+    let kit = kit_record();
+    let elapsed_ns = crate::diag::monotonic_ns().saturating_sub(diag_start);
+    if !collector_diag.is_empty() {
+        crate::diag::emit_collector_events(&w.common, kit.as_ref(), collector_diag, elapsed_ns);
+    }
+    let state_diag =
+        crate::diag_state::diagnose_run_state(&w.common, &run, None, Some(&decision), None, false);
+    crate::diag::emit_state_diagnosis(&w.common, kit.as_ref(), &run, state_diag, elapsed_ns);
     let binding = binding_state(&w.common, &w.leader, &run, &records);
     observed.insert("binding".into(), json!(binding));
     let mut body = json!({
@@ -2612,16 +2840,18 @@ fn continue_run_in(
         body["render"] = render;
     }
     let mut out = line(&body);
-    if let Some(hint) = rework_hint(&records, &appended, ws.as_ref().map(|w| w.0.as_str())) {
-        eprintln!("{hint}");
-    }
-    for hint in decision_hints(
-        &records,
-        &decision,
-        &observed,
-        ws.as_ref().map(|w| w.0.as_str()),
-    ) {
-        eprintln!("{hint}");
+    if !opts.observe_only {
+        if let Some(hint) = rework_hint(&records, &appended, ws.as_ref().map(|w| w.0.as_str())) {
+            eprintln!("{hint}");
+        }
+        for hint in decision_hints(
+            &records,
+            &decision,
+            &observed,
+            ws.as_ref().map(|w| w.0.as_str()),
+        ) {
+            eprintln!("{hint}");
+        }
     }
     if let Some((name, _, _, _)) = &ws {
         let token = (principal == Principal::Human)
@@ -2630,7 +2860,7 @@ fn continue_run_in(
         let mut status = project::status_json(&run, name, &records, &decision, token.as_deref());
         mark_verify_running(&w.common, &mut status, &records, &run, &decision);
         out.push_str(&project::v1_lines(&status));
-        if binding == "unbound" {
+        if !opts.observe_only && binding == "unbound" {
             // §33.8 (2): a session left unbound (no hook, or a wrapped call)
             // is told here too — this needs no hook to reach it. stderr keeps
             // the v1 stdout line set closed (#291).
@@ -2645,11 +2875,12 @@ fn continue_run_in(
             Payload::EvidenceTree(t) => Some(!t.clean),
             _ => None,
         });
-        if dirty == Some(true) && crate::managed::enabled(&records) {
+        if !opts.observe_only && dirty == Some(true) && crate::managed::enabled(&records) {
             eprintln!(
                 "tree_hint: dirty — commit the integration changes, then run af continue again"
             );
-        } else if dirty == Some(true)
+        } else if !opts.observe_only
+            && dirty == Some(true)
             && let (Some(ctl), Some((_, path, _, _))) = (ctl.as_ref(), ws.as_ref())
             && let Some(hint) = crate::verify::tree_hint(ctl, path)
         {
@@ -2683,7 +2914,8 @@ fn continue_run_in(
 /// `--events`; `--summary` never with `--watch`.
 pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut s = Select::default();
-    let (mut watch, mut events, mut summary, mut board) = (false, false, false, false);
+    let (mut watch, mut events, mut summary, mut board, mut all) =
+        (false, false, false, false, false);
     let (mut after, mut max, mut timeout) = (None, None, None);
     let number = |v: Option<&&str>, lo: u64, hi: u64| -> Option<u64> {
         let v = v?;
@@ -2695,6 +2927,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut i = 0;
     while i < args.len() {
         match args[i] {
+            "--all" if !all => all = true,
             "--run" if s.run.is_none() => {
                 let id = args.get(i + 1)?;
                 if !runsel::is_uuidv7(id) {
@@ -2727,6 +2960,12 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         }
         i += 1;
     }
+    if all && (s.run.is_some() || s.worktree.is_some() || summary) {
+        return None;
+    }
+    if all && !board && (!watch || !events) {
+        return None;
+    }
     if (summary && watch) || (board && (summary || watch || s.worktree.is_some())) {
         return None;
     }
@@ -2740,6 +2979,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         select: s,
         summary,
         board,
+        all,
         watch: watch.then(|| crate::watch::WatchOpts {
             events,
             after_seq: after.unwrap_or(0),
@@ -2758,6 +2998,7 @@ pub struct StatusOpts {
     pub summary: bool,
     /// `--board`: machine-readable `af-board/1` snapshot (CONTRACTS.md §3.7).
     pub board: bool,
+    pub all: bool,
 }
 
 /// `af status --summary` (§6, freeze sheet P4): the done-evidence card of
@@ -2858,6 +3099,14 @@ pub fn verify_done_cmd(sel: &Select) -> Outcome {
         _ => ("not_done", Vec::new()),
     };
     let body = json!({"run": run, "verdict": verdict, "decision": decision, "missing": missing});
+    if read.error.is_none()
+        && let Some(paths) = target_changed_paths(&read.ledger.records)
+    {
+        eprintln!(
+            "{}",
+            target_changed_notice(&paths, &format!("--run {run}"), &run)
+        );
+    }
     Ok((line(&body), if verdict == "done" { 0 } else { 2 }))
 }
 
@@ -3124,7 +3373,8 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         let present = af_boundary::repo::registration(&w.common, path).is_some();
         row["ws"] = json!({"name": name, "path": path.to_string_lossy(), "present": present, "live": view.ws_live});
         row["next_command"] = json!(
-            project::next_command(name, &decision).map(|_| format!("af status --worktree {name}"))
+            project::next_command(&view.run, name, &decision)
+                .map(|_| format!("af status --worktree {name}"))
         );
         let (_, lock) = index_lock(&w.common, name, path);
         row["stale_index_lock"] = match std::fs::symlink_metadata(&lock) {
@@ -3153,6 +3403,14 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         (Some(days), Some(idle)) => !runsel::ended(records) && idle > i64::from(days) * 86_400,
         _ => false,
     });
+    if let Some(paths) = target_changed_paths(records) {
+        let selector = view.ws.as_ref().map_or_else(
+            || format!("--run {}", view.run),
+            |(name, _)| format!("--worktree {name}"),
+        );
+        row["verification_target_changed"] =
+            json!({"paths": paths, "exit": target_changed_exit(&selector, &view.run)});
+    }
     row["block_count"] = json!(project::block_count(records));
     row["binding"] = json!(binding_state(&w.common, &w.leader, &view.run, records));
     let ws_path = view.ws.as_ref().map(|(_, path)| path.as_path());
@@ -3239,6 +3497,9 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
 
 pub fn status_cmd(opts: &StatusOpts) -> Outcome {
     if let Some(watch) = &opts.watch {
+        if opts.all {
+            return crate::watch::run_all(watch);
+        }
         return crate::watch::run(&opts.select, watch);
     }
     let sel = &opts.select;
@@ -3330,7 +3591,7 @@ pub fn status_cmd(opts: &StatusOpts) -> Outcome {
             && let Some(row) = rows.iter_mut().find(|r| r["run"] == json!(run))
         {
             row["observed_now"] = Value::Object(now_obs);
-            row["next_command"] = json!(project::next_command(name, &decision));
+            row["next_command"] = json!(project::next_command(run, name, &decision));
         }
     }
     let mut out = line(&report);
@@ -3592,14 +3853,24 @@ pub(crate) fn recovery_list(common: &Path, run: &str, dl: std::time::Instant) ->
     if crate::scope::has_live_supervisor(common, run) {
         r.push("supervisor");
     }
-    let timer_cap = dl
-        .saturating_duration_since(std::time::Instant::now())
-        .min(std::time::Duration::from_millis(250));
-    if crate::control::timer_unit_is_active_bounded(&run_dir, timer_cap) {
+    let timer_deadline = dl.min(std::time::Instant::now() + std::time::Duration::from_millis(250));
+    if crate::control::timer_unit_is_active_until(&run_dir, timer_deadline) {
         r.push("timer");
     }
     r.push("next_af_call");
     r
+}
+
+fn is_best_effort_scope(lookup: &crate::scope::RunScopeLookup) -> bool {
+    matches!(lookup, crate::scope::RunScopeLookup::ActiveGradeC { .. })
+}
+
+fn attach_guarantee(body: &mut Value, common: &Path, run: &str) {
+    if crate::scope::run_is_best_effort(common, Some(run))
+        || is_best_effort_scope(&crate::scope::lookup_run_scope(common, run))
+    {
+        body["guarantee"] = json!("best_effort");
+    }
 }
 
 fn accepted_pending_outcome(
@@ -3626,6 +3897,7 @@ fn accepted_pending_outcome(
     if let Some(rel) = claim_released {
         body["claim_released"] = json!(rel);
     }
+    attach_guarantee(&mut body, common, run);
     Ok((line(&body), 4))
 }
 
@@ -3831,7 +4103,7 @@ fn abort_replaced(
         );
     }
     if !matches!(pinned_state, crate::scope::PinnedStateRoot::Invalid) {
-        let _ = crate::scope::remove_run_caches_only(&w.common, run, pinned_state.as_path());
+        let _ = crate::scope::remove_run_caches_only(&w.common, run, pinned_state.as_path(), None);
     }
     if action == "replaced_archived" {
         body["archive"] = json!(target.to_string_lossy());
@@ -3859,6 +4131,7 @@ fn abort_replaced(
             budget_dl,
         );
     }
+    attach_guarantee(&mut body, &w.common, run);
     Ok((line(&body), 0))
 }
 
@@ -3880,6 +4153,7 @@ fn abort_path_replaced(w: &Where, run: &str, replaced: &af_install::active::Repl
                           "replaced": replaced.path.to_string_lossy(), "link_target": link_target});
     if replaced.scope.shared() && other_claims(&w.leader, run) {
         body["action"] = json!("replaced_released");
+        attach_guarantee(&mut body, &w.common, run);
         return Ok((line(&body), 0));
     }
     let (dest, prefix) = match replaced.scope {
@@ -3914,6 +4188,7 @@ fn abort_path_replaced(w: &Where, run: &str, replaced: &af_install::active::Repl
             ));
         }
     }
+    attach_guarantee(&mut body, &w.common, run);
     Ok((line(&body), 0))
 }
 
@@ -4010,8 +4285,11 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     deadline: Option<std::time::Instant>,
     allow_owned_start: bool,
 ) -> Outcome {
+    #[cfg(target_os = "macos")]
+    principal::refuse_joined_control_abort()?;
     // Step 0 (CONTRACTS.md §6.4): ignore SIGPIPE & SIGHUP and establish single absolute
     // budget deadline BEFORE any run lookup, journal, or cleanup side effect (`#51` B2).
+    let diag_start = crate::diag::monotonic_ns();
     af_sandbox::ignore_sigpipe_and_sighup();
     let budget_dl =
         deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
@@ -4036,13 +4314,25 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     {
         return foreign();
     }
-    let map_intent_err = |e: io::Error| -> (String, u8) {
-        if e.kind() == io::ErrorKind::TimedOut {
-            (format!("busy: {e}"), 3)
-        } else {
-            (format!("cannot publish abort.intent: {e}"), 1)
+    let intent_error = |e: io::Error| -> Outcome {
+        if e.kind() != io::ErrorKind::TimedOut {
+            return Err((format!("cannot publish abort.intent: {e}"), 1));
         }
+        if !crate::scope::run_is_best_effort(&w.common, Some(&run)) {
+            return Err((format!("busy: {e}"), 3));
+        }
+        Ok((
+            line(&json!({
+                "accepted": false,
+                "run": run,
+                "error": "busy",
+                "message": e.to_string(),
+                "guarantee": "best_effort",
+            })),
+            3,
+        ))
     };
+    let replaced = af_install::active::replaced(&w.common.join("agent-flow"), &run);
     let caller_by = principal::derive_scoped(Some(&w.common), Some(&run))
         .kind()
         .to_owned();
@@ -4054,7 +4344,12 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     // CONTRACTS.md §3.5, §4.3, §5.3, INV-8: check caller owning run via kernel cgroups BEFORE
     // any host recovery or `abort.intent` publish (`#83` B4). Cross-run, role, unowned, or
     // unresolvable scopes MUST refuse with exit 2 and ZERO writes.
-    let in_scope_owned = match principal::caller_scope(Some(&w.common), Some(&run)) {
+    let caller = if replaced.is_some() {
+        principal::caller_scope_for_replaced_run(Some(&w.common))
+    } else {
+        principal::caller_scope(Some(&w.common), Some(&run))
+    };
+    let in_scope_owned = match caller {
         principal::CallerScope::Outside => false,
         principal::CallerScope::Run(caller_run) => {
             if caller_run != run {
@@ -4087,14 +4382,16 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         }
         let mut pending = vec!["promote"];
         if !crate::seams::disabled("intent") {
-            let pub_res = crate::scope::publish_abort_intent_with_opts_status(
+            let pub_res = match crate::scope::publish_abort_intent_with_opts_status(
                 &w.common,
                 &run,
                 abort_cause,
                 Some(&caller_by),
                 Some(budget_dl),
-            )
-            .map_err(map_intent_err)?;
+            ) {
+                Ok(result) => result,
+                Err(error) => return intent_error(error),
+            };
             if !pub_res.durable {
                 pending.push("intent_durability");
             }
@@ -4104,17 +4401,18 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         } else {
             vec!["next_af_call"]
         };
-        let body = json!({
+        let mut body = json!({
             "accepted": true,
             "run": run,
             "pending": pending,
             "recovery": recovery,
         });
+        attach_guarantee(&mut body, &w.common, &run);
         return Ok((line(&body), 4));
     }
 
     // A replaced path component (G44): never followed, never locked.
-    if let Some(replaced) = af_install::active::replaced(&w.common.join("agent-flow"), &run) {
+    if let Some(replaced) = replaced {
         if w.location.linked {
             return foreign();
         }
@@ -4161,7 +4459,9 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         // run still writing finishes first; if it committed, the run is
         // aborted below like any other.
         if let Some(body) = close_start_journal(&w, &run, budget_dl)? {
+            let mut body = body;
             if body["action"].as_str() == Some("start_journal_closed") {
+                attach_guarantee(&mut body, &w.common, &run);
                 return Ok((line(&body), 0));
             }
             return accepted_pending_outcome(
@@ -4186,12 +4486,9 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
             }
             let released = claim::release(&w.leader, &run)
                 .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
-            return Ok((
-                line(
-                    &json!({"run": run, "action": "claim_released", "appended": [], "claim_released": released}),
-                ),
-                0,
-            ));
+            let mut body = json!({"run": run, "action": "claim_released", "appended": [], "claim_released": released});
+            attach_guarantee(&mut body, &w.common, &run);
+            return Ok((line(&body), 0));
         }
         Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
     };
@@ -4214,14 +4511,16 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
 
     let intent_published = !crate::seams::disabled("intent");
     if intent_published {
-        let pub_res = crate::scope::publish_abort_intent_with_opts_status(
+        let pub_res = match crate::scope::publish_abort_intent_with_opts_status(
             &w.common,
             &run,
             abort_cause,
             Some(&caller_by),
             Some(budget_dl),
-        )
-        .map_err(map_intent_err)?;
+        ) {
+            Ok(result) => result,
+            Err(error) => return intent_error(error),
+        };
         if !pub_res.durable {
             pending.push("intent_durability".to_owned());
         }
@@ -4264,12 +4563,13 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
                 );
             }
             if all_pending.is_empty() && final_desired == "aborted" {
-                let body = json!({
+                let mut body = json!({
                     "run": run,
                     "action": "already_ended",
                     "appended": Vec::<u64>::new(),
                     "claim_released": !claim::exists(&w.leader, &run),
                 });
+                attach_guarantee(&mut body, &w.common, &run);
                 return Ok((line(&body), 0));
             } else if !all_pending.iter().any(|p| {
                 p.as_str() == Some(reason_item)
@@ -4311,16 +4611,41 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         && let crate::scope::RunScopeLookup::Active { scope: pre_sc, .. } =
             crate::scope::lookup_run_scope(&w.common, &run)
     {
-        let _ = pre_sc.freeze_nowait();
+        let _ = crate::scope::freeze_scope(&pre_sc, &w.common, &run);
         if let Err((msg, code)) = crate::seams::fault("abort.frozen") {
             return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
         }
         if !intent_published {
-            let _ = pre_sc.thaw();
+            let _ = crate::scope::thaw_scope(&pre_sc, &w.common, &run);
         } else if std::time::Instant::now() < budget_dl {
             let kill_dl =
                 budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
             let _ = crate::scope::kill_scope(&pre_sc, &w.common, &run, kill_dl);
+            if let Err((msg, code)) = crate::seams::fault("abort.killed") {
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
+            }
+            if let Err((msg, code)) = crate::seams::fault("reconcile.killed") {
+                return step5_fail_or_reconcile(&mut pending, "rmdir", msg, code);
+            }
+        }
+    } else if !crate::seams::disabled("pre_record_kill")
+        && let crate::scope::RunScopeLookup::ActiveGradeC { .. } =
+            crate::scope::lookup_run_scope(&w.common, &run)
+    {
+        if !intent_published {
+            let _ = crate::scope::freeze_grade_c_run(&w.common, &run, budget_dl);
+            if let Err((msg, code)) = crate::seams::fault("abort.frozen") {
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
+            }
+            let _ = crate::scope::thaw_grade_c_run(&w.common, &run, budget_dl);
+        } else if std::time::Instant::now() < budget_dl {
+            let kill_dl =
+                budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            if let Err((msg, code)) =
+                crate::scope::kill_grade_c_run_for_abort(&w.common, &run, kill_dl)
+            {
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
+            }
             if let Err((msg, code)) = crate::seams::fault("abort.killed") {
                 return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
             }
@@ -4676,14 +5001,14 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     pending.append(&mut leaf_items);
 
     let released = if empty_confirmed {
-        if claim::exists(&w.leader, &run)
-            && let Err((msg, code)) = crate::seams::fault("reconcile.claim")
-        {
-            drop(lock);
-            return step5_fail_or_reconcile(&mut pending, "claim", msg, code);
-        }
         match claim::release(&w.leader, &run) {
-            Ok(r) => r,
+            Ok(released) => {
+                if released && let Err((msg, code)) = crate::seams::fault("reconcile.claim") {
+                    drop(lock);
+                    return step5_fail_or_reconcile(&mut pending, "claim", msg, code);
+                }
+                released
+            }
             Err(e) => {
                 if intent_published {
                     pending.push("claim".to_owned());
@@ -4762,20 +5087,33 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         budget_dl,
         &mut all_pending,
     );
+    let kit = kit_record();
+    let state_diag =
+        crate::diag_state::diagnose_run_state(&w.common, &run, None, None, None, !readable_ledger);
+    crate::diag::emit_state_diagnosis(
+        &w.common,
+        kit.as_ref(),
+        &run,
+        state_diag,
+        crate::diag::monotonic_ns().saturating_sub(diag_start),
+    );
     if !all_pending.is_empty() {
-        let body = json!({
-            "accepted": true,
-            "run": run,
-            "action": action,
-            "appended": appended,
-            "claim_released": released,
-            "pending": all_pending,
-            "recovery": recovery_list(&w.common, &run, budget_dl),
-        });
-        return Ok((line(&body), 4));
+        return accepted_pending_outcome(
+            &w.common,
+            &run,
+            Some(action),
+            Some(&appended),
+            Some(released),
+            all_pending,
+            budget_dl,
+        );
     }
     if action == "already_done" {
-        return Ok((line(&json!({"already": "done"})), 0));
+        let mut body = json!({"already": "done"});
+        if cfg!(target_os = "macos") && crate::scope::run_is_grade_d(&w.common, &run) {
+            body["guarantee"] = json!("best_effort");
+        }
+        return Ok((line(&body), 0));
     }
     let mut body = json!({
         "run": run,
@@ -4789,6 +5127,11 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     if action == "marker_written" {
         // The sealed archive of a damaged ledger (`null`: no state root).
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
+    }
+    if is_best_effort_scope(&scope_lookup) {
+        body["guarantee"] = json!("best_effort");
+    } else {
+        attach_guarantee(&mut body, &w.common, &run);
     }
     Ok((line(&body), 0))
 }
@@ -5120,11 +5463,13 @@ fn abort_unreadable_ledger(
         body["accepted"] = json!(true);
         body["pending"] = json!(all_pending);
         body["recovery"] = json!(recovery_list(&w.common, run, budget_dl));
+        attach_guarantee(&mut body, &w.common, run);
         return Ok((line(&body), 4));
     }
     if action == "marker_written" {
         body["archive"] = Value::Null;
     }
+    attach_guarantee(&mut body, &w.common, run);
     Ok((line(&body), 0))
 }
 
@@ -5201,11 +5546,13 @@ fn skills_read(records: &[af_core::ledger::Record]) -> Value {
     Value::Object(out)
 }
 
+pub const PAUSE_USAGE: &str = "usage: af pause [--run <uuidv7>] [--cause user|hold|request]";
+pub const RESUME_USAGE: &str = "usage: af resume [--run <uuidv7>]";
+
 #[derive(Debug, Default)]
 pub struct PauseOpts {
     pub select: Select,
     pub cause: Option<String>,
-    pub budget: Option<u64>,
 }
 
 pub fn parse_pause(args: &[&str]) -> Option<PauseOpts> {
@@ -5227,12 +5574,6 @@ pub fn parse_pause(args: &[&str]) -> Option<PauseOpts> {
                     return None;
                 }
                 opts.cause = Some(cause.to_owned());
-                i += 2;
-            }
-            "--budget" if opts.budget.is_none() => {
-                let raw = *args.get(i + 1)?;
-                let secs = raw.parse::<u64>().ok().filter(|&n| n >= 1)?;
-                opts.budget = Some(secs);
                 i += 2;
             }
             _ => return None,
@@ -5265,90 +5606,371 @@ pub fn parse_resume(args: &[&str]) -> Option<ResumeOpts> {
     Some(opts)
 }
 
-pub fn perform_pause_procedure(
-    leader: &Path,
+struct PauseCommitCtx<'a> {
+    dir: &'a RunDir,
+    common: &'a Path,
+    run: &'a str,
+    dl: Instant,
+}
+
+fn read_locked_desired(
+    dir: &RunDir,
     common: &Path,
     run: &str,
-    cause_str: &str,
-    dl: Instant,
-) -> Result<(String, u8), (String, u8)> {
-    let dir = open_run(common, run)?;
-    let guard_dl = dl.min(Instant::now() + Duration::from_secs(2));
-    let _ = crate::reconcile::ensure_run_guard(leader, common, run, guard_dl, true);
-    let _ = crate::reconcile::arm_os_timer_with_deadline(leader, common, run, dl, false);
-
-    let lock_wait = Duration::from_secs(5);
-    let lock = match dir
-        .lock_timeout_or_kill_holder(lock_wait, Instant::now() + Duration::from_secs(10))
-    {
-        Ok(l) => l,
-        Err(e) => {
-            if e.kind() == io::ErrorKind::TimedOut {
-                return Err((format!("busy: timed out waiting for run {run} lock"), 3));
-            } else {
-                return Err((format!("run lock: {e}"), 3));
-            }
-        }
-    };
-
-    if let Err((msg, code)) = crate::seams::fault("pause.locked") {
-        drop(lock);
-        return Err((msg, code));
-    }
-
+    lock: &RunLock,
+    expected: scope::DesiredState,
+    mismatch: (&str, &str),
+) -> Result<af_core::Read, (String, u8)> {
     let bytes = dir
         .read_ledger_quiet()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
     let read = af_core::read(&bytes, run);
     if read.error.is_some() {
-        drop(lock);
         return Err((format!("ledger for run {run} is corrupt"), 1));
     }
-
-    let desired = scope::desired_state_checked(&dir, &read)
+    let desired = scope::desired_state_checked(dir, &read)
         .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
     if desired == scope::DesiredState::Held {
-        drop(lock);
         return Err((format!("on_hold: run {run} is on hold"), 2));
     }
-    if desired != scope::DesiredState::Live {
-        drop(lock);
-        return Err((format!("run_not_live: run {run} is not live"), 2));
+    if desired != expected {
+        scope::check_intent_under_lock(dir, common, run, lock)?;
+        return Err((format!("{}: run {run} {}", mismatch.0, mismatch.1), 2));
     }
+    Ok(read)
+}
 
-    let scope_lookup = scope::lookup_run_scope(common, run);
-    if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
-        if let Err(e) = sc.freeze_nowait() {
-            drop(lock);
-            return Err((format!("cannot freeze scope: {e}"), 1));
+fn ensure_repo_not_on_hold(common: &Path) -> Result<(), (String, u8)> {
+    match control::check_held(common) {
+        Ok(Some(_)) => Err(("on_hold: repository is on hold".to_string(), 2)),
+        Ok(None) => Ok(()),
+        Err(e) => Err((format!("cannot read control ledger: {e}"), 1)),
+    }
+}
+
+fn reconcile_recovery_list(common: &Path, run: &str, dl: Instant) -> Vec<&'static str> {
+    let mut recovery = recovery_list(common, run, dl);
+    recovery.push("reconcile");
+    recovery
+}
+
+fn arm_pause_resume_guard(
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    guard_dl: Instant,
+    timer_dl: Instant,
+) {
+    let _ = crate::reconcile::ensure_run_guard(leader, common, run, guard_dl, true);
+    let _ = crate::reconcile::arm_os_timer_with_deadline(leader, common, run, timer_dl, false);
+}
+
+fn busy_or_io_error(action: &str, e: io::Error) -> (String, u8) {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        (format!("busy: {action}: {e}"), 3)
+    } else {
+        (format!("cannot {action}: {e}"), 1)
+    }
+}
+
+fn pause_eligibility(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    supervised: Option<&scope::SupervisedPause<'_>>,
+) -> io::Result<Option<scope::DesiredState>> {
+    if let Some(worker) = supervised {
+        if !crate::seams::disabled("req_owner_check") && !worker.still_owns_leaf(common, run)? {
+            return Ok(None);
         }
-        if !crate::seams::disabled("frozen_wait") {
-            let freeze_dl = Instant::now() + Duration::from_secs(5);
-            match sc.wait_frozen(freeze_dl) {
-                Ok(true) => {}
-                _ => {
-                    let _ = sc.thaw();
-                    drop(lock);
-                    return Err((
-                        format!("timeout waiting for scope freeze confirmation for run {run}"),
-                        3,
-                    ));
-                }
+        let Some(actual) = scope::read_pause_request(common, run)? else {
+            return Ok(None);
+        };
+        if !worker.request.matches(&actual)? {
+            return Ok(None);
+        }
+    }
+    let read = af_core::read(&dir.read_ledger_quiet()?, run);
+    match scope::desired_state_checked(dir, &read)? {
+        scope::DesiredState::Live => Ok(Some(scope::DesiredState::Live)),
+        scope::DesiredState::Aborted => {
+            Ok(scope::intent_pending_checked(dir, &read.ledger.records)?
+                .then_some(scope::DesiredState::Aborted))
+        }
+        scope::DesiredState::Unknown => Err(io::Error::other("ledger is corrupt")),
+        _ => Ok(None),
+    }
+}
+
+fn verify_supervised_pause_request(
+    common: &Path,
+    run: &str,
+    worker: &scope::SupervisedPause<'_>,
+    request_lock: &scope::PauseRequestLock,
+    scope_lookup: &RunScopeLookup,
+) -> Result<(), (String, u8)> {
+    let actual = request_lock
+        .read(run)
+        .map_err(|e| (format!("cannot inspect pause.request: {e}"), 1))?
+        .ok_or_else(|| {
+            (
+                "stale_request: pause.request missing under lock".to_owned(),
+                1,
+            )
+        })?;
+    let same_request = worker
+        .request
+        .matches(&actual)
+        .map_err(|e| (format!("cannot inspect pause.request identity: {e}"), 1))?;
+    if !same_request {
+        return Err((
+            "stale_request: pause.request changed under lock".to_owned(),
+            1,
+        ));
+    }
+    if !crate::seams::disabled("req_owner_check")
+        && !worker
+            .still_owns_leaf(common, run)
+            .map_err(|e| (format!("cannot verify pause.request worker: {e}"), 1))?
+    {
+        return Err((
+            "stale_request: pause.request owner mismatch under lock".to_owned(),
+            1,
+        ));
+    }
+    if !crate::seams::disabled("req_owner_check")
+        && !matches!(scope_lookup, RunScopeLookup::Active { .. })
+    {
+        return Err((
+            "stale_request: worker scope is no longer active".to_owned(),
+            1,
+        ));
+    }
+    Ok(())
+}
+
+enum FrozenRunScope<'a> {
+    GradeA(&'a af_sandbox::cgroup::Scope),
+    GradeC,
+}
+
+fn rollback_pause_freeze(
+    ctx: &PauseCommitCtx<'_>,
+    frozen: Option<FrozenRunScope<'_>>,
+    lock: RunLock,
+    request_lock: scope::PauseRequestLock,
+    failure: (String, u8),
+    append_busy: bool,
+) -> Outcome {
+    let thaw_pending = if let Some(target) = frozen {
+        let thaw = match target {
+            FrozenRunScope::GradeA(sc) => {
+                scope::without_abort_intent(ctx.dir, ctx.dl, || sc.thaw())
             }
+            FrozenRunScope::GradeC => scope::without_abort_intent(ctx.dir, ctx.dl, || {
+                scope::thaw_grade_c_run(ctx.common, ctx.run, ctx.dl)
+            }),
+        };
+        match thaw {
+            Ok(Some(())) => None,
+            Ok(None) => {
+                let _ = scope::check_intent_under_lock(ctx.dir, ctx.common, ctx.run, &lock);
+                return Err((format!("run_not_live: run {} is aborting", ctx.run), 2));
+            }
+            Err(e) => Some(json!({"what": "thaw", "why": e.to_string()})),
         }
-    }
+    } else {
+        None
+    };
+    drop(request_lock);
+    drop(lock);
+    let (pending, recovery) = match thaw_pending {
+        Some(pending) => (
+            pending,
+            recovery_list(ctx.common, ctx.run, ctx.dl)
+                .into_iter()
+                .filter(|actor| *actor != "supervisor")
+                .collect(),
+        ),
+        None if append_busy => (
+            json!({"what": "pause", "why": failure.0}),
+            vec!["retry_pause"],
+        ),
+        None => return Err(failure),
+    };
+    Ok((
+        line(&json!({
+            "accepted": false,
+            "run": ctx.run,
+            "pending": [pending],
+            "recovery": recovery,
+        })),
+        4,
+    ))
+}
 
-    if let Err((msg, code)) = crate::seams::fault("pause.frozen") {
+pub fn perform_pause_procedure(
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    cause_str: &str,
+    supervised: Option<scope::SupervisedPause<'_>>,
+    dl: Instant,
+) -> Result<(String, u8), (String, u8)> {
+    if supervised.is_some() {
+        crate::seams::fault("pause.request_observed")?;
+    }
+    let dir = open_run(common, run)?;
+    let initial = pause_eligibility(&dir, common, run, supervised.as_ref())
+        .map_err(|e| (format!("cannot inspect pause eligibility: {e}"), 1));
+    if supervised.is_none() {
+        let exclude = matches!(initial, Ok(Some(scope::DesiredState::Live))).then_some(run);
+        let sweep_dl = dl.min(Instant::now() + Duration::from_secs(2));
+        crate::reconcile::sweep_repo_until(leader, common, exclude, sweep_dl);
+    }
+    if initial?.is_none() {
+        scope::check_not_held(common, run)?;
+        return Err((
+            format!("run_not_live: pause no longer applies to run {run}"),
+            2,
+        ));
+    }
+    let lock_wait = Duration::from_secs(5);
+    let lock = dir
+        .lock_timeout_while(
+            lock_wait,
+            dl.min(Instant::now() + lock_wait * 2),
+            RunLockEviction::AfterWait,
+            || {
+                pause_eligibility(&dir, common, run, supervised.as_ref())
+                    .map(|state| state.is_some())
+            },
+        )
+        .map_err(|e| pause_run_lock_error(run, e))?
+        .ok_or_else(|| {
+            scope::check_not_held(common, run).err().unwrap_or_else(|| {
+                (
+                    format!("run_not_live: pause no longer applies to run {run}"),
+                    2,
+                )
+            })
+        })?;
+
+    scope::check_intent_under_lock(&dir, common, run, &lock)?;
+    if let Err((msg, code)) = crate::seams::fault("pause.locked") {
         drop(lock);
         return Err((msg, code));
     }
 
-    let paused_payload = json!({
-        "cause": cause_str,
-    });
+    let read = read_locked_desired(
+        &dir,
+        common,
+        run,
+        &lock,
+        scope::DesiredState::Live,
+        ("run_not_live", "is not live"),
+    )?;
+
+    let scope_lookup = scope::lookup_run_scope(common, run);
+    if matches!(scope_lookup, RunScopeLookup::Unscoped)
+        && !crate::managed::legacy_pause_safe(&read.ledger.records)
+    {
+        return Err((
+            format!(
+                "already_running: cannot confirm managed workers have stopped for unscoped run {run}"
+            ),
+            2,
+        ));
+    }
+
+    match scope::without_abort_intent(&dir, dl, || Ok(())) {
+        Ok(Some(())) => {}
+        Ok(None) => {
+            scope::check_intent_under_lock(&dir, common, run, &lock)?;
+            return Err((format!("run_not_live: run {run} is aborting"), 2));
+        }
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err((format!("busy: {e}"), 3)),
+        Err(e) => return Err((format!("cannot inspect pause commit gate: {e}"), 1)),
+    }
+
+    let request_lock = scope::PauseRequestLock::acquire(common, run, dl)
+        .map_err(|e| busy_or_io_error("lock pause.request", e))?;
+    if let Some(worker) = &supervised {
+        verify_supervised_pause_request(common, run, worker, &request_lock, &scope_lookup)?;
+    }
+
+    arm_pause_resume_guard(
+        leader,
+        common,
+        run,
+        dl.min(Instant::now() + Duration::from_secs(2)),
+        dl,
+    );
+    scope::check_intent_under_lock(&dir, common, run, &lock)?;
+
+    let ctx = PauseCommitCtx {
+        dir: &dir,
+        common,
+        run,
+        dl,
+    };
+    let frozen_scope = match &scope_lookup {
+        RunScopeLookup::Active { scope: sc, .. } => {
+            if !crate::seams::disabled("frozen_wait") {
+                if let Err(e) = sc.freeze_nowait() {
+                    drop(lock);
+                    return Err((format!("cannot freeze scope: {e}"), 1));
+                }
+                let freeze_dl = dl.min(Instant::now() + Duration::from_secs(5));
+                if let Some(err) = wait_frozen_outcome_error(run, sc.wait_frozen(freeze_dl)) {
+                    return rollback_pause_freeze(
+                        &ctx,
+                        Some(FrozenRunScope::GradeA(sc)),
+                        lock,
+                        request_lock,
+                        err,
+                        false,
+                    );
+                }
+                Some(FrozenRunScope::GradeA(sc))
+            } else {
+                None
+            }
+        }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if !crate::seams::disabled("frozen_wait") {
+                if let Err(e) = scope::freeze_grade_c_run(common, run, dl) {
+                    return rollback_pause_freeze(
+                        &ctx,
+                        Some(FrozenRunScope::GradeC),
+                        lock,
+                        request_lock,
+                        (format!("cannot freeze scope: {e}"), 1),
+                        false,
+                    );
+                }
+                Some(FrozenRunScope::GradeC)
+            } else {
+                None
+            }
+        }
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => None,
+        RunScopeLookup::Error(e) => {
+            drop(lock);
+            return Err((format!("cannot inspect scope for run {run}: {e}"), 1));
+        }
+    };
+
+    if let Err((msg, code)) = crate::seams::fault("pause.frozen") {
+        return rollback_pause_freeze(&ctx, frozen_scope, lock, request_lock, (msg, code), false);
+    }
+
     let mut paused_rec = start::record(
         "run.paused",
-        paused_payload,
+        json!({ "cause": cause_str }),
         start::controller_actor(),
         None,
         None,
@@ -5359,33 +5981,69 @@ pub fn perform_pause_procedure(
     match dir.append_locked(&lock, paused_rec, &tail_hash) {
         Ok(_) => {}
         Err(AppendError::AbortedIntent) => {
-            drop(lock);
+            let _ = scope::check_intent_under_lock(&dir, common, run, &lock);
             return Err(("run_not_live: run has pending abort intent".to_string(), 2));
         }
         Err(AppendError::Conflict) => {
+            return rollback_pause_freeze(
+                &ctx,
+                frozen_scope,
+                lock,
+                request_lock,
+                (
+                    "the ledger changed under the run lock; nothing more appended".to_string(),
+                    1,
+                ),
+                false,
+            );
+        }
+        Err(AppendError::Io(e)) => {
+            let append_busy = e.kind() == io::ErrorKind::TimedOut;
+            let failure = if append_busy {
+                (format!("busy: {e}"), 3)
+            } else {
+                (format!("cannot append run.paused: {e}"), 1)
+            };
+            return rollback_pause_freeze(
+                &ctx,
+                frozen_scope,
+                lock,
+                request_lock,
+                failure,
+                append_busy,
+            );
+        }
+        Err(AppendError::DurabilityPending(e)) => {
+            drop(request_lock);
             drop(lock);
-            return Err((
-                "the ledger changed under the run lock; nothing more appended".to_string(),
-                1,
+            return Ok((
+                line(&json!({
+                    "accepted": true,
+                    "run": run,
+                    "state": "paused",
+                    "cause": cause_str,
+                    "pending": [{"what": "pause_durability", "why": e.to_string()}],
+                    "recovery": reconcile_recovery_list(common, run, dl),
+                    "next_command": format!("af reconcile --run {run}"),
+                })),
+                4,
             ));
         }
-        Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
-            drop(lock);
-            if e.kind() == io::ErrorKind::TimedOut {
-                return Err((format!("busy: {e}"), 3));
-            }
-            return Err((format!("cannot append run.paused: {e}"), 1));
-        }
     }
+    let request_cleanup = if let Some(worker) = supervised {
+        request_lock
+            .remove_if_matching(run, worker.request)
+            .map(|_| ())
+    } else {
+        request_lock.remove().map(|_| ())
+    };
 
-    let _ = scope::remove_pause_request(common, run);
+    drop(request_lock);
+    drop(lock);
 
     if let Err((msg, code)) = crate::seams::fault("pause.recorded") {
-        drop(lock);
         return Err((msg, code));
     }
-
-    drop(lock);
 
     let mut done = Vec::new();
     let mut pending = Vec::new();
@@ -5394,12 +6052,18 @@ pub fn perform_pause_procedure(
         common,
         run,
         false,
-        Instant::now() + Duration::from_secs(10),
+        dl,
         false,
         &mut done,
         &mut pending,
     );
 
+    if let Err(e) = request_cleanup
+        && !matches!(scope::read_pause_request(common, run), Ok(None))
+        && !pending.iter().any(|item| item["what"] == "pause.request")
+    {
+        pending.push(json!({"what": "pause.request", "why": e.to_string()}));
+    }
     if !pending.is_empty() {
         return Ok((
             line(&json!({
@@ -5419,198 +6083,194 @@ pub fn perform_pause_procedure(
     ))
 }
 
-fn check_pause_resume_caller(
+fn wait_frozen_outcome_error(run: &str, result: io::Result<bool>) -> Option<(String, u8)> {
+    match result {
+        Ok(true) => None,
+        Ok(false) => Some((
+            format!("busy: timeout waiting for scope freeze confirmation for run {run}"),
+            3,
+        )),
+        Err(e) => Some((format!("cannot confirm scope freeze for run {run}: {e}"), 1)),
+    }
+}
+
+fn scope_verb_refusal(
     verb: &str,
-    scope_cls: principal::ScopeClass,
-    caller_scope: &principal::CallerScope,
-    caller_principal: principal::Principal,
+    cls: ScopeClass,
+    detail: Option<String>,
     run: &str,
-) -> Result<bool, (String, u8)> {
-    match scope_cls {
-        principal::ScopeClass::WorkerLeaf if verb == "pause" => {
-            if matches!(caller_scope, principal::CallerScope::Run(r) if r == run) {
-                Ok(true)
-            } else {
-                Err((
-                    format!("forbidden_in_leaf: worker in another run cannot pause {run}"),
-                    2,
-                ))
-            }
-        }
-        principal::ScopeClass::RoleScope => Err((
+) -> Option<(String, u8)> {
+    match cls {
+        ScopeClass::Outside => None,
+        ScopeClass::RoleScope => Some((
             format!("forbidden_role: role scope caller cannot {verb} {run}"),
             2,
         )),
-        principal::ScopeClass::WorkerLeaf
-        | principal::ScopeClass::ControlOrTaskLeaf
-        | principal::ScopeClass::StartScope
-        | principal::ScopeClass::Error => Err((
-            format!("forbidden_in_leaf: caller scope cannot {verb} {run}"),
+        ScopeClass::WorkerLeaf | ScopeClass::ControlOrTaskLeaf | ScopeClass::StartScope => Some((
+            format!("forbidden_in_leaf: in-scope caller cannot {verb} {run}"),
             2,
         )),
-        principal::ScopeClass::Outside => {
-            if caller_principal != principal::Principal::Human {
-                Err((
-                    format!("needs_human: {verb} requires a human principal (CONTRACTS.md §5.3)"),
-                    2,
-                ))
-            } else {
-                Ok(false)
-            }
+        ScopeClass::Error => {
+            let suffix = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+            Some((
+                format!("cannot verify execution scope for {verb} on {run}{suffix}"),
+                1,
+            ))
         }
     }
 }
 
-pub fn pause_cmd(opts: &PauseOpts) -> Outcome {
+fn pause_run_lock_error(run: &str, error: io::Error) -> (String, u8) {
+    if error.kind() == io::ErrorKind::TimedOut {
+        (
+            format!("busy: timed out waiting for run {run} lock: {error}"),
+            3,
+        )
+    } else {
+        (format!("run lock: {error}"), 1)
+    }
+}
+
+pub fn pause_cmd(opts: &PauseOpts, request_lock: &mut Option<scope::PauseRequestLock>) -> Outcome {
     let w = here()?;
     let views = runsel::all(&w.leader, &w.common);
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(&w, &views, &run)?;
 
-    let (scope_cls, _) = principal::classify_scope_detail(Some(&w.common), Some(&run));
-    let caller_scope = principal::caller_scope(Some(&w.common), Some(&run));
-    let caller_principal = principal::derive_scoped(Some(&w.common), Some(&run));
-    if check_pause_resume_caller("pause", scope_cls, &caller_scope, caller_principal, &run)? {
+    let (scope_cls, caller_scope, scope_detail) =
+        principal::classify_scope_with_owner(Some(&w.common), Some(&run));
+    if scope_cls == ScopeClass::WorkerLeaf {
+        if !matches!(caller_scope, CallerScope::Run(ref r) if r == &run) {
+            return Err((
+                format!("forbidden_in_leaf: worker in another run cannot pause {run}"),
+                2,
+            ));
+        }
         let (leaf, rc) = scope::find_inleaf_worker_identity(&w.common, &run)
             .map_err(|e| (format!("cannot determine in-leaf worker identity: {e}"), 1))?;
-        scope::publish_pause_request(&w.common, &run, &leaf, rc.supervisor, &rc.boot_id)
-            .map_err(|e| (format!("cannot publish pause.request: {e}"), 1))?;
+        let (lock, durable) =
+            scope::publish_pause_request(&w.common, &run, &leaf, rc.supervisor, &rc.boot_id)
+                .map_err(|e| busy_or_io_error("publish pause.request", e))?;
+        *request_lock = Some(lock);
+        let post_publish_error = crate::seams::fault("pause.request_published").err();
+        let (why, recovery): (_, &[_]) = if scope::receipt_supervisor_active(&rc) {
+            ("awaiting_supervisor", &["supervisor"])
+        } else if scope::receipt_supervisor_alive(&rc) {
+            ("supervisor_unavailable", &[])
+        } else {
+            ("supervisor_gone", &["next_af_call"])
+        };
+        let mut pending = vec![json!({"what": "pause.request", "why": why})];
+        if !durable {
+            pending.push(json!({"what": "pause.request", "why": "durability_unconfirmed"}));
+        }
+        if let Some((message, _)) = post_publish_error {
+            pending.push(json!({"what": "pause.request", "why": message}));
+        }
         return Ok((
             line(&json!({
                 "accepted": true,
                 "pause_request": true,
                 "run": run,
                 "leaf": leaf,
+                "pending": pending,
+                "recovery": recovery,
             })),
             4,
         ));
     }
+    if let Some(err) = scope_verb_refusal("pause", scope_cls, scope_detail, &run) {
+        return Err(err);
+    }
+    if principal::derive_scoped(Some(&w.common), Some(&run)) != Principal::Human {
+        return Err((
+            "needs_human: pause requires a human principal (CONTRACTS.md §5.3)".to_owned(),
+            2,
+        ));
+    }
 
     let cause = opts.cause.as_deref().unwrap_or("user");
-    let dl = crate::reconcile::saturating_deadline_secs(opts.budget.unwrap_or(20));
-    perform_pause_procedure(&w.leader, &w.common, &run, cause, dl)
+    let dl = Instant::now() + Duration::from_secs(20);
+    perform_pause_procedure(&w.leader, &w.common, &run, cause, None, dl)
 }
 
-pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
-    let w = here()?;
-    let views = runsel::all(&w.leader, &w.common);
-    let run = resolve(&w, &views, &opts.select, true)?.expect("required");
-    refuse_foreign(&w, &views, &run)?;
-
-    let (scope_cls, _) = principal::classify_scope_detail(Some(&w.common), Some(&run));
-    let caller_scope = principal::caller_scope(Some(&w.common), Some(&run));
-    let caller_principal = principal::derive_scoped(Some(&w.common), Some(&run));
-    check_pause_resume_caller("resume", scope_cls, &caller_scope, caller_principal, &run)?;
-
-    let dir = open_run(&w.common, &run)?;
-    let lock_dl = Instant::now() + Duration::from_secs(60);
-    let mut lock = dir
-        .lock_timeout_or_kill_holder(Duration::from_secs(60), lock_dl)
-        .map_err(|e| {
-            (
-                format!("busy: timed out waiting for run {run} lock: {e}"),
-                3,
-            )
-        })?;
-
-    let mut bytes = dir
-        .read_ledger_quiet()
-        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-    let mut read = af_core::read(&bytes, &run);
-    if read.error.is_some() {
-        drop(lock);
-        return Err((format!("ledger for run {run} is corrupt"), 1));
-    }
-
-    let desired = scope::desired_state_checked(&dir, &read)
-        .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
-    let active_hold = crate::control::check_held(&w.common)
-        .map_err(|e| (format!("cannot inspect control ledger: {e}"), 1))?;
-    if active_hold.is_some() || desired == scope::DesiredState::Held {
-        drop(lock);
-        return Err(("on_hold: repository is on hold".to_owned(), 2));
-    }
-    if desired != scope::DesiredState::Paused {
-        drop(lock);
-        return Err((format!("conflict_state: run {run} is not paused"), 2));
-    }
-
-    let scope_lookup = scope::lookup_run_scope(&w.common, &run);
-    let has_members_or_frozen = matches!(
-        &scope_lookup,
-        RunScopeLookup::Active { scope: sc, .. }
-            if !matches!(sc.populated(), Ok(false)) || !matches!(sc.frozen(), Ok(false))
-    );
-
-    if has_members_or_frozen {
-        drop(lock);
-        let mut done = Vec::new();
-        let mut pending = Vec::new();
-        crate::reconcile::reconcile_one_run(
-            &w.leader,
-            &w.common,
-            &run,
-            false,
-            Instant::now() + Duration::from_secs(10),
-            false,
-            &mut done,
-            &mut pending,
-        );
-        lock = dir
-            .lock_timeout_or_kill_holder(Duration::from_secs(60), lock_dl)
-            .map_err(|e| {
-                (
-                    format!("busy: timed out waiting for run {run} lock: {e}"),
-                    3,
-                )
-            })?;
-        bytes = dir
-            .read_ledger_quiet()
-            .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-        read = af_core::read(&bytes, &run);
-        let desired_recheck = scope::desired_state_checked(&dir, &read)
-            .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
-        let active_hold_recheck = crate::control::check_held(&w.common)
-            .map_err(|e| (format!("cannot inspect control ledger: {e}"), 1))?;
-        if active_hold_recheck.is_some() || desired_recheck == scope::DesiredState::Held {
-            drop(lock);
-            return Err(("on_hold: repository is on hold".to_owned(), 2));
+fn resume_scope_pending(
+    common: &Path,
+    rid: &str,
+) -> Result<Option<(&'static str, &'static str)>, (String, u8)> {
+    match scope::lookup_run_scope(common, rid) {
+        RunScopeLookup::ActiveGradeC { .. } => {
+            let dl = Instant::now() + Duration::from_secs(2);
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                Ok(Some(("thaw", "scope_frozen")))
+            } else {
+                match scope::list_grade_c_receipts_checked(common, rid) {
+                    Ok(receipts) if !receipts.is_empty() => {
+                        Ok(Some(("kill_scope", "members_remain")))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(e) => Err((format!("cannot inspect Grade C receipts: {e}"), 1)),
+                }
+            }
         }
-        if desired_recheck != scope::DesiredState::Paused {
-            drop(lock);
-            return Err((format!("conflict_state: run {run} is not paused"), 2));
-        }
-        let sl2 = scope::lookup_run_scope(&w.common, &run);
-        if let RunScopeLookup::Active { scope: sc, .. } = &sl2
-            && (!matches!(sc.populated(), Ok(false)) || !matches!(sc.frozen(), Ok(false)))
-        {
-            drop(lock);
-            return Err((
-                format!("members_present: run {run} scope still has members or is frozen"),
-                4,
-            ));
-        }
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => Ok(None),
+        RunScopeLookup::Error(e) => Err((format!("scope lookup error: {e}"), 1)),
+        RunScopeLookup::Active { scope: sc, .. } => match sc.populated() {
+            Ok(true) => Ok(Some(("kill_scope", "members_remain"))),
+            Ok(false) => match sc.frozen() {
+                Ok(true) => Ok(Some(("thaw", "scope_frozen"))),
+                Ok(false) => Ok(None),
+                Err(e) => Err((format!("cannot inspect scope freeze state: {e}"), 1)),
+            },
+            Err(e) => Err((format!("cannot inspect scope populated state: {e}"), 1)),
+        },
     }
+}
 
-    let _ = scope::remove_pause_request(&w.common, &run);
+fn lock_paused_run_for_resume(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    dl: Instant,
+) -> Result<(RunLock, af_core::Read), (String, u8)> {
+    let lock = dir
+        .lock_timeout_or_kill_holder(Duration::from_secs(60), dl)
+        .map_err(|e| pause_run_lock_error(run, e))?;
+    scope::check_intent_under_lock(dir, common, run, &lock)?;
+    let read = read_locked_desired(
+        dir,
+        common,
+        run,
+        &lock,
+        scope::DesiredState::Paused,
+        ("conflict_state", "is not paused"),
+    )?;
+    ensure_repo_not_on_hold(common)?;
+    Ok((lock, read))
+}
 
-    let task = match scope::session_task(&read.ledger.records) {
-        Some(t) => t,
-        None => {
-            drop(lock);
-            return Err((format!("run {run} has no session task"), 1));
-        }
-    };
-    let last_attempt = scope::latest_attempt_for_task(&read.ledger.records, &task).unwrap_or(0);
-    let next_attempt = last_attempt + 1;
+struct ResumeBatch {
+    records: Vec<serde_json::Map<String, Value>>,
+    next_attempt: u64,
+}
 
-    let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
+fn build_resume_records(
+    common: &Path,
+    run: &str,
+    records: &[Record],
+) -> Result<ResumeBatch, (String, u8)> {
+    let task = scope::session_task(records)
+        .ok_or_else(|| (format!("run {run} has no session task"), 1))?;
+    let last_attempt = scope::latest_attempt_for_task(records, &task).unwrap_or(0);
+    let next_attempt = last_attempt
+        .checked_add(1)
+        .ok_or_else(|| (format!("attempt number overflow for task {task}"), 1))?;
+    let principal = principal::of_run_scoped(Some(common), Some(run), records);
     let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
 
-    let resumed_payload = json!({});
     let mut resumed_rec = start::record(
         "run.resumed",
-        resumed_payload,
+        json!({}),
         start::controller_actor(),
         None,
         None,
@@ -5625,7 +6285,9 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         "principal": principal.kind(),
         "recorded_by": principal::recorded_by_agent(),
     });
-    if last_attempt > 0 {
+    if last_attempt > 0
+        && crate::managed::can_supersede_session_attempt(records, &task, last_attempt)
+    {
         reserved_payload["supersedes_attempt"] = json!(last_attempt);
     }
     let mut reserved_rec = start::record(
@@ -5637,30 +6299,158 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     );
     reserved_rec.insert("run".into(), json!(run));
 
-    let tail_hash = read.ledger.tail_hash().to_owned();
-    match dir.append_batch_locked(&lock, vec![resumed_rec, reserved_rec], &tail_hash) {
+    let mut resume_records = vec![resumed_rec];
+    for (branch, previous) in crate::managed::unstarted_fanout_allocations(records) {
+        if branch == task {
+            continue;
+        }
+        let attempt = previous
+            .checked_add(1)
+            .ok_or_else(|| (format!("attempt number overflow for task {branch}"), 1))?;
+        let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
+        let mut record = start::record(
+            "attempt.reserved",
+            json!({
+                "task": branch, "attempt": attempt, "nonce": nonce, "cause": "resume",
+                "supersedes_attempt": previous, "principal": principal.kind(),
+                "recorded_by": principal::recorded_by_agent(),
+            }),
+            start::controller_actor(),
+            Some(branch),
+            Some(attempt),
+        );
+        record.insert("run".into(), json!(run));
+        resume_records.push(record);
+    }
+    resume_records.push(reserved_rec);
+    Ok(ResumeBatch {
+        records: resume_records,
+        next_attempt,
+    })
+}
+
+pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
+    let w = here()?;
+    let views = runsel::all(&w.leader, &w.common);
+    let run = resolve(&w, &views, &opts.select, true)?.expect("required");
+    refuse_foreign(&w, &views, &run)?;
+
+    let (scope_cls, scope_detail) = principal::classify_scope_detail(Some(&w.common), Some(&run));
+    if let Some(err) = scope_verb_refusal("resume", scope_cls, scope_detail, &run) {
+        return Err(err);
+    }
+    if principal::derive_scoped(Some(&w.common), Some(&run)) != Principal::Human {
+        return Err((
+            "needs_human: resume requires a human principal (CONTRACTS.md §5.3)".to_owned(),
+            2,
+        ));
+    }
+
+    crate::reconcile::sweep_current_repo();
+
+    let dir = open_run(&w.common, &run)?;
+    let lock_dl = Instant::now() + Duration::from_secs(60);
+    let (lock, read) = lock_paused_run_for_resume(&dir, &w.common, &run, lock_dl)?;
+
+    let (final_lock, read_for_attempt) = if resume_scope_pending(&w.common, &run)?.is_some() {
+        drop(lock);
+        let mut done = Vec::new();
+        let mut pending = Vec::new();
+        let rec_dl = Instant::now() + Duration::from_secs(10);
+        crate::reconcile::reconcile_one_run(
+            &w.leader,
+            &w.common,
+            &run,
+            false,
+            rec_dl,
+            false,
+            &mut done,
+            &mut pending,
+        );
+
+        crate::seams::fault("resume.reconciled")?;
+        let (lock2, read2) = lock_paused_run_for_resume(
+            &dir,
+            &w.common,
+            &run,
+            Instant::now() + Duration::from_secs(60),
+        )?;
+        if let Some((what, why)) = resume_scope_pending(&w.common, &run)? {
+            let pending = json!({"what": what, "why": why});
+            drop(lock2);
+            return Ok((
+                line(&json!({
+                    "accepted": true,
+                    "run": run,
+                    "state": "paused",
+                    "pending": [pending],
+                    "recovery": recovery_list(&w.common, &run, Instant::now() + Duration::from_millis(250)),
+                })),
+                4,
+            ));
+        }
+        (lock2, read2)
+    } else {
+        (lock, read)
+    };
+
+    let records = &read_for_attempt.ledger.records;
+    if crate::managed::enabled(records)
+        && !crate::managed::parallel(records)
+        && !crate::managed::serial_resume_safe(records)
+    {
+        return Err((
+            format!("unknown_unresolved: managed stop authority for run {run} is unproven"),
+            2,
+        ));
+    }
+
+    scope::remove_pause_request(&w.common, &run, lock_dl)
+        .map_err(|e| busy_or_io_error("remove pause.request", e))?;
+
+    let ResumeBatch {
+        records: resume_records,
+        next_attempt,
+    } = build_resume_records(&w.common, &run, records)?;
+    let tail_hash = read_for_attempt.ledger.tail_hash().to_owned();
+    crate::seams::fault("resume.before_append")?;
+    match dir.append_batch_locked(&final_lock, resume_records, &tail_hash) {
         Ok(_) => {}
         Err(AppendError::AbortedIntent) => {
-            drop(lock);
+            let _ = scope::check_intent_under_lock(&dir, &w.common, &run, &final_lock);
             return Err(("run_not_live: run has pending abort intent".to_string(), 2));
         }
         Err(AppendError::Conflict) => {
-            drop(lock);
+            drop(final_lock);
             return Err((
                 "the ledger changed under the run lock; nothing more appended".to_string(),
                 1,
             ));
         }
-        Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
-            drop(lock);
-            if e.kind() == io::ErrorKind::TimedOut {
-                return Err((format!("busy: {e}"), 3));
-            }
-            return Err((format!("cannot append resume records: {e}"), 1));
+        Err(AppendError::DurabilityPending(e)) => {
+            drop(final_lock);
+            let guard_dl = Instant::now() + Duration::from_secs(2);
+            arm_pause_resume_guard(&w.leader, &w.common, &run, guard_dl, guard_dl);
+            return Ok((
+                line(&json!({
+                    "accepted": true,
+                    "run": run,
+                    "state": "live",
+                    "attempt": next_attempt,
+                    "pending": [{"what": "resume_durability", "why": e.to_string()}],
+                    "recovery": reconcile_recovery_list(&w.common, &run, guard_dl),
+                    "next_command": format!("af reconcile --run {run}"),
+                })),
+                4,
+            ));
+        }
+        Err(AppendError::Io(e)) => {
+            drop(final_lock);
+            return Err(busy_or_io_error("append resume records", e));
         }
     }
 
-    drop(lock);
+    drop(final_lock);
     Ok((
         line(&json!({"run": run, "resumed": true, "attempt": next_attempt})),
         0,
@@ -5673,6 +6463,495 @@ mod tests {
     use crate::interp::Driven;
     use af_core::Blocked;
     use serde_json::json;
+
+    mod legacy_checkout {
+        use super::super::*;
+        use af_core::ledger::{self, Ledger};
+        use std::{fs, process::Command};
+
+        const RUN: &str = "0192f3a4-5b6c-7000-8000-000000000098";
+
+        struct Checkout {
+            root: PathBuf,
+            leader: PathBuf,
+            common: PathBuf,
+            name: String,
+            path: PathBuf,
+            base: String,
+            bytes: Vec<u8>,
+        }
+
+        impl Checkout {
+            fn new(case: &str) -> Self {
+                let root = fs::canonicalize(std::env::temp_dir())
+                    .unwrap()
+                    .join(format!("af-legacy-checkout-{case}-{}", std::process::id()));
+                fs::create_dir(&root).unwrap();
+                let leader = root.join("leader");
+                fs::create_dir(&leader).unwrap();
+                let name = format!("int-{RUN}");
+                let mut checkout = Self {
+                    common: leader.join(".git"),
+                    path: root.join(&name),
+                    root,
+                    leader,
+                    name,
+                    base: String::new(),
+                    bytes: Vec::new(),
+                };
+                checkout.git(&checkout.leader, &["init", "-q", "-b", "main"]);
+                checkout.git(
+                    &checkout.leader,
+                    &["commit", "-q", "--allow-empty", "-m", "init"],
+                );
+                checkout.base = checkout.git(&checkout.leader, &["rev-parse", "HEAD"]);
+                checkout.git(
+                    &checkout.leader,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        &checkout.name,
+                        checkout.path.to_str().unwrap(),
+                    ],
+                );
+                fs::create_dir_all(checkout.common.join("agent-flow/runs").join(RUN)).unwrap();
+                let mut genesis = rec(
+                    "run.created",
+                    json!({
+                        "kit_version": VERSION, "render_format": "1", "pricing_digest": "d",
+                        "prompt_protocol_digest": "d", "providers": [],
+                        "host_compat": {"host": "generic", "registered": false, "roles": []},
+                        "enforcement": "none", "integration_base_oid": checkout.base,
+                        "cost": {"coverage": "controller_spawned_only"}, "principal": "harness",
+                    }),
+                    None,
+                    None,
+                );
+                genesis.insert("run".into(), json!(RUN));
+                checkout.bytes = ledger::seal_genesis(RUN, genesis).unwrap();
+                let digest = af_core::graph::expand(&af_core::graph::core_stage1()).digest();
+                for (kind, payload) in [
+                    (
+                        "policy.pinned",
+                        json!({
+                            "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3,
+                            "max_plan_submissions": 5, "max_revisions": 3, "max_revision_acks": 2,
+                            "max_node_invocations": null,
+                            "provider_retry": {"max": 3, "backoff_s": [1]},
+                            "verify": {"rerun_on_fail": 1}, "changed_paths_max": 10,
+                        }),
+                    ),
+                    (
+                        "bundle.pinned",
+                        json!({
+                            "graph": {
+                                "id": "core-stage1", "version": 1, "digest_source": "d",
+                                "digest_expanded": digest, "treatment_digest": "d", "subgraphs": {},
+                                "node_types": {}, "prompts": {}, "loader_format": "1",
+                                "source": null, "eval_status": "candidate", "selected_by": "explicit",
+                            },
+                            "team": null, "skills": {}, "skills_placements": {},
+                            "profile": {
+                                "stacks": [], "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                                "detect_rules_digest": "d", "stacks_declaration_digest": "d",
+                                "effective_digest": "d",
+                            },
+                        }),
+                    ),
+                    (
+                        "ws.allocated",
+                        json!({
+                            "ws": checkout.name, "kind": "integration", "path": checkout.path,
+                            "branch": format!("refs/heads/{}", checkout.name), "base_oid": checkout.base,
+                            "host_registrations": null,
+                        }),
+                    ),
+                    (
+                        "decision.opened",
+                        json!({
+                            "id": "d1", "question": "Free text?", "options": [],
+                            "blocking": true, "handoff_seq": 1,
+                        }),
+                    ),
+                ] {
+                    checkout.append(rec(kind, payload, None, None));
+                }
+                checkout
+            }
+
+            fn git(&self, cwd: &Path, args: &[&str]) -> String {
+                let out = Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                    .args(args)
+                    .current_dir(cwd)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            }
+
+            fn append(&mut self, mut record: Map<String, Value>) {
+                record.insert("run".into(), json!(RUN));
+                self.bytes
+                    .extend(ledger::seal_next(&self.bytes, RUN, record).unwrap());
+            }
+
+            fn ledger(&self) -> Ledger {
+                let read = ledger::read(&self.bytes, RUN);
+                assert_eq!(read.error, None);
+                read.ledger
+            }
+
+            fn registration(&self) -> Registration {
+                af_boundary::repo::registration(&self.common, &self.path).unwrap()
+            }
+
+            fn observe(&self, records: &[Record]) -> Result<WorktreeObservation, (String, u8)> {
+                observe_continue_worktree(&self.common, &self.leader, RUN, &self.path, records)
+            }
+
+            fn preflight(&self, args: &[&str], records: &[Record]) -> Result<bool, (String, u8)> {
+                let opts = parse_continue(args).unwrap();
+                let w = Where {
+                    location: af_git::locate(&self.leader).unwrap(),
+                    common: self.common.clone(),
+                    leader: self.leader.clone(),
+                };
+                let (name, path, live, _) = runsel::integration_ws(records).unwrap();
+                assert!(live);
+                let views = [RunView {
+                    run: RUN.to_owned(),
+                    claim: claim::exists(&self.leader, RUN),
+                    records: Some(records.to_vec()),
+                    active: true,
+                    ws: Some((name, path.clone())),
+                    ws_live: live,
+                }];
+                let run = resolve(&w, &views, &opts.select, true)?.unwrap();
+                continue_preflight(
+                    &w,
+                    &opts,
+                    &run,
+                    records,
+                    Some(&path),
+                    latest_attempt(records).as_ref(),
+                )
+            }
+
+            fn board_row(&self, records: &[Record]) -> Value {
+                let board = crate::board::project_board(
+                    &self.leader,
+                    &self.common,
+                    Some(RUN),
+                    &[RUN.to_owned()],
+                    &crate::control::ControlState::default(),
+                    |_| (crate::board::GenesisProbe::Present, Some(records)),
+                );
+                let rows = board["runs"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["run"], RUN);
+                assert_eq!(rows[0]["desired"], "live");
+                rows[0].clone()
+            }
+
+            fn assert_board_unavailable(&self, records: &[Record]) {
+                let row = self.board_row(records);
+                assert_eq!(row["worktree"], Value::Null);
+                assert_eq!(row["actions"], json!([]));
+                assert_eq!(row["next_command"], Value::Null);
+                self.assert_no_claim_or_ledger();
+            }
+
+            fn assert_no_claim_or_ledger(&self) {
+                assert!(!claim::exists(&self.leader, RUN));
+                assert!(
+                    !self
+                        .common
+                        .join("agent-flow/runs")
+                        .join(RUN)
+                        .join("ledger.jsonl")
+                        .exists()
+                );
+            }
+        }
+
+        impl Drop for Checkout {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        fn assert_refused<T>(result: Result<T, (String, u8)>, reason: &str) {
+            match result {
+                Err((message, code)) => {
+                    assert_eq!(code, 2);
+                    assert_eq!(message.split_once(':').unwrap().0, reason);
+                }
+                Ok(_) => panic!("expected {reason}"),
+            }
+        }
+
+        #[test]
+        fn registration_without_birth_time_requires_a_backed_claim() {
+            let reg = Registration {
+                entry: "int-workspace".to_owned(),
+                dev: 11,
+                ino: 22,
+                btime_ns: None,
+            };
+            let mut allocation: af_core::record::WsAllocated = serde_json::from_value(json!({
+                "ws": "int-workspace", "kind": "integration", "path": "/original",
+                "branch": "refs/heads/int-workspace", "base_oid": "a",
+                "identity": {"entry": reg.entry, "dev": reg.dev, "ino": reg.ino}
+            }))
+            .unwrap();
+            let proof = serde_json::from_slice::<Value>(&claim::body(
+                RUN,
+                &allocation.ws,
+                Path::new(&allocation.path),
+                &reg,
+                4,
+            ))
+            .unwrap();
+            let mut wrong_allocation = proof.clone();
+            wrong_allocation["ws_allocated_seq"] = json!(5);
+            let mut wrong_inode = proof.clone();
+            wrong_inode["checkout_identity"]["ino"] = json!(33);
+            for claim in [
+                None,
+                Some(json!({})),
+                Some(wrong_allocation),
+                Some(wrong_inode),
+            ] {
+                assert!(matches!(
+                    observe_registered_worktree(RUN, 4, &allocation, reg.clone(), || claim),
+                    Err(WorktreeObservationError::HistoricalProofMissing)
+                ));
+            }
+            assert!(matches!(
+                observe_registered_worktree(RUN, 4, &allocation, reg.clone(), || Some(proof.clone())),
+                Ok(WorktreeObservation::LegacyClaim(registered)) if registered == reg
+            ));
+            allocation.identity.as_mut().unwrap().btime_ns = Some(1);
+            assert!(matches!(
+                observe_registered_worktree(RUN, 4, &allocation, reg.clone(), || None),
+                Err(WorktreeObservationError::HistoricalProofMissing)
+            ));
+            assert!(matches!(
+                observe_registered_worktree(RUN, 4, &allocation, reg.clone(), || Some(proof)),
+                Ok(WorktreeObservation::LegacyClaim(registered)) if registered == reg
+            ));
+            let replacement = Registration {
+                btime_ns: Some(2),
+                ..reg.clone()
+            };
+            let observed = observe_registered_worktree(RUN, 4, &allocation, replacement, || {
+                panic!("a measured replacement does not need a claim lookup")
+            })
+            .ok()
+            .unwrap();
+            assert_eq!(
+                observed.state_and_record_change(&[], &allocation.ws).0,
+                WsState::Replaced
+            );
+            let original = Registration {
+                btime_ns: Some(1),
+                ..reg
+            };
+            assert!(matches!(
+                observe_registered_worktree(RUN, 4, &allocation, original, || None),
+                Ok(WorktreeObservation::Exact(_))
+            ));
+        }
+
+        #[test]
+        fn absent_checkout_records_claim_missing_once() {
+            let mut checkout = Checkout::new("absent");
+            checkout.registration();
+            checkout.git(
+                &checkout.leader,
+                &["worktree", "remove", checkout.path.to_str().unwrap()],
+            );
+            assert!(!checkout.path.exists());
+
+            let before = checkout.ledger();
+            checkout.assert_board_unavailable(&before.records);
+            assert!(
+                !checkout
+                    .preflight(&["--run", RUN], &before.records)
+                    .unwrap()
+            );
+            let observation = checkout.observe(&before.records).unwrap();
+            let (state, change) =
+                observation.state_and_record_change(&before.records, &checkout.name);
+            assert_eq!(state, WsState::Absent);
+            checkout.append(change.expect("continue must record the loss"));
+            let (_, _, _, seq) = runsel::integration_ws(&before.records).unwrap();
+            assert!(
+                !observation
+                    .recreate_claim(
+                        &checkout.common,
+                        &checkout.leader,
+                        RUN,
+                        &checkout.name,
+                        &checkout.path,
+                        seq
+                    )
+                    .unwrap()
+            );
+            let after = checkout.ledger();
+            let [added] = &after.records[before.records.len()..] else {
+                panic!("expected one observation");
+            };
+            assert_eq!(
+                added.payload,
+                Payload::WsObserved(af_core::record::WsObserved {
+                    ws: checkout.name.clone(),
+                    state: WsState::Absent,
+                    identity: String::new(),
+                }),
+            );
+            let decision = af_core::next::fold(&after.records).decide();
+            assert_eq!(decision, Decision::Blocked(Blocked::ClaimMissing));
+            assert_eq!(crate::exit_code(&decision), 2);
+            let observation = checkout.observe(&after.records).unwrap();
+            assert_eq!(
+                observation.state_and_record_change(&after.records, &checkout.name),
+                (WsState::Absent, None),
+            );
+            checkout.assert_no_claim_or_ledger();
+        }
+
+        #[test]
+        fn invalid_git_pointer_is_unverified() {
+            let checkout = Checkout::new("invalid");
+            checkout.registration();
+            let pointer = checkout.path.join(".git");
+            fs::rename(&pointer, checkout.root.join("saved-pointer")).unwrap();
+            fs::write(pointer, "invalid Git pointer\n").unwrap();
+
+            let ledger = checkout.ledger();
+            checkout.assert_board_unavailable(&ledger.records);
+            assert_refused(
+                checkout.preflight(&["--run", RUN], &ledger.records),
+                "worktree_registration_unverified",
+            );
+            assert!(checkout.path.is_dir());
+            checkout.assert_no_claim_or_ledger();
+            assert_eq!(checkout.ledger(), ledger);
+        }
+
+        #[test]
+        fn later_observation_cannot_prove_a_legacy_checkout_but_the_original_claim_can() {
+            let mut checkout = Checkout::new("legacy");
+            let original = checkout.registration();
+            let ledger = checkout.ledger();
+            let (_, _, _, seq) = runsel::integration_ws(&ledger.records).unwrap();
+            let proof = claim::body(RUN, &checkout.name, &checkout.path, &original, seq);
+            claim::publish(&checkout.leader, RUN, &proof).unwrap();
+            let proven_row = checkout.board_row(&ledger.records);
+            assert_eq!(proven_row["worktree"], json!(checkout.path));
+            assert_eq!(proven_row["actions"][0]["op"], "decide");
+            assert!(proven_row["next_command"].is_array());
+            assert!(claim::release(&checkout.leader, RUN).unwrap());
+
+            checkout.assert_board_unavailable(&ledger.records);
+            assert_refused(
+                checkout.preflight(&["--run", RUN], &ledger.records),
+                "worktree_identity_unproven",
+            );
+            assert_eq!(checkout.registration(), original);
+            checkout.assert_no_claim_or_ledger();
+            assert_eq!(checkout.ledger(), ledger);
+
+            let parked = checkout.root.join("parked");
+            let parked_path = parked.to_str().unwrap();
+            let path = checkout.path.to_str().unwrap().to_owned();
+            checkout.git(&checkout.leader, &["worktree", "move", &path, parked_path]);
+            checkout.git(&parked, &["switch", "--detach", &checkout.base]);
+            checkout.git(
+                &checkout.leader,
+                &["worktree", "add", "-q", &path, &checkout.name],
+            );
+            let replacement = checkout.registration();
+            assert_ne!(replacement.ino, original.ino);
+            assert_eq!(
+                checkout.git(&checkout.path, &["symbolic-ref", "HEAD"]),
+                format!("refs/heads/{}", checkout.name)
+            );
+            assert_eq!(
+                checkout.git(&checkout.path, &["rev-parse", "HEAD"]),
+                checkout.base
+            );
+            checkout.append(rec("ws.observed", json!({
+                "ws": checkout.name,
+                "state": WsState::Present,
+                "identity": format!("{}:{}:{}", replacement.entry, replacement.dev, replacement.ino),
+            }), None, None));
+            let later = checkout.ledger();
+            checkout.assert_board_unavailable(&later.records);
+            assert_refused(
+                checkout.preflight(&["--run", RUN], &later.records),
+                "worktree_identity_unproven",
+            );
+            assert_refused(
+                checkout.preflight(
+                    &["--worktree", &checkout.name, "--take-over"],
+                    &later.records,
+                ),
+                "worktree_identity_unproven",
+            );
+            assert_eq!(checkout.registration(), replacement);
+            checkout.assert_no_claim_or_ledger();
+            assert_eq!(checkout.ledger(), later);
+
+            checkout.git(&checkout.leader, &["worktree", "remove", &path]);
+            checkout.git(&checkout.leader, &["worktree", "move", parked_path, &path]);
+            checkout.git(&checkout.path, &["switch", &checkout.name]);
+            assert_eq!(checkout.registration(), original);
+            claim::publish(&checkout.leader, RUN, &proof).unwrap();
+            for records in [&ledger.records, &later.records] {
+                assert!(!checkout.preflight(&["--run", RUN], records).unwrap());
+                let observed = checkout.observe(records).unwrap();
+                assert!(
+                    matches!(&observed, WorktreeObservation::LegacyClaim(reg) if *reg == original)
+                );
+                assert_eq!(
+                    observed.state_and_record_change(records, &checkout.name),
+                    (WsState::Present, None),
+                );
+                assert!(
+                    !observed
+                        .recreate_claim(
+                            &checkout.common,
+                            &checkout.leader,
+                            RUN,
+                            &checkout.name,
+                            &checkout.path,
+                            seq
+                        )
+                        .unwrap()
+                );
+                assert_eq!(crate::exit_code(&af_core::next::fold(records).decide()), 0);
+            }
+            assert_eq!(fs::read(claim::path(&checkout.leader, RUN)).unwrap(), proof);
+            assert_eq!(checkout.ledger(), later);
+            let restored_row = checkout.board_row(&later.records);
+            for key in ["worktree", "actions", "next_command"] {
+                assert_eq!(restored_row[key], proven_row[key]);
+            }
+        }
+    }
 
     #[test]
     fn continue_report_preserves_its_collected_rows_and_status_lines() {
@@ -6006,145 +7285,411 @@ mod tests {
     }
 
     #[test]
-    fn pause_and_resume_enforce_fail_closed_scope_and_human_principal() {
-        use super::check_pause_resume_caller;
-        use crate::principal;
+    fn wait_frozen_and_scope_refusal_match_contract_exit_codes() {
+        use super::{scope_verb_refusal, wait_frozen_outcome_error};
+        use crate::principal::ScopeClass;
 
-        let run = "0196f3a0-1111-7222-8333-444444444444";
-        let other = "0196f3a0-1111-7222-8333-555555555555";
-        let own_run = principal::CallerScope::Run(run.to_owned());
-        let other_run = principal::CallerScope::Run(other.to_owned());
-        let start_scope = principal::CallerScope::Start("req-1".to_owned());
-        let outside = principal::CallerScope::Outside;
-        let unowned = principal::CallerScope::UnownedOrError;
+        assert!(wait_frozen_outcome_error("r1", Ok(true)).is_none());
+        let (busy_msg, busy_code) = wait_frozen_outcome_error("r1", Ok(false)).unwrap();
+        assert_eq!(busy_code, 3);
+        assert!(busy_msg.starts_with("busy: "), "{busy_msg}");
 
-        assert_eq!(
-            check_pause_resume_caller(
-                "pause",
-                principal::ScopeClass::WorkerLeaf,
-                &own_run,
-                principal::Principal::Worker,
-                run,
-            ),
-            Ok(true)
-        );
-        assert_eq!(
-            check_pause_resume_caller(
-                "pause",
-                principal::ScopeClass::Outside,
-                &outside,
-                principal::Principal::Human,
-                run,
-            ),
-            Ok(false)
-        );
-        assert_eq!(
-            check_pause_resume_caller(
-                "resume",
-                principal::ScopeClass::Outside,
-                &outside,
-                principal::Principal::Human,
-                run,
-            ),
-            Ok(false)
-        );
+        let (io_msg, io_code) =
+            wait_frozen_outcome_error("r1", Err(std::io::Error::other("eio"))).unwrap();
+        assert_eq!(io_code, 1);
+        assert!(!io_msg.starts_with("busy:"), "{io_msg}");
 
-        for (verb, cls, scope, princ, expected_code) in [
-            (
-                "pause",
-                principal::ScopeClass::WorkerLeaf,
-                &other_run,
-                principal::Principal::Worker,
-                "forbidden_in_leaf",
-            ),
-            (
-                "pause",
-                principal::ScopeClass::WorkerLeaf,
-                &unowned,
-                principal::Principal::Worker,
-                "forbidden_in_leaf",
-            ),
-            (
-                "pause",
-                principal::ScopeClass::ControlOrTaskLeaf,
-                &own_run,
-                principal::Principal::Worker,
-                "forbidden_in_leaf",
-            ),
-            (
-                "pause",
-                principal::ScopeClass::StartScope,
-                &start_scope,
-                principal::Principal::Worker,
-                "forbidden_in_leaf",
-            ),
-            (
-                "pause",
-                principal::ScopeClass::RoleScope,
-                &unowned,
-                principal::Principal::Worker,
-                "forbidden_role",
-            ),
-            (
-                "pause",
-                principal::ScopeClass::Error,
-                &unowned,
-                principal::Principal::Worker,
-                "forbidden_in_leaf",
-            ),
-            (
-                "pause",
-                principal::ScopeClass::Outside,
-                &outside,
-                principal::Principal::Ci,
-                "needs_human",
-            ),
-            (
-                "resume",
-                principal::ScopeClass::WorkerLeaf,
-                &own_run,
-                principal::Principal::Worker,
-                "forbidden_in_leaf",
-            ),
-            (
-                "resume",
-                principal::ScopeClass::ControlOrTaskLeaf,
-                &own_run,
-                principal::Principal::Worker,
-                "forbidden_in_leaf",
-            ),
-            (
-                "resume",
-                principal::ScopeClass::StartScope,
-                &start_scope,
-                principal::Principal::Worker,
-                "forbidden_in_leaf",
-            ),
-            (
-                "resume",
-                principal::ScopeClass::RoleScope,
-                &unowned,
-                principal::Principal::Worker,
-                "forbidden_role",
-            ),
-            (
-                "resume",
-                principal::ScopeClass::Error,
-                &unowned,
-                principal::Principal::Worker,
-                "forbidden_in_leaf",
-            ),
-            (
-                "resume",
-                principal::ScopeClass::Outside,
-                &outside,
-                principal::Principal::Ci,
-                "needs_human",
-            ),
+        assert!(scope_verb_refusal("pause", ScopeClass::Outside, None, "r1").is_none());
+        let (role_msg, role_code) =
+            scope_verb_refusal("pause", ScopeClass::RoleScope, None, "r1").unwrap();
+        assert_eq!(role_code, 2);
+        assert!(role_msg.starts_with("forbidden_role: "), "{role_msg}");
+
+        for cls in [
+            ScopeClass::WorkerLeaf,
+            ScopeClass::ControlOrTaskLeaf,
+            ScopeClass::StartScope,
         ] {
-            let (msg, code) = check_pause_resume_caller(verb, cls, scope, princ, run).unwrap_err();
-            assert_eq!(code, 2, "{verb} {cls:?}: {msg}");
-            assert!(msg.contains(expected_code), "{verb} {cls:?}: {msg}");
+            let (leaf_msg, leaf_code) = scope_verb_refusal("resume", cls, None, "r1").unwrap();
+            assert_eq!(leaf_code, 2);
+            assert!(leaf_msg.starts_with("forbidden_in_leaf: "), "{leaf_msg}");
         }
+
+        let (err_msg, err_code) =
+            scope_verb_refusal("resume", ScopeClass::Error, Some("bad root".into()), "r1").unwrap();
+        assert_eq!(err_code, 1);
+        assert!(err_msg.contains("bad root"), "{err_msg}");
+    }
+
+    #[test]
+    fn resume_builds_and_appends_batch_for_three_unstarted_fanout_allocations() {
+        use af_git::task::journal::{Intent, Journal, MANAGED_JOURNAL, Request};
+        use af_git::task::{Allocation, Identity, Limits};
+        use std::os::unix::fs::MetadataExt;
+
+        #[derive(serde::Serialize)]
+        struct PreparedFixture<'a> {
+            schema: u32,
+            intent: &'a Intent,
+            allocation: &'a Allocation,
+        }
+
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("af-resume-fanout3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let common = base.join("common");
+        let source = base.join("source.git");
+        let run = "0192f3a4-5b6c-7000-8000-000000000010";
+        let run_dir = common.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        let parallel = af_core::graph::builtin("parallel", 1).unwrap();
+        let expanded_digest = af_core::graph::expand(&parallel).digest();
+        let actor = crate::start::controller_actor();
+
+        let seed_branch = |branch: &str, generation: u32| -> (String, String, String, String) {
+            let parent = base.join("alloc").join(branch);
+            let jdir = parent.join(MANAGED_JOURNAL);
+            let checkout = parent.join("checkout");
+            let objects = checkout.join(".git/objects");
+            std::fs::create_dir_all(&jdir).unwrap();
+            std::fs::create_dir_all(&objects).unwrap();
+            let id_of = |p: &std::path::Path| {
+                let m = std::fs::metadata(p).unwrap();
+                Identity {
+                    dev: m.dev(),
+                    ino: m.ino(),
+                }
+            };
+            let base_oid = "a".repeat(40);
+            let task_ref = format!("refs/heads/af/{run}/{branch}/head");
+            let request = Request {
+                common: source.clone(),
+                parent: parent.clone(),
+                name: "checkout".into(),
+                generation,
+                base: base_oid.clone(),
+                branch: task_ref.clone(),
+                limits: Limits {
+                    bytes: 1024 * 1024,
+                    files: 1000,
+                },
+            };
+            let allocation = Allocation {
+                root_identity: id_of(&checkout),
+                git_identity: id_of(&checkout.join(".git")),
+                objects_identity: id_of(&objects),
+                controller_identity: id_of(&source),
+                path: checkout.clone(),
+                base: base_oid.clone(),
+                branch: task_ref.clone(),
+                controller_path: source.clone(),
+            };
+            let journal = Journal::open(&jdir).unwrap();
+            let intent = journal.begin(request).unwrap();
+            let prepared = PreparedFixture {
+                schema: 1,
+                intent: &intent,
+                allocation: &allocation,
+            };
+            std::fs::write(
+                jdir.join("prepared.json"),
+                serde_json::to_vec(&prepared).unwrap(),
+            )
+            .unwrap();
+            journal.publish(&intent, &allocation).unwrap();
+            let digest =
+                af_core::ledger::sha256_hex(&std::fs::read(jdir.join("manifest.json")).unwrap());
+            (checkout.display().to_string(), base_oid, task_ref, digest)
+        };
+        let (p1, b1_oid, r1, d1) = seed_branch("b1", 1);
+        let (p2, b2_oid, r2, d2) = seed_branch("b2", 2);
+        let (p3, b3_oid, r3, d3) = seed_branch("b3", 3);
+
+        let mut created = crate::start::record(
+            "run.created",
+            json!({
+                "managed_worker": true,
+                "kit_version": "x",
+                "render_format": "r",
+                "pricing_digest": "d",
+                "prompt_protocol_digest": "d",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "b0",
+                "cost": {"coverage": "c"},
+            }),
+            actor.clone(),
+            None,
+            None,
+        );
+        created.insert("run".into(), json!(run));
+        let line = af_core::ledger::seal_genesis(run, created).unwrap();
+        std::fs::write(run_dir.join("ledger.jsonl"), line).unwrap();
+
+        let dir = crate::store::RunDir::open(&common, run).unwrap();
+        let lock = dir.lock().unwrap();
+        let seed_records = vec![
+            (
+                "bundle.pinned",
+                None,
+                None,
+                json!({
+                    "graph": {
+                        "id": parallel.id,
+                        "version": parallel.version,
+                        "digest_source": "d",
+                        "digest_expanded": expanded_digest,
+                        "treatment_digest": "d",
+                        "subgraphs": {},
+                        "node_types": {},
+                        "prompts": {},
+                        "loader_format": "1",
+                        "source": null,
+                        "eval_status": "candidate",
+                        "selected_by": "explicit",
+                    },
+                    "team": null,
+                    "skills": {},
+                    "skills_placements": {},
+                    "profile": {
+                        "stacks": [{
+                            "id": "default",
+                            "profile": "p",
+                            "digest": "d",
+                            "root": ".",
+                            "provision_root": ".",
+                            "depends_on": [],
+                            "gates_always": false,
+                            "selected_by": "explicit",
+                            "overrides_team": false,
+                            "ignored_overrides": [],
+                            "signals": [],
+                        }],
+                        "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                        "detect_rules_digest": "d",
+                        "stacks_declaration_digest": "d",
+                        "effective_digest": "d",
+                    },
+                }),
+            ),
+            (
+                "attempt.reserved",
+                Some("work"),
+                Some(1),
+                json!({"task": "work", "attempt": 1, "nonce": "n0", "cause": "initial"}),
+            ),
+            (
+                "worker.started",
+                Some("work"),
+                Some(1),
+                json!({"kind": "spawned", "pid": 1}),
+            ),
+            (
+                "attempt.reserved",
+                Some("b1"),
+                Some(1),
+                json!({"task": "b1", "attempt": 1, "nonce": "nb1", "cause": "initial"}),
+            ),
+            (
+                "managed.allocated",
+                Some("b1"),
+                Some(1),
+                json!({
+                    "generation": 1, "invocation": "i1", "attempt": 1, "path": p1,
+                    "base_oid": b1_oid.clone(), "task_ref": r1,
+                    "expected_integration": b1_oid, "manifest_digest": d1,
+                }),
+            ),
+            (
+                "attempt.reserved",
+                Some("b2"),
+                Some(1),
+                json!({"task": "b2", "attempt": 1, "nonce": "nb2", "cause": "initial"}),
+            ),
+            (
+                "managed.allocated",
+                Some("b2"),
+                Some(1),
+                json!({
+                    "generation": 2, "invocation": "i1", "attempt": 1, "path": p2,
+                    "base_oid": b2_oid.clone(), "task_ref": r2,
+                    "expected_integration": b2_oid, "manifest_digest": d2,
+                }),
+            ),
+            (
+                "attempt.reserved",
+                Some("b3"),
+                Some(1),
+                json!({"task": "b3", "attempt": 1, "nonce": "nb3", "cause": "initial"}),
+            ),
+            (
+                "managed.allocated",
+                Some("b3"),
+                Some(1),
+                json!({
+                    "generation": 3, "invocation": "i1", "attempt": 1, "path": p3,
+                    "base_oid": b3_oid.clone(), "task_ref": r3,
+                    "expected_integration": b3_oid, "manifest_digest": d3,
+                }),
+            ),
+            ("run.paused", None, None, json!({"cause": "user"})),
+        ];
+        for (kind, task, attempt, payload) in seed_records {
+            let tail = af_core::read(&dir.read_ledger_quiet().unwrap(), run)
+                .ledger
+                .tail_hash()
+                .to_owned();
+            let mut rec = crate::start::record(kind, payload, actor.clone(), task, attempt);
+            rec.insert("run".into(), json!(run));
+            assert!(dir.append_locked(&lock, rec, &tail).is_ok());
+        }
+
+        let read = af_core::read(&dir.read_ledger_quiet().unwrap(), run);
+        assert_eq!(read.error, None);
+        assert_eq!(
+            crate::managed::unstarted_fanout_allocations(&read.ledger.records).len(),
+            3
+        );
+        let super::ResumeBatch {
+            records: resume_records,
+            next_attempt,
+        } = super::build_resume_records(&common, run, &read.ledger.records).unwrap();
+        assert_eq!(next_attempt, 2);
+        assert_eq!(resume_records.len(), 5);
+        assert!(
+            dir.append_batch_locked(&lock, resume_records, read.ledger.tail_hash())
+                .is_ok()
+        );
+
+        let after = af_core::read(&dir.read_ledger_quiet().unwrap(), run);
+        assert_eq!(after.error, None);
+        assert_eq!(
+            crate::scope::desired_state_checked(&dir, &after).unwrap(),
+            crate::scope::DesiredState::Live
+        );
+        assert_eq!(
+            crate::scope::latest_attempt_for_task(&after.ledger.records, "work"),
+            Some(2)
+        );
+        for b in ["b1", "b2", "b3"] {
+            assert_eq!(
+                crate::scope::latest_attempt_for_task(&after.ledger.records, b),
+                Some(2)
+            );
+        }
+        let recovery = super::reconcile_recovery_list(
+            &common,
+            run,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert!(recovery.contains(&"reconcile"), "{recovery:?}");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod target_changed_render_tests {
+    use super::*;
+
+    fn make_record(seq: u64, kind: &str, payload: Payload) -> Record {
+        Record {
+            seq,
+            ts: "2026-11-23T00:00:00Z".to_owned(),
+            kind: kind.to_owned(),
+            task: None,
+            attempt: None,
+            actor: serde_json::from_value(json!({"kind": "controller"})).unwrap(),
+            payload,
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn target_changed_paths_requires_clean_latest_tree_and_live_run() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let tree_hash = "c".repeat(40);
+        let clean_tree = |seq: u64, sha: &str, clean: bool| {
+            make_record(
+                seq,
+                "evidence.tree",
+                Payload::EvidenceTree(
+                    serde_json::from_value(json!({
+                        "sha": sha,
+                        "clean": clean,
+                        "diff": {"base_oid": base, "target_oid": sha},
+                        "changed_paths": [".agent-flow/profiles/fixture.yaml"],
+                        "changed_paths_digest": "d".repeat(64),
+                        "changed_paths_truncated": false,
+                        "tree_hash": tree_hash,
+                    }))
+                    .unwrap(),
+                ),
+            )
+        };
+        let flagged_integrity = make_record(
+            2,
+            "evidence.integrity",
+            Payload::EvidenceIntegrity(
+                serde_json::from_value(json!({
+                    "sha": head,
+                    "tree_hash": tree_hash,
+                    "ok": false,
+                    "flags": {
+                        "verification_target_changed": {
+                            "paths": [".agent-flow/profiles/fixture.yaml"]
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+        );
+
+        let flagged = vec![clean_tree(1, &head, true), flagged_integrity.clone()];
+        assert_eq!(
+            target_changed_paths(&flagged),
+            Some(vec![".agent-flow/profiles/fixture.yaml".to_owned()])
+        );
+
+        let dirty_after = vec![
+            clean_tree(1, &head, true),
+            flagged_integrity.clone(),
+            clean_tree(3, &head, false),
+        ];
+        assert_eq!(target_changed_paths(&dirty_after), None);
+
+        let aborted_after = vec![
+            clean_tree(1, &head, true),
+            flagged_integrity.clone(),
+            make_record(
+                3,
+                "run.aborted",
+                Payload::RunAborted(
+                    serde_json::from_value(json!({
+                        "authorized_by": {"kind": "human", "channel": "chat"},
+                        "recorded_by": {"kind": "agent", "host": "claude"},
+                        "cause": "user",
+                    }))
+                    .unwrap(),
+                ),
+            ),
+        ];
+        assert_eq!(target_changed_paths(&aborted_after), None);
+
+        let back_at_base = vec![clean_tree(1, &base, true), flagged_integrity];
+        assert_eq!(target_changed_paths(&back_at_base), None);
+
+        let exit = target_changed_exit("--worktree int-1", "0192f3a4-5b6c-7001-8000-000000000001");
+        assert!(exit.contains("restore"));
+        assert!(exit.contains("base"));
+        assert!(exit.contains("rework"));
+        assert!(exit.contains("graph_fuel"));
+        assert!(exit.contains("af continue --worktree int-1"));
+        assert!(exit.contains("af abort --run 0192f3a4-5b6c-7001-8000-000000000001"));
     }
 }

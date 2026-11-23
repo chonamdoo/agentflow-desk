@@ -10,6 +10,7 @@
 //! - [`pending`]: the latest `spec.observed` whose delta no
 //!   `spec.delta_confirmed` carries — the run-scope `wait` (§14.1 대기 행).
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -20,6 +21,37 @@ use crate::record::{DeltaKind, Payload, Seq, SpecDeltaItem, SpecItem, SpecObserv
 pub const REQUIREMENT_MAX_BYTES: usize = 1024;
 /// G-P6 item-count limit (잠정 §31): a SPEC rev holds at most 200 items.
 pub const ITEMS_MAX: usize = 200;
+
+pub enum ConfirmationLimit {
+    Items(usize),
+    Requirement(usize),
+}
+
+pub fn validate_confirmation_limits(
+    latest: &[SpecItem],
+    changes: &[SpecDeltaItem],
+) -> Result<(), ConfirmationLimit> {
+    let mut ids: BTreeSet<&str> = latest.iter().map(|item| item.spec_id.as_str()).collect();
+    for change in changes {
+        if change.kind == DeltaKind::Deleted {
+            ids.remove(change.spec_id.as_str());
+        } else {
+            ids.insert(change.spec_id.as_str());
+        }
+    }
+    if ids.len() > ITEMS_MAX {
+        return Err(ConfirmationLimit::Items(ids.len()));
+    }
+    if let Some(index) = changes.iter().position(|change| {
+        change
+            .requirement_after
+            .as_ref()
+            .is_some_and(|requirement| requirement.len() > REQUIREMENT_MAX_BYTES)
+    }) {
+        return Err(ConfirmationLimit::Requirement(index));
+    }
+    Ok(())
+}
 
 /// The content digest of one item: `sha256(canonical {spec_id,
 /// requirement, verifier})`.

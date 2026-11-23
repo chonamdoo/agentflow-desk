@@ -9,7 +9,7 @@
 use std::io;
 use std::time::Duration;
 
-/// All fault points registered by CONTRACTS.md §13 (40 points, including 7th-ed additions).
+/// Fault points for CONTRACTS.md §13 and the ledger replacement regression tests.
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
 pub const FAULT_POINTS: &[&str] = &[
     "seams.selftest",
@@ -37,6 +37,12 @@ pub const FAULT_POINTS: &[&str] = &[
     "start.genesis",
     "continue.locked",
     "append.checked",
+    "spec_confirm.before_worktree_recheck",
+    "spec_confirm.pre_rename",
+    "spec_confirm.worktree_opened",
+    "cleanup.prepared_unlinked",
+    "cleanup.receipt_unlinked",
+    "cleanup.before_sync",
     "verify.joined",
     "verify.unlocked",
     "verify.provisioned",
@@ -55,19 +61,36 @@ pub const FAULT_POINTS: &[&str] = &[
     "control.checked",
     "start.scope_joined",
     "start.final_checked",
+    "start.at_capacity",
     "reconcile.emptied",
     "pause.locked",
+    "pause.request_dir_sync",
+    "pause.request_published",
+    "pause.request_observed",
     "pause.frozen",
     "pause.recorded",
     "hold.recorded",
     "hold.first_pass",
+    "resume.reconciled",
+    "resume.before_append",
+    "reconcile.pause_cleanup",
+    "continue.before_collect",
+    "managed.before_admission",
+    "project.added",
+    "project.rebind.removed",
+    "project.removed",
+    "project.pin_corrupt",
+    "project.pin_unsupported",
+    "project.pin_write",
+    "global_control.corrupt_on_read",
+    "watch.ledger_read",
 ];
 
-/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
 pub const DISABLE_DEVICES: &[&str] = &[
     "sweep",
     "guard",
+    "guard_parallel_reconcile",
     "timer",
     "sup_watch",
     "spawn_gate",
@@ -98,7 +121,6 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "apply_human_only",
     "req_owner_check",
     "recheck_empty",
-    "start_common_checks",
     "hold_obligation",
     "obligation_paused",
     "final_check_lock",
@@ -108,6 +130,11 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "reexec",
     "worker_env",
     "fixed_root",
+    "worker_dedicated_pgrp",
+    "surface_neutral",
+    "state_root_pin",
+    "auto_register",
+    "start_common_checks",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -681,11 +708,18 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 49);
-        assert_eq!(devices.len(), 42);
+        assert_eq!(points.len(), FAULT_POINTS.len());
+        assert_eq!(devices.len(), DISABLE_DEVICES.len());
+        assert_eq!(points.len(), 72);
+        assert_eq!(devices.len(), 47);
+        assert!(devices.contains("worker_dedicated_pgrp"));
+        assert!(devices.contains("guard_parallel_reconcile"));
+        assert!(devices.contains("start_common_checks"));
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(points.contains("pause.locked"));
+        assert!(points.contains("pause.request_published"));
+        assert!(points.contains("pause.request_observed"));
         assert!(points.contains("pause.frozen"));
         assert!(points.contains("pause.recorded"));
         assert!(points.contains("hold.recorded"));
@@ -693,19 +727,27 @@ mod tests {
         assert!(points.contains("review.before_launch"));
         assert!(points.contains("review.collected"));
         assert!(points.contains("sweep.scan_budget_elapsed"));
+        assert!(points.contains("cleanup.prepared_unlinked"));
+        assert!(points.contains("cleanup.receipt_unlinked"));
+        assert!(points.contains("cleanup.before_sync"));
+        assert!(points.contains("project.added"));
+        assert!(points.contains("start.at_capacity"));
         assert!(devices.contains("origin_single_run"));
         assert!(devices.contains("start_scope_unique"));
         assert!(devices.contains("pin_verb_guard"));
         assert!(devices.contains("apply_human_only"));
         assert!(devices.contains("req_owner_check"));
         assert!(devices.contains("recheck_empty"));
-        assert!(devices.contains("start_common_checks"));
         assert!(devices.contains("hold_obligation"));
         assert!(devices.contains("obligation_paused"));
         assert!(devices.contains("final_check_lock"));
         assert!(devices.contains("observe_mode"));
         assert!(devices.contains("disposable_checkout"));
         assert!(devices.contains("observe_order"));
+        assert!(devices.contains("surface_neutral"));
+        assert!(devices.contains("state_root_pin"));
+        assert!(devices.contains("auto_register"));
+        assert!(devices.contains("start_common_checks"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

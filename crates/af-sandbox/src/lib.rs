@@ -18,6 +18,7 @@
 pub mod backend;
 pub mod cgroup;
 pub mod epoch;
+pub mod groups;
 #[cfg(target_os = "linux")]
 pub mod landlock;
 pub mod network;
@@ -41,11 +42,11 @@ pub use supervise::{
     KILL_GRACE, LeafAdmission, LeafCleanupStatus, LeafPostCleanup, Limits, Outcome,
     PostCleanupReason, StdioMode, current_user_login_shell, flock_exclusive_slice,
     ignore_sigpipe_and_sighup, interrupt_handlers, interrupted, run_admitted_in_leaf,
-    spawn_detached, spawn_with_pdeathsig, still_running,
+    spawn_detached, spawn_detached_with_input, spawn_with_pdeathsig, still_running,
 };
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13.
-#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
 const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "sweep",
     "guard",
@@ -79,7 +80,6 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "apply_human_only",
     "req_owner_check",
     "recheck_empty",
-    "start_common_checks",
     "hold_obligation",
     "obligation_paused",
     "final_check_lock",
@@ -89,9 +89,15 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "reexec",
     "worker_env",
     "fixed_root",
+    "worker_dedicated_pgrp",
+    "surface_neutral",
+    "state_root_pin",
+    "auto_register",
+    "guard_parallel_reconcile",
+    "start_common_checks",
 ];
 
-#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
 fn parse_disable_spec(spec: Option<&str>, device: &str) -> std::io::Result<bool> {
     if !KNOWN_DISABLE_DEVICES.contains(&device) {
         return Err(std::io::Error::new(
@@ -128,7 +134,7 @@ fn parse_disable_spec(spec: Option<&str>, device: &str) -> std::io::Result<bool>
 /// completely in default builds so no new `AF_TEST_*` strings exist in release
 /// binaries. Validates device names against CONTRACTS.md §13 so typos fail
 /// loudly rather than silently returning `false`.
-#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
 pub(crate) fn seam_disabled_checked(device: &str) -> std::io::Result<bool> {
     let Some(raw) = std::env::var_os("AF_TEST_DISABLE") else {
         return parse_disable_spec(None, device);
@@ -142,7 +148,7 @@ pub(crate) fn seam_disabled_checked(device: &str) -> std::io::Result<bool> {
     parse_disable_spec(Some(&spec), device)
 }
 
-#[cfg(all(target_os = "linux", not(feature = "test-seams")))]
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams")))]
 #[inline]
 pub(crate) fn seam_disabled_checked(_device: &str) -> std::io::Result<bool> {
     Ok(false)
@@ -238,7 +244,7 @@ pub fn execute_observed(
         protected_parents,
         argv,
         limits,
-        Start::Observed(on_start),
+        Start::<()>::Observed(on_start),
         || Ok(()),
     )
 }
@@ -278,7 +284,7 @@ pub fn execute_observed_in_worker_leaf(
         protected_parents,
         argv,
         limits,
-        Start::ObservedPgidOnly(on_start),
+        Start::<()>::ObservedPgidOnly(on_start),
         || Ok(()),
     )
 }
@@ -298,9 +304,9 @@ pub fn execute_observed_checked(
     launch: ObservedLaunch<'_>,
 ) -> Result<Outcome, ExecError> {
     let start = if launch.in_worker_leaf {
-        Start::ObservedPgidOnly(launch.on_start)
+        Start::<()>::ObservedPgidOnly(launch.on_start)
     } else {
-        Start::Observed(launch.on_start)
+        Start::<()>::Observed(launch.on_start)
     };
     execute_started(
         backend,
@@ -323,6 +329,17 @@ pub fn execute_admitted(
     argv: &[OsString],
     limits: Limits,
     admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
+) -> Result<Outcome, ExecError> {
+    execute_admitted_with_guard(backend, profile, protected_parents, argv, limits, admit)
+}
+
+pub fn execute_admitted_with_guard<G>(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<G> + Send),
 ) -> Result<Outcome, ExecError> {
     execute_started(
         backend,
@@ -382,30 +399,78 @@ pub fn execute_admitted_in_leaf(
     // SAFETY: `Prepared::confine_in_child` is pre-built before `fork` and only
     // invokes async-signal-safe syscalls with zero heap allocation on success.
     unsafe {
-        supervise::run_admitted_in_leaf_confined(
+        supervise::run_admitted_in_leaf_with_confinement(
             command,
             limits,
             leaf_opts,
             move || prepared.confine_in_child(),
+            profile.kind == ProfileKind::ManagedWorker,
             admit,
         )
     }
     .map_err(ExecError::Io)
 }
 
-enum Start<'a> {
-    Observed(&'a mut dyn FnMut(u32, Option<u64>)),
-    ObservedPgidOnly(&'a mut dyn FnMut(u32, Option<u64>)),
-    Admitted(&'a mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send)),
-}
-
-fn execute_started(
+pub fn execute_admitted_in_group(
     backend: Backend,
     profile: &Profile,
     protected_parents: &[std::path::PathBuf],
     argv: &[OsString],
     limits: Limits,
-    start: Start<'_>,
+    group_opts: supervise::GroupAdmission<'_>,
+    admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
+) -> Result<Outcome, ExecError> {
+    if profile.kind == ProfileKind::ManagedWorker
+        && (profile.protected_roots.is_empty() || profile.inherit_env)
+    {
+        return Err(ExecError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "managed worker requires pre-exec ownership, external protection and explicit environment",
+        )));
+    }
+    if !backend.is_available() {
+        return Err(ExecError::Unavailable(backend));
+    }
+    let Some((program, args)) = argv.split_first() else {
+        return Err(ExecError::Io(std::io::Error::other("empty argv")));
+    };
+    let mut prepared =
+        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
+    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
+    let (program, args) = prepared.command_line(program, args);
+    let mut command = Command::new(program);
+    command.args(args).current_dir(&profile.cwd);
+    if !profile.inherit_env {
+        command.env_clear();
+    }
+    for (key, value) in &profile.env {
+        command.env(key, value);
+    }
+    supervise::run_admitted_in_group_confined(
+        command,
+        limits,
+        group_opts,
+        move || prepared.confine_in_child(),
+        admit,
+    )
+    .map_err(ExecError::Io)
+}
+
+enum Start<'a, G> {
+    Observed(&'a mut dyn FnMut(u32, Option<u64>)),
+    ObservedPgidOnly(&'a mut dyn FnMut(u32, Option<u64>)),
+    Admitted(supervise::Admission<'a, G>),
+}
+
+fn execute_started<G>(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    start: Start<'_, G>,
     before_spawn: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<Outcome, ExecError> {
     if profile.kind == ProfileKind::ManagedWorker
@@ -454,9 +519,12 @@ fn execute_started(
             move || prepared.confine_in_child(),
             on_start,
         ),
-        Start::Admitted(admit) => {
-            supervise::run_admitted(command, limits, move || prepared.confine_in_child(), admit)
-        }
+        Start::Admitted(admit) => supervise::run_admitted_with_guard(
+            command,
+            limits,
+            move || prepared.confine_in_child(),
+            admit,
+        ),
     }
     .map_err(ExecError::Io)
 }
@@ -670,7 +738,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "test-seams"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
     #[test]
     fn seam_disable_parser_validates_known_devices() {
         assert!(!parse_disable_spec(None, "landlock").unwrap());
@@ -813,6 +881,7 @@ mod tests {
     /// An isolated profile runs in a network namespace of its own, or not at
     /// all (§32.x feat/1b-network-gates). Where this host cannot isolate the
     /// child reports the isolation errno instead of running.
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_isolated_profile_gets_its_own_network_namespace_or_does_not_run() {
         let backend = backend::probe();

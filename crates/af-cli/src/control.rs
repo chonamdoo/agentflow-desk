@@ -23,7 +23,7 @@ pub const REQUESTS_GUARD_LOCK: &str = "requests.guard.lock";
 pub const REQUESTS_GUARD_PID: &str = "requests.guard.pid";
 pub const DEFAULT_LOCK_SECS: u64 = 60;
 const MAX_BUDGET_SECS: u64 = 86_400;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const GUARD_MAX_AGE_NS: u64 = 150 * 1_000_000_000;
 const GUARD_LOOP_MAX_SECS: u64 = 120;
 const MAX_OWNER_BYTES: u64 = 64 * 1024;
@@ -90,6 +90,13 @@ pub struct ControlCreated {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct StartCheckout {
+    pub path: PathBuf,
+    pub registration: af_boundary::repo::Registration,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct StartRequested {
     pub request_id: String,
     pub origin: String,
@@ -102,6 +109,14 @@ pub struct StartRequested {
     pub scope_root: Option<String>,
     #[serde(skip)]
     pub scope_delegated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_checkout: Option<Box<StartCheckout>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_args: Option<Vec<String>>,
     pub by: String,
 }
 
@@ -120,6 +135,15 @@ struct StartScopePin {
 pub struct StartCancelled {
     pub request_id: String,
     pub cause: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostClaimed {
+    pub origin: String,
+    pub host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }
@@ -161,6 +185,7 @@ pub enum ControlPayload {
     ControlCreated(ControlCreated),
     StartRequested(StartRequested),
     StartCancelled(StartCancelled),
+    HostClaimed(HostClaimed),
     PrOpened(PrOpened),
     PrMerged(PrMerged),
     HoldSet(HoldSet),
@@ -183,8 +208,11 @@ pub struct ControlState {
     pub raw_bytes: Vec<u8>,
     pub requests_by_id: BTreeMap<String, StartRequested>,
     pub request_order: Vec<String>,
+    latest_request_ids_by_origin: BTreeMap<String, String>,
     pub cancelled_by_id: BTreeMap<String, StartCancelled>,
+    pub host_claims_by_origin: BTreeMap<String, String>,
     pub prs_by_run: BTreeMap<String, PrOpened>,
+    pub pr_opened_ts_by_run: BTreeMap<String, String>,
     pub merged_prs_by_run: BTreeMap<String, PrMerged>,
     pub active_hold: Option<HoldSet>,
     pub latest_hold_gen: u64,
@@ -218,11 +246,15 @@ impl ControlState {
 
     /// Most recent `start.requested` matching `origin`.
     pub fn latest_request_for_origin(&self, origin: &str) -> Option<&StartRequested> {
-        self.request_order
-            .iter()
-            .rev()
-            .filter_map(|id| self.requests_by_id.get(id))
-            .find(|r| r.origin == origin)
+        let id = self.latest_request_ids_by_origin.get(origin)?;
+        self.requests_by_id.get(id)
+    }
+
+    pub fn host_for_origin(&self, origin: &str) -> Option<&str> {
+        self.host_claims_by_origin
+            .get(origin)
+            .map(String::as_str)
+            .or_else(|| self.latest_request_for_origin(origin)?.host.as_deref())
     }
 
     /// Find the `start.requested` entry whose allocated `run` equals `run`.
@@ -428,6 +460,9 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     )));
                 }
                 state.request_order.push(p.request_id.clone());
+                state
+                    .latest_request_ids_by_origin
+                    .insert(p.origin.clone(), p.request_id.clone());
                 state.requests_by_id.insert(p.request_id.clone(), p.clone());
                 ControlPayload::StartRequested(p)
             }
@@ -441,7 +476,8 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     )));
                 };
                 p.request_id = canon_req;
-                if !matches!(p.cause.as_str(), "user" | "hold") {
+                if !matches!(p.cause.as_str(), "user" | "hold") && !p.cause.starts_with("refused:")
+                {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid cancellation cause {:?}",
                         p.cause
@@ -452,6 +488,19 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     .entry(p.request_id.clone())
                     .or_insert_with(|| p.clone());
                 ControlPayload::StartCancelled(p)
+            }
+            "host.claimed" => {
+                let p: HostClaimed = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if !valid_origin(&p.origin) || p.host.is_empty() {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid host.claimed origin/host"
+                    )));
+                }
+                state
+                    .host_claims_by_origin
+                    .insert(p.origin.clone(), p.host.clone());
+                ControlPayload::HostClaimed(p)
             }
             "pr.opened" => {
                 let p: PrOpened = serde_json::from_value(payload_val.clone())
@@ -475,6 +524,9 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     )));
                 }
                 state.prs_by_run.insert(p.run.clone(), p.clone());
+                state
+                    .pr_opened_ts_by_run
+                    .insert(p.run.clone(), ts.to_owned());
                 ControlPayload::PrOpened(p)
             }
             "pr.merged" => {
@@ -571,6 +623,10 @@ pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
             "injected ledger.corrupt_on_read".to_owned(),
         ));
     }
+    read_control_records(common)
+}
+
+pub(crate) fn read_control_records(common: &Path) -> Result<Option<ControlState>, ControlError> {
     let dir_fd = match open_runtime_dir_fd(common, false) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -852,6 +908,43 @@ pub(crate) fn append_under_lock_observing_rename(
     Ok(parsed)
 }
 
+#[cfg(feature = "test-seams")]
+pub fn set_repo_hold_for_test(words: &[&str]) -> crate::Outcome {
+    if !matches!(words, ["pause" | "cancel" | "clear"]) {
+        return Err(("expected pause, cancel or clear".to_owned(), 2));
+    }
+    let cwd = crate::cwd()?;
+    let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
+    let lock = TimedLock::acquire(
+        &control_lock_path(&common),
+        "set-repo-hold-test",
+        Duration::from_secs(DEFAULT_LOCK_SECS),
+        HolderKillPolicy::AfterOwnerAge,
+    )
+    .map_err(|e| (format!("cannot acquire control.lock: {e}"), 3))?;
+    let state = read(&common)
+        .map_err(|e| (format!("read control ledger: {e}"), 1))?
+        .unwrap_or_default();
+    let (kind, payload) = if words == ["clear"] {
+        let Some(hold) = state.active_hold else {
+            return Ok((String::new(), 0));
+        };
+        ("hold.cleared", json!({"gen": hold.r#gen}))
+    } else {
+        let generation = state
+            .latest_hold_gen
+            .checked_add(1)
+            .ok_or_else(|| ("hold generation overflow".to_owned(), 1))?;
+        (
+            "hold.set",
+            json!({"gen": generation, "mode": words[0], "by": "human"}),
+        )
+    };
+    append_under_lock(&common, &lock, kind, payload)
+        .map_err(|e| (format!("append {kind}: {e}"), 1))?;
+    Ok((String::new(), 0))
+}
+
 // --- Inode-pinned timed lock with FIFO-safe owner records & /proc/locks holder kill (§6.5) --
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -939,6 +1032,7 @@ impl TimedLock {
 impl Drop for TimedLock {
     fn drop(&mut self) {
         let _ = unlinkat(&self.dir_fd, &self.owner_name, AtFlags::empty());
+        let _ = self._file.unlock();
     }
 }
 
@@ -950,6 +1044,13 @@ fn owner_path_for(lock_path: &Path) -> PathBuf {
 }
 
 pub fn current_boot_id() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        af_sandbox::epoch::current()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
     fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|s| s.trim().to_owned())
         .unwrap_or_default()
@@ -963,10 +1064,30 @@ pub fn boottime_ns() -> u64 {
         let nsec = u64::try_from(ts.tv_nsec).unwrap_or(0);
         secs.saturating_mul(1_000_000_000).saturating_add(nsec)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nsec = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        secs.saturating_mul(1_000_000_000).saturating_add(nsec)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         0
     }
+}
+
+fn owner_start_time(pid: u32) -> u64 {
+    let st = af_sandbox::supervise::start_time_of(pid).unwrap_or(0);
+    #[cfg(feature = "test-seams")]
+    if st > 0
+        && let Ok(raw) = std::env::var("AF_TEST_STALE_OWNER_START_DELTA")
+        && let Ok(delta) = raw.trim().parse::<u64>()
+        && delta > 0
+    {
+        return st.wrapping_add(delta).max(1);
+    }
+    st
 }
 
 /// FIFO-safe, non-blocking, symlink-refusing read of a JSON `LockOwner` inside `dir_fd` (#114 #7).
@@ -1166,22 +1287,45 @@ fn verified_owner_since_ns(
 /// Find the PID holding an `FLOCK` on `(major, minor, ino)` from `/proc/locks`
 /// (reusing numeric `flock_holder_pids_checked` per CONTRACTS.md §6.5).
 #[cfg(target_os = "linux")]
-fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> Option<u32> {
+fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> io::Result<Option<u32>> {
     let self_pid = std::process::id();
-    flock_holder_pids_checked(major, minor, ino)
-        .ok()?
+    Ok(flock_holder_pids_checked(major, minor, ino)?
         .into_iter()
-        .find(|&pid| pid != self_pid)
+        .find(|&pid| pid != self_pid))
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
+fn recorded_grade_c_run_lock_holder(
+    owner_ref: Option<OwnerRef<'_>>,
+    owner: Option<&LockOwner>,
+) -> Option<HolderEvidence> {
+    let Some(OwnerRef::DirFd(dir, "ledger.lock.owner")) = owner_ref else {
+        return None;
+    };
+    let owner = owner?;
+    if owner.pid <= 1 || owner.pid == std::process::id() {
+        return None;
+    }
+    let start_time = af_sandbox::supervise::start_time_of(owner.pid);
+    let since = verified_owner_since_ns(Some(owner), owner.pid, start_time)?;
+    let cfg = af_sandbox::cgroup::read_scope_json_in_dir(dir, true).ok()??;
+    (cfg.grade == af_sandbox::cgroup::GRADE_C
+        && af_sandbox::supervise::still_running(owner.pid, owner.start_time))
+    .then_some(HolderEvidence {
+        pid: owner.pid,
+        start_time,
+        owner_since_ns: Some(since),
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 enum OwnerRef<'a> {
     DirFd(&'a OwnedFd, &'a str),
     Path(&'a Path),
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl OwnerRef<'_> {
     fn read(self) -> Option<LockOwner> {
         match self {
@@ -1259,11 +1403,23 @@ fn kill_lock_holder_with_policy(
         let major = rustix::fs::major(st.st_dev);
         let minor = rustix::fs::minor(st.st_dev);
         let ino = st.st_ino;
-        let Some(pid_raw) = flock_holder_pid(major, minor, ino) else {
+        let owner = owner_ref.and_then(OwnerRef::read);
+        let read_holder = || match invalid_guard_run_dir {
+            Some(dir) => run_guard_flock_holders(dir, lock_file, GuardRecordFallback::Probe)
+                .map(|holders| holders.into_iter().find(|&pid| pid != std::process::id())),
+            None => flock_holder_pid(major, minor, ino),
+        };
+        let (pid, recorded_holder) = match read_holder() {
+            Ok(pid) => (pid, None),
+            Err(_) => {
+                let holder = recorded_grade_c_run_lock_holder(owner_ref, owner.as_ref());
+                (holder.map(|h| h.pid), holder)
+            }
+        };
+        let Some(pid_raw) = pid else {
             return Ok(false);
         };
         let live_start_time = af_sandbox::supervise::start_time_of(pid_raw);
-        let owner = owner_ref.and_then(OwnerRef::read);
         let live_since_ns = verified_owner_since_ns(owner.as_ref(), pid_raw, live_start_time);
         let expected_since_ns = expected_holder
             .and_then(|exp| exp.owner_since_ns)
@@ -1363,14 +1519,41 @@ fn kill_lock_holder_with_policy(
                     && (!anchor_p.exists() && fs::symlink_metadata(&anchor_p).is_err()
                         || same_path_inode(&anchor_p))
             }
-            None => true,
+            None => invalid_guard_run_dir.is_none_or(|dir| {
+                fs::symlink_metadata(dir.join("guard.lock")).is_ok_and(|meta| {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.dev(), meta.ino()) == (st.st_dev, st.st_ino)
+                })
+            }),
         };
         if !lock_still_pinned {
             return Ok(false);
         }
-        let recheck_pid = flock_holder_pid(major, minor, ino);
+        if recorded_holder.is_some() {
+            match lock_file.try_lock() {
+                Ok(()) => {
+                    lock_file.unlock().map_err(LockError::Io)?;
+                    return Ok(false);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(LockError::Io(e)),
+            }
+        }
         let recheck_st = af_sandbox::supervise::start_time_of(pid_raw);
-        let recheck_owner = owner_ref.and_then(|r| r.read());
+        let recheck_owner = owner_ref.and_then(OwnerRef::read);
+        let recheck_pid = match read_holder() {
+            Ok(pid) => pid,
+            Err(_) => {
+                let Some(old) = recorded_holder else {
+                    return Ok(false);
+                };
+                let recheck = recorded_grade_c_run_lock_holder(owner_ref, recheck_owner.as_ref());
+                if recheck != Some(old) {
+                    return Ok(false);
+                }
+                recheck.map(|h| h.pid)
+            }
+        };
         let recheck_since = verified_owner_since_ns(recheck_owner.as_ref(), pid_raw, recheck_st);
         let changed = recheck_pid != Some(pid_raw)
             || (live_start_time.is_some() && recheck_st != live_start_time)
@@ -1384,6 +1567,9 @@ fn kill_lock_holder_with_policy(
             }
             continue;
         }
+        if require_stopped && !pid_is_stopped(pid_raw) {
+            return Ok(false);
+        }
         if preserve_live_abort && is_live_abort_holder(pid_raw, recheck_st, recheck_owner.as_ref())
         {
             return Ok(false);
@@ -1395,7 +1581,7 @@ fn kill_lock_holder_with_policy(
         }
         if let Some(gd) = invalid_guard_run_dir {
             let still_invalid = matches!(
-                inspect_guard_lock_state(gd),
+                inspect_guard_lock_state(gd, GuardRecordFallback::Probe),
                 GuardLockState::Invalid {
                     pid: p,
                     start_time: Some(s),
@@ -1455,8 +1641,212 @@ fn kill_lock_holder_with_policy(
     Ok(false)
 }
 
-#[cfg(not(target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "macos")]
+#[expect(clippy::too_many_arguments, reason = "matches Linux helper signature")]
+fn kill_lock_holder_with_policy(
+    lock_file: &File,
+    owner_ref: Option<OwnerRef<'_>>,
+    expected_holder: Option<HolderEvidence>,
+    _require_owner_match: bool,
+    min_owner_age_ns: Option<u64>,
+    require_stopped: bool,
+    frozen_lock_path: Option<&Path>,
+    invalid_guard_run_dir: Option<&Path>,
+    preserve_live_abort: bool,
+    deadline: Instant,
+) -> Result<bool, LockError> {
+    if crate::seams::disabled("lock_evidence") {
+        return Ok(false);
+    }
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    let Ok(st) = fstat(lock_file) else {
+        return Ok(false);
+    };
+    let target_pid: u32;
+    let target_start_time: u64;
+    if let Some(gd) = invalid_guard_run_dir {
+        let Some(exp) = expected_holder else {
+            return Ok(false);
+        };
+        let Some(exp_st) = exp.start_time.filter(|&s| s > 0) else {
+            return Ok(false);
+        };
+        if exp.pid == 0 || exp.pid == std::process::id() {
+            return Ok(false);
+        }
+        let still_invalid = matches!(
+            inspect_guard_lock_state(gd, GuardRecordFallback::Probe),
+            GuardLockState::Invalid {
+                pid: p,
+                start_time: Some(s),
+            } if p == exp.pid && s == exp_st
+        );
+        if !still_invalid || !af_sandbox::supervise::still_running(exp.pid, exp_st) {
+            return Ok(false);
+        }
+        target_pid = exp.pid;
+        target_start_time = exp_st;
+    } else {
+        let Some(oref) = owner_ref else {
+            return Ok(false);
+        };
+        let Some(owner) = oref.read() else {
+            return Ok(false);
+        };
+        let boot = current_boot_id();
+        if boot.is_empty()
+            || owner.boot_id != boot
+            || owner.pid == 0
+            || owner.pid == std::process::id()
+            || owner.start_time == 0
+            || !af_sandbox::supervise::still_running(owner.pid, owner.start_time)
+        {
+            return Ok(false);
+        }
+        let owner_since = (owner.since_boottime_ns > 0).then_some(owner.since_boottime_ns);
+        if let Some(exp) = expected_holder {
+            if owner.pid != exp.pid {
+                return Ok(false);
+            }
+            if let Some(st_val) = exp.start_time
+                && owner.start_time != st_val
+            {
+                return Ok(false);
+            }
+            if exp.owner_since_ns.is_some() && owner_since != exp.owner_since_ns {
+                return Ok(false);
+            }
+        }
+        if let Some(min_ns) = min_owner_age_ns
+            && (owner.since_boottime_ns == 0
+                || boottime_ns().saturating_sub(owner.since_boottime_ns) < min_ns)
+        {
+            return Ok(false);
+        }
+        if require_stopped && !pid_is_stopped(owner.pid) {
+            return Ok(false);
+        }
+        if preserve_live_abort
+            && is_live_abort_holder(owner.pid, Some(owner.start_time), Some(&owner))
+        {
+            return Ok(false);
+        }
+        if let Some(lp) = frozen_lock_path
+            && !pid_in_frozen_scope(owner.pid, lp)
+        {
+            return Ok(false);
+        }
+        target_pid = owner.pid;
+        target_start_time = owner.start_time;
+    }
+
+    if let Err((msg, _)) = crate::seams::fault("holder.pidfd_opened") {
+        return Err(LockError::Io(io::Error::other(msg)));
+    }
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    let lock_still_pinned = match owner_ref {
+        Some(OwnerRef::DirFd(dir_fd, owner_name)) => {
+            let lock_name_opt = if owner_name == REQUESTS_GUARD_PID {
+                Some(REQUESTS_GUARD_LOCK)
+            } else {
+                owner_name.strip_suffix(".owner")
+            };
+            let Some(lock_name) = lock_name_opt else {
+                return Ok(false);
+            };
+            let anchor_name = format!("{lock_name}.anchor");
+            let same_fd_inode = |name: &str| {
+                statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|now| now.st_dev == st.st_dev && now.st_ino == st.st_ino)
+            };
+            same_fd_inode(lock_name)
+                && (statat(dir_fd, anchor_name.as_str(), AtFlags::SYMLINK_NOFOLLOW).err()
+                    == Some(rustix::io::Errno::NOENT)
+                    || same_fd_inode(&anchor_name))
+        }
+        Some(OwnerRef::Path(lp)) => {
+            let mut anchor = lp.as_os_str().to_os_string();
+            anchor.push(".anchor");
+            let anchor_p = PathBuf::from(anchor);
+            let same_path_inode = |p: &Path| {
+                fs::symlink_metadata(p).is_ok_and(|m| {
+                    use std::os::unix::fs::MetadataExt;
+                    m.dev() == stat_dev_u64(&st) && m.ino() == st.st_ino
+                })
+            };
+            same_path_inode(lp)
+                && (!anchor_p.exists() && fs::symlink_metadata(&anchor_p).is_err()
+                    || same_path_inode(&anchor_p))
+        }
+        None => true,
+    };
+    if !lock_still_pinned {
+        return Ok(false);
+    }
+    if let Some(gd) = invalid_guard_run_dir {
+        let still_invalid = matches!(
+            inspect_guard_lock_state(gd, GuardRecordFallback::Probe),
+            GuardLockState::Invalid {
+                pid: p,
+                start_time: Some(s),
+            } if p == target_pid && s == target_start_time
+        );
+        if !still_invalid || !af_sandbox::supervise::still_running(target_pid, target_start_time) {
+            return Ok(false);
+        }
+    } else if let Some(oref) = owner_ref {
+        let Some(recheck) = oref.read() else {
+            return Ok(false);
+        };
+        let boot = current_boot_id();
+        if boot.is_empty()
+            || recheck.boot_id != boot
+            || recheck.pid != target_pid
+            || recheck.start_time != target_start_time
+            || !af_sandbox::supervise::still_running(target_pid, target_start_time)
+        {
+            return Ok(false);
+        }
+        if preserve_live_abort
+            && is_live_abort_holder(target_pid, Some(target_start_time), Some(&recheck))
+        {
+            return Ok(false);
+        }
+    } else {
+        return Ok(false);
+    }
+
+    let Ok(raw_pid) = i32::try_from(target_pid) else {
+        return Ok(false);
+    };
+    if af_sandbox::groups::signal_process_at_start(
+        raw_pid,
+        target_start_time,
+        rustix::process::Signal::KILL,
+    )
+    .is_err()
+    {
+        return Ok(false);
+    }
+    let wait_until = Instant::now()
+        + deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(2));
+    while Instant::now() < wait_until {
+        if !af_sandbox::supervise::still_running(target_pid, target_start_time) {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(true)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[expect(clippy::too_many_arguments, reason = "fallback stub")]
 fn kill_lock_holder_with_policy(
     _lock_file: &File,
     _owner_ref: Option<OwnerRef<'_>>,
@@ -1528,19 +1918,53 @@ pub(crate) fn current_holder_evidence_in(
     dir_fd: Option<&OwnedFd>,
     owner_name: Option<&str>,
 ) -> Option<HolderEvidence> {
-    let holders = lock_file_flock_holders_checked(lock_file).ok()?;
-    let self_pid = std::process::id();
-    let pid = holders.into_iter().find(|&p| p != self_pid)?;
-    let start_time = af_sandbox::supervise::start_time_of(pid);
-    let owner = dir_fd
-        .zip(owner_name)
-        .and_then(|(d, n)| read_owner_in_dir(d, n));
-    let owner_since_ns = verified_owner_since_ns(owner.as_ref(), pid, start_time);
-    Some(HolderEvidence {
-        pid,
-        start_time,
-        owner_since_ns,
-    })
+    #[cfg(target_os = "macos")]
+    {
+        let _ = lock_file;
+        let (d, n) = dir_fd.zip(owner_name)?;
+        let owner = read_owner_in_dir(d, n)?;
+        let boot = current_boot_id();
+        let self_pid = std::process::id();
+        if boot.is_empty()
+            || owner.boot_id != boot
+            || owner.pid == 0
+            || owner.pid == self_pid
+            || owner.start_time == 0
+            || !af_sandbox::supervise::still_running(owner.pid, owner.start_time)
+        {
+            return None;
+        }
+        Some(HolderEvidence {
+            pid: owner.pid,
+            start_time: Some(owner.start_time),
+            owner_since_ns: verified_owner_since_ns(
+                Some(&owner),
+                owner.pid,
+                Some(owner.start_time),
+            ),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let owner_ref = dir_fd.zip(owner_name).map(|(d, n)| OwnerRef::DirFd(d, n));
+        let owner = owner_ref.and_then(OwnerRef::read);
+        let holders = match lock_file_flock_holders_checked(lock_file) {
+            Ok(holders) => holders,
+            #[cfg(target_os = "linux")]
+            Err(_) => return recorded_grade_c_run_lock_holder(owner_ref, owner.as_ref()),
+            #[cfg(not(target_os = "linux"))]
+            Err(_) => return None,
+        };
+        let self_pid = std::process::id();
+        let pid = holders.into_iter().find(|&p| p != self_pid)?;
+        let start_time = af_sandbox::supervise::start_time_of(pid);
+        let owner_since_ns = verified_owner_since_ns(owner.as_ref(), pid, start_time);
+        Some(HolderEvidence {
+            pid,
+            start_time,
+            owner_since_ns,
+        })
+    }
 }
 
 /// Kill the current verified FLOCK holder of `lock_file` per CONTRACTS.md §6.5(a)(b)
@@ -1569,7 +1993,30 @@ fn proc_cmdline_is_abort(pid: u32, expected_start_time: Option<u64>) -> bool {
     af_sandbox::supervise::start_time_of(pid) == Some(st_before)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn proc_cmdline_is_abort(pid: u32, expected_start_time: Option<u64>) -> bool {
+    let Some(st_before) = expected_start_time.or_else(|| af_sandbox::supervise::start_time_of(pid))
+    else {
+        return false;
+    };
+    if st_before == 0 {
+        return false;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some((args, _)) = af_sandbox::groups::proc_args_and_env(raw_pid) else {
+        return false;
+    };
+    let is_abort =
+        args.first().is_some_and(|a| !a.is_empty()) && args.get(1).is_some_and(|a| a == "abort");
+    if !is_abort {
+        return false;
+    }
+    af_sandbox::supervise::start_time_of(pid) == Some(st_before)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn proc_cmdline_is_abort(_pid: u32, _expected_start_time: Option<u64>) -> bool {
     false
 }
@@ -1605,6 +2052,34 @@ pub(crate) fn kill_lock_holder_on_file_checked_in(
         false,
         deadline,
     )
+}
+
+pub(crate) fn kill_stalled_scope_lock_holder(
+    file: &File,
+    dir: &OwnedFd,
+    owner_name: &str,
+    lock_path: &Path,
+    deadline: Instant,
+) -> io::Result<bool> {
+    let Some(holder) = current_holder_evidence_in(file, Some(dir), Some(owner_name)) else {
+        return Ok(false);
+    };
+    let stopped = pid_is_stopped(holder.pid);
+    match kill_lock_holder(
+        file,
+        Some(OwnerRef::DirFd(dir, owner_name)),
+        Some(holder),
+        false,
+        None,
+        stopped,
+        (!stopped).then_some(lock_path),
+        None,
+        deadline,
+    ) {
+        Ok(killed) => Ok(killed),
+        Err(LockError::Io(e)) => Err(e),
+        Err(e) => Err(io::Error::other(e.to_string())),
+    }
 }
 
 pub(crate) fn kill_commit_gate_holder_checked_in(
@@ -1789,12 +2264,28 @@ pub fn pid_alive_preserve_stopped(pid: u32) -> Result<bool, String> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn pid_alive_preserve_stopped(pid: u32) -> Result<bool, String> {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return Ok(false);
+    };
+    Ok(af_sandbox::groups::proc_is_alive_preserve_stopped(raw_pid))
+}
+
+#[cfg(target_os = "macos")]
+pub fn pid_is_stopped(pid: u32) -> bool {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    af_sandbox::groups::proc_is_stopped(raw_pid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn pid_alive_preserve_stopped(_pid: u32) -> Result<bool, String> {
     Ok(false)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn pid_is_stopped(_pid: u32) -> bool {
     false
 }
@@ -1980,7 +2471,7 @@ impl TimedLock {
                 let pid = std::process::id();
                 let owner = LockOwner {
                     pid,
-                    start_time: af_sandbox::supervise::start_time_of(pid).unwrap_or(0),
+                    start_time: owner_start_time(pid),
                     verb: verb.to_owned(),
                     since_boottime_ns: boottime_ns(),
                     boot_id: current_boot_id(),
@@ -2002,10 +2493,10 @@ impl TimedLock {
                 return Err(busy_err());
             }
             if !matches!(policy, HolderKillPolicy::Never) {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let cur_holder =
                     current_holder_evidence_in(&file, Some(&dir_fd), Some(&owner_name));
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let cur_holder: Option<HolderEvidence> = None;
                 match (observed_holder, cur_holder) {
                     (Some((obs, _)), Some(cur)) if obs == cur => {}
@@ -2103,7 +2594,7 @@ impl TimedLock {
                         let pid = std::process::id();
                         let owner = LockOwner {
                             pid,
-                            start_time: af_sandbox::supervise::start_time_of(pid).unwrap_or(0),
+                            start_time: owner_start_time(pid),
                             verb: verb.to_owned(),
                             since_boottime_ns: boottime_ns(),
                             boot_id: current_boot_id(),
@@ -2290,6 +2781,12 @@ pub fn open_root_for_scope_checked(
     scope_root_hint: Option<&str>,
 ) -> Result<Option<af_sandbox::cgroup::Root>, String> {
     if let Some(st) = state {
+        if let Ok(Some(sj)) = af_sandbox::cgroup::read_scope_json(st)
+            && sj.grade != af_sandbox::cgroup::GRADE_A
+            && scope_root_hint.is_none()
+        {
+            return Ok(None);
+        }
         match af_sandbox::cgroup::Root::from_template(st) {
             Ok(Some(root)) => match scope_root_hint {
                 None => return Ok(Some(root)),
@@ -2333,6 +2830,18 @@ pub(crate) fn self_cgroup_v2_path() -> io::Result<String> {
     parse_cgroup_v2_path(&text)
         .map(str::to_owned)
         .ok_or_else(|| io::Error::other("no v2 entry in /proc/self/cgroup"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn self_cgroup_v2_path_opt() -> io::Result<Option<String>> {
+    match self_cgroup_v2_path() {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::Other && e.to_string().contains("no v2 entry") => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2427,20 +2936,54 @@ pub(crate) fn self_under_root_checked(root_path: &Path) -> Result<bool, String> 
 /// - `Ok(false)`: confirmed outside all active scopes.
 /// - `Err(msg)`: `/proc/self/cgroup` unreadable, corrupt `scope.json`, or invalid active root.
 #[cfg(target_os = "linux")]
+fn env_scope_leaf_set() -> bool {
+    std::env::var_os("AF_SCOPE_LEAF").is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(target_os = "linux")]
 pub fn self_in_scope_checked(
     target_run_dir: Option<&Path>,
     state: Option<&Path>,
     scope_root_hint: Option<&str>,
 ) -> Result<bool, String> {
-    let cg = self_cgroup_v2_path().map_err(|e| format!("/proc/self/cgroup: {e}"))?;
-    if cgroup_path_has_scope_segment(&cg) {
+    self_in_scope_checked_linux(target_run_dir, state, scope_root_hint, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn self_in_scope_for_reconcile(state: Option<&Path>) -> Result<bool, String> {
+    self_in_scope_checked_linux(None, state, None, true)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn self_in_scope_for_reconcile(state: Option<&Path>) -> Result<bool, String> {
+    self_in_scope_checked(None, state, None)
+}
+
+#[cfg(target_os = "linux")]
+fn self_in_scope_checked_linux(
+    target_run_dir: Option<&Path>,
+    state: Option<&Path>,
+    scope_root_hint: Option<&str>,
+    allow_missing_v2: bool,
+) -> Result<bool, String> {
+    let cg_opt = self_cgroup_v2_path_opt().map_err(|e| format!("/proc/self/cgroup: {e}"))?;
+    if let Some(ref cg) = cg_opt
+        && cgroup_path_has_scope_segment(cg)
+    {
         return Ok(true);
     }
+    let mut need_v2_entry = false;
+    let mut non_cgroup_grade = false;
     if let Some(rd) = target_run_dir {
         match af_sandbox::cgroup::read_scope_json(rd) {
             Ok(Some(cfg)) => {
-                if self_under_root_checked(&cfg.root)? {
-                    return Ok(true);
+                if cfg.grade == af_sandbox::cgroup::GRADE_A {
+                    need_v2_entry = true;
+                    if self_under_root_checked(&cfg.root)? {
+                        return Ok(true);
+                    }
+                } else {
+                    non_cgroup_grade = true;
                 }
             }
             Ok(None) => {}
@@ -2450,28 +2993,77 @@ pub fn self_in_scope_checked(
     if let Some(st) = state {
         match af_sandbox::cgroup::read_scope_json(st) {
             Ok(Some(cfg)) => {
-                if self_under_root_checked(&cfg.root)? {
-                    return Ok(true);
+                if cfg.grade == af_sandbox::cgroup::GRADE_A {
+                    need_v2_entry = true;
+                    if self_under_root_checked(&cfg.root)? {
+                        return Ok(true);
+                    }
+                } else {
+                    non_cgroup_grade = true;
                 }
             }
             Ok(None) => {}
             Err(e) => return Err(format!("template scope.json: {e}")),
         }
     }
-    if let Some(hint) = scope_root_hint
-        && self_under_root_checked(Path::new(hint))?
-    {
+    if let Some(hint) = scope_root_hint {
+        need_v2_entry = true;
+        if self_under_root_checked(Path::new(hint))? {
+            return Ok(true);
+        }
+    }
+    if (non_cgroup_grade || (allow_missing_v2 && cg_opt.is_none())) && env_scope_leaf_set() {
         return Ok(true);
+    }
+    if cg_opt.is_none() && (need_v2_entry || !(non_cgroup_grade || allow_missing_v2)) {
+        return Err("/proc/self/cgroup: no v2 entry in /proc/self/cgroup".to_owned());
     }
     Ok(false)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub fn self_in_scope_checked(
     _target_run_dir: Option<&Path>,
     _state: Option<&Path>,
     _scope_root_hint: Option<&str>,
 ) -> Result<bool, String> {
+    match crate::principal::inspect_grade_d_caller(None, None) {
+        None => Ok(false),
+        Some((crate::principal::ScopeClass::Error, _, detail)) => {
+            Err(detail.unwrap_or_else(|| "invalid Grade D caller scope".to_owned()))
+        }
+        Some(_) => Ok(true),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn self_in_scope_checked(
+    target_run_dir: Option<&Path>,
+    state: Option<&Path>,
+    _scope_root_hint: Option<&str>,
+) -> Result<bool, String> {
+    let mut non_cgroup_grade = false;
+    if let Some(rd) = target_run_dir {
+        match af_sandbox::cgroup::read_scope_json(rd) {
+            Ok(Some(cfg)) if cfg.grade != af_sandbox::cgroup::GRADE_A => {
+                non_cgroup_grade = true;
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("target run scope.json: {e}")),
+        }
+    }
+    if let Some(st) = state {
+        match af_sandbox::cgroup::read_scope_json(st) {
+            Ok(Some(cfg)) if cfg.grade != af_sandbox::cgroup::GRADE_A => {
+                non_cgroup_grade = true;
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("template scope.json: {e}")),
+        }
+    }
+    if non_cgroup_grade && env_scope_leaf_set() {
+        return Ok(true);
+    }
     Ok(false)
 }
 
@@ -2834,12 +3426,12 @@ fn open_guard_lock_file_ro(common: &Path) -> io::Result<Option<(OwnedFd, File)>>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuardHolderState {
     Valid,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Invalid {
         pid: u32,
         start_time: Option<u64>,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Unknown,
 }
 
@@ -2852,7 +3444,7 @@ fn inspect_guard_holder(
     let Ok(st) = fstat(lock_file) else {
         return GuardHolderState::Unknown;
     };
-    let Some(pid) = flock_holder_pid(
+    let Ok(Some(pid)) = flock_holder_pid(
         rustix::fs::major(st.st_dev),
         rustix::fs::minor(st.st_dev),
         st.st_ino,
@@ -2891,7 +3483,37 @@ fn inspect_guard_holder(
     GuardHolderState::Valid
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn inspect_guard_holder(
+    dir_fd: &OwnedFd,
+    _lock_file: &File,
+    _require_pid_file: bool,
+) -> GuardHolderState {
+    let Some(m) = read_owner_in_dir(dir_fd, REQUESTS_GUARD_PID) else {
+        return GuardHolderState::Unknown;
+    };
+    let boot = current_boot_id();
+    if boot.is_empty()
+        || m.pid == 0
+        || m.start_time == 0
+        || m.boot_id != boot
+        || !af_sandbox::supervise::still_running(m.pid, m.start_time)
+    {
+        return GuardHolderState::Unknown;
+    }
+    if !crate::seams::disabled("guard_validity") && m.since_boottime_ns > 0 {
+        let age = boottime_ns().saturating_sub(m.since_boottime_ns);
+        if age >= GUARD_MAX_AGE_NS {
+            return GuardHolderState::Invalid {
+                pid: m.pid,
+                start_time: Some(m.start_time),
+            };
+        }
+    }
+    GuardHolderState::Valid
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn inspect_guard_holder(
     _dir_fd: &OwnedFd,
     _lock_file: &File,
@@ -2909,15 +3531,20 @@ fn request_guard_is_valid_inner(common: &Path, require_pid_file: bool) -> bool {
     let Ok(Some((dir_fd, lock_file))) = open_guard_lock_file_ro(common) else {
         return false;
     };
-    // Strictly read-only (CONTRACTS.md §3.7, §6.6): inspect `/proc/locks` FLOCK holders
-    // without ever calling `flock()` / `try_lock()`.
-    let Ok(holders) = lock_file_flock_holders_checked(&lock_file) else {
-        return false;
-    };
-    if holders.is_empty() || !holders.iter().all(|&pid| pid_outside_scope(pid)) {
-        return false;
+    #[cfg(target_os = "macos")]
+    {
+        inspect_guard_holder(&dir_fd, &lock_file, require_pid_file) == GuardHolderState::Valid
     }
-    inspect_guard_holder(&dir_fd, &lock_file, require_pid_file) == GuardHolderState::Valid
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(holders) = lock_file_flock_holders_checked(&lock_file) else {
+            return false;
+        };
+        if holders.is_empty() || !holders.iter().all(|&pid| pid_outside_scope(pid)) {
+            return false;
+        }
+        inspect_guard_holder(&dir_fd, &lock_file, require_pid_file) == GuardHolderState::Valid
+    }
 }
 
 /// Ensure a valid single-instance detached request guard is running within `deadline`
@@ -2939,19 +3566,29 @@ pub fn ensure_request_guard(leader: &Path, common: &Path, deadline: Instant) -> 
         Err(std::fs::TryLockError::WouldBlock) => {
             match inspect_guard_holder(&dir_fd, &lock_file, false) {
                 GuardHolderState::Valid => return true,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 GuardHolderState::Invalid { pid, start_time } => {
                     let kill_dl = deadline.min(Instant::now() + Duration::from_secs(2));
+                    let owner_ref = if cfg!(target_os = "macos") {
+                        Some(OwnerRef::DirFd(&dir_fd, REQUESTS_GUARD_PID))
+                    } else {
+                        None
+                    };
+                    let min_age = if cfg!(target_os = "macos") {
+                        Some(GUARD_MAX_AGE_NS)
+                    } else {
+                        None
+                    };
                     let _ = kill_lock_holder(
                         &lock_file,
-                        None,
+                        owner_ref,
                         Some(HolderEvidence {
                             pid,
                             start_time,
                             owner_since_ns: None,
                         }),
                         false,
-                        None,
+                        min_age,
                         false,
                         None,
                         None,
@@ -2959,7 +3596,7 @@ pub fn ensure_request_guard(leader: &Path, common: &Path, deadline: Instant) -> 
                     );
                     drop(lock_file);
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 GuardHolderState::Unknown => {
                     drop(lock_file);
                 }
@@ -3109,7 +3746,8 @@ pub(crate) fn sweep_tombstoned_requests_until(
     sweep_deadline: Instant,
     exclude_request: Option<&str>,
 ) {
-    sweep_tombstoned_requests_filtered_until(leader, common, sweep_deadline, exclude_request, None);
+    let _ =
+        sweep_request_cleanup_until(leader, common, sweep_deadline, exclude_request, None, false);
 }
 
 /// Clean ONLY tombstoned requests matching `target_run` (`af reconcile --run <rid>`, #189 #18).
@@ -3119,41 +3757,42 @@ pub(crate) fn sweep_tombstoned_requests_for_run_until(
     sweep_deadline: Instant,
     target_run: &str,
 ) {
-    sweep_tombstoned_requests_filtered_until(
+    let _ = sweep_request_cleanup_until(
         leader,
         common,
         sweep_deadline,
         None,
         Some(target_run),
+        false,
     );
 }
 
-fn sweep_tombstoned_requests_filtered_until(
+pub(crate) fn sweep_request_cleanup_until(
     leader: &Path,
     common: &Path,
     sweep_deadline: Instant,
     exclude_request: Option<&str>,
     only_run: Option<&str>,
-) {
+    guard_before_work: bool,
+) -> bool {
     if crate::seams::disabled("sweep") || crate::seams::disabled("sweep_requests") {
-        return;
+        return true;
     }
     let now = Instant::now();
     if now >= sweep_deadline {
-        return;
+        return false;
     }
     let state =
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
-    if !crate::seams::disabled("inleaf_no_sweep")
-        && !matches!(
-            self_in_scope_checked(None, state.as_deref(), None),
-            Ok(false)
-        )
-    {
-        return;
+    if !crate::seams::disabled("inleaf_no_sweep") {
+        match self_in_scope_checked(None, state.as_deref(), None) {
+            Ok(false) => {}
+            Ok(true) => return true,
+            Err(_) => return false,
+        }
     }
-    if fs::symlink_metadata(runtime_dir_path(common).join(CONTROL_LEDGER)).is_err() {
-        return;
+    if let Err(error) = fs::symlink_metadata(runtime_dir_path(common).join(CONTROL_LEDGER)) {
+        return error.kind() == io::ErrorKind::NotFound;
     }
     // Reserve tail budget inside `sweep_deadline` for single-call `ensure_request_guard` handover (#189 #14).
     let total_rem = sweep_deadline.saturating_duration_since(now);
@@ -3182,22 +3821,22 @@ fn sweep_tombstoned_requests_filtered_until(
                 Ok(None) => false,
                 Err(_) => true,
             };
-            if has_tombstones {
-                let _ = ensure_request_guard(leader, common, sweep_deadline);
-            }
-            return;
+            return !has_tombstones || ensure_request_guard(leader, common, sweep_deadline);
         }
-        Err(_) => return,
+        Err(_) => return false,
     };
-    let Ok(Some(ctl_state)) = read(common) else {
-        drop(ctl_lock);
-        return;
-    };
+    let snapshot = read(common);
     drop(ctl_lock);
+    let ctl_state = match snapshot {
+        Ok(Some(ctl_state)) => ctl_state,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
 
     let mut tombstoned_targets: Vec<&StartRequested> = Vec::new();
     let mut queued_targets = Vec::new();
     let mut need_guard = false;
+    let mut guard_started = false;
     for req_id in &ctl_state.request_order {
         if Instant::now() >= work_deadline {
             need_guard = match only_run {
@@ -3237,7 +3876,25 @@ fn sweep_tombstoned_requests_filtered_until(
             continue;
         }
         let has_journal = !matches!(crate::journal::exists_checked(common, &req.run), Ok(false));
-        if has_journal || !matches!(open_recorded_start_leaf(req), Ok(None)) {
+        let has_scope_or_err = if let Some(ref sr) = req.scope_root {
+            match open_root_for_scope_checked(state.as_deref(), Some(sr)) {
+                Ok(Some(r)) => {
+                    match r.open_start_scope_with_prefix(req_id, use_legacy_start_scope_prefix()) {
+                        Ok(Some(_)) | Err(_) => true,
+                        Ok(None) => false,
+                    }
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        } else {
+            false
+        };
+        if has_journal || has_scope_or_err {
+            if guard_before_work && tombstoned_targets.is_empty() {
+                let guard_deadline = work_deadline.min(Instant::now() + Duration::from_millis(100));
+                guard_started = ensure_request_guard(leader, common, guard_deadline);
+            }
             tombstoned_targets.push(req);
         }
     }
@@ -3269,8 +3926,10 @@ fn sweep_tombstoned_requests_filtered_until(
             need_guard = true;
         }
     }
-    if need_guard && Instant::now() < sweep_deadline {
-        let _ = ensure_request_guard(leader, common, sweep_deadline);
+    if need_guard {
+        return guard_started
+            || (Instant::now() < sweep_deadline
+                && ensure_request_guard(leader, common, sweep_deadline));
     }
     let queued_deadline = work_deadline.min(Instant::now() + Duration::from_secs(2));
     for req in queued_targets {
@@ -3279,13 +3938,19 @@ fn sweep_tombstoned_requests_filtered_until(
         }
         cleanup_queued_start_leaf(common, req, queued_deadline);
     }
+    Instant::now() < sweep_deadline
 }
 
 /// Pending cleanup entries for requests without a run (read-only, fail-closed on scope errors).
 /// When `check_cgroup` is `false` (in-scope caller, #114 #5), reports `"start_scope"` conservatively
 /// without opening cgroup files.
-pub fn pending_for_request(common: &Path, req: &StartRequested, check_cgroup: bool) -> Vec<String> {
-    if ledger_exists(common, &req.run) {
+pub fn pending_for_request(
+    common: &Path,
+    req: &StartRequested,
+    cancelled: bool,
+    check_cgroup: bool,
+) -> Vec<String> {
+    if !cancelled || ledger_exists(common, &req.run) {
         return Vec::new();
     }
     pending_start_cleanup(common, req, check_cgroup)
@@ -3344,7 +4009,12 @@ fn request_cleanups(
             if crate::board::probe_genesis_ro(common, &req.run)
                 == crate::board::GenesisProbe::Absent
             {
-                pending_for_request(common, req, true)
+                pending_for_request(
+                    common,
+                    req,
+                    ctl_state.cancellation(req_id).is_some() || ctl_state.active_hold().is_some(),
+                    true,
+                )
             } else {
                 Vec::new()
             }
@@ -3376,7 +4046,7 @@ pub fn write_owner_in_dir_best_effort(dir_fd: &OwnedFd, owner_name: &str, verb: 
     let pid = std::process::id();
     let owner = LockOwner {
         pid,
-        start_time: af_sandbox::supervise::start_time_of(pid).unwrap_or(0),
+        start_time: owner_start_time(pid),
         verb: verb.to_owned(),
         since_boottime_ns: boottime_ns(),
         boot_id: current_boot_id(),
@@ -3411,6 +4081,12 @@ pub fn read_regular_file_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<
         ));
     }
     Ok(buf)
+}
+
+pub(crate) fn lock_evidence_readable() -> bool {
+    File::open("/proc/locks")
+        .and_then(|mut file| file.read(&mut [0]))
+        .is_ok()
 }
 
 /// Strict numeric `/proc/locks` `FLOCK` holder PID parser (#158 M7):
@@ -3581,7 +4257,7 @@ pub fn pid_outside_scope(pid: u32) -> bool {
 }
 
 /// Non-Linux fallback for [`pid_outside_scope`].
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn pid_outside_scope(_pid: u32) -> bool {
     true
 }
@@ -3611,7 +4287,27 @@ pub fn pid_is_alive_not_stopped(pid: u32, start_time: Option<u64>, boot_id: Opti
 }
 
 /// Non-Linux fallback for [`pid_is_alive_not_stopped`].
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn pid_is_alive_not_stopped(pid: u32, start_time: Option<u64>, boot_id: Option<&str>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if let Some(bid) = boot_id {
+        if bid.is_empty() {
+            return false;
+        }
+        let cur = current_boot_id();
+        if cur.is_empty() || cur != bid {
+            return false;
+        }
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    af_sandbox::groups::proc_is_alive_not_stopped(raw_pid, start_time)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn pid_is_alive_not_stopped(
     _pid: u32,
     _start_time: Option<u64>,
@@ -3647,45 +4343,76 @@ pub fn read_lock_status_ro(lock_path: &Path) -> Value {
         return json!({"held": false});
     };
     let file = File::from(fd);
-    let holders = match lock_file_flock_holders_checked(&file) {
-        Ok(h) => h,
-        Err(_) => {
-            return json!({"held": true, "unknown_holder": true});
-        }
-    };
-    if holders.is_empty() {
-        return json!({"held": false});
-    }
-    let owner_name = format!("{name}.owner");
-    let owner = read_owner_in_dir(&dir_fd, &owner_name);
-    let boot = current_boot_id();
-    if let Some(o) = owner
-        && holders.contains(&o.pid)
-        && o.start_time > 0
-        && !o.boot_id.is_empty()
-        && !boot.is_empty()
-        && o.boot_id == boot
-        && af_sandbox::supervise::start_time_of(o.pid) == Some(o.start_time)
+    #[cfg(target_os = "macos")]
     {
-        let age_s = if o.since_boottime_ns > 0 {
-            boottime_ns().saturating_sub(o.since_boottime_ns) / 1_000_000_000
-        } else {
-            0
-        };
-        return json!({
-            "held": true,
-            "pid": o.pid,
-            "verb": o.verb,
-            "age_s": age_s,
-        });
+        drop(file);
+        let owner_name = format!("{name}.owner");
+        let owner = read_owner_in_dir(&dir_fd, &owner_name);
+        let boot = current_boot_id();
+        if let Some(o) = owner
+            && o.pid > 0
+            && o.start_time > 0
+            && !o.boot_id.is_empty()
+            && !boot.is_empty()
+            && o.boot_id == boot
+            && af_sandbox::supervise::still_running(o.pid, o.start_time)
+        {
+            let age_s = if o.since_boottime_ns > 0 {
+                boottime_ns().saturating_sub(o.since_boottime_ns) / 1_000_000_000
+            } else {
+                0
+            };
+            return json!({
+                "held": true,
+                "pid": o.pid,
+                "verb": o.verb,
+                "age_s": age_s,
+            });
+        }
+        json!({"held": false})
     }
-    json!({
-        "held": true,
-        "pid": holders[0],
-    })
+    #[cfg(not(target_os = "macos"))]
+    {
+        let holders = match lock_file_flock_holders_checked(&file) {
+            Ok(h) => h,
+            Err(_) => {
+                return json!({"held": true, "unknown_holder": true});
+            }
+        };
+        if holders.is_empty() {
+            return json!({"held": false});
+        }
+        let owner_name = format!("{name}.owner");
+        let owner = read_owner_in_dir(&dir_fd, &owner_name);
+        let boot = current_boot_id();
+        if let Some(o) = owner
+            && holders.contains(&o.pid)
+            && o.start_time > 0
+            && !o.boot_id.is_empty()
+            && !boot.is_empty()
+            && o.boot_id == boot
+            && af_sandbox::supervise::start_time_of(o.pid) == Some(o.start_time)
+        {
+            let age_s = if o.since_boottime_ns > 0 {
+                boottime_ns().saturating_sub(o.since_boottime_ns) / 1_000_000_000
+            } else {
+                0
+            };
+            return json!({
+                "held": true,
+                "pid": o.pid,
+                "verb": o.verb,
+                "age_s": age_s,
+            });
+        }
+        json!({
+            "held": true,
+            "pid": holders[0],
+        })
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RunGuardPidMeta {
     pub(crate) pid: u32,
     #[serde(default)]
@@ -3699,6 +4426,152 @@ pub(crate) struct RunGuardPidMeta {
     pub(crate) spawner_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) spawner_start_time: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn read_run_guard_pid(dir_fd: &OwnedFd) -> Option<RunGuardPidMeta> {
+    let fd = openat(
+        dir_fd,
+        "guard.pid",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = fstat(&fd).ok()?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(MAX_OWNER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_OWNER_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardRecordFallback {
+    #[cfg(target_os = "linux")]
+    RequireKernel,
+    Observe,
+    Probe,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_guard_flock_holders(
+    run_dir: &Path,
+    file: &File,
+    fallback: GuardRecordFallback,
+) -> io::Result<Vec<u32>> {
+    let proc_error = match lock_file_flock_holders_checked(file) {
+        Ok(holders) => return Ok(holders),
+        Err(error) if guard_proc_unavailable(&error) => error,
+        Err(error) => return Err(error),
+    };
+    let dir_fd = rustix::fs::open(
+        run_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if !af_sandbox::cgroup::read_scope_json_in_dir(&dir_fd, true)?
+        .is_some_and(|cfg| cfg.grade == af_sandbox::cgroup::GRADE_C)
+    {
+        return Err(proc_error);
+    }
+    let Some(meta) = read_run_guard_pid(&dir_fd).filter(|meta| {
+        meta.pid > 1
+            && meta.pid != std::process::id()
+            && meta.start_time > 0
+            && meta.since_boottime_ns > 0
+            && meta.since_boottime_ns <= boottime_ns()
+            && !meta.boot_id.is_empty()
+            && meta.boot_id == current_boot_id()
+            && af_sandbox::still_running(meta.pid, meta.start_time)
+    }) else {
+        return Err(proc_error);
+    };
+    let Some(run) = run_dir.file_name() else {
+        return Err(proc_error);
+    };
+    let cmdline = fs::read(format!("/proc/{}/cmdline", meta.pid))?;
+    let mut args = cmdline.split(|&byte| byte == 0).skip(1);
+    if args.next() != Some(b"reconcile")
+        || args.next() != Some(b"--internal-run-guard")
+        || args.next() != Some(b"--run")
+        || args.next() != Some(run.as_encoded_bytes())
+    {
+        return Err(proc_error);
+    }
+    let st = fstat(file)?;
+    match guard_fdinfo_holds(meta.pid, &st) {
+        Ok(true) if af_sandbox::still_running(meta.pid, meta.start_time) => {
+            return Ok(vec![meta.pid]);
+        }
+        Err(error)
+            if fallback != GuardRecordFallback::RequireKernel && guard_proc_unavailable(&error) => {
+        }
+        _ => return Err(proc_error),
+    }
+    let pinned = || {
+        statat(&dir_fd, "guard.lock", AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|now| (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino))
+    };
+    if !pinned() {
+        return Err(proc_error);
+    }
+    if fallback == GuardRecordFallback::Probe {
+        match file.try_lock() {
+            Ok(()) => {
+                file.unlock()?;
+                return Ok(Vec::new());
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    if !pinned()
+        || read_run_guard_pid(&dir_fd).as_ref() != Some(&meta)
+        || !af_sandbox::still_running(meta.pid, meta.start_time)
+    {
+        return Err(proc_error);
+    }
+    Ok(vec![meta.pid])
+}
+
+#[cfg(target_os = "linux")]
+fn guard_proc_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn guard_fdinfo_holds(pid: u32, st: &rustix::fs::Stat) -> io::Result<bool> {
+    let major = rustix::fs::major(st.st_dev);
+    let minor = rustix::fs::minor(st.st_dev);
+    let mut unavailable = None;
+    for entry in fs::read_dir(format!("/proc/{pid}/fdinfo"))? {
+        let info = match entry.and_then(|entry| fs::read_to_string(entry.path())) {
+            Ok(info) => info,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                unavailable = Some(error);
+                continue;
+            }
+        };
+        if info
+            .lines()
+            .filter_map(|line| line.strip_prefix("lock:"))
+            .any(|line| flock_entry_pid(line, major, minor, st.st_ino) == Some(pid))
+        {
+            return Ok(true);
+        }
+    }
+    unavailable.map_or(Ok(false), Err)
 }
 
 /// True if a valid run-level recovery guard currently holds `<run_dir>/guard.lock`
@@ -3775,7 +4648,17 @@ pub(crate) enum GuardLockState {
 }
 
 /// Inspect `<run_dir>/guard.lock` + `guard.pid` via dirfd `O_NOFOLLOW`.
-pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
+pub(crate) fn inspect_guard_lock_state(
+    run_dir: &Path,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            unused_variables,
+            reason = "only Linux probes recorded guard owners here"
+        )
+    )]
+    fallback: GuardRecordFallback,
+) -> GuardLockState {
     use rustix::fs::{Mode, OFlags, open, openat};
     let Ok(dir_fd) = open(
         run_dir,
@@ -3795,52 +4678,9 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
         Err(_) => return GuardLockState::Indeterminate,
     };
     let file = File::from(fd);
-    let Ok(holders) = lock_file_flock_holders_checked(&file) else {
-        return GuardLockState::Indeterminate;
-    };
-    let Some(&holder_pid) = holders.first() else {
-        return GuardLockState::Vacant;
-    };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let holder_st = af_sandbox::supervise::start_time_of(holder_pid);
-        GuardLockState::Valid {
-            pid: holder_pid,
-            start_time: holder_st.unwrap_or(0),
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if crate::seams::disabled("guard_validity") {
-            let holder_st = af_sandbox::supervise::start_time_of(holder_pid);
-            return GuardLockState::Valid {
-                pid: holder_pid,
-                start_time: holder_st.unwrap_or(0),
-            };
-        }
-        let liveness = inspect_pid_liveness(holder_pid);
-        let (holder_stopped, holder_st) = match liveness {
-            PidLiveness::Alive { start_time } => (false, start_time),
-            PidLiveness::Stopped { start_time } => (true, start_time),
-            PidLiveness::Dead | PidLiveness::Gone => {
-                if lock_file_flock_holders_checked(&file).is_ok_and(|h| h.is_empty()) {
-                    return GuardLockState::Vacant;
-                }
-                return GuardLockState::Indeterminate;
-            }
-            PidLiveness::Indeterminate => return GuardLockState::Indeterminate,
-        };
-        let outside = match pid_outside_scope_checked(holder_pid) {
-            Ok(v) => v,
-            Err(e) if is_proc_gone(&e) => {
-                if lock_file_flock_holders_checked(&file).is_ok_and(|h| h.is_empty()) {
-                    return GuardLockState::Vacant;
-                }
-                return GuardLockState::Indeterminate;
-            }
-            Err(_) => return GuardLockState::Indeterminate,
-        };
-
+        drop(file);
         let meta = openat(
             &dir_fd,
             "guard.pid",
@@ -3864,6 +4704,97 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
             }
             serde_json::from_slice::<RunGuardPidMeta>(&buf).ok()
         });
+        let Some(m) = meta else {
+            return GuardLockState::Vacant;
+        };
+        if m.pid == 0 || m.start_time == 0 || m.boot_id.is_empty() {
+            return GuardLockState::Vacant;
+        }
+        let cur_boot = current_boot_id();
+        if cur_boot.is_empty() {
+            return GuardLockState::Indeterminate;
+        }
+        if m.boot_id != cur_boot || !af_sandbox::supervise::still_running(m.pid, m.start_time) {
+            return GuardLockState::Vacant;
+        }
+        if !crate::seams::disabled("guard_validity") && m.since_boottime_ns > 0 {
+            let age = boottime_ns().saturating_sub(m.since_boottime_ns);
+            if age >= GUARD_MAX_AGE_NS {
+                return GuardLockState::Invalid {
+                    pid: m.pid,
+                    start_time: Some(m.start_time),
+                };
+            }
+        }
+        GuardLockState::Valid {
+            pid: m.pid,
+            start_time: m.start_time,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(target_os = "linux")]
+        let holders = run_guard_flock_holders(run_dir, &file, fallback);
+        #[cfg(not(target_os = "linux"))]
+        let holders = {
+            let _ = fallback;
+            lock_file_flock_holders_checked(&file)
+        };
+        let Ok(holders) = holders else {
+            return GuardLockState::Indeterminate;
+        };
+        let Some(&holder_pid) = holders.first() else {
+            return GuardLockState::Vacant;
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            let holder_st = af_sandbox::supervise::start_time_of(holder_pid);
+            GuardLockState::Valid {
+                pid: holder_pid,
+                start_time: holder_st.unwrap_or(0),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            inspect_guard_linux(&dir_fd, &file, holder_pid)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_guard_linux(dir_fd: &OwnedFd, file: &File, holder_pid: u32) -> GuardLockState {
+    {
+        if crate::seams::disabled("guard_validity") {
+            let holder_st = af_sandbox::supervise::start_time_of(holder_pid);
+            return GuardLockState::Valid {
+                pid: holder_pid,
+                start_time: holder_st.unwrap_or(0),
+            };
+        }
+        let liveness = inspect_pid_liveness(holder_pid);
+        let (holder_stopped, holder_st) = match liveness {
+            PidLiveness::Alive { start_time } => (false, start_time),
+            PidLiveness::Stopped { start_time } => (true, start_time),
+            PidLiveness::Dead | PidLiveness::Gone => {
+                if lock_file_flock_holders_checked(file).is_ok_and(|h| h.is_empty()) {
+                    return GuardLockState::Vacant;
+                }
+                return GuardLockState::Indeterminate;
+            }
+            PidLiveness::Indeterminate => return GuardLockState::Indeterminate,
+        };
+        let outside = match pid_outside_scope_checked(holder_pid) {
+            Ok(v) => v,
+            Err(e) if is_proc_gone(&e) => {
+                if lock_file_flock_holders_checked(file).is_ok_and(|h| h.is_empty()) {
+                    return GuardLockState::Vacant;
+                }
+                return GuardLockState::Indeterminate;
+            }
+            Err(_) => return GuardLockState::Indeterminate,
+        };
+
+        let meta = read_run_guard_pid(dir_fd);
 
         if holder_stopped || !outside {
             return GuardLockState::Invalid {
@@ -3906,7 +4837,7 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
         let is_guard_proc = match cmdline_is_internal_run_guard(holder_pid) {
             Ok(v) => v,
             Err(e) if is_proc_gone(&e) => {
-                if lock_file_flock_holders_checked(&file).is_ok_and(|h| h.is_empty()) {
+                if lock_file_flock_holders_checked(file).is_ok_and(|h| h.is_empty()) {
                     return GuardLockState::Vacant;
                 }
                 return GuardLockState::Indeterminate;
@@ -3942,7 +4873,7 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
 
 pub fn run_guard_is_valid(run_dir: &Path) -> bool {
     matches!(
-        inspect_guard_lock_state(run_dir),
+        inspect_guard_lock_state(run_dir, GuardRecordFallback::Observe),
         GuardLockState::Valid { .. }
     )
 }
@@ -3977,13 +4908,13 @@ pub(crate) fn apply_xdg_runtime_fallback(cmd: &mut std::process::Command) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<i32> {
+pub(crate) fn run_systemctl_bounded(args: &[&str], deadline: Instant) -> Option<i32> {
     let bin = fixed_systemctl_path()?;
-    if timeout.is_zero() {
-        return None;
-    }
     let mut cmd = std::process::Command::new(bin);
     apply_xdg_runtime_fallback(&mut cmd);
+    if Instant::now() >= deadline {
+        return None;
+    }
     let mut child = cmd
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -3991,17 +4922,17 @@ pub(crate) fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let dl = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.code(),
             Ok(None) => {
-                if Instant::now() >= dl {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -4108,96 +5039,94 @@ pub(crate) enum TimerUnitState {
 }
 
 /// Inspect `timer.unit` inside an already-pinned `dir_fd` via fixed `systemctl --user is-active` (#189 #13).
+#[cfg(target_os = "linux")]
 pub(crate) fn timer_unit_state_bounded_in_dirfd(
     dir_fd: &OwnedFd,
     expected_run: Option<&str>,
-    max_wait: Duration,
+    deadline: Instant,
 ) -> TimerUnitState {
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{Mode, OFlags, openat};
-        let fd = match openat(
-            dir_fd,
-            "timer.unit",
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return TimerUnitState::Absent,
-            Err(_) => return TimerUnitState::Indeterminate,
-        };
-        let Ok(st) = rustix::fs::fstat(&fd) else {
-            return TimerUnitState::Indeterminate;
-        };
-        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
-            return TimerUnitState::Indeterminate;
-        }
-        let mut bytes = Vec::new();
-        use std::io::Read as _;
-        if File::from(fd).take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 {
-            return TimerUnitState::Indeterminate;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+    use rustix::fs::{Mode, OFlags, openat};
+    let fd = match openat(
+        dir_fd,
+        "timer.unit",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return TimerUnitState::Absent,
+        Err(_) => return TimerUnitState::Indeterminate,
+    };
+    let Ok(st) = rustix::fs::fstat(&fd) else {
+        return TimerUnitState::Indeterminate;
+    };
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return TimerUnitState::Indeterminate;
+    }
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    if File::from(fd).take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 {
+        return TimerUnitState::Indeterminate;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return TimerUnitState::Inactive;
+    };
+    let unit = text.trim();
+    if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b == 10 || b == 0) {
+        return TimerUnitState::Inactive;
+    }
+    if let Some(exp) = expected_run {
+        let base = unit.strip_suffix(".timer").unwrap_or(unit);
+        if base != format!("afdesk-reconcile-{exp}") {
             return TimerUnitState::Inactive;
-        };
-        let unit = text.trim();
-        if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b == 10 || b == 0) {
-            return TimerUnitState::Inactive;
-        }
-        if let Some(exp) = expected_run {
-            let base = unit.strip_suffix(".timer").unwrap_or(unit);
-            if base != format!("afdesk-reconcile-{exp}") {
-                return TimerUnitState::Inactive;
-            }
-        }
-        let timer_name = if unit.ends_with(".timer") {
-            unit.to_owned()
-        } else {
-            format!("{unit}.timer")
-        };
-        let cap = max_wait.min(Duration::from_millis(500));
-        if cap.is_zero() {
-            return TimerUnitState::Indeterminate;
-        }
-        match run_systemctl_bounded(&["--user", "is-active", "--quiet", &timer_name], cap) {
-            Some(0) => TimerUnitState::Active,
-            Some(3) | Some(4) => TimerUnitState::Inactive,
-            _ => TimerUnitState::Indeterminate,
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (dir_fd, expected_run, max_wait);
-        TimerUnitState::Absent
+    let timer_name = if unit.ends_with(".timer") {
+        unit.to_owned()
+    } else {
+        format!("{unit}.timer")
+    };
+    let cap = deadline.min(Instant::now() + Duration::from_millis(500));
+    match run_systemctl_bounded(&["--user", "is-active", "--quiet", &timer_name], cap) {
+        Some(0) => TimerUnitState::Active,
+        Some(3) | Some(4) => TimerUnitState::Inactive,
+        _ => TimerUnitState::Indeterminate,
     }
 }
 
-/// Inspect `<run_dir>/timer.unit` via fixed `systemctl --user is-active` within `max_wait`.
-pub(crate) fn timer_unit_state_bounded(run_dir: &Path, max_wait: Duration) -> TimerUnitState {
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{Mode, OFlags, open};
-        let Ok(dir_fd) = open(
-            run_dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) else {
-            return TimerUnitState::Indeterminate;
-        };
-        let expected = run_dir.file_name().and_then(|n| n.to_str());
-        timer_unit_state_bounded_in_dirfd(&dir_fd, expected, max_wait)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (run_dir, max_wait);
-        TimerUnitState::Absent
-    }
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn timer_unit_state_bounded_in_dirfd(
+    _dir_fd: &OwnedFd,
+    _expected_run: Option<&str>,
+    _deadline: Instant,
+) -> TimerUnitState {
+    TimerUnitState::Absent
 }
 
-/// True if `<run_dir>/timer.unit` is a regular file and fixed system `systemctl --user is-active`
-/// reports exit code `0` within `max_wait` (CONTRACTS.md §6.6; FIFO/symlink-safe, #157 m4, #158 M6).
-pub fn timer_unit_is_active_bounded(run_dir: &Path, max_wait: Duration) -> bool {
-    timer_unit_state_bounded(run_dir, max_wait) == TimerUnitState::Active
+#[cfg(target_os = "linux")]
+fn timer_unit_state_bounded(run_dir: &Path, deadline: Instant) -> TimerUnitState {
+    use rustix::fs::{Mode, OFlags, open};
+    let Ok(dir_fd) = open(
+        run_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return TimerUnitState::Indeterminate;
+    };
+    let expected = run_dir.file_name().and_then(|n| n.to_str());
+    timer_unit_state_bounded_in_dirfd(&dir_fd, expected, deadline)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn timer_unit_state_bounded(_run_dir: &Path, _deadline: Instant) -> TimerUnitState {
+    TimerUnitState::Absent
+}
+
+pub fn timer_unit_is_active_until(run_dir: &Path, deadline: Instant) -> bool {
+    timer_unit_state_bounded(run_dir, deadline) == TimerUnitState::Active
+}
+
+pub fn timer_unit_is_active_bounded(run_dir: &Path, cap: Duration) -> bool {
+    timer_unit_is_active_until(run_dir, Instant::now() + cap)
 }
 
 /// `self: {exe, sha256, version}` of the actual executing handler binary (CONTRACTS.md §3.7, §3.10, §14).
@@ -4868,5 +5797,157 @@ mod tests {
                 "expected match for AF path {af_path:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_record_only_eviction_skips_stale_start_time_and_kills_matching_owner() {
+        let dir =
+            std::env::temp_dir().join(format!("af-ctl-macos-record-evict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("work.lock");
+        let ready = dir.join("ready");
+        let mut child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                &format!(
+                    "import fcntl, os, pathlib, time; fd = os.open({:?}, os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_EX); pathlib.Path({:?}).write_text('1'); time.sleep(30)",
+                    lock_path, ready
+                ),
+            ])
+            .spawn()
+            .unwrap();
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while !ready.is_file() && Instant::now() < wait_dl {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.is_file(), "holder did not acquire flock");
+
+        let acq_missing = TimedLock::acquire_until(
+            &lock_path,
+            "test-waiter",
+            Instant::now() + Duration::from_millis(250),
+            HolderKillPolicy::AfterWaitOrAge(Duration::from_millis(50)),
+        );
+        assert!(
+            acq_missing.is_err(),
+            "ownerless holder must NOT be killed on macOS"
+        );
+        assert!(child.try_wait().unwrap().is_none());
+
+        let child_pid = child.id();
+        let actual_st = af_sandbox::supervise::start_time_of(child_pid).unwrap();
+        let dir_fd = rustix::fs::open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let stale_owner = LockOwner {
+            pid: child_pid,
+            start_time: actual_st.saturating_add(1),
+            verb: "stale".to_owned(),
+            since_boottime_ns: boottime_ns(),
+            boot_id: current_boot_id(),
+        };
+        write_owner_atomic_in_dir(&dir_fd, "work.lock.owner", &stale_owner).unwrap();
+        let acq_stale = TimedLock::acquire_until(
+            &lock_path,
+            "test-waiter",
+            Instant::now() + Duration::from_millis(250),
+            HolderKillPolicy::AfterWaitOrAge(Duration::from_millis(50)),
+        );
+        assert!(
+            acq_stale.is_err(),
+            "stale start_time owner must NOT be killed on macOS"
+        );
+        assert!(child.try_wait().unwrap().is_none());
+
+        let live_owner = LockOwner {
+            pid: child_pid,
+            start_time: actual_st,
+            verb: "live".to_owned(),
+            since_boottime_ns: boottime_ns(),
+            boot_id: current_boot_id(),
+        };
+        write_owner_atomic_in_dir(&dir_fd, "work.lock.owner", &live_owner).unwrap();
+        let acq_match = TimedLock::acquire_until(
+            &lock_path,
+            "test-waiter",
+            Instant::now() + Duration::from_secs(4),
+            HolderKillPolicy::AfterWaitOrAge(Duration::from_millis(50)),
+        );
+        assert!(
+            acq_match.is_ok(),
+            "matching live owner must be evicted: {:?}",
+            acq_match.err()
+        );
+        let st = child.wait().unwrap();
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(st.signal(), Some(9));
+        }
+        drop(acq_match);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_requested_exec_args_roundtrips_and_tolerates_legacy_bytes() {
+        let with_args = StartRequested {
+            request_id: "0194b8c0-1234-7000-8000-000000000001".to_owned(),
+            origin: "card:demo".to_owned(),
+            run: "0194b8c0-1234-7000-8000-000000000002".to_owned(),
+            title: None,
+            provider: Some("claude".to_owned()),
+            host: None,
+            start_args: None,
+            reuse_checkout: None,
+            scope_root: None,
+            scope_delegated: None,
+            exec_args: Some(vec!["--model".to_owned(), "claude-opus-4-5".to_owned()]),
+            by: "human".to_owned(),
+        };
+        let (g_line, g_hash) = seal_control_line(
+            1,
+            GENESIS,
+            "control.created",
+            json!({"schema":1,"scope":"repo"}),
+        );
+        let line1 = seal_control_line(
+            2,
+            &g_hash,
+            "start.requested",
+            serde_json::to_value(&with_args).unwrap(),
+        )
+        .0;
+        let mut raw = g_line.clone();
+        raw.extend_from_slice(&line1);
+        let parsed = parse_control_bytes(&raw).unwrap();
+        let got = parsed.request(&with_args.request_id).unwrap();
+        assert_eq!(got.exec_args, with_args.exec_args);
+
+        let without_args = StartRequested {
+            exec_args: None,
+            ..with_args.clone()
+        };
+        let encoded_without = serde_json::to_value(&without_args).unwrap();
+        assert!(encoded_without.get("exec_args").is_none());
+
+        let legacy = format!("ghp_{}", "a1b2c3d4e5".repeat(4));
+        let mut legacy_val = serde_json::to_value(&with_args).unwrap();
+        legacy_val["exec_args"] = json!(["--token", legacy]);
+        let legacy_line = seal_control_line(2, &g_hash, "start.requested", legacy_val).0;
+        let mut legacy_raw = g_line;
+        legacy_raw.extend_from_slice(&legacy_line);
+        let parsed_legacy = parse_control_bytes(&legacy_raw).unwrap();
+        assert_eq!(
+            parsed_legacy
+                .request(&with_args.request_id)
+                .unwrap()
+                .exec_args
+                .as_deref(),
+            Some(&["--token".to_owned(), legacy][..])
+        );
     }
 }

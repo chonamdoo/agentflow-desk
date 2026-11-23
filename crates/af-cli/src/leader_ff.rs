@@ -79,13 +79,16 @@ mod pending_io {
     use std::os::fd::OwnedFd;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use rustix::fs::{
         AtFlags, FileType, Mode, OFlags, fstat, fsync, openat, renameat, statat, unlinkat,
     };
 
+    use crate::store::{arm_cleanup_sync, check_cleanup_deadline, finish_cleanup_sync};
+
     pub const PENDING_FILE: &str = "leader_ff.pending";
+    pub const PENDING_SYNC: &str = "leader_ff.cleanup-sync.pending";
     const MAX_PENDING_BYTES: usize = 64 * 1024;
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     const DIR_FLAGS: OFlags = OFlags::RDONLY
@@ -173,13 +176,38 @@ mod pending_io {
         }
     }
 
-    pub fn clear_in(dir_fd: &OwnedFd) -> io::Result<()> {
+    pub fn finish_pending_sync(dir_fd: &OwnedFd, deadline: Option<Instant>) -> io::Result<()> {
+        finish_cleanup_sync(
+            dir_fd,
+            PENDING_SYNC,
+            || check_cleanup_deadline(deadline),
+            || fsync(dir_fd).map_err(Into::into),
+        )
+    }
+
+    fn before_mutation(dir_fd: &OwnedFd, deadline: Option<Instant>) -> io::Result<()> {
+        if deadline.is_some() {
+            arm_cleanup_sync(dir_fd, PENDING_SYNC, || check_cleanup_deadline(deadline))?;
+        }
+        check_cleanup_deadline(deadline)
+    }
+
+    fn after_mutation(dir_fd: &OwnedFd, deadline: Option<Instant>) -> io::Result<()> {
+        if deadline.is_some() {
+            finish_pending_sync(dir_fd, deadline)
+        } else {
+            fsync(dir_fd).map_err(Into::into)
+        }
+    }
+
+    pub fn clear_in(dir_fd: &OwnedFd, deadline: Option<Instant>) -> io::Result<()> {
+        before_mutation(dir_fd, deadline)?;
         match unlinkat(dir_fd, PENDING_FILE, AtFlags::empty()) {
             Ok(()) => {}
-            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(rustix::io::Errno::NOENT) => return finish_pending_sync(dir_fd, deadline),
             Err(e) => return Err(io::Error::from(e)),
         }
-        fsync(dir_fd).map_err(io::Error::from)
+        after_mutation(dir_fd, deadline)
     }
 
     pub fn clear(run_dir: &Path) -> io::Result<()> {
@@ -188,7 +216,7 @@ mod pending_io {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        clear_in(&dir_fd)
+        clear_in(&dir_fd, None)
     }
 
     pub fn read_state(dir_fd: &OwnedFd) -> ReadPending {
@@ -243,7 +271,10 @@ mod pending_io {
         ReadPending::Valid(p)
     }
 
-    pub fn quarantine_corrupt_in(dir_fd: &OwnedFd) -> io::Result<String> {
+    pub fn quarantine_corrupt_in(
+        dir_fd: &OwnedFd,
+        deadline: Option<Instant>,
+    ) -> io::Result<String> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -255,8 +286,9 @@ mod pending_io {
                 qname = format!("{PENDING_FILE}.corrupt-{ts}-{}-{seq}", std::process::id());
             }
         }
+        before_mutation(dir_fd, deadline)?;
         renameat(dir_fd, PENDING_FILE, dir_fd, qname.as_str()).map_err(io::Error::from)?;
-        fsync(dir_fd).map_err(io::Error::from)?;
+        after_mutation(dir_fd, deadline)?;
         Ok(qname)
     }
 }
@@ -572,7 +604,10 @@ pub fn has_pending_in_run_dir(run_dir: &Path) -> std::io::Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    pending_io::exists_in(&dir_fd)
+    Ok(
+        crate::store::cleanup_sync_pending(&dir_fd, pending_io::PENDING_SYNC)?
+            || pending_io::exists_in(&dir_fd)?,
+    )
 }
 
 /// Remove `<run_dir>/leader_ff.pending` after `run.done` has committed cleanly.
@@ -596,10 +631,12 @@ fn reconcile_pending_with_ctl(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("open run dir: {e}")),
     };
+    pending_io::finish_pending_sync(&dir_fd, deadline)
+        .map_err(|e| format!("sync {}: {e}", pending_io::PENDING_FILE))?;
     let pending = match pending_io::read_state(&dir_fd) {
         pending_io::ReadPending::Absent => return Ok(()),
         pending_io::ReadPending::Corrupt(why) => {
-            let qname = pending_io::quarantine_corrupt_in(&dir_fd)
+            let qname = pending_io::quarantine_corrupt_in(&dir_fd, deadline)
                 .map_err(|e| format!("quarantine corrupt {}: {e}", pending_io::PENDING_FILE))?;
             eprintln!(
                 "af: quarantined corrupt {} as {qname}: {why}",
@@ -613,13 +650,14 @@ fn reconcile_pending_with_ctl(
         pending_io::ReadPending::Valid(p) => p,
     };
     if run_done_present && !pending.must_rollback {
+        crate::store::check_cleanup_deadline(deadline).map_err(|e| e.to_string())?;
         rustix::fs::fsync(&dir_fd).map_err(|e| {
             format!(
                 "fsync run dir before clearing {}: {e}",
                 pending_io::PENDING_FILE
             )
         })?;
-        return pending_io::clear_in(&dir_fd)
+        return pending_io::clear_in(&dir_fd, deadline)
             .map_err(|e| format!("clear {}: {e}", pending_io::PENDING_FILE));
     }
     let resolved;
@@ -646,7 +684,8 @@ fn reconcile_pending_with_ctl(
         pending.tx.as_deref(),
         "interrupted before run.done",
     )?;
-    pending_io::clear_in(&dir_fd).map_err(|e| format!("clear {}: {e}", pending_io::PENDING_FILE))
+    pending_io::clear_in(&dir_fd, deadline)
+        .map_err(|e| format!("clear {}: {e}", pending_io::PENDING_FILE))
 }
 
 pub fn reconcile_pending_for_run_until(
@@ -1456,7 +1495,7 @@ mod tests {
             fast_forward_reversible(ctl.clone(), dir.clone(), Some(&run_dir), "r", &base, &sha);
         assert_eq!(out, Outcome::FastForwarded);
         drop(undo);
-        let tight = Instant::now() + Duration::from_millis(50);
+        let tight = Instant::now() + Duration::from_millis(500);
         let err = reconcile_pending_with_ctl(&common, "r", false, Some(tight), Some((&ctl, &dir)))
             .unwrap_err();
         assert!(

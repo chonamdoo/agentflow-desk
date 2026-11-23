@@ -66,10 +66,13 @@ fn kill_pid(pid: u32) {
 
 /// Deterministic scheduling seam, without marker writes.
 pub fn budget_pause(stage: &str) {
+    #[cfg(feature = "test-seams")]
     if std::env::var("AF_TEST_BUDGET_PAUSE").ok().as_deref() == Some(stage) {
         let _ =
             rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::STOP);
     }
+    #[cfg(not(feature = "test-seams"))]
+    let _ = stage;
 }
 
 type Fail = (String, u8);
@@ -675,6 +678,18 @@ pub fn end_budget_orphans_until(
                         && earlier_reviewers_gone_readonly(&root)
                 }
             }
+            crate::scope::RunScopeLookup::ActiveGradeC { .. } => {
+                if for_abort_empty_confirmed || !outside {
+                    earlier_reviewers_gone_readonly(&root)
+                } else {
+                    crate::scope::sweep_abandoned_review_leaves(dir, common, run, lock)
+                        && (earlier_reviewers_gone_readonly(&root)
+                            || match deadline {
+                                Some(dl) => end_earlier_reviewers_until(&root, dl),
+                                None => end_earlier_reviewers(&root),
+                            })
+                }
+            }
             crate::scope::RunScopeLookup::NoActiveScope { .. } => {
                 earlier_reviewers_gone_readonly(&root)
             }
@@ -1071,6 +1086,24 @@ fn review_job_still_valid(
     cur_tree == tree_hash
 }
 
+fn reviewer_exec_args<'a>(
+    req: Option<&'a crate::control::StartRequested>,
+    reviewer_provider: &str,
+) -> &'a [String] {
+    let Some(r) = req else {
+        return &[];
+    };
+    let req_provider = r
+        .provider
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or("claude");
+    if req_provider != reviewer_provider {
+        return &[];
+    }
+    r.exec_args.as_deref().unwrap_or(&[])
+}
+
 pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ran, Fail> {
     struct InterruptGuard;
     impl Drop for InterruptGuard {
@@ -1270,7 +1303,17 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             crate::scope::sweep_abandoned_review_leaves(cx.dir, cx.common, cx.run, &lock)
                 && (!root.is_dir() || earlier_reviewers_gone_readonly(&root))
         }
+        (
+            crate::principal::ScopeClass::Outside,
+            crate::scope::RunScopeLookup::ActiveGradeC { .. },
+        ) => {
+            crate::scope::sweep_abandoned_review_leaves(cx.dir, cx.common, cx.run, &lock)
+                && (!root.is_dir()
+                    || earlier_reviewers_gone_readonly(&root)
+                    || end_earlier_reviewers(&root))
+        }
         (_, crate::scope::RunScopeLookup::Active { .. })
+        | (_, crate::scope::RunScopeLookup::ActiveGradeC { .. })
         | (_, crate::scope::RunScopeLookup::NoActiveScope { .. }) => {
             !root.is_dir() || earlier_reviewers_gone_readonly(&root)
         }
@@ -1613,6 +1656,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // Outside the lock: each reviewer, one after the other (the supervisor
     // supervises one command per process). An interrupt ends the running
     // reviewer's group and descendants and launches no further one.
+    let req_meta = crate::control::read(cx.common)
+        .map_err(|e| (format!("review: control ledger unreadable: {e}"), 1))?
+        .and_then(|ctl| ctl.request_for_run(cx.run).cloned());
     let backend = backend();
     let mut results: Vec<Collected> = Vec::new();
     let mut unauthenticated: Vec<String> = Vec::new();
@@ -1688,11 +1734,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             ]);
                         }
                         argv.extend(
-                            launch::argv(
+                            launch::argv_with_exec_args(
                                 &slot.reviewer,
                                 &checkout.to_string_lossy(),
                                 &prefix_file.to_string_lossy(),
                                 &suffix_file.to_string_lossy(),
+                                reviewer_exec_args(req_meta.as_ref(), &slot.reviewer.provider),
                             )
                             .into_iter()
                             .map(OsString::from),
@@ -1706,9 +1753,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             .join("ctl")
                             .join(format!("reviewer-{}", slot.reviewer.provider));
                         let mut start_refused: Option<Fail> = None;
+                        let unscoped =
+                            matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped);
                         let mut on_start = |pid: u32, start: Option<u64>| {
                             if fs::write(&pidfile, format!("{pid}:{}", start.unwrap_or(0))).is_err()
-                                && matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped)
+                                && unscoped
                             {
                                 verify::kill_session_members(pid);
                                 start_refused.get_or_insert((
@@ -1718,7 +1767,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                 ));
                                 return;
                             }
-                            if matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped)
+                            if unscoped
                                 && let Err(err) =
                                     crate::scope::check_run_live(cx.dir, cx.common, cx.run)
                             {
@@ -1740,7 +1789,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                         if matches!(
                             scope_ctx,
                             crate::scope::WorkScopeContext::Unscoped
-                                | crate::scope::WorkScopeContext::InWorkerLeaf
+                                | crate::scope::WorkScopeContext::InWorkerLeaf { .. }
                         ) && let Err(err) =
                             crate::scope::check_run_live(cx.dir, cx.common, cx.run)
                         {
@@ -1751,33 +1800,44 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             break;
                         }
                         let out = match &scope_ctx {
-                            crate::scope::WorkScopeContext::OutsideScoped {
+                            crate::scope::WorkScopeContext::PerInvocation {
                                 resolved,
                                 in_control_leaf,
                                 takeover_on_drop,
                                 ..
                             } => {
                                 let leaf_name = format!("review-{review_seq}-{slot_idx}");
-                                match crate::scope::execute_in_run_leaf(
-                                    cx.dir,
-                                    cx.leader,
-                                    cx.common,
-                                    cx.run,
+                                let leaf_ctx = crate::scope::LeafRunContext {
+                                    dir: cx.dir,
+                                    leader: cx.leader,
+                                    common: cx.common,
+                                    run: cx.run,
                                     resolved,
-                                    *in_control_leaf,
-                                    takeover_on_drop.as_ref(),
-                                    &leaf_name,
-                                    "review",
+                                    in_control_leaf: *in_control_leaf,
+                                    takeover_on_drop: takeover_on_drop.as_ref(),
+                                };
+                                let leaf_spec = crate::scope::LeafExecSpec {
+                                    leaf_name: &leaf_name,
+                                    role: "review",
                                     backend,
-                                    &profile,
-                                    &cx.protect,
-                                    &argv,
+                                    profile: &profile,
+                                    protected_parents: &cx.protect,
+                                    argv: &argv,
                                     limits,
-                                    &mut on_start,
+                                    task_admission: None,
+                                };
+                                match crate::scope::execute_in_run_leaf(
+                                    &leaf_ctx,
+                                    leaf_spec,
+                                    &mut |_, id| {
+                                        on_start(id.pid, Some(id.start_time));
+                                        Ok(())
+                                    },
                                 ) {
                                     crate::scope::LeafExecResult::Ran {
                                         outcome,
                                         leaf_cleaned,
+                                        ..
                                     } => {
                                         if !leaf_cleaned {
                                             leaf_cleanup_failed = true;
@@ -1805,8 +1865,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                     }
                                 }
                             }
-                            crate::scope::WorkScopeContext::InWorkerLeaf
-                            | crate::scope::WorkScopeContext::Unscoped => {
+                            crate::scope::WorkScopeContext::InWorkerLeaf { scope_env } => {
+                                profile.env.extend(scope_env.iter().cloned());
                                 let mut before_spawn = || {
                                     crate::seams::fault("review.before_launch")
                                         .and_then(|()| {
@@ -1829,10 +1889,37 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                     &argv,
                                     limits,
                                     af_sandbox::ObservedLaunch {
-                                        in_worker_leaf: matches!(
-                                            scope_ctx,
-                                            crate::scope::WorkScopeContext::InWorkerLeaf
-                                        ),
+                                        in_worker_leaf: true,
+                                        on_start: &mut on_start,
+                                        before_spawn: &mut before_spawn,
+                                    },
+                                )
+                                .ok()
+                            }
+                            crate::scope::WorkScopeContext::Unscoped => {
+                                let mut before_spawn = || {
+                                    crate::seams::fault("review.before_launch")
+                                        .and_then(|()| {
+                                            crate::scope::check_run_live(cx.dir, cx.common, cx.run)
+                                        })
+                                        .map_err(|err| {
+                                            refused = Some(err);
+                                            std::io::Error::other("review launch refused")
+                                        })?;
+                                    if !owns_job(&root) {
+                                        superseded = true;
+                                        return Err(std::io::Error::other("review job superseded"));
+                                    }
+                                    Ok(())
+                                };
+                                af_sandbox::execute_observed_checked(
+                                    backend,
+                                    &profile,
+                                    &cx.protect,
+                                    &argv,
+                                    limits,
+                                    af_sandbox::ObservedLaunch {
+                                        in_worker_leaf: false,
                                         on_start: &mut on_start,
                                         before_spawn: &mut before_spawn,
                                     },
@@ -1855,7 +1942,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             && matches!(
                                 scope_ctx,
                                 crate::scope::WorkScopeContext::Unscoped
-                                    | crate::scope::WorkScopeContext::InWorkerLeaf
+                                    | crate::scope::WorkScopeContext::InWorkerLeaf { .. }
                             )
                             && let Err(err) =
                                 crate::scope::check_run_live(cx.dir, cx.common, cx.run)
@@ -2451,5 +2538,40 @@ mod k4_review_post_r3_tests {
         assert_eq!(next_review_seq(&dir, 3), 13);
         assert_eq!(next_review_seq(&dir, 20), 20);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reviewer_exec_args_match_requested_provider_only() {
+        let req = crate::control::StartRequested {
+            request_id: "0194b8c0-1234-7000-8000-000000000001".to_owned(),
+            origin: "card:demo".to_owned(),
+            run: "0194b8c0-1234-7000-8000-000000000002".to_owned(),
+            title: None,
+            provider: None,
+            host: None,
+            start_args: None,
+            reuse_checkout: None,
+            scope_root: None,
+            scope_delegated: None,
+            exec_args: Some(vec!["--model".to_owned(), "claude-opus-4-5".to_owned()]),
+            by: "human".to_owned(),
+        };
+        assert_eq!(
+            reviewer_exec_args(Some(&req), "claude"),
+            &["--model", "claude-opus-4-5"]
+        );
+        assert!(reviewer_exec_args(Some(&req), "codex").is_empty());
+        assert!(reviewer_exec_args(None, "claude").is_empty());
+
+        let codex_req = crate::control::StartRequested {
+            provider: Some("codex".to_owned()),
+            exec_args: Some(vec!["--model".to_owned(), "gpt-5.3-codex".to_owned()]),
+            ..req
+        };
+        assert!(reviewer_exec_args(Some(&codex_req), "claude").is_empty());
+        assert_eq!(
+            reviewer_exec_args(Some(&codex_req), "codex"),
+            &["--model", "gpt-5.3-codex"]
+        );
     }
 }

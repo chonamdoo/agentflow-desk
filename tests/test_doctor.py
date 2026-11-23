@@ -29,6 +29,7 @@ import verify_helpers as vh
 IDS = {
     "kit.installed", "kit.moved", "kit.binary", "kit.stale_origin", "kit.records", "kit.links", "kit.asset",
     "host.registration", "host.trust", "host.grade", "host.stale_row", "host.reviewers", "sandbox.backend",
+    "sandbox.verify_network", "sandbox.managed_worker", "sandbox.macos_xcode_shim", "sandbox.macos_toolchain_rpath",
     "toolchain.pin", "toolchain.provider", "pricing.retirement", "stack.declaration", "stack.banner",
     "stack.run_pin", "stack.apply", "skill.declaration", "skill.warning", "skill.run_pin", "doctor.check", "v1.residue",
     "skill.source", "skill.source_cache", "skill.source_update", "gate.gradle_wrapped",
@@ -338,7 +339,7 @@ def test_doctor_retirement_calendar_is_strict_and_empty_in_this_kit(af_bin: Path
         assert date is None or re.fullmatch(r"\d{4}-\d{2}-\d{2}", date), model
     rp = sh.setup(af_bin, tmp_path, files=PY, install_args=("--hosts", "none"))
     model = sorted(table["models"])[0]
-    sh.ok_start(rp, "--model", f"reviewer={model}")
+    sh.ok_start(rp, "--model", f"worker={model}")
     _, body, _ = _doctor(af_bin, rp.leader, rp.home)
     assert not _rows(body, "pricing.retirement")
 
@@ -499,3 +500,107 @@ def test_doctor_reports_an_unfinished_or_outdated_stack_apply(af_bin: Path, tmp_
     assert resumed.returncode == 0 and json.loads(resumed.stdout)["journal"]["resumed"] == 2
     _, body, _ = _doctor(af_bin, rp.leader, rp.home)
     assert not _rows(body, "stack.apply")
+
+
+def test_doctor_reports_macos_verify_and_seatbelt_limits(af_bin: Path, tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+
+    rp = sh.setup(af_bin, tmp_path / "base", install_args=("--hosts", "none"))
+    before = _state(rp)
+    _, body, first = _doctor(af_bin, rp.leader, rp.home)
+    assert _state(rp) == before
+    _, _, again = _doctor(af_bin, rp.leader, rp.home)
+    assert again == first
+
+    if sys.platform != "darwin":
+        for cid in ("sandbox.verify_network", "sandbox.managed_worker",
+                    "sandbox.macos_xcode_shim", "sandbox.macos_toolchain_rpath"):
+            assert not _rows(body, cid), body["checks"]
+        return
+
+    [net] = _rows(body, "sandbox.verify_network")
+    assert net["severity"] == "info" and "network: none" in net["message"] and "W-NET" in net["message"]
+    [mw] = _rows(body, "sandbox.managed_worker")
+    assert mw["severity"] == "info" and "managed_worker" in mw["message"] and "scope: false" in mw["message"]
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "DEVELOPER_DIR"}
+    dev_dir = subprocess.run(
+        ["/usr/bin/xcode-select", "-p"],
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        check=False,
+    ).stdout.strip()
+    outside_clt = bool(dev_dir) and not dev_dir.startswith("/Library/Developer/CommandLineTools")
+    clt_py = Path("/Library/Developer/CommandLineTools/usr/bin/python3")
+    clt_git = Path("/Library/Developer/CommandLineTools/usr/bin/git")
+
+    if outside_clt:
+        shims = {c["subject"]: c for c in _rows(body, "sandbox.macos_xcode_shim")}
+        assert "git" in shims and shims["git"]["severity"] == "warning"
+        assert "python" in shims and shims["python"]["severity"] == "warning"
+
+        if clt_py.is_file() and clt_git.is_file():
+            paths = rh.write_fixture(tmp_path / "rev")
+            ih.ok_install(
+                af_bin,
+                rp.leader,
+                rp.home,
+                "--hosts",
+                "none",
+                "--toolchain",
+                f"git={clt_git}",
+                "--toolchain",
+                f"python={clt_py}",
+                *rh.install_args(paths),
+            )
+            _, body_rev, _ = _doctor(af_bin, rp.leader, rp.home)
+            rev_shims = {c["subject"]: c for c in _rows(body_rev, "sandbox.macos_xcode_shim")}
+            assert set(rev_shims) == {"claude", "codex"}, rev_shims
+            assert all(c["severity"] == "warning" for c in rev_shims.values())
+
+            for name in ("claude", "codex"):
+                lines = paths[name].read_text(encoding="utf-8").splitlines()
+                lines[0] = f"#!{clt_py}"
+                paths[name].write_text("\n".join(lines) + "\n", encoding="utf-8")
+            ih.ok_install(
+                af_bin,
+                rp.leader,
+                rp.home,
+                "--hosts",
+                "none",
+                "--toolchain",
+                f"git={clt_git}",
+                "--toolchain",
+                f"python={clt_py}",
+                *rh.install_args(paths),
+            )
+            _, body_clt, _ = _doctor(af_bin, rp.leader, rp.home)
+            [note] = _rows(body_clt, "sandbox.macos_xcode_shim")
+            assert note["subject"] == "xcode-select" and note["severity"] == "info"
+
+    reloc_root = tmp_path / "reloc-py"
+    (reloc_root / "bin").mkdir(parents=True)
+    (reloc_root / "lib").mkdir(parents=True)
+    reloc_py = reloc_root / "bin" / "python3"
+    reloc_py.write_text("#!/bin/sh\necho Python 3.14.0\n", encoding="utf-8")
+    reloc_py.chmod(0o755)
+    (reloc_root / "lib" / "libpython3.14.dylib").write_bytes(b"dylib")
+    ih.ok_install(af_bin, rp.leader, rp.home, "--hosts", "none", "--toolchain", f"python={reloc_py}")
+    _, body_rpath, _ = _doctor(af_bin, rp.leader, rp.home)
+    [rpath] = _rows(body_rpath, "sandbox.macos_toolchain_rpath")
+    assert rpath["subject"] == "python" and rpath["severity"] == "warning" and "@rpath" in rpath["message"]
+
+    if clt_py.is_file():
+        ih.ok_install(af_bin, rp.leader, rp.home, "--hosts", "none", "--toolchain", f"python={clt_py}")
+        _, body_clear, _ = _doctor(af_bin, rp.leader, rp.home)
+        assert not _rows(body_clear, "sandbox.macos_toolchain_rpath")
+
+    absent = {"AF_TEST_CONTINUE_FAULT": "sandbox_backend_absent"}
+    _, body_absent, _ = _doctor(af_bin, rp.leader, rp.home, absent)
+    assert _rows(body_absent, "sandbox.backend")
+    for cid in ("sandbox.verify_network", "sandbox.managed_worker",
+                "sandbox.macos_xcode_shim", "sandbox.macos_toolchain_rpath"):
+        assert not _rows(body_absent, cid), body_absent["checks"]

@@ -10,7 +10,7 @@ repository.workspace = true
 
 [dependencies]
 libc.workspace = true
-rustix = { workspace = true, features = ["std", "fs", "process"] }
+rustix = { workspace = true, features = ["std", "fs", "process", "termios", "stdio"] }
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
 

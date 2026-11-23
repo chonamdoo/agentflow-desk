@@ -3,10 +3,12 @@
 //! §5 on-disk pointers, §7.1 checkout identity).
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 use serde::{Deserialize, Serialize};
 
 /// The registration of a linked worktree: `<common>/worktrees/<entry>`
@@ -24,11 +26,46 @@ pub struct Registration {
     pub btime_ns: Option<u64>,
 }
 
+impl Registration {
+    pub fn matches_opened(&self, entry_path: &Path, directory: &fs::File) -> bool {
+        let Ok(meta) = directory.metadata() else {
+            return false;
+        };
+        let (ino, birth) = effective_identity(entry_path, meta.ino(), opened_btime_ns(directory));
+        meta.is_dir() && self.dev == meta.dev() && self.ino == ino && self.btime_ns == birth
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn opened_btime_ns(directory: &fs::File) -> Option<u64> {
+    use rustix::fs::{AtFlags, StatxFlags};
+    birth_from_statx(rustix::fs::statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME).ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn opened_btime_ns(directory: &fs::File) -> Option<u64> {
+    let since = directory
+        .metadata()
+        .ok()?
+        .created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(since.as_nanos()).ok()
+}
+
 /// The birth time of `path` in nanoseconds, when the filesystem reports it.
 #[cfg(target_os = "linux")]
 pub fn btime_ns(path: &Path) -> Option<u64> {
     use rustix::fs::{AtFlags, CWD, StatxFlags};
-    let st = rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?;
+    birth_from_statx(
+        rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn birth_from_statx(st: rustix::fs::Statx) -> Option<u64> {
+    use rustix::fs::StatxFlags;
     if st.stx_mask & StatxFlags::BTIME.bits() == 0 {
         return None;
     }
@@ -50,15 +87,50 @@ fn canonical(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path).ok()
 }
 
+pub fn read_regular_file_at(
+    dir: impl AsFd,
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Option<(Vec<u8>, Stat)> {
+    let before = statat(&dir, path, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    if !FileType::from_raw_mode(before.st_mode).is_file() {
+        return None;
+    }
+    let fd = openat(
+        &dir,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let stat = fstat(&fd).ok()?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file()
+        || (before.st_dev, before.st_ino) != (stat.st_dev, stat.st_ino)
+    {
+        return None;
+    }
+    let size = u64::try_from(stat.st_size).ok()?;
+    if max_bytes.is_some_and(|limit| size > limit) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::from(fd)
+        .take(size.checked_add(1)?)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 == size).then_some((bytes, stat))
+}
+
+pub fn read_git_pointer_at(dir: impl AsFd, path: &Path) -> Option<(String, Stat)> {
+    let (bytes, stat) = read_regular_file_at(dir, path, Some(4096))?;
+    Some((String::from_utf8(bytes).ok()?, stat))
+}
+
 /// The two-way registration of `checkout` (`<checkout>/.git` names
 /// `<common>/worktrees/<entry>`, whose `gitdir` names `<checkout>/.git`).
 pub fn registration(common: &Path, checkout: &Path) -> Option<Registration> {
     let dotgit = checkout.join(".git");
-    let meta = fs::symlink_metadata(&dotgit).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let text = fs::read_to_string(&dotgit).ok()?;
+    let (text, _) = read_git_pointer_at(CWD, &dotgit)?;
     let gitdir = text.trim_end().strip_prefix("gitdir: ")?;
     let gitdir = if Path::new(gitdir).is_absolute() {
         PathBuf::from(gitdir)
@@ -70,11 +142,14 @@ pub fn registration(common: &Path, checkout: &Path) -> Option<Registration> {
     if gitdir.parent()? != worktrees {
         return None;
     }
-    let back = fs::read_to_string(gitdir.join("gitdir")).ok()?;
+    let (back, _) = read_git_pointer_at(CWD, &gitdir.join("gitdir"))?;
     if canonical(Path::new(back.trim_end()))? != canonical(&dotgit)? {
         return None;
     }
     let entry_meta = fs::metadata(&gitdir).ok()?;
+    if !entry_meta.is_dir() {
+        return None;
+    }
     let (ino, btime_ns) = effective_identity(&gitdir, entry_meta.ino(), btime_ns(&gitdir));
     Some(Registration {
         entry: gitdir.file_name()?.to_string_lossy().into_owned(),

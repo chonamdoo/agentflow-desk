@@ -26,7 +26,6 @@ use std::io::{self, BufRead as _, Read as _, Seek as _, Write as _};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::fd::OwnedFd;
@@ -41,8 +40,8 @@ use crate::control::{
     self, GuardLockState, HolderKillPolicy, RunGuardPidMeta, TimedLock, TimerUnitState,
     boottime_ns, bump_rearm_counter_until, current_boot_id, inspect_guard_lock_state,
     lock_file_flock_holders_checked, read_run_ledger_checked, reconcile_request_cleanups,
-    run_guard_is_valid, sweep_tombstoned_requests_for_run_until, sweep_tombstoned_requests_until,
-    timer_unit_state_bounded_in_dirfd, write_file_in_dirfd_atomic,
+    run_guard_is_valid, sweep_request_cleanup_until, sweep_tombstoned_requests_for_run_until,
+    sweep_tombstoned_requests_until, timer_unit_state_bounded_in_dirfd, write_file_in_dirfd_atomic,
 };
 #[cfg(target_os = "linux")]
 use crate::control::{
@@ -53,9 +52,9 @@ use crate::journal;
 use crate::lifecycle;
 use crate::principal;
 use crate::runsel;
-use crate::scope::{self, RunScopeLookup};
+use crate::scope::{self, GradeCKillMode, RunScopeLookup};
 use crate::seams;
-use crate::store::RunDir;
+use crate::store::{RunDir, RunLockEviction, is_prepared_ledger_name};
 use af_core::ledger::Record;
 use af_core::record::Payload;
 
@@ -65,6 +64,9 @@ const DEFAULT_RECONCILE_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const STEP_LOCK_WAIT: Duration = Duration::from_secs(5);
 const SWEEP_CAP: Duration = Duration::from_secs(2);
+const SWEEP_REAP_RESERVE: Duration = Duration::from_millis(100);
+pub(crate) const ENTRY_SWEEP: &str = "--internal-entry-sweep";
+const IN_SCOPE: &str = "in_scope: reconcile must be called outside worker/run scope";
 const GUARD_MAX_RUN: Duration = Duration::from_secs(120);
 const GUARD_PASS_CAP: Duration = Duration::from_secs(10);
 const GUARD_TICK: Duration = Duration::from_secs(2);
@@ -92,7 +94,7 @@ fn push_done_once(done: &mut Vec<String>, item: impl Into<String>) {
 fn push_pending_item(pending: &mut Vec<Value>, what: impl Into<String>, why: impl Into<String>) {
     let what_s = what.into();
     let why_s = why.into();
-    let entry = json!({ "what": what_s, "why": why_s });
+    let entry = json!({ "what": what_s, "why": crate::registry::public_diagnostic(&why_s) });
     if !pending.contains(&entry) {
         pending.push(entry);
     }
@@ -106,6 +108,7 @@ fn push_pending_for_run(
 ) {
     let what_s = what.into();
     let why_s = why.into();
+    let why_s = crate::registry::public_diagnostic(&why_s);
     let entry = match run {
         Some(rid) => json!({ "run": rid, "what": what_s, "why": why_s }),
         None => json!({ "what": what_s, "why": why_s }),
@@ -441,7 +444,7 @@ fn worktree_reowned_by_other_live_run(
     Ok(false)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn path_bytes_under(candidate: &Path, root: &Path) -> bool {
     let cb = normalize_path(candidate);
     let rb = normalize_path(root);
@@ -457,7 +460,7 @@ fn path_bytes_under(candidate: &Path, root: &Path) -> bool {
     c.len() > r_trimmed.len() && c.starts_with(r_trimmed) && c.get(r_trimmed.len()) == Some(&b'/')
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn matches_any_target_with_canon(candidate: &Path, targets: &[PathBuf]) -> bool {
     // Canonicalize FIRST without lexically collapsing `..` so symlinks before `..` resolve accurately (#189 B3).
     if let Ok(canon) = fs::canonicalize(candidate) {
@@ -475,9 +478,13 @@ fn matches_any_target_with_canon(candidate: &Path, targets: &[PathBuf]) -> bool 
                 combined.push(comp);
             }
             let norm = normalize_path(&combined);
-            return targets
+            if targets
                 .iter()
-                .any(|t| !t.as_os_str().is_empty() && path_bytes_under(&norm, t));
+                .any(|t| !t.as_os_str().is_empty() && path_bytes_under(&norm, t))
+            {
+                return true;
+            }
+            break;
         }
         let Some(name) = probe.file_name().map(OsStr::to_os_string) else {
             break;
@@ -493,7 +500,7 @@ fn matches_any_target_with_canon(candidate: &Path, targets: &[PathBuf]) -> bool 
         .any(|t| !t.as_os_str().is_empty() && path_bytes_under(&norm, t))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn resolve_arg_path_bytes(raw: &[u8], base_cwd: Option<&Path>) -> PathBuf {
     let p = Path::new(OsStr::from_bytes(raw));
     if p.is_absolute() {
@@ -509,7 +516,7 @@ fn resolve_arg_path_bytes(raw: &[u8], base_cwd: Option<&Path>) -> PathBuf {
 /// Handles both:
 /// - absolute `-C` and subsequent chained `-C` (without double-applying relative `-C` onto already-moved `/proc/<pid>/cwd`, #189 B3);
 /// - relative `--git-dir` / `--work-tree` against `/proc/<pid>/cwd` and active `chained_cwd`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn cmdline_bytes_reference_targets(
     args: &[&[u8]],
     proc_cwd: Option<&Path>,
@@ -594,7 +601,7 @@ fn cmdline_bytes_reference_targets(
     false
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn environ_bytes_reference_targets(
     env_bytes: &[u8],
     cwd: Option<&Path>,
@@ -625,6 +632,38 @@ fn is_process_gone_err(e: &io::Error) -> bool {
             if code == rustix::io::Errno::NOENT.raw_os_error()
                 || code == rustix::io::Errno::SRCH.raw_os_error()
     )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_git_args_reference_targets(
+    args_and_env: Option<af_sandbox::groups::ProcessArguments>,
+    cwd: Option<&Path>,
+    targets: &[PathBuf],
+    process_gone: impl FnOnce() -> bool,
+) -> Result<bool, &'static str> {
+    let Some(args_and_env) = args_and_env else {
+        return if process_gone() {
+            Ok(false)
+        } else {
+            Err("proc_git_args_env_unreadable")
+        };
+    };
+    let arg_slices: Vec<&[u8]> = args_and_env.argv.iter().map(Vec::as_slice).collect();
+    if cmdline_bytes_reference_targets(&arg_slices, cwd, targets) {
+        return Ok(true);
+    }
+    let mut env_bytes = Vec::new();
+    for entry in args_and_env.env {
+        env_bytes.extend_from_slice(&entry);
+        env_bytes.push(0);
+    }
+    if environ_bytes_reference_targets(&env_bytes, cwd, targets) {
+        return Ok(true);
+    }
+    if cwd.is_none() && !process_gone() {
+        return Err("proc_git_cwd_unreadable");
+    }
+    Ok(false)
 }
 
 /// Fail-closed CONTRACTS.md §6.2 condition (b):
@@ -709,7 +748,55 @@ pub(crate) fn outside_git_using_worktree_checked(
         }
         Ok(false)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut targets: Vec<PathBuf> = Vec::new();
+        for p in [ws_path, git_dir] {
+            let norm = normalize_path(p);
+            if !norm.as_os_str().is_empty() {
+                targets.push(norm.clone());
+            }
+            if let Ok(canon) = fs::canonicalize(p)
+                && canon.as_os_str().as_bytes() != norm.as_os_str().as_bytes()
+            {
+                targets.push(canon);
+            }
+        }
+        let my_pid = i32::try_from(std::process::id()).unwrap_or(0);
+        for pid in
+            af_sandbox::groups::proc_list_all_pids().map_err(|e| format!("proc_listpids: {e}"))?
+        {
+            if pid <= 0 || pid == my_pid {
+                continue;
+            }
+            let Some(comm) = af_sandbox::groups::proc_comm(pid) else {
+                continue;
+            };
+            if !comm.starts_with("git") {
+                continue;
+            }
+            let cwd = af_sandbox::groups::proc_cwd(pid);
+            if let Some(ref c) = cwd
+                && matches_any_target_with_canon(c, &targets)
+            {
+                return Ok(true);
+            }
+            if macos_git_args_reference_targets(
+                af_sandbox::groups::proc_args_and_env_bytes(pid),
+                cwd.as_deref(),
+                &targets,
+                || {
+                    rustix::process::Pid::from_raw(pid).is_some_and(|pid| {
+                        rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+                    })
+                },
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (ws_path, git_dir);
         Err("proc_unsupported_platform".to_owned())
@@ -726,6 +813,7 @@ pub fn cleanup_index_lock_3cond(
     rid: &str,
     records: &[Record],
     grade_a_empty: bool,
+    deadline: Instant,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) -> bool {
@@ -755,6 +843,10 @@ pub fn cleanup_index_lock_3cond(
             return false;
         }
     };
+    if Instant::now() >= deadline {
+        push_pending_item(pending_out, "index_lock", "budget_expired");
+        return false;
+    }
     if !FileType::from_raw_mode(st1.st_mode).is_file() {
         push_pending_item(pending_out, "index_lock", "not_regular_file");
         return false;
@@ -866,6 +958,10 @@ pub fn cleanup_index_lock_3cond(
         return false;
     }
 
+    if Instant::now() >= deadline {
+        push_pending_item(pending_out, "index_lock", "budget_expired");
+        return false;
+    }
     match unlinkat(&wt_dirfd, "index.lock", AtFlags::empty()) {
         Ok(()) => {
             push_done_once(done_out, "index_lock");
@@ -917,7 +1013,11 @@ fn pid_exists_fallback(pid: u32) -> bool {
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        i32::try_from(pid).is_ok_and(af_sandbox::groups::proc_is_alive_preserve_stopped)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         false
@@ -932,6 +1032,9 @@ fn pid_exists_fallback(pid: u32) -> bool {
 ///   `guard.pid` can NEVER be unlinked out from under it, #184 B7!)
 /// - `timer.unit` ONLY when `timer_unit_state_bounded` is `Inactive` (reports `Err` on `Indeterminate`, #184 M14).
 fn acquire_rearm_lock_in_dirfd(dir_fd: &OwnedFd, deadline: Instant) -> Result<File, String> {
+    if Instant::now() >= deadline {
+        return Err("reconcile.rearm.lock_busy".to_owned());
+    }
     let lock_fd = openat(
         dir_fd,
         "reconcile.rearm.lock",
@@ -941,15 +1044,18 @@ fn acquire_rearm_lock_in_dirfd(dir_fd: &OwnedFd, deadline: Instant) -> Result<Fi
     .map_err(|e| format!("open reconcile.rearm.lock: {e}"))?;
     let lock_file = File::from(lock_fd);
     let wait_dl = deadline.min(Instant::now() + Duration::from_secs(1));
-    loop {
+    while Instant::now() < wait_dl {
         match lock_file.try_lock() {
             Ok(()) => return Ok(lock_file),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < wait_dl => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return Err("reconcile.rearm.lock_busy".to_owned()),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(
+                wait_dl
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            ),
+            Err(_) => break,
         }
     }
+    Err("reconcile.rearm.lock_busy".to_owned())
 }
 
 pub(crate) fn is_dead_owner_tmp(name: &str) -> bool {
@@ -1010,18 +1116,16 @@ pub(crate) fn is_dead_leader_ff_tmp(name: &str) -> bool {
 fn cleanup_owner_files_in_dirfd(
     dir_fd: &OwnedFd,
     names: &[String],
+    deadline: Instant,
     first_err: &mut Option<String>,
 ) -> bool {
     let mut removed_any = false;
     for name in names {
+        if Instant::now() >= deadline {
+            break;
+        }
         if is_dead_owner_tmp(name) {
-            match unlinkat(dir_fd, name.as_str(), AtFlags::empty()) {
-                Ok(()) => removed_any = true,
-                Err(rustix::io::Errno::NOENT) => {}
-                Err(e) => {
-                    first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
-                }
-            }
+            removed_any |= unlink_stale_file(dir_fd, name, deadline, first_err);
             continue;
         }
         if let Some(lock_name) = name.strip_suffix(".owner") {
@@ -1062,6 +1166,31 @@ fn cleanup_owner_files_in_dirfd(
                             None => holders.is_empty(),
                         },
                         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                            match lfile.try_lock() {
+                                Ok(()) => {
+                                    drop(lfile);
+                                    true
+                                }
+                                Err(std::fs::TryLockError::WouldBlock) => {
+                                    serde_json::from_slice::<crate::control::LockOwner>(&bytes)
+                                        .is_ok_and(|o| {
+                                            let boot = current_boot_id();
+                                            (!boot.is_empty()
+                                                && !o.boot_id.is_empty()
+                                                && o.boot_id != boot)
+                                                || o.pid == 0
+                                                || !pid_exists_fallback(o.pid)
+                                        })
+                                }
+                                Err(_) => false,
+                            }
+                        }
+                        Err(_)
+                            if af_sandbox::cgroup::read_scope_json_in_dir(dir_fd, true)
+                                .is_ok_and(|cfg| {
+                                    cfg.is_some_and(|cfg| cfg.grade == af_sandbox::cgroup::GRADE_C)
+                                }) =>
+                        {
                             serde_json::from_slice::<crate::control::LockOwner>(&bytes).is_ok_and(
                                 |o| {
                                     let boot = current_boot_id();
@@ -1085,39 +1214,56 @@ fn cleanup_owner_files_in_dirfd(
             };
 
             if confirmed_stale
+                && Instant::now() < deadline
                 && let Ok(st_after) = statat(dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                 && st_after.st_dev == st_owner_before.st_dev
                 && st_after.st_ino == st_owner_before.st_ino
             {
-                match unlinkat(dir_fd, name.as_str(), AtFlags::empty()) {
-                    Ok(()) => removed_any = true,
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
-                    }
-                }
+                removed_any |= unlink_stale_file(dir_fd, name, deadline, first_err);
             }
         }
     }
     removed_any
 }
 
-fn sweep_common_agent_flow_stale_owners(common: &Path, deadline: Instant) {
+fn unlink_stale_file(
+    dir_fd: &OwnedFd,
+    name: &str,
+    deadline: Instant,
+    first_err: &mut Option<String>,
+) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    match unlinkat(dir_fd, name, AtFlags::empty()) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::NOENT) => false,
+        Err(e) => {
+            first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
+            false
+        }
+    }
+}
+
+fn sweep_common_agent_flow_stale_owners(common: &Path, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
     let dir_path = common.join("agent-flow");
     let Ok(dir_fd) = rustix::fs::open(
         &dir_path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) else {
-        return;
+        return Instant::now() < deadline;
     };
     let Ok(mut dir) = Dir::read_from(&dir_fd) else {
-        return;
+        return Instant::now() < deadline;
     };
     let mut names = Vec::new();
     for entry in dir.by_ref().flatten() {
         if Instant::now() >= deadline {
-            return;
+            return false;
         }
         if let Ok(n) = entry.file_name().to_str()
             && (n.ends_with(".owner") || n.contains(".owner.tmp-"))
@@ -1128,8 +1274,9 @@ fn sweep_common_agent_flow_stale_owners(common: &Path, deadline: Instant) {
     drop(dir);
     if !names.is_empty() && Instant::now() < deadline {
         let mut _err = None;
-        let _ = cleanup_owner_files_in_dirfd(&dir_fd, &names, &mut _err);
+        let _ = cleanup_owner_files_in_dirfd(&dir_fd, &names, deadline, &mut _err);
     }
+    Instant::now() < deadline
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1140,17 +1287,27 @@ pub fn cleanup_stale_files_in_run_dir(
     stop_active_timer: bool,
     done_out: &mut Vec<String>,
 ) -> Result<(), String> {
-    cleanup_stale_files_in_run_dir_inner(common, rid, timer_cap, stop_active_timer, false, done_out)
+    cleanup_stale_files_in_run_dir_inner(
+        common,
+        rid,
+        Instant::now() + timer_cap,
+        stop_active_timer,
+        false,
+        done_out,
+    )
 }
 
 fn cleanup_stale_files_in_run_dir_inner(
     common: &Path,
     rid: &str,
-    timer_cap: Duration,
+    deadline: Instant,
     stop_active_timer: bool,
     self_holds_guard_lock: bool,
     done_out: &mut Vec<String>,
 ) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        return Err("budget_expired".to_owned());
+    }
     let dir_fd = match open_run_dirfd_nofollow(common, rid) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1158,9 +1315,12 @@ fn cleanup_stale_files_in_run_dir_inner(
     };
 
     let mut names: Vec<String> = Vec::new();
+    let mut has_prepared = false;
     let mut first_err: Option<String> = None;
     let mut dir = Dir::read_from(&dir_fd).map_err(|e| format!("read run dir: {e}"))?;
-    for entry in dir.by_ref() {
+    while Instant::now() < deadline
+        && let Some(entry) = dir.next()
+    {
         let e = match entry {
             Ok(e) => e,
             Err(err) => {
@@ -1175,41 +1335,52 @@ fn cleanup_stale_files_in_run_dir_inner(
         if name == "." || name == ".." {
             continue;
         }
+        has_prepared |= name == crate::store::PREPARED_LEDGER_SYNC || is_prepared_ledger_name(name);
         names.push(name.to_owned());
     }
     drop(dir);
 
-    let mut removed_any = cleanup_owner_files_in_dirfd(&dir_fd, &names, &mut first_err);
+    let mut removed_any = cleanup_owner_files_in_dirfd(&dir_fd, &names, deadline, &mut first_err);
+    match scope::remove_pause_request_residue(common, rid, deadline) {
+        Ok(removed) => removed_any |= removed,
+        Err(e) => {
+            first_err.get_or_insert_with(|| format!("remove pause.request residue: {e}"));
+        }
+    }
+    if has_prepared && Instant::now() < deadline {
+        let result = (|| -> io::Result<bool> {
+            let dir = RunDir::open(common, rid)?;
+            if !dir.same_directory_fd(&dir_fd)? {
+                return Err(io::Error::other("run directory replaced"));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let lock = dir.lock_until(deadline)?;
+            dir.cleanup_prepared_ledgers(&lock, deadline)
+        })();
+        match result {
+            Ok(removed) => removed_any |= removed,
+            Err(e) => {
+                first_err.get_or_insert_with(|| format!("prepared ledger cleanup: {e}"));
+            }
+        }
+    }
     let mut guard_pid_held_by_other = false;
     let mut has_timer_unit = false;
     for name in names {
-        if name.starts_with("abort.intent.") && name.ends_with(".tmp") {
-            if intent_tmp_owner_dead(&name) {
-                match unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
-                    Ok(()) => removed_any = true,
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => {
-                        first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
-                    }
-                }
-            }
-            continue;
+        if Instant::now() >= deadline {
+            break;
         }
-        if is_dead_leader_ff_tmp(&name) {
-            match unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
-                Ok(()) => removed_any = true,
-                Err(rustix::io::Errno::NOENT) => {}
-                Err(e) => {
-                    first_err.get_or_insert_with(|| format!("unlink {name}: {e}"));
-                }
-            }
+        if intent_tmp_owner_dead(&name) || is_dead_leader_ff_tmp(&name) {
+            removed_any |= unlink_stale_file(&dir_fd, &name, deadline, &mut first_err);
             continue;
         }
         if name == "pause.request" {
             if !seams::disabled("req_owner_check")
                 && let Ok(Some(preq)) = scope::read_pause_request(common, rid)
-                && !scope::supervisor_process_alive(&preq.supervisor, &preq.boot_id)
-                && scope::remove_pause_request(common, rid).is_ok()
+                && !scope::supervisor_process_alive(&preq.request.supervisor, &preq.request.boot_id)
+                && scope::remove_pause_request_if_matching(common, rid, &preq, deadline).is_ok()
             {
                 removed_any = true;
             }
@@ -1232,33 +1403,21 @@ fn cleanup_stale_files_in_run_dir_inner(
                 Ok(lfd) => {
                     let lfile = File::from(lfd);
                     if lfile.try_lock().is_ok() {
-                        match unlinkat(&dir_fd, "guard.pid", AtFlags::empty()) {
-                            Ok(()) => removed_any = true,
-                            Err(rustix::io::Errno::NOENT) => {}
-                            Err(e) => {
-                                first_err.get_or_insert_with(|| format!("unlink guard.pid: {e}"));
-                            }
-                        }
-                        drop(lfile);
+                        removed_any |= unlink_stale_file(&dir_fd, &name, deadline, &mut first_err);
                     } else {
                         guard_pid_held_by_other = true;
                     }
                 }
                 Err(rustix::io::Errno::NOENT) => {
                     // NEVER unlink `guard.pid` locklessly: serialize via `guard.lock` (#189 B4).
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     match open_run_guard_lock_in_dirfd(&dir_fd) {
                         Ok(lfile) => {
                             if lfile.try_lock().is_ok() {
-                                match unlinkat(&dir_fd, "guard.pid", AtFlags::empty()) {
-                                    Ok(()) => removed_any = true,
-                                    Err(rustix::io::Errno::NOENT) => {}
-                                    Err(e) => {
-                                        first_err.get_or_insert_with(|| {
-                                            format!("unlink guard.pid: {e}")
-                                        });
-                                    }
-                                }
-                                drop(lfile);
+                                removed_any |=
+                                    unlink_stale_file(&dir_fd, &name, deadline, &mut first_err);
                             } else {
                                 guard_pid_held_by_other = true;
                             }
@@ -1283,7 +1442,8 @@ fn cleanup_stale_files_in_run_dir_inner(
         }
     }
 
-    if !guard_pid_held_by_other
+    if Instant::now() < deadline
+        && !guard_pid_held_by_other
         && has_timer_unit
         && !self_holds_guard_lock
         && let Ok(lfd) = openat(
@@ -1308,26 +1468,23 @@ fn cleanup_stale_files_in_run_dir_inner(
                 "guard_lock_held".to_owned()
             }
         });
-    } else if has_timer_unit && !self_holds_guard_lock {
-        let timer_dl = Instant::now() + timer_cap;
-        match acquire_rearm_lock_in_dirfd(&dir_fd, timer_dl) {
+    } else if has_timer_unit && !self_holds_guard_lock && Instant::now() < deadline {
+        match acquire_rearm_lock_in_dirfd(&dir_fd, deadline) {
             Ok(_rearm_lock) => {
-                let rem_stop = timer_dl.saturating_duration_since(Instant::now());
                 let stop_ok = if stop_active_timer {
-                    stop_os_timer_in_dirfd(&dir_fd, rid, rem_stop)
+                    stop_os_timer_in_dirfd(&dir_fd, rid, deadline)
                 } else {
                     true
                 };
-                let rem_state = timer_dl.saturating_duration_since(Instant::now());
-                match timer_unit_state_bounded_in_dirfd(&dir_fd, Some(rid), rem_state) {
+                let state = if Instant::now() < deadline {
+                    timer_unit_state_bounded_in_dirfd(&dir_fd, Some(rid), deadline)
+                } else {
+                    TimerUnitState::Indeterminate
+                };
+                match state {
                     TimerUnitState::Inactive => {
-                        match unlinkat(&dir_fd, "timer.unit", AtFlags::empty()) {
-                            Ok(()) => removed_any = true,
-                            Err(rustix::io::Errno::NOENT) => {}
-                            Err(e) => {
-                                first_err.get_or_insert_with(|| format!("unlink timer.unit: {e}"));
-                            }
-                        }
+                        removed_any |=
+                            unlink_stale_file(&dir_fd, "timer.unit", deadline, &mut first_err);
                     }
                     TimerUnitState::Indeterminate => {
                         first_err.get_or_insert_with(|| {
@@ -1358,8 +1515,20 @@ fn cleanup_stale_files_in_run_dir_inner(
         }
     }
 
+    if !has_prepared
+        && Instant::now() < deadline
+        && let Err(e) = fsync(&dir_fd)
+    {
+        first_err.get_or_insert_with(|| format!("prepared ledger cleanup: {e}"));
+    }
     if removed_any {
         push_done_once(done_out, "stale_files");
+    }
+    if Instant::now() >= deadline {
+        return Err(first_err.map_or_else(
+            || "budget_expired".to_owned(),
+            |e| format!("{e} (budget_expired)"),
+        ));
     }
     if let Some(e) = first_err {
         Err(e)
@@ -1423,8 +1592,8 @@ fn spawn_systemd_timer_unit(
     run: &str,
     deadline: Instant,
 ) -> bool {
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
+    let now = Instant::now();
+    if now >= deadline {
         return false;
     }
     let _ = control::run_systemctl_bounded(
@@ -1434,7 +1603,7 @@ fn spawn_systemd_timer_unit(
             &format!("{unit}.timer"),
             &format!("{unit}.service"),
         ],
-        rem.min(Duration::from_millis(200)),
+        deadline.min(now + Duration::from_millis(200)),
     );
     let mut cmd = Command::new(systemd_run);
     control::apply_xdg_runtime_fallback(&mut cmd);
@@ -1458,6 +1627,17 @@ fn spawn_systemd_timer_unit(
     {
         cmd.arg(format!("--setenv=HOME={home}"));
     }
+    #[cfg(feature = "test-seams")]
+    if let (Ok(spec), Ok(log)) = (
+        std::env::var("AF_TEST_FAULT"),
+        std::env::var("AF_TEST_FAULT_LOG"),
+    ) && spec
+        .split(',')
+        .any(|entry| entry.trim() == CLAIM_HANG_FAULT)
+    {
+        cmd.arg(format!("--setenv=AF_TEST_FAULT={CLAIM_HANG_FAULT}"))
+            .arg(format!("--setenv=AF_TEST_FAULT_LOG={log}"));
+    }
     cmd.arg("--")
         .arg(abs_exe)
         .args(["reconcile", "--run", run, "--rearm"]);
@@ -1469,20 +1649,25 @@ fn run_systemd_run_bounded(mut cmd: Command, deadline: Instant) -> bool {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    let now = Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    let wait_dl = deadline.min(now + Duration::from_secs(2));
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
-    let wait_dl = deadline.min(Instant::now() + Duration::from_secs(2));
     loop {
         match child.try_wait() {
             Ok(Some(st)) => return st.success(),
             Ok(None) => {
-                if Instant::now() >= wait_dl {
+                let remaining = wait_dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(remaining.min(Duration::from_millis(15)));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -1494,14 +1679,13 @@ fn run_systemd_run_bounded(mut cmd: Command, deadline: Instant) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_run_state_root(run_dir: &Path) -> Option<PathBuf> {
-    af_sandbox::cgroup::read_scope_json(run_dir)
-        .ok()
-        .flatten()
-        .and_then(|sj| sj.state_root)
-        .or_else(|| {
+fn resolve_run_state_root(dir_fd: &OwnedFd) -> Option<PathBuf> {
+    match af_sandbox::cgroup::read_scope_json_in_dir(dir_fd, true).ok()? {
+        Some(sj) => sj.state_root,
+        None => {
             af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok()
-        })
+        }
+    }
 }
 
 /// Arm per-run OS timer using the EXACT `#62` unit name `afdesk-reconcile-<full-36-UUID>`,
@@ -1547,7 +1731,9 @@ fn arm_os_timer_impl(
         let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
             return false;
         };
-        let run_dir = common.join("agent-flow").join("runs").join(run);
+        let Some(sr) = resolve_run_state_root(&dir_fd) else {
+            return false;
+        };
 
         // If we are running inside `afdesk-reconcile-<run>.service` during `--rearm`, hand off
         // exact-name re-registration to a separate transient helper unit so this `.service`
@@ -1558,9 +1744,6 @@ fn arm_os_timer_impl(
                 Ok(n) if n < REARM_CAP => {}
                 _ => return false,
             }
-            let Some(sr) = resolve_run_state_root(&run_dir) else {
-                return false;
-            };
             let Ok(exe) = std::env::current_exe() else {
                 return false;
             };
@@ -1618,9 +1801,7 @@ fn arm_os_timer_impl(
             && timer_unit_state_bounded_in_dirfd(
                 &dir_fd,
                 Some(run),
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(300)),
+                deadline.min(Instant::now() + Duration::from_millis(300)),
             ) == TimerUnitState::Active
         {
             return true;
@@ -1633,16 +1814,11 @@ fn arm_os_timer_impl(
             let _ = stop_os_timer_in_dirfd(
                 &dir_fd,
                 run,
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(250)),
+                deadline.min(Instant::now() + Duration::from_millis(250)),
             );
         }
 
         let abs_leader = normalize_path(leader);
-        let Some(sr) = resolve_run_state_root(&run_dir) else {
-            return false;
-        };
         let abs_sr = normalize_path(&sr);
         let Ok(exe) = std::env::current_exe() else {
             return false;
@@ -1680,15 +1856,10 @@ fn arm_os_timer_impl(
             .is_err()
         {
             // Roll back the timer unit bounded by remaining `deadline` (#184 M15, #189 #14).
-            let rem = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(200));
-            if !rem.is_zero() {
-                let _ = control::run_systemctl_bounded(
-                    &["--user", "stop", &format!("{unit}.timer")],
-                    rem,
-                );
-            }
+            let _ = control::run_systemctl_bounded(
+                &["--user", "stop", &format!("{unit}.timer")],
+                deadline.min(Instant::now() + Duration::from_millis(200)),
+            );
             return false;
         }
         true
@@ -1725,14 +1896,45 @@ fn scan_run_cleanups_ro_until(
             return None;
         }
         let rem_runs = total.saturating_sub(idx).max(1);
-        Some(
-            deadline
-                .saturating_duration_since(now)
-                .checked_div(rem_runs)
-                .unwrap_or_default()
-                .min(Duration::from_millis(250)),
-        )
+        let timer_budget =
+            (deadline.saturating_duration_since(now) / rem_runs).min(Duration::from_millis(250));
+        Some(timer_budget)
     })
+}
+
+pub(crate) fn grade_c_terminal_cleanup_complete(
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    deadline: Instant,
+) -> bool {
+    let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
+        return false;
+    };
+    if ["guard.pid", "timer.unit"].iter().any(|name| {
+        !matches!(
+            statat(&dir_fd, *name, AtFlags::SYMLINK_NOFOLLOW),
+            Err(rustix::io::Errno::NOENT)
+        )
+    }) {
+        return false;
+    }
+    let Ok(Some(bytes)) = read_run_ledger_checked(common, run) else {
+        return false;
+    };
+    let read = af_core::read(&bytes, run);
+    if read.error.is_some() || !runsel::ended(&read.ledger.records) {
+        return false;
+    }
+    if !matches!(claim::exists_checked(leader, run), Ok(false))
+        || !pending_run_cleanups_ro_until(leader, common, deadline, Some(run)).is_empty()
+        || Instant::now() >= deadline
+    {
+        return false;
+    }
+    let mut pending = Vec::new();
+    verify_abort_intent_durability(common, run, deadline, &mut pending);
+    pending.is_empty()
 }
 
 fn run_internal_rearm_timer(
@@ -1776,34 +1978,32 @@ fn run_internal_rearm_timer(
     ))
 }
 
-fn stop_os_timer_in_dirfd(dir_fd: &OwnedFd, run: &str, max_wait: Duration) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if max_wait.is_zero() {
-            return false;
-        }
-        let Ok(bytes) = read_regular_in_dirfd(dir_fd, "timer.unit", 4096) else {
-            return true;
-        };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return false;
-        };
-        let Some(timer_name) = valid_timer_unit_for_run(text, run) else {
-            return false;
-        };
-        matches!(
-            control::run_systemctl_bounded(
-                &["--user", "stop", &timer_name],
-                max_wait.min(Duration::from_millis(300)),
-            ),
-            Some(0) | Some(5)
-        )
+#[cfg(target_os = "linux")]
+fn stop_os_timer_in_dirfd(dir_fd: &OwnedFd, run: &str, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (dir_fd, run, max_wait);
-        true
-    }
+    let Ok(bytes) = read_regular_in_dirfd(dir_fd, "timer.unit", 4096) else {
+        return true;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Some(timer_name) = valid_timer_unit_for_run(text, run) else {
+        return false;
+    };
+    matches!(
+        control::run_systemctl_bounded(
+            &["--user", "stop", &timer_name],
+            deadline.min(Instant::now() + Duration::from_millis(300)),
+        ),
+        Some(0) | Some(5)
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stop_os_timer_in_dirfd(_dir_fd: &OwnedFd, _run: &str, _deadline: Instant) -> bool {
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1828,7 +2028,7 @@ fn open_existing_run_guard_lock_in_dirfd(dir_fd: &OwnedFd) -> io::Result<File> {
     let fd = openat(
         dir_fd,
         "guard.lock",
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     let st = fstat(&fd)?;
@@ -1836,6 +2036,20 @@ fn open_existing_run_guard_lock_in_dirfd(dir_fd: &OwnedFd) -> io::Result<File> {
         return Err(io::Error::other("guard.lock is not a regular file"));
     }
     Ok(File::from(fd))
+}
+
+fn probe_run_guard_lock(dir_fd: &OwnedFd, run_dir: &Path) -> GuardLockState {
+    match open_existing_run_guard_lock_in_dirfd(dir_fd) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => GuardLockState::Vacant,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                inspect_guard_lock_state(run_dir, control::GuardRecordFallback::Probe)
+            }
+            Err(std::fs::TryLockError::Error(_)) => GuardLockState::Indeterminate,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => GuardLockState::Vacant,
+        Err(_) => GuardLockState::Indeterminate,
+    }
 }
 
 /// Evict an invalid run guard (stopped `T`/`t`, in-scope, or age >= 150s) pinned to the exact
@@ -1852,7 +2066,7 @@ pub fn evict_invalid_guard_if_present(common: &Path, run: &str, deadline: Instan
     let GuardLockState::Invalid {
         pid,
         start_time: Some(st),
-    } = inspect_guard_lock_state(&run_dir)
+    } = inspect_guard_lock_state(&run_dir, control::GuardRecordFallback::Probe)
     else {
         return false;
     };
@@ -1871,14 +2085,15 @@ pub fn evict_invalid_guard_if_present(common: &Path, run: &str, deadline: Instan
     killed
 }
 
-/// Keep only `guard.*` fault injections when spawning `--internal-run-guard`, stripping
-/// `reconcile.*` / `abort.*` / etc. so foreground fault tests do not kill the recovery guard.
+#[cfg(any(feature = "test-seams", test))]
+const CLAIM_HANG_FAULT: &str = "reconcile.claim:hang";
+
 #[cfg(any(feature = "test-seams", test))]
 fn filter_guard_fault_env(spec: &str) -> Option<String> {
     let kept: Vec<&str> = spec
         .split(',')
         .map(str::trim)
-        .filter(|entry| !entry.is_empty() && entry.starts_with("guard."))
+        .filter(|entry| entry.starts_with("guard.") || *entry == CLAIM_HANG_FAULT)
         .collect();
     if kept.is_empty() {
         None
@@ -2017,7 +2232,7 @@ fn launch_run_guard_if_needed(
         return GuardLaunch::Failed;
     };
     let run_dir = common.join("agent-flow").join("runs").join(run);
-    match inspect_guard_lock_state(&run_dir) {
+    match inspect_guard_lock_state(&run_dir, control::GuardRecordFallback::Probe) {
         GuardLockState::Valid { .. } => return GuardLaunch::AlreadyValid,
         GuardLockState::Starting { .. } => return GuardLaunch::PendingStart,
         GuardLockState::Invalid {
@@ -2070,46 +2285,106 @@ pub fn ensure_run_guard(
         return false;
     }
     let run_dir = common.join("agent-flow").join("runs").join(run);
-    if matches!(
-        inspect_guard_lock_state(&run_dir),
-        GuardLockState::Starting { .. }
-    ) {
-        let wait_dl = deadline.min(Instant::now() + Duration::from_millis(500));
-        while matches!(
-            inspect_guard_lock_state(&run_dir),
-            GuardLockState::Starting { .. }
-        ) {
-            let rem = wait_dl.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
+    let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
+        return false;
+    };
+    let wait_dl = deadline.min(Instant::now() + Duration::from_millis(500));
+    let mut initial_state = probe_run_guard_lock(&dir_fd, &run_dir);
+    while Instant::now() < wait_dl
+        && matches!(
+            initial_state,
+            GuardLockState::Starting { .. } | GuardLockState::Indeterminate
+        )
+    {
+        std::thread::sleep(
+            wait_dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(15)),
+        );
+        initial_state = probe_run_guard_lock(&dir_fd, &run_dir);
+    }
+    match initial_state {
+        GuardLockState::Valid { .. } => return true,
+        GuardLockState::Invalid {
+            pid,
+            start_time: Some(st),
+        } if st > 0 => {
+            if let Ok(lock_file) = open_existing_run_guard_lock_in_dirfd(&dir_fd) {
+                let kill_dl = deadline.min(Instant::now() + Duration::from_secs(2));
+                if control::kill_invalid_guard_holder(&run_dir, &lock_file, pid, st, kill_dl)
+                    .unwrap_or(false)
+                {
+                    if lock_file.try_lock().is_ok() {
+                        let _ = unlinkat(&dir_fd, "guard.pid", AtFlags::empty());
+                    }
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
             }
-            std::thread::sleep(rem.min(Duration::from_millis(15)));
         }
+        GuardLockState::Invalid { .. }
+        | GuardLockState::Starting { .. }
+        | GuardLockState::Indeterminate => return false,
+        GuardLockState::Vacant => {}
     }
     if Instant::now() >= deadline {
         return matches!(
-            inspect_guard_lock_state(&run_dir),
+            inspect_guard_lock_state(&run_dir, control::GuardRecordFallback::Probe),
             GuardLockState::Valid { .. }
         );
     }
-    match launch_run_guard_if_needed(leader, common, run, deadline, pass_spawner) {
-        GuardLaunch::AlreadyValid => true,
-        GuardLaunch::PendingStart | GuardLaunch::Failed => false,
-        GuardLaunch::Spawned => {
-            let handshake_dl = deadline.min(Instant::now() + Duration::from_millis(800));
-            loop {
-                if run_guard_is_valid(&run_dir) {
-                    return true;
-                }
-                let rem = handshake_dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                std::thread::sleep(rem.min(Duration::from_millis(15)));
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("reconcile")
+        .arg("--internal-run-guard")
+        .arg("--run")
+        .arg(run);
+    if pass_spawner {
+        let my_pid = std::process::id();
+        let my_start = af_sandbox::supervise::start_time_of(my_pid).unwrap_or(0);
+        cmd.arg("--internal-guard-spawner")
+            .arg(format!("{my_pid}:{my_start}"));
+    }
+    cmd.current_dir(leader);
+    match af_sandbox::cgroup::read_scope_json_in_dir(&dir_fd, true) {
+        Ok(Some(sj)) => {
+            if let Some(sr) = sj.state_root {
+                cmd.env("AGENT_FLOW_STATE_ROOT", sr);
             }
-            run_guard_is_valid(&run_dir)
+        }
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    #[cfg(feature = "test-seams")]
+    if let Ok(raw) = std::env::var("AF_TEST_FAULT") {
+        match filter_guard_fault_env(&raw) {
+            Some(filtered) => {
+                cmd.env("AF_TEST_FAULT", filtered);
+            }
+            None => {
+                cmd.env_remove("AF_TEST_FAULT");
+            }
         }
     }
+    if Instant::now() >= deadline || af_sandbox::spawn_detached(&mut cmd).is_err() {
+        return false;
+    }
+    let handshake_dl = deadline.min(Instant::now() + Duration::from_millis(800));
+    while Instant::now() < handshake_dl {
+        if run_guard_is_valid(&run_dir) {
+            return true;
+        }
+        std::thread::sleep(
+            handshake_dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(15)),
+        );
+    }
+    run_guard_is_valid(&run_dir)
 }
 
 fn spawner_actively_running(meta: &RunGuardPidMeta) -> bool {
@@ -2180,17 +2455,12 @@ pub(crate) fn cleanup_recovery_actors_on_converged_abort(
         let timer_dl = dl.min(Instant::now() + Duration::from_millis(500));
         if Instant::now() < timer_dl
             && let Ok(_rearm_lock) = acquire_rearm_lock_in_dirfd(&dir_fd, timer_dl)
+            && stop_os_timer_in_dirfd(&dir_fd, run, timer_dl)
+            && timer_unit_state_bounded_in_dirfd(&dir_fd, Some(run), timer_dl)
+                == TimerUnitState::Inactive
+            && Instant::now() < timer_dl
         {
-            let rem = timer_dl.saturating_duration_since(Instant::now());
-            if stop_os_timer_in_dirfd(&dir_fd, run, rem)
-                && timer_unit_state_bounded_in_dirfd(
-                    &dir_fd,
-                    Some(run),
-                    timer_dl.saturating_duration_since(Instant::now()),
-                ) == TimerUnitState::Inactive
-            {
-                let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
-            }
+            let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
         }
         if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
             left.push(("timer", "timer_stop_pending".to_owned()));
@@ -2211,15 +2481,26 @@ pub(crate) fn cleanup_recovery_actors_on_converged_abort(
                 && af_sandbox::still_running(meta.pid, meta.start_time)
             {
                 #[cfg(target_os = "linux")]
+                let run_dir = common.join("agent-flow").join("runs").join(run);
+                #[cfg(target_os = "linux")]
                 if let Ok(lock_file) = open_existing_run_guard_lock_in_dirfd(&dir_fd)
-                    && lock_file_flock_holders_checked(&lock_file)
-                        .is_ok_and(|holders| holders.contains(&meta.pid))
+                    && control::run_guard_flock_holders(
+                        &run_dir,
+                        &lock_file,
+                        control::GuardRecordFallback::RequireKernel,
+                    )
+                    .is_ok_and(|holders| holders.contains(&meta.pid))
                     && let Some(pid) = rustix::process::Pid::from_raw(meta.pid as i32)
                     && let Ok(pidfd) =
                         rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
-                    && lock_file_flock_holders_checked(&lock_file)
-                        .is_ok_and(|holders| holders.contains(&meta.pid))
+                    && control::run_guard_flock_holders(
+                        &run_dir,
+                        &lock_file,
+                        control::GuardRecordFallback::RequireKernel,
+                    )
+                    .is_ok_and(|holders| holders.contains(&meta.pid))
                     && af_sandbox::supervise::start_time_of(meta.pid) == Some(meta.start_time)
+                    && Instant::now() < guard_dl
                 {
                     let _ =
                         rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
@@ -2247,13 +2528,42 @@ pub(crate) fn cleanup_recovery_actors_on_converged_abort(
                         }
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if let Ok(pid) = i32::try_from(meta.pid)
+                    && !spawner_actively_running(&meta)
+                    && Instant::now() < guard_dl
+                    && af_sandbox::groups::signal_process_at_start(
+                        pid,
+                        meta.start_time,
+                        rustix::process::Signal::KILL,
+                    )
+                    .is_ok()
+                {
+                    let wait_dl = guard_dl.min(Instant::now() + Duration::from_millis(500));
+                    while Instant::now() < wait_dl {
+                        if matches!(
+                            af_sandbox::groups::process_alive_at_start(pid, meta.start_time),
+                            Ok(false)
+                        ) {
+                            guard_killed = true;
+                            break;
+                        }
+                        std::thread::sleep(
+                            wait_dl
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(25)),
+                        );
+                    }
+                }
             }
-            if statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok()
+            if Instant::now() < guard_dl
+                && statat(&dir_fd, "guard.pid", AtFlags::SYMLINK_NOFOLLOW).is_ok()
                 && let Ok(lock_file) = open_existing_run_guard_lock_in_dirfd(&dir_fd)
             {
                 let lock_dl = guard_dl.min(Instant::now() + Duration::from_millis(100));
                 let slice = lock_dl.saturating_duration_since(Instant::now());
                 if af_sandbox::flock_exclusive_slice(&lock_file, slice).unwrap_or(false)
+                    && Instant::now() < guard_dl
                     && unlinkat(&dir_fd, "guard.pid", AtFlags::empty()).is_ok()
                 {
                     guard_unlinked = true;
@@ -2265,14 +2575,11 @@ pub(crate) fn cleanup_recovery_actors_on_converged_abort(
         } else if guard_killed || guard_unlinked {
             // A killed or exiting guard may have held `run.lock` / `ledger.lock` mid-pass and left
             // a dead `*.owner` sidecar behind; immediately sweep dead-owner files now that it exited.
-            let rem = dl
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(200));
             let mut stale_done = Vec::new();
             let sweep_res = cleanup_stale_files_in_run_dir_inner(
                 common,
                 run,
-                rem,
+                dl.min(Instant::now() + Duration::from_millis(200)),
                 false,
                 false,
                 &mut stale_done,
@@ -2363,7 +2670,11 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
     // spawner owns `run.lock`/`claim` cleanup and `reconcile.*` seams without contention,
     // breaking immediately on spawner exit/death or SIGSTOP (CONTRACTS.md §0, §6.6).
     if spawner.is_some() {
-        let grace_dl = max_dl.min(started + GUARD_TICK);
+        let grace_dl = if seams::disabled("guard_parallel_reconcile") {
+            max_dl
+        } else {
+            max_dl.min(started + GUARD_TICK)
+        };
         while Instant::now() < grace_dl && !is_spawner_dead() && !is_spawner_stopped() {
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -2393,17 +2704,11 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
             let timer_dl = Instant::now() + Duration::from_millis(500);
             if statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW).is_ok()
                 && let Ok(_rearm_lock) = acquire_rearm_lock_in_dirfd(&dir_fd, timer_dl)
+                && stop_os_timer_in_dirfd(&dir_fd, run, timer_dl)
+                && timer_unit_state_bounded_in_dirfd(&dir_fd, Some(run), timer_dl)
+                    == TimerUnitState::Inactive
             {
-                let rem = timer_dl.saturating_duration_since(Instant::now());
-                if stop_os_timer_in_dirfd(&dir_fd, run, rem)
-                    && timer_unit_state_bounded_in_dirfd(
-                        &dir_fd,
-                        Some(run),
-                        timer_dl.saturating_duration_since(Instant::now()),
-                    ) == TimerUnitState::Inactive
-                {
-                    let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
-                }
+                let _ = unlinkat(&dir_fd, "timer.unit", AtFlags::empty());
             }
             if matches!(
                 statat(&dir_fd, "timer.unit", AtFlags::SYMLINK_NOFOLLOW),
@@ -2466,7 +2771,13 @@ pub fn sweep_current_repo_capped_excluding(max_budget: Duration, exclude_run: Op
     let Ok(cwd) = std::env::current_dir() else {
         return;
     };
-    sweep_with_handoff(&cwd, None, exclude_run, None, sweep_deadline);
+    let Ok(common) = af_git::common_dir(&cwd) else {
+        return;
+    };
+    let Some(leader) = af_install::target::leader_of(&common) else {
+        return;
+    };
+    sweep_repo_until(&leader, &common, exclude_run, sweep_deadline);
 }
 
 fn board_row_is_unactionable_unreadable(common: &Path, row: &Value) -> bool {
@@ -2489,6 +2800,197 @@ fn board_row_is_unactionable_unreadable(common: &Path, row: &Value) -> bool {
     true
 }
 
+fn pending_items_only_ledger_unreadable(items: &[Value]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|v| {
+            v.as_str() == Some("ledger_unreadable")
+                || v.get("what").and_then(Value::as_str) == Some("ledger_unreadable")
+        })
+}
+
+pub fn sweep_repo(leader: &Path, common: &Path) {
+    if seams::disabled("sweep") {
+        return;
+    }
+    let deadline_ns = monotonic_ns() + (SWEEP_CAP - SWEEP_REAP_RESERVE).as_nanos();
+    let deadline = Instant::now() + SWEEP_CAP;
+    if !run_bounded_entry_sweep(leader, common, deadline, deadline_ns) {
+        hand_over_entry_discovery(leader, common, None, true);
+        eprintln!(
+            "af: cleanup_pending: entry sweep incomplete; inspect with `af doctor` or retry with `af reconcile --all`"
+        );
+    }
+}
+
+fn monotonic_ns() -> u128 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec as u128 * 1_000_000_000 + now.tv_nsec as u128
+}
+
+fn run_bounded_entry_sweep(
+    leader: &Path,
+    common: &Path,
+    deadline: Instant,
+    deadline_ns: u128,
+) -> bool {
+    let Ok(exe) = af_install::self_exe() else {
+        return false;
+    };
+    let mut command = Command::new(exe);
+    command
+        .arg(ENTRY_SWEEP)
+        .arg(leader)
+        .arg(common)
+        .arg(deadline_ns.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = af_sandbox::spawn_with_pdeathsig(&mut command) else {
+        return false;
+    };
+    let work_deadline = deadline - SWEEP_REAP_RESERVE;
+    let reap_deadline = deadline - SWEEP_REAP_RESERVE / 2;
+    let mut killed = false;
+    while let Ok(status) = child.try_wait() {
+        if let Some(status) = status {
+            return !killed && status.success();
+        }
+        let now = Instant::now();
+        if !killed && now >= work_deadline {
+            let _ = child.kill();
+            killed = true;
+        }
+        let remaining =
+            if killed { reap_deadline } else { work_deadline }.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    let _ = child.kill();
+    let _ = child.try_wait();
+    false
+}
+
+fn hand_over_entry_discovery(
+    leader: &Path,
+    common: &Path,
+    exclude_run: Option<&str>,
+    recover_requests: bool,
+) {
+    if seams::disabled("sweep_handover") || seams::disabled("guard") {
+        return;
+    }
+    let Ok(exe) = af_install::self_exe() else {
+        return;
+    };
+    let mut command = Command::new(exe);
+    command
+        .arg(ENTRY_SWEEP)
+        .arg(leader)
+        .arg(common)
+        .arg(if recover_requests {
+            "handover"
+        } else {
+            "handover-runs"
+        })
+        .arg(exclude_run.unwrap_or(""));
+    if let Err(e) = af_sandbox::spawn_detached(&mut command) {
+        eprintln!("af: entry sweep handover failed: {e}");
+    }
+}
+
+fn entry_pending_run(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    timer_cap: Duration,
+) -> Option<Value> {
+    board::pending_run_cleanup_row(leader, common, rid, timer_cap, || {
+        let bytes = RunDir::open(common, rid).ok()?.read_ledger_quiet().ok()?;
+        let read = af_core::read(&bytes, rid);
+        read.error.is_none().then_some(read.ledger.records)
+    })
+}
+
+fn finish_entry_discovery(
+    leader: &Path,
+    common: &Path,
+    exclude_run: Option<&str>,
+    recover_requests: bool,
+) -> bool {
+    if seams::disabled("sweep") || seams::disabled("sweep_handover") || seams::disabled("guard") {
+        return true;
+    }
+    if !seams::disabled("inleaf_no_sweep")
+        && let Err((reason, _)) = caller_is_in_scope_fail_closed(common, None)
+    {
+        return reason == IN_SCOPE;
+    }
+    if recover_requests
+        && !seams::disabled("sweep_requests")
+        && fs::symlink_metadata(common.join("agent-flow").join(control::CONTROL_LEDGER)).is_ok()
+    {
+        let _ = control::ensure_request_guard(leader, common, Instant::now() + GUARD_PASS_CAP);
+    }
+    let mut handed_over = true;
+    let scanned = runsel::visit_directory_ids(common, None, |rid| {
+        if exclude_run == Some(rid) {
+            return;
+        }
+        if let Some(row) = entry_pending_run(leader, common, rid, Duration::from_millis(50))
+            && !board_row_is_unactionable_unreadable(common, &row)
+        {
+            handed_over &=
+                ensure_run_guard(leader, common, rid, Instant::now() + GUARD_PASS_CAP, false);
+        }
+    });
+    scanned.unwrap_or(false) && handed_over
+}
+
+pub(crate) fn run_entry_sweep(args: &[std::ffi::OsString]) -> bool {
+    let [leader, common, mode, rest @ ..] = args else {
+        return false;
+    };
+    let (leader, common) = (Path::new(leader), Path::new(common));
+    if !af_git::common_dir(leader)
+        .as_deref()
+        .is_ok_and(|found| found == common)
+        || af_install::target::leader_of(common).as_deref() != Some(leader)
+    {
+        return false;
+    }
+    if let Ok(Some(pinned)) = crate::registry::check_state_root_pin(common, "reconcile", &[]) {
+        af_install::state_root::pin_process_state_root(pinned);
+    }
+    if mode == "handover" || mode == "handover-runs" {
+        let [exclude] = rest else { return false };
+        let Some(exclude) = exclude.to_str() else {
+            return false;
+        };
+        if !exclude.is_empty() && !runsel::is_uuidv7(exclude) {
+            return false;
+        }
+        return finish_entry_discovery(
+            leader,
+            common,
+            (!exclude.is_empty()).then_some(exclude),
+            mode == "handover",
+        );
+    }
+    if !rest.is_empty() {
+        return false;
+    }
+    let Some(deadline_ns) = mode.to_str().and_then(|ns| ns.parse::<u128>().ok()) else {
+        return false;
+    };
+    let remaining_ns = deadline_ns
+        .saturating_sub(monotonic_ns())
+        .min(SWEEP_CAP.as_nanos());
+    let deadline = Instant::now() + Duration::from_nanos(remaining_ns as u64);
+    sweep_repo_inner(leader, common, None, None, deadline, true)
+}
+
 pub fn sweep_repo_until(
     leader: &Path,
     common: &Path,
@@ -2507,13 +3009,16 @@ pub(crate) fn sweep_repo_until_with_request(
     exclude_request: Option<&str>,
     sweep_deadline: Instant,
 ) {
-    sweep_with_handoff(
+    if !sweep_repo_inner(
         leader,
-        Some(common),
+        common,
         exclude_run,
         exclude_request,
         sweep_deadline,
-    );
+        false,
+    ) {
+        hand_over_entry_discovery(leader, common, exclude_run, false);
+    }
 }
 
 pub(crate) fn run_before_deadline<T: Send + 'static>(
@@ -2537,133 +3042,138 @@ pub(crate) fn run_before_deadline<T: Send + 'static>(
     }
 }
 
-fn sweep_with_handoff(
-    cwd: &Path,
-    common: Option<&Path>,
-    exclude_run: Option<&str>,
-    exclude_request: Option<&str>,
-    deadline: Instant,
-) {
-    if seams::disabled("sweep") || Instant::now() >= deadline {
-        return;
-    }
-    let reserve =
-        (deadline.saturating_duration_since(Instant::now()) / 2).min(Duration::from_millis(300));
-    let work_deadline = deadline - reserve;
-    let work_cwd = cwd.to_path_buf();
-    let work_common = common.map(Path::to_path_buf);
-    let work_run = exclude_run.map(str::to_owned);
-    let work_request = exclude_request.map(str::to_owned);
-    let known_pending = Arc::new(Mutex::new(BTreeSet::new()));
-    let foreground_pending = Arc::clone(&known_pending);
-    let complete = run_before_deadline(work_deadline, move || {
-        let (leader, common) = if let Some(common) = work_common {
-            (work_cwd, common)
-        } else {
-            let Ok(common) = af_git::common_dir(&work_cwd) else {
-                return true;
-            };
-            let Some(leader) = af_install::target::leader_of(&common) else {
-                return true;
-            };
-            (leader, common)
-        };
-        sweep_repo_cleanup(
-            &leader,
-            &common,
-            work_run.as_deref(),
-            work_request.as_deref(),
-            work_deadline,
-            &foreground_pending,
-        )
-    });
-    if !matches!(complete, Ok(true))
-        && !seams::disabled("sweep_handover")
-        && let Err(e) = handoff_run_guards(
-            cwd,
-            exclude_run,
-            exclude_request,
-            false,
-            move || std::mem::take(&mut *known_pending.lock().unwrap_or_else(|e| e.into_inner())),
-            deadline,
-        )
-    {
-        eprintln!("af: cannot hand over repository sweep: {e}");
-    }
-}
-
-fn sweep_repo_cleanup(
+fn sweep_repo_inner(
     leader: &Path,
     common: &Path,
     exclude_run: Option<&str>,
     exclude_request: Option<&str>,
-    deadline: Instant,
-    known_pending: &Mutex<BTreeSet<String>>,
+    sweep_deadline: Instant,
+    guard_before_work: bool,
 ) -> bool {
-    if !seams::disabled("inleaf_no_sweep") && caller_is_in_scope_fail_closed(common, None).is_err()
-    {
+    if seams::disabled("sweep") {
         return true;
     }
+    if Instant::now() >= sweep_deadline {
+        return false;
+    }
+    if !seams::disabled("inleaf_no_sweep")
+        && let Err((reason, _)) = caller_is_in_scope_until(common, None, Some(sweep_deadline))
+    {
+        return reason == IN_SCOPE;
+    }
 
-    let req_deadline = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
-    sweep_tombstoned_requests_until(leader, common, req_deadline, exclude_request);
-    sweep_common_agent_flow_stale_owners(common, deadline);
+    // Reserve a tail inside `sweep_deadline` for fast guard handover so total elapsed NEVER exceeds 2s!
+    let total_rem = sweep_deadline.saturating_duration_since(Instant::now());
+    let handover_reserve = total_rem.min(Duration::from_millis(300));
+    let work_deadline = sweep_deadline
+        .checked_sub(handover_reserve)
+        .unwrap_or(sweep_deadline);
+
+    let req_deadline = work_deadline.min(Instant::now() + total_rem / 2);
+    let requests_finished = sweep_request_cleanup_until(
+        leader,
+        common,
+        req_deadline,
+        exclude_request,
+        None,
+        guard_before_work,
+    );
 
     let scan_deadline = if seams::fault_fail("sweep.scan_budget_elapsed") {
         Instant::now()
     } else {
-        Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2
+        work_deadline.min(Instant::now() + total_rem / 4)
     };
-    let (pending_runs, mut complete) =
-        scan_run_cleanups_ro_until(leader, common, scan_deadline, None);
+    let mut pending_runs = Vec::new();
+    let scan_finished = Instant::now() < scan_deadline
+        && runsel::visit_directory_ids(common, Some(scan_deadline), |rid| {
+            if exclude_run == Some(rid) {
+                return;
+            }
+            let timer_cap = scan_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            if let Some(row) = entry_pending_run(leader, common, rid, timer_cap) {
+                let guarded = if guard_before_work
+                    && !seams::disabled("sweep_handover")
+                    && !board_row_is_unactionable_unreadable(common, &row)
+                {
+                    let guard_deadline =
+                        scan_deadline.min(Instant::now() + Duration::from_millis(100));
+                    ensure_run_guard(leader, common, rid, guard_deadline, true)
+                } else {
+                    false
+                };
+                pending_runs.push((row, guarded));
+            }
+        })
+        .unwrap_or(false);
+    let mut needs_handover: Vec<String> = Vec::new();
+    let mut runs_finished = scan_finished;
 
-    for (index, row) in pending_runs.iter().enumerate() {
-        if Instant::now() >= deadline {
-            return false;
-        }
+    for (row, guarded) in &pending_runs {
         let Some(rid) = row["run"].as_str() else {
             continue;
         };
-        if exclude_run == Some(rid)
-            || !run_dir_is_real_dir(common, rid)
-            || board_row_is_unactionable_unreadable(common, row)
-        {
+        if exclude_run == Some(rid) || !run_dir_is_real_dir(common, rid) {
             continue;
         }
-        known_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(rid.to_owned());
-        let remaining_runs = u32::try_from(pending_runs.len() - index).unwrap_or(u32::MAX);
-        let run_deadline =
-            Instant::now() + deadline.saturating_duration_since(Instant::now()) / remaining_runs;
-        let _ = evict_invalid_guard_if_present(common, rid, run_deadline);
-        if Instant::now() >= run_deadline {
-            complete = false;
+        if board_row_is_unactionable_unreadable(common, row) {
+            runs_finished = false;
+            continue;
+        }
+        if Instant::now() >= work_deadline {
+            needs_handover.push(rid.to_owned());
+            continue;
+        }
+        if guard_before_work && !guarded && !seams::disabled("sweep_handover") {
+            let guard_deadline = work_deadline.min(Instant::now() + Duration::from_millis(100));
+            let _ = ensure_run_guard(leader, common, rid, guard_deadline, true);
+        } else if !guarded {
+            let _ = evict_invalid_guard_if_present(common, rid, work_deadline);
+        }
+
+        if Instant::now() >= work_deadline {
+            needs_handover.push(rid.to_owned());
             continue;
         }
 
+        let mut done_items = Vec::new();
         let mut pending_items = Vec::new();
-        let desired = reconcile_one_run(
+        reconcile_one_run_with_actor_cleanup(
             leader,
             common,
             rid,
             false,
-            run_deadline,
+            work_deadline,
+            GradeCKillMode::Sweep { worktree: None },
             false,
-            &mut Vec::new(),
+            true,
+            &mut done_items,
             &mut pending_items,
         );
-        if desired != "unknown" && pending_items.is_empty() {
-            known_pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(rid);
-        } else {
-            complete = false;
+        let actionable_pending =
+            !pending_items.is_empty() && !pending_items_only_ledger_unreadable(&pending_items);
+        if actionable_pending {
+            needs_handover.push(rid.to_owned());
+        } else if !pending_items.is_empty() {
+            runs_finished = false;
         }
     }
-    complete
+
+    let count = needs_handover.len();
+    for (index, rid) in needs_handover.into_iter().enumerate() {
+        let now = Instant::now();
+        let rem = sweep_deadline.saturating_duration_since(now);
+        if rem.is_zero() || seams::disabled("sweep_handover") {
+            runs_finished = false;
+            break;
+        }
+        let runs_left = u32::try_from(count - index).unwrap_or(u32::MAX);
+        runs_finished &= ensure_run_guard(leader, common, &rid, now + rem / runs_left, false);
+    }
+    let owners_finished = sweep_common_agent_flow_stale_owners(common, sweep_deadline);
+    requests_finished && runs_finished && owners_finished
 }
 
 pub(crate) fn handoff_run_guards<R: IntoIterator<Item = String>>(
@@ -2702,7 +3212,7 @@ pub(crate) fn handoff_run_guards<R: IntoIterator<Item = String>>(
                 if sync_hold { "hold" } else { "" },
             ])
             .current_dir(&cwd);
-            af_sandbox::supervise::spawn_detached_with_input(
+            af_sandbox::supervise::spawn_detached_with_stdio(
                 &mut cmd,
                 Stdio::from(input.try_clone()?),
             )
@@ -2840,25 +3350,19 @@ fn run_internal_guard_handoff(
     ))
 }
 
-fn caller_is_in_scope_fail_closed(
-    common: &Path,
-    target_run: Option<&str>,
-) -> Result<(), (String, u8)> {
-    // 1. `/proc/self/cgroup` + template `scope.json` check FIRST (so `/proc/self/cgroup`
-    //    catches `run-*`/`role-*`/`start-*` even before template or target `scope.json`, #189 #15).
+fn caller_is_in_scope_fail_closed_without_repo() -> Result<(), (String, u8)> {
     #[cfg(target_os = "linux")]
     {
-        let cg = control::self_cgroup_v2_path().map_err(|e| {
+        let cg_opt = control::self_cgroup_v2_path_opt().map_err(|e| {
             (
                 format!("in_scope: cannot confirm outside scope: /proc/self/cgroup: {e}"),
                 2,
             )
         })?;
-        if control::cgroup_path_has_scope_segment(&cg) {
-            return Err((
-                "in_scope: reconcile must be called outside worker/run scope".to_owned(),
-                2,
-            ));
+        if let Some(ref cg) = cg_opt
+            && control::cgroup_path_has_scope_segment(cg)
+        {
+            return Err((IN_SCOPE.to_owned(), 2));
         }
     }
     let state_dir =
@@ -2871,35 +3375,76 @@ fn caller_is_in_scope_fail_closed(
                 ));
             }
         };
-    if let Err(why) = control::self_in_scope_checked(None, state_dir.as_deref(), None) {
-        return Err((format!("in_scope: cannot confirm outside scope: {why}"), 2));
-    } else if matches!(
-        control::self_in_scope_checked(None, state_dir.as_deref(), None),
-        Ok(true)
-    ) {
-        return Err((
-            "in_scope: reconcile must be called outside worker/run scope".to_owned(),
-            2,
-        ));
+    match control::self_in_scope_for_reconcile(state_dir.as_deref()) {
+        Err(why) => return Err((format!("in_scope: cannot confirm outside scope: {why}"), 2)),
+        Ok(true) => return Err((IN_SCOPE.to_owned(), 2)),
+        Ok(false) => {}
+    }
+    Ok(())
+}
+
+fn caller_is_in_scope_fail_closed(
+    common: &Path,
+    target_run: Option<&str>,
+) -> Result<(), (String, u8)> {
+    caller_is_in_scope_until(common, target_run, None)
+}
+
+fn caller_is_in_scope_until(
+    common: &Path,
+    target_run: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<(), (String, u8)> {
+    let check_deadline = || {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(("in_scope: scope check deadline elapsed".to_owned(), 2));
+        }
+        Ok(())
+    };
+    check_deadline()?;
+    #[cfg(target_os = "linux")]
+    {
+        let cg_opt = control::self_cgroup_v2_path_opt().map_err(|e| {
+            (
+                format!("in_scope: cannot confirm outside scope: /proc/self/cgroup: {e}"),
+                2,
+            )
+        })?;
+        if let Some(ref cg) = cg_opt
+            && control::cgroup_path_has_scope_segment(cg)
+        {
+            return Err((IN_SCOPE.to_owned(), 2));
+        }
+    }
+    let state_dir =
+        match af_install::state_root::state_root(&af_install::state_root::Env::from_process()) {
+            Ok(sr) => Some(sr),
+            Err(e) => {
+                return Err((
+                    format!("in_scope: cannot resolve state_root for scope check: {e}"),
+                    2,
+                ));
+            }
+        };
+    match control::self_in_scope_for_reconcile(state_dir.as_deref()) {
+        Err(why) => return Err((format!("in_scope: cannot confirm outside scope: {why}"), 2)),
+        Ok(true) => return Err((IN_SCOPE.to_owned(), 2)),
+        Ok(false) => {}
     }
 
     // 2. For `--run <rid>`: check target run ONLY if its `scope.json` is valid; if target `scope.json`
     //    is corrupt/unreadable, allow entering `reconcile_one_run` so per-run `pending` reports it (exit 4, §3.6)!
     if let Some(rid) = target_run {
         if principal::is_in_scope(Some(common), Some(rid)) {
-            return Err((
-                "in_scope: reconcile must be called outside worker/run scope".to_owned(),
-                2,
-            ));
+            return Err((IN_SCOPE.to_owned(), 2));
         }
         let target_dir = common.join("agent-flow").join("runs").join(rid);
         if let Ok(Some(cfg)) = af_sandbox::cgroup::read_scope_json(&target_dir) {
             #[cfg(target_os = "linux")]
-            if matches!(control::self_under_root_checked(&cfg.root), Ok(true)) {
-                return Err((
-                    "in_scope: reconcile must be called outside worker/run scope".to_owned(),
-                    2,
-                ));
+            if cfg.grade == af_sandbox::cgroup::GRADE_A
+                && matches!(control::self_under_root_checked(&cfg.root), Ok(true))
+            {
+                return Err((IN_SCOPE.to_owned(), 2));
             }
             #[cfg(not(target_os = "linux"))]
             let _ = cfg;
@@ -2910,16 +3455,19 @@ fn caller_is_in_scope_fail_closed(
     // 3. For `--all` (no specific target run): check valid pinned runs to catch custom root paths,
     //    propagating `file_type`/`scope.json` stat/`runs/` errors fail-closed (#189 #15), while not letting
     //    one dead run's malformed `scope.json` (`InvalidData`) wedge sibling runs (#185 M4).
-    if principal::is_in_scope(Some(common), None) {
-        return Err((
-            "in_scope: reconcile must be called outside worker/run scope".to_owned(),
-            2,
-        ));
+    check_deadline()?;
+    match principal::classify_scope(Some(common), None) {
+        principal::ScopeClass::Outside => {}
+        principal::ScopeClass::Error => {
+            return Err(("in_scope: cannot confirm outside scope".to_owned(), 2));
+        }
+        _ => return Err((IN_SCOPE.to_owned(), 2)),
     }
     let runs_dir = common.join("agent-flow").join("runs");
     match fs::read_dir(&runs_dir) {
         Ok(entries) => {
             for entry_res in entries {
+                check_deadline()?;
                 let entry = entry_res.map_err(|e| {
                     (
                         format!("in_scope: cannot read runs directory for scope check: {e}"),
@@ -2940,16 +3488,18 @@ fn caller_is_in_scope_fail_closed(
                     Ok(_) => match af_sandbox::cgroup::read_scope_json(&rd) {
                         Ok(Some(cfg)) => {
                             #[cfg(target_os = "linux")]
-                            match control::self_under_root_checked(&cfg.root) {
-                                Ok(true) => {
-                                    return Err((
-                                        "in_scope: reconcile must be called outside worker/run scope"
-                                            .to_owned(),
-                                        2,
-                                    ));
+                            if cfg.grade == af_sandbox::cgroup::GRADE_A {
+                                match control::self_under_root_checked(&cfg.root) {
+                                    Ok(true) => {
+                                        return Err((
+                                            "in_scope: reconcile must be called outside worker/run scope"
+                                                .to_owned(),
+                                            2,
+                                        ));
+                                    }
+                                    Ok(false) => {}
+                                    Err(_) => {}
                                 }
-                                Ok(false) => {}
-                                Err(_) => {}
                             }
                             #[cfg(not(target_os = "linux"))]
                             let _ = cfg;
@@ -2981,7 +3531,7 @@ fn caller_is_in_scope_fail_closed(
             ));
         }
     }
-    Ok(())
+    check_deadline()
 }
 
 // ---------------------------------------------------------------------------
@@ -3019,6 +3569,32 @@ fn run_has_any_receipts(common: &Path, rid: &str) -> bool {
                 .to_str()
                 .is_some_and(|n| n.ends_with(".json") || n.ends_with(".runtime"))
         })
+}
+
+fn cleanup_terminal_receipts(common: &Path, rid: &str, deadline: Instant) -> io::Result<()> {
+    crate::store::check_cleanup_deadline(Some(deadline))?;
+    let dir = match RunDir::open(common, rid) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    cleanup_terminal_receipts_in(&dir, deadline)
+}
+
+fn cleanup_terminal_receipts_in(dir: &RunDir, deadline: Instant) -> io::Result<()> {
+    if !dir.has_checked("scope")? && !scope::receipt_cleanup_sync_pending(dir.directory_fd())? {
+        return Ok(());
+    }
+    let _lock = lock_for_terminal_cleanup(dir, deadline)?;
+    scope::remove_all_receipts_checked(dir.directory_fd(), dir.common(), dir.run(), Some(deadline))
+}
+
+fn lock_for_terminal_cleanup(dir: &RunDir, deadline: Instant) -> io::Result<crate::store::RunLock> {
+    crate::store::check_cleanup_deadline(Some(deadline))?;
+    let wait = deadline
+        .saturating_duration_since(Instant::now())
+        .min(STEP_LOCK_WAIT);
+    dir.lock_timeout_with_policy(wait, deadline, false)
 }
 
 /// Inspect leaf owner liveness fail-closed: returns `Err` on receipt read I/O error rather
@@ -3073,41 +3649,53 @@ fn reconcile_live_leaf(
     }
 }
 
-/// Remove orphaned dead-leaf receipts (`runs/<run>/scope/<leaf>.json`) whose cgroup leaf
-/// was already removed on a prior pass (#189 #9). Returns `(removed_any, removed_aux)`.
 fn cleanup_orphaned_dead_receipts_locked(
-    common: &Path,
+    run_dir: &RunDir,
     rid: &str,
     active_leaves: &[String],
+    verify_marker: Option<(&RunDir, &crate::store::RunLock)>,
+    deadline: Instant,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
-) -> (bool, bool) {
-    let Ok(dir_fd) = open_run_dirfd_nofollow(common, rid) else {
-        return (false, false);
-    };
+) {
+    if let Err(e) = crate::store::check_cleanup_deadline(Some(deadline)) {
+        push_pending_item(pending_out, "receipt", e.to_string());
+        return;
+    }
+    let dir_fd = run_dir.directory_fd();
+    if let Err(e) = scope::finish_receipt_dir_sync(dir_fd, Some(deadline)) {
+        push_pending_item(pending_out, "receipt", e.to_string());
+        return;
+    }
     let scope_fd = match openat(
-        &dir_fd,
+        dir_fd,
         "scope",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return (false, false),
+        Err(rustix::io::Errno::NOENT) => return,
         Err(e) => {
             push_pending_item(pending_out, "receipt", format!("scope_dir_open:{e}"));
-            return (false, false);
+            return;
         }
     };
+    if let Err(e) = scope::finish_receipt_sync(&scope_fd, Some(deadline)) {
+        push_pending_item(pending_out, "receipt", e.to_string());
+        return;
+    }
     let mut dir = match Dir::read_from(&scope_fd) {
         Ok(d) => d,
         Err(e) => {
             push_pending_item(pending_out, "receipt", format!("scope_dir_read:{e}"));
-            return (false, false);
+            return;
         }
     };
-    let mut removed_any = false;
-    let mut removed_aux = false;
     for entry in dir.by_ref() {
+        if let Err(e) = crate::store::check_cleanup_deadline(Some(deadline)) {
+            push_pending_item(pending_out, "receipt", e.to_string());
+            return;
+        }
         let Ok(e) = entry else { continue };
         let Ok(name) = e.file_name().to_str() else {
             continue;
@@ -3119,8 +3707,37 @@ fn cleanup_orphaned_dead_receipts_locked(
         if active_leaves.iter().any(|a| a == lname) {
             continue;
         }
-        let should_remove = match scope::read_receipt_checked(common, rid, lname) {
-            Ok(Some(receipt)) => !scope::receipt_supervisor_alive(&receipt),
+        let should_remove = match scope::read_receipt_at(&scope_fd, rid, lname) {
+            Ok(Some(receipt)) if !scope::receipt_supervisor_alive(&receipt) => {
+                #[cfg(target_os = "macos")]
+                {
+                    match scope::grade_d_leaf_members(&receipt) {
+                        Ok(members) if members.is_empty() => true,
+                        Ok(_) => {
+                            push_pending_item(
+                                pending_out,
+                                format!("leaf:{lname}"),
+                                "scope_not_empty",
+                            );
+                            false
+                        }
+                        Err(err) => {
+                            push_pending_item(
+                                pending_out,
+                                format!("leaf:{lname}"),
+                                format!("{err}"),
+                            );
+                            false
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = &receipt;
+                    true
+                }
+            }
+            Ok(Some(_)) => false,
             Ok(None) => lease.is_some(),
             Err(err) => {
                 push_pending_item(
@@ -3132,17 +3749,22 @@ fn cleanup_orphaned_dead_receipts_locked(
             }
         };
         if should_remove {
-            match scope::remove_receipt_checked(common, rid, lname) {
+            if let Some((run_dir, lock)) = verify_marker
+                && board::is_aux_leaf(lname)
+                && let Err(e) = run_dir.mark_verify_cleanup(lock, deadline)
+            {
+                push_pending_item(pending_out, "verify_dir", e.to_string());
+                continue;
+            }
+            match scope::remove_receipt_at(&scope_fd, run_dir.common(), rid, lname, Some(deadline))
+            {
                 Ok(()) => {
-                    removed_any = true;
-                    removed_aux |= board::is_aux_leaf(lname);
                     push_done_once(done_out, "receipt");
                 }
                 Err(err) => push_pending_item(pending_out, "receipt", format!("{err}")),
             }
         }
     }
-    (removed_any, removed_aux)
 }
 
 /// Reconcile a single run `rid` per CONTRACTS.md §6.1–§6.2.
@@ -3164,6 +3786,7 @@ pub(crate) fn reconcile_one_run(
         rid,
         end_workers,
         dl,
+        GradeCKillMode::Graceful,
         from_guard,
         !from_guard,
         done_out,
@@ -3187,6 +3810,7 @@ pub(crate) fn reconcile_one_run_no_actor_cleanup(
         rid,
         end_workers,
         dl,
+        GradeCKillMode::Graceful,
         false,
         false,
         done_out,
@@ -3201,6 +3825,7 @@ fn reconcile_one_run_with_actor_cleanup(
     rid: &str,
     end_workers: bool,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     cleanup_actors: bool,
     done_out: &mut Vec<String>,
@@ -3232,7 +3857,9 @@ fn reconcile_one_run_with_actor_cleanup(
         }
     };
     let prelock_scope_empty = if has_intent {
-        let Some(empty) = abort_scope_before_lock(common, rid, dl, done_out, pending_out) else {
+        let Some(empty) =
+            abort_scope_before_lock(common, rid, dl, grade_c_mode, done_out, pending_out)
+        else {
             return "aborted";
         };
         Some(empty)
@@ -3278,17 +3905,15 @@ fn reconcile_one_run_with_actor_cleanup(
                         "done"
                     } else if has_intent {
                         "aborted"
+                    } else if scope::ledger_is_paused(&initial_records) {
+                        "paused"
                     } else {
-                        if scope::is_run_paused(&initial_records) {
-                            "paused"
-                        } else {
-                            match &active_hold {
-                                Ok(Some(_)) => "held",
-                                Ok(None) => "live",
-                                Err(why) => {
-                                    ledger_err_msg = Some(format!("control_ledger:{why}"));
-                                    "unknown"
-                                }
+                        match &active_hold {
+                            Ok(Some(_)) => "held",
+                            Ok(None) => "live",
+                            Err(why) => {
+                                ledger_err_msg = Some(format!("control_ledger:{why}"));
+                                "unknown"
                             }
                         }
                     }
@@ -3318,8 +3943,19 @@ fn reconcile_one_run_with_actor_cleanup(
         }
     };
 
+    if let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
+        push_pending_item(pending_out, "pause.request", e.to_string());
+    }
+    let initial_workspace = runsel::integration_ws(&initial_records).map(|(_, path, _, _)| path);
+    let grade_c_mode = match grade_c_mode {
+        GradeCKillMode::Sweep { .. } => GradeCKillMode::Sweep {
+            worktree: initial_workspace.as_deref(),
+        },
+        _ => grade_c_mode,
+    };
+
     // Snapshot initial leaf deadness BEFORE acquiring lock (used for `relock_recheck` on live/done).
-    let initial_dead_leaves = snapshot_dead_leaves_ro(common, rid);
+    let initial_dead_leaves = snapshot_dead_leaves_ro(common, rid, dl);
 
     if let Err((msg, _)) = seams::fault("reconcile.read") {
         push_pending_item(pending_out, "ledger_unreadable", msg);
@@ -3356,20 +3992,61 @@ fn reconcile_one_run_with_actor_cleanup(
             }
         }
         let scope_lookup = scope::lookup_run_scope(common, rid);
-        if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
-            match scope::kill_scope(sc, common, rid, dl) {
-                Ok(true) => match sc.remove() {
-                    Ok(true) => push_done_once(done_out, "rmdir"),
-                    Ok(false) => push_pending_item(pending_out, "rmdir", "scope_not_empty"),
-                    Err(e) => push_pending_item(pending_out, "rmdir", format!("{e}")),
-                },
-                Ok(false) => push_pending_item(pending_out, "rmdir", "wait_empty_timeout"),
-                Err(e) => push_pending_item(pending_out, "rmdir", format!("{e}")),
+        let empty = match &scope_lookup {
+            RunScopeLookup::Active { scope: sc, .. } => {
+                match scope::kill_scope(sc, common, rid, dl) {
+                    Ok(true) => {
+                        match sc.remove() {
+                            Ok(true) => push_done_once(done_out, "rmdir"),
+                            Ok(false) => push_pending_item(pending_out, "rmdir", "scope_not_empty"),
+                            Err(e) => push_pending_item(pending_out, "rmdir", format!("{e}")),
+                        }
+                        true
+                    }
+                    Ok(false) => {
+                        push_pending_item(pending_out, "rmdir", "wait_empty_timeout");
+                        false
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "rmdir", format!("{e}"));
+                        false
+                    }
+                }
             }
-        }
-        let _ = scope::remove_run_caches_only(common, rid, scope_lookup.pinned_state_root());
-        if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
-            push_pending_item(pending_out, "receipt", format!("{e}"));
+            RunScopeLookup::ActiveGradeC { .. } => {
+                match scope::kill_grade_c_run(common, rid, dl, grade_c_mode) {
+                    Ok(true) => {
+                        push_done_once(done_out, "rmdir");
+                        true
+                    }
+                    Ok(false) => {
+                        push_pending_item(pending_out, "rmdir", "wait_empty_timeout");
+                        false
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "rmdir", format!("{e}"));
+                        false
+                    }
+                }
+            }
+            RunScopeLookup::Error(why) => {
+                push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
+                false
+            }
+            RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => true,
+        };
+        if empty {
+            if let Err(e) = scope::remove_run_caches_only(
+                common,
+                rid,
+                scope_lookup.pinned_state_root(),
+                Some(dl),
+            ) {
+                push_pending_item(pending_out, "verify_dir", e.to_string());
+            }
+            if let Err(e) = cleanup_terminal_receipts(common, rid, dl) {
+                push_pending_item(pending_out, "receipt", format!("{e}"));
+            }
         }
         run_step8_stale_with_guard(common, rid, dl, true, from_guard, done_out, pending_out);
         if cleanup_actors && !from_guard {
@@ -3389,13 +4066,23 @@ fn reconcile_one_run_with_actor_cleanup(
                     common,
                     rid,
                     dl,
+                    grade_c_mode,
                     from_guard,
                     done_out,
                     pending_out,
                     empty,
                 );
             } else {
-                reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                reconcile_aborted(
+                    leader,
+                    common,
+                    rid,
+                    dl,
+                    grade_c_mode,
+                    from_guard,
+                    done_out,
+                    pending_out,
+                );
             }
             "aborted"
         }
@@ -3406,6 +4093,7 @@ fn reconcile_one_run_with_actor_cleanup(
             initial_desired,
             active_hold,
             dl,
+            grade_c_mode,
             from_guard,
             done_out,
             pending_out,
@@ -3419,6 +4107,7 @@ fn reconcile_one_run_with_actor_cleanup(
             has_intent,
             &initial_dead_leaves,
             dl,
+            grade_c_mode,
             from_guard,
             done_out,
             pending_out,
@@ -3430,6 +4119,7 @@ fn reconcile_one_run_with_actor_cleanup(
             &initial_records,
             &initial_dead_leaves,
             dl,
+            grade_c_mode,
             from_guard,
             done_out,
             pending_out,
@@ -3443,8 +4133,7 @@ fn reconcile_one_run_with_actor_cleanup(
             if let Err(se) = cleanup_stale_files_in_run_dir_inner(
                 common,
                 rid,
-                dl.saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(200)),
+                dl.min(Instant::now() + Duration::from_millis(200)),
                 false,
                 from_guard,
                 done_out,
@@ -3457,7 +4146,7 @@ fn reconcile_one_run_with_actor_cleanup(
     if cleanup_actors
         && !from_guard
         && (final_desired == "aborted"
-            || (final_desired == "done"
+            || (matches!(final_desired, "done" | "paused")
                 && pending_out.iter().any(is_guard_lock_held_stale_pending)))
     {
         cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
@@ -3465,17 +4154,43 @@ fn reconcile_one_run_with_actor_cleanup(
     final_desired
 }
 
+#[cfg(target_os = "macos")]
+fn scope_frozen_checked(
+    sc: &af_sandbox::cgroup::Scope,
+    common: &Path,
+    rid: &str,
+) -> io::Result<bool> {
+    Ok(scope::scope_is_frozen(sc, common, rid))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn scope_frozen_checked(sc: &af_sandbox::cgroup::Scope, _: &Path, _: &str) -> io::Result<bool> {
+    sc.frozen()
+}
+
 /// Snapshot leaf names whose owners appear dead before lock acquisition (for `relock_recheck`).
-fn snapshot_dead_leaves_ro(common: &Path, rid: &str) -> BTreeSet<String> {
+fn snapshot_dead_leaves_ro(common: &Path, rid: &str, deadline: Instant) -> BTreeSet<String> {
     let mut dead = BTreeSet::new();
-    if let RunScopeLookup::Active { scope: sc, .. } = scope::lookup_run_scope(common, rid)
-        && let Ok(leaves) = sc.leaves()
-    {
-        for leaf in leaves {
-            if matches!(leaf_owner_alive_checked(common, rid, &leaf), Ok(false)) {
-                dead.insert(leaf.name().to_owned());
+    match scope::lookup_run_scope(common, rid) {
+        RunScopeLookup::Active { scope: sc, .. } => {
+            if let Ok(leaves) = scope::scope_leaves_for_run_ro(common, rid, &sc) {
+                for leaf in leaves {
+                    if matches!(leaf_owner_alive_checked(common, rid, &leaf), Ok(false)) {
+                        dead.insert(leaf.name().to_owned());
+                    }
+                }
             }
         }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if let Ok(pairs) = scope::list_grade_c_receipts_until(common, rid, deadline) {
+                for (lname, receipt) in pairs {
+                    if !scope::receipt_supervisor_alive(&receipt) {
+                        dead.insert(lname);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     dead
 }
@@ -3490,25 +4205,31 @@ fn run_step8_stale_with_guard(
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
-    let timer_cap = dl
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_millis(250));
+    let deadline = dl.min(Instant::now() + Duration::from_millis(250));
     if let Err(e) = cleanup_stale_files_in_run_dir_inner(
-        common, rid, timer_cap, stop_timer, from_guard, done_out,
+        common, rid, deadline, stop_timer, from_guard, done_out,
     ) {
         push_pending_item(pending_out, "stale_files", e);
     }
 }
 
-fn verify_abort_intent_durability(common: &Path, rid: &str, pending_out: &mut Vec<Value>) -> bool {
+fn verify_abort_intent_durability(
+    common: &Path,
+    rid: &str,
+    deadline: Instant,
+    pending_out: &mut Vec<Value>,
+) -> bool {
     match scope::read_abort_intent(common, rid) {
         Ok(None) => true,
         Ok(Some(_)) => {
-            if !seams::disabled("intent_fsync")
-                && let Err(e) = open_run_dirfd_nofollow(common, rid)
-                    .and_then(|fd| fsync(&fd).map_err(io::Error::from))
-            {
-                push_pending_item(pending_out, "intent_durability", format!("fsync:{e}"));
+            if !seams::disabled("intent_fsync") {
+                let result = crate::store::check_cleanup_deadline(Some(deadline)).and_then(|()| {
+                    open_run_dirfd_nofollow(common, rid)
+                        .and_then(|fd| fsync(&fd).map_err(io::Error::from))
+                });
+                if let Err(e) = result {
+                    push_pending_item(pending_out, "intent_durability", format!("fsync:{e}"));
+                }
             }
             true
         }
@@ -3586,13 +4307,14 @@ fn finish_aborted_post_lock_with_guard(
                 push_pending_item(pending_out, "verify_dir", "budget_expired");
             } else {
                 let verify_res = if unscoped_unreadable {
-                    scope::remove_run_caches_only(common, rid, pinned_sr.as_deref())
+                    scope::remove_run_caches_only(common, rid, pinned_sr.as_deref(), Some(dl))
                 } else {
                     scope::remove_run_verify_and_caches(
                         common,
                         rid,
                         pinned_sr.as_deref(),
                         ledger_records,
+                        Some(dl),
                     )
                 };
                 if let Err(e) = verify_res {
@@ -3604,25 +4326,27 @@ fn finish_aborted_post_lock_with_guard(
         }
 
         let had_receipts = run_has_any_receipts(common, rid);
-        if had_receipts {
-            if Instant::now() >= dl {
-                push_pending_item(pending_out, "receipt", "budget_expired");
-            } else if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
-                push_pending_item(pending_out, "receipt", format!("{e}"));
-            } else {
-                push_done_once(done_out, "receipt");
-            }
+        if let Err(e) = cleanup_terminal_receipts(common, rid, dl) {
+            push_pending_item(pending_out, "receipt", format!("{e}"));
+        } else if had_receipts {
+            push_done_once(done_out, "receipt");
         }
 
         if matches!(journal::exists_checked(common, rid), Ok(true) | Err(_)) {
             if Instant::now() >= dl {
                 push_pending_item(pending_out, "start_journal", "budget_expired");
             } else {
-                reconcile_start_journal(leader, common, rid, dl, done_out, pending_out);
+                reconcile_start_journal(leader, common, rid, dl, None, done_out, pending_out);
             }
         }
 
-        let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
+        // Step 6: 3-condition `index.lock` cleanup.
+        let grade_a_empty = !cfg!(target_os = "macos")
+            && matches!(
+                scope_lookup,
+                RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
+            )
+            && !scope::run_is_best_effort(common, Some(rid));
         if Instant::now() >= dl {
             if let Some((_, wt_path, _, _)) = runsel::integration_ws(ledger_records)
                 && let Ok(Some((wt_dirfd, _))) = open_registered_worktree_dirfd(common, &wt_path)
@@ -3639,6 +4363,7 @@ fn finish_aborted_post_lock_with_guard(
                 rid,
                 ledger_records,
                 grade_a_empty,
+                dl,
                 done_out,
                 pending_out,
             );
@@ -3652,7 +4377,7 @@ fn finish_aborted_post_lock_with_guard(
             if Instant::now() >= dl {
                 push_pending_item(pending_out, "rmdir", "budget_expired");
             } else {
-                match sc.remove() {
+                match sc.remove_until(dl) {
                     Ok(true) => {
                         push_done_once(done_out, "rmdir");
                         if let Err((msg, _)) = seams::fault("reconcile.rmdir") {
@@ -3697,6 +4422,7 @@ fn reconcile_stopped(
     desired: &'static str,
     active_hold: Result<Option<control::HoldSet>, control::ControlError>,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -3728,7 +4454,16 @@ fn reconcile_stopped(
     {
         match crate::hold::publish_cancel_obligation(common, rid, active.r#gen, dl) {
             Ok(crate::hold::CancelObligation::Published { durable }) => {
-                reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                reconcile_aborted(
+                    leader,
+                    common,
+                    rid,
+                    dl,
+                    grade_c_mode,
+                    from_guard,
+                    done_out,
+                    pending_out,
+                );
                 if !durable
                     && !pending_out
                         .iter()
@@ -3745,18 +4480,27 @@ fn reconcile_stopped(
             }
         }
     }
-    let target = if desired == "paused" {
-        scope::DesiredState::Paused
-    } else {
-        scope::DesiredState::Held
-    };
+    if desired == "paused" {
+        reconcile_paused(common, rid, dl, from_guard, done_out, pending_out);
+        return "paused";
+    }
     let hold_generation = active_hold.map(|hold| hold.r#gen);
+    let pending_before = pending_out.len();
     reconcile_quiescent(
         common,
         rid,
-        target,
+        scope::DesiredState::Held,
         hold_generation,
         dl,
+        done_out,
+        pending_out,
+    );
+    run_step8_stale_with_guard(
+        common,
+        rid,
+        dl,
+        pending_out.len() == pending_before,
+        from_guard,
         done_out,
         pending_out,
     );
@@ -3864,8 +4608,13 @@ fn reconcile_quiescent(
 
     if target == scope::DesiredState::Paused && !seams::disabled("req_owner_check") {
         match scope::read_pause_request(common, rid) {
-            Ok(Some(req)) if !scope::supervisor_process_alive(&req.supervisor, &req.boot_id) => {
-                if let Err(e) = scope::remove_pause_request(common, rid) {
+            Ok(Some(req))
+                if !scope::supervisor_process_alive(
+                    &req.request.supervisor,
+                    &req.request.boot_id,
+                ) =>
+            {
+                if let Err(e) = scope::remove_pause_request_if_matching(common, rid, &req, dl) {
                     push_pending_item(pending_out, "pause_request", format!("{e}"));
                 }
             }
@@ -3887,6 +4636,19 @@ fn reconcile_quiescent(
                 return;
             }
         },
+        RunScopeLookup::ActiveGradeC { .. } => {
+            match scope::kill_grade_c_run(common, rid, dl, GradeCKillMode::Graceful) {
+                Ok(true) => {}
+                Ok(false) => {
+                    push_pending_item(pending_out, "kill_scope", "members_remain");
+                    return;
+                }
+                Err(e) => {
+                    push_pending_item(pending_out, "kill_scope", format!("{e}"));
+                    return;
+                }
+            }
+        }
         RunScopeLookup::Error(why) => {
             push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
             return;
@@ -3905,16 +4667,21 @@ fn reconcile_quiescent(
         }
     }
 
-    if let Err(e) =
-        scope::remove_run_verify_and_caches(common, rid, lookup.pinned_state_root(), &records)
-    {
+    if let Err(e) = scope::remove_run_verify_and_caches(
+        common,
+        rid,
+        lookup.pinned_state_root(),
+        &records,
+        Some(dl),
+    ) {
         push_pending_item(pending_out, "verify_dir", format!("{e}"));
     }
-    cleanup_index_lock_3cond(
+    let _ = cleanup_index_lock_3cond(
         common,
         rid,
         &records,
         quiescent_grade_a_empty(&lookup),
+        dl,
         done_out,
         pending_out,
     );
@@ -3968,19 +4735,119 @@ fn reconcile_quiescent(
                 Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
             }
         }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if !seams::disabled("recheck_empty") {
+                match grade_c_run_is_empty(common, rid, dl) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        push_pending_item(pending_out, "rmdir", "members_remain");
+                        return;
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "scope_lookup", format!("{e}"));
+                        return;
+                    }
+                }
+            }
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                match scope::thaw_grade_c_run(common, rid, dl) {
+                    Ok(()) => push_done_once(done_out, "thaw"),
+                    Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
+                }
+            }
+        }
         RunScopeLookup::Error(why) => {
             push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
             return;
         }
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
     }
-    if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
+    if let Err(e) = scope::remove_all_receipts_checked(dir.directory_fd(), common, rid, Some(dl)) {
         push_pending_item(pending_out, "receipt", format!("{e}"));
     }
 }
 
-fn reconcile_aborted(
-    leader: &Path,
+fn confirm_ledger_durable(
+    dir: &RunDir,
+    lock: &crate::store::RunLock,
+    what: &str,
+    pending: &mut Vec<Value>,
+) -> bool {
+    match dir.confirm_durable(lock) {
+        Ok(()) => true,
+        Err(e) => {
+            push_pending_item(pending, what, e.to_string());
+            false
+        }
+    }
+}
+
+fn confirm_resume_durable(
+    dir: &RunDir,
+    lock: &crate::store::RunLock,
+    records: &[Record],
+    done: &mut Vec<String>,
+    pending: &mut Vec<Value>,
+) -> bool {
+    if records
+        .iter()
+        .any(|r| matches!(r.payload, Payload::RunResumed(_)))
+    {
+        if !confirm_ledger_durable(dir, lock, "resume_durability", pending) {
+            return false;
+        }
+        push_done_once(done, "resume_durability");
+    }
+    true
+}
+
+fn read_paused_records(dir: &RunDir, rid: &str, pending: &mut Vec<Value>) -> Option<Vec<Record>> {
+    if seams::disabled("relock_recheck") {
+        return Some(Vec::new());
+    }
+    let bytes = match dir.read_ledger_quiet() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            push_pending_item(pending, "ledger_unreadable", format!("io:{e}"));
+            return None;
+        }
+    };
+    let read = af_core::read(&bytes, rid);
+    match scope::desired_state_checked(dir, &read) {
+        Ok(scope::DesiredState::Paused) => match control::check_held(dir.common()) {
+            Ok(Some(active)) if active.mode == "cancel" && crate::hold::cancel_covers("paused") => {
+                push_pending_item(pending, "abort_intent", "desired_changed_to_cancel");
+                return None;
+            }
+            Err(e) => {
+                push_pending_item(pending, "control_ledger", format!("{e}"));
+                return None;
+            }
+            Ok(_) => return Some(read.ledger.records),
+        },
+        Ok(scope::DesiredState::Aborted) => {
+            push_pending_item(pending, "promote", "desired_changed_to_aborted");
+        }
+        Ok(scope::DesiredState::Unknown) => {
+            push_pending_item(pending, "ledger_unreadable", "corrupt_under_lock");
+        }
+        Ok(_) => push_pending_item(pending, "thaw", "desired_changed_from_paused"),
+        Err(e) => push_pending_item(pending, "ledger_unreadable", format!("desired_state:{e}")),
+    }
+    None
+}
+
+fn grade_c_run_is_empty(common: &Path, rid: &str, dl: Instant) -> io::Result<bool> {
+    let receipts = scope::list_grade_c_receipts_until(common, rid, dl)?;
+    for (_, receipt) in &receipts {
+        if scope::count_grade_c_leaf_members(common, rid, receipt, None, dl)? > 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn reconcile_paused(
     common: &Path,
     rid: &str,
     dl: Instant,
@@ -3988,12 +4855,347 @@ fn reconcile_aborted(
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
-    if let Some(empty) = abort_scope_before_lock(common, rid, dl, done_out, pending_out) {
+    if let Ok(dir_fd) = open_run_dirfd_nofollow(common, rid) {
+        let mut owner_err = None;
+        let owner_name = ["ledger.lock.owner".to_owned()];
+        if cleanup_owner_files_in_dirfd(&dir_fd, &owner_name, dl, &mut owner_err) {
+            push_done_once(done_out, "stale_files");
+        }
+    }
+    let pending_before = pending_out.len();
+    reconcile_paused_inner(common, rid, dl, done_out, pending_out);
+    run_step8_stale_with_guard(
+        common,
+        rid,
+        dl,
+        pending_out.len() == pending_before,
+        from_guard,
+        done_out,
+        pending_out,
+    );
+}
+
+fn reconcile_paused_inner(
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    let dir = match RunDir::open(common, rid) {
+        Ok(d) => d,
+        Err(e) => {
+            push_pending_item(pending_out, "ledger_unreadable", format!("open_run:{e}"));
+            return;
+        }
+    };
+
+    let lock = match dir.lock_timeout_while(STEP_LOCK_WAIT, dl, RunLockEviction::AfterWait, || {
+        Ok(read_paused_records(&dir, rid, pending_out).is_some())
+    }) {
+        Ok(Some(l)) => l,
+        Ok(None) => return,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::TimedOut {
+                push_pending_item(pending_out, "lock_holder", "busy: lock held");
+            } else {
+                push_pending_item(pending_out, "lock_holder", format!("run_lock:{e}"));
+            }
+            return;
+        }
+    };
+
+    let Some(records) = read_paused_records(&dir, rid, pending_out) else {
+        return;
+    };
+
+    if !confirm_ledger_durable(&dir, &lock, "pause_durability", pending_out) {
+        return;
+    }
+
+    let scope_lookup = scope::lookup_run_scope(common, rid);
+    let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
+    let scope_empty = match &scope_lookup {
+        RunScopeLookup::Active { scope: sc, .. } => {
+            let kill_ok = match scope::kill_scope(sc, common, rid, dl) {
+                Ok(true) => true,
+                Ok(false) => {
+                    push_pending_item(pending_out, "kill_scope", "members_remain");
+                    false
+                }
+                Err(e) => {
+                    push_pending_item(pending_out, "kill_scope", format!("{e}"));
+                    false
+                }
+            };
+            if let Ok(leaves) = sc.leaves() {
+                for leaf in leaves {
+                    let _ = scope::kill_leaf(&leaf, common, rid, dl);
+                }
+            }
+            let pop_zero = matches!(sc.populated(), Ok(false));
+            if !pop_zero {
+                push_pending_item(pending_out, "kill_scope", "scope_not_empty");
+            }
+            kill_ok && pop_zero
+        }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            match scope::kill_grade_c_run(common, rid, dl, GradeCKillMode::Graceful) {
+                Ok(true) => true,
+                Ok(false) => {
+                    push_pending_item(pending_out, "kill_scope", "members_remain");
+                    false
+                }
+                Err(e) => {
+                    push_pending_item(pending_out, "kill_scope", format!("{e}"));
+                    false
+                }
+            }
+        }
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => true,
+        RunScopeLookup::Error(e) => {
+            push_pending_item(pending_out, "scope_lookup", e);
+            return;
+        }
+    };
+
+    if let Err(why) =
+        crate::leader_ff::reconcile_pending_for_run_until(common, rid, false, Some(dl))
+    {
+        push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
+    }
+
+    if scope_empty {
+        let verify_ok = match scope::remove_run_verify(common, rid, pinned_sr.as_deref(), &records)
+        {
+            Ok(()) => true,
+            Err(e) => {
+                push_pending_item(pending_out, "verify_dir", format!("{e}"));
+                false
+            }
+        };
+        if verify_ok {
+            match dir.has_checked("verify.cleanup.pending") {
+                Ok(true) => {
+                    if let Err(e) = dir.clear_verify_cleanup(&lock, dl) {
+                        push_pending_item(pending_out, "verify_dir", format!("{e}"));
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => push_pending_item(pending_out, "verify_dir", format!("{e}")),
+            }
+        }
+        let grade_a_empty = matches!(
+            scope_lookup,
+            RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
+        );
+        let _ = cleanup_index_lock_3cond(
+            common,
+            rid,
+            &records,
+            grade_a_empty,
+            dl,
+            done_out,
+            pending_out,
+        );
+    }
+
+    drop(lock);
+
+    if let Err((msg, _)) = seams::fault("reconcile.killed") {
+        push_pending_item(pending_out, "rmdir", msg);
+        return;
+    }
+
+    let lock2 = match dir.lock_timeout_while(STEP_LOCK_WAIT, dl, RunLockEviction::AfterWait, || {
+        if read_paused_records(&dir, rid, pending_out).is_none() {
+            return Ok(false);
+        }
+        if !seams::disabled("recheck_empty") {
+            match scope::lookup_run_scope(common, rid) {
+                RunScopeLookup::Active { scope: sc, .. } if sc.populated()? => {
+                    push_pending_item(pending_out, "rmdir", "scope_not_empty");
+                    return Ok(false);
+                }
+                RunScopeLookup::ActiveGradeC { .. } => {
+                    match grade_c_run_is_empty(common, rid, dl) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            push_pending_item(pending_out, "rmdir", "members_remain");
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            push_pending_item(pending_out, "scope_lookup", format!("{e}"));
+                            return Ok(false);
+                        }
+                    }
+                }
+                RunScopeLookup::Error(e) => {
+                    push_pending_item(pending_out, "scope_lookup", e);
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    }) {
+        Ok(Some(l)) => l,
+        Ok(None) => return,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::TimedOut {
+                push_pending_item(pending_out, "lock_holder", "busy: lock held");
+            } else {
+                push_pending_item(pending_out, "lock_holder", format!("run_lock:{e}"));
+            }
+            return;
+        }
+    };
+
+    if read_paused_records(&dir, rid, pending_out).is_none()
+        || !confirm_ledger_durable(&dir, &lock2, "pause_durability", pending_out)
+    {
+        return;
+    }
+
+    push_done_once(done_out, "pause_durability");
+    let scope_lookup = scope::lookup_run_scope(common, rid);
+    let mut leaves_clean = true;
+    match &scope_lookup {
+        RunScopeLookup::Active { scope: sc, .. } => {
+            if let Err((message, _)) = seams::fault("reconcile.pause_cleanup") {
+                push_pending_item(pending_out, "rmdir", message);
+                return;
+            }
+            if !seams::disabled("recheck_empty") {
+                match sc.populated() {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        push_pending_item(pending_out, "rmdir", "scope_not_empty");
+                        return;
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "rmdir", format!("populated_read:{e}"));
+                        return;
+                    }
+                }
+            }
+            match sc.leaves() {
+                Ok(leaves) => {
+                    for leaf in leaves {
+                        match scope::without_abort_intent(&dir, dl, || leaf.remove()) {
+                            Ok(Some(true)) => {}
+                            Ok(None) => {
+                                push_pending_item(pending_out, "promote", "abort_intent_present");
+                                return;
+                            }
+                            Ok(Some(false)) => {
+                                leaves_clean = false;
+                                push_pending_item(pending_out, "leaf", "leaf_busy_or_populated");
+                            }
+                            Err(e) => {
+                                leaves_clean = false;
+                                push_pending_item(pending_out, "leaf", format!("{e}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    leaves_clean = false;
+                    push_pending_item(pending_out, "leaf", format!("{e}"));
+                }
+            }
+            if leaves_clean || seams::disabled("recheck_empty") {
+                match sc.frozen() {
+                    Ok(true) => match scope::without_abort_intent(&dir, dl, || sc.thaw()) {
+                        Ok(Some(())) => push_done_once(done_out, "thaw"),
+                        Ok(None) => {
+                            push_pending_item(pending_out, "promote", "abort_intent_present");
+                            return;
+                        }
+                        Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
+                    },
+                    Ok(false) => {}
+                    Err(e) => {
+                        push_pending_item(pending_out, "thaw", format!("frozen_read:{e}"));
+                    }
+                }
+            }
+        }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if let Err((message, _)) = seams::fault("reconcile.pause_cleanup") {
+                push_pending_item(pending_out, "rmdir", message);
+                return;
+            }
+            if !seams::disabled("recheck_empty") {
+                match grade_c_run_is_empty(common, rid, dl) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        push_pending_item(pending_out, "rmdir", "members_remain");
+                        return;
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "scope_lookup", format!("{e}"));
+                        return;
+                    }
+                }
+            }
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                match scope::without_abort_intent(&dir, dl, || {
+                    scope::thaw_grade_c_run(common, rid, dl)
+                }) {
+                    Ok(Some(())) => push_done_once(done_out, "thaw"),
+                    Ok(None) => {
+                        push_pending_item(pending_out, "promote", "abort_intent_present");
+                        return;
+                    }
+                    Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
+                }
+            }
+        }
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
+        RunScopeLookup::Error(e) => {
+            leaves_clean = false;
+            push_pending_item(pending_out, "scope_lookup", e);
+        }
+    }
+
+    if leaves_clean {
+        match scope::remove_paused_receipts_checked(common, rid) {
+            Ok(true) => push_pending_item(pending_out, "receipt", "managed_supervisor_cleanup"),
+            Ok(false) => {}
+            Err(e) => push_pending_item(pending_out, "receipt", format!("{e}")),
+        }
+    }
+    drop(lock2);
+    if let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
+        push_pending_item(pending_out, "pause.request", e.to_string());
+    }
+}
+
+/// CONTRACTS.md §6.2 `aborted` reconciliation (steps 0–8).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "aborted reconciliation shares the caller's deadline and report buffers"
+)]
+fn reconcile_aborted(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
+    from_guard: bool,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    if let Some(empty) =
+        abort_scope_before_lock(common, rid, dl, grade_c_mode, done_out, pending_out)
+    {
         reconcile_aborted_after_kill(
             leader,
             common,
             rid,
             dl,
+            grade_c_mode,
             from_guard,
             done_out,
             pending_out,
@@ -4006,10 +5208,11 @@ fn abort_scope_before_lock(
     common: &Path,
     rid: &str,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) -> Option<bool> {
-    if !verify_abort_intent_durability(common, rid, pending_out) {
+    if !verify_abort_intent_durability(common, rid, dl, pending_out) {
         return None;
     }
 
@@ -4018,14 +5221,11 @@ fn abort_scope_before_lock(
     if !seams::disabled("pre_record_kill") {
         match scope::lookup_run_scope(common, rid) {
             RunScopeLookup::Active { scope: pre_sc, .. } => {
-                let leaf_names: Vec<String> = pre_sc
-                    .leaves()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|l| l.name().to_owned())
-                    .collect();
-                let had_members = pre_sc.populated().unwrap_or(true);
-                let _ = pre_sc.freeze_nowait();
+                let leaf_names =
+                    scope::scope_leaf_names_for_run(common, rid, &pre_sc).unwrap_or_default();
+                let had_members =
+                    scope::scope_populated_for_run(common, rid, &pre_sc).unwrap_or(true);
+                let _ = scope::freeze_scope(&pre_sc, common, rid);
                 let kill_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
                 let ok = scope::kill_scope(&pre_sc, common, rid, kill_dl).unwrap_or(false);
                 if ok && had_members {
@@ -4034,6 +5234,29 @@ fn abort_scope_before_lock(
                     }
                 }
                 if !ok {
+                    prelock_scope_empty = false;
+                }
+                if let Err((msg, _)) = seams::fault("reconcile.killed") {
+                    push_pending_item(pending_out, "rmdir", msg);
+                    return None;
+                }
+            }
+            RunScopeLookup::ActiveGradeC { .. } => {
+                let kill_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
+                let pairs =
+                    scope::list_grade_c_receipts_until(common, rid, kill_dl).unwrap_or_default();
+                let ok =
+                    scope::kill_grade_c_run(common, rid, kill_dl, grade_c_mode).unwrap_or(false);
+                if ok {
+                    for (lname, _) in &pairs {
+                        push_done_once(done_out, format!("leaf:{lname}"));
+                    }
+                }
+                if !ok {
+                    if matches!(grade_c_mode, GradeCKillMode::Sweep { .. }) {
+                        push_pending_item(pending_out, "rmdir", "wait_empty_timeout");
+                        return None;
+                    }
                     prelock_scope_empty = false;
                 }
                 if let Err((msg, _)) = seams::fault("reconcile.killed") {
@@ -4060,6 +5283,7 @@ fn reconcile_aborted_after_kill(
     common: &Path,
     rid: &str,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -4084,9 +5308,14 @@ fn reconcile_aborted_after_kill(
         Err(e) if e.kind() == io::ErrorKind::TimedOut => {
             if seams::disabled("empty_under_lock") && prelock_scope_empty {
                 let sl = scope::lookup_run_scope(common, rid);
-                let _ =
-                    scope::remove_run_verify_and_caches(common, rid, sl.pinned_state_root(), &[]);
-                let _ = scope::remove_all_receipts_checked(common, rid);
+                let _ = scope::remove_run_verify_and_caches(
+                    common,
+                    rid,
+                    sl.pinned_state_root(),
+                    &[],
+                    None,
+                );
+                let _ = scope::remove_all_receipts_checked(dir.directory_fd(), common, rid, None);
                 if let RunScopeLookup::Active { scope: sc, .. } = &sl {
                     let _ = sc.remove();
                 }
@@ -4296,6 +5525,7 @@ fn reconcile_aborted_after_kill(
                                 has_intent_locked,
                                 &empty_set,
                                 dl,
+                                grade_c_mode,
                                 from_guard,
                                 done_out,
                                 pending_out,
@@ -4377,8 +5607,13 @@ fn reconcile_aborted_after_kill(
 
     // Step 2(b): confirm `populated 0` strictly under `run.lock` (CONTRACTS.md §6.2(2)(b)).
     let empty_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
-    let (empty_ok, leaf_items) =
-        scope::confirm_empty_under_lock(&scope_lookup, common, rid, empty_dl);
+    let (empty_ok, leaf_items) = scope::confirm_empty_under_lock_with_mode(
+        &scope_lookup,
+        common,
+        rid,
+        empty_dl,
+        grade_c_mode,
+    );
     for li in leaf_items {
         push_pending_item(pending_out, li, "scope_not_empty");
     }
@@ -4450,6 +5685,8 @@ fn reconcile_aborted_after_kill(
         }
     }
 
+    confirm_resume_durable(&dir, &lock, &ledger_records, done_out, pending_out);
+
     drop(lock);
 
     // Bounded managed supervisor stop AFTER lock release so Step 2 never starves (#184 M19).
@@ -4481,6 +5718,7 @@ fn reconcile_start_journal(
     common: &Path,
     rid: &str,
     dl: Instant,
+    committed_dir: Option<&RunDir>,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
@@ -4493,10 +5731,10 @@ fn reconcile_start_journal(
         }
         Ok(_) => {}
     }
-    let Some(ctl) = lifecycle::ctl(common) else {
-        push_pending_item(pending_out, "start_journal", "git_ctl_unavailable");
+    if Instant::now() >= dl {
+        push_pending_item(pending_out, "start_journal", "budget_expired");
         return;
-    };
+    }
     let lock_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
     let _create_lock = match TimedLock::acquire_until(
         &journal::lock_path(common),
@@ -4509,6 +5747,24 @@ fn reconcile_start_journal(
             push_pending_item(pending_out, "start_journal", format!("create_lock:{e}"));
             return;
         }
+    };
+    if let Some(dir) = committed_dir {
+        let result = (|| -> io::Result<()> {
+            let _lock = lock_for_terminal_cleanup(dir, dl)?;
+            if !dir.has_checked(crate::store::LEDGER)? {
+                return Err(io::Error::other("committed ledger unavailable"));
+            }
+            journal::close_committed_until(common, rid, dl)
+        })();
+        match result {
+            Ok(()) => push_done_once(done_out, "start_journal"),
+            Err(e) => push_pending_item(pending_out, "start_journal", e.to_string()),
+        }
+        return;
+    }
+    let Some(ctl) = lifecycle::ctl(common) else {
+        push_pending_item(pending_out, "start_journal", "git_ctl_unavailable");
+        return;
     };
     match journal::rollback_request_with_policy(&ctl, leader, common, rid, dl, true) {
         Ok(undone) => {
@@ -4536,6 +5792,7 @@ fn reconcile_done(
     initial_has_intent: bool,
     initial_dead_leaves: &BTreeSet<String>,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -4577,7 +5834,16 @@ fn reconcile_done(
         if has_aborted_marker {
             drop(lock);
             if Instant::now() < dl {
-                reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                reconcile_aborted(
+                    leader,
+                    common,
+                    rid,
+                    dl,
+                    grade_c_mode,
+                    from_guard,
+                    done_out,
+                    pending_out,
+                );
             } else {
                 push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
             }
@@ -4617,7 +5883,16 @@ fn reconcile_done(
         {
             drop(lock);
             if Instant::now() < dl {
-                reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                reconcile_aborted(
+                    leader,
+                    common,
+                    rid,
+                    dl,
+                    grade_c_mode,
+                    from_guard,
+                    done_out,
+                    pending_out,
+                );
             } else {
                 push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
             }
@@ -4632,7 +5907,16 @@ fn reconcile_done(
             drop(lock);
             if has_intent {
                 if Instant::now() < dl {
-                    reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                    reconcile_aborted(
+                        leader,
+                        common,
+                        rid,
+                        dl,
+                        grade_c_mode,
+                        from_guard,
+                        done_out,
+                        pending_out,
+                    );
                 } else {
                     push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
                 }
@@ -4643,11 +5927,14 @@ fn reconcile_done(
         }
         records = read.ledger.records;
     }
+    if !confirm_resume_durable(&dir, &lock, &records, done_out, pending_out) {
+        return "done";
+    }
     if let Err(why) = crate::leader_ff::reconcile_pending_for_run_until(common, rid, true, Some(dl))
     {
         push_pending_item(pending_out, "stale_files", format!("leader_ff:{why}"));
     }
-    if has_intent && !verify_abort_intent_durability(common, rid, pending_out) {
+    if has_intent && !verify_abort_intent_durability(common, rid, dl, pending_out) {
         return "done";
     }
 
@@ -4664,7 +5951,9 @@ fn reconcile_done(
         }
     };
     if end_workers && !has_end_workers_intent {
-        if let Err(e) = dir.write_sidecar(&lock, "end_workers.intent", b"1\n") {
+        let result = crate::store::check_cleanup_deadline(Some(dl))
+            .and_then(|()| dir.write_sidecar(&lock, "end_workers.intent", b"1\n"));
+        if let Err(e) = result {
             drop(lock);
             push_pending_item(
                 pending_out,
@@ -4684,12 +5973,13 @@ fn reconcile_done(
     let mut active_leaf_names: Vec<String> = Vec::new();
     match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
-            match sc.frozen() {
+            match scope_frozen_checked(sc, common, rid) {
                 Ok(true) => {
-                    if sc.thaw().is_ok() {
-                        push_done_once(done_out, "thaw");
-                    } else {
-                        push_pending_item(pending_out, "thaw", "thaw_failed");
+                    match crate::store::check_cleanup_deadline(Some(dl))
+                        .and_then(|()| scope::thaw_scope(sc, common, rid))
+                    {
+                        Ok(()) => push_done_once(done_out, "thaw"),
+                        Err(e) => push_pending_item(pending_out, "thaw", e.to_string()),
                     }
                 }
                 Ok(false) => {}
@@ -4697,7 +5987,7 @@ fn reconcile_done(
                     push_pending_item(pending_out, "thaw", format!("frozen_read:{e}"));
                 }
             }
-            match sc.leaves() {
+            match scope::scope_leaves_for_run_ro(common, rid, sc) {
                 Ok(leaves) => {
                     for leaf in leaves {
                         let lname = leaf.name().to_owned();
@@ -4735,15 +6025,29 @@ fn reconcile_done(
                         if !kill_this {
                             continue;
                         }
-                        let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
+                        let now = Instant::now();
+                        if now >= dl {
+                            all_leaves_gone = false;
+                            push_pending_item(
+                                pending_out,
+                                format!("leaf:{lname}"),
+                                "budget_expired",
+                            );
+                            continue;
+                        }
+                        let wait_dl = dl.min(now + Duration::from_secs(3));
                         if scope::kill_leaf(&leaf, common, rid, wait_dl).unwrap_or(false) {
                             // Strictly check `Ok(true)` on `leaf.remove()` — NEVER treat `Ok(false)` as success (#184 B4)!
-                            match leaf.remove() {
+                            match leaf.remove_until(dl) {
                                 Ok(true) => {
                                     push_done_once(done_out, format!("leaf:{lname}"));
-                                    if let Err(e) =
-                                        scope::remove_receipt_checked(common, rid, &lname)
-                                    {
+                                    if let Err(e) = scope::remove_receipt_in_run_dir(
+                                        dir.directory_fd(),
+                                        common,
+                                        rid,
+                                        &lname,
+                                        Some(dl),
+                                    ) {
                                         push_pending_item(pending_out, "receipt", format!("{e}"));
                                     }
                                 }
@@ -4780,6 +6084,80 @@ fn reconcile_done(
                 }
             }
         }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                if scope::thaw_grade_c_run(common, rid, dl).is_ok() {
+                    push_done_once(done_out, "thaw");
+                } else {
+                    push_pending_item(pending_out, "thaw", "thaw_failed");
+                }
+            }
+            match scope::list_grade_c_receipts_until(common, rid, dl) {
+                Ok(pairs) => {
+                    for (lname, receipt) in pairs {
+                        active_leaf_names.push(lname.clone());
+                        let is_aux = board::is_aux_leaf(&lname);
+                        let was_dead_initially = initial_dead_leaves.contains(&lname);
+                        let kill_this = if force_all || is_aux {
+                            true
+                        } else if relock_disabled {
+                            was_dead_initially
+                        } else if scope::receipt_supervisor_alive(&receipt) {
+                            all_leaves_gone = false;
+                            false
+                        } else if was_dead_initially {
+                            true
+                        } else {
+                            push_pending_item(
+                                pending_out,
+                                format!("leaf:{lname}"),
+                                "state_changed_recheck",
+                            );
+                            all_leaves_gone = false;
+                            false
+                        };
+                        if !kill_this {
+                            continue;
+                        }
+                        let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
+                        match scope::kill_grade_c_leaf_with_mode(
+                            common,
+                            rid,
+                            &receipt,
+                            wait_dl,
+                            grade_c_mode,
+                        ) {
+                            Ok(true) => {
+                                push_done_once(done_out, format!("leaf:{lname}"));
+                                if let Err(e) = scope::remove_receipt_checked(common, rid, &lname) {
+                                    push_pending_item(pending_out, "receipt", format!("{e}"));
+                                }
+                            }
+                            Ok(false) => {
+                                all_leaves_gone = false;
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    "wait_empty_timeout",
+                                );
+                            }
+                            Err(e) => {
+                                all_leaves_gone = false;
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    format!("{e}"),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    all_leaves_gone = false;
+                    push_pending_item(pending_out, "rmdir", format!("leaves_read:{e}"));
+                }
+            }
+        }
         RunScopeLookup::Error(why) => {
             all_leaves_gone = false;
             push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
@@ -4787,11 +6165,13 @@ fn reconcile_done(
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
     }
 
-    if !(force_all && all_leaves_gone) {
-        let _ = cleanup_orphaned_dead_receipts_locked(
-            common,
+    if !(matches!(scope_lookup, RunScopeLookup::Error(_)) || force_all && all_leaves_gone) {
+        cleanup_orphaned_dead_receipts_locked(
+            &dir,
             rid,
             &active_leaf_names,
+            None,
+            dl,
             done_out,
             pending_out,
         );
@@ -4804,39 +6184,52 @@ fn reconcile_done(
     if force_all && all_leaves_gone {
         let pending_before = pending_out.len();
         let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
-        if let Err(e) =
-            scope::remove_run_verify_and_caches(common, rid, pinned_sr.as_deref(), &records)
-        {
+        if let Err(e) = scope::remove_run_verify_and_caches(
+            common,
+            rid,
+            pinned_sr.as_deref(),
+            &records,
+            Some(dl),
+        ) {
             push_pending_item(pending_out, "verify_dir", format!("{e}"));
         } else if had_verify {
             push_done_once(done_out, "verify_dir");
         }
 
         let had_receipts = run_has_any_receipts(common, rid);
-        if let Err(e) = scope::remove_all_receipts_checked(common, rid) {
+        if let Err(e) = cleanup_terminal_receipts_in(&dir, dl) {
             push_pending_item(pending_out, "receipt", format!("{e}"));
         } else if had_receipts {
             push_done_once(done_out, "receipt");
         }
 
-        reconcile_start_journal(leader, common, rid, dl, done_out, pending_out);
+        reconcile_start_journal(leader, common, rid, dl, Some(&dir), done_out, pending_out);
 
-        let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
-        let _ =
-            cleanup_index_lock_3cond(common, rid, &records, grade_a_empty, done_out, pending_out);
+        let grade_a_empty = !cfg!(target_os = "macos")
+            && matches!(
+                scope_lookup,
+                RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
+            )
+            && !scope::run_is_best_effort(common, Some(rid));
+        let _ = cleanup_index_lock_3cond(
+            common,
+            rid,
+            &records,
+            grade_a_empty,
+            dl,
+            done_out,
+            pending_out,
+        );
 
         if let RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
-            match sc.remove() {
+            match sc.remove_until(dl) {
                 Ok(true) => push_done_once(done_out, "rmdir"),
                 Ok(false) => push_pending_item(pending_out, "rmdir", "scope_not_empty"),
                 Err(e) => push_pending_item(pending_out, "rmdir", format!("{e}")),
             }
         }
-        if has_end_workers_intent
-            && pending_out.len() == pending_before
-            && let Ok(dfd) = open_run_dirfd_nofollow(common, rid)
-        {
-            let _ = unlinkat(&dfd, "end_workers.intent", AtFlags::empty());
+        if has_end_workers_intent && pending_out.len() == pending_before && Instant::now() < dl {
+            let _ = unlinkat(dir.directory_fd(), "end_workers.intent", AtFlags::empty());
         }
     }
 
@@ -4870,6 +6263,7 @@ fn reconcile_live(
     initial_records: &[Record],
     initial_dead_leaves: &BTreeSet<String>,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -4892,6 +6286,17 @@ fn reconcile_live(
         }
     };
 
+    let prepared_deadline = dl.min(Instant::now() + Duration::from_millis(250));
+    match dir.cleanup_prepared_ledgers(&lock, prepared_deadline) {
+        Ok(true) => push_done_once(done_out, "stale_files"),
+        Ok(false) => {}
+        Err(e) => push_pending_item(
+            pending_out,
+            "stale_files",
+            format!("prepared ledger cleanup: {e}"),
+        ),
+    }
+
     let relock_disabled = seams::disabled("relock_recheck");
     let mut records: Vec<Record> = initial_records.to_vec();
     if !relock_disabled {
@@ -4900,7 +6305,16 @@ fn reconcile_live(
             Ok(true) => {
                 drop(lock);
                 if Instant::now() < dl {
-                    reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                    reconcile_aborted(
+                        leader,
+                        common,
+                        rid,
+                        dl,
+                        grade_c_mode,
+                        from_guard,
+                        done_out,
+                        pending_out,
+                    );
                 } else {
                     push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
                 }
@@ -4930,6 +6344,7 @@ fn reconcile_live(
                                     common,
                                     rid,
                                     dl,
+                                    grade_c_mode,
                                     from_guard,
                                     done_out,
                                     pending_out,
@@ -4972,6 +6387,7 @@ fn reconcile_live(
                             common,
                             rid,
                             dl,
+                            grade_c_mode,
                             from_guard,
                             done_out,
                             pending_out,
@@ -4998,6 +6414,7 @@ fn reconcile_live(
                             false,
                             initial_dead_leaves,
                             dl,
+                            grade_c_mode,
                             from_guard,
                             done_out,
                             pending_out,
@@ -5007,7 +6424,7 @@ fn reconcile_live(
                     return "done";
                 }
                 let active_hold = control::check_held(common);
-                let stopped = if scope::is_run_paused(&read.ledger.records) {
+                let stopped = if scope::ledger_is_paused(&read.ledger.records) {
                     Some("paused")
                 } else if matches!(active_hold, Ok(Some(_))) {
                     Some("held")
@@ -5016,23 +6433,28 @@ fn reconcile_live(
                 };
                 if let Some(desired) = stopped {
                     drop(lock);
-                    return reconcile_stopped(
-                        leader,
-                        common,
-                        rid,
-                        desired,
-                        active_hold,
-                        dl,
-                        from_guard,
-                        done_out,
-                        pending_out,
-                    );
+                    if Instant::now() < dl {
+                        return reconcile_stopped(
+                            leader,
+                            common,
+                            rid,
+                            desired,
+                            active_hold,
+                            dl,
+                            grade_c_mode,
+                            from_guard,
+                            done_out,
+                            pending_out,
+                        );
+                    }
+                    push_pending_item(pending_out, "thaw", format!("desired_changed_to_{desired}"));
+                    return desired;
                 }
                 if let Err(e) = active_hold {
                     push_pending_item(pending_out, "control_ledger", format!("{e}"));
                     return "unknown";
                 }
-                match dir.read_abort_intent().map(|intent| intent.is_some()) {
+                match dir.has_checked("abort.intent") {
                     Ok(true) => {
                         drop(lock);
                         if Instant::now() < dl {
@@ -5041,6 +6463,7 @@ fn reconcile_live(
                                 common,
                                 rid,
                                 dl,
+                                grade_c_mode,
                                 from_guard,
                                 done_out,
                                 pending_out,
@@ -5078,65 +6501,26 @@ fn reconcile_live(
         }
     }
 
+    if !confirm_resume_durable(&dir, &lock, &records, done_out, pending_out) {
+        return "live";
+    }
+
     let scope_lookup = scope::lookup_run_scope(common, rid);
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
 
-    match &scope_lookup {
+    let mut active_leaf_names = Vec::new();
+    let can_clean_verify = match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
-            // (a) Thaw unrecorded freeze — serialized against `commit.gate` (#189 B1) so
-            // `publish_abort_intent` cannot race between our intent check and `thaw()`;
-            // fails closed on stat errors (NEVER `.unwrap_or(true)`!).
-            match sc.frozen() {
+            if let Err(e) = sc.populated() {
+                push_pending_item(pending_out, "rmdir", format!("populated_read:{e}"));
+            }
+            match scope_frozen_checked(sc, common, rid) {
                 Ok(true) => {
-                    let gate_wait = dl
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_secs(1));
-                    let gate = match dir.lock_commit_gate_with_budget(gate_wait, Some(dl)) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            push_pending_item(pending_out, "thaw", format!("commit_gate:{e}"));
-                            drop(lock);
-                            return "live";
-                        }
-                    };
-                    if let Some(ref g) = gate
-                        && let Err(e) = g.verify_inode()
-                    {
-                        drop(gate);
-                        drop(lock);
-                        push_pending_item(pending_out, "thaw", format!("commit_gate_verify:{e}"));
-                        return "live";
-                    }
-                    if !relock_disabled {
-                        let aborted_now = match scope::valid_aborted_marker(common, rid) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                drop(gate);
-                                drop(lock);
-                                push_pending_item(
-                                    pending_out,
-                                    "ledger_unreadable",
-                                    format!("aborted_check:{e}"),
-                                );
-                                return "unknown";
-                            }
-                        };
-                        let intent_now =
-                            match dir.read_abort_intent().map(|intent| intent.is_some()) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    drop(gate);
-                                    drop(lock);
-                                    push_pending_item(
-                                        pending_out,
-                                        "intent_durability",
-                                        format!("intent_check:{e}"),
-                                    );
-                                    return "unknown";
-                                }
-                            };
-                        if aborted_now || intent_now {
-                            drop(gate);
+                    match scope::without_abort_intent(&dir, dl, || {
+                        scope::thaw_scope(sc, common, rid)
+                    }) {
+                        Ok(Some(())) => push_done_once(done_out, "thaw"),
+                        Ok(None) => {
                             drop(lock);
                             if Instant::now() < dl {
                                 reconcile_aborted(
@@ -5144,6 +6528,7 @@ fn reconcile_live(
                                     common,
                                     rid,
                                     dl,
+                                    grade_c_mode,
                                     from_guard,
                                     done_out,
                                     pending_out,
@@ -5157,13 +6542,10 @@ fn reconcile_live(
                             }
                             return "aborted";
                         }
+                        Err(e) => {
+                            push_pending_item(pending_out, "thaw", format!("thaw_failed:{e}"))
+                        }
                     }
-                    if let Err(e) = sc.thaw() {
-                        push_pending_item(pending_out, "thaw", format!("thaw_failed:{e}"));
-                    } else {
-                        push_done_once(done_out, "thaw");
-                    }
-                    drop(gate);
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -5172,9 +6554,7 @@ fn reconcile_live(
             }
 
             // (b) & (c): dead-owner worker and aux leaves.
-            let mut dead_aux_removed = false;
             let mut any_live_aux = false;
-            let mut active_leaf_names: Vec<String> = Vec::new();
             let cancelled_task_leaves: BTreeSet<_> = records
                 .iter()
                 .filter_map(|record| match &record.payload {
@@ -5184,20 +6564,31 @@ fn reconcile_live(
                     _ => None,
                 })
                 .collect();
-            match sc.leaves() {
+            match scope::scope_leaves_for_run_ro(common, rid, sc) {
                 Ok(leaves) => {
                     for leaf in leaves {
                         let lname = leaf.name().to_owned();
                         let is_aux = board::is_aux_leaf(&lname);
                         let was_dead_initially = initial_dead_leaves.contains(&lname);
                         let reap = || {
-                            let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
+                            let now = Instant::now();
+                            if now >= dl {
+                                return Err("budget_expired".to_owned());
+                            }
+                            let wait_dl = dl.min(now + Duration::from_secs(3));
                             if !scope::kill_leaf(&leaf, common, rid, wait_dl).unwrap_or(false) {
                                 return Err("wait_empty_timeout".to_owned());
                             }
-                            match leaf.remove() {
-                                Ok(true) => Ok(()),
-                                Ok(false) => Err("leaf_not_empty".to_owned()),
+                            if is_aux {
+                                dir.mark_verify_cleanup(&lock, dl)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            crate::store::check_cleanup_deadline(Some(dl))
+                                .map_err(|e| e.to_string())?;
+                            match scope::without_abort_intent(&dir, dl, || leaf.remove_until(dl)) {
+                                Ok(None) => Err("abort_intent_present".to_owned()),
+                                Ok(Some(true)) => Ok(()),
+                                Ok(Some(false)) => Err("leaf_not_empty".to_owned()),
                                 Err(e) => Err(format!("rmdir_failed:{e}")),
                             }
                         };
@@ -5223,6 +6614,13 @@ fn reconcile_live(
                         };
                         match action {
                             LiveLeafAction::Keep => {
+                                if let Err(e) = leaf.populated() {
+                                    push_pending_item(
+                                        pending_out,
+                                        format!("leaf:{lname}"),
+                                        format!("populated_read:{e}"),
+                                    );
+                                }
                                 any_live_aux |= is_aux && !relock_disabled;
                             }
                             LiveLeafAction::Recheck => {
@@ -5235,11 +6633,40 @@ fn reconcile_live(
                             }
                             LiveLeafAction::Reaped(Ok(())) => {
                                 push_done_once(done_out, format!("leaf:{lname}"));
-                                if let Err(e) = scope::remove_receipt_checked(common, rid, &lname) {
+                                if let Err(e) = scope::remove_receipt_in_run_dir(
+                                    dir.directory_fd(),
+                                    common,
+                                    rid,
+                                    &lname,
+                                    Some(dl),
+                                ) {
                                     push_pending_item(pending_out, "receipt", format!("{e}"));
                                 }
-                                dead_aux_removed |= is_aux;
                                 continue;
+                            }
+                            LiveLeafAction::Reaped(Err(reason))
+                                if reason == "abort_intent_present" =>
+                            {
+                                drop(lock);
+                                if Instant::now() < dl {
+                                    reconcile_aborted(
+                                        leader,
+                                        common,
+                                        rid,
+                                        dl,
+                                        grade_c_mode,
+                                        from_guard,
+                                        done_out,
+                                        pending_out,
+                                    );
+                                } else {
+                                    push_pending_item(
+                                        pending_out,
+                                        "promote",
+                                        "abort_intent_present",
+                                    );
+                                }
+                                return "aborted";
                             }
                             LiveLeafAction::Reaped(Err(reason)) => {
                                 any_live_aux |= is_aux;
@@ -5255,40 +6682,224 @@ fn reconcile_live(
                 }
             }
 
-            // Clean orphaned dead-leaf receipts & retry leftover verify/cache under `run.lock` (#189 #9).
-            let (_, removed_aux_receipt) = cleanup_orphaned_dead_receipts_locked(
-                common,
-                rid,
-                &active_leaf_names,
-                done_out,
-                pending_out,
-            );
-            let verify_pending_marker =
-                matches!(dir.has_checked("verify.cleanup.pending"), Ok(true));
-            if !any_live_aux && (dead_aux_removed || removed_aux_receipt || verify_pending_marker) {
-                let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
-                if let Err(e) =
-                    scope::remove_run_verify_and_caches(common, rid, pinned_sr.as_deref(), &records)
-                {
-                    let _ = dir.write_sidecar(&lock, "verify.cleanup.pending", b"1\n");
-                    push_pending_item(pending_out, "verify_dir", format!("{e}"));
-                } else {
-                    if verify_pending_marker && let Ok(dfd) = open_run_dirfd_nofollow(common, rid) {
-                        let _ = unlinkat(&dfd, "verify.cleanup.pending", AtFlags::empty());
+            Some(!any_live_aux)
+        }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                let gate_wait = dl
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(1));
+                let gate = match dir.lock_commit_gate_with_budget(gate_wait, Some(dl)) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        push_pending_item(pending_out, "thaw", format!("commit_gate:{e}"));
+                        drop(lock);
+                        return "live";
                     }
-                    if had_verify {
-                        push_done_once(done_out, "verify_dir");
+                };
+                if let Some(ref g) = gate
+                    && let Err(e) = g.verify_inode()
+                {
+                    drop(gate);
+                    drop(lock);
+                    push_pending_item(pending_out, "thaw", format!("commit_gate_verify:{e}"));
+                    return "live";
+                }
+                if !relock_disabled {
+                    let aborted_now = match dir.has_checked("aborted.json") {
+                        Ok(v) => v,
+                        Err(e) => {
+                            drop(gate);
+                            drop(lock);
+                            push_pending_item(
+                                pending_out,
+                                "ledger_unreadable",
+                                format!("aborted_check:{e}"),
+                            );
+                            return "unknown";
+                        }
+                    };
+                    let intent_now = match dir.has_checked("abort.intent") {
+                        Ok(v) => v,
+                        Err(e) => {
+                            drop(gate);
+                            drop(lock);
+                            push_pending_item(
+                                pending_out,
+                                "intent_durability",
+                                format!("intent_check:{e}"),
+                            );
+                            return "unknown";
+                        }
+                    };
+                    if aborted_now || intent_now {
+                        drop(gate);
+                        drop(lock);
+                        if Instant::now() < dl {
+                            reconcile_aborted(
+                                leader,
+                                common,
+                                rid,
+                                dl,
+                                grade_c_mode,
+                                from_guard,
+                                done_out,
+                                pending_out,
+                            );
+                        } else {
+                            push_pending_item(
+                                pending_out,
+                                "promote",
+                                "desired_changed_before_thaw",
+                            );
+                        }
+                        return "aborted";
                     }
                 }
+                if let Err(e) = scope::thaw_grade_c_run(common, rid, dl) {
+                    push_pending_item(pending_out, "thaw", format!("thaw_failed:{e}"));
+                } else {
+                    push_done_once(done_out, "thaw");
+                }
+                drop(gate);
             }
+            let mut any_live_aux = false;
+            match scope::list_grade_c_receipts_until(common, rid, dl) {
+                Ok(pairs) => {
+                    for (lname, receipt) in pairs {
+                        let is_aux = board::is_aux_leaf(&lname);
+                        let was_dead_initially = initial_dead_leaves.contains(&lname);
+                        let should_kill = if relock_disabled {
+                            was_dead_initially
+                        } else if scope::receipt_supervisor_alive(&receipt) {
+                            if is_aux {
+                                any_live_aux = true;
+                            }
+                            false
+                        } else if was_dead_initially {
+                            true
+                        } else {
+                            push_pending_item(
+                                pending_out,
+                                format!("leaf:{lname}"),
+                                "state_changed_recheck",
+                            );
+                            if is_aux {
+                                any_live_aux = true;
+                            }
+                            false
+                        };
+                        if !should_kill {
+                            active_leaf_names.push(lname);
+                            continue;
+                        }
+                        if is_aux && let Err(e) = dir.mark_verify_cleanup(&lock, dl) {
+                            any_live_aux = true;
+                            active_leaf_names.push(lname);
+                            push_pending_item(pending_out, "verify_dir", e.to_string());
+                            continue;
+                        }
+                        let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
+                        match scope::kill_grade_c_leaf_with_mode(
+                            common,
+                            rid,
+                            &receipt,
+                            wait_dl,
+                            grade_c_mode,
+                        ) {
+                            Ok(true) => {
+                                push_done_once(done_out, format!("leaf:{lname}"));
+                                if let Err(e) = scope::remove_receipt_in_run_dir(
+                                    dir.directory_fd(),
+                                    common,
+                                    rid,
+                                    &lname,
+                                    Some(dl),
+                                ) {
+                                    push_pending_item(pending_out, "receipt", format!("{e}"));
+                                }
+                            }
+                            Ok(false) => {
+                                if is_aux {
+                                    any_live_aux = true;
+                                }
+                                active_leaf_names.push(lname.clone());
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    "wait_empty_timeout",
+                                );
+                            }
+                            Err(e) => {
+                                if is_aux {
+                                    any_live_aux = true;
+                                }
+                                active_leaf_names.push(lname.clone());
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    format!("{e}"),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    any_live_aux = true;
+                    push_pending_item(pending_out, "rmdir", format!("leaves_read:{e}"));
+                }
+            }
+            Some(!any_live_aux)
         }
         RunScopeLookup::Error(why) => {
             push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
+            None
         }
-        RunScopeLookup::NoActiveScope { .. } => {
-            cleanup_orphaned_dead_receipts_locked(common, rid, &[], done_out, pending_out);
+        RunScopeLookup::NoActiveScope { .. } => Some(true),
+        RunScopeLookup::Unscoped => None,
+    };
+
+    if can_clean_verify.is_some() {
+        cleanup_orphaned_dead_receipts_locked(
+            &dir,
+            rid,
+            &active_leaf_names,
+            Some((&dir, &lock)),
+            dl,
+            done_out,
+            pending_out,
+        );
+    } else if let Err(e) = scope::retry_receipt_sync(dir.directory_fd(), dl) {
+        push_pending_item(pending_out, "receipt", e.to_string());
+    }
+
+    match dir.has_checked("verify.cleanup.pending") {
+        Ok(true) if can_clean_verify == Some(true) && Instant::now() < dl => {
+            let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
+            let result = scope::remove_run_verify_and_caches(
+                common,
+                rid,
+                pinned_sr.as_deref(),
+                &records,
+                Some(dl),
+            )
+            .and_then(|()| dir.clear_verify_cleanup(&lock, dl));
+            if let Err(e) = result {
+                push_pending_item(pending_out, "verify_dir", e.to_string());
+            } else if had_verify {
+                push_done_once(done_out, "verify_dir");
+            }
         }
-        RunScopeLookup::Unscoped => {}
+        Ok(true) => {
+            let why = if Instant::now() >= dl {
+                "budget_expired"
+            } else {
+                "aux_scope_not_empty_or_unverified"
+            };
+            push_pending_item(pending_out, "verify_dir", why);
+        }
+        Err(e) => push_pending_item(pending_out, "verify_dir", e.to_string()),
+        Ok(false) => {}
     }
 
     drop(lock);
@@ -5449,8 +7060,102 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
     Ok(out)
 }
 
+fn reconcile_all_in_state_root(
+    sr: &Path,
+    current: Option<(&Path, &Path)>,
+    opts: &ReconcileArgs,
+    dl: Instant,
+) -> Outcome {
+    let mut all_done: Vec<String> = Vec::new();
+    let mut all_pending: Vec<Value> = Vec::new();
+    let mut unconverged_runs: Vec<String> = Vec::new();
+
+    let registrations = match crate::registry::resolve_registrations_for_reconcile(sr) {
+        Ok(registrations) => registrations,
+        Err((error, _)) => {
+            push_pending_item(
+                &mut all_pending,
+                "ledger_unreadable",
+                format!("global_control_ledger:{error}"),
+            );
+            Default::default()
+        }
+    };
+    let mut seen = BTreeSet::new();
+
+    for (project_id, registration) in registrations {
+        match registration {
+            Ok(Some(common)) => {
+                let Some(leader) = af_install::target::leader_of(&common) else {
+                    all_pending.push(json!({
+                        "project": project_id,
+                        "what": "ledger_unreadable",
+                        "why": "unsupported_repository_layout",
+                    }));
+                    continue;
+                };
+                if !seen.insert(common.clone()) {
+                    continue;
+                }
+                reconcile_repo_internal(
+                    &leader,
+                    &common,
+                    opts,
+                    dl,
+                    &mut all_done,
+                    &mut all_pending,
+                    &mut unconverged_runs,
+                );
+            }
+            Ok(None) => {}
+            Err((error, _)) => {
+                all_pending.push(json!({
+                    "project": project_id,
+                    "what": "ledger_unreadable",
+                    "why": crate::registry::public_diagnostic(&format!("project:{error}")),
+                }));
+            }
+        }
+    }
+    if let Some((leader, common)) = current
+        && seen.insert(common.to_path_buf())
+    {
+        match crate::registry::check_state_root_pin(common, "reconcile", &[]) {
+            Ok(pinned) => {
+                if let Some(pinned) = pinned {
+                    af_install::state_root::pin_process_state_root(pinned);
+                }
+                reconcile_repo_internal(
+                    leader,
+                    common,
+                    opts,
+                    dl,
+                    &mut all_done,
+                    &mut all_pending,
+                    &mut unconverged_runs,
+                );
+            }
+            Err((error, _)) => push_pending_item(
+                &mut all_pending,
+                "ledger_unreadable",
+                format!("state_root_pin:{error}"),
+            ),
+        }
+    }
+
+    let converged = all_pending.is_empty();
+    let body = json!({
+        "run": "all",
+        "desired": "all",
+        "done": all_done,
+        "pending": all_pending,
+        "converged": converged,
+    });
+    Ok((line(&body), if converged { 0 } else { 4 }))
+}
+
 /// Public CLI handler for `af reconcile (--run <id> | --all) [--end-workers] [--timeout <s=30>] [--rearm]`.
-pub fn run_cmd(args: &[String]) -> Outcome {
+pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
     if let [arg, exclude_run, exclude_request, handoff] = args
         && arg == "--internal-guard-handoff"
         && matches!(handoff.as_str(), "" | "hold")
@@ -5467,6 +7172,22 @@ pub fn run_cmd(args: &[String]) -> Outcome {
     if opts.internal_rearm_timer {
         let rid = opts.run.as_deref().expect("validated");
         return run_internal_rearm_timer(rid, opts.internal_guard_spawner, opts.already_detached);
+    }
+
+    if global_all && opts.all {
+        let current = lifecycle::here().ok();
+        if let Some(w) = &current {
+            caller_is_in_scope_fail_closed(&w.common, None)?;
+        } else {
+            caller_is_in_scope_fail_closed_without_repo()?;
+        }
+        let env = af_install::state_root::Env::from_process();
+        let sr = af_install::state_root::state_root(&env)
+            .map_err(|e| (format!("state root: {e}"), 78))?;
+        let current_paths = current
+            .as_ref()
+            .map(|w| (w.leader.as_path(), w.common.as_path()));
+        return reconcile_all_in_state_root(&sr, current_paths, &opts, dl);
     }
 
     let w = lifecycle::here()?;
@@ -5599,33 +7320,85 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         return Ok((line(&body), if converged { 0 } else { 4 }));
     }
 
-    let requests = reconcile_request_cleanups(&w.common, dl).and_then(|initial| {
-        sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
-        reconcile_request_cleanups(&w.common, dl).map(|remaining| (!initial.is_empty(), remaining))
+    // `--all`: reconcile tombstoned requests (continuing to independent runs even if control ledger is corrupt, #184 M13).
+    reconcile_repo_internal(
+        &w.leader,
+        &w.common,
+        &opts,
+        dl,
+        &mut all_done,
+        &mut all_pending,
+        &mut unconverged_runs,
+    );
+
+    let converged = all_pending.is_empty();
+    let body = json!({
+        "run": "all",
+        "desired": "all",
+        "done": all_done,
+        "pending": all_pending,
+        "converged": converged,
     });
-    match requests {
-        Ok((had_pending, remaining)) => {
-            if had_pending && remaining.is_empty() {
-                push_done_once(&mut all_done, "start_scope");
-            }
-            for item in remaining {
-                let req_id = item["request_id"].as_str().unwrap_or("unknown");
-                let run = item["run"].as_str();
-                if let Some(pending) = item["pending"].as_array() {
-                    for what in pending {
-                        push_pending_for_run(
-                            &mut all_pending,
-                            run,
-                            what.as_str().unwrap_or("start_scope"),
-                            format!("request:{req_id}"),
-                        );
+    Ok((line(&body), if converged { 0 } else { 4 }))
+}
+
+fn reconcile_repo_internal(
+    leader: &Path,
+    common: &Path,
+    opts: &ReconcileArgs,
+    dl: Instant,
+    all_done: &mut Vec<String>,
+    all_pending: &mut Vec<Value>,
+    unconverged_runs: &mut Vec<String>,
+) {
+    match reconcile_request_cleanups(common, dl) {
+        Ok(initial_reqs) if !initial_reqs.is_empty() => {
+            sweep_tombstoned_requests_until(leader, common, dl, None);
+            match reconcile_request_cleanups(common, dl) {
+                Ok(remaining_reqs) if remaining_reqs.is_empty() => {
+                    push_done_once(all_done, "start_scope");
+                }
+                Ok(remaining_reqs) => {
+                    for item in remaining_reqs {
+                        let req_id = item
+                            .get("request_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let run_opt = item.get("run").and_then(Value::as_str);
+                        if let Some(arr) = item.get("pending").and_then(Value::as_array) {
+                            for w_item in arr {
+                                let what = w_item.as_str().unwrap_or("start_scope");
+                                push_pending_for_run(
+                                    all_pending,
+                                    run_opt,
+                                    what,
+                                    format!("request:{req_id}"),
+                                );
+                            }
+                        } else {
+                            push_pending_for_run(
+                                all_pending,
+                                run_opt,
+                                "start_scope",
+                                format!("request:{req_id}"),
+                            );
+                        }
                     }
+                }
+                Err(e) => {
+                    push_pending_for_run(
+                        all_pending,
+                        None,
+                        "ledger_unreadable",
+                        format!("control_ledger:{e}"),
+                    );
                 }
             }
         }
+        Ok(_) => {}
         Err(e) => {
             push_pending_for_run(
-                &mut all_pending,
+                all_pending,
                 None,
                 "ledger_unreadable",
                 format!("control_ledger:{e}"),
@@ -5633,56 +7406,36 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         }
     }
 
-    let runs_dir = w.common.join("agent-flow").join("runs");
-    let mut run_ids: Vec<String> = Vec::new();
-    match fs::read_dir(&runs_dir) {
-        Ok(entries) => {
-            for entry_res in entries {
-                match entry_res {
-                    Ok(e) => {
-                        if let Some(name) = e.file_name().to_str()
-                            && runsel::is_uuidv7(name)
-                        {
-                            run_ids.push(name.to_owned());
-                        }
-                    }
-                    Err(e) => {
-                        push_pending_for_run(
-                            &mut all_pending,
-                            None,
-                            "ledger_unreadable",
-                            format!("runs_readdir:{e}"),
-                        );
-                    }
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    let mut run_ids = match runsel::directory_ids(common) {
+        Ok(ids) => ids,
         Err(e) => {
             push_pending_for_run(
-                &mut all_pending,
+                all_pending,
                 None,
                 "ledger_unreadable",
-                format!("runs_opendir:{e}"),
+                format!("runs_dir:{e}"),
             );
+            Vec::new()
         }
-    }
+    };
+    let mut repo_unconverged_runs: Vec<String> = Vec::new();
     run_ids.sort();
 
     for rid in &run_ids {
         if Instant::now() >= dl {
-            push_pending_for_run(&mut all_pending, Some(rid), "lock_holder", "timeout");
+            push_pending_for_run(all_pending, Some(rid), "lock_holder", "timeout");
             unconverged_runs.push(rid.clone());
+            repo_unconverged_runs.push(rid.clone());
             continue;
         }
         if opts.rearm {
-            let _ = evict_invalid_guard_if_present(&w.common, rid, dl);
+            evict_invalid_guard_if_present(common, rid, dl);
         }
         let mut r_done = Vec::new();
         let mut r_pending = Vec::new();
-        let _ = reconcile_one_run(
-            &w.leader,
-            &w.common,
+        reconcile_one_run(
+            leader,
+            common,
             rid,
             opts.end_workers,
             dl,
@@ -5691,12 +7444,22 @@ pub fn run_cmd(args: &[String]) -> Outcome {
             &mut r_pending,
         );
         for d in r_done {
-            push_done_once(&mut all_done, d);
+            push_done_once(all_done, d);
         }
         if r_pending.is_empty() {
-            let _ = bump_rearm_counter_until(&w.common, rid, true, dl);
+            if let Err(e) = bump_rearm_counter_until(common, rid, true, dl) {
+                push_pending_for_run(
+                    all_pending,
+                    Some(rid),
+                    "ledger_unreadable",
+                    format!("bump_rearm:{e}"),
+                );
+                unconverged_runs.push(rid.clone());
+                repo_unconverged_runs.push(rid.clone());
+            }
         } else {
             unconverged_runs.push(rid.clone());
+            repo_unconverged_runs.push(rid.clone());
             for p in r_pending {
                 let what = p
                     .get("what")
@@ -5708,32 +7471,22 @@ pub fn run_cmd(args: &[String]) -> Outcome {
                     .and_then(Value::as_str)
                     .unwrap_or("pending")
                     .to_owned();
-                push_pending_for_run(&mut all_pending, Some(rid), what, why);
+                push_pending_for_run(all_pending, Some(rid), what, why);
             }
         }
     }
 
-    if opts.rearm && !unconverged_runs.is_empty() {
-        for rid in &unconverged_runs {
+    if opts.rearm && !repo_unconverged_runs.is_empty() {
+        for rid in &repo_unconverged_runs {
             if Instant::now() >= dl {
                 break;
             }
-            let _ = ensure_run_guard(&w.leader, &w.common, rid, dl, false);
+            ensure_run_guard(leader, common, rid, dl, false);
             if Instant::now() < dl {
-                let _ = arm_os_timer_with_deadline(&w.leader, &w.common, rid, dl, true);
+                arm_os_timer_with_deadline(leader, common, rid, dl, true);
             }
         }
     }
-
-    let converged = all_pending.is_empty();
-    let body = json!({
-        "run": "all",
-        "desired": "all",
-        "done": all_done,
-        "pending": all_pending,
-        "converged": converged,
-    });
-    Ok((line(&body), if converged { 0 } else { 4 }))
 }
 
 #[cfg(test)]
@@ -5827,6 +7580,167 @@ mod k5_reconcile_unit_tests {
     }
 
     #[test]
+    fn expired_receipt_verify_and_cache_cleanup_preserves_retry_inputs() {
+        let common =
+            std::env::temp_dir().join(format!("af-live-cleanup-deadline-{}", std::process::id()));
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let run = "0192f3a4-5b6c-7001-8000-000000000097";
+        let dir = RunDir::create(&common, run).unwrap();
+        let lock = dir.lock().unwrap();
+        let state = common.join("state");
+        let receipt = common
+            .join("agent-flow/runs")
+            .join(run)
+            .join("scope/worker-1.json");
+        let verify = state.join("verify/example").join(run);
+        let cache = state.join("cache").join(run);
+        fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        fs::write(&receipt, b"{}").unwrap();
+        fs::create_dir_all(&verify).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let expired = Instant::now();
+        let err = scope::remove_receipt_checked_until(&common, run, "worker-1", Some(expired))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let err =
+            scope::remove_run_verify_and_caches(&common, run, Some(&state), &[], Some(expired))
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(receipt.is_file() && verify.is_dir() && cache.is_dir());
+
+        let retry = Instant::now() + Duration::from_secs(5);
+        dir.mark_verify_cleanup(&lock, retry).unwrap();
+        scope::remove_receipt_checked_until(&common, run, "worker-1", Some(retry)).unwrap();
+        scope::remove_run_verify_and_caches(&common, run, Some(&state), &[], Some(retry)).unwrap();
+        dir.clear_verify_cleanup(&lock, retry).unwrap();
+        assert!(!receipt.exists() && !verify.exists() && !cache.exists());
+        assert!(!dir.has("verify.cleanup.pending"));
+        drop(lock);
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn staging_wait_leaves_no_fresh_timer_budget() {
+        let common =
+            std::env::temp_dir().join(format!("af-reconcile-deadline-{}", std::process::id()));
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let run = "0192f3a4-5b6c-7001-8000-000000000098";
+        let dir = RunDir::create(&common, run).unwrap();
+        let lock = dir.lock().unwrap();
+        let run_dir = common.join("agent-flow/runs").join(run);
+        let prepared = run_dir.join(format!(".ledger.jsonl.tmp-{}-0", std::process::id()));
+        let timer = run_dir.join("timer.unit");
+        let stale_intent = run_dir.join("abort.intent.0.0.tmp");
+        let stale_guard = run_dir.join("guard.pid");
+        open(
+            &prepared,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        fs::write(&timer, format!("afdesk-reconcile-{run}\n")).unwrap();
+        fs::write(&stale_intent, b"stale\n").unwrap();
+        fs::write(&stale_guard, b"stale\n").unwrap();
+
+        let mut done = Vec::new();
+        let mut pending = Vec::new();
+        run_step8_stale_with_guard(
+            &common,
+            run,
+            Instant::now() + Duration::from_millis(10),
+            true,
+            false,
+            &mut done,
+            &mut pending,
+        );
+        let [item] = pending.as_slice() else {
+            panic!("expected one pending cleanup, got {pending:?}");
+        };
+        assert_eq!(item["what"], "stale_files");
+        assert!(
+            item["why"]
+                .as_str()
+                .unwrap()
+                .contains("prepared ledger cleanup")
+        );
+        assert!(done.is_empty());
+        assert!(prepared.is_file());
+        assert!(timer.is_file());
+        assert!(stale_intent.is_file());
+        assert!(stale_guard.is_file());
+        assert!(!run_dir.join("guard.lock").exists());
+        assert!(!run_dir.join("reconcile.rearm.lock").exists());
+
+        drop(lock);
+        fs::remove_file(timer).unwrap();
+        cleanup_stale_files_in_run_dir_inner(
+            &common,
+            run,
+            Instant::now() + Duration::from_secs(1),
+            false,
+            false,
+            &mut done,
+        )
+        .unwrap();
+        assert_eq!(done, ["stale_files"]);
+        assert!(!prepared.exists());
+        assert!(!stale_intent.exists());
+        assert!(!stale_guard.exists());
+        fs::remove_dir_all(&common).unwrap();
+    }
+
+    #[test]
+    fn stale_cleanup_waits_for_the_prepare_lock_and_keeps_other_entries() {
+        let common =
+            std::env::temp_dir().join(format!("af-reconcile-prepare-{}", std::process::id()));
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let run = "0192f3a4-5b6c-7001-8000-000000000099";
+        let dir = RunDir::create(&common, run).unwrap();
+        let lock = dir.lock().unwrap();
+        let run_dir = common.join("agent-flow").join("runs").join(run);
+        let prepared = run_dir.join(format!(".ledger.jsonl.tmp-{}-0", std::process::id()));
+        let other = run_dir.join(".ledger.jsonl.tmp-not-staging");
+        let alias = run_dir.join(".ledger.jsonl.tmp-1-0");
+        open(
+            &prepared,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        fs::write(&other, b"keep").unwrap();
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+
+        let mut done = Vec::new();
+        let busy = cleanup_stale_files_in_run_dir_inner(
+            &common,
+            run,
+            Instant::now() + Duration::from_millis(10),
+            false,
+            false,
+            &mut done,
+        );
+        assert!(busy.unwrap_err().contains("prepared ledger cleanup"));
+        assert!(prepared.is_file());
+        drop(lock);
+
+        cleanup_stale_files_in_run_dir_inner(
+            &common,
+            run,
+            Instant::now() + Duration::from_secs(1),
+            false,
+            false,
+            &mut done,
+        )
+        .unwrap();
+        assert_eq!(done, ["stale_files"]);
+        assert!(!prepared.exists());
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
+        fs::remove_dir_all(&common).unwrap();
+    }
+
+    #[test]
     fn cmdline_and_environ_match_git_dir_and_worktree() {
         let targets = vec![
             PathBuf::from("/tmp/repo/ws"),
@@ -5852,6 +7766,46 @@ mod k5_reconcile_unit_tests {
             None,
             &targets,
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_git_args_scan_keeps_lock_when_live_process_cannot_be_inspected() {
+        use af_sandbox::groups::ProcessArguments;
+
+        let targets = [PathBuf::from("/tmp/repo/ws")];
+        let outside = Some(Path::new("/tmp/other-repo"));
+        assert_eq!(
+            macos_git_args_reference_targets(None, outside, &targets, || false),
+            Err("proc_git_args_env_unreadable")
+        );
+        assert_eq!(
+            macos_git_args_reference_targets(None, outside, &targets, || true),
+            Ok(false)
+        );
+        let args_and_env = |env: Vec<Vec<u8>>| {
+            Some(ProcessArguments {
+                argv: vec![b"git".to_vec()],
+                env,
+            })
+        };
+        assert_eq!(
+            macos_git_args_reference_targets(args_and_env(vec![]), None, &targets, || false),
+            Err("proc_git_cwd_unreadable")
+        );
+        assert_eq!(
+            macos_git_args_reference_targets(args_and_env(vec![]), outside, &targets, || false),
+            Ok(false)
+        );
+        assert_eq!(
+            macos_git_args_reference_targets(
+                args_and_env(vec![b"GIT_WORK_TREE=/tmp/repo/ws".to_vec()]),
+                None,
+                &targets,
+                || false,
+            ),
+            Ok(true)
+        );
     }
 
     #[test]
@@ -6057,7 +8011,7 @@ mod k5_reconcile_unit_tests {
         cleanup_stale_files_in_run_dir_inner(
             &td,
             run,
-            Duration::from_millis(200),
+            Instant::now() + Duration::from_millis(200),
             true,
             true,
             &mut guard_done,
@@ -6109,12 +8063,16 @@ mod k5_reconcile_unit_tests {
     }
 
     #[test]
-    fn filter_guard_fault_env_keeps_only_guard_entries() {
+    fn filter_guard_fault_env_keeps_guard_entries_and_claim_hang() {
         assert_eq!(
             filter_guard_fault_env("guard.started:hang"),
             Some("guard.started:hang".to_owned())
         );
         assert_eq!(filter_guard_fault_env("reconcile.residue:kill"), None);
+        assert_eq!(
+            filter_guard_fault_env("abort.intent_written:kill, reconcile.claim:hang"),
+            Some(CLAIM_HANG_FAULT.to_owned())
+        );
         assert_eq!(
             filter_guard_fault_env("reconcile.killed:kill,abort.frozen:fail"),
             None
@@ -6386,6 +8344,7 @@ mod k5_reconcile_unit_tests {
             &common,
             rid,
             Instant::now() + Duration::from_secs(5),
+            GradeCKillMode::Graceful,
             false,
             &mut done,
             &mut pending,
@@ -6592,6 +8551,7 @@ mod k5_reconcile_unit_tests {
             "held",
             hold,
             Instant::now() + Duration::from_secs(5),
+            GradeCKillMode::Graceful,
             false,
             &mut done,
             &mut pending,
@@ -6743,5 +8703,193 @@ mod k5_reconcile_unit_tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reconcile_paused_cleans_stale_files_when_converged_and_unconverged() {
+        let base =
+            std::env::temp_dir().join(format!("af-reconcile-paused-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let common = base.join("common");
+        let rid = "0192f3a4-5b6c-7000-8000-000000000011";
+        let run_dir = common.join("agent-flow").join("runs").join(rid);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let dir = crate::store::RunDir::open(&common, rid).unwrap();
+        let lock = dir.lock().unwrap();
+        let mut created = crate::start::record(
+            "run.created",
+            json!({
+                "kit_version": "x",
+                "render_format": "r",
+                "pricing_digest": "d",
+                "prompt_protocol_digest": "d",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "b0",
+                "cost": {"coverage": "c"},
+            }),
+            crate::start::controller_actor(),
+            None,
+            None,
+        );
+        created.insert("run".into(), json!(rid));
+        let line = af_core::ledger::seal_genesis(rid, created).unwrap();
+        fs::write(run_dir.join("ledger.jsonl"), line).unwrap();
+        let read = af_core::read(&dir.read_ledger_quiet().unwrap(), rid);
+        let mut paused = crate::start::record(
+            "run.paused",
+            json!({"cause": "user"}),
+            crate::start::controller_actor(),
+            None,
+            None,
+        );
+        paused.insert("run".into(), json!(rid));
+        assert!(
+            dir.append_locked(&lock, paused, read.ledger.tail_hash())
+                .is_ok()
+        );
+        drop(lock);
+
+        fs::write(
+            run_dir.join("guard.pid"),
+            br#"{"pid":999999999,"start_time":1}"#,
+        )
+        .unwrap();
+        fs::write(run_dir.join("abort.intent.999999999.1.tmp"), b"").unwrap();
+
+        let mut done = Vec::new();
+        let mut pending = Vec::new();
+        reconcile_paused(
+            &common,
+            rid,
+            Instant::now() + Duration::from_secs(5),
+            false,
+            &mut done,
+            &mut pending,
+        );
+        assert!(pending.is_empty(), "pending={pending:?}");
+        assert!(done.iter().any(|d| d == "stale_files"), "done={done:?}");
+        assert!(!run_dir.join("guard.pid").exists());
+        assert!(!run_dir.join("abort.intent.999999999.1.tmp").exists());
+
+        fs::remove_file(run_dir.join("ledger.jsonl")).unwrap();
+        fs::create_dir(run_dir.join("ledger.jsonl")).unwrap();
+        fs::write(run_dir.join("abort.intent.999999999.1.tmp"), b"").unwrap();
+        let mut done2 = Vec::new();
+        let mut pending2 = Vec::new();
+        reconcile_paused(
+            &common,
+            rid,
+            Instant::now() + Duration::from_secs(5),
+            false,
+            &mut done2,
+            &mut pending2,
+        );
+        assert!(
+            pending2.iter().any(|p| p["what"] == "ledger_unreadable"),
+            "pending2={pending2:?}"
+        );
+        assert!(done2.iter().any(|d| d == "stale_files"), "done2={done2:?}");
+        assert!(!run_dir.join("abort.intent.999999999.1.tmp").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reconcile_repo_reports_runs_symlink_errors_with_contract_fields() {
+        let root_raw =
+            std::env::temp_dir().join(format!("af-reconcile-runs-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_raw);
+        fs::create_dir_all(root_raw.join(".git/objects")).unwrap();
+        fs::write(root_raw.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let root = fs::canonicalize(&root_raw).unwrap();
+        let common = root.join(".git");
+        let runtime = common.join("agent-flow");
+        fs::create_dir_all(&runtime).unwrap();
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let runs = runtime.join("runs");
+        let opts = ReconcileArgs {
+            run: None,
+            all: true,
+            end_workers: false,
+            timeout_secs: None,
+            rearm: false,
+            internal_run_guard: false,
+            internal_rearm_timer: false,
+            already_detached: false,
+            internal_guard_spawner: None,
+        };
+
+        for target in [&empty, &root.join("missing")] {
+            std::os::unix::fs::symlink(target, &runs).unwrap();
+            let mut done = Vec::new();
+            let mut pending = Vec::new();
+            let mut unconverged = Vec::new();
+            reconcile_repo_internal(
+                &root,
+                &common,
+                &opts,
+                Instant::now() + Duration::from_secs(5),
+                &mut done,
+                &mut pending,
+                &mut unconverged,
+            );
+            assert_eq!(pending.len(), 1, "{pending:?}");
+            assert_eq!(pending[0]["what"], "ledger_unreadable");
+            assert!(
+                pending[0]["why"].as_str().unwrap().starts_with("runs_dir:"),
+                "{pending:?}"
+            );
+            fs::remove_file(&runs).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reconcile_all_reports_corrupt_global_ledger_with_contract_fields() {
+        let base_raw = std::env::temp_dir().join(format!(
+            "af-reconcile-corrupt-global-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_raw);
+        fs::create_dir_all(base_raw.join("repo/.git/objects")).unwrap();
+        fs::write(base_raw.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(base_raw.join("sr")).unwrap();
+        let base = fs::canonicalize(&base_raw).unwrap();
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let sr = base.join("sr");
+        fs::write(sr.join("control.jsonl"), "{corrupt").unwrap();
+
+        let opts = ReconcileArgs {
+            run: None,
+            all: true,
+            end_workers: false,
+            timeout_secs: None,
+            rearm: false,
+            internal_run_guard: false,
+            internal_rearm_timer: false,
+            already_detached: false,
+            internal_guard_spawner: None,
+        };
+        let dl = Instant::now() + Duration::from_secs(5);
+        for current in [None, Some((leader.as_path(), common.as_path()))] {
+            let (text, code) = reconcile_all_in_state_root(&sr, current, &opts, dl).unwrap();
+            assert_eq!(code, 4);
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["run"], "all");
+            assert_eq!(body["desired"], "all");
+            assert_eq!(body["converged"], false);
+            let pending = body["pending"].as_array().unwrap();
+            assert!(pending.iter().any(|item| {
+                item["what"] == "ledger_unreadable"
+                    && item["why"]
+                        .as_str()
+                        .is_some_and(|why| why.starts_with("global_control_ledger:"))
+            }));
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 }

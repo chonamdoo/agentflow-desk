@@ -81,14 +81,15 @@ fn node_kind(records: &[Record]) -> Option<Kind> {
 /// The stop-gate verdict for the live owner session of the run's latest
 /// attempt. `active` is the payload's `stop_hook_active` (`None`: absent);
 /// `unhanded`: the run renders and that render has not reached the session.
-pub fn judge(
+pub(crate) fn judge_with_reason(
     run: &str,
     ws: &str,
     ws_path: &Path,
     records: &[Record],
     active: Option<bool>,
     unhanded: bool,
-) -> Verdict {
+) -> (Verdict, crate::diag::ReasonCode) {
+    use crate::diag::ReasonCode;
     let decision = af_core::next::fold(records).decide();
     if matches!(
         decision,
@@ -97,16 +98,19 @@ pub fn judge(
                 on: WaitOn::RunAborted
             }
     ) {
-        return Verdict::Allow;
+        return (Verdict::Allow, ReasonCode::StopGateAllowed);
     }
     let status = format!("af status --worktree {ws}");
     let resume = format!("af continue --worktree {ws}");
     // R11: a SPEC delta waits for the user — nothing a block could advance
     // (the run's forward edges are held until they confirm it).
     if let Some(pending) = crate::project::pending_detail(ws, records) {
-        return Verdict::StopNote(format!(
-            "agent-flow: run {run} waits for the user (spec_delta_pending) — {pending}"
-        ));
+        return (
+            Verdict::StopNote(format!(
+                "agent-flow: run {run} waits for the user (spec_delta_pending) — {pending}"
+            )),
+            ReasonCode::StopGateSpecPending,
+        );
     }
     if let Some(why) = due(records, &decision, ws_path) {
         // §33.14: a verify of another process is running — not a step this
@@ -121,23 +125,30 @@ pub fn judge(
             )
         {
             let head = format!("agent-flow stop-gate: run {run} is not finished — {note}");
-            return if active == Some(false) {
+            let v = if active == Some(false) {
                 Verdict::StopBlock(format!("{head}; this hook blocks once per stop."))
             } else {
                 Verdict::StopNote(format!("{head}."))
             };
+            return (v, ReasonCode::StopGateDueRunningNote);
         }
         if active == Some(false) {
-            return Verdict::StopBlock(format!(
-                "agent-flow stop-gate: run {run} is not finished — {why}. Before you end, run `{resume}` as a \
-                 single direct command (it takes that step and reports where the run stands); this hook blocks \
-                 once per stop."
-            ));
+            return (
+                Verdict::StopBlock(format!(
+                    "agent-flow stop-gate: run {run} is not finished — {why}. Before you end, run `{resume}` as a \
+                     single direct command (it takes that step and reports where the run stands); this hook blocks \
+                     once per stop."
+                )),
+                ReasonCode::StopGateDueBlocked,
+            );
         }
-        return Verdict::StopNote(format!(
-            "agent-flow stop-gate: not blocking again (one block per stop) — run {run} is not finished: {why}; \
-             run `{resume}`."
-        ));
+        return (
+            Verdict::StopNote(format!(
+                "agent-flow stop-gate: not blocking again (one block per stop) — run {run} is not finished: {why}; \
+                 run `{resume}`."
+            )),
+            ReasonCode::StopGateDueBlocked,
+        );
     }
     // 2026-11-12 (§33.7, Stage 3b: 21 of 23 sessions that never received
     // their rework render ended on a stop line that said neither where the
@@ -145,19 +156,25 @@ pub fn judge(
     if decision == Decision::Render && unhanded {
         let path = node_path(records);
         if active == Some(false) {
-            return Verdict::StopBlock(format!(
-                "agent-flow stop-gate: run {run} waits for this session's step at node {path}, and the render of \
-                 that step has not reached this session yet (it says what to do; after a review it carries the \
-                 reviewers' findings under 'Rework reasons'). Run `{resume}` — in any form: the agent-flow hook \
-                 adds the render and its attempt token after that command — then do the step before you end; \
-                 this hook blocks once per stop."
-            ));
+            return (
+                Verdict::StopBlock(format!(
+                    "agent-flow stop-gate: run {run} waits for this session's step at node {path}, and the render of \
+                     that step has not reached this session yet (it says what to do; after a review it carries the \
+                     reviewers' findings under 'Rework reasons'). Run `{resume}` — in any form: the agent-flow hook \
+                     adds the render and its attempt token after that command — then do the step before you end; \
+                     this hook blocks once per stop."
+                )),
+                ReasonCode::StopGateRenderUnhandedBlocked,
+            );
         }
-        return Verdict::StopNote(format!(
-            "agent-flow stop-gate: not blocking again (one block per stop) — run {run} waits for this session's \
-             step at node {path} and its render has not reached this session yet: run `{resume}` (the hook adds \
-             the render after it); ending the session now leaves the run there (`{status}`)."
-        ));
+        return (
+            Verdict::StopNote(format!(
+                "agent-flow stop-gate: not blocking again (one block per stop) — run {run} waits for this session's \
+                 step at node {path} and its render has not reached this session yet: run `{resume}` (the hook adds \
+                 the render after it); ending the session now leaves the run there (`{status}`)."
+            )),
+            ReasonCode::StopGateRenderUnhandedBlocked,
+        );
     }
     // 2026-11-08 (#12 O-12, Stage 3 pilot: 4 of 6 on runs ended on a note at
     // a render of their own step): a render of this session's plan or work
@@ -175,17 +192,23 @@ pub fn judge(
             )
         };
         if active == Some(false) {
-            return Verdict::StopBlock(format!(
-                "agent-flow stop-gate: run {run} waits for this session's step: {step}. Do that step before \
-                 you end; this hook blocks once per stop."
-            ));
+            return (
+                Verdict::StopBlock(format!(
+                    "agent-flow stop-gate: run {run} waits for this session's step: {step}. Do that step before \
+                     you end; this hook blocks once per stop."
+                )),
+                ReasonCode::StopGateRenderBlocked,
+            );
         }
-        return Verdict::StopNote(format!(
-            "agent-flow stop-gate: not blocking again (one block per stop) — run {run} waits for this \
-             session's step: {step}; ending the session now leaves the run there (`{status}`)."
-        ));
+        return (
+            Verdict::StopNote(format!(
+                "agent-flow stop-gate: not blocking again (one block per stop) — run {run} waits for this \
+                 session's step: {step}; ending the session now leaves the run there (`{status}`)."
+            )),
+            ReasonCode::StopGateRenderBlocked,
+        );
     }
-    let detail = crate::project::detail(ws, records, &decision);
+    let detail = crate::project::detail(run, ws, records, &decision);
     let reason = crate::project::reason_word(&decision);
     let message = match &decision {
         Decision::Wait {
@@ -209,5 +232,8 @@ pub fn judge(
         Decision::Pause => format!("agent-flow: run {run} is paused — `{status}`"),
         _ => format!("agent-flow: run {run} has no step to take here — `{status}`"),
     };
-    Verdict::StopNote(message)
+    (
+        Verdict::StopNote(message),
+        ReasonCode::StopGateFallbackNoted,
+    )
 }

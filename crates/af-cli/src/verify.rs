@@ -1244,7 +1244,7 @@ impl Sandbox<'_> {
         if self.has_refused() || af_sandbox::interrupted() {
             return false;
         }
-        let crate::scope::WorkScopeContext::OutsideScoped { .. } = self.scope_ctx else {
+        let crate::scope::WorkScopeContext::PerInvocation { .. } = self.scope_ctx else {
             return true;
         };
         if crate::seams::disabled("spawn_gate") {
@@ -1361,14 +1361,15 @@ impl Sandbox<'_> {
         };
         if matches!(
             self.scope_ctx,
-            crate::scope::WorkScopeContext::Unscoped | crate::scope::WorkScopeContext::InWorkerLeaf
+            crate::scope::WorkScopeContext::Unscoped
+                | crate::scope::WorkScopeContext::InWorkerLeaf { .. }
         ) && let Err(err) = crate::scope::check_run_live(self.dir, self.common, self.run)
         {
             *self.refused.borrow_mut() = Some(err);
             return Exec::Unavailable("run_not_live".into());
         }
         let exec_res = match self.scope_ctx {
-            crate::scope::WorkScopeContext::OutsideScoped {
+            crate::scope::WorkScopeContext::PerInvocation {
                 resolved,
                 in_control_leaf,
                 takeover_on_drop,
@@ -1381,26 +1382,30 @@ impl Sandbox<'_> {
                 } else {
                     format!("{role}-{}-{inv}", self.job_seq)
                 };
-                match crate::scope::execute_in_run_leaf(
-                    self.dir,
-                    self.leader,
-                    self.common,
-                    self.run,
+                let leaf_ctx = crate::scope::LeafRunContext {
+                    dir: self.dir,
+                    leader: self.leader,
+                    common: self.common,
+                    run: self.run,
                     resolved,
-                    *in_control_leaf,
-                    takeover_on_drop.as_ref(),
-                    &leaf_name,
+                    in_control_leaf: *in_control_leaf,
+                    takeover_on_drop: takeover_on_drop.as_ref(),
+                };
+                let leaf_spec = crate::scope::LeafExecSpec {
+                    leaf_name: &leaf_name,
                     role,
-                    self.backend,
-                    &profile,
-                    &self.protect,
+                    backend: self.backend,
+                    profile: &profile,
+                    protected_parents: &self.protect,
                     argv,
                     limits,
-                    &mut |_, _| {},
-                ) {
+                    task_admission: None,
+                };
+                match crate::scope::execute_in_run_leaf(&leaf_ctx, leaf_spec, &mut |_, _| Ok(())) {
                     crate::scope::LeafExecResult::Ran {
                         outcome,
                         leaf_cleaned,
+                        ..
                     } => {
                         if !leaf_cleaned {
                             self.leaf_cleanup_failed.set(true);
@@ -1426,20 +1431,39 @@ impl Sandbox<'_> {
                     }
                 }
             }
-            crate::scope::WorkScopeContext::InWorkerLeaf
-            | crate::scope::WorkScopeContext::Unscoped => {
+            crate::scope::WorkScopeContext::InWorkerLeaf { scope_env } => {
+                profile.env.retain(|(key, _)| {
+                    !matches!(key.as_str(), "AF_RUN" | "AF_SCOPE_LEAF" | "AF_SCOPE_ORIGIN")
+                });
+                profile.env.extend(scope_env.iter().cloned());
+                let mut on_start = |_pid: u32, _start: Option<u64>| {};
+                af_sandbox::execute_observed_checked(
+                    self.backend,
+                    &profile,
+                    &self.protect,
+                    argv,
+                    limits,
+                    af_sandbox::ObservedLaunch {
+                        in_worker_leaf: true,
+                        on_start: &mut on_start,
+                        before_spawn: &mut || {
+                            crate::scope::check_run_live(self.dir, self.common, self.run).map_err(
+                                |err| {
+                                    *self.refused.borrow_mut() = Some(err);
+                                    io::Error::other("verify launch refused")
+                                },
+                            )
+                        },
+                    },
+                )
+            }
+            crate::scope::WorkScopeContext::Unscoped => {
                 let mut pidfile_guard = ChildReceiptGuard(None);
-                let child_pidfile =
-                    matches!(self.scope_ctx, crate::scope::WorkScopeContext::Unscoped).then(|| {
-                        let seq = self.leaf_seq.get();
-                        self.leaf_seq.set(seq.saturating_add(1));
-                        self.job_dir.join("ctl").join(format!("verify-{seq}"))
-                    });
+                let seq = self.leaf_seq.get();
+                self.leaf_seq.set(seq.saturating_add(1));
+                let child_pidfile = self.job_dir.join("ctl").join(format!("verify-{seq}"));
                 let mut on_start = |pid: u32, start: Option<u64>| {
-                    let Some(ref pidfile) = child_pidfile else {
-                        return;
-                    };
-                    if fs::write(pidfile, format!("{pid}:{}", start.unwrap_or(0))).is_err() {
+                    if fs::write(&child_pidfile, format!("{pid}:{}", start.unwrap_or(0))).is_err() {
                         kill_session_members(pid);
                         *self.refused.borrow_mut() = Some((
                             "verify directory removed while run is held or paused".to_owned(),
@@ -1447,7 +1471,7 @@ impl Sandbox<'_> {
                         ));
                         return;
                     }
-                    pidfile_guard.0 = Some(pidfile.clone());
+                    pidfile_guard.0 = Some(child_pidfile.clone());
                     if let Err(err) = crate::scope::check_run_live(self.dir, self.common, self.run)
                     {
                         kill_session_members(pid);
@@ -1461,10 +1485,7 @@ impl Sandbox<'_> {
                     argv,
                     limits,
                     af_sandbox::ObservedLaunch {
-                        in_worker_leaf: matches!(
-                            self.scope_ctx,
-                            crate::scope::WorkScopeContext::InWorkerLeaf
-                        ),
+                        in_worker_leaf: false,
                         on_start: &mut on_start,
                         before_spawn: &mut || {
                             crate::scope::check_run_live(self.dir, self.common, self.run).map_err(
@@ -1483,7 +1504,8 @@ impl Sandbox<'_> {
         }
         if matches!(
             self.scope_ctx,
-            crate::scope::WorkScopeContext::Unscoped | crate::scope::WorkScopeContext::InWorkerLeaf
+            crate::scope::WorkScopeContext::Unscoped
+                | crate::scope::WorkScopeContext::InWorkerLeaf { .. }
         ) && let Err(err) = crate::scope::check_run_live(self.dir, self.common, self.run)
         {
             *self.refused.borrow_mut() = Some(err);
@@ -2387,6 +2409,63 @@ fn declared_dir(raw: &str, refuse: &RoRefuse, key: &str) -> Result<PathBuf, Stri
     Ok(real)
 }
 
+fn attach_playwright_browsers_cache_with(
+    inherited: &[(String, String)],
+    ro_refuse: &RoRefuse,
+    npm_provisioned: bool,
+    env: &mut Vec<(String, String)>,
+    read_dirs: &mut Vec<PathBuf>,
+) {
+    if !npm_provisioned {
+        return;
+    }
+    let Some((_, raw)) = inherited
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PLAYWRIGHT_BROWSERS_PATH")
+    else {
+        return;
+    };
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw == "0"
+        || secret_shaped(raw).is_some()
+        || secret_shaped(&format!("PLAYWRIGHT_BROWSERS_PATH={raw}")).is_some()
+        || !(Path::new(raw).is_absolute() || raw.starts_with("~/"))
+    {
+        return;
+    }
+    let Ok(real) = declared_dir(raw, ro_refuse, "playwright_browsers") else {
+        return;
+    };
+    if fs::symlink_metadata(real.join(".git")).is_ok()
+        || CREDENTIAL_FILES
+            .iter()
+            .any(|f| fs::symlink_metadata(real.join(f)).is_ok())
+    {
+        return;
+    }
+    if !read_dirs.contains(&real) {
+        read_dirs.push(real.clone());
+    }
+    venv::put(env, "PLAYWRIGHT_BROWSERS_PATH", path_str(&real));
+}
+
+fn attach_playwright_browsers_cache(
+    job: &Job<'_>,
+    prov: &Provisioned,
+    env: &mut Vec<(String, String)>,
+    read_dirs: &mut Vec<PathBuf>,
+) {
+    attach_playwright_browsers_cache_with(
+        job.inherited,
+        &job.ro_refuse,
+        prov.node_bin.is_some() && job.tools.npm.is_some(),
+        env,
+        read_dirs,
+    );
+}
+
 /// `path` as a real directory: a symlink or a file there is removed first
 /// (a gate may have replaced it — the run cache is writable to gates).
 fn real_dir(path: &Path) -> io::Result<()> {
@@ -3098,6 +3177,7 @@ fn run_stack(
     // An npm-provisioned stack reads the npm package of the node pin.
     if let (Some(_), Some(npm)) = (&prov.node_bin, &job.tools.npm) {
         read_dirs.push(npm.package.clone());
+        attach_playwright_browsers_cache(job, &prov, &mut base_env, &mut read_dirs);
     }
     let bail_stack = |reason: &str, tools_used: Vec<&'static str>| {
         (
@@ -3682,6 +3762,7 @@ fn run_observe_gate(
     let mut prov = provisioned(lock.as_ref(), stack);
     if let (Some(_), Some(npm)) = (&prov.node_bin, &job.tools.npm) {
         read_dirs.push(npm.package.clone());
+        attach_playwright_browsers_cache(job, &prov, &mut env, &mut read_dirs);
     }
     let decl = stack.gradle.as_ref().filter(|_| {
         gate_may_use_jvm(g, &layout.checkout, &stack.pin.root)
@@ -4629,7 +4710,10 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         );
         let is_outside_scoped = matches!(
             scope_ctx.as_ref(),
-            Some(crate::scope::WorkScopeContext::OutsideScoped { .. })
+            Some(crate::scope::WorkScopeContext::PerInvocation {
+                in_worker_leaf: false,
+                ..
+            })
         );
         let stack_ids: Vec<String> = members.iter().map(|m| m.pin.id.clone()).collect();
         let job_ts = crate::now_rfc3339();
@@ -4923,6 +5007,84 @@ const SKIP_MARKERS: [&str; 6] = [
     "@skip",
 ];
 
+fn parse_name_status_z(status: &[u8], test_patterns: &[String]) -> (Vec<String>, Vec<String>) {
+    let fields: Vec<&[u8]> = status
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .collect();
+    let mut raw_changed: Vec<&[u8]> = Vec::new();
+    let mut raw_deleted: Vec<&[u8]> = Vec::new();
+    for pair in fields.chunks_exact(2) {
+        let kind = pair[0];
+        let path = pair[1];
+        let encoded = af_core::paths::encode(path);
+        if kind.starts_with(b"D") && af_evidence::glob::any(test_patterns, &encoded) {
+            raw_deleted.push(path);
+        }
+        raw_changed.push(path);
+    }
+    raw_changed.sort_unstable();
+    raw_changed.dedup();
+    raw_deleted.sort_unstable();
+    raw_deleted.dedup();
+    (
+        raw_changed
+            .into_iter()
+            .map(af_core::paths::encode)
+            .collect(),
+        raw_deleted
+            .into_iter()
+            .map(af_core::paths::encode)
+            .collect(),
+    )
+}
+
+fn parse_test_diff_flags(diff: &[u8], test_patterns: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut skips: Vec<String> = Vec::new();
+    let mut asserts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    let (mut file, mut in_hunk) = (String::new(), false);
+    for raw_line in diff.split(|b| *b == b'\n') {
+        if raw_line.starts_with(b"diff --git ") {
+            in_hunk = false;
+            file.clear();
+            continue;
+        }
+        if !in_hunk {
+            if let Some(path) = raw_line.strip_prefix(b"+++ b/") {
+                file = af_core::paths::encode(path);
+            } else if raw_line.starts_with(b"@@") {
+                in_hunk = true;
+            }
+            continue;
+        }
+        let line = String::from_utf8_lossy(raw_line);
+        if line.starts_with("@@")
+            || file.is_empty()
+            || !af_evidence::glob::any(test_patterns, &file)
+        {
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            if SKIP_MARKERS.iter().any(|m| added.contains(m)) && !skips.contains(&file) {
+                skips.push(file.clone());
+            }
+            if added.contains("assert") {
+                *asserts.entry(file.clone()).or_insert(0) += 1;
+            }
+        } else if let Some(removed) = line.strip_prefix('-')
+            && removed.contains("assert")
+        {
+            *asserts.entry(file.clone()).or_insert(0) -= 1;
+        }
+    }
+    let weakened: Vec<String> = asserts
+        .into_iter()
+        .filter(|(_, n)| *n < 0)
+        .map(|(f, _)| f)
+        .collect();
+    (skips, weakened)
+}
+
 /// `evidence.integrity` for `sha` (§9 integrity, v2.10.14): the diff
 /// `base_oid..sha` with fixed options — deleted test paths, skip/xfail
 /// markers added in test paths, assert lines lost in test paths, changed
@@ -4952,26 +5114,13 @@ fn integrity_fact(
                 "-z",
                 "--no-renames",
                 "--no-ext-diff",
+                "--ignore-submodules=none",
                 &base,
                 sha,
             ],
         )
         .ok()?;
-    let fields: Vec<String> = status
-        .split(|b| *b == 0)
-        .filter(|f| !f.is_empty())
-        .map(|f| String::from_utf8_lossy(f).into_owned())
-        .collect();
-    let mut changed = Vec::new();
-    let mut deleted = Vec::new();
-    for pair in fields.chunks(2) {
-        if let [kind, path] = pair {
-            if kind.starts_with('D') && af_evidence::glob::any(&tests, path) {
-                deleted.push(path.clone());
-            }
-            changed.push(path.clone());
-        }
-    }
+    let (changed, deleted) = parse_name_status_z(&status, &tests);
     let diff = cx
         .ctl
         .observe(
@@ -4983,49 +5132,13 @@ fn integrity_fact(
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
+                "--ignore-submodules=none",
                 &base,
                 sha,
             ],
         )
         .ok()?;
-    let mut skips: Vec<String> = Vec::new();
-    let mut asserts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-    let (mut file, mut in_hunk) = (String::new(), false);
-    for line in String::from_utf8_lossy(&diff).lines() {
-        if line.starts_with("diff --git ") {
-            in_hunk = false;
-            file.clear();
-            continue;
-        }
-        if !in_hunk {
-            if let Some(path) = line.strip_prefix("+++ b/") {
-                file = path.to_owned();
-            } else if line.starts_with("@@") {
-                in_hunk = true;
-            }
-            continue;
-        }
-        if line.starts_with("@@") || file.is_empty() || !af_evidence::glob::any(&tests, &file) {
-            continue;
-        }
-        if let Some(added) = line.strip_prefix('+') {
-            if SKIP_MARKERS.iter().any(|m| added.contains(m)) && !skips.contains(&file) {
-                skips.push(file.clone());
-            }
-            if added.contains("assert") {
-                *asserts.entry(file.clone()).or_insert(0) += 1;
-            }
-        } else if let Some(removed) = line.strip_prefix('-')
-            && removed.contains("assert")
-        {
-            *asserts.entry(file.clone()).or_insert(0) -= 1;
-        }
-    }
-    let weakened: Vec<String> = asserts
-        .into_iter()
-        .filter(|(_, n)| *n < 0)
-        .map(|(f, _)| f)
-        .collect();
+    let (skips, weakened) = parse_test_diff_flags(&diff, &tests);
     let compositions: Vec<String> = changed
         .iter()
         .filter(|p| {
@@ -5100,6 +5213,7 @@ fn integrity_fact(
     } else {
         af_evidence::write_scope::violations(&changed, &scope)
     };
+    let target = af_evidence::judge::target_changed(&changed);
     let mut flags = Map::new();
     for (name, paths) in [
         ("test_deleted", deleted),
@@ -5108,6 +5222,7 @@ fn integrity_fact(
         ("composition_changed", compositions),
         ("team_pin_changed", team),
         ("write_scope_violation", outside),
+        ("verification_target_changed", target),
     ] {
         if !paths.is_empty() {
             flags.insert(name.to_owned(), json!({"paths": paths}));
@@ -5431,7 +5546,9 @@ mod tests {
 
         for scope_ctx in [
             crate::scope::WorkScopeContext::Unscoped,
-            crate::scope::WorkScopeContext::InWorkerLeaf,
+            crate::scope::WorkScopeContext::InWorkerLeaf {
+                scope_env: Vec::new(),
+            },
         ] {
             let sb = Sandbox {
                 backend: Backend::Seatbelt,
@@ -7992,5 +8109,154 @@ mod k30_r4_tests {
             &["pytest"],
             GateMode::Observe
         )));
+    }
+
+    #[test]
+    fn playwright_browsers_cache_validates_external_dir_and_refuses_unsafe_inputs() {
+        let root = std::env::temp_dir().join(format!("af-pw-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let leader = root.join("repo");
+        let common = leader.join(".git");
+        let state = root.join("state");
+        let valid_cache = home.join(".cache").join("ms-playwright");
+        let git_cache = root.join("with-git");
+        let cred_cache = root.join("with-cred");
+        let parent_of_leader = root.join("wrap");
+        let nested_leader = parent_of_leader.join("inner-repo");
+        for dir in [
+            &home,
+            &common,
+            &state,
+            &valid_cache,
+            &cred_cache,
+            &nested_leader,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::create_dir_all(git_cache.join(".git")).unwrap();
+        fs::write(cred_cache.join("settings.xml"), "<settings/>").unwrap();
+
+        let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let ro_refuse = RoRefuse {
+            inside: vec![canonical(&leader), canonical(&common), canonical(&state)],
+            above: vec![
+                canonical(&leader),
+                canonical(&common),
+                canonical(&state),
+                canonical(&nested_leader),
+                canonical(&home),
+            ],
+            home: Some(home.clone()),
+        };
+
+        let run = |inherited: &[(&str, &str)], npm_provisioned: bool| {
+            let inh: Vec<(String, String)> = inherited
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let mut env = Vec::new();
+            let mut read_dirs = Vec::new();
+            attach_playwright_browsers_cache_with(
+                &inh,
+                &ro_refuse,
+                npm_provisioned,
+                &mut env,
+                &mut read_dirs,
+            );
+            (env, read_dirs)
+        };
+
+        let valid_real = canonical(&valid_cache);
+        let valid_str = valid_cache.to_string_lossy().into_owned();
+        let (env, read_dirs) = run(&[("PLAYWRIGHT_BROWSERS_PATH", &valid_str)], true);
+        assert_eq!(read_dirs, vec![valid_real.clone()]);
+        assert_eq!(
+            env,
+            vec![("PLAYWRIGHT_BROWSERS_PATH".to_owned(), path_str(&valid_real))]
+        );
+
+        let (env_tilde, dirs_tilde) = run(
+            &[("PLAYWRIGHT_BROWSERS_PATH", "~/.cache/ms-playwright")],
+            true,
+        );
+        assert_eq!(dirs_tilde, vec![valid_real.clone()]);
+        assert_eq!(
+            env_tilde,
+            vec![("PLAYWRIGHT_BROWSERS_PATH".to_owned(), path_str(&valid_real))]
+        );
+
+        let (env_non_npm, dirs_non_npm) = run(&[("PLAYWRIGHT_BROWSERS_PATH", &valid_str)], false);
+        assert!(env_non_npm.is_empty());
+        assert!(dirs_non_npm.is_empty());
+
+        let secret = format!("ghp_{}", "a1b2c3d4e5".repeat(4));
+        let cases = [
+            String::new(),
+            "0".to_owned(),
+            "relative/path".to_owned(),
+            root.join("missing").to_string_lossy().into_owned(),
+            secret,
+            home.to_string_lossy().into_owned(),
+            leader.to_string_lossy().into_owned(),
+            common.to_string_lossy().into_owned(),
+            state.to_string_lossy().into_owned(),
+            parent_of_leader.to_string_lossy().into_owned(),
+            git_cache.to_string_lossy().into_owned(),
+            cred_cache.to_string_lossy().into_owned(),
+        ];
+        for bad in cases {
+            let (e, d) = run(&[("PLAYWRIGHT_BROWSERS_PATH", &bad)], true);
+            assert!(e.is_empty(), "{bad:?} leaked env {e:?}");
+            assert!(d.is_empty(), "{bad:?} leaked read_dirs {d:?}");
+        }
+        let (e_unset, d_unset) = run(&[], true);
+        assert!(e_unset.is_empty());
+        assert!(d_unset.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod integrity_path_tests {
+    use super::*;
+
+    #[test]
+    fn non_utf8_and_percent_paths_are_encoded_ordered_and_distinct() {
+        let mut status = Vec::new();
+        for entry in [
+            b"M\0.agent-flow/profiles/bad\xff.yaml\0".as_slice(),
+            b"M\0.agent-flow/profiles/bad\xfe.yaml\0".as_slice(),
+            b"M\0.agent-flow/profiles/a.yaml\0".as_slice(),
+            b"A\0.agent-flow/profiles/100%.yaml\0".as_slice(),
+            b"D\0tests/bad\xff.py\0".as_slice(),
+            b"D\0tests/bad\xfe.py\0".as_slice(),
+        ] {
+            status.extend_from_slice(entry);
+        }
+        let tests = vec!["tests/**".to_owned()];
+        let (changed, deleted) = parse_name_status_z(&status, &tests);
+        assert_eq!(
+            changed,
+            vec![
+                ".agent-flow/profiles/100%25.yaml",
+                ".agent-flow/profiles/a.yaml",
+                ".agent-flow/profiles/bad%FE.yaml",
+                ".agent-flow/profiles/bad%FF.yaml",
+                "tests/bad%FE.py",
+                "tests/bad%FF.py",
+            ]
+        );
+        assert_eq!(deleted, vec!["tests/bad%FE.py", "tests/bad%FF.py"]);
+        assert_eq!(
+            af_evidence::judge::target_changed(&changed),
+            vec![
+                ".agent-flow/profiles/100%25.yaml",
+                ".agent-flow/profiles/a.yaml",
+                ".agent-flow/profiles/bad%FE.yaml",
+                ".agent-flow/profiles/bad%FF.yaml",
+            ]
+        );
     }
 }

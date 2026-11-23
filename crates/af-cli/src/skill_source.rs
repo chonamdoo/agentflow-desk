@@ -511,8 +511,6 @@ impl Tools {
     }
 }
 
-/// The environment the network tools inherit: the proxy, the CA bundle and
-/// the ssh agent — nothing else of the caller's (no `GIT_*`, no curlrc).
 const NET_ENV: [&str; 17] = [
     "HTTPS_PROXY",
     "https_proxy",
@@ -605,7 +603,10 @@ fn first_error(err: &[u8]) -> String {
 
 /// The user's own `credential.helper` values (the one user setting the
 /// application layer's git takes, skill-sources r1 §7.1): read, never run here.
-fn credential_helpers(git: &Path) -> Vec<String> {
+fn credential_helpers(
+    git: &Path,
+    env_var: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<String> {
     let mut command = Command::new(git);
     command
         .args(["config", "--global", "--get-all", "credential.helper"])
@@ -615,7 +616,7 @@ fn credential_helpers(git: &Path) -> Vec<String> {
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1");
     for key in ["HOME", "XDG_CONFIG_HOME"] {
-        if let Some(v) = std::env::var_os(key) {
+        if let Some(v) = env_var(key) {
             command.env(key, v);
         }
     }
@@ -638,11 +639,27 @@ fn git(
     input: Option<Vec<u8>>,
     net: bool,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    let (command, what) = build_git_command(tools, args, net, &|k| std::env::var_os(k))?;
+    spawn(
+        command,
+        &what,
+        input,
+        if net { NET_TIMEOUT } else { LOCAL_TIMEOUT },
+        ss::MAX_ARCHIVE,
+    )
+}
+
+fn build_git_command(
+    tools: &Tools,
+    args: &[&str],
+    net: bool,
+    env_var: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<(Command, String), String> {
     let path = tools.git()?;
     let mut command = Command::new(path);
     command.args(crate::gitctl::CONFIG);
     let helpers = if net {
-        credential_helpers(path)
+        credential_helpers(path, env_var)
     } else {
         Vec::new()
     };
@@ -683,12 +700,12 @@ fn git(
                 std::ffi::OsStr::new("/dev/null")
             },
         );
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = env_var("HOME") {
         command.env("HOME", home);
     }
     if net {
         for key in NET_ENV {
-            if let Some(v) = std::env::var_os(key) {
+            if let Some(v) = env_var(key) {
                 command.env(key, v);
             }
         }
@@ -697,13 +714,7 @@ fn git(
         "git {}",
         args.iter().find(|a| !a.starts_with('-')).unwrap_or(&"")
     );
-    spawn(
-        command,
-        &what,
-        input,
-        if net { NET_TIMEOUT } else { LOCAL_TIMEOUT },
-        ss::MAX_ARCHIVE,
-    )
+    Ok((command, what))
 }
 
 fn git_ok(
@@ -1083,6 +1094,19 @@ pub(crate) fn download(tools: &Tools, url: &str) -> Result<Vec<u8>, String> {
         }
         return std::fs::read(path).map_err(|e| format!("{url}: {e}"));
     }
+    let command = build_curl_command(tools, url, &|k| std::env::var_os(k))?;
+    let (code, out, err) = spawn(command, "curl", None, NET_TIMEOUT, ss::MAX_ARCHIVE)?;
+    if code != 0 {
+        return Err(format!("{url}: curl exited {code}: {}", first_error(&err)));
+    }
+    Ok(out)
+}
+
+fn build_curl_command(
+    tools: &Tools,
+    url: &str,
+    env_var: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Command, String> {
     let curl = tools.curl.as_deref().ok_or_else(|| {
         format!(
             "{url}: an https tarball is fetched by a pinned curl — run `af install --toolchain curl=<abs path>` (nothing searches PATH for it)"
@@ -1121,15 +1145,11 @@ pub(crate) fn download(tools: &Tools, url: &str) -> Result<Vec<u8>, String> {
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C");
     for k in NET_ENV {
-        if let Some(v) = std::env::var_os(k) {
+        if let Some(v) = env_var(k) {
             command.env(k, v);
         }
     }
-    let (code, out, err) = spawn(command, "curl", None, NET_TIMEOUT, ss::MAX_ARCHIVE)?;
-    if code != 0 {
-        return Err(format!("{url}: curl exited {code}: {}", first_error(&err)));
-    }
-    Ok(out)
+    Ok(command)
 }
 
 fn tarball_cache(cache: &Path, sha: &str) -> PathBuf {
@@ -3006,5 +3026,225 @@ mod tests {
     fn cache_busy_prefix_maps_to_exit_code_3() {
         assert_eq!(cache_busy_err("busy: lock held").map(|(_, c)| c), Some(3));
         assert_eq!(cache_busy_err("network timeout"), None);
+    }
+
+    #[test]
+    fn net_env_and_builders_forward_exact_allowed_keys_only() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::ffi::OsString;
+
+        let mut env: BTreeMap<&str, &str> = BTreeMap::new();
+        for key in NET_ENV {
+            env.insert(key, "val");
+        }
+        env.insert("HOME", "/nonexistent-home-for-test");
+        for leak in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_SSH_COMMAND",
+            "CURL_HOME",
+            "AF_TEST_LEAK",
+        ] {
+            env.insert(leak, "leak");
+        }
+        let lookup = |k: &str| env.get(k).map(OsString::from);
+
+        let tools = Tools {
+            git: Some(PathBuf::from("/usr/bin/git")),
+            gitconfig: PathBuf::from("/nonexistent-gitconfig"),
+            curl: Some(PathBuf::from("/usr/bin/curl")),
+        };
+        let net_env: BTreeSet<&str> = NET_ENV.into_iter().collect();
+        assert_eq!(net_env.len(), 17);
+
+        let (git_net_cmd, _) = build_git_command(&tools, &["ls-remote"], true, &lookup).unwrap();
+        let git_net_keys: BTreeSet<String> = git_net_cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
+            .collect();
+        let git_fixed: BTreeSet<String> = [
+            "PATH",
+            "LC_ALL",
+            "HOME",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_GRAFT_FILE",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_CONFIG_GLOBAL",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let expected_git_net: BTreeSet<String> = git_fixed
+            .iter()
+            .cloned()
+            .chain(net_env.iter().map(|s| (*s).to_owned()))
+            .collect();
+        assert_eq!(git_net_keys, expected_git_net);
+
+        let (git_local_cmd, _) = build_git_command(&tools, &["status"], false, &lookup).unwrap();
+        let git_local_keys: BTreeSet<String> = git_local_cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(git_local_keys, git_fixed);
+
+        let curl_cmd =
+            build_curl_command(&tools, "https://example.invalid/skills.tar.gz", &lookup).unwrap();
+        assert_eq!(
+            curl_cmd.get_args().next().and_then(|a| a.to_str()),
+            Some("-q")
+        );
+        let curl_keys: BTreeSet<String> = curl_cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
+            .collect();
+        let expected_curl: BTreeSet<String> = ["PATH", "LC_ALL"]
+            .into_iter()
+            .chain(net_env.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(curl_keys, expected_curl);
+    }
+
+    #[test]
+    fn git_ignores_xdg_and_home_config_attributes_ignore_while_reading_credential_helpers() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+
+        let tmp = std::env::temp_dir().join(format!("af-ss-150-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let xdg = tmp.join("xdg");
+        let home = tmp.join("home");
+        let src = tmp.join("origin");
+        let cache = tmp.join("cache.git");
+        std::fs::create_dir_all(xdg.join("git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+
+        std::fs::write(
+            xdg.join("git/config"),
+            "[url \"https://blocked.invalid/\"]\n\tinsteadOf = file://\n[credential]\n\thelper = /tmp/af-xdg-helper\n",
+        )
+        .unwrap();
+        std::fs::write(xdg.join("git/attributes"), "* filter=poison\n").unwrap();
+        std::fs::write(xdg.join("git/ignore"), "*\n").unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[url \"https://home-blocked.invalid/\"]\n\tinsteadOf = file://\n[credential]\n\thelper = /tmp/af-home-helper\n",
+        )
+        .unwrap();
+
+        let git_bin = PathBuf::from("/usr/bin/git");
+        assert!(git_bin.is_file(), "/usr/bin/git required");
+        let run_raw = |args: &[&str]| {
+            let out = Command::new(&git_bin).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let src_s = src.to_string_lossy().into_owned();
+        run_raw(&["init", "-q", "-b", "main", &src_s]);
+        std::fs::write(src.join("SKILL.md"), "# test skill\n").unwrap();
+        run_raw(&["-C", &src_s, "add", "SKILL.md"]);
+        run_raw(&[
+            "-C",
+            &src_s,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME", home.to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME", xdg.to_string_lossy().into_owned());
+        let lookup = |k: &str| env.get(k).map(OsString::from);
+
+        let tools = Tools {
+            git: Some(git_bin),
+            gitconfig: tmp.join("missing-kit-gitconfig"),
+            curl: None,
+        };
+        let (init_cmd, what) = build_git_command(
+            &tools,
+            &["init", "--bare", "--quiet", &cache.to_string_lossy()],
+            false,
+            &lookup,
+        )
+        .unwrap();
+        let (code, _, err) = spawn(init_cmd, &what, None, LOCAL_TIMEOUT, ss::MAX_ARCHIVE).unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+
+        let dir_arg = format!("--git-dir={}", cache.display());
+        let url = format!("file://{}", src.display());
+        let (fetch_cmd, what) = build_git_command(
+            &tools,
+            &[&dir_arg, "fetch", "--quiet", &url, "+main:refs/af/r/main"],
+            true,
+            &lookup,
+        )
+        .unwrap();
+        let args: Vec<String> = fetch_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter()
+                .any(|a| a == "credential.helper=/tmp/af-home-helper")
+        );
+        let (code, _, err) = spawn(fetch_cmd, &what, None, NET_TIMEOUT, ss::MAX_ARCHIVE).unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+
+        let home_without_gitconfig = tmp.join("home_empty");
+        std::fs::create_dir_all(&home_without_gitconfig).unwrap();
+        let xdg_env = |k: &str| match k {
+            "HOME" => Some(home_without_gitconfig.as_os_str().to_os_string()),
+            "XDG_CONFIG_HOME" => Some(xdg.as_os_str().to_os_string()),
+            _ => None,
+        };
+        let (xdg_cmd, _) = build_git_command(
+            &tools,
+            &[&dir_arg, "fetch", "--quiet", &url, "+main:refs/af/r/main"],
+            true,
+            &xdg_env,
+        )
+        .unwrap();
+        let xdg_args: Vec<String> = xdg_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            xdg_args
+                .iter()
+                .any(|a| a == "credential.helper=/tmp/af-xdg-helper")
+        );
+
+        let (ls_cmd, what) = build_git_command(
+            &tools,
+            &[
+                &dir_arg,
+                "ls-tree",
+                "-r",
+                "-z",
+                "--full-tree",
+                "refs/af/r/main",
+            ],
+            false,
+            &lookup,
+        )
+        .unwrap();
+        let (code, out, _) = spawn(ls_cmd, &what, None, LOCAL_TIMEOUT, ss::MAX_ARCHIVE).unwrap();
+        assert_eq!(code, 0);
+        assert!(String::from_utf8_lossy(&out).contains("SKILL.md"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

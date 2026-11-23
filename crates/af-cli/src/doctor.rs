@@ -12,8 +12,9 @@
 //! (#295).
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use af_core::ledger::Record;
 use af_core::record::Payload;
@@ -453,6 +454,226 @@ fn sandbox_checks(backend: af_sandbox::Backend, out: &mut Vec<Check>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn detect_macos_developer_dir() -> Option<PathBuf> {
+    if let Ok(target) = fs::read_link("/private/var/db/xcode_select_link") {
+        return Some(target);
+    }
+    let output = std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .env_remove("DEVELOPER_DIR")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_within_macos_system_read(path: &Path) -> bool {
+    af_sandbox::profile::MACOS_SYSTEM_READ
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_apple_developer_shim(name: &str, raw_path: &Path) -> bool {
+    matches!(name, "git" | "python") && raw_path.starts_with("/usr/bin")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn provider_shebang_uses_apple_python_shim(raw_path: &Path) -> bool {
+    use std::io::Read;
+
+    let Ok(canon) = fs::canonicalize(raw_path) else {
+        return false;
+    };
+    let Ok(fd) = rustix::fs::open(
+        &canon,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(st) = rustix::fs::fstat(&fd) else {
+        return false;
+    };
+    if (st.st_mode & 0o170000) != 0o100000 {
+        return false;
+    }
+    let file = fs::File::from(fd);
+    let mut buf = Vec::with_capacity(256);
+    if file.take(256).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let first_line = buf.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let Ok(line) = std::str::from_utf8(first_line) else {
+        return false;
+    };
+    let Some(rest) = line.trim_end_matches('\r').strip_prefix("#!") else {
+        return false;
+    };
+    let mut parts = rest.split_ascii_whitespace();
+    match parts.next() {
+        Some("/usr/bin/python3" | "/usr/bin/python") => true,
+        Some("/usr/bin/env") => parts
+            .find(|tok| !tok.starts_with('-'))
+            .is_some_and(|tok| matches!(tok, "python" | "python3")),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sibling_dylib_dir(raw_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let real = fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
+    if is_within_macos_system_read(&real)
+        || real.starts_with("/usr")
+        || real.starts_with("/bin")
+        || real.starts_with("/sbin")
+    {
+        return None;
+    }
+    let bin_dir = real.parent()?;
+    let prefix = bin_dir.parent()?;
+    let lib_dir = prefix.join("lib");
+    let entries = fs::read_dir(&lib_dir).ok()?;
+    let has_dylib = entries
+        .flatten()
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "dylib"));
+    if has_dylib {
+        Some((bin_dir.to_path_buf(), lib_dir))
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_verify_limit_checks(
+    backend: af_sandbox::Backend,
+    kit: &serde_json::Map<String, Value>,
+    network_isolated: bool,
+    active_developer_dir: Option<&Path>,
+    out: &mut Vec<Check>,
+) {
+    if !backend.is_available() {
+        return;
+    }
+    if !network_isolated {
+        out.push(check(
+            "sandbox.verify_network",
+            Info,
+            "verify_network",
+            "macOS lacks Linux network namespaces — verify gates with network: none fall back to the host network (inherit; W-NET)",
+            "run verify on Linux for network: none isolation",
+        ));
+    }
+    if !backend.scope() {
+        out.push(check(
+            "sandbox.managed_worker",
+            Info,
+            "managed_worker",
+            "macOS Seatbelt does not provide scoped managed_worker confinement (scope: false; only verify and reviewer profiles are launchable)",
+            "run managed_worker confinement on Linux with Landlock ABI >= 6",
+        ));
+    }
+    if let Some(dev_dir) = active_developer_dir
+        && !is_within_macos_system_read(dev_dir)
+    {
+        let mut warned_shim = false;
+        if let Some(toolchain) = kit.get("toolchain").and_then(Value::as_object) {
+            for (name, pin) in toolchain {
+                let Some(path) = pin.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                if is_apple_developer_shim(name, Path::new(path)) {
+                    warned_shim = true;
+                    let clt_bin = if name == "python" { "python3" } else { name };
+                    out.push(check(
+                        "sandbox.macos_xcode_shim",
+                        Warning,
+                        name.clone(),
+                        format!(
+                            "pinned {name} ({path}) is an Apple xcrun shim targeting {}, outside Seatbelt MACOS_SYSTEM_READ — verify fails with toolchain_unreadable (libxcrun.dylib blocked)",
+                            dev_dir.display()
+                        ),
+                        format!(
+                            "sudo xcode-select -s /Library/Developer/CommandLineTools or af install --toolchain {name}=/Library/Developer/CommandLineTools/usr/bin/{clt_bin}"
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(providers) = kit.get("providers").and_then(Value::as_object) {
+            for (name, pin) in providers {
+                let Some(path) = pin.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                if provider_shebang_uses_apple_python_shim(Path::new(path)) {
+                    warned_shim = true;
+                    out.push(check(
+                        "sandbox.macos_xcode_shim",
+                        Warning,
+                        name.clone(),
+                        format!(
+                            "pinned provider {name} ({path}) invokes /usr/bin/python3 shim targeting {}, outside Seatbelt MACOS_SYSTEM_READ — review fails with review_unavailable (libxcrun.dylib blocked)",
+                            dev_dir.display()
+                        ),
+                        "sudo xcode-select -s /Library/Developer/CommandLineTools or pin a reviewer CLI that does not invoke /usr/bin/python3",
+                    ));
+                }
+            }
+        }
+        if !warned_shim {
+            out.push(check(
+                "sandbox.macos_xcode_shim",
+                Info,
+                "xcode-select",
+                format!(
+                    "active developer directory {} is outside Seatbelt MACOS_SYSTEM_READ — /usr/bin/* xcrun shims (python3, git) fail inside Seatbelt verify and review",
+                    dev_dir.display()
+                ),
+                "sudo xcode-select -s /Library/Developer/CommandLineTools",
+            ));
+        }
+    }
+    if let Some(toolchain) = kit.get("toolchain").and_then(Value::as_object) {
+        for name in ["git", "python", "uv", "node"] {
+            let Some(path) = toolchain
+                .get(name)
+                .and_then(|pin| pin.get("path"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if let Some((bin_dir, lib_dir)) = sibling_dylib_dir(Path::new(path)) {
+                let clt_bin = if name == "python" { "python3" } else { name };
+                out.push(check(
+                    "sandbox.macos_toolchain_rpath",
+                    Warning,
+                    name,
+                    format!(
+                        "pinned {name} ({path}) has sibling shared libraries under {} outside Seatbelt toolchain read_dirs ({}) — @rpath loads fail with toolchain_unreadable",
+                        lib_dir.display(),
+                        bin_dir.display()
+                    ),
+                    format!(
+                        "af install --toolchain {name}=/Library/Developer/CommandLineTools/usr/bin/{clt_bin}"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 fn reviewer_checks(
     record: &KitRecord,
     profile: &Value,
@@ -515,24 +736,23 @@ pub fn retirement(
     Some(check("pricing.retirement", Warning, model, message, fix))
 }
 
-fn pricing_checks(
+fn pinned_retirement_targets(
     runs: &[(String, Vec<Record>)],
     profile: Option<&Value>,
-    today: i64,
-    out: &mut Vec<Check>,
-) -> Result<(), String> {
-    let pricing = crate::host::pricing().map_err(|(e, _)| e)?;
+) -> Vec<(String, String, String)> {
     let mut pinned: Vec<(String, String, String)> = Vec::new();
     for (run, records) in runs {
         for r in records {
             if let Payload::RunCreated(created) = &r.payload {
                 for p in &created.providers {
+                    if p.role != "worker" {
+                        continue;
+                    }
                     pinned.push((
                         p.model.clone(),
-                        format!("{} of run {run}", p.role),
+                        format!("worker of run {run}"),
                         format!(
-                            "af abort --run {run}, then af start --model {}=<another model>",
-                            p.role
+                            "af abort --run {run}, then af start --model worker=<another model>"
                         ),
                     ));
                 }
@@ -552,6 +772,17 @@ fn pricing_checks(
             }
         }
     }
+    pinned
+}
+
+fn pricing_checks(
+    runs: &[(String, Vec<Record>)],
+    profile: Option<&Value>,
+    today: i64,
+    out: &mut Vec<Check>,
+) -> Result<(), String> {
+    let pricing = crate::host::pricing().map_err(|(e, _)| e)?;
+    let pinned = pinned_retirement_targets(runs, profile);
     for (model, by, fix) in pinned {
         let Some(date) = pricing
             .models
@@ -983,6 +1214,88 @@ fn source_checks(layout: &Layout, record: &KitRecord, refresh: bool, out: &mut V
     }
 }
 
+fn pending_run_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
+    let mut entries = crate::board::pending_run_cleanups_ro(leader, common);
+    if !entries
+        .iter()
+        .any(|entry| entry["pending"][0].as_str() == Some("runs_dir"))
+    {
+        entries.extend(crate::scope::pending_cleanup_entries(leader, common));
+    }
+    entries
+}
+
+pub fn doctor_all() -> Outcome {
+    let env = af_install::state_root::Env::unpinned_from_process();
+    let (sr, source) = af_install::state_root::state_root_and_source(&env)
+        .map_err(|e| (format!("state root: {e}"), 78))?;
+    let projects = crate::registry::active_projects(&sr)?;
+    let machine_digest = crate::tools::machine_digest(&sr);
+
+    let mut projects_json = Vec::new();
+    for (id, registration) in crate::registry::resolve_registrations(&sr, &projects) {
+        let proj = &projects[&id];
+        let (pending, pinned_str, mismatch, kit) = match proj.registration_for_display(registration)
+        {
+            Ok(Some(common)) => {
+                let leader =
+                    af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+                let mut p_entries = Vec::new();
+                match crate::control::pending_request_cleanups(&common) {
+                    Ok(items) => p_entries.extend(items),
+                    Err(e) => {
+                        let msg =
+                            format!("repository control ledger is corrupt or unreadable: {e}");
+                        p_entries.push(json!({"pending": ["control_ledger"], "error": msg}));
+                    }
+                }
+                p_entries.extend(pending_run_cleanup_entries(&leader, &common));
+
+                let pj = crate::registry::read_project_json(&common).ok().flatten();
+                let pin_info = if let Some(ref p) = pj {
+                    let active_canon = fs::canonicalize(&sr).unwrap_or(sr.clone());
+                    let pinned_canon =
+                        fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
+                    (
+                        Some(p.state_root.display().to_string()),
+                        active_canon != pinned_canon,
+                    )
+                } else {
+                    (None, false)
+                };
+                let kit = crate::registry::kit_summary(&common, &leader, machine_digest.as_deref());
+                (p_entries, pin_info.0, pin_info.1, kit)
+            }
+            Ok(None) => continue,
+            Err((error, _)) => (
+                vec![json!({
+                    "pending": ["git_common_dir"],
+                    "error": error,
+                })],
+                None,
+                false,
+                Value::Null,
+            ),
+        };
+        projects_json.push(json!({
+            "id": proj.id,
+            "path": crate::registry::display_registry_path(&proj.path),
+            "pending_cleanup": pending,
+            "kit": kit,
+            "state_root": {
+                "resolved": sr.display().to_string(),
+                "source": source,
+                "pinned": pinned_str,
+                "mismatch": mismatch,
+            }
+        }));
+    }
+    let body = json!({
+        "projects": projects_json,
+    });
+    Ok((crate::line(&body), 0))
+}
+
 pub fn run(refresh: bool) -> Outcome {
     let cwd = crate::cwd()?;
     let common = af_git::common_dir(&cwd)
@@ -1023,6 +1336,8 @@ pub fn run(refresh: bool) -> Outcome {
         }));
     }
     residue_checks(&leader, &mut checks);
+    let (state_root_json, project_json) =
+        project_registration_checks(&leader, &common, &mut checks);
     let Some(record) = record else {
         checks.push(check(
             "kit.installed",
@@ -1045,8 +1360,16 @@ pub fn run(refresh: bool) -> Outcome {
                 vec![json!({"pending": ["control_ledger"], "error": msg})]
             }
         };
+        let gate_openers = collect_gate_openers(&common, &mut checks);
         let (mut body, code) = body(false, hosts, checks);
-        attach_scope_fields(&mut body, &leader, &common, &cwd, pending_cleanup);
+        attach_scope_fields(
+            &mut body,
+            &layout,
+            &cwd,
+            pending_cleanup,
+            gate_openers,
+            (state_root_json, project_json),
+        );
         return Ok((line(&body), code));
     };
     kit_checks(&layout, &record, &mut checks);
@@ -1054,6 +1377,17 @@ pub fn run(refresh: bool) -> Outcome {
     toolchain_checks(&record, &mut checks);
     let backend = crate::review::backend();
     sandbox_checks(backend, &mut checks);
+    #[cfg(target_os = "macos")]
+    {
+        let dev_dir = detect_macos_developer_dir();
+        macos_verify_limit_checks(
+            backend,
+            &record.value,
+            af_sandbox::network::probe().is_ok(),
+            dev_dir.as_deref(),
+            &mut checks,
+        );
+    }
     let runs = active_runs(&layout);
     let pins = record
         .toolchain_path("git")
@@ -1091,18 +1425,167 @@ pub fn run(refresh: bool) -> Outcome {
             vec![json!({"pending": ["control_ledger"], "error": msg})]
         }
     };
+    let gate_openers = collect_gate_openers(&common, &mut checks);
     let (mut body, code) = body(true, hosts, checks);
-    attach_scope_fields(&mut body, &leader, &common, &cwd, pending_cleanup);
+    attach_scope_fields(
+        &mut body,
+        &layout,
+        &cwd,
+        pending_cleanup,
+        gate_openers,
+        (state_root_json, project_json),
+    );
     Ok((line(&body), code))
+}
+
+#[cfg(target_os = "macos")]
+fn collect_gate_openers(common: &Path, checks: &mut Vec<Check>) -> Vec<Value> {
+    let mut out = Vec::new();
+    let runs_dir = common.join("agent-flow").join("runs");
+    let Ok(entries) = std::fs::read_dir(&runs_dir) else {
+        return out;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    let gates: Vec<_> = names
+        .iter()
+        .map(|run| runs_dir.join(run).join("commit.gate"))
+        .collect();
+    let Ok(mut openers) = af_sandbox::groups::find_gate_openers(&gates) else {
+        return out;
+    };
+    for (run_id, gate_path) in names.into_iter().zip(gates) {
+        if let Some(pids) = openers.remove(&gate_path) {
+            let pids_str = pids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            checks.push(check(
+                "scope.gate_openers",
+                Warning,
+                &run_id,
+                format!("commit.gate is held open by process(es): {pids_str}"),
+                format!("inspect or stop holding process(es) ({pids_str}), then re-run `af abort --run {run_id}`"),
+            ));
+            out.push(json!({
+                "run": run_id,
+                "gate": gate_path.display().to_string(),
+                "pids": pids,
+            }));
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+fn collect_gate_openers(_common: &Path, _checks: &mut Vec<Check>) -> Vec<Value> {
+    Vec::new()
+}
+
+fn project_registration_checks(
+    leader: &Path,
+    common: &Path,
+    checks: &mut Vec<Check>,
+) -> (Value, Value) {
+    let env = af_install::state_root::Env::unpinned_from_process();
+    let (active_sr, source) = af_install::state_root::state_root_and_source(&env)
+        .unwrap_or_else(|_| (PathBuf::new(), "unknown"));
+    project_registration_checks_with_active(leader, common, &active_sr, source, checks)
+}
+
+fn project_registration_checks_with_active(
+    leader: &Path,
+    common: &Path,
+    active_sr: &Path,
+    source: &str,
+    checks: &mut Vec<Check>,
+) -> (Value, Value) {
+    let proj_id = match crate::registry::project_id(common) {
+        Ok(id) => id,
+        Err(e) => {
+            checks.push(check(
+                "project.id",
+                Warning,
+                "project",
+                format!("cannot resolve project id: {e}"),
+                "af project add --rebind",
+            ));
+            String::new()
+        }
+    };
+    let (pj, pin_error) = match crate::registry::read_project_json(common) {
+        Ok(pj) => (pj, None),
+        Err((msg, _)) => {
+            checks.push(check(
+                "project.pin",
+                Warning,
+                "project.json",
+                msg.clone(),
+                "inspect <common>/agent-flow/project.json or run `af project add --rebind`",
+            ));
+            (None, Some(msg))
+        }
+    };
+    let (pinned_sr, mismatch) = if let Some(ref p) = pj {
+        let active_canon = fs::canonicalize(active_sr).unwrap_or_else(|_| active_sr.to_path_buf());
+        let pinned_canon = fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
+        (
+            Some(p.state_root.display().to_string()),
+            active_canon != pinned_canon,
+        )
+    } else {
+        (None, false)
+    };
+    let (registered_val, reg_error) = if let Some(err) = pin_error {
+        (Value::Null, Some(err))
+    } else if proj_id.is_empty() {
+        (Value::Null, Some("missing project id".to_owned()))
+    } else {
+        match crate::registry::pin_registered(leader, &proj_id, pj.as_ref()) {
+            Ok(registered) => (json!(registered), None),
+            Err((msg, _)) => {
+                checks.push(check(
+                    "global.control.ledger",
+                    Warning,
+                    "control.jsonl",
+                    msg.clone(),
+                    "inspect <state_root>/control.jsonl",
+                ));
+                (Value::Null, Some(msg))
+            }
+        }
+    };
+    let state_root_json = json!({
+        "resolved": active_sr.display().to_string(),
+        "source": source,
+        "pinned": pinned_sr,
+        "mismatch": mismatch,
+    });
+    let mut project_json = json!({
+        "id": proj_id,
+        "registered": registered_val,
+    });
+    if let Some(err) = reg_error {
+        project_json["error"] = json!(err);
+    }
+    (state_root_json, project_json)
 }
 
 fn attach_scope_fields(
     body: &mut Value,
-    leader: &Path,
-    common: &Path,
+    layout: &Layout,
     cwd: &Path,
     mut req_pending: Vec<Value>,
+    gate_openers: Vec<Value>,
+    (state_root_json, project_json): (Value, Value),
 ) {
+    let leader = &layout.leader;
+    let common = &layout.common;
     let scope = crate::scope::doctor_scope_json(leader, common, cwd);
     let self_info = crate::scope::doctor_self_json();
     // Union board & scope pending entries per run ID so neither hides the other (#158 M10).
@@ -1114,10 +1597,7 @@ fn attach_scope_fields(
         ),
     > = BTreeMap::new();
     let mut other_entries = Vec::new();
-    for entry in crate::board::pending_run_cleanups_ro(leader, common)
-        .into_iter()
-        .chain(crate::scope::pending_cleanup_entries(leader, common))
-    {
+    for entry in pending_run_cleanup_entries(leader, common) {
         if let Some(rid) = entry["run"].as_str() {
             let (p_set, r_set) = by_run.entry(rid.to_owned()).or_default();
             if let Some(arr) = entry["pending"].as_array() {
@@ -1162,6 +1642,12 @@ fn attach_scope_fields(
         doc.insert("self".to_owned(), self_info);
         doc.insert("limits".to_owned(), limits);
         doc.insert("pending_cleanup".to_owned(), pending);
+        #[cfg(target_os = "macos")]
+        doc.insert("gate_openers".to_owned(), Value::Array(gate_openers));
+        #[cfg(not(target_os = "macos"))]
+        let _ = gate_openers;
+        doc.insert("state_root".to_owned(), state_root_json);
+        doc.insert("project".to_owned(), project_json);
     }
 }
 
@@ -1260,6 +1746,63 @@ mod tests {
     }
 
     #[test]
+    fn pricing_checks_skips_legacy_reviewer_provider_pin_and_keeps_worker_fix() {
+        let run = "0194b8c0-1234-7000-8000-000000000001";
+        let genesis = af_core::ledger::seal_genesis(
+            run,
+            json!({
+                "schema": 1,
+                "run": run,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": {"kind": "human"},
+                "type": "run.created",
+                "payload": {
+                    "kit_version": "2.0.0-alpha.0",
+                    "render_format": "1",
+                    "pricing_digest": "0".repeat(64),
+                    "prompt_protocol_digest": "0".repeat(64),
+                    "providers": [
+                        {"role": "worker", "model": "claude-sonnet-5-5"},
+                        {"role": "reviewer", "model": "claude-opus-5-5"}
+                    ],
+                    "host_compat": {"host": "claude", "registered": false, "roles": []},
+                    "enforcement": "none",
+                    "integration_base_oid": "0".repeat(40),
+                    "cost": {"coverage": "controller_spawned_only"}
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        let records = af_core::read(&genesis, run).ledger.records;
+        let profile = json!({
+            "execution": {
+                "reviewers": [
+                    {"candidates": [{"provider": "claude", "model": "claude-opus-5-5"}]}
+                ]
+            }
+        });
+        let targets = pinned_retirement_targets(&[(run.to_owned(), records)], Some(&profile));
+        assert_eq!(
+            targets,
+            vec![
+                (
+                    "claude-sonnet-5-5".to_owned(),
+                    format!("worker of run {run}"),
+                    format!("af abort --run {run}, then af start --model worker=<another model>"),
+                ),
+                (
+                    "claude-opus-5-5".to_owned(),
+                    "a reviewer candidate of the next start".to_owned(),
+                    "af stack check".to_owned(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn rows_are_sorted_deduplicated_and_rc_follows_warnings() {
         let rows = vec![
             check("toolchain.pin", Info, "git", "b", "af install"),
@@ -1311,6 +1854,98 @@ mod tests {
     }
 
     #[test]
+    fn project_registration_checks_reflect_ledger_and_errors() {
+        let base_raw = std::env::temp_dir().join(format!("af-doc-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_raw);
+        fs::create_dir_all(base_raw.join("repo/.git/objects")).unwrap();
+        fs::write(base_raw.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(base_raw.join("s1")).unwrap();
+        let base = fs::canonicalize(&base_raw).unwrap();
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let s1 = base.join("s1");
+        let id = crate::registry::project_id(&common).unwrap();
+
+        let seal = |mut rec: Value| -> Value {
+            let h = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&rec));
+            rec["hash"] = json!(h);
+            rec
+        };
+        let genesis = seal(json!({
+            "seq": 1,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "control.created",
+            "prev_hash": "0".repeat(64),
+            "payload": {"schema": 1, "scope": "global"}
+        }));
+        let added = seal(json!({
+            "seq": 2,
+            "ts": "2026-11-23T00:00:01Z",
+            "type": "project.added",
+            "prev_hash": genesis["hash"],
+            "payload": {"id": id, "path": leader, "by": "ci"}
+        }));
+        let removed = seal(json!({
+            "seq": 3,
+            "ts": "2026-11-23T00:00:02Z",
+            "type": "project.removed",
+            "prev_hash": added["hash"],
+            "payload": {"id": id, "path": leader, "by": "ci"}
+        }));
+
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        fs::write(
+            common.join("agent-flow/project.json"),
+            json!({"schema": 1, "id": id, "state_root": s1}).to_string(),
+        )
+        .unwrap();
+        fs::write(s1.join("control.jsonl"), format!("{genesis}\n{added}\n")).unwrap();
+
+        let mut checks = Vec::new();
+        let (_, proj_active) =
+            project_registration_checks_with_active(&leader, &common, &s1, "env", &mut checks);
+        assert_eq!(proj_active["registered"], true);
+        assert!(checks.is_empty(), "{checks:?}");
+
+        fs::write(
+            s1.join("control.jsonl"),
+            format!("{genesis}\n{added}\n{removed}\n"),
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        let (_, proj_removed) =
+            project_registration_checks_with_active(&leader, &common, &s1, "env", &mut checks);
+        assert_eq!(proj_removed["registered"], false);
+        assert!(checks.is_empty(), "{checks:?}");
+
+        fs::write(s1.join("control.jsonl"), "{corrupt").unwrap();
+        let mut checks = Vec::new();
+        let (_, proj_corrupt_ledger) =
+            project_registration_checks_with_active(&leader, &common, &s1, "env", &mut checks);
+        assert!(proj_corrupt_ledger["registered"].is_null());
+        assert!(proj_corrupt_ledger["error"].is_string());
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.id == "global.control.ledger" && c.severity == Warning)
+        );
+
+        fs::write(common.join("agent-flow/project.json"), "{corrupt").unwrap();
+        let mut checks = Vec::new();
+        let (_, proj_corrupt_pin) =
+            project_registration_checks_with_active(&leader, &common, &s1, "env", &mut checks);
+        assert!(proj_corrupt_pin["registered"].is_null());
+        assert!(proj_corrupt_pin["error"].is_string());
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.id == "project.pin" && c.severity == Warning)
+        );
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn every_registering_host_has_the_one_verifier() {
         for host in ["claude", "codex", "omp", "pi"] {
             assert!(verifier(host).is_some(), "{host}");
@@ -1318,5 +1953,152 @@ mod tests {
         for host in ["generic", "other"] {
             assert!(verifier(host).is_none(), "{host}");
         }
+    }
+
+    #[test]
+    fn macos_verify_limit_checks_reports_network_scope_and_xcode_shims() {
+        let base = std::env::temp_dir().join(format!("af-doc-macos-shim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let py_rev = base.join("claude");
+        fs::write(&py_rev, "#!/usr/bin/python3 -I\nprint('ok')\n").unwrap();
+        let clt_rev = base.join("codex");
+        fs::write(
+            &clt_rev,
+            "#!/Library/Developer/CommandLineTools/usr/bin/python3\nprint('ok')\n",
+        )
+        .unwrap();
+
+        let xcode = Path::new("/Applications/Xcode.app/Contents/Developer");
+        let kit_shims = json!({
+            "toolchain": {
+                "git": {"path": "/usr/bin/git"},
+                "python": {"path": "/usr/bin/python3"},
+            },
+            "providers": {
+                "claude": {"path": py_rev},
+                "codex": {"path": clt_rev},
+            }
+        });
+        let mut checks = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Seatbelt,
+            kit_shims.as_object().unwrap(),
+            false,
+            Some(xcode),
+            &mut checks,
+        );
+        assert!(checks.iter().any(|c| {
+            c.id == "sandbox.verify_network" && c.severity == Info && c.subject == "verify_network"
+        }));
+        assert!(checks.iter().any(|c| {
+            c.id == "sandbox.managed_worker" && c.severity == Info && c.subject == "managed_worker"
+        }));
+        let shim_subjects: Vec<(&str, Severity)> = checks
+            .iter()
+            .filter(|c| c.id == "sandbox.macos_xcode_shim")
+            .map(|c| (c.subject.as_str(), c.severity))
+            .collect();
+        assert!(
+            shim_subjects.contains(&("git", Warning)),
+            "{shim_subjects:?}"
+        );
+        assert!(
+            shim_subjects.contains(&("python", Warning)),
+            "{shim_subjects:?}"
+        );
+        assert!(
+            shim_subjects.contains(&("claude", Warning)),
+            "{shim_subjects:?}"
+        );
+        assert!(
+            !shim_subjects.iter().any(|(s, _)| *s == "codex"),
+            "{shim_subjects:?}"
+        );
+
+        let kit_clt = json!({
+            "toolchain": {
+                "git": {"path": "/Library/Developer/CommandLineTools/usr/bin/git"},
+                "python": {"path": "/Library/Developer/CommandLineTools/usr/bin/python3"},
+            },
+            "providers": {
+                "codex": {"path": clt_rev},
+            }
+        });
+        let mut checks_clt = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Seatbelt,
+            kit_clt.as_object().unwrap(),
+            false,
+            Some(xcode),
+            &mut checks_clt,
+        );
+        let note: Vec<&Check> = checks_clt
+            .iter()
+            .filter(|c| c.id == "sandbox.macos_xcode_shim")
+            .collect();
+        assert_eq!(note.len(), 1);
+        assert_eq!(note[0].subject, "xcode-select");
+        assert_eq!(note[0].severity, Info);
+
+        let mut checks_clt_dev = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Seatbelt,
+            kit_shims.as_object().unwrap(),
+            false,
+            Some(Path::new("/Library/Developer/CommandLineTools")),
+            &mut checks_clt_dev,
+        );
+        assert!(
+            !checks_clt_dev
+                .iter()
+                .any(|c| c.id == "sandbox.macos_xcode_shim")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_verify_limit_checks_reports_sibling_dylib_rpath_and_skips_when_backend_absent() {
+        let base = std::env::temp_dir().join(format!("af-doc-macos-rpath-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("bin")).unwrap();
+        fs::create_dir_all(base.join("lib")).unwrap();
+        let py = base.join("bin/python3");
+        fs::write(&py, "#!/bin/sh\n").unwrap();
+        fs::write(base.join("lib/libpython3.14.dylib"), b"stub").unwrap();
+
+        let kit = json!({
+            "toolchain": {
+                "python": {"path": py},
+            },
+            "providers": {}
+        });
+        let mut checks = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Seatbelt,
+            kit.as_object().unwrap(),
+            false,
+            Some(Path::new("/Library/Developer/CommandLineTools")),
+            &mut checks,
+        );
+        assert!(checks.iter().any(|c| {
+            c.id == "sandbox.macos_toolchain_rpath"
+                && c.severity == Warning
+                && c.subject == "python"
+                && c.message.contains("@rpath")
+        }));
+
+        let mut absent = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Unavailable { abi: None },
+            kit.as_object().unwrap(),
+            false,
+            Some(Path::new("/Applications/Xcode.app/Contents/Developer")),
+            &mut absent,
+        );
+        assert!(absent.is_empty(), "{absent:?}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

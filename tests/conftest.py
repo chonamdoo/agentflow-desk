@@ -15,7 +15,8 @@ Two binaries are in play:
   feature of af-cli (``cargo build --release --locked --target
   x86_64-unknown-linux-musl --features af-cli/test-seams``). Copy it out of
   ``target/`` before the next default build, which overwrites the same output
-  path. Only the seam e2e tests (``tests/test_managed_timeout_exit0.py``) use
+  path. Only the seam e2e tests (e.g. ``tests/test_managed_timeout_exit0.py``,
+  ``tests/test_budget_recovery.py``, ``tests/afdesk/``) use
   it; without it they are skipped locally and FAIL under CI (``CI`` set to a non-empty value other than 0/false/no/off,
   case-insensitive; GitHub sets ``CI=true``), with the build command in the message.
   ``tools/local-ci.sh pytest`` builds and sets both.
@@ -25,11 +26,14 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
+
+collect_ignore = ["afdesk/test_grade_d.py"] if sys.platform != "darwin" else []
 
 BUILD_OUTPUTS = (
     REPO / "target" / "x86_64-unknown-linux-musl" / "release" / "af",

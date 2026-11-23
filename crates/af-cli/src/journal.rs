@@ -42,6 +42,8 @@ pub struct Journal {
     pub branch: String,
     pub base: String,
     pub reuse: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_checkout: Option<crate::control::StartCheckout>,
     #[serde(default)]
     pub dirs: Vec<String>,
     #[serde(default)]
@@ -196,7 +198,16 @@ impl Journal {
             if self.branch_created || self.worktree_added || !self.dirs.is_empty() {
                 return Err("an adopting start creates no branch, checkout or directory".into());
             }
-            let ws = canonical(Path::new(&self.ws));
+            let path = Path::new(&self.ws);
+            if let Some(checkout) = &self.reuse_checkout {
+                if checkout.path != path || !path.is_absolute() {
+                    return Err("journal checkout does not match ws".into());
+                }
+                if crate::start::verify_reuse_checkout(&expect.common, path, checkout).is_none() {
+                    return Ok(());
+                }
+            }
+            let ws = canonical(path);
             let registered = af_boundary::repo::checkouts(&expect.leader, &expect.common);
             if ws == canonical(&expect.leader) || !registered.contains(&ws) {
                 return Err("ws is not a linked checkout of this repository".into());
@@ -400,26 +411,12 @@ impl Journal {
             }
         }
         if self.reuse {
-            // Nothing inside a reused checkout is deleted (3차 리뷰): the
-            // failing start alone removes the SPEC it just created.
-            let spec = ws.join(".agent-flow").join("spec.md");
-            let ours = self.spec_digest.as_ref().is_some_and(|d| {
-                af_install::fsutil::read_regular(&spec)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|b| af_core::ledger::sha256_hex(&b) == *d)
-            });
-            if ours && mode == Mode::InProcess {
-                match fs::remove_file(&spec) {
-                    Ok(()) => report.undone.push(spec.display().to_string()),
-                    Err(e) => report.left.push(format!("{}: {e}", spec.display())),
-                }
-                if self.agent_flow_dir {
-                    let _ = fs::remove_dir(ws.join(".agent-flow"));
-                }
-            } else if ours {
-                // Quarantine by rename (격리 개정): never deleted, never `rm`.
-                match quarantine_spec(ws, &self.run, self.spec_digest.as_deref().unwrap_or("")) {
+            if let Some(digest) = self.spec_digest.as_deref() {
+                let spec = ws.join(".agent-flow/spec.md");
+                match self.cleanup_reused_spec(ws, common, digest, mode) {
+                    Ok(Some(_)) if mode == Mode::InProcess => {
+                        report.undone.push(spec.display().to_string());
+                    }
                     Ok(Some(to)) => report.undone.push(format!(
                         "{} moved aside to {} (this start's SPEC; the checkout takes a new `--spec`)",
                         spec.display(),
@@ -428,12 +425,6 @@ impl Journal {
                     Ok(None) => {}
                     Err(e) => report.left.push(format!("{}: {e} — kept", spec.display())),
                 }
-            } else if self.spec_digest.is_some() && fs::symlink_metadata(&spec).is_ok() {
-                report.left.push(format!(
-                    "{} changed after this start wrote it — kept as yours; start this checkout without \
-                     `--spec`, or adopt another checkout",
-                    spec.display()
-                ));
             }
             return report;
         }
@@ -582,36 +573,76 @@ impl Journal {
         }
         report
     }
-}
 
-/// Rename `<ws>/.agent-flow/spec.md` to `spec.aborted-<run>.md` through
-/// directory fds (`O_NOFOLLOW`), only while its bytes are `digest`.
-fn quarantine_spec(ws: &Path, run: &str, digest: &str) -> io::Result<Option<PathBuf>> {
-    use rustix::fs::{Mode, OFlags, RenameFlags};
-    use std::io::Read as _;
-    let dir_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
-    let root = rustix::fs::open(ws, dir_flags, Mode::empty())?;
-    let agent_flow = rustix::fs::openat(&root, ".agent-flow", dir_flags, Mode::empty())?;
-    let fd = rustix::fs::openat(
-        &agent_flow,
-        "spec.md",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?;
-    let mut bytes = Vec::new();
-    fs::File::from(fd).read_to_end(&mut bytes)?;
-    if af_core::ledger::sha256_hex(&bytes) != digest {
-        return Ok(None);
+    fn cleanup_reused_spec(
+        &self,
+        ws: &Path,
+        common: &Path,
+        digest: &str,
+        mode: Mode,
+    ) -> io::Result<Option<PathBuf>> {
+        use rustix::fs::{
+            AtFlags, FileType, Mode as FileMode, OFlags, RenameFlags, fstat, open, openat,
+            renameat_with, unlinkat,
+        };
+        use std::io::Read as _;
+
+        let dir_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+        let root = match open(ws, dir_flags, FileMode::empty()) {
+            Ok(root) => root,
+            Err(_) if self.reuse_checkout.is_some() => {
+                return Err(io::Error::other("reuse_checkout_unverified"));
+            }
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if self.reuse_checkout.as_ref().is_some_and(|checkout| {
+            !crate::start::reuse_checkout_matches_open_dir(common, ws, checkout, &root)
+        }) {
+            return Err(io::Error::other("reuse_checkout_unverified"));
+        }
+        let agent_flow = match openat(&root, ".agent-flow", dir_flags, FileMode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let fd = match openat(
+            &agent_flow,
+            "spec.md",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            FileMode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if !FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
+            return Err(io::Error::other("SPEC is not a regular file"));
+        }
+        let mut bytes = Vec::new();
+        fs::File::from(fd).read_to_end(&mut bytes)?;
+        if af_core::ledger::sha256_hex(&bytes) != digest {
+            return Err(io::Error::other(
+                "changed after this start wrote it; use another checkout or start it without `--spec`",
+            ));
+        }
+        if mode == Mode::InProcess {
+            unlinkat(&agent_flow, "spec.md", AtFlags::empty())?;
+            if self.agent_flow_dir {
+                let _ = unlinkat(&root, ".agent-flow", AtFlags::REMOVEDIR);
+            }
+            return Ok(Some(ws.join(".agent-flow/spec.md")));
+        }
+        let name = format!("spec.aborted-{}.md", self.run);
+        renameat_with(
+            &agent_flow,
+            "spec.md",
+            &agent_flow,
+            name.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        Ok(Some(ws.join(".agent-flow").join(name)))
     }
-    let name = format!("spec.aborted-{run}.md");
-    rustix::fs::renameat_with(
-        &agent_flow,
-        "spec.md",
-        &agent_flow,
-        name.as_str(),
-        RenameFlags::NOREPLACE,
-    )?;
-    Ok(Some(ws.join(".agent-flow").join(name)))
 }
 
 /// Move an unregistered central ws directory to `<central>/.aborted/<run>-<n>/`.
@@ -989,6 +1020,42 @@ pub fn exists(common: &Path, run: &str) -> bool {
 /// the run lock): nothing is undone.
 pub fn close_committed(common: &Path, run: &str) -> io::Result<()> {
     remove(common, run)
+}
+
+pub(crate) fn close_committed_until(
+    common: &Path,
+    run: &str,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fstat, open, openat, statat, unlinkat};
+
+    if !crate::runsel::is_uuidv7(run) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid run id",
+        ));
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = open(common.join("agent-flow"), flags, Mode::empty())?;
+    let starts = match openat(&root, "starts", flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let name = format!("{run}.json");
+    crate::store::check_cleanup_deadline(Some(deadline))?;
+    match unlinkat(&starts, &name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Ok(held) = fstat(&starts)
+        && statat(&root, "starts", AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| (st.st_dev, st.st_ino) == (held.st_dev, held.st_ino))
+        && crate::store::check_cleanup_deadline(Some(deadline)).is_ok()
+    {
+        let _ = unlinkat(&root, "starts", AtFlags::REMOVEDIR);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

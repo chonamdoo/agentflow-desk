@@ -693,6 +693,117 @@ def test_intent_is_atomic(tmp_path: Path) -> None:
         harness.cleanup_scope_root(sroot)
 
 
+def test_doctor_opens_pending_grade_a_leaf_without_creation(tmp_path: Path) -> None:
+    assert shutil.which("strace"), "strace is required to trace doctor leaf access"
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started, _ = _setup_scoped_run(tmp_path, binary=af_bin)
+    run = started.run_id
+    assert run
+    sup = None
+    try:
+        report = tmp_path / "worker.json"
+        sup = _spawn_worker(
+            ctx, run, binary=af_bin, worker_args=["--exit-after", "30", "--report", str(report)],
+            status_file=tmp_path / "worker.status",
+            extra_env={"AF_TEST_DISABLE": "sup_watch,timer"},
+        )
+        worker = _wait_worker_report(report, sup)
+        assert _pid_alive(worker["pid"])
+        fault_log = tmp_path / "abort.log"
+        abort = harness.run_af_env(
+            ["abort", "--run", run],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            env={
+                "AF_TEST_DISABLE": "guard,timer,sup_watch",
+                "AF_TEST_FAULT": "abort.intent_written:kill",
+                "AF_TEST_FAULT_LOG": str(fault_log),
+            },
+        )
+        assert abort.returncode == -signal.SIGKILL
+        harness.wait_fault(fault_log, "abort.intent_written", timeout=5)
+
+        trace = tmp_path / "doctor.trace"
+        doctor = subprocess.run(
+            [
+                "strace", "-f", "-y", "-o", str(trace),
+                "-e", "trace=openat,mkdir,mkdirat",
+                str(af_bin), "doctor",
+            ],
+            cwd=ctx.path,
+            env=harness._build_env({}, state_root=ctx.state_root, home=ctx.home),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert _pid_alive(worker["pid"])
+        rows = json.loads(doctor.stdout)["doctor"]["pending_cleanup"]
+        row = next(row for row in rows if row["run"] == run)
+        leaf = next(item.removeprefix("leaf:") for item in row["pending"] if item.startswith("leaf:worker-"))
+        calls = trace.read_text(encoding="utf-8").splitlines()
+        target_calls = [call for call in calls if f'run-{run}>, "{leaf}"' in call]
+        assert any("openat(" in call for call in target_calls), target_calls
+        assert not any("mkdirat(" in call for call in target_calls), target_calls
+    finally:
+        _kill_proc(sup)
+        _teardown_run(ctx, run, binary=af_bin)
+        harness.cleanup_scope_root(sroot)
+
+
+def test_reconcile_opens_grade_a_leaves_without_creation(tmp_path: Path) -> None:
+    assert shutil.which("strace"), "strace is required to trace reconcile leaf access"
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started, _ = _setup_scoped_run(tmp_path, binary=af_bin)
+    run = started.run_id
+    assert run
+    sup = None
+    try:
+        report = tmp_path / "worker.json"
+        sup = _spawn_worker(
+            ctx,
+            run,
+            binary=af_bin,
+            worker_args=["--exit-after", "30", "--report", str(report)],
+            status_file=tmp_path / "worker.status",
+            extra_env={"AF_TEST_DISABLE": "sup_watch,timer"},
+        )
+        worker = _wait_worker_report(report, sup)
+        assert _pid_alive(worker["pid"])
+        trace = tmp_path / "reconcile.trace"
+        rec = subprocess.run(
+            [
+                "strace",
+                "-f",
+                "-y",
+                "-o",
+                str(trace),
+                "-e",
+                "trace=openat,mkdir,mkdirat",
+                str(af_bin),
+                "reconcile",
+                "--run",
+                run,
+            ],
+            cwd=ctx.path,
+            env=harness._build_env({}, state_root=ctx.state_root, home=ctx.home),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert rec.returncode == 0, rec.stdout + rec.stderr
+        assert _pid_alive(worker["pid"])
+        calls = trace.read_text(encoding="utf-8").splitlines()
+        scope_calls = [call for call in calls if f"run-{run}>" in call]
+        assert any("openat(" in call and '"worker-' in call for call in scope_calls), scope_calls
+        assert not any("mkdirat(" in call or "mkdir(" in call for call in scope_calls), scope_calls
+    finally:
+        _kill_proc(sup)
+        _teardown_run(ctx, run, binary=af_bin)
+        harness.cleanup_scope_root(sroot)
+
+
 # ---------------------------------------------------------------------------
 # 3. test_abort_does_not_need_lock
 # ---------------------------------------------------------------------------
@@ -1424,6 +1535,9 @@ def test_done_vs_intent(tmp_path: Path) -> None:
         hhit = harness.wait_fault(hlog, "append.checked", timeout=10.0)
         hst = _proc_start_time(hhit.pid)
         _wait_stopped(hhit.pid)
+        run_dir_a = _run_dir(ctx_a.common, run_a)
+        prepared = list(run_dir_a.glob(f".ledger.jsonl.tmp-{hhit.pid}-*"))
+        assert len(prepared) == 1, prepared
 
         alog = tmp_path / "abort_a.fault.log"
         abort_a = harness.popen_af_env(
@@ -1452,6 +1566,8 @@ def test_done_vs_intent(tmp_path: Path) -> None:
         assert not any(r["type"] == "approval.spec_item" for r in recs_a), (
             "append holding commit.gate MUST NOT commit after intent won commit.gate"
         )
+        row = _board_run_row(af_bin, ctx_a, run_a)
+        assert "stale_files" in row["cleanup"]["pending"], row
 
         _safe_kill_pid(ahit.pid, ast_t, signal.SIGCONT)
         out_a, err_a = abort_a.communicate(timeout=15.0)

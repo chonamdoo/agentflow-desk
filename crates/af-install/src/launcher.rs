@@ -42,24 +42,22 @@ pub fn is_running(file: &File) -> bool {
 /// `binary.sha256`. The returned fd is the verified inode.
 pub fn verify_binary(record: &KitRecord) -> Result<File, String> {
     let path = record.binary_path();
-    let mut file = fsutil::open_nofollow(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let shown = crate::status::display_kit_path(&path);
+    let mut file = fsutil::open_nofollow(&path).map_err(|e| format!("{shown}: {e}"))?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(format!("{shown} is not a regular file"));
     }
     if meta.uid() != rustix::process::geteuid().as_raw() {
-        return Err(format!("{} is not owned by this user", path.display()));
+        return Err(format!("{shown} is not owned by this user"));
     }
     if meta.mode() & 0o022 != 0 {
-        return Err(format!("{} is group- or world-writable", path.display()));
+        return Err(format!("{shown} is group- or world-writable"));
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if fsutil::sha256_hex(&bytes) != record.binary_sha256() {
-        return Err(format!(
-            "{} differs from the recorded digest",
-            path.display()
-        ));
+        return Err(format!("{shown} differs from the recorded digest"));
     }
     Ok(file)
 }

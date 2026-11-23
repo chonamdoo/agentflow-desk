@@ -67,6 +67,164 @@ pub enum CallerScope {
     UnownedOrError,
 }
 
+#[cfg(target_os = "macos")]
+struct ControlIdentity {
+    common: PathBuf,
+    run: String,
+    process: crate::scope::ProcessStamp,
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static JOINED_CONTROL: std::cell::RefCell<Option<ControlIdentity>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct JoinedControl(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn refuse_joined_control_abort() -> Result<(), (String, u8)> {
+    if JOINED_CONTROL.with_borrow(Option::is_some) {
+        return Err((
+            "conflict_state: joined control leaf cannot abort; nothing was written".to_owned(),
+            2,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+impl JoinedControl {
+    pub(crate) fn enter(
+        common: &Path,
+        run: &str,
+        process: crate::scope::ProcessStamp,
+    ) -> io::Result<Self> {
+        let identity = ControlIdentity {
+            common: common.canonicalize()?,
+            run: run.to_owned(),
+            process,
+        };
+        if !identity.verified(Some(common), Some(run)) {
+            return Err(io::Error::other("unverified Grade D control receipt"));
+        }
+        JOINED_CONTROL.with_borrow_mut(|joined| {
+            if joined.is_some() {
+                return Err(io::Error::other("Grade D control is already joined"));
+            }
+            *joined = Some(identity);
+            Ok(Self(std::marker::PhantomData))
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for JoinedControl {
+    fn drop(&mut self) {
+        JOINED_CONTROL.with_borrow_mut(|joined| *joined = None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ControlIdentity {
+    fn verified(&self, common: Option<&Path>, run: Option<&str>) -> bool {
+        if self.process.pid != std::process::id()
+            || self.process.start_time == 0
+            || run.is_some_and(|run| run != self.run)
+            || common
+                .is_some_and(|common| common.canonicalize().ok().as_ref() != Some(&self.common))
+        {
+            return false;
+        }
+        let leaf = format!("control-{}", self.process.pid);
+        let boot = crate::scope::current_boot_id();
+        boot != "unknown"
+            && af_sandbox::supervise::start_time_of(self.process.pid)
+                == Some(self.process.start_time)
+            && crate::scope::read_receipt_checked(&self.common, &self.run, &leaf).is_ok_and(
+                |receipt| {
+                    receipt.is_some_and(|receipt| {
+                        receipt.role == "control"
+                            && receipt.state == "admitted"
+                            && receipt.boot_id == boot
+                            && receipt.supervisor == self.process
+                            && receipt.child == Some(self.process)
+                    })
+                },
+            )
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect_grade_d_caller(
+    common: Option<&Path>,
+    run: Option<&str>,
+) -> Option<(ScopeClass, CallerScope, Option<String>)> {
+    JOINED_CONTROL
+        .with_borrow(|joined| {
+            joined.as_ref().map(|joined| {
+                if joined.verified(common, run) {
+                    (
+                        ScopeClass::ControlOrTaskLeaf,
+                        CallerScope::Run(joined.run.clone()),
+                        None,
+                    )
+                } else {
+                    grade_d_scope_error("unverified Grade D control leaf")
+                }
+            })
+        })
+        .or_else(|| {
+            let leaf = std::env::var_os("AF_SCOPE_LEAF")?;
+            Some(inspect_grade_d_leaf(
+                &leaf,
+                std::env::var_os("AF_RUN").as_deref(),
+            ))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn grade_d_scope_error(detail: &str) -> (ScopeClass, CallerScope, Option<String>) {
+    (
+        ScopeClass::Error,
+        CallerScope::UnownedOrError,
+        Some(detail.to_owned()),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_grade_d_leaf(
+    leaf: &std::ffi::OsStr,
+    run: Option<&std::ffi::OsStr>,
+) -> (ScopeClass, CallerScope, Option<String>) {
+    let Some(leaf) = leaf
+        .to_str()
+        .filter(|leaf| !leaf.is_empty() && !leaf.contains('/'))
+    else {
+        return grade_d_scope_error("invalid AF_SCOPE_LEAF");
+    };
+    if leaf.starts_with("role-pm-") || leaf.starts_with("role-orchestrator-") {
+        return (ScopeClass::RoleScope, CallerScope::UnownedOrError, None);
+    }
+    let owner = match run {
+        Some(run) => match run.to_str().filter(|run| crate::runsel::is_uuidv7(run)) {
+            Some(run) => CallerScope::Run(run.to_owned()),
+            None => return grade_d_scope_error("invalid AF_RUN in scope"),
+        },
+        None => CallerScope::UnownedOrError,
+    };
+    let class = match leaf.split_once('-') {
+        Some(("worker" | "task", name)) if !name.is_empty() => ScopeClass::WorkerLeaf,
+        Some(("verify" | "provision" | "review", name)) if !name.is_empty() => {
+            ScopeClass::ControlOrTaskLeaf
+        }
+        _ => return grade_d_scope_error("unrecognized Grade D leaf"),
+    };
+    (class, owner, None)
+}
+
 fn set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
@@ -90,14 +248,6 @@ pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
     inspect_scope_detailed(common, run, false).0
 }
 
-pub(crate) fn classify_scope_with_owner(
-    common: Option<&Path>,
-    run: Option<&str>,
-) -> (ScopeClass, CallerScope) {
-    let (class, owner, _) = inspect_scope_detailed(common, run, false);
-    (class, owner)
-}
-
 /// Classify the caller's execution scope and include any failure diagnostic detail (`#65` DC-1a).
 pub(crate) fn classify_scope_detail(
     common: Option<&Path>,
@@ -105,6 +255,13 @@ pub(crate) fn classify_scope_detail(
 ) -> (ScopeClass, Option<String>) {
     let (cls, _, detail) = inspect_scope_detailed(common, run, false);
     (cls, detail)
+}
+
+pub(crate) fn classify_scope_with_owner(
+    common: Option<&Path>,
+    run: Option<&str>,
+) -> (ScopeClass, CallerScope, Option<String>) {
+    inspect_scope_detailed(common, run, false)
 }
 
 /// Classify caller execution scope for `af scope init` recovery: ignores corrupt template
@@ -138,6 +295,16 @@ pub fn caller_scope(common: Option<&Path>, run: Option<&str>) -> CallerScope {
     inspect_scope_detailed(common, run, false).1
 }
 
+pub(crate) fn caller_scope_for_replaced_run(common: Option<&Path>) -> CallerScope {
+    if set("AF_SCOPE_LEAF") || set("AF_RUN") || set("AF_ROLE") || set("AF_SCOPE_ORIGIN") {
+        return CallerScope::UnownedOrError;
+    }
+    match inspect_scope_detailed(common, None, false) {
+        (ScopeClass::Outside, CallerScope::Outside, None) => CallerScope::Outside,
+        _ => CallerScope::UnownedOrError,
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_text_has_af_scope_shape(text: &str) -> bool {
     crate::control::parse_cgroup_v2_path(text)
@@ -163,17 +330,81 @@ fn unresolved_scope_from_cgroup_text(
 /// `start-<id>`) whose root cannot be resolved — both for runless verbs (`CONTRACTS.md §5.3`
 /// L415) and run-targeted verbs (`abort`, `continue`, `status`), so unresolvable scopes never
 /// downgrade to `Outside`/`Human` or grant ownership from path shape alone.
+fn has_non_cgroup_scope_json(common: Option<&Path>, run: Option<&str>) -> bool {
+    if !crate::seams::disabled("run_scope_pin") {
+        let env_run = std::env::var("AF_RUN").ok();
+        let inferred_common = common.map(Path::to_path_buf).or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|d| af_git::common_dir(&d).ok())
+        });
+        if let Some(ref repo_common) = inferred_common {
+            for rid in [run, env_run.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|rid| crate::runsel::is_uuidv7(rid))
+            {
+                let rd = repo_common.join("agent-flow").join("runs").join(rid);
+                if let Ok(Some(cfg)) = af_sandbox::cgroup::read_scope_json(&rd)
+                    && cfg.grade != af_sandbox::cgroup::GRADE_A
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let env = af_install::state_root::Env::from_process();
+    if let Ok(state) = af_install::state_root::state_root(&env)
+        && let Ok(Some(cfg)) = af_sandbox::cgroup::read_scope_json(&state)
+        && cfg.grade != af_sandbox::cgroup::GRADE_A
+    {
+        return true;
+    }
+    false
+}
+
+fn classify_leaf_env(val: &str) -> (ScopeClass, CallerScope) {
+    let trimmed = val.trim();
+    let caller_run = std::env::var("AF_RUN")
+        .ok()
+        .filter(|s| crate::runsel::is_uuidv7(s));
+    let run_owner = caller_run
+        .map(CallerScope::Run)
+        .unwrap_or(CallerScope::UnownedOrError);
+    if trimmed.starts_with("worker-") || trimmed == "worker" || trimmed.starts_with("task-") {
+        (ScopeClass::WorkerLeaf, run_owner)
+    } else if trimmed.starts_with("control-")
+        || trimmed.starts_with("verify-")
+        || trimmed.starts_with("provision-")
+        || trimmed.starts_with("review-")
+    {
+        (ScopeClass::ControlOrTaskLeaf, run_owner)
+    } else if trimmed.starts_with("role-") {
+        (ScopeClass::RoleScope, CallerScope::UnownedOrError)
+    } else if trimmed.starts_with("start-") {
+        (ScopeClass::StartScope, CallerScope::UnownedOrError)
+    } else {
+        (ScopeClass::ControlOrTaskLeaf, run_owner)
+    }
+}
+
 fn inspect_scope_detailed(
     common: Option<&Path>,
     run: Option<&str>,
     ignore_corrupt_template: bool,
 ) -> (ScopeClass, CallerScope, Option<String>) {
+    #[cfg(target_os = "macos")]
+    if let Some(inspected) = inspect_grade_d_caller(common, run) {
+        return inspected;
+    }
+
     // Always verify `/proc/self/cgroup` is readable on Linux so 0 opened roots
     // cannot mask a kernel/procfs read failure (#129 M9). Never cache across calls
     // because K4/K7 migrate processes into `control-*`/`start-*` scopes mid-process (#130 #4).
     #[cfg(target_os = "linux")]
     let cgroup_text = match std::fs::read_to_string("/proc/self/cgroup") {
         Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
             return (
                 ScopeClass::Error,
@@ -187,7 +418,7 @@ fn inspect_scope_detailed(
     #[cfg(not(target_os = "linux"))]
     let cgroup_text = String::new();
 
-    inspect_scope_with_cgroup(
+    let cgroup_res = inspect_scope_with_cgroup(
         common,
         run,
         None,
@@ -196,7 +427,22 @@ fn inspect_scope_detailed(
         &cgroup_text,
         crate::seams::disabled("run_scope_pin"),
         crate::seams::disabled("pin_verb_guard"),
-    )
+    );
+    if matches!(cgroup_res.0, ScopeClass::Outside)
+        && let Ok(leaf_val) = std::env::var("AF_SCOPE_LEAF")
+        && !leaf_val.trim().is_empty()
+    {
+        if has_non_cgroup_scope_json(common, run) {
+            let (cls, owner) = classify_leaf_env(&leaf_val);
+            return (cls, owner, None);
+        }
+        return (
+            ScopeClass::Error,
+            CallerScope::UnownedOrError,
+            Some("in-scope AF_SCOPE_LEAF has no resolvable scope.json".to_owned()),
+        );
+    }
+    cgroup_res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,11 +669,7 @@ pub fn derive() -> Principal {
     derive_scoped(None, None)
 }
 
-/// Scope-aware principal derivation (CONTRACTS.md §5.3).
-pub fn derive_scoped(common: Option<&Path>, run: Option<&str>) -> Principal {
-    if !matches!(classify_scope(common, run), ScopeClass::Outside) {
-        return Principal::Worker;
-    }
+fn derive_outside_scope() -> Principal {
     if human_surface() || session_host().is_some() {
         return Principal::Human;
     }
@@ -439,6 +681,14 @@ pub fn derive_scoped(common: Option<&Path>, run: Option<&str>) -> Principal {
     } else {
         Principal::Ci
     }
+}
+
+/// Scope-aware principal derivation (CONTRACTS.md §5.3).
+pub fn derive_scoped(common: Option<&Path>, run: Option<&str>) -> Principal {
+    if !matches!(classify_scope(common, run), ScopeClass::Outside) {
+        return Principal::Worker;
+    }
+    derive_outside_scope()
 }
 
 /// The principal of a call on a run (step 0 scope-first, step 1 run pin, then [`derive`]).
@@ -489,6 +739,19 @@ fn check_apply_principal_with(
 
 /// Scope-aware principal of a call on a specific run (CONTRACTS.md §5.3(1)).
 pub fn of_run_scoped(common: Option<&Path>, run: Option<&str>, records: &[Record]) -> Principal {
+    of_run_scoped_or(common, run, records, derive_outside_scope)
+}
+
+pub(crate) fn of_run_projected(common: &Path, run: &str, records: &[Record]) -> Principal {
+    of_run_scoped_or(Some(common), Some(run), records, || Principal::Human)
+}
+
+fn of_run_scoped_or(
+    common: Option<&Path>,
+    run: Option<&str>,
+    records: &[Record],
+    unpinned: impl FnOnce() -> Principal,
+) -> Principal {
     if !matches!(classify_scope(common, run), ScopeClass::Outside) {
         return Principal::Worker;
     }
@@ -500,7 +763,7 @@ pub fn of_run_scoped(common: Option<&Path>, run: Option<&str>, records: &[Record
         Some(PrincipalKind::Ci) => Principal::Ci,
         Some(PrincipalKind::Harness) => Principal::Harness,
         Some(PrincipalKind::Worker) => Principal::Worker,
-        _ => derive_scoped(common, run),
+        _ => unpinned(),
     }
 }
 
@@ -532,7 +795,13 @@ impl Principal {
     /// human calls produce identical ledger bytes to terminal calls
     /// (CONTRACTS.md §5.3(2)).
     pub fn host(self) -> Option<&'static str> {
-        if self != Principal::Human || human_surface() {
+        if self != Principal::Human {
+            return None;
+        }
+        if human_surface() {
+            if crate::seams::disabled("surface_neutral") {
+                return Some(af_host::Host::Generic.name());
+            }
             return None;
         }
         session_host().map(af_host::Host::name)
@@ -547,8 +816,21 @@ pub fn recorded_by_agent() -> Value {
 /// `recorded_by` with the session id of the run's owner binding (§35 6, H1:
 /// the audit trail a recorder can actually give).
 pub fn recorded_by(session_id: Option<&str>) -> Value {
-    let host = if human_surface() {
-        None
+    recorded_by_scoped(None, None, session_id)
+}
+
+pub fn recorded_by_scoped(
+    common: Option<&Path>,
+    run: Option<&str>,
+    session_id: Option<&str>,
+) -> Value {
+    let in_scope = !matches!(classify_scope(common, run), ScopeClass::Outside);
+    let host = if !in_scope && human_surface() {
+        if crate::seams::disabled("surface_neutral") {
+            Some(af_host::Host::Generic.name())
+        } else {
+            None
+        }
     } else {
         session_host().map(af_host::Host::name)
     };
@@ -558,6 +840,41 @@ pub fn recorded_by(session_id: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_surface_derives_human_without_host() {
+        const CHILD: &str = "AF_PRINCIPAL_HUMAN_SURFACE_TEST";
+        if set(CHILD) {
+            assert!(human_surface());
+            let principal = derive();
+            assert_eq!(principal, Principal::Human);
+            assert_eq!(principal.kind(), "human");
+            assert_eq!(principal.host(), None);
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "principal::tests::human_surface_derives_human_without_host",
+            ])
+            .env(CHILD, "1")
+            .env("AF_HUMAN_SURFACE", "1")
+            .env_remove("AF_HOST_SESSION")
+            .env_remove("CLAUDECODE")
+            .env_remove("CODEX_THREAD_ID")
+            .env("CI", "1")
+            .env_remove("AF_TEST_DISABLE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn classify_relative_cgroup_matches_contracts_5_3() {
@@ -877,5 +1194,97 @@ mod tests {
         assert!(
             check_apply_principal_with("stack", Principal::Ci, ScopeClass::Outside, false).is_err()
         );
+    }
+
+    #[test]
+    fn replaced_run_scope_check_allows_outside_and_fails_closed_for_in_scope() {
+        const CHILD: &str = "AF_PRINCIPAL_REPLACED_ENV_TEST";
+        if set(CHILD) {
+            assert_eq!(
+                caller_scope_for_replaced_run(None),
+                CallerScope::UnownedOrError
+            );
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("af-principal-repl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let run = "0194b8c0-1234-7000-8000-000000000088";
+        let common = tmp.join("repo-git");
+        let runs_dir = common.join("agent-flow").join("runs");
+        let target = tmp.join("moved-target");
+        let state_empty = tmp.join("state-empty");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&state_empty).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, runs_dir.join(run)).unwrap();
+
+        let (cls_targeted, owner_targeted, _) = inspect_scope_with_cgroup(
+            Some(&common),
+            Some(run),
+            Some(&state_empty),
+            false,
+            false,
+            "0::/user.slice/session-1.scope\n",
+            false,
+            false,
+        );
+        assert_eq!(cls_targeted, ScopeClass::Error);
+        assert_eq!(owner_targeted, CallerScope::UnownedOrError);
+
+        let (cls_outside, owner_outside, detail_outside) = inspect_scope_with_cgroup(
+            Some(&common),
+            None,
+            Some(&state_empty),
+            false,
+            false,
+            "0::/user.slice/session-1.scope\n",
+            false,
+            false,
+        );
+        assert_eq!(
+            (cls_outside, owner_outside, detail_outside),
+            (ScopeClass::Outside, CallerScope::Outside, None)
+        );
+
+        let cg_worker = format!("0::/afdesk-dev/run-{run}/worker-1\n");
+        let (cls_worker, owner_worker, _) = inspect_scope_with_cgroup(
+            Some(&common),
+            None,
+            Some(&state_empty),
+            false,
+            false,
+            &cg_worker,
+            false,
+            false,
+        );
+        assert_eq!(cls_worker, ScopeClass::Error);
+        assert_eq!(owner_worker, CallerScope::UnownedOrError);
+
+        for (k, v) in [
+            ("AF_SCOPE_LEAF", "worker-1"),
+            ("AF_RUN", run),
+            ("AF_ROLE", "pm"),
+            ("AF_SCOPE_ORIGIN", "card:1"),
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "principal::tests::replaced_run_scope_check_allows_outside_and_fails_closed_for_in_scope",
+                ])
+                .env(CHILD, "1")
+                .env(k, v)
+                .env("AGENT_FLOW_STATE_ROOT", &state_empty)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{k}={v}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

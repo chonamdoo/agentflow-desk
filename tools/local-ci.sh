@@ -12,8 +12,9 @@
 #   Optional: darwin-check (cross-compilation checks the port's types;
 #             runtime/sandbox acceptance runs on the user's Mac last).
 #
-# The pytest job also builds the af-cli `test-seams` feature binary (AF_SEAM_BIN) for the seam e2e, then restores
-# the default build at the shared output path (AF_BIN stays the default build).
+# The pytest job builds the af-cli test-seams binary (AF_SEAM_BIN) in a scratch
+# target directory, alongside compatibility writers from fixed Git commits.
+# AF_BIN is copied from the shared default output.
 #
 # Each job is pass, fail, partial (every step that ran passed, one could not
 # run here) or not run — with the reason: a tool this machine lacks is never
@@ -33,8 +34,8 @@ os=$(uname -s)
 sha=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 dirty=$(git status --porcelain --untracked-files=no 2>/dev/null | head -1)
 out="$root/target/local-ci/$sha"
-mkdir -p "$out"
-work=$(mktemp -d "${TMPDIR:-/tmp}/af-local-ci.XXXXXX")
+mkdir -p "$out" || exit 1
+work=$(mktemp -d "${TMPDIR:-/tmp}/af-local-ci.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
 report="$out/report.md"
 : > "$out/results.tsv"
@@ -151,7 +152,7 @@ pythons() {
     done
 }
 
-build_compat_fixture() (
+build_compat_writer() (
     revision=$1
     output=$2
     shift 2
@@ -162,76 +163,73 @@ build_compat_fixture() (
         GIT_NO_LAZY_FETCH=1 git --no-replace-objects archive --format=tar --output="$archive" "$revision" &&
         tar -xmf "$archive" -C "$source" &&
         cd "$source"; }; then
-        echo "compat fixture $revision: source preparation failed" >&2
+        echo "compat writer $revision: source preparation failed" >&2
         exit 1
     fi
-    AF_BUILD_COMMIT="$revision" CARGO_TARGET_DIR="$fixture_target" \
-        CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
-        cargo build --offline --locked --target "$linux_x64" "$@" || {
-        echo "compat fixture $revision: cargo build failed" >&2
+    if [ "$#" -gt 0 ]; then
+        AF_BUILD_COMMIT="$revision" CARGO_TARGET_DIR="$fixture_target" \
+            CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+            cargo build --offline --locked --target "$linux_x64" "$@" || {
+            echo "compat writer $revision: cargo build failed" >&2
+            exit 1
+        }
+    else
+        AF_BUILD_COMMIT="$revision" CARGO_TARGET_DIR="$fixture_target" \
+            CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+            cargo build --offline --locked --target "$linux_x64" -p af-cli --no-default-features || {
+            echo "compat writer $revision: cargo build failed" >&2
+            exit 1
+        }
+    fi
+    artifact="$fixture_target/$linux_x64/debug/af"
+    if ! { [ -x "$artifact" ] && cp "$artifact" "$output" && [ -x "$output" ]; }; then
+        echo "compat writer $revision: executable copy failed" >&2
         exit 1
-    }
-    cp "$fixture_target/$linux_x64/debug/af" "$output"
+    fi
+    echo "compat writer: $revision"
 )
 
 job_pytest() (
     command -v uv > /dev/null 2>&1 || skip "uv not installed"
     bin=$(af_x64)
-    [ -x "$bin" ] || skip "no $bin (run build-linux-x64 first)"
     versions=$(pythons)
     [ -n "$versions" ] || skip "no Python 3.11–3.13 found by uv"
-    old="$work/af-baseline-4543c89"
+    legacy_registry="$work/af-legacy-registry"
     k11_legacy="$work/af-baseline-1383c435"
-    build_compat_fixture 1383c43534ff222bf50c273a1b904d6844ada828 "$k11_legacy" \
+    baseline="$work/af-baseline"
+    build_compat_writer fd40a7f4b373e096ca5ae9afa9e8e2a95bca0cd9 "$legacy_registry" || exit 1
+    build_compat_writer 1383c43534ff222bf50c273a1b904d6844ada828 "$k11_legacy" \
         --features af-cli/test-seams || exit 1
-    build_compat_fixture 4543c89fe4902c541be3e45b2d6d5f356f7e63f6 "$old" || exit 1
-    # AF_BIN is the default build (tests/test_test_seams.py fails if it has a test-seam reader). The seam e2e
-    # (tests/test_managed_timeout_exit0.py) needs a build with the default-off test-seams feature, named by
-    # AF_SEAM_BIN. Both builds share one output path, so: build the feature binary and copy it out, rebuild the
-    # default, then copy the default out (both copies come from the same tree). Whatever happens, the shared path
-    # must end as a default build for the jobs after this one.
+    build_compat_writer 4543c89fe4902c541be3e45b2d6d5f356f7e63f6 "$baseline" || exit 1
     default="$work/af-default"
     seam="$work/af-seams"
-    # Restore on any exit (failure, interrupt): rebuild the default at the shared path. $bin is a hard link into
-    # cargo's deps cache, so never cp over it (that would overwrite the cached artifact in place and poison it);
-    # cargo build replaces it with a fresh link, and the fallback removes it first and then copies the backup. A
-    # restore that fails both ways leaves the shared path unusable for the jobs after this one, so it fails the job
-    # (the EXIT trap turns a success into exit 1; an earlier failure keeps its own code).
-    default_ok=0
-    restore() {
-        cargo build --release --locked --target "$linux_x64" && return 0
-        echo "restore: the default rebuild failed; falling back to the backup copy"
-        rm -f "$bin"
-        if [ "$default_ok" -eq 1 ] && cp "$default" "$bin"; then
-            echo "restore: the shared output path now holds the backup copy of the default build"
-            return 0
-        fi
-        echo "restore: FAILED; the shared output path does not hold a default build"
-        return 1
+    seam_target="$work/target-seams"
+    cargo build --release --locked --target "$linux_x64" --target-dir "$root/target" || {
+        echo "default rebuild failed" >&2
+        exit 1
     }
-    # The EXIT trap ignores the signals first: a second INT/TERM/HUP must not run `exit 130` inside it and skip restore.
-    trap 'rc=$?; trap "" INT TERM HUP; restore || { [ "$rc" -ne 0 ] || rc=1; }; exit "$rc"' EXIT
-    trap 'exit 130' INT TERM HUP
-    seam_built=1
-    cargo build --release --locked --target "$linux_x64" --features af-cli/test-seams \
-        && cp "$bin" "$seam" || seam_built=0
-    cargo build --release --locked --target "$linux_x64" || { echo "default rebuild failed"; exit 1; }
-    if grep -qa AF_TEST_MANAGED_TIMEOUT_S "$bin"; then
-        echo "the default build contains the test seam"
+    if [ ! -x "$bin" ] || grep -qa AF_TEST_MANAGED_TIMEOUT_S "$bin"; then
+        echo "the default output is missing or contains the test seam" >&2
         exit 1
     fi
-    if cp "$bin" "$default"; then
-        default_ok=1
-    else
-        rm -f "$default"
-        echo "the backup copy of the default build failed"
+    if ! { cp "$bin" "$default" && [ -x "$default" ]; }; then
+        echo "executable copy failed for the default build" >&2
         exit 1
     fi
-    [ "$seam_built" -eq 1 ] || { echo "the test-seams feature build failed"; exit 1; }
+    cargo build --release --locked --target "$linux_x64" --target-dir "$seam_target" \
+        --features af-cli/test-seams || {
+        echo "the test-seams feature build failed" >&2
+        exit 1
+    }
+    seam_artifact="$seam_target/$linux_x64/release/af"
+    if ! { [ -x "$seam_artifact" ] && cp "$seam_artifact" "$seam" && [ -x "$seam" ]; }; then
+        echo "executable copy failed for the test-seams build" >&2
+        exit 1
+    fi
     failed=0
     for v in $versions; do
         echo "== pytest on Python $v"
-        AF_BIN="$default" AF_SEAM_BIN="$seam" AF_OLD_BIN="$old" AF_K11_LEGACY_BIN="$k11_legacy" \
+        AF_BIN="$default" AF_SEAM_BIN="$seam" AF_LEGACY_REGISTRY_BIN="$legacy_registry" AF_OLD_BIN="$baseline" AF_K11_LEGACY_BIN="$k11_legacy" \
             uv run --python "$v" --project tests --locked pytest -q -p no:cacheprovider \
             --ignore=tests/afdesk/test_profile_fixtures.py --basetemp "$work/pytest-$v" || failed=1
         rm -rf "$work/pytest-$v"

@@ -33,6 +33,7 @@ pub mod uninstall;
 pub mod v1;
 
 use std::fs::File;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use include_dir::{Dir, DirEntry, include_dir};
@@ -178,7 +179,9 @@ fn stale_warning(record: &KitRecord) -> Option<String> {
     Some(format!(
         "af: warning: stale installation — {} runs agent-flow {} ({}) but this agent-flow-kit is \
          {} ({}); run `agent-flow-kit install` there to update",
-        record.value["root"]["leader"].as_str().unwrap_or(""),
+        status::display_kit_path(Path::new(
+            record.value["root"]["leader"].as_str().unwrap_or("")
+        )),
         record.version(),
         &installed[..installed.len().min(12)],
         env!("CARGO_PKG_VERSION"),
@@ -188,6 +191,28 @@ fn stale_warning(record: &KitRecord) -> Option<String> {
 
 pub fn relay(cwd: &Path) -> Relay {
     relay_with_cap(cwd, None)
+}
+
+pub fn verified_kit_binary(layout: &Layout, record: &kitjson::KitRecord) -> Result<File, String> {
+    if let Some(from) = record.moved_from(layout) {
+        return Err(status::moved(&from));
+    }
+    let binary = layout.binary();
+    if record.binary_path() != binary {
+        return Err(format!(
+            "kit.json does not name {}",
+            status::display_kit_path(&binary)
+        ));
+    }
+    let file = launcher::verify_binary(record)?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return Err(format!(
+            "{} is not executable",
+            status::display_kit_path(&binary)
+        ));
+    }
+    Ok(file)
 }
 
 /// Resolve relay target like [`relay`], additionally enforcing `required_cap`
@@ -211,7 +236,13 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
                     record.value["root"]["leader"].as_str().unwrap_or(""),
                 )));
             }
-            Installed::Present(record) => match launcher::verify_binary(&record) {
+            Installed::Present(record) => match verified_kit_binary(
+                &Layout::new(
+                    Path::new(record.str_at("root", "leader").unwrap_or("")),
+                    Path::new(record.str_at("root", "common_dir").unwrap_or("")),
+                ),
+                &record,
+            ) {
                 Ok(file) if launcher::is_running(&file) => {
                     // CONTRACTS.md §14 (#158 B16): verify cwd belongs to THIS kit's repository;
                     // if cwd is inside a different repository, fall through to inspect THAT
@@ -270,38 +301,33 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
     match kitjson::read(&layout) {
         Installed::Missing => Relay::NotFound(format!("no installation in {}", leader.display())),
         Installed::Damaged(why) => Relay::Unverified(why),
-        Installed::Present(record) => {
-            if let Some(from) = record.moved_from(&layout) {
-                return Relay::Unverified(status::moved(&from));
-            }
-            match launcher::verify_binary(&record) {
-                Ok(file) => {
-                    if let Some(&cap) = required_caps.iter().find(|&&c| !record.has_capability(c)) {
-                        return Relay::KitTooOld {
-                            required: cap.to_owned(),
-                            installed: record
-                                .capabilities()
-                                .into_iter()
-                                .map(str::to_owned)
-                                .collect(),
-                        };
-                    }
-                    if launcher::is_running(&file) {
-                        return Relay::Here;
-                    }
-                    Relay::Exec {
-                        file,
-                        path: record.binary_path(),
-                        hold_protocol: cfg!(target_os = "linux")
-                            && records_hold_protocol(&record, &layout),
-                        common,
-                        stale: stale_warning(&record),
-                        start_args_m0: !record.has_capability("afdesk/2"),
-                    }
+        Installed::Present(record) => match verified_kit_binary(&layout, &record) {
+            Ok(file) => {
+                if let Some(&cap) = required_caps.iter().find(|&&c| !record.has_capability(c)) {
+                    return Relay::KitTooOld {
+                        required: cap.to_owned(),
+                        installed: record
+                            .capabilities()
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                    };
                 }
-                Err(why) => Relay::Unverified(why),
+                if launcher::is_running(&file) {
+                    return Relay::Here;
+                }
+                Relay::Exec {
+                    file,
+                    path: record.binary_path(),
+                    hold_protocol: cfg!(target_os = "linux")
+                        && records_hold_protocol(&record, &layout),
+                    common,
+                    stale: stale_warning(&record),
+                    start_args_m0: !record.has_capability("afdesk/2"),
+                }
             }
-        }
+            Err(why) => Relay::Unverified(why),
+        },
     }
 }
 

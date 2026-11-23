@@ -266,8 +266,12 @@ def test_a_replaced_run_lock_is_abort_only_and_abort_archives_the_run(af_bin: Pa
         cont = run.cont()
         assert cont.returncode == 1 and run.ledger.read_bytes() == original
         alive = gh.af(af_bin, repo, "abort", "--run", run.run)
-        assert alive.returncode == 2 and str(worker.pid) in alive.stderr, alive.stdout + alive.stderr
+        assert alive.returncode == 4, alive.stdout + alive.stderr
+        alive_body = json.loads(alive.stdout.splitlines()[0])
+        assert alive_body["accepted"] is True and alive_body["run"] == run.run, alive_body
+        assert "lock_holder" in alive_body["pending"], alive_body
         assert directory.is_dir() and run.ledger.read_bytes() == original
+        assert not (repo / ".git" / "agent-flow" / "archive").exists()
     finally:
         worker.kill()
         worker.wait()
@@ -798,8 +802,10 @@ def test_a_replaced_run_lock_with_a_ledger_that_is_not_a_regular_file_keeps_the_
         receipt = _reviewer_receipt(root, reviewer, gone.pid)
         receipt_before = receipt.read_text()
         first = _abort_within(af_bin, repo, run.run, seconds=60)
-        assert first.returncode == 2, first.stdout + first.stderr
-        assert f"af abort --run {run.run}" in first.stderr and "nothing was moved" in first.stderr, first.stderr
+        assert first.returncode == 4, first.stdout + first.stderr
+        first_body = json.loads(first.stdout.splitlines()[0])
+        assert first_body["accepted"] is True and first_body["run"] == run.run, first_body
+        assert "verify_dir" in first_body["pending"], first_body
         assert reviewer.poll() is None
         assert directory.is_dir() and claim.is_file() and _object_state(run.ledger) == object_before
         assert receipt.read_text() == receipt_before
@@ -834,8 +840,10 @@ def test_a_replaced_run_lock_with_a_regular_ledger_that_cannot_be_read_still_fai
         if os.access(run.ledger, os.R_OK):
             pytest.skip("the ledger is readable despite mode 000 (privileged user)")
         aborted = _abort_within(af_bin, repo, run.run)
-        assert aborted.returncode == 1, aborted.stdout + aborted.stderr
-        assert "cannot read ledger" in aborted.stderr, aborted.stderr
+        assert aborted.returncode == 4, aborted.stdout + aborted.stderr
+        body = json.loads(aborted.stdout.splitlines()[0])
+        assert body["accepted"] is True and body["run"] == run.run, body
+        assert "ledger_unreadable" in body["pending"], body
         assert directory.is_dir() and not (repo / ".git" / "agent-flow" / "archive").exists()
     finally:
         run.ledger.chmod(0o600)

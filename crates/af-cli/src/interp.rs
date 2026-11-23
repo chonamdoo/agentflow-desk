@@ -595,14 +595,6 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
         Ok(Some(bytes)) => bytes,
         _ => return Ok(None),
     };
-    collect_handoff_bytes(l, bytes)
-}
-
-/// The same controller collection for already bounded, stopped managed input.
-pub(crate) fn collect_handoff_bytes(
-    l: &mut impl Ledger,
-    bytes: Vec<u8>,
-) -> Result<Option<Value>, Fail> {
     // The handoff of the integration workspace is the run's host session's:
     // its own attempt, never a slice's reservation made after it (INV-7,
     // proposal orchestrate-mode §2, unit brief O9).
@@ -611,6 +603,15 @@ pub(crate) fn collect_handoff_bytes(
     else {
         return Ok(None);
     };
+    collect_handoff_bytes(l, bytes, &task, attempt)
+}
+
+pub(crate) fn collect_handoff_bytes(
+    l: &mut impl Ledger,
+    bytes: Vec<u8>,
+    task: &str,
+    attempt: u64,
+) -> Result<Option<Value>, Fail> {
     let digest = sha256_hex(&bytes);
     let mine: Vec<&Record> = l
         .records()
@@ -664,7 +665,7 @@ pub(crate) fn collect_handoff_bytes(
     let seq = l.push(rec(
         "handoff.written",
         payload.clone(),
-        Some(&task),
+        Some(task),
         Some(attempt),
     ))?;
     // §35 5: each new decision id once (the first record is the answer's target).
@@ -695,7 +696,7 @@ pub(crate) fn collect_handoff_bytes(
                 "decision.opened",
                 json!({"id": id, "question": d["question"], "options": d.get("options").cloned().unwrap_or(json!([])),
                        "blocking": blocking, "handoff_seq": seq}),
-                Some(&task),
+                Some(task),
                 Some(attempt),
             ))?;
         }
@@ -713,11 +714,214 @@ pub(crate) fn collect_handoff_bytes(
 /// session's generation at that point. Lines are untrusted routing data;
 /// each is taken once (`line` on both facts is the
 /// watermark — every fact records its spool line index).
-fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<usize, Fail> {
+fn tail_snapshot(records: &[Record]) -> Option<(u64, String)> {
+    records.last().map(|r| (r.seq, r.hash.clone()))
+}
+
+struct CollectorIds {
+    task: Option<String>,
+    attempt: Option<u64>,
+    invocation: Option<String>,
+    session_id: Option<String>,
+    generation: Option<u64>,
+}
+
+impl CollectorIds {
+    const fn empty() -> Self {
+        Self {
+            task: None,
+            attempt: None,
+            invocation: None,
+            session_id: None,
+            generation: None,
+        }
+    }
+
+    fn with_session(session_id: Option<String>) -> Self {
+        Self {
+            session_id,
+            ..Self::empty()
+        }
+    }
+}
+
+fn push_collector_diag(
+    diag_out: &mut Option<&mut Vec<crate::diag::CollectorDraft>>,
+    run: Option<&str>,
+    fact_kind: &str,
+    spool_line: Option<u64>,
+    verdict_category: crate::diag::VerdictCategory,
+    reason_code: crate::diag::ReasonCode,
+    records: &[Record],
+) {
+    push_collector_diag_full(
+        diag_out,
+        run,
+        (fact_kind, spool_line),
+        verdict_category,
+        reason_code,
+        CollectorIds::empty(),
+        records,
+    );
+}
+
+fn push_collector_diag_full(
+    diag_out: &mut Option<&mut Vec<crate::diag::CollectorDraft>>,
+    run: Option<&str>,
+    target: (&str, Option<u64>),
+    verdict_category: crate::diag::VerdictCategory,
+    reason_code: crate::diag::ReasonCode,
+    ids: CollectorIds,
+    records: &[Record],
+) {
+    let Some(out) = diag_out.as_deref_mut() else {
+        return;
+    };
+    let Some(run) = run.filter(|r| !r.is_empty()) else {
+        return;
+    };
+    out.push(crate::diag::CollectorDraft {
+        run: run.to_owned(),
+        fact_kind: target.0.to_owned(),
+        spool_line: target.1,
+        verdict_category,
+        reason_code,
+        task: ids.task,
+        attempt: ids.attempt,
+        invocation: ids.invocation,
+        session_id: ids.session_id,
+        generation: ids.generation,
+        seq_hash: tail_snapshot(records),
+    });
+}
+
+fn is_generation_only_no_render(v: &Value, start: bool) -> bool {
+    start
+        && v.as_object().is_some_and(|m| {
+            m.get("invocation") == Some(&Value::Null)
+                && m.get("attempt") == Some(&Value::Null)
+                && m.get("bytes") == Some(&Value::Null)
+                && m.get("sha256") == Some(&Value::Null)
+        })
+}
+
+fn generation_count(records: &[Record], session: Option<&str>) -> u64 {
+    session.map_or(0, |id| {
+        records
+            .iter()
+            .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == id))
+            .count() as u64
+    })
+}
+
+struct PreCompactCtx<'a> {
+    v: &'a Value,
+    index: u64,
+    next_compacting: u64,
+    session: Option<&'a str>,
+    raw_session: Option<String>,
+    run_name: Option<&'a str>,
+}
+
+fn collect_pre_compact_line(
+    l: &mut impl Ledger,
+    ctx: PreCompactCtx<'_>,
+    diag_out: &mut Option<&mut Vec<crate::diag::CollectorDraft>>,
+) -> Result<bool, Fail> {
+    use crate::diag::{ReasonCode, VerdictCategory};
+
+    if ctx.index < ctx.next_compacting {
+        push_collector_diag_full(
+            diag_out,
+            ctx.run_name,
+            ("session.compacting", Some(ctx.index)),
+            VerdictCategory::CollectionSkipped,
+            ReasonCode::CompactingWatermarkSkipped,
+            CollectorIds::with_session(ctx.raw_session),
+            l.records(),
+        );
+        return Ok(false);
+    }
+    let Some(id) = ctx.session else {
+        push_collector_diag_full(
+            diag_out,
+            ctx.run_name,
+            ("session.compacting", Some(ctx.index)),
+            VerdictCategory::CollectionSkipped,
+            ReasonCode::CompactingUnboundOrSecret,
+            CollectorIds::with_session(ctx.raw_session),
+            l.records(),
+        );
+        return Ok(false);
+    };
+    let Some(trigger) = ctx.v["trigger"]
+        .as_str()
+        .filter(|t| matches!(*t, "manual" | "auto"))
+    else {
+        push_collector_diag_full(
+            diag_out,
+            ctx.run_name,
+            ("session.compacting", Some(ctx.index)),
+            VerdictCategory::CollectionSkipped,
+            ReasonCode::InvalidCompactTrigger,
+            CollectorIds::with_session(Some(id.to_owned())),
+            l.records(),
+        );
+        return Ok(false);
+    };
+    if let Err(err) = l.push(rec(
+        "session.compacting",
+        json!({"session_id": id, "trigger": trigger, "line": ctx.index}),
+        None,
+        None,
+    )) {
+        push_collector_diag_full(
+            diag_out,
+            ctx.run_name,
+            ("common", Some(ctx.index)),
+            VerdictCategory::HookError,
+            ReasonCode::LedgerAppendFailed,
+            CollectorIds::with_session(Some(id.to_owned())),
+            l.records(),
+        );
+        return Err(err);
+    }
+    push_collector_diag_full(
+        diag_out,
+        ctx.run_name,
+        ("session.compacting", Some(ctx.index)),
+        VerdictCategory::Observed,
+        ReasonCode::CollectedToLedger,
+        CollectorIds::with_session(Some(id.to_owned())),
+        l.records(),
+    );
+    Ok(true)
+}
+
+fn collect_submissions_with_diag(
+    l: &mut impl Ledger,
+    root: &Path,
+    ws: &Path,
+    mut diag_out: Option<&mut Vec<crate::diag::CollectorDraft>>,
+) -> Result<usize, Fail> {
+    use crate::diag::{ReasonCode, VerdictCategory};
+
+    let run_name = root.file_name().and_then(|n| n.to_str());
     let path = ws.join(".agent-flow-scratch").join("renders.jsonl");
     let bytes = match af_install::fsutil::read_regular(&path) {
         Ok(Some(bytes)) => bytes,
-        _ => return Ok(0),
+        _ => {
+            push_collector_diag(
+                &mut diag_out,
+                run_name,
+                "common",
+                None,
+                VerdictCategory::CollectionSkipped,
+                ReasonCode::SpoolReadFailed,
+                l.records(),
+            );
+            return Ok(0);
+        }
     };
     // One watermark per fact kind (Codex review P2): a line that yields a
     // generation and a submission resumes the missing one after a crash
@@ -739,7 +943,7 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
     // that is not secret-shaped is ever written (AGENTS.md, Codex review P1).
     let bound: Vec<String> = match (
         root.parent().and_then(Path::parent).and_then(Path::parent),
-        root.file_name().and_then(|n| n.to_str()),
+        run_name,
     ) {
         (Some(common), Some(run)) => af_boundary::binding::read_run(common, run)
             .into_iter()
@@ -748,42 +952,78 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
         _ => Vec::new(),
     };
     let mut added = 0;
-    for (index, text) in bytes.split(|b| *b == b'\n').enumerate() {
-        let index = index as u64;
-        if index < next_line || text.is_empty() {
+    let lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    let trailing_eof_empty = bytes.ends_with(b"\n");
+    for (raw_idx, text) in lines.iter().enumerate() {
+        if trailing_eof_empty && raw_idx + 1 == lines.len() && text.is_empty() {
+            continue;
+        }
+        let index = raw_idx as u64;
+        if index < next_line {
+            push_collector_diag(
+                &mut diag_out,
+                run_name,
+                "common",
+                Some(index),
+                VerdictCategory::CollectionSkipped,
+                ReasonCode::CommonPreWatermarkSkipped,
+                l.records(),
+            );
+            continue;
+        }
+        if text.is_empty() {
+            push_collector_diag(
+                &mut diag_out,
+                run_name,
+                "common",
+                Some(index),
+                VerdictCategory::CollectionSkipped,
+                ReasonCode::EmptyLineSkipped,
+                l.records(),
+            );
             continue;
         }
         let Ok(v) = serde_json::from_slice::<Value>(text) else {
+            push_collector_diag(
+                &mut diag_out,
+                run_name,
+                "common",
+                Some(index),
+                VerdictCategory::CollectionSkipped,
+                ReasonCode::JsonParseError,
+                l.records(),
+            );
             continue;
         };
         if v["schema"] != 1 {
+            push_collector_diag(
+                &mut diag_out,
+                run_name,
+                "common",
+                Some(index),
+                VerdictCategory::CollectionSkipped,
+                ReasonCode::SchemaMismatch,
+                l.records(),
+            );
             continue;
         }
+        let raw_session = v["session_id"].as_str().map(str::to_owned);
         let session = v["session_id"].as_str().filter(|s| {
             bound.iter().any(|b| b == s) && af_core::secret::secret_shaped(s).is_none()
         });
-        let generation_of = |records: &[Record], session: Option<&str>| -> u64 {
-            session.map_or(0, |id| {
-                records
-                    .iter()
-                    .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == id))
-                    .count() as u64
-            })
-        };
         if v["event"] == "pre_compact" {
-            if let (true, Some(id), Some(trigger)) = (
-                index >= next_compacting,
-                session,
-                v["trigger"]
-                    .as_str()
-                    .filter(|t| matches!(*t, "manual" | "auto")),
-            ) {
-                l.push(rec(
-                    "session.compacting",
-                    json!({"session_id": id, "trigger": trigger, "line": index}),
-                    None,
-                    None,
-                ))?;
+            if collect_pre_compact_line(
+                l,
+                PreCompactCtx {
+                    v: &v,
+                    index,
+                    next_compacting,
+                    session,
+                    raw_session,
+                    run_name,
+                },
+                &mut diag_out,
+            )? {
                 added += 1;
             }
             continue;
@@ -791,26 +1031,94 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
         let (channel, start) = match (v["event"].as_str(), v["channel"].as_str()) {
             (None | Some("bind"), Some("continue_context")) => ("continue_context", false),
             (Some("session_start"), Some("session_render")) => ("session_render", true),
-            _ => continue,
+            _ => {
+                push_collector_diag_full(
+                    &mut diag_out,
+                    run_name,
+                    ("common", Some(index)),
+                    VerdictCategory::CollectionSkipped,
+                    ReasonCode::UnsupportedEventOrChannelSkipped,
+                    CollectorIds::with_session(raw_session),
+                    l.records(),
+                );
+                continue;
+            }
         };
-        if start && index >= next_generation {
-            let (Some(id), Some(cause)) = (
-                session,
-                v["cause"]
-                    .as_str()
-                    .filter(|c| matches!(*c, "compact" | "resume")),
-            ) else {
+        if start && index < next_generation {
+            push_collector_diag_full(
+                &mut diag_out,
+                run_name,
+                ("session.generation", Some(index)),
+                VerdictCategory::CollectionSkipped,
+                ReasonCode::GenerationWatermarkSkipped,
+                CollectorIds::with_session(raw_session.clone()),
+                l.records(),
+            );
+        } else if start && index >= next_generation {
+            let Some(id) = session else {
+                push_collector_diag_full(
+                    &mut diag_out,
+                    run_name,
+                    ("session.generation", Some(index)),
+                    VerdictCategory::CollectionSkipped,
+                    ReasonCode::GenerationUnboundOrSecret,
+                    CollectorIds::with_session(raw_session),
+                    l.records(),
+                );
                 continue;
             };
-            let generation = generation_of(l.records(), Some(id)) + 1;
-            l.push(rec(
+            let Some(cause) = v["cause"]
+                .as_str()
+                .filter(|c| matches!(*c, "compact" | "resume"))
+            else {
+                push_collector_diag_full(
+                    &mut diag_out,
+                    run_name,
+                    ("session.generation", Some(index)),
+                    VerdictCategory::CollectionSkipped,
+                    ReasonCode::InvalidGenerationCause,
+                    CollectorIds::with_session(Some(id.to_owned())),
+                    l.records(),
+                );
+                continue;
+            };
+            let generation = generation_count(l.records(), Some(id)) + 1;
+            if let Err(err) = l.push(rec(
                 "session.generation",
                 json!({"session_id": id, "generation": generation, "cause": cause, "source": "hook",
                        "line": index}),
                 None,
                 None,
-            ))?;
+            )) {
+                push_collector_diag_full(
+                    &mut diag_out,
+                    run_name,
+                    ("common", Some(index)),
+                    VerdictCategory::HookError,
+                    ReasonCode::LedgerAppendFailed,
+                    CollectorIds {
+                        session_id: Some(id.to_owned()),
+                        generation: Some(generation),
+                        ..CollectorIds::empty()
+                    },
+                    l.records(),
+                );
+                return Err(err);
+            }
             added += 1;
+            push_collector_diag_full(
+                &mut diag_out,
+                run_name,
+                ("session.generation", Some(index)),
+                VerdictCategory::Observed,
+                ReasonCode::CollectedToLedger,
+                CollectorIds {
+                    session_id: Some(id.to_owned()),
+                    generation: Some(generation),
+                    ..CollectorIds::empty()
+                },
+                l.records(),
+            );
         }
         let (Some(invocation), Some(attempt), Some(size), Some(sha)) = (
             v["invocation"].as_str(),
@@ -818,10 +1126,65 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
             v["bytes"].as_u64(),
             v["sha256"].as_str(),
         ) else {
+            let (cat, reason) = if is_generation_only_no_render(&v, start) {
+                (
+                    VerdictCategory::NormalExcluded,
+                    ReasonCode::GenerationOnlyNoRender,
+                )
+            } else {
+                (
+                    VerdictCategory::CollectionRejected,
+                    ReasonCode::MalformedSubmission,
+                )
+            };
+            push_collector_diag_full(
+                &mut diag_out,
+                run_name,
+                ("render.submitted", Some(index)),
+                cat,
+                reason,
+                CollectorIds {
+                    attempt: v["attempt"].as_u64(),
+                    invocation: v["invocation"].as_str().map(str::to_owned),
+                    session_id: raw_session,
+                    ..CollectorIds::empty()
+                },
+                l.records(),
+            );
             continue;
         };
-        if index < next_submission || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if index < next_submission {
+            push_collector_diag_full(
+                &mut diag_out,
+                run_name,
+                ("render.submitted", Some(index)),
+                VerdictCategory::CollectionSkipped,
+                ReasonCode::SubmissionWatermarkSkipped,
+                CollectorIds {
+                    attempt: Some(attempt),
+                    invocation: Some(invocation.to_owned()),
+                    session_id: raw_session,
+                    ..CollectorIds::empty()
+                },
+                l.records(),
+            );
+            continue;
+        }
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            push_collector_diag_full(
+                &mut diag_out,
+                run_name,
+                ("render.submitted", Some(index)),
+                VerdictCategory::CollectionRejected,
+                ReasonCode::InvalidSha256,
+                CollectorIds {
+                    attempt: Some(attempt),
+                    invocation: Some(invocation.to_owned()),
+                    session_id: raw_session,
+                    ..CollectorIds::empty()
+                },
+                l.records(),
+            );
             continue;
         }
         let task = l.records().iter().find_map(|r| match &r.payload {
@@ -833,6 +1196,20 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
             _ => None,
         });
         let Some(task) = task else {
+            push_collector_diag_full(
+                &mut diag_out,
+                run_name,
+                ("render.submitted", Some(index)),
+                VerdictCategory::CollectionRejected,
+                ReasonCode::NoMatchingRenderEmitted,
+                CollectorIds {
+                    attempt: Some(attempt),
+                    invocation: Some(invocation.to_owned()),
+                    session_id: raw_session,
+                    ..CollectorIds::empty()
+                },
+                l.records(),
+            );
             continue;
         };
         // An unknown scope is not widened to `full` (§33.13).
@@ -840,19 +1217,68 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
             None => "full",
             Some(s) => match s.as_str() {
                 Some(s @ ("full" | "reasons_elided" | "suffix" | "pointer" | "reference")) => s,
-                _ => continue,
+                _ => {
+                    push_collector_diag_full(
+                        &mut diag_out,
+                        run_name,
+                        ("render.submitted", Some(index)),
+                        VerdictCategory::CollectionRejected,
+                        ReasonCode::InvalidSubmitScope,
+                        CollectorIds {
+                            task: Some(task),
+                            attempt: Some(attempt),
+                            invocation: Some(invocation.to_owned()),
+                            session_id: raw_session,
+                            ..CollectorIds::empty()
+                        },
+                        l.records(),
+                    );
+                    continue;
+                }
             },
         };
-        let generation = generation_of(l.records(), session);
-        l.push(rec(
+        let generation = generation_count(l.records(), session);
+        if let Err(err) = l.push(rec(
             "render.submitted",
             json!({"invocation": invocation, "attempt": attempt, "channel": channel,
                    "bytes": size, "sha256": sha, "generation": generation, "scope": scope,
                    "line": index}),
             Some(&task),
             Some(attempt),
-        ))?;
+        )) {
+            push_collector_diag_full(
+                &mut diag_out,
+                run_name,
+                ("common", Some(index)),
+                VerdictCategory::HookError,
+                ReasonCode::LedgerAppendFailed,
+                CollectorIds {
+                    task: Some(task),
+                    attempt: Some(attempt),
+                    invocation: Some(invocation.to_owned()),
+                    session_id: raw_session,
+                    generation: Some(generation),
+                },
+                l.records(),
+            );
+            return Err(err);
+        }
         added += 1;
+        push_collector_diag_full(
+            &mut diag_out,
+            run_name,
+            ("render.submitted", Some(index)),
+            VerdictCategory::Observed,
+            ReasonCode::CollectedToLedger,
+            CollectorIds {
+                task: Some(task),
+                attempt: Some(attempt),
+                invocation: Some(invocation.to_owned()),
+                session_id: raw_session,
+                generation: Some(generation),
+            },
+            l.records(),
+        );
     }
     Ok(added)
 }
@@ -1040,12 +1466,22 @@ pub fn collect(
     ws: Option<&Path>,
     observed: &mut Map<String, Value>,
 ) -> Result<(), Fail> {
+    collect_with_diag(l, root, ws, observed, None)
+}
+
+pub(crate) fn collect_with_diag(
+    l: &mut impl Ledger,
+    root: &Path,
+    ws: Option<&Path>,
+    observed: &mut Map<String, Value>,
+    diag_out: Option<&mut Vec<crate::diag::CollectorDraft>>,
+) -> Result<(), Fail> {
     let confirmed = confirm_host_calls(l, root, false)?;
     if confirmed > 0 {
         observed.insert("cost_confirmed".into(), json!(confirmed));
     }
     if let Some(ws) = ws {
-        let submitted = collect_submissions(l, root, ws)?;
+        let submitted = collect_submissions_with_diag(l, root, ws, diag_out)?;
         if submitted > 0 {
             observed.insert("render_submitted".into(), json!(submitted));
         }

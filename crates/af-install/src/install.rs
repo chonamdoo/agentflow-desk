@@ -411,7 +411,7 @@ pub struct Origin<'a> {
 
 /// A minimal static ELF of this target that only exits 0 (no interpreter,
 /// no libc): the install probe (§15 v2.10.15 R1).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const PROBE_ELF: &[u8] = &[
     0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x02, 0x00, 0x3e, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -423,7 +423,7 @@ const PROBE_ELF: &[u8] = &[
     0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f,
     0x05,
 ];
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const PROBE_ELF: &[u8] = &[
     0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x02, 0x00, 0xb7, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -444,12 +444,18 @@ const PROBE_ELF: &[u8] = &[
 /// binary's own bytes. The binary that later runs is still verified before
 /// every exec (§13 (i)).
 fn probe_install_location(binary: &Path, origin: &Origin<'_>) -> Result<(), String> {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     let (bytes, args): (&[u8], &[&str]) = {
         let _ = origin;
         (PROBE_ELF, &[])
     };
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     let (bytes, args): (&[u8], &[&str]) = (origin.bytes, &["--version"]);
     let dir = binary.parent().ok_or("no parent directory")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -1157,15 +1163,33 @@ pub(crate) fn probe_git(
 
 /// Run one install. `cwd` is the caller's working directory.
 pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origin<'_>) -> Outcome {
+    install_with_pin_check(opts, cwd, env, origin, |_| Ok(()))
+}
+
+pub fn install_with_pin_check(
+    opts: &Options,
+    cwd: &Path,
+    env: &state_root::Env,
+    origin: &Origin<'_>,
+    check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
+) -> Outcome {
     let mut out = Outcome::default();
     let home = state_root::home(env);
-    if let Err(e) = state_root::state_root(env) {
-        out.warn(format!("{e} (needed by `af start`, not by install)"));
-    }
     let target = match target::resolve(opts.root.as_deref(), cwd, home.as_deref().ok()) {
         Ok(t) => t,
         Err(e) => return out.refuse(e),
     };
+    let common = match &target {
+        target::Target::Leader { common, .. } | target::Target::Linked { common, .. } => common,
+    };
+    if let Err((message, code)) = check_state_root(common) {
+        out.stderr = format!("af: {message}\n");
+        out.code = code;
+        return out;
+    }
+    if let Err(e) = state_root::state_root(env) {
+        out.warn(format!("{e} (needed by `af start`, not by install)"));
+    }
     let (leader, common) = match target {
         target::Target::Linked { leader, common, .. } => {
             return match kitjson::read(&Layout::new(&leader, &common)) {
@@ -3176,6 +3200,28 @@ mod tests {
             fs::remove_dir_all(&leader).unwrap();
         }
         fs::remove_dir_all(&reference).unwrap();
+    }
+
+    #[test]
+    fn install_with_pin_check_refuses_before_writing() {
+        let leader = repo("pin-check-refuse");
+        let origin = Origin {
+            path: Path::new("/opt/af-origin"),
+            bytes: b"origin-A",
+            version: "2.0.0-alpha.0",
+        };
+        let _serial = serial();
+        let out = install_with_pin_check(
+            &opts(),
+            &leader,
+            &state_root::Env::default(),
+            &origin,
+            |_| Err(("state_root_mismatch: pinned vs active".to_owned(), 78)),
+        );
+        assert_eq!(out.code, 78);
+        assert!(out.stderr.contains("state_root_mismatch"), "{}", out.stderr);
+        assert!(!leader.join(KIT_JSON).exists());
+        fs::remove_dir_all(&leader).unwrap();
     }
 
     #[test]
