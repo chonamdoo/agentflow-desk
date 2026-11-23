@@ -962,6 +962,15 @@ fn build_prs_view(ctl: &ControlState) -> Vec<Value> {
     prs
 }
 
+fn insert_optional_exec_args(obj: &mut Value, req: Option<&control::StartRequested>) {
+    if let Some(exec_args) = req
+        .and_then(|r| r.exec_args.as_ref())
+        .filter(|a| !a.is_empty())
+    {
+        obj["exec_args"] = json!(exec_args);
+    }
+}
+
 /// `af status --board [--run <id>]` (CONTRACTS.md §3.7).
 pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
     if opts.summary {
@@ -1404,7 +1413,7 @@ fn project_board_with_self<'a>(
                 }
             }
 
-            runs_json.push(json!({
+            let mut run_row = json!({
                 "run": run_id,
                 "desired": analysis.desired,
                 "intent_pending": analysis.intent_pending,
@@ -1426,7 +1435,9 @@ fn project_board_with_self<'a>(
                 },
                 "lock": lock,
                 "card_state": state,
-            }));
+            });
+            insert_optional_exec_args(&mut run_row, req_meta);
+            runs_json.push(run_row);
         }
     }
 
@@ -1475,6 +1486,7 @@ fn project_board_with_self<'a>(
             "provider": req.provider,
             "host": req.host,
             "start_args": req.start_args.clone().unwrap_or_default(),
+            "exec_args": req.exec_args.clone().unwrap_or_default(),
             "state": req_state,
             "refused": refusal,
             "card_state": state,
@@ -1508,19 +1520,18 @@ fn project_board_with_self<'a>(
             req.origin.clone()
         };
         let host = ctl_state.host_for_origin(&req.origin);
-        cards_by_origin.insert(
-            req.origin.clone(),
-            json!({
-                "key": card_key,
-                "origin": req.origin,
-                "title": req.title,
-                "provider": req.provider,
-                "request_id": req.request_id,
-                "run": if has_genesis { Some(&req.run) } else { None },
-                "card_state": cs,
-                "host": host,
-            }),
-        );
+        let mut card = json!({
+            "key": card_key,
+            "origin": req.origin,
+            "title": req.title,
+            "provider": req.provider,
+            "request_id": req.request_id,
+            "run": if has_genesis { Some(&req.run) } else { None },
+            "card_state": cs,
+            "host": host,
+        });
+        insert_optional_exec_args(&mut card, Some(req));
+        cards_by_origin.insert(req.origin.clone(), card);
     }
     let mut cards: Vec<Value> = cards_by_origin.into_values().collect();
     let mut seen_keys: BTreeSet<String> = cards
@@ -2332,5 +2343,41 @@ mod tests {
         assert_unavailable();
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn insert_optional_exec_args_omits_when_absent_or_empty() {
+        let req_none = control::StartRequested {
+            request_id: "0194b8c0-1234-7000-8000-000000000001".to_owned(),
+            origin: "card:demo".to_owned(),
+            run: "0194b8c0-1234-7000-8000-000000000002".to_owned(),
+            title: None,
+            provider: None,
+            host: None,
+            start_args: None,
+            reuse_checkout: None,
+            scope_root: None,
+            scope_delegated: None,
+            exec_args: None,
+            by: "human".to_owned(),
+        };
+        let mut obj = json!({"run": "r"});
+        insert_optional_exec_args(&mut obj, None);
+        insert_optional_exec_args(&mut obj, Some(&req_none));
+        assert!(obj.get("exec_args").is_none());
+
+        let req_empty = control::StartRequested {
+            exec_args: Some(Vec::new()),
+            ..req_none.clone()
+        };
+        insert_optional_exec_args(&mut obj, Some(&req_empty));
+        assert!(obj.get("exec_args").is_none());
+
+        let req_with = control::StartRequested {
+            exec_args: Some(vec!["--model".to_owned(), "opus".to_owned()]),
+            ..req_none
+        };
+        insert_optional_exec_args(&mut obj, Some(&req_with));
+        assert_eq!(obj["exec_args"], json!(["--model", "opus"]));
     }
 }

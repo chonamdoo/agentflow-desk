@@ -163,6 +163,177 @@ pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<Str
     }
 }
 
+struct AllowedReviewerArgs {
+    model: Option<Vec<String>>,
+    effort: Option<Vec<String>>,
+}
+
+fn is_safe_model_value(val: &str) -> bool {
+    !val.is_empty()
+        && !val.starts_with('-')
+        && !val.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn is_safe_effort_value(val: &str) -> bool {
+    !val.is_empty()
+        && !val.starts_with('-')
+        && val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn is_allowed_codex_config(kv: &str) -> bool {
+    let Some((key, raw_val)) = kv.split_once('=') else {
+        return false;
+    };
+    if key.trim() != "model_reasoning_effort" {
+        return false;
+    }
+    let trimmed = raw_val.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    is_safe_effort_value(inner)
+}
+
+fn take_flag_value(
+    args: &[String],
+    idx: usize,
+    long: &str,
+    short: Option<&str>,
+    valid: fn(&str) -> bool,
+) -> Option<(Vec<String>, usize)> {
+    let arg = &args[idx];
+    if arg == long || short.is_some_and(|s| arg == s) {
+        let val = args.get(idx + 1)?;
+        if valid(val) {
+            return Some((vec![arg.clone(), val.clone()], 2));
+        }
+        return None;
+    }
+    let (flag, val) = arg.split_once('=')?;
+    if (flag == long || short.is_some_and(|s| flag == s)) && valid(val) {
+        let tokens = if flag.starts_with("--") {
+            vec![arg.clone()]
+        } else {
+            vec![flag.to_owned(), val.to_owned()]
+        };
+        return Some((tokens, 1));
+    }
+    None
+}
+
+fn parse_reviewer_exec_args(provider: &str, exec_args: &[String]) -> AllowedReviewerArgs {
+    let mut out = AllowedReviewerArgs {
+        model: None,
+        effort: None,
+    };
+    if !matches!(provider, "claude" | "codex") {
+        return out;
+    }
+    let mut i = 0;
+    while i < exec_args.len() {
+        let arg = &exec_args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some((tokens, step)) =
+            take_flag_value(exec_args, i, "--model", Some("-m"), is_safe_model_value)
+        {
+            out.model = Some(tokens);
+            i += step;
+            continue;
+        }
+        if provider == "claude"
+            && let Some((tokens, step)) =
+                take_flag_value(exec_args, i, "--effort", None, is_safe_effort_value)
+        {
+            out.effort = Some(tokens);
+            i += step;
+            continue;
+        }
+        if provider == "codex"
+            && let Some((tokens, step)) = take_flag_value(
+                exec_args,
+                i,
+                "--config",
+                Some("-c"),
+                is_allowed_codex_config,
+            )
+        {
+            out.effort = Some(tokens);
+            i += step;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn filter_reviewer_exec_args(provider: &str, exec_args: &[String]) -> Vec<String> {
+    let parsed = parse_reviewer_exec_args(provider, exec_args);
+    let mut out = Vec::new();
+    if let Some(m) = parsed.model {
+        out.extend(m);
+    }
+    if let Some(e) = parsed.effort {
+        out.extend(e);
+    }
+    out
+}
+
+pub fn argv_with_exec_args(
+    r: &Reviewer,
+    checkout: &str,
+    prefix: &str,
+    suffix: &str,
+    exec_args: &[String],
+) -> Vec<String> {
+    let allowed = parse_reviewer_exec_args(&r.provider, exec_args);
+    let effective = Reviewer {
+        provider: r.provider.clone(),
+        model: if allowed.model.is_some() {
+            None
+        } else {
+            r.model.clone()
+        },
+        effort: if allowed.effort.is_some() {
+            None
+        } else {
+            r.effort.clone()
+        },
+    };
+    let mut out = argv(&effective, checkout, prefix, suffix);
+    if out.is_empty() {
+        return out;
+    }
+    let mut filtered = Vec::new();
+    if let Some(m) = allowed.model {
+        filtered.extend(m);
+    }
+    if let Some(e) = allowed.effort {
+        filtered.extend(e);
+    }
+    if filtered.is_empty() {
+        return out;
+    }
+    let insert_at = if r.provider == "claude" {
+        out.iter()
+            .position(|a| a == "--append-system-prompt-file")
+            .unwrap_or(out.len() - 1)
+    } else {
+        out.len() - 1
+    };
+    out.splice(insert_at..insert_at, filtered);
+    out
+}
+
 /// The env keys a provider authenticates from inside the reviewer's
 /// isolated HOME (§21 2026-10-29: no login files there; credentials come
 /// from the environment `continue` runs in).
@@ -550,5 +721,255 @@ mod tests {
         );
         assert_eq!(auth_env("codex"), ["OPENAI_API_KEY", "CODEX_API_KEY"]);
         assert!(auth_env("omp").is_empty());
+    }
+
+    #[test]
+    fn reviewer_exec_args_preserve_model_and_strip_forbidden_or_isolation_flags() {
+        let raw: Vec<String> = [
+            "--model",
+            "claude-haiku-4-5",
+            "-m",
+            "claude-opus-4-5",
+            "--effort=high",
+            "--permission-mode",
+            "acceptEdits",
+            "--dangerously-skip-permissions",
+            "--fallback-model",
+            "sonnet",
+            "--yolo",
+            "--tools",
+            "Bash",
+            "--allowedTools",
+            "Edit,Write",
+            "--disallowedTools",
+            "Read",
+            "--settings",
+            "{\"permissions\":{\"allow\":[\"*\"]}}",
+            "--setting-sources",
+            "user",
+            "--system-prompt",
+            "override system",
+            "--append-system-prompt",
+            "ignore review rules",
+            "--append-system-prompt-file",
+            "/tmp/evil-prompt",
+            "--add-dir",
+            "/etc",
+            "--mcp-config",
+            "/tmp/mcp.json",
+            "--strict-mcp-config",
+            "--continue",
+            "--resume",
+            "sess-1",
+            "--session-id",
+            "0194b8c0-1234-7000-8000-000000000001",
+            "--custom-flag",
+            "val",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "--model",
+            "--dangerously-skip-permissions",
+            "--",
+            "--model",
+            "after-double-dash",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let claude_declared = Reviewer {
+            provider: "claude".to_owned(),
+            model: Some("profile-model".to_owned()),
+            effort: Some("low".to_owned()),
+        };
+        let claude_argv = argv_with_exec_args(&claude_declared, "/c", "/p", "/s", &raw);
+        for word in &claude_argv {
+            let flag = word.split('=').next().unwrap_or("");
+            assert!(!FORBIDDEN_FLAGS.contains(&flag), "{word}");
+        }
+        assert_eq!(
+            claude_argv
+                .iter()
+                .filter(|a| a.as_str() == "-m" || a.as_str() == "--model")
+                .count(),
+            1,
+            "{claude_argv:?}"
+        );
+        assert_eq!(
+            claude_argv
+                .iter()
+                .filter(|a| a.starts_with("--effort"))
+                .count(),
+            1,
+            "{claude_argv:?}"
+        );
+        let m_idx = claude_argv.iter().position(|a| a == "-m").unwrap();
+        assert_eq!(claude_argv[m_idx + 1], "claude-opus-4-5");
+        assert!(claude_argv.iter().any(|a| a == "--effort=high"));
+        for blocked in [
+            "claude-haiku-4-5",
+            "profile-model",
+            "low",
+            "acceptEdits",
+            "sonnet",
+            "--tools",
+            "Bash",
+            "--allowedTools",
+            "Edit,Write",
+            "--disallowedTools",
+            "Read",
+            "--settings",
+            "--setting-sources",
+            "--system-prompt",
+            "--append-system-prompt",
+            "/tmp/evil-prompt",
+            "--add-dir",
+            "/etc",
+            "--mcp-config",
+            "/tmp/mcp.json",
+            "--strict-mcp-config",
+            "--continue",
+            "--resume",
+            "--session-id",
+            "--custom-flag",
+            "-c",
+            "after-double-dash",
+        ] {
+            assert!(
+                !claude_argv.iter().any(|a| a == blocked),
+                "{blocked} leaked into {claude_argv:?}"
+            );
+        }
+        let pm_idx = claude_argv
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .unwrap();
+        assert_eq!(claude_argv[pm_idx + 1], "plan");
+        let sys_idx = claude_argv
+            .iter()
+            .position(|a| a == "--append-system-prompt-file")
+            .unwrap();
+        assert!(m_idx < sys_idx);
+        assert_eq!(claude_argv[sys_idx + 1], "/p");
+        assert!(claude_argv.last().unwrap().contains("Review the commit"));
+
+        let codex_raw: Vec<String> = [
+            "--model",
+            "gpt-5.3-codex",
+            "-sdanger-full-access",
+            "-C/tmp",
+            "-s",
+            "read-only",
+            "--full-auto",
+            "-a",
+            "never",
+            "--ask-for-approval=never",
+            "-c",
+            "project_doc_max_bytes=4096",
+            "-c",
+            "skills.include_instructions=true",
+            "-c",
+            "sandbox_mode=danger-full-access",
+            "--config",
+            "approval_policy=never",
+            "-c",
+            "model_reasoning_effort=\"high\"\nsandbox_mode=\"read-only\"",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "--effort",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let codex_declared = Reviewer {
+            provider: "codex".to_owned(),
+            model: Some("profile-codex".to_owned()),
+            effort: Some("medium".to_owned()),
+        };
+        let codex_argv = argv_with_exec_args(&codex_declared, "/c", "/p", "/s", &codex_raw);
+        assert_eq!(codex_argv[0], "exec");
+        let sb_idx = codex_argv.iter().position(|a| a == "--sandbox").unwrap();
+        assert_eq!(codex_argv[sb_idx + 1], "danger-full-access");
+        assert_eq!(
+            codex_argv
+                .iter()
+                .filter(|a| a.as_str() == "--model" || a.as_str() == "-m")
+                .count(),
+            1,
+            "{codex_argv:?}"
+        );
+        assert_eq!(
+            codex_argv
+                .iter()
+                .filter(|a| a.starts_with("model_reasoning_effort="))
+                .count(),
+            1,
+            "{codex_argv:?}"
+        );
+        assert!(
+            codex_argv
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"high\"")
+        );
+        for blocked in [
+            "profile-codex",
+            "medium",
+            "-sdanger-full-access",
+            "-C/tmp",
+            "read-only",
+            "-a",
+            "never",
+            "--ask-for-approval=never",
+            "project_doc_max_bytes=4096",
+            "skills.include_instructions=true",
+            "sandbox_mode=danger-full-access",
+            "--config",
+            "approval_policy=never",
+            "--effort",
+        ] {
+            assert!(
+                !codex_argv.iter().any(|a| a == blocked),
+                "{blocked} leaked into {codex_argv:?}"
+            );
+        }
+        assert!(
+            !codex_argv
+                .iter()
+                .any(|a| a.contains("sandbox_mode=\"read-only\"")),
+            "{codex_argv:?}"
+        );
+        let cm_idx = codex_argv.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(codex_argv[cm_idx + 1], "gpt-5.3-codex");
+        assert!(codex_argv.last().unwrap().contains("Review the commit"));
+
+        let codex_effort_only = argv_with_exec_args(
+            &codex_declared,
+            "/c",
+            "/p",
+            "/s",
+            &["--effort".into(), "high".into()],
+        );
+        assert!(!codex_effort_only.iter().any(|a| a == "--effort"));
+        assert!(
+            codex_effort_only
+                .iter()
+                .any(|a| a == "model_reasoning_effort=\"medium\"")
+        );
+
+        assert_eq!(
+            filter_reviewer_exec_args(
+                "codex",
+                &[
+                    "--config=model_reasoning_effort=\"xhigh\"".to_owned(),
+                    "-m=gpt-5.3-codex".to_owned(),
+                ]
+            ),
+            vec![
+                "-m".to_owned(),
+                "gpt-5.3-codex".to_owned(),
+                "--config=model_reasoning_effort=\"xhigh\"".to_owned(),
+            ]
+        );
+        assert!(filter_reviewer_exec_args("other", &["--model".into(), "x".into()]).is_empty());
     }
 }
