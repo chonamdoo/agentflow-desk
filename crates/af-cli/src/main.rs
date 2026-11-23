@@ -1312,8 +1312,6 @@ fn run(
             | Command::Managed(_)
             | Command::VerifyDone(_)
             | Command::Gc(true)
-            | Command::Pause(_)
-            | Command::Resume(_)
             | Command::Stack(_)
             | Command::Skill(_)
             | Command::Publish(_)
