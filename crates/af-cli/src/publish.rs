@@ -268,7 +268,11 @@ fn parse_github_repo_slug(url: &str) -> Option<String> {
     } else {
         trimmed.strip_prefix("http://github.com/")?
     };
-    let clean = rest.strip_suffix(".git").unwrap_or(rest);
+    parse_repo_slug(rest)
+}
+
+fn parse_repo_slug(path: &str) -> Option<String> {
+    let clean = path.strip_suffix(".git").unwrap_or(path);
     let mut parts = clean.split('/');
     let owner = parts.next()?;
     let repo = parts.next()?;
@@ -294,6 +298,57 @@ fn has_colon_before_slash(url: &str) -> bool {
 
 fn looks_like_remote_url(url: &str) -> bool {
     url.contains("://") || has_colon_before_slash(url)
+}
+
+fn resolve_github_ssh_alias(
+    git_bin: &Path,
+    ssh_bin: &Path,
+    leader: &Path,
+    url: &str,
+) -> Option<String> {
+    let (destination, path) = url.split_once(':')?;
+    let host = destination.strip_prefix("git@").unwrap_or(destination);
+    if !host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    let slug = parse_repo_slug(path.trim_end_matches('/'))?;
+    if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
+        return None;
+    }
+
+    let mut config = Command::new(git_bin);
+    config
+        .args([
+            "config",
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            r"^(core\.sshcommand|remote\.origin\.receivepack)$",
+        ])
+        .env_remove("GIT_CONFIG")
+        .current_dir(leader);
+    let out = run_cmd_bounded(config, Duration::from_secs(10)).ok()?;
+    if out.timed_out || out.exit_code != Some(1) {
+        return None;
+    }
+
+    let receive_pack = format!("git-receive-pack '{path}'");
+    let mut ssh = Command::new(ssh_bin);
+    ssh.args(["-G", "--", destination, &receive_pack])
+        .current_dir(leader);
+    let out = run_cmd_bounded(ssh, Duration::from_secs(10)).ok()?;
+    if !out.success() {
+        return None;
+    }
+    let hostname = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname "))?;
+    hostname.eq_ignore_ascii_case("github.com").then_some(slug)
 }
 
 fn is_local_git_repo(git_bin: &Path, leader: &Path, target: &std::ffi::OsStr) -> bool {
@@ -345,7 +400,11 @@ fn validate_origin_transport(git_bin: &Path, leader: &Path) -> Result<(), (Strin
 
 /// Resolve the single push target slug for `origin`. Rejects ambiguous multiple push URLs
 /// and unparseable remote URLs rather than falling back to a mismatched fetch URL (#167 M7).
-fn resolve_origin_push_slug(git_bin: &Path, leader: &Path) -> Result<Option<String>, (String, u8)> {
+fn resolve_origin_push_slug(
+    git_bin: &Path,
+    ssh_bin: &Path,
+    leader: &Path,
+) -> Result<Option<String>, (String, u8)> {
     let mut cmd = Command::new(git_bin);
     cmd.args(["remote", "get-url", "--push", "--all", "origin"])
         .current_dir(leader);
@@ -396,12 +455,20 @@ fn resolve_origin_push_slug(git_bin: &Path, leader: &Path) -> Result<Option<Stri
             ))
         }
     } else if looks_like_remote_url(first) {
-        Err((
-            "publish: cannot parse GitHub owner/repo from origin push URL".to_owned(),
-            1,
-        ))
+        resolve_github_ssh_alias(git_bin, ssh_bin, leader, first)
+            .map(Some)
+            .ok_or_else(|| {
+                (
+                    "publish: cannot parse GitHub owner/repo from origin push URL".to_owned(),
+                    1,
+                )
+            })
     } else {
-        let local_path = leader.join(first);
+        let local_path = if first.starts_with("~/") {
+            PathBuf::from(first)
+        } else {
+            leader.join(first)
+        };
         if is_local_git_repo(git_bin, leader, local_path.as_os_str()) {
             Ok(None)
         } else {
@@ -798,7 +865,7 @@ pub fn run(opts: &PublishOpts) -> Outcome {
     }
 
     let git_bin = resolve_git_bin(&w.leader, &w.common);
-    let repo_slug = resolve_origin_push_slug(&git_bin, &w.leader)?;
+    let repo_slug = resolve_origin_push_slug(&git_bin, Path::new("ssh"), &w.leader)?;
 
     let gh_bin = find_gh_executable()
         .ok_or_else(|| ("publish: `gh` executable not found in PATH".to_owned(), 1))?;
@@ -1133,7 +1200,8 @@ mod tests {
         let leader = dir.join("repo");
         let common = leader.join(".git");
         std::fs::create_dir_all(&leader).unwrap();
-        let resolve = || resolve_origin_push_slug(Path::new("git"), &leader);
+        let resolve =
+            || resolve_origin_push_slug(Path::new("git"), Path::new("/dev/null"), &leader);
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .args(args)
@@ -1341,6 +1409,117 @@ mod tests {
     }
 
     #[test]
+    fn resolve_origin_push_slug_preserves_home_relative_push_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-pub-home-{}", std::process::id()));
+        let leader = dir.join("repo");
+        let bare = dir.join("home/bare.git");
+        std::fs::create_dir_all(&leader).unwrap();
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        let git_bin = dir.join("git");
+        std::fs::write(
+            &git_bin,
+            "#!/bin/sh\nexport HOME=\"${0%/*}/home\"\nexec git \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new(&git_bin)
+                .args(args)
+                .current_dir(&leader)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?} -> {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["init", "--bare", "-q", bare.to_str().unwrap()]);
+        git(&["remote", "add", "origin", "./unused-fetch.git"]);
+        git(&["remote", "set-url", "--push", "origin", "~/bare.git"]);
+        let resolve = || resolve_origin_push_slug(&git_bin, Path::new("/dev/null"), &leader);
+        assert_eq!(resolve(), Ok(None));
+
+        let literal_tilde_path = leader.join("~/missing.git");
+        git(&["init", "--bare", "-q", literal_tilde_path.to_str().unwrap()]);
+        git(&["remote", "set-url", "--push", "origin", "~/missing.git"]);
+        let (why, code) = resolve().unwrap_err();
+        assert_eq!(code, 1);
+        assert!(why.contains("not a local Git repository"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_origin_push_slug_requires_github_ssh_alias() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-pub-ssh-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?} -> {out:?}");
+        };
+        let ssh_bin = dir.join("fixture-ssh");
+        std::fs::write(
+            dir.join("ssh_config"),
+            "Host github-work\n  HostName github.com\n  User git\nHost other-work\n  HostName example.invalid\n  User git\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ssh_bin,
+            "#!/bin/sh\n[ \"$1\" = -G ] && [ \"$4\" = \"git-receive-pack 'example/repo.git'\" ] || exit 1\nexec ssh -F \"${0%/*}/ssh_config\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&["init", "-q"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/other/fetch.git",
+        ]);
+        let resolve = || resolve_origin_push_slug(Path::new("git"), &ssh_bin, &dir);
+        let alias = "github-work:example/repo.git";
+        git(&["remote", "set-url", "--push", "origin", alias]);
+        assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "git@github-work:example/repo.git",
+        ]);
+        assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+
+        for url in [
+            "other-work:example/repo.git",
+            "unknown-work:example/repo.git",
+            "github-work:repo.git",
+            "github-work:example/../repo.git",
+            "github-work::example/repo.git",
+        ] {
+            git(&["remote", "set-url", "--push", "origin", url]);
+            let (why, code) = resolve().unwrap_err();
+            assert_eq!(code, 1, "{url} -> {why}");
+            assert!(
+                why.contains("cannot parse GitHub owner/repo"),
+                "{url} -> {why}"
+            );
+        }
+
+        git(&["remote", "set-url", "--push", "origin", alias]);
+        for key in ["core.sshCommand", "remote.origin.receivepack"] {
+            git(&["config", key, "false"]);
+            assert_eq!(resolve().unwrap_err().1, 1, "{key}");
+            git(&["config", "--unset", key]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn resolve_origin_push_slug_never_leaks_git_stderr() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1361,7 +1540,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let (why, code) = resolve_origin_push_slug(&fake_git, &dir).unwrap_err();
+        let (why, code) =
+            resolve_origin_push_slug(&fake_git, Path::new("/dev/null"), &dir).unwrap_err();
         assert_eq!(code, 1);
         assert!(why.contains("origin"), "{why}");
         assert!(!why.contains("secret_tok"), "{why}");
