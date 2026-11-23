@@ -174,6 +174,7 @@ export async function handleServerRequest(
       const assessed = commandRisk(
         [p.command ?? "", ...(p.commandActions ?? []).map((a) => a.command)],
         cwdCheck.ctx,
+        { cwd: cwdCheck.ctx.dir ?? p.cwd, stdin: p.kind === "writeStdin" },
       );
       const risk = cwdCheck.rejection ? mostSevere([cwdCheck.rejection, assessed]) : assessed;
       const item: ApprovalItem = {

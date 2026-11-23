@@ -3,7 +3,6 @@ import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { open, readdir, readFile, readlink } from "node:fs/promises";
 import { DARWIN_IDENTITY_QUERY } from "./darwin-identity-query";
 import type { ProcessRow } from "./inside";
-import { windowsCreationMicroseconds } from "./windows-process";
 
 /** Run a command for its output. With `partial`, a non-zero exit still returns what it printed. */
 function run(file: string, args: string[], timeoutMs = 30_000, partial = false): Promise<string> {
@@ -37,13 +36,8 @@ const time = (v: unknown) => {
   return Number.isFinite(ms) ? ms : null;
 };
 
-type WindowsCwd = { creationTime: string; cwd: string };
-
 /** Parse the JSON `WINDOWS_QUERY` prints (an array, or one object for a single process). */
-export function parseWindowsTable(
-  json: string,
-  cwds?: ReadonlyMap<number, WindowsCwd>,
-): ProcessRow[] {
+export function parseWindowsTable(json: string): ProcessRow[] {
   const trimmed = json.trim();
   if (!trimmed) return [];
   const parsed = JSON.parse(trimmed) as unknown;
@@ -59,19 +53,13 @@ export function parseWindowsTable(
     };
     if (typeof r.p !== "number") return [];
     const creationTime = typeof r.k === "string" && /^\d{17,19}$/.test(r.k) ? r.k : undefined;
-    const observed = cwds?.get(r.p);
-    const sameGeneration =
-      creationTime &&
-      observed &&
-      windowsCreationMicroseconds(creationTime) ===
-        windowsCreationMicroseconds(observed.creationTime);
     return [
       {
         pid: r.p,
         ppid: typeof r.pp === "number" ? r.pp : 0,
         exe: text(r.e),
         commandLine: text(r.c),
-        cwd: sameGeneration ? observed.cwd : null,
+        cwd: null,
         startedAt: time(r.t),
         ...(creationTime ? { windowsCreationTime: creationTime } : {}),
       },
@@ -80,97 +68,19 @@ export function parseWindowsTable(
 }
 
 /**
- * The working directory is read from the process's own parameters block (64-bit and 32-bit
- * processes of the same user; others are skipped).
+ * Windows: what WMI lists, without working directories. Windows doesn't report another
+ * process's working directory; the only way to get it is to read that process's memory, which
+ * CodeDen never does (it needs code compiled at runtime, and antivirus rightly flags both, #608).
+ * Processes are matched by executable and command line instead, and, when a session stops, by
+ * the process tree (`cutOffByStop`).
  */
-const WINDOWS_CWDS = `[Console]::OutputEncoding = [Text.Encoding]::UTF8
-Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class CodedenCwd {
-  [StructLayout(LayoutKind.Sequential)]
-  struct Basic { public IntPtr Exit; public IntPtr Peb; public IntPtr Mask; public IntPtr Priority; public IntPtr Id; public IntPtr Parent; }
-  [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int c, ref Basic b, int l, out int r);
-  [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int c, out IntPtr w, int l, out int r);
-  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(int a, bool i, int p);
-  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-  [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
-  [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr h, IntPtr a, byte[] b, IntPtr n, out IntPtr r);
-  static byte[] Read(IntPtr h, long at, int n) {
-    byte[] b = new byte[n]; IntPtr r;
-    return ReadProcessMemory(h, new IntPtr(at), b, new IntPtr(n), out r) && r.ToInt64() == n ? b : null;
-  }
-  static string Cwd(int pid) {
-    IntPtr h = OpenProcess(0x1010, false, pid);
-    if (h == IntPtr.Zero) return null;
-    try {
-      long created, exited, kernel, user;
-      if (!GetProcessTimes(h, out created, out exited, out kernel, out user)) return null;
-      IntPtr wow; int r; int len; long buf;
-      if (NtQueryInformationProcess(h, 26, out wow, IntPtr.Size, out r) != 0) return null;
-      if (wow != IntPtr.Zero) {
-        byte[] p = Read(h, wow.ToInt64() + 0x10, 4); if (p == null) return null;
-        byte[] s = Read(h, BitConverter.ToUInt32(p, 0) + 0x24L, 8); if (s == null) return null;
-        len = BitConverter.ToUInt16(s, 0); buf = BitConverter.ToUInt32(s, 4);
-      } else {
-        Basic b = new Basic();
-        if (NtQueryInformationProcess(h, 0, ref b, Marshal.SizeOf(b), out r) != 0) return null;
-        byte[] p = Read(h, b.Peb.ToInt64() + 0x20, 8); if (p == null) return null;
-        byte[] s = Read(h, BitConverter.ToInt64(p, 0) + 0x38, 16); if (s == null) return null;
-        len = BitConverter.ToUInt16(s, 0); buf = BitConverter.ToInt64(s, 8);
-      }
-      if (len == 0 || len % 2 != 0) return null;
-      byte[] t = Read(h, buf, len);
-      return t == null ? null : pid + "\\t" + created + "\\t" + Encoding.Unicode.GetString(t);
-    } finally { CloseHandle(h); }
-  }
-  public static string[] All() {
-    List<string> o = new List<string>();
-    if (IntPtr.Size != 8) return o.ToArray();
-    foreach (Process p in Process.GetProcesses()) {
-      try { string d = Cwd(p.Id); if (d != null) o.Add(d); } catch { } finally { p.Dispose(); }
-    }
-    return o.ToArray();
-  }
-}
-'@
-[CodedenCwd]::All()`;
-
-export function parseWindowsCwds(output: string): Map<number, WindowsCwd> {
-  const cwds = new Map<number, WindowsCwd>();
-  for (const line of output.split(/\r?\n/)) {
-    const [, rawPid, creationTime, cwd] = /^(\d+)\t(\d{17,19})\t(.+)$/.exec(line) ?? [];
-    const pid = Number(rawPid);
-    if (Number.isSafeInteger(pid) && creationTime && cwd) cwds.set(pid, { creationTime, cwd });
-  }
-  return cwds;
-}
-
-/** PowerShell arguments that run `script` as is (no quoting to get wrong). */
-function powershell(script: string): string[] {
-  const encoded = Buffer.from(script, "utf16le").toString("base64");
-  return ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded];
-}
-
 async function windowsTable(pid?: number): Promise<ProcessRow[]> {
   const query =
     pid === undefined
       ? WINDOWS_QUERY
       : WINDOWS_QUERY.replace("Win32_Process", `Win32_Process -Filter "ProcessId = ${pid}"`);
   const args = ["-NoProfile", "-NonInteractive", "-Command", query];
-  if (pid !== undefined) return run("powershell.exe", args).then(parseWindowsTable);
-  const [json, cwds] = await Promise.all([
-    run("powershell.exe", args),
-    // Best effort, like lsof: without them processes are still matched by executable and
-    // command line.
-    run("powershell.exe", powershell(WINDOWS_CWDS))
-      .then(parseWindowsCwds)
-      .catch(() => undefined),
-  ]);
-  return parseWindowsTable(json, cwds);
+  return parseWindowsTable(await run("powershell.exe", args));
 }
 
 type ProcessIdentity = Pick<ProcessRow, "pid" | "ppid" | "startedAt"> & {
@@ -407,7 +317,11 @@ async function psTable(pid?: number): Promise<ProcessRow[]> {
   return rows.map((row) => ({ ...row, cwd: cwds.get(row.pid) ?? null }));
 }
 
-/** The system process table with executables, command lines, start times and (POSIX) cwds. */
+/**
+ * The system process table with executables, command lines, start times and (Linux, macOS)
+ * cwds. Command lines can hold secrets: they are only matched against paths, never logged or
+ * reported.
+ */
 export function processTable(pid?: number): Promise<ProcessRow[]> {
   if (process.platform === "win32") return windowsTable(pid);
   if (process.platform === "linux") return linuxTable(pid);

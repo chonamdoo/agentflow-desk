@@ -38,11 +38,13 @@ export class RunnerListener {
     token: string;
     health: () => { ok: boolean; shuttingDown?: true; version: string; runnerId: string };
     isShuttingDown: () => boolean;
+    isSuperseded?: () => boolean;
     mcpUpstream: () => McpUpstream | undefined;
     connect: () => ReturnType<typeof connectionHandlers>;
   }): void {
     const app = new Hono();
     app.use("*", async (c, next) => {
+      if (opts.isSuperseded?.()) return c.text("Replaced by another runner", 503);
       if (!LOOPBACK.test(c.req.header("host") ?? "")) return c.text("Forbidden host", 403);
       // Only the server and agents' MCP clients call the runner; a browser page never may.
       if (c.req.header("origin") !== undefined) return c.text("Forbidden origin", 403);

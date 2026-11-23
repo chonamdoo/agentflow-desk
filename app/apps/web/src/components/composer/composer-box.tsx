@@ -115,9 +115,15 @@ export function ComposerBox({
   }, [focusToken, ref]);
 
   const attach = async (files: File[]) => {
-    const { attachments, errors } = await filesToAttachments(files);
+    if (files.length === 0) return;
+    const { attachments, tooLarge, errors } = await filesToAttachments(files);
     if (attachments.length > 0) addAttachments(draftKey, attachments);
-    for (const error of errors) toast.error(error);
+    if (tooLarge.length > 0) {
+      toast.error("Attachments are limited to 20 MB", { description: tooLarge.join(", ") });
+    }
+    for (const error of errors) {
+      if (!error.endsWith(" is larger than 20 MB")) toast.error(error);
+    }
   };
   const onPaste = (e: ClipboardEvent) => {
     const files = Array.from(e.clipboardData.files);

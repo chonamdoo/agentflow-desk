@@ -484,7 +484,9 @@
 다음 항목은 Track U의 격리 규칙 및 현재 저장소 상태(`app/` 포크 미반입) 때문에 직접 확인·실측하지 못했으며, 추론으로 채우지 않고 M1 착수 이후 실측 대상으로 유보한다.
 
 1. **`git merge-tree` 실제 병합 충돌 실측**: 현재 `agentflow-desk`에는 CodeDen 포크(`app/`)가 아직 반입되지 않았으므로(`M1 C1`에서 `911551159b` 반입 예정), `#559` + `#584` + `#572` + `#576` + `#578` + `#580` + `#590` + 선별 보강분(`#581`–`#583`, `#587`)을 동시에 얹었을 때의 정확한 파일별 병합 충돌 및 SPEC 줄 번호 이동량은 **M1 `C1` 착수 시점에 `git merge-tree`로 실측**해야 한다(`IMPLEMENTER-GUIDE.md` §2.2, §5의 11번).
-2. **`@anthropic-ai/claude-agent-sdk@0.3.330` (`#572`) 런타임 행위**: SDK npm 패키지 소스를 로컬에 내려받아 실행하지 않았으므로, `0.3.330`이 `pathToClaudeCodeExecutable` 셸 래퍼 및 `executable: "node"`를 그대로 통과시키는지(`S7`)와 내부 보조 프로세스를 새로 띄우는지(`S15`)는 미확인 상태다. M1 `C1`/`C6` 첫날 확인에서 반드시 실측한다.
+2. **`@anthropic-ai/claude-agent-sdk@0.3.330` (`#572`) 런타임 행위 (실측 완료 @ `0.7.8` 동기화)**:
+   - `sdk@0.3.330` (`claudeCodeVersion: "2.1.330"`, Commit 2 `requiredSdkVersion` 제거본 `#572 @ e91ece8ce8`)을 설치해 `sdk.mjs:164`를 직접 확인했다: `pathToClaudeCodeExecutable`(`l`) + `executable`(`s`) 조합(`let vt=Rrt(l),un=vt?l:s,gt=vt?[...i,...ne]:[...i,l,...ne]`)을 `spawnClaudeCodeProcess(Ue)`로 그대로 전달해 `S7`/`S15` 규약을 유지한다.
+   - 주의: `pnpm-lock.yaml`의 `@anthropic-ai/claude-agent-sdk` 버전만 `0.3.330`으로 갱신되었고, `CLAUDE_MIN_VERSION`은 `"2.1.290"`을 유지한다.
 3. **`#589` upstream PR 동향**: 2026-11-22 기준 `#589`에 대한 수정 PR `#591` (`2864b02a`)이 확인되어 `M1 Track D` 및 `C14`에 선제 반영·검증을 완료했다.
 4. **macOS 실기기 재현 (`#590`, `#576`, `#578`, `#580`, `#592`, `#597`, `#599`/`#604`)**: `#590`, `#592`, `#599`/`#604` PR/이슈 본문 자체도 실제 macOS 데스크톱 앱과 실 Claude/Codex 에이전트 조합은 미검증 상태임을 명시하고 있으며, 우리 쪽 M1/M4/M5 수락에서도 가짜 프로바이더·`AF_SEAM_BIN` 시험과 macOS 실기기(`K18`, `C26`) 확인을 분리해 검증해야 한다.
 5. **로컬 포크 상태**: CodeDen 포크(`app/`)는 `m1/upstream-codeden-sync` 워크트리에 반입·동기화되어 있으며, §2.2의 `agentFlow:crates/af-cli/src/tools.rs` 감사 내용은 기존 문서에서 이관해 유지한 것이다.
@@ -495,7 +497,11 @@
 
 - R16 추가 감사 (2026-11-23): GitHub API에서 `refs/heads/main`과 `refs/pull/{580,581,582,583,584,610}/head`를 확인했다. [#608](https://github.com/leonvanzyl/codeden/issues/608), [#609](https://github.com/leonvanzyl/codeden/issues/609), [#610](https://github.com/leonvanzyl/codeden/pull/610), [#611](https://github.com/leonvanzyl/codeden/issues/611).
 
-- **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`)**:
+- **CodeDen `0.7.8` 선별 동기화 (2026-11-23 watermark `1341dd14d9e9bf05ec991e01f2f2ddfff8e28cbf`, PR `#616..#641`)**:
+  - **반영 완료**: `#582` (`aaa88754be`), `#583` (`c7cdfadab0`), `#586` (`0929e159e0`), `#553` (`a33b082546`), `#577` 백엔드/사이드바(`5a3a38a007` — 단 `af` 프로젝트에서는 `Archive project` 메뉴·다이얼로그·`setProjects` 낙관적 제거 및 `DELETE /api/projects/:id` 호출을 차단하고 `legacyGuard.assertProjectDeleteAllowed` `409 af_project_managed`를 유지), `#618` (`0e2e98590a`), `#620` (`b166e349c2` — `LockGuard`/`RunnerOwnership`/`DeltaBatcher` 유지하면서 `handOver()`·closing takeover 무기록·`checkpointsStopped`·`superseded ? 0 : closeGraceMs`·`503` 통합), `#617` (`2a09bf9960`), `#619` (`cb36ab34ad` — `WINDOWS_CWDS`/`parseWindowsCwds` 제거 + `inside` 통합), `#572` (`e91ece8ce8`), `#630` (`9e67d05abb`), `#621` (`c2b4449386` — 단 `codex/approvals.ts`는 C14 `classifyRequestCwd` 외부 worktree 강제 차단(`outside_worktree`)을 유지), `#610` (`1dac711795`, `tokenSaver` 기본 `"off"`), `#581` (`8994e827f3` — `RoleSessions` `autonomy: "supervised"` 유지), `#631` (`d4464634a7`), `#633` (`d83b00fde9`), `#634` (`363c3fdfb8`), `#626` (`1cfb1c5bdd`), `#632` (`5b290ec4df` — `prepareAttachments`/`discardUncommitted`/`realFilePath` 원자성 + `safeFileName` 디렉터리 격리 통합), `#635` (`bbc44e05bd`), `#637` (`2523d7d1ae`), `#636` (`0005dc9b32`), `#638` (`f16f740d6a`), `#639` (`f29a397a52`), `#640` (`c44877c622`), `1341dd14d9` 버전 메타데이터(`0.7.8`). 기반영분 `#578`, `#580`, `#584`, `#590`, `#591`, `#592`, `#597`과 `app/UPSTREAM` 정합 완료; 미병합 포크 기능 `#576 @ef08d7b8`·`#604 @9bc3d124` 유지.
+  - **제외(`afdesk-flags.ts` / 범위 외)**: `#616` (`0c422a607b`, automations), `#579` (`eb4d63a882`, factory), `#552` (`084d8f857d`, factory), `#628` (`4f2c04c68b`, factory), `#575` (`46599b6843`, issue template), `#594` (`5032caa6d1`, Tailscale remote), `#641` (`3a346cab80`, self-update npm env).
+
+- **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`, 2026-11-23 `0.7.8` @ `1341dd14d9` 동기화)**:
   - `main` HEAD: `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`)
   - PRs (`headRefOid`, `#587` 제외 모두 `OPEN`):
     - `#552` @ `9b3b77e872a74bf6662fea2759029513bbe3b741`

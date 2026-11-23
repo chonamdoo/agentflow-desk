@@ -98,6 +98,7 @@ export class GeminiAdapter implements ProviderAdapter {
     if (this.options.executable) return { command: this.options.executable, version: null };
     const lookup = await ensureLocated("gemini", GEMINI_MIN_VERSION, {
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
+      minVersion: GEMINI_MIN_VERSION,
       ...this.options.locate,
     });
     if (!lookup.command) throw new Error("Gemini CLI is not installed (no `gemini` on PATH)");

@@ -70,6 +70,8 @@ export class SessionHost {
   private readonly afSessionIds = new Set<string>();
   private readonly afWorktrees = new Set<string>();
   private closing = false;
+  /** Another runner took this home over: its worktrees get no more checkpoints from here. */
+  private checkpointsStopped = false;
 
   constructor(
     private readonly registry: ProviderRegistry,
@@ -370,6 +372,14 @@ export class SessionHost {
     await hosted.checkpointChain;
   }
 
+  /**
+   * Write no more checkpoints, including any still queued (#615): another runner took this home
+   * over and may run the same sessions in the same worktrees, so their checkpoint refs are its.
+   */
+  stopCheckpoints(): void {
+    this.checkpointsStopped = true;
+  }
+
   async closeAll(): Promise<void> {
     this.closing = true;
     await Promise.all([
@@ -438,6 +448,7 @@ export class SessionHost {
    */
   private checkpoint(sessionId: string, hosted: Hosted, turnId?: string, baseline = false): void {
     hosted.checkpointChain = hosted.checkpointChain.then(async () => {
+      if (this.checkpointsStopped) return;
       try {
         const index = await nextCheckpointIndex(hosted.cwd, sessionId);
         if (baseline && index > 0) return;

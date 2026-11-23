@@ -164,7 +164,7 @@ describe("new session attachments", () => {
       expect.objectContaining({
         input: expect.objectContaining({
           attachments: [
-            expect.objectContaining({ path, source: { type: "path", path } }),
+            { type: "file", name: "notes.md", path, mediaType: "text/markdown" },
             uploaded.attachments[1],
           ],
         }),
@@ -214,7 +214,7 @@ describe("new session attachments", () => {
       expect.objectContaining({
         input: expect.objectContaining({
           attachments: [
-            expect.objectContaining({ source: { type: "path", path } }),
+            { type: "file", name: "notes.md", path, mediaType: "text/markdown" },
             uploaded.attachments[1],
           ],
         }),
@@ -275,7 +275,7 @@ describe("new session attachments", () => {
           input: {
             text: uploaded.text,
             attachments: [
-              expect.objectContaining({ path, source: { type: "path", path } }),
+              { type: "file", name: "notes.md", path, mediaType: "text/markdown" },
               uploaded.attachments[1],
             ],
           },
@@ -344,7 +344,7 @@ describe("new session attachments", () => {
         expect.objectContaining({
           input: expect.objectContaining({
             attachments: [
-              expect.objectContaining({ source: { type: "path", path } }),
+              { type: "file", name: "notes.md", path, mediaType: "text/markdown" },
               uploaded.attachments[1],
             ],
           }),

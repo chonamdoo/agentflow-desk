@@ -59,11 +59,7 @@ describe("api schemas", () => {
     const attachments = [
       { ...file, source: { type: "base64", data: "IyBOb3Rlcwo=" } },
       { ...file, source: { type: "artifact", artifactId: "a1" } },
-      {
-        ...file,
-        path: "/artifacts/s1/a1.md",
-        source: { type: "path", path: "/artifacts/s1/a1.md" },
-      },
+      { ...file, path: "/artifacts/s1/a1.md" },
       mention,
     ];
     const req = roundTrip(SendMessageRequest, { input: { text: "Read the notes", attachments } });

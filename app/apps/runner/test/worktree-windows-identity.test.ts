@@ -1,23 +1,26 @@
 import { expect, it, vi } from "vitest";
 import type { ProcessRow } from "../src/process/inside";
-import { parseWindowsCwds, parseWindowsTable } from "../src/process/table";
+import { parseWindowsTable } from "../src/process/table";
 import * as tree from "../src/process/tree";
 import { endProcessesInside } from "../src/process/worktree-processes";
 import { setPlatform } from "./helpers";
 
-it("joins a Windows working directory only to the generation read through its handle", () => {
+it("parses Windows process creation time without reading working directories", () => {
   const inventory = JSON.stringify([
     { p: 100, pp: 1, k: "133444736000000000" },
     { p: 101, pp: 1, k: "133444736000000010" },
     { p: 102, pp: 1 },
   ]);
-  const cwds = parseWindowsCwds(
-    "100\t133444736000000006\tC:\\worktree\r\n101\t133444736000000006\tC:\\worktree\r\n102\t133444736000000006\tC:\\worktree",
-  );
-  expect(parseWindowsTable(inventory, cwds).map((row) => row.cwd)).toEqual([
-    "C:\\worktree",
-    null,
-    null,
+  expect(
+    parseWindowsTable(inventory).map((row) => ({
+      pid: row.pid,
+      cwd: row.cwd,
+      windowsCreationTime: row.windowsCreationTime,
+    })),
+  ).toEqual([
+    { pid: 100, cwd: null, windowsCreationTime: "133444736000000000" },
+    { pid: 101, cwd: null, windowsCreationTime: "133444736000000010" },
+    { pid: 102, cwd: null },
   ]);
 });
 

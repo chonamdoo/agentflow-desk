@@ -71,7 +71,9 @@ export interface StartRunnerOptions {
   onShutdown?: (error?: Error) => void;
   /** How streamed deltas are batched before they are journaled (tests lengthen the window). */
   deltaBatching?: DeltaBatcherOptions;
+  /** How often the runner checks that its lock file still names it. Default 5 s (tests shorten it). */
   lockCheckMs?: number;
+  /** How long `close()` waits for sessions to close before ending their processes. Default 10 s. */
   closeGraceMs?: number;
   killAllGraceMs?: number;
   journalPersistMs?: number;
@@ -147,6 +149,10 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         (failure: unknown) => opts.onShutdown?.(error ?? asError(failure)),
       );
     const token = randomBytes(32).toString("hex");
+    const ownsHome = () => {
+      const current = readLock(lockFile);
+      return !current || current.token === token;
+    };
     const startedAt = new Date().toISOString();
     // Claude Code support is installed on demand into `<home>/deps` in the published package.
     configureClaudeSdk({
@@ -197,6 +203,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         new Journal(dir, {
           runnerId,
           persistMs: opts.journalPersistMs,
+          owned: ownsHome,
           isLockHeld: () => !superseded && readLock(lockFile)?.token === token,
           withLock: (write) => !superseded && claim.withOwner(write),
           onAppend: (message) => {
@@ -216,8 +223,22 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
     // MCP over the server connection, for a runner that can't reach the server's loopback (§11).
     const mcpLink = new LinkMcpUpstream({ channel: () => attached });
 
+    const handOver = () => {
+      shuttingDown = true;
+      draining = true;
+      superseded = true;
+      stopped = true;
+      journal.handOver();
+      host.stopCheckpoints();
+      for (const conn of connections) conn.close("superseded", 4001);
+    };
     const journalEvent = (event: RunnerEvent) => {
       if (stopped || superseded) return; // late callbacks after close (killed processes)
+      if (closing && !ownsHome()) {
+        log("another runner took over this home while closing");
+        handOver();
+        return;
+      }
       try {
         if (event.kind === "agent" && event.event.type === "item.delta") journal.queueDelta(event);
         else journal.append(event);
@@ -297,6 +318,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
           ? { ok: false, shuttingDown: true, version, runnerId: journal.runnerId }
           : { ok: true, version, runnerId: journal.runnerId },
       isShuttingDown: () => shuttingDown,
+      isSuperseded: () => superseded,
       mcpUpstream: () => mcpUpstream,
       connect: () =>
         connectionHandlers(
@@ -344,12 +366,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       const current = readLock(lockFile);
       if (!current || current.token === token || closing) return;
       log(`runner pid ${current.pid} took over this home; shutting down`);
-      shuttingDown = true;
-      draining = true;
-      superseded = true;
-      journal.disable();
-      for (const conn of connections) conn.close("superseded", 4001);
-      stopped = true;
+      handOver();
       finish();
     }, opts.lockCheckMs ?? LOCK_CHECK_MS);
     lockWatch.unref();
@@ -373,7 +390,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
           terminals,
           browserManager,
           supervisor,
-          opts,
+          opts: { ...opts, superseded },
           log,
         });
         for (const conn of connections) conn.close("runner stopping");
@@ -382,7 +399,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
           deltas.flush();
           stopped = true;
           if (!superseded) journal.close();
-          else journal.disable();
+          else journal.handOver();
         } catch (error) {
           stopped = true;
           log(`journal: ${String(error)}`);

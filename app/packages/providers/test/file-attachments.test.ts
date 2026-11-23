@@ -13,10 +13,7 @@ const uri = pathToFileURL(path).href;
 const file = { type: "file", path, name: "notes.md", mediaType: "text/markdown" } as const;
 const input: UserInput = {
   text: "Read these notes",
-  attachments: [
-    { ...file, source: { type: "path", path } },
-    { type: "file", path: join("docs", "README.md"), name: "README.md" },
-  ],
+  attachments: [file, { type: "file", path: join("docs", "README.md"), name: "README.md" }],
 };
 
 describe("uploaded provider file attachments", () => {

@@ -81,7 +81,6 @@ async function waitForShutdownRelease(
   }
 }
 
-/** Throw when another live runner owns this home; claim the lock for this process. */
 export async function assertSingleInstance(
   lockFile: string,
   home: string,

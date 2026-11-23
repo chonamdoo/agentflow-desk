@@ -79,7 +79,9 @@ export async function closeRunnerProcesses({
   terminals: TerminalHost;
   browserManager: BrowserManager;
   supervisor: ProcessSupervisor;
-  opts: Pick<StartRunnerOptions, "closeGraceMs" | "killAllGraceMs" | "sweepDescendants">;
+  opts: Pick<StartRunnerOptions, "closeGraceMs" | "killAllGraceMs" | "sweepDescendants"> & {
+    superseded?: boolean;
+  };
   log: (message: string) => void;
 }): Promise<void> {
   const graceful = (async () => {
@@ -90,9 +92,11 @@ export async function closeRunnerProcesses({
       browserManager.shutdown().catch((error: unknown) => log(`browser: ${String(error)}`)),
     ]);
   })();
-  const graceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS;
+  const graceMs = opts.superseded ? 0 : (opts.closeGraceMs ?? CLOSE_GRACE_MS);
   if (await exceeded(graceful, graceMs, (error) => log(`closing sessions: ${String(error)}`))) {
-    log(`sessions did not close within ${graceMs} ms; ending their processes`);
+    if (!opts.superseded) {
+      log(`sessions did not close within ${graceMs} ms; ending their processes`);
+    }
     files.closeAll();
   }
   const killGraceMs = opts.killAllGraceMs ?? KILL_ALL_GRACE_MS;
