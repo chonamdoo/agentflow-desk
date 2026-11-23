@@ -84,6 +84,7 @@ export function mountAfApi(
     getMachineStateRoot: wiring.getMachineStateRoot,
     hostId: wiring.hostId,
     projectionStatus: wiring.projectionStatus,
+    inboxState: wiring.inboxState,
     refreshProjectDisplay: wiring.refreshProjectDisplay,
     prepareProjectGit: wiring.prepareProjectGit,
     getContainment: wiring.getContainment,

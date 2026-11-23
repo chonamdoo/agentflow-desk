@@ -7,7 +7,7 @@ import type { afProjectView } from "../services/projects/af-projects";
 import type { RegisteredProjectGit } from "../services/projects/detect";
 import type { AfAttachLoop } from "./attach-loop";
 import { createContainmentReader } from "./containment";
-import { computeAfInboxItems } from "./inbox";
+import { computeAfInboxItems, createAfInboxState } from "./inbox";
 import { createAfInvoker, raceWithAbort } from "./invoke";
 import { canonicalPath, createAfLegacyRouteGuard } from "./legacy-guard";
 import { createLiveAfLegacyGuard } from "./live-legacy-guard";
@@ -148,6 +148,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
   const invoke: AfInvokeFn =
     typeof afInvoker === "function" ? afInvoker : (call) => afInvoker.af(call);
   const projectionDb = openProjection(home, opts.projectionDb, callbacks.log);
+  const inboxState = createAfInboxState();
   const shutdown = new AbortController();
   const containment = createContainmentReader(invoke);
   const displayJson = (projection: ProjectionDb) =>
@@ -195,7 +196,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
             if (boardChanged) callbacks.projectView(projectionDb).saveLinks();
             if (projectionChanged) lastDisplayJson = displayJson(projectionDb);
             const cleanupFailedJson = JSON.stringify(
-              computeAfInboxItems(projectionDb)
+              computeAfInboxItems(projectionDb, undefined, { state: inboxState })
                 .filter((item) => item.kind === "cleanup_failed")
                 .map((item) => item.id),
             );
@@ -236,6 +237,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
           callbacks.workerIsActive,
           () => projector?.isWorktreeProjectionReady() ?? false,
           callbacks.getAttachLoop,
+          inboxState,
         )
       : createAfLegacyRouteGuard({ registeredWorktrees: () => null }));
 
@@ -260,6 +262,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     afInvoker,
     attachInvoker: { af: invoke, resolveStateRoot },
     projectionDb,
+    inboxState,
     projector,
     afGuard,
     hostId: host.get,

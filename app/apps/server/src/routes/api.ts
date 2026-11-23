@@ -13,7 +13,7 @@ import {
 import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import type { createContainmentReader } from "../af/containment";
-import { getMergedInboxCounts, listMergedInbox } from "../af/inbox";
+import { type AfInboxState, getMergedInboxCounts, listMergedInbox } from "../af/inbox";
 import { af } from "../af/invoke";
 import {
   type AfLegacyRouteGuard,
@@ -64,6 +64,7 @@ export interface ApiContext {
   network: NetworkRouteContext;
   afGuard?: AfLegacyRouteGuard;
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
+  inboxState?: AfInboxState;
   projectionStatus?: () => "pending" | "unavailable" | "ready";
   refreshProjectDisplay?: (project?: ProjectionProjectRecord) => void;
   prepareProjectGit?: (project: ProjectionProjectRecord) => Promise<void>;
@@ -160,7 +161,7 @@ export function createApi(ctx: ApiContext) {
           ),
         );
       })
-      .get("/activity", (c) => c.json(buildActivity(s, getProjectionDb())))
+      .get("/activity", (c) => c.json(buildActivity(s, getProjectionDb(), ctx.inboxState)))
       .route("/", afRoutes(afDeps))
       .get("/af/state", async (c) => {
         const machineStateRoot = await getMachineStateRoot();
@@ -203,7 +204,10 @@ export function createApi(ctx: ApiContext) {
       .route("/utility", utilityRoutes(s))
       .route(
         "/inbox",
-        inboxRoutes(s, afGuard, { projectionDb: () => getProjectionDb() ?? undefined }),
+        inboxRoutes(s, afGuard, {
+          projectionDb: () => getProjectionDb() ?? undefined,
+          computeOptions: { state: ctx.inboxState },
+        }),
       )
       .route("/orchestration", orchestrationRoutes(s))
       .route("/conflicts", conflictRoutes(s))
@@ -400,6 +404,7 @@ function buildSnapshot(
     sessions: snapshotSessions(s.db).map(projects.publicSession),
     archivedSessionCounts: mappedArchivedCounts,
     inbox: listMergedInbox(s, { status: "open" }, () => projectionDb, {
+      state: ctx.inboxState,
       attachLoop: s.afRuntime?.attachLoop,
     }),
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
@@ -418,13 +423,18 @@ function buildSnapshot(
 }
 
 /** Running and waiting sessions and open inbox items, for the desktop tray and badge (§17). */
-function buildActivity(s: AppServices, projectionDb?: ProjectionDb | null): ActivitySummary {
+function buildActivity(
+  s: AppServices,
+  projectionDb?: ProjectionDb | null,
+  inboxState?: AfInboxState,
+): ActivitySummary {
   const active = s.db
     .select({ status: sessions.status })
     .from(sessions)
     .where(inArray(sessions.status, ["starting", "running", "waiting"]))
     .all() as Array<{ status: Session["status"] }>;
   const mergedCounts = getMergedInboxCounts(s, () => projectionDb, {
+    state: inboxState,
     attachLoop: s.afRuntime?.attachLoop,
   });
   const open = Array.from({ length: mergedCounts.open }, () => ({

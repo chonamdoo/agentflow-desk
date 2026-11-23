@@ -257,6 +257,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     },
     afGuard,
     projectionDb: projectionDb ?? undefined,
+    inboxState: af.inboxState,
     afInvoker,
     hostId: af.hostId,
     getMachineStateRoot: af.getMachineStateRoot,
