@@ -1263,7 +1263,7 @@ def test_start_validates_step0_before_hold(af_bin: Path, tmp_path: Path, request
         report = json.loads(result.stdout)
         if report["refused"] != expected:
             failures.append((expected, report))
-        stderr_code = report["refused"] if requested else "start"
+        stderr_code = expected if requested or expected == "on_hold" else "start"
         assert result.stderr.endswith(f"af: {stderr_code}: {report['message']}\n")
         assert control.read_bytes() == control_before
         assert ledger.read_bytes() == ledger_before
