@@ -80,6 +80,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "watch.ledger_read",
     "kit.checked",
     "kit.recover_selected",
+    "cancel_task.recorded",
 ];
 
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
@@ -130,6 +131,9 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "start_common_checks",
     "kit_check",
     "embedded_routing_table",
+    "task_gate",
+    "runtasks_outside",
+    "pause_cancels_tasks",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -758,8 +762,8 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 68);
-        assert_eq!(devices.len(), 46);
+        assert_eq!(points.len(), 69);
+        assert_eq!(devices.len(), 49);
         assert!(devices.contains("worker_dedicated_pgrp"));
         assert!(devices.contains("guard_parallel_reconcile"));
         assert!(devices.contains("start_common_checks"));
@@ -777,6 +781,7 @@ mod tests {
         assert!(points.contains("start.at_capacity"));
         assert!(points.contains("kit.checked"));
         assert!(points.contains("kit.recover_selected"));
+        assert!(points.contains("cancel_task.recorded"));
         assert!(devices.contains("origin_single_run"));
         assert!(devices.contains("start_scope_unique"));
         assert!(devices.contains("pin_verb_guard"));
@@ -792,6 +797,9 @@ mod tests {
         assert!(devices.contains("start_common_checks"));
         assert!(devices.contains("kit_check"));
         assert!(devices.contains("embedded_routing_table"));
+        assert!(devices.contains("task_gate"));
+        assert!(devices.contains("runtasks_outside"));
+        assert!(devices.contains("pause_cancels_tasks"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

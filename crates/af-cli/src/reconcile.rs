@@ -3342,12 +3342,13 @@ fn reconcile_live_leaf(
 fn cleanup_orphaned_dead_receipts_locked(
     run_dir: &RunDir,
     rid: &str,
+    records: &[Record],
     active_leaves: &[String],
     verify_marker: Option<(&RunDir, &crate::store::RunLock)>,
     deadline: Instant,
-    done_out: &mut Vec<String>,
-    pending_out: &mut Vec<Value>,
+    out: (&mut Vec<String>, &mut Vec<Value>),
 ) {
+    let (done_out, pending_out) = out;
     if let Err(e) = crate::store::check_cleanup_deadline(Some(deadline)) {
         push_pending_item(pending_out, "receipt", e.to_string());
         return;
@@ -3398,7 +3399,11 @@ fn cleanup_orphaned_dead_receipts_locked(
             continue;
         }
         let should_remove = match scope::read_receipt_at(&scope_fd, rid, lname) {
-            Ok(Some(receipt)) if !scope::receipt_supervisor_alive(&receipt) => {
+            Ok(Some(receipt))
+                if !scope::receipt_supervisor_alive(&receipt)
+                    || scope::parse_task_leaf_name(lname)
+                        .is_some_and(|(t, att)| scope::attempt_cancelled(records, t, att)) =>
+            {
                 #[cfg(target_os = "macos")]
                 {
                     match scope::grade_d_leaf_members(&receipt) {
@@ -5404,11 +5409,11 @@ fn reconcile_done(
         cleanup_orphaned_dead_receipts_locked(
             &dir,
             rid,
+            initial_records,
             &active_leaf_names,
             None,
             dl,
-            done_out,
-            pending_out,
+            (done_out, pending_out),
         );
     }
 
@@ -6076,11 +6081,11 @@ fn reconcile_live(
         cleanup_orphaned_dead_receipts_locked(
             &dir,
             rid,
+            &records,
             &active_leaf_names,
             Some((&dir, &lock)),
             dl,
-            done_out,
-            pending_out,
+            (done_out, pending_out),
         );
     } else if let Err(e) = scope::retry_receipt_sync(dir.directory_fd(), dl) {
         push_pending_item(pending_out, "receipt", e.to_string());

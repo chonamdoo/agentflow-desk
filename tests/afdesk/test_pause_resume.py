@@ -2591,7 +2591,10 @@ def test_fanout_stop_rechecks_proof_after_cleanup_lock_timeout(tmp_path: Path) -
     repo, body = fanout.setup(binary, tmp_path, "time.sleep(90)\n", before_start=scope_repo)
     run = body["run"]
     assert root is not None
-    env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"}
+    env = {
+        **HUMAN_ENV,
+        "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch,pause_cancels_tasks",
+    }
     pause_fault = tmp_path / "pause.fault.log"
     worker = fanout.launch(repo, body, "t1", {**env, "AF_TEST_KILL_AFTER": "managed.stopped"})
     pause = None
@@ -2613,6 +2616,23 @@ def test_fanout_stop_rechecks_proof_after_cleanup_lock_timeout(tmp_path: Path) -
         supervisor_start = _proc_start_time(worker.pid)
         assert supervisor_start is not None
         assert admitted["supervisor"] == {"pid": worker.pid, "start_time": supervisor_start}
+        lock_stat = (run_dir / "ledger.lock").stat()
+        lock_id = (os.major(lock_stat.st_dev), os.minor(lock_stat.st_dev), lock_stat.st_ino)
+        harness.wait_until(
+            lambda: (
+                not any(
+                    len(fields) >= 6
+                    and fields[1] == "FLOCK"
+                    and int(fields[4]) == worker.pid
+                    and tuple(int(p, 16) if idx < 2 else int(p) for idx, p in enumerate(fields[5].split(":"))) == lock_id
+                    for line in Path("/proc/locks").read_text().splitlines()
+                    for fields in [line.split()]
+                ),
+                "waiting for task supervisor to release admission run lock",
+            ),
+            timeout_s=15.0,
+            interval_s=0.02,
+        )
         worker.send_signal(signal.SIGSTOP)
         _wait_stopped(worker)
         child = admitted["child"]

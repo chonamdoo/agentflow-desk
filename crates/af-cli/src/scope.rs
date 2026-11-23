@@ -216,7 +216,7 @@ fn parse_exec(rest: &[&str]) -> Option<ScopeExecOpts> {
             }
             "--role" => {
                 let val = *rest.get(i + 1)?;
-                if val != "worker" || role.is_some() {
+                if !matches!(val, "worker" | "task") || role.is_some() {
                     return None;
                 }
                 role = Some(val.to_owned());
@@ -276,14 +276,55 @@ fn parse_exec(rest: &[&str]) -> Option<ScopeExecOpts> {
     if !saw_sep || argv.is_empty() || argv[0].is_empty() {
         return None;
     }
+    let role = role?;
+    if role == "task" {
+        let t = task.as_deref()?;
+        if !is_valid_task_component(t) {
+            return None;
+        }
+    }
     Some(ScopeExecOpts {
         run: run?,
-        role: role?,
+        role,
         task,
         attempt: attempt?,
         stdio,
         status,
         argv,
+    })
+}
+
+/// True if `s` is a valid task identifier component for `task-<task>-<attempt>` leaves.
+pub fn is_valid_task_component(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Parse a `task-<task>-<attempt>` leaf directory name into `(task, attempt)`.
+pub fn parse_task_leaf_name(name: &str) -> Option<(&str, u64)> {
+    let rest = name.strip_prefix("task-")?;
+    let (task, att_str) = rest.rsplit_once('-')?;
+    if !is_valid_task_component(task)
+        || att_str.is_empty()
+        || !att_str.bytes().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let attempt = att_str.parse::<u64>().ok()?;
+    Some((task, attempt))
+}
+
+/// True if `attempt.cancelled` has been recorded for `(task, attempt)`.
+pub fn attempt_cancelled(records: &[Record], task: &str, attempt: u64) -> bool {
+    records.iter().any(|r| {
+        matches!(
+            &r.payload,
+            Payload::AttemptCancelled(c) if c.task == task && c.attempt == attempt
+        )
     })
 }
 
@@ -385,7 +426,11 @@ impl LeafReceipt {
             state: "preparing".to_owned(),
             run: run.to_owned(),
             leaf: leaf.to_owned(),
-            role: "worker".to_owned(),
+            role: if leaf.starts_with("task-") {
+                "task".to_owned()
+            } else {
+                "worker".to_owned()
+            },
             task: task.to_owned(),
             attempt,
             supervisor: self_process_stamp()?,
@@ -427,7 +472,7 @@ impl LeafReceipt {
     }
 
     fn matches_task_leaf(&self) -> bool {
-        self.role == "worker"
+        matches!(self.role.as_str(), "worker" | "task")
             && !self.task.is_empty()
             && self.attempt > 0
             && self.leaf == format!("task-{}-{}", self.task, self.attempt)
@@ -5304,6 +5349,23 @@ fn execute_gated(
                     }
                 },
             };
+            if req.role == "task"
+                && !seams::disabled("task_gate")
+                && attempt_cancelled(&read.ledger.records, &task, attempt)
+            {
+                drop(lock);
+                return refuse(
+                    req.status,
+                    "attempt_cancelled",
+                    2,
+                    format!("attempt {attempt} of task {task} is cancelled"),
+                );
+            }
+            let target_leaf = if req.role == "task" {
+                format!("task-{task}-{attempt}")
+            } else {
+                format!("worker-{attempt}")
+            };
 
             // Step 4: inspect existing `worker-*` leaves via `open_scope` (NO mkdir!).
             let leaves = if let Some(ref rt) = resolved.root {
@@ -5444,7 +5506,12 @@ fn execute_gated(
                 }
             }
             for existing in leaves {
-                if !existing.name().starts_with("worker-") {
+                let slot_matches = if req.role == "task" {
+                    existing.name() == target_leaf
+                } else {
+                    existing.name().starts_with("worker-")
+                };
+                if !slot_matches {
                     continue;
                 }
                 // Propagate `populated()` errors rather than treating unreadable leaves as empty!
@@ -5599,7 +5666,11 @@ fn execute_gated(
             .and_then(|path| open(path, dir_nofollow_flags(), Mode::empty()).map_err(Into::into))
             .map_err(|e| (format!("scope exec: worker runtime directory: {e}"), 1))?;
     }
-    let leaf_name = format!("worker-{attempt}");
+    let leaf_name = if req.role == "task" {
+        format!("task-{task}-{attempt}")
+    } else {
+        format!("worker-{attempt}")
+    };
     retire_previous_worker_runtime(&repo.common, req.run, &leaf_name)
         .map_err(|e| (format!("scope exec: retire worker runtime: {e}"), 1))?;
     // Step 5: ONLY NOW create `run-<id>` scope and `worker-<attempt>` leaf, write `preparing` receipt.
@@ -5875,6 +5946,7 @@ fn execute_gated(
 
     let refused_step6 = AtomicBool::new(false);
     let held_step6 = AtomicBool::new(false);
+    let cancelled_step6 = AtomicBool::new(false);
     let unknown_step6 = AtomicBool::new(false);
     let intent_seen_step6 = AtomicBool::new(false);
     let confine = !seams::disabled("landlock");
@@ -6191,6 +6263,13 @@ fn execute_gated(
                 held_step6.store(true, Ordering::Release);
                 return Err(io::Error::other("on_hold"));
             }
+            if req.role == "task"
+                && !seams::disabled("task_gate")
+                && attempt_cancelled(&read.ledger.records, &task, attempt)
+            {
+                cancelled_step6.store(true, Ordering::Release);
+                return Err(io::Error::other("attempt_cancelled"));
+            }
         }
 
         let child_stamp = ProcessStamp {
@@ -6331,6 +6410,18 @@ fn execute_gated(
                     1,
                 ));
             }
+            if cancelled_step6.load(Ordering::Acquire) {
+                let _ = write_status_line(
+                    req.status,
+                    &json!({"scope": "refused", "code": "attempt_cancelled"}),
+                );
+                return Err((
+                    format!(
+                        "attempt_cancelled: attempt {attempt} of task {task} was cancelled before admit"
+                    ),
+                    2,
+                ));
+            }
             if refused_step6.load(Ordering::Acquire) {
                 let _ = write_status_line(
                     req.status,
@@ -6434,6 +6525,8 @@ impl WorkerRuntimeDir {
                 "worker runtime belongs to a different scope leaf",
             ));
         }
+        let expected = worker_runtime_parent(common, run);
+        let matches_run_parent = self.parent == fs::canonicalize(&expected).unwrap_or(expected);
         let matches = if let Some(task_leaf) = leaf.strip_prefix("task-") {
             let (task, attempt) = task_leaf
                 .rsplit_once('-')
@@ -6442,16 +6535,16 @@ impl WorkerRuntimeDir {
                 })
                 .ok_or_else(|| io::Error::other("invalid managed worker runtime leaf"))?;
             let allocation = self.parent.parent().and_then(Path::file_name);
-            self.parent.ends_with("scratch")
-                && [
-                    format!("task-{run}-{task}-g1"),
-                    format!("task-{run}-{task}-g{attempt}"),
-                ]
-                .iter()
-                .any(|name| allocation == Some(std::ffi::OsStr::new(name)))
+            matches_run_parent
+                || (self.parent.ends_with("scratch")
+                    && [
+                        format!("task-{run}-{task}-g1"),
+                        format!("task-{run}-{task}-g{attempt}"),
+                    ]
+                    .iter()
+                    .any(|name| allocation == Some(std::ffi::OsStr::new(name))))
         } else {
-            let expected = worker_runtime_parent(common, run);
-            self.parent == fs::canonicalize(&expected).unwrap_or(expected)
+            matches_run_parent
         };
         if !matches {
             return Err(io::Error::other(
@@ -9031,6 +9124,98 @@ pub(crate) fn execute_in_run_leaf(
     }
 }
 
+pub enum TaskLeafKill {
+    Unscoped,
+    EmptiedAndRemoved,
+    StillPopulatedOrRemaining,
+}
+
+pub fn task_leaf_exists(common: &Path, run: &str, task: &str, attempt: u64) -> bool {
+    let leaf_name = format!("task-{task}-{attempt}");
+    match lookup_run_scope(common, run) {
+        RunScopeLookup::Active { scope, .. } => {
+            matches!(scope.open_leaf(&leaf_name), Ok(Some(_)))
+        }
+        _ => false,
+    }
+}
+
+pub fn task_leaf_has_members(
+    scope_lookup: &RunScopeLookup,
+    common: &Path,
+    run: &str,
+    task: &str,
+    attempt: u64,
+) -> bool {
+    let leaf_name = format!("task-{task}-{attempt}");
+    match scope_lookup {
+        RunScopeLookup::Active { scope, .. } => match scope.open_leaf(&leaf_name) {
+            Ok(Some(leaf)) => matches!(leaf.populated(), Ok(true)),
+            _ => false,
+        },
+        RunScopeLookup::ActiveGradeC { .. } => list_grade_c_receipts_checked(common, run)
+            .ok()
+            .is_some_and(|receipts| {
+                receipts
+                    .into_iter()
+                    .any(|(_, rc)| rc.leaf == leaf_name && rc.child.is_some())
+            }),
+        _ => false,
+    }
+}
+
+/// Kill and confirm removal of a `task-<task>-<attempt>` leaf; fails closed if still populated.
+pub fn kill_and_confirm_task_leaf(
+    common: &Path,
+    run: &str,
+    task: &str,
+    attempt: u64,
+    deadline: Instant,
+) -> Result<TaskLeafKill, (String, u8)> {
+    let leaf_name = format!("task-{task}-{attempt}");
+    match lookup_run_scope(common, run) {
+        RunScopeLookup::Unscoped => Ok(TaskLeafKill::Unscoped),
+        RunScopeLookup::NoActiveScope { .. } => {
+            let _ = remove_receipt_checked(common, run, &leaf_name);
+            Ok(TaskLeafKill::EmptiedAndRemoved)
+        }
+        RunScopeLookup::Active { scope, .. } => {
+            let leaf = match scope.open_leaf(&leaf_name) {
+                Ok(Some(leaf)) => leaf,
+                Ok(None) => {
+                    let _ = remove_receipt_checked(common, run, &leaf_name);
+                    return Ok(TaskLeafKill::EmptiedAndRemoved);
+                }
+                Err(_) => return Ok(TaskLeafKill::StillPopulatedOrRemaining),
+            };
+            let emptied = kill_leaf(&leaf, common, run, deadline)
+                .map_err(|e| (format!("cancel task kill leaf {leaf_name}: {e}"), 1))?;
+            if emptied && remove_leaf_strict(&leaf) {
+                let _ = remove_receipt_checked(common, run, &leaf_name);
+                Ok(TaskLeafKill::EmptiedAndRemoved)
+            } else {
+                Ok(TaskLeafKill::StillPopulatedOrRemaining)
+            }
+        }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            let receipt = match read_receipt_checked(common, run, &leaf_name) {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => return Ok(TaskLeafKill::EmptiedAndRemoved),
+                Err(_) => return Ok(TaskLeafKill::StillPopulatedOrRemaining),
+            };
+            let emptied = kill_grade_c_leaf(common, run, &receipt, deadline)
+                .map_err(|e| (format!("cancel task kill grade C leaf {leaf_name}: {e}"), 1))?;
+            if emptied {
+                let _ = remove_receipt_checked(common, run, &leaf_name);
+                Ok(TaskLeafKill::EmptiedAndRemoved)
+            } else {
+                Ok(TaskLeafKill::StillPopulatedOrRemaining)
+            }
+        }
+        RunScopeLookup::Error(_) => Ok(TaskLeafKill::StillPopulatedOrRemaining),
+    }
+}
+
 fn leaf_matches_verify_dir(leaf_name: &str, dir_name: &str) -> bool {
     if !dir_name.is_empty() && dir_name.bytes().all(|b| b.is_ascii_digit()) {
         let v_exact = format!("verify-{dir_name}");
@@ -9750,6 +9935,71 @@ mod tests {
         assert_eq!(unowned_code, 2);
         assert!(unowned_msg.starts_with("forbidden_in_leaf:"));
         assert!(unowned_msg.contains(SAMPLE_RUN));
+    }
+
+    #[test]
+    fn parse_exec_supports_task_role_and_validates_task_name() {
+        let parsed = parse(&[
+            "exec",
+            "--run",
+            SAMPLE_RUN,
+            "--role",
+            "task",
+            "--task",
+            "t1-build",
+            "--attempt",
+            "2",
+            "--",
+            "/bin/true",
+        ])
+        .expect("task role must parse");
+        assert_eq!(
+            parsed,
+            ScopeCommand::Exec(ScopeExecOpts {
+                run: SAMPLE_RUN.to_owned(),
+                role: "task".to_owned(),
+                task: Some("t1-build".to_owned()),
+                attempt: 2,
+                stdio: StdioMode::Inherit,
+                status: None,
+                argv: vec!["/bin/true".to_owned()],
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "exec",
+                "--run",
+                SAMPLE_RUN,
+                "--role",
+                "task",
+                "--attempt",
+                "1",
+                "--",
+                "/bin/true",
+            ]),
+            None
+        );
+        assert_eq!(
+            parse(&[
+                "exec",
+                "--run",
+                SAMPLE_RUN,
+                "--role",
+                "task",
+                "--task",
+                "Bad_Task",
+                "--attempt",
+                "1",
+                "--",
+                "/bin/true",
+            ]),
+            None
+        );
+        assert_eq!(
+            parse_task_leaf_name("task-t1-build-2"),
+            Some(("t1-build", 2))
+        );
+        assert_eq!(parse_task_leaf_name("worker-1"), None);
     }
 
     #[test]
