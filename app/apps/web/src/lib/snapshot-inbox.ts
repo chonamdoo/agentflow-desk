@@ -1,17 +1,19 @@
 import type { InboxItem, Snapshot } from "@codeden/contracts";
-import type { QueryClient } from "@tanstack/react-query";
+import { type QueryClient, queryOptions, replaceEqualDeep } from "@tanstack/react-query";
 import type { CodeDenClient } from "./api/client";
 
 export const snapshotKey = ["snapshot"] as const;
 
 const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
+const snapshotEpochByClient = new WeakMap<QueryClient, number>();
+const snapshotReads = new WeakMap<Snapshot, { epoch: number | undefined; wsInboxSeq: number }>();
 
 function isAfItem(item: InboxItem): boolean {
   return item.id.startsWith("af:");
 }
 
-function replaceAfInbox(items: InboxItem[], liveItems: InboxItem[]): InboxItem[] {
-  return [...items.filter((item) => !isAfItem(item)), ...liveItems.filter(isAfItem)];
+function replaceAfInbox(items: InboxItem[], afSource: InboxItem[]): InboxItem[] {
+  return [...items.filter((item) => !isAfItem(item)), ...afSource.filter(isAfItem)];
 }
 
 function mergeInbox(items: InboxItem[], previous: InboxItem[]): InboxItem[] {
@@ -24,6 +26,10 @@ function mergeInbox(items: InboxItem[], previous: InboxItem[]): InboxItem[] {
 
 export function getWsInboxSeq(queryClient: QueryClient): number {
   return wsInboxSeqByClient.get(queryClient) ?? 0;
+}
+
+export function advanceSnapshotEpoch(queryClient: QueryClient): void {
+  snapshotEpochByClient.set(queryClient, (snapshotEpochByClient.get(queryClient) ?? 0) + 1);
 }
 
 export function applyLiveInbox(queryClient: QueryClient, items: InboxItem[]): void {
@@ -42,22 +48,33 @@ export function mergeGuardedSnapshot(
   resetSequence = false,
 ): Snapshot {
   if (!prev) return snap;
-  if (!resetSequence && prev.seq > snap.seq) return prev;
   const receivedLiveInbox = getWsInboxSeq(queryClient) !== seqBefore;
+  if (!resetSequence && prev.seq > snap.seq) {
+    return receivedLiveInbox ? prev : { ...prev, inbox: replaceAfInbox(prev.inbox, snap.inbox) };
+  }
   const inbox = receivedLiveInbox ? replaceAfInbox(snap.inbox, prev.inbox) : snap.inbox;
   return { ...snap, inbox: mergeInbox(inbox, prev.inbox) };
 }
 
-export async function fetchGuardedSnapshot(
-  client: CodeDenClient,
-  queryClient: QueryClient,
-): Promise<Snapshot> {
-  const seqBefore = getWsInboxSeq(queryClient);
-  const snap = await client.getSnapshot();
-  return mergeGuardedSnapshot(
-    queryClient.getQueryData<Snapshot>(snapshotKey),
-    snap,
-    queryClient,
-    seqBefore,
-  );
+export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryClient) {
+  return queryOptions({
+    queryKey: snapshotKey,
+    queryFn: async () => {
+      const epoch = snapshotEpochByClient.get(queryClient);
+      const wsInboxSeq = getWsInboxSeq(queryClient);
+      const snap = { ...(await client.getSnapshot()) };
+      snapshotReads.set(snap, { epoch, wsInboxSeq });
+      return snap;
+    },
+    structuralSharing: (oldData, newData) => {
+      const prev = oldData as Snapshot | undefined;
+      const snap = newData as Snapshot;
+      const read = snapshotReads.get(snap);
+      if (!read) return replaceEqualDeep(prev, snap);
+
+      snapshotReads.delete(snap);
+      if (prev && read.epoch !== snapshotEpochByClient.get(queryClient)) return prev;
+      return replaceEqualDeep(prev, mergeGuardedSnapshot(prev, snap, queryClient, read.wsInboxSeq));
+    },
+  });
 }

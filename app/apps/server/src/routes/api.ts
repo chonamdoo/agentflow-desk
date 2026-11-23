@@ -10,7 +10,7 @@ import {
 } from "@codeden/contracts";
 import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
-import { getMergedInboxCounts, listMergedInbox } from "../af/inbox";
+import { getMergedOpenInboxCount, listMergedInbox } from "../af/inbox";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
@@ -181,5 +181,5 @@ function buildActivity(s: AppServices): ActivitySummary {
     .from(sessions)
     .where(inArray(sessions.status, ["starting", "running", "waiting"]))
     .all() as Array<{ status: Session["status"] }>;
-  return { ...summarizeActivity(active, []), inbox: getMergedInboxCounts(s).open };
+  return { ...summarizeActivity(active, []), inbox: getMergedOpenInboxCount(s) };
 }

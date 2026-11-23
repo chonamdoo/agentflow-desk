@@ -13,11 +13,12 @@ import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
 import { invalidateFactory } from "./factory";
 import {
+  advanceSnapshotEpoch,
   applyLiveInbox,
-  fetchGuardedSnapshot,
   getWsInboxSeq,
   mergeGuardedSnapshot,
   snapshotKey,
+  snapshotQueryOptions,
 } from "./snapshot-inbox";
 import { applyDomainEvent } from "./snapshot-reducer";
 import { updatesKey } from "./updates";
@@ -92,8 +93,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   const load = () =>
     queryClient.fetchQuery({
-      queryKey: snapshotKey,
-      queryFn: () => fetchGuardedSnapshot(client, queryClient),
+      ...snapshotQueryOptions(client, queryClient),
       staleTime: 0,
     });
 
@@ -146,6 +146,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         seqBefore,
         resetSequence,
       );
+      if (resetSequence) advanceSnapshotEpoch(queryClient);
       queryClient.setQueryData(snapshotKey, next);
       conn().setSeq(next.seq);
       void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
@@ -156,8 +157,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   load()
-    .then((snap) => {
+    .then((loaded) => {
       if (stopped) return;
+      const snap = queryClient.getQueryData<Snapshot>(snapshotKey) ?? loaded;
       conn().setAuth("ok");
       conn().setSeq(snap.seq);
       conn().setRunner(snap.runner, snap.runners);

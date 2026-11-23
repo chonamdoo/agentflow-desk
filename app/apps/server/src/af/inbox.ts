@@ -555,6 +555,10 @@ export function getMergedInboxCounts(
   return { open: base.open + afItems.length, byProject, byKind };
 }
 
+export function getMergedOpenInboxCount(s: AppServices): number {
+  return s.inbox.countOpen() + computeMergedAfInbox(s, { status: "open" }).length;
+}
+
 export function getMergedInboxItem(
   s: AppServices,
   id: string,

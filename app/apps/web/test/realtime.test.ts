@@ -145,6 +145,19 @@ describe("realtime runner status", () => {
     return { MockWebSocket, sockets };
   }
 
+  function snapshotHookWrapper(client: CodeDenClient, queryClient: QueryClient) {
+    const Provider = ClientProvider as ComponentType<{
+      client: CodeDenClient;
+      children?: ReactNode;
+    }>;
+    return ({ children }: { children: ReactNode }) =>
+      createElement(
+        Provider,
+        { client },
+        createElement(QueryClientProvider, { client: queryClient }, children),
+      );
+  }
+
   it.each([
     { reason: "gap", snapshotOffset: 1, receivesResolution: false },
     { reason: "gap", snapshotOffset: 1, receivesResolution: true },
@@ -289,16 +302,7 @@ describe("realtime runner status", () => {
       const offCache = queryClient.getQueryCache().subscribe(() => counts.push(alertCount()));
       stop = startRealtime(client, queryClient);
 
-      const Provider = ClientProvider as ComponentType<{
-        client: CodeDenClient;
-        children?: ReactNode;
-      }>;
-      const wrapper = ({ children }: { children: ReactNode }) =>
-        createElement(
-          Provider,
-          { client },
-          createElement(QueryClientProvider, { client: queryClient }, children),
-        );
+      const wrapper = snapshotHookWrapper(client, queryClient);
       let hook: ReturnType<typeof renderHook<ReturnType<typeof useSnapshot>, unknown>> | undefined;
 
       try {
@@ -400,4 +404,179 @@ describe("realtime runner status", () => {
       }
     },
   );
+
+  it("discards a useSnapshot response started before a server restart", async () => {
+    const { MockWebSocket, sockets } = createMockWebSocketClass();
+    const snapshot = await createMockClient().getSnapshot();
+    const item = snapshot.inbox.find(
+      (entry) => entry.status === "open" && !entry.id.startsWith("af:"),
+    );
+    if (!item) throw new Error("Expected an open regular inbox item");
+    const alert = outageItem(snapshot.generatedAt);
+    const initial = { ...snapshot, seq: 1000, inbox: [alert] };
+    const restarted = { ...snapshot, seq: 10, inbox: [] };
+    const current = {
+      ...restarted,
+      seq: 11,
+      inbox: [item],
+      generatedAt: "2026-11-23T00:00:00.000Z",
+    };
+    const oldRequest = Promise.withResolvers<Response>();
+    const fetchSnapshot = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(initial))
+      .mockReturnValueOnce(oldRequest.promise)
+      .mockResolvedValueOnce(Response.json(restarted))
+      .mockResolvedValueOnce(Response.json(current));
+    const client = createHttpClient("http://localhost");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const cached = () => queryClient.getQueryData<Snapshot>(snapshotKey);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal("fetch", fetchSnapshot);
+    stop = startRealtime(client, queryClient);
+    const hook = renderHook(useSnapshot, { wrapper: snapshotHookWrapper(client, queryClient) });
+
+    try {
+      await expect.poll(() => hook.result.current.data?.seq).toBe(1000);
+      const ws = sockets[0];
+      if (!ws) throw new Error("Expected an active WebSocket");
+      ws.open();
+
+      const invalidated = queryClient.invalidateQueries({ queryKey: snapshotKey });
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      act(() => ws.receive({ type: "resync", reason: "server_restarted", seq: 10 }));
+      await expect
+        .poll(() => ws.send)
+        .toHaveBeenCalledWith(
+          JSON.stringify({ type: "subscribe", fromSeq: 10, agentEvents: false }),
+        );
+      await expect.poll(() => hook.result.current.data?.seq).toBe(10);
+
+      await act(async () => {
+        oldRequest.resolve(Response.json({ ...initial, seq: 1001 }));
+        await invalidated;
+      });
+      expect(cached()).toEqual(restarted);
+      await expect.poll(() => hook.result.current.data).toEqual(restarted);
+
+      act(() =>
+        ws.receive({
+          type: "events",
+          events: [
+            {
+              type: "inbox.created",
+              seq: 11,
+              ts: snapshot.generatedAt,
+              sessionId: item.sessionId,
+              payload: { item },
+            },
+          ],
+        }),
+      );
+      expect(cached()).toMatchObject({ seq: 11, inbox: [item] });
+      await act(() => queryClient.invalidateQueries({ queryKey: snapshotKey }));
+      expect(fetchSnapshot).toHaveBeenCalledTimes(4);
+      expect(cached()).toEqual(current);
+      await expect.poll(() => hook.result.current.data).toEqual(current);
+    } finally {
+      hook.unmount();
+      stop?.();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("uses the HTTP approval projection alongside a newer live regular inbox resolution", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const item = snapshot.inbox.find(
+      (entry) => entry.status === "open" && !entry.id.startsWith("af:"),
+    );
+    if (!item) throw new Error("Expected an open regular inbox item");
+    const alert = outageItem(snapshot.generatedAt);
+    const approval = {
+      ...alert,
+      id: "af:p-storefront:c2:approval:0",
+      kind: "approval" as const,
+      notify: "needs_you" as const,
+      title: "Review changes",
+      body: null,
+      attempts: 1,
+      resolution: { af: { project: "p-storefront", cardKey: "c2", run: "run-2" } },
+    };
+    const initial = { ...snapshot, seq: 1000, inbox: [item, alert] };
+    const resolved = { ...item, status: "resolved" as const, resolvedAt: snapshot.generatedAt };
+    const request = Promise.withResolvers<Snapshot>();
+    client.getSnapshot = vi
+      .fn<CodeDenClient["getSnapshot"]>()
+      .mockResolvedValueOnce(initial)
+      .mockReturnValueOnce(request.promise);
+    const queryClient = new QueryClient();
+    stop = startRealtime(client, queryClient);
+    const hook = renderHook(useSnapshot, { wrapper: snapshotHookWrapper(client, queryClient) });
+
+    try {
+      await expect.poll(() => hook.result.current.data?.seq).toBe(1000);
+      const invalidated = queryClient.invalidateQueries({ queryKey: snapshotKey });
+      expect(client.getSnapshot).toHaveBeenCalledTimes(2);
+      act(() =>
+        push({
+          type: "events",
+          events: [
+            {
+              type: "inbox.updated",
+              seq: 1002,
+              ts: snapshot.generatedAt,
+              sessionId: item.sessionId,
+              payload: { item: resolved },
+            },
+          ],
+        }),
+      );
+      await act(async () => {
+        request.resolve({ ...initial, seq: 1001, inbox: [item, approval] });
+        await invalidated;
+      });
+
+      const expected = { seq: 1002, inbox: [resolved, approval] };
+      expect(queryClient.getQueryData<Snapshot>(snapshotKey)).toMatchObject(expected);
+      await expect.poll(() => hook.result.current.data).toMatchObject(expected);
+    } finally {
+      hook.unmount();
+    }
+  });
+
+  it("keeps the restarted snapshot when both requests finish before the cache write", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const initial = { ...snapshot, seq: 1000 };
+    const restarted = { ...snapshot, seq: 10 };
+    const oldRequest = Promise.withResolvers<Snapshot>();
+    const resyncRequest = Promise.withResolvers<Snapshot>();
+    client.getSnapshot = vi
+      .fn<CodeDenClient["getSnapshot"]>()
+      .mockResolvedValueOnce(initial)
+      .mockReturnValueOnce(oldRequest.promise)
+      .mockReturnValueOnce(resyncRequest.promise);
+    const queryClient = new QueryClient();
+    stop = startRealtime(client, queryClient);
+    const hook = renderHook(useSnapshot, { wrapper: snapshotHookWrapper(client, queryClient) });
+
+    try {
+      await expect.poll(() => hook.result.current.data?.seq).toBe(1000);
+      const invalidated = queryClient.invalidateQueries({ queryKey: snapshotKey });
+      act(() => push({ type: "resync", reason: "server_restarted", seq: 10 }));
+      expect(client.getSnapshot).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        resyncRequest.resolve(restarted);
+        await Promise.resolve();
+        oldRequest.resolve({ ...initial, seq: 1001 });
+        await invalidated;
+      });
+
+      expect(useConnectionStore.getState().seq).toBe(10);
+      expect(queryClient.getQueryData(snapshotKey)).toEqual(restarted);
+      await expect.poll(() => hook.result.current.data).toEqual(restarted);
+    } finally {
+      hook.unmount();
+    }
+  });
 });

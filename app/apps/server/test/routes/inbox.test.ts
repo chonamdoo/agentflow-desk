@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { AfPrObserver } from "../../src/af/pr-observer";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
 import type { AfCall, AfResult } from "../../src/af/routes-table";
+import { inboxItems } from "../../src/db/schema";
 import type { Exec } from "../../src/services/exec";
 import { startInProcessServer } from "../support/in-process-server";
 
@@ -142,6 +143,23 @@ it("serves the current run's PR outage in inbox list, counts, detail, snapshot a
       await get(run1DetailPath, 404);
       expect(await get(run2DetailPath)).toMatchObject(run2Item);
       expect(invoker).not.toHaveBeenCalled();
+
+      const timestamp = new Date(now).toISOString();
+      server.services.db.transaction((tx) => {
+        for (let index = 0; index < 1002; index++) {
+          tx.insert(inboxItems)
+            .values({
+              id: `inbox-${index}`,
+              kind: "run_failed",
+              status: index === 1001 ? "resolved" : "open",
+              title: "Run failed",
+              createdAt: timestamp,
+              updatedAt: timestamp,
+            })
+            .run();
+        }
+      });
+      expect(await get("/activity")).toMatchObject({ inbox: 1002 });
     } finally {
       await server.close();
     }
