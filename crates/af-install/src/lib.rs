@@ -97,7 +97,14 @@ pub enum Relay {
     /// Execute the verified installed binary through this fd; the warning
     /// is the stale-installation line when this origin is another kit
     /// (packaging r1 §4.2·§4.3, display only).
-    Exec(File, PathBuf, Option<String>),
+    Exec {
+        file: File,
+        path: PathBuf,
+        common: PathBuf,
+        stale: Option<String>,
+        start_checks_hold: bool,
+        start_args_m0: bool,
+    },
     /// No installation was found (outside a repository, or not installed).
     NotFound(String),
     /// The installation is damaged or does not verify — including the
@@ -250,7 +257,15 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
                     if launcher::is_running(&file) {
                         return Relay::Here;
                     }
-                    Relay::Exec(file, record.binary_path(), stale_warning(&record))
+                    Relay::Exec {
+                        file,
+                        path: record.binary_path(),
+                        common,
+                        stale: stale_warning(&record),
+                        start_checks_hold: record.value["kit"]["start_checks_hold"].as_bool()
+                            == Some(true),
+                        start_args_m0: !record.has_capability("afdesk/2"),
+                    }
                 }
                 Err(why) => Relay::Unverified(why),
             }

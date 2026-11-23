@@ -182,10 +182,20 @@ fn record_hold(
     deadline: Instant,
     installation: &Mutex<Option<HoldInstallation>>,
 ) -> Result<HoldResult, (String, u8)> {
+    let lock_deadline = deadline.min(Instant::now() + seams::lock_deadline(STOP_LOCK_WAIT));
+    let _legacy = control::lock_legacy_start(
+        common,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        lock_deadline,
+    )
+    .map_err(|e| match e {
+        control::LockError::Busy(m) => (format!("busy: {m}"), 3),
+        control::LockError::Io(ioe) => (format!("start-relay.lock: {ioe}"), 1),
+    })?;
     let ctl_lock = control::TimedLock::acquire_until(
         &control::control_lock_path(common),
         "hold-set",
-        deadline.min(Instant::now() + seams::lock_deadline(STOP_LOCK_WAIT)),
+        lock_deadline,
         control::HolderKillPolicy::AfterOwnerAge,
     )
     .map_err(|e| match e {
@@ -706,6 +716,12 @@ fn run_hold_clear(leader: &Path, common: &Path, deadline: Instant) -> Outcome {
         .unwrap_or_default();
 
     let Some(active) = ctl.active_hold() else {
+        if ctl.latest_hold_gen != 0 {
+            ctl_lock
+                .verify_lock_inode()
+                .and_then(|()| control::sync_control_ledger(common, &ctl_lock))
+                .map_err(|e| (format!("control sync: {e}"), 1))?;
+        }
         drop(ctl_lock);
         return Ok((
             crate::line(&json!({

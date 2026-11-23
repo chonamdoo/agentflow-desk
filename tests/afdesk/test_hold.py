@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -861,6 +862,77 @@ def test_hold_requires_human(tmp_path: Path) -> None:
         _cleanup_sroot(sroot)
 
 
+def test_legacy_relay_start_serializes_with_hold(tmp_path: Path) -> None:
+    binary = harness.seam_af_bin()
+    exact_legacy = os.environ.get("AF_K11_LEGACY_BIN")
+    legacy = Path(exact_legacy) if exact_legacy else binary
+    ctx = harness.new_repo(tmp_path / "repo", binary=legacy)
+    runtime = ctx.common / "agent-flow"
+    manifest = runtime / "kit" / "kit.json"
+    record = json.loads(manifest.read_text())
+    if not exact_legacy:
+        record["kit"].pop("start_checks_hold", None)
+        manifest.write_text(json.dumps(record), encoding="utf-8")
+    assert record["kit"]["capabilities"] == ["afdesk/1"]
+    assert "start_checks_hold" not in record["kit"]
+    spec = tmp_path / "spec.md"
+    spec.write_text(harness.DEFAULT_SPEC, encoding="utf-8")
+    args = ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec)]
+    env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}
+    if not exact_legacy:
+        env["AF_TEST_DISABLE"] += ",start_common_checks"
+    fault_log = tmp_path / "legacy.log"
+    start = None
+    rid = None
+
+    def run(argv: list[str], overrides: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return harness.run_af_env(
+            argv, cwd=ctx.path, binary=binary, home=ctx.home, state_root=ctx.state_root,
+            env=_merged_test_env({**env, **(overrides or {})}), timeout=15,
+        )
+
+    try:
+        status = run(["status", "--board"])
+        assert status.returncode == 0, (status.stdout, status.stderr)
+        installed = runtime / "kit" / "bin" / "af"
+        assert json.loads(status.stdout)["self"]["sha256"] == hashlib.sha256(installed.read_bytes()).hexdigest()
+        invalid = run([*args, "--request-id", "invalid"])
+        assert invalid.returncode == 2 and json.loads(invalid.stdout)["refused"] == "invalid_request_id"
+        assert not (runtime / "start-relay.lock").exists()
+
+        start = harness.popen_af_env(
+            args, cwd=ctx.path, binary=binary, home=ctx.home, state_root=ctx.state_root,
+            env=_merged_test_env({**env, "AF_TEST_FAULT": "start.worktree:hang",
+                                  "AF_TEST_FAULT_LOG": str(fault_log)}),
+        )
+        hit = harness.wait_fault(fault_log, "start.worktree")
+        assert hit.pid == start.pid
+        if sys.platform == "linux":
+            assert os.path.samefile(f"/proc/{start.pid}/exe", installed)
+        _wait_stopped(start.pid)
+        blocked = run(["hold", "--pause"], {"AF_TEST_LOCK_DEADLINE_S": "1"})
+        assert blocked.returncode == 3 and "busy" in blocked.stderr, (blocked.stdout, blocked.stderr)
+        assert not (runtime / "control.jsonl").exists()
+
+        start.send_signal(signal.SIGCONT)
+        out, err = start.communicate(timeout=15)
+        assert start.returncode == 0, (out, err)
+        rid = json.loads(out.splitlines()[0])["run"]
+        assert run(["hold", "--pause"]).returncode == 0
+        invalid = run([*args, "--request-id", "invalid"])
+        assert invalid.returncode == 2 and json.loads(invalid.stdout)["refused"] == "invalid_request_id"
+        refused = run(args)
+        assert refused.returncode == 2 and json.loads(refused.stdout)["refused"] == "on_hold", (
+            refused.stdout, refused.stderr,
+        )
+        assert [path.name for path in (runtime / "runs").iterdir() if _is_uuid(path.name)] == [rid]
+    finally:
+        _kill_proc(start)
+        if rid:
+            run(["hold", "--clear"])
+            _teardown_run(ctx, rid, binary=binary)
+
+
 def test_plain_start_respects_hold(tmp_path: Path) -> None:
     af_bin = harness.seam_af_bin()
     base = tmp_path / "case"
@@ -1259,6 +1331,53 @@ def test_hold_clear_rolls_back_dead_starter_and_keeps_request(tmp_path: Path, re
         _cleanup_sroot(sroot)
 
 
+def test_reconcile_reports_queued_journal_and_same_request_can_retry(tmp_path: Path) -> None:
+    binary = harness.seam_af_bin()
+    ctx = harness.new_repo(tmp_path / "repo", binary=binary)
+    spec = tmp_path / "spec.md"
+    spec.write_text(harness.DEFAULT_SPEC, encoding="utf-8")
+    req = _uuid()
+    args = ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec), "--request-id", req]
+    runtime = ctx.common / "agent-flow"
+    rid = None
+
+    def run(argv: list[str], fault: str | None = None) -> subprocess.CompletedProcess[str]:
+        return harness.run_af_env(
+            argv, cwd=ctx.path, binary=binary, home=ctx.home, state_root=ctx.state_root,
+            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "guard,timer", "AF_TEST_FAULT": fault}),
+            timeout=15,
+        )
+
+    try:
+        killed = run(args, "start.worktree:kill")
+        assert killed.returncode in (-9, 137), (killed.stdout, killed.stderr)
+        rid = json.loads(killed.stdout.splitlines()[0])["run"]
+        journal = runtime / "starts" / f"{rid}.json"
+        ledger = runtime / "runs" / rid / "ledger.jsonl"
+        assert journal.is_file() and not ledger.exists()
+        assert list(ctx.state_root.rglob(f"int-{rid}"))
+        control_before = (runtime / "control.jsonl").read_bytes()
+
+        reconcile = run(["reconcile", "--all"])
+        assert reconcile.returncode == 4, (reconcile.stdout, reconcile.stderr)
+        report = json.loads(reconcile.stdout)
+        assert report["converged"] is False
+        assert {"run": rid, "what": "start_journal", "why": f"request:{req}"} in report["pending"]
+        assert journal.is_file() and not ledger.exists()
+        assert (runtime / "control.jsonl").read_bytes() == control_before
+
+        retried = run(args)
+        assert retried.returncode == 0 and harness.parse_report(retried)["run"] == rid, (
+            retried.stdout, retried.stderr,
+        )
+        assert not journal.exists() and ledger.is_file()
+        clean = run(["reconcile", "--all"])
+        assert clean.returncode == 0 and json.loads(clean.stdout)["converged"] is True
+    finally:
+        if rid is not None and (runtime / "runs" / rid / "ledger.jsonl").is_file():
+            _teardown_run(ctx, rid, binary=binary)
+
+
 def test_hold_cancel_publishes_for_another_run_while_first_gate_is_stalled(tmp_path: Path) -> None:
     af_bin = harness.seam_af_bin()
     ctx, sroot, started1, env = _setup_scoped_run(tmp_path, binary=af_bin, subdir="case1")
@@ -1507,7 +1626,13 @@ if os.fork() == 0:
             assert str(descendant) in (leaf / "cgroup.procs").read_text().split()
 
         cleanup = run(["reconcile", "--all"] if cleaner == "reconcile" else ["hold", "--clear"])
-        assert cleanup.returncode == 0, (cleanup.stdout, cleanup.stderr)
+        if cleaner == "reconcile":
+            assert cleanup.returncode == 4, (cleanup.stdout, cleanup.stderr)
+            assert json.loads(cleanup.stdout)["pending"] == [
+                {"run": rid, "what": "start_journal", "why": f"request:{req}"},
+            ]
+        else:
+            assert cleanup.returncode == 0, (cleanup.stdout, cleanup.stderr)
         assert harness.p1a_members_dead([descendant], leaf)[0]
         assert not leaf.exists()
         if cleaner == "reconcile":
@@ -1592,8 +1717,14 @@ def test_hold_fsync_interruption_hands_run_to_guard(
         before_ledger = ledger.read_bytes()
         before = time.monotonic()
         with watch_fsync([str(binary), "hold", "--cancel"], cwd=ctx.path, env=env) as (hold, syncs):
-            control_sync = syncs.wait_for(runtime)
-            records = [json.loads(line) for line in (runtime / "control.jsonl").read_text().splitlines()]
+            control_ledger = runtime / "control.jsonl"
+            while True:
+                control_sync = syncs.wait_for(runtime)
+                if control_ledger.is_file():
+                    records = [json.loads(line) for line in control_ledger.read_text().splitlines()]
+                    if any(r["type"] == "hold.set" for r in records):
+                        break
+                syncs.sync_directory(control_sync)
             assert [(r["payload"]["gen"], r["payload"]["mode"]) for r in records
                     if r["type"] == "hold.set"] == [(1, "cancel")]
             assert not intent.exists()
@@ -1684,6 +1815,38 @@ def test_same_mode_hold_retry_requires_control_durability(tmp_path: Path) -> Non
                 assert any(row["what"] == "control_durability" for row in body["pending"]), body
             assert ledger.read_bytes() == records
             assert [json.loads(line)["type"] for line in records.splitlines()] == ["control.created", "hold.set"]
+
+
+def test_hold_clear_retry_requires_control_durability(tmp_path: Path) -> None:
+    binary = harness.seam_af_bin()
+    ctx = harness.new_repo(tmp_path / "repo", binary=binary)
+    runtime = ctx.common / "agent-flow"
+    ledger = runtime / "control.jsonl"
+    opts = _merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"})
+    paused = harness.run_af_env(
+        ["hold", "--pause"], cwd=ctx.path, binary=binary, env=opts,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert paused.returncode == 0, (paused.stdout, paused.stderr)
+    env = harness._build_env(opts, state_root=ctx.state_root, home=ctx.home)
+    cmd = [str(binary), "hold", "--clear"]
+    for error in (errno.EIO, errno.EIO, None):
+        with watch_fsync(cmd, cwd=ctx.path, env=env) as (clear, syncs):
+            control_sync = syncs.wait_for(runtime)
+            records = ledger.read_bytes()
+            assert [json.loads(line)["type"] for line in records.splitlines()] == [
+                "control.created", "hold.set", "hold.cleared",
+            ]
+            if error is None:
+                syncs.sync_directory(control_sync)
+            else:
+                syncs.reply(control_sync.id, error)
+            out, err = clear.communicate(timeout=5.0)
+            if error is None:
+                assert clear.returncode == 0 and json.loads(out) == {"cleared": True, "already": True}
+            else:
+                assert clear.returncode == 1 and "os error 5" in err, (out, err)
+            assert ledger.read_bytes() == records
 
 
 def test_durable_intent_ends_workers_before_aborted_marker_io(tmp_path: Path) -> None:

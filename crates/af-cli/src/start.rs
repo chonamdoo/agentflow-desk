@@ -190,6 +190,39 @@ fn fail(code: &'static str, message: impl Into<String>) -> Refusal {
     }
 }
 
+pub(crate) fn admit_legacy_relay(
+    common: &Path,
+    m0_args: Option<&[String]>,
+) -> R<std::os::fd::OwnedFd> {
+    use crate::control;
+    use rustix::fs::FlockOperation;
+
+    if let Some(args) = m0_args {
+        let mut opts = parse(args).map_err(|e| refuse("invalid_args", e))?;
+        validate_start_fields(&mut opts)?;
+    }
+    let deadline = std::time::Instant::now()
+        + crate::seams::lock_deadline(std::time::Duration::from_secs(control::DEFAULT_LOCK_SECS));
+    let lock = control::lock_legacy_start(common, FlockOperation::NonBlockingLockShared, deadline)
+        .map_err(|e| match e {
+            control::LockError::Busy(why) => Refusal {
+                rc: 3,
+                ..refuse("busy", why)
+            },
+            control::LockError::Io(e) => fail("io", format!("start-relay.lock: {e}")),
+        })?;
+    if control::check_held(common)
+        .map_err(|e| fail("io", e.to_string()))?
+        .is_some()
+    {
+        return Err(refuse("on_hold", "repository is on hold"));
+    }
+    // POSIX record locks survive exec but aren't inherited by forked children.
+    rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::empty())
+        .map_err(|e| fail("io", format!("start-relay.lock: {e}")))?;
+    Ok(lock)
+}
+
 fn decl_refusal(e: DeclError) -> Refusal {
     refuse("declaration", e.to_string())
 }
@@ -4596,9 +4629,7 @@ fn seam_fault(point: &str) -> R<()> {
     })
 }
 
-/// Step 0 (CONTRACTS.md §3.4): validate ALL text, request, route, model, spec, and policy
-/// arguments BEFORE sweep and BEFORE touching `control.jsonl` (#83 #10, #85 #3, Design Change #62).
-fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
+fn validate_start_fields(opts: &mut Options) -> R<()> {
     if let Some(req_id) = opts.request_id.take() {
         let Some(canon) = crate::control::canonicalize_uuid(&req_id) else {
             return Err(refuse(
@@ -4636,10 +4667,6 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
             "--title is secret-shaped — nothing was recorded",
         ));
     }
-    // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
-    // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
-    // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
-    // before seal_all secret check in `tests/test_auto_assemble.py`).
     if opts.request_id.is_some() || opts.origin.is_some() {
         let text_fields: [(&str, Option<&str>); 7] = [
             ("--reason", opts.reason.as_deref()),
@@ -4668,6 +4695,18 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
+    // CONTRACTS.md §3.4: validate before sweep and before touching control.jsonl.
+    validate_start_fields(opts)?;
+    // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
+    // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
+    // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
+    // before seal_all secret check in `tests/test_auto_assemble.py`).
+    if opts.request_id.is_some() || opts.origin.is_some() {
         let decls = declarations(ctx).map_err(decl_refusal)?;
         let route = match (&opts.route, &opts.flow, &opts.reason) {
             (Some(path), _, _) => Some(read_route(ctx, path)?),

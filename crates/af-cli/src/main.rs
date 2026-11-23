@@ -1027,7 +1027,30 @@ fn main() -> ExitCode {
         };
         let (word, why) = match relay {
             af_install::Relay::Here => ("", String::new()),
-            af_install::Relay::Exec(file, path, stale) => {
+            af_install::Relay::Exec {
+                file,
+                path,
+                common,
+                stale,
+                start_checks_hold,
+                start_args_m0,
+            } => {
+                let _admission = if args[0] == "start"
+                    && (!start_checks_hold || cfg!(not(target_os = "linux")))
+                {
+                    match start::admit_legacy_relay(&common, start_args_m0.then_some(&args[1..])) {
+                        Ok(lock) => Some(lock),
+                        Err(r) => {
+                            return write_all(
+                                &line(&json!({"refused": r.code, "message": r.message})),
+                                &format!("af: {}: {}\n", r.code, r.message),
+                                r.rc,
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Some(warning) = stale {
                     let _ = writeln!(io::stderr().lock(), "{warning}");
                 }
