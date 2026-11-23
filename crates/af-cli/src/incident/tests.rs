@@ -247,6 +247,47 @@ fn allowlist_blocks_tokens_conversations_paths_filenames_and_routes_sensitive_pr
 
     let with_private = store.list(true).unwrap();
     assert_eq!(with_private["private_drafts"].as_array().unwrap().len(), 1);
+
+    let mut leaky_alias = base_input("occ-leaky-alias");
+    leaky_alias.legacy_aliases = vec![
+        "ghp_1234567890abcdef1234567890abcdef1234".into(),
+        "/Users/alice/secret.csv".into(),
+    ];
+    let res_alias = store.submit(&leaky_alias).unwrap();
+    assert_eq!(res_alias.visibility, Some(Visibility::Private));
+    let alias_draft = store.show(res_alias.draft_id.as_deref().unwrap()).unwrap();
+    assert!(alias_draft.aliases.is_empty());
+    assert!(!alias_draft.body.contains("ghp_"));
+    assert!(!alias_draft.body.contains("secret.csv"));
+    assert!(!contains_disallowed_leak(&alias_draft.body));
+
+    assert!(
+        store
+            .show_scoped(res_alias.draft_id.as_deref().unwrap(), false)
+            .is_err()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn private_directory_rejects_world_or_group_permissions_and_now_is_rfc3339() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("perm-hardening");
+    let bad_priv = root.join("incidents").join("private");
+    fs::create_dir_all(&bad_priv).unwrap();
+    fs::set_permissions(&bad_priv, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let store = IncidentStore::from_state_root(&root);
+    let err = store.submit(&base_input("occ-perm")).unwrap_err();
+    assert_eq!(err.1, 1);
+    assert!(err.0.contains("unsafe incident directory permissions"));
+
+    let ts = super::now_rfc3339_utc();
+    assert!(
+        ts.ends_with('Z') && ts.contains('T') && !ts.starts_with("epoch-"),
+        "{ts}"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 

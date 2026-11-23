@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use af_install::fsutil;
@@ -13,9 +14,11 @@ use super::model::{
     ContractId, DraftStatus, EvidenceSource, IncidentDraft, IncidentInput, IntakeDisposition,
     NonDefectRecord, NormalizedReasonCode, ObservationPointId, OccurrenceRecord, OwnerRepo,
     Visibility, classify_intake, compute_fingerprint, is_sensitive_input, recompute_draft_stats,
-    render_allowlisted_body, sanitize_issue_ref, sanitize_run_alias, sanitize_sha256,
-    sanitize_timestamp, sanitize_version_token,
+    render_allowlisted_body, sanitize_alias, sanitize_issue_ref, sanitize_run_alias,
+    sanitize_sha256, sanitize_timestamp, sanitize_version_token,
 };
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DraftStoreFile {
@@ -250,22 +253,27 @@ impl IncidentStore {
                     approved: false,
                 };
 
+                let clean_aliases: Vec<String> = input
+                    .legacy_aliases
+                    .iter()
+                    .filter_map(|a| sanitize_alias(a))
+                    .collect();
+
                 let existing_idx = fp.as_ref().and_then(|target_fp| {
                     store.drafts.iter().position(|d| {
                         d.fingerprint.as_deref() == Some(target_fp.as_str())
                             || d.aliases.contains(target_fp)
-                            || input
-                                .legacy_aliases
-                                .iter()
-                                .any(|a| d.fingerprint.as_deref() == Some(a.as_str()) || d.aliases.contains(a))
+                            || clean_aliases.iter().any(|a| {
+                                d.fingerprint.as_deref() == Some(a.as_str())
+                                    || d.aliases.contains(a)
+                            })
                     })
                 });
 
                 if let Some(idx) = existing_idx {
                     let draft = &mut store.drafts[idx];
-                    for alias in &input.legacy_aliases {
-                        if !alias.is_empty() && draft.fingerprint.as_deref() != Some(alias.as_str())
-                        {
+                    for alias in &clean_aliases {
+                        if draft.fingerprint.as_deref() != Some(alias.as_str()) {
                             draft.aliases.insert(alias.clone());
                         }
                     }
@@ -312,8 +320,8 @@ impl IncidentStore {
                 let draft_id = format!("{prefix}-{:06}", store.next_id);
                 store.next_id += 1;
                 let mut aliases = BTreeSet::new();
-                for alias in &input.legacy_aliases {
-                    if !alias.is_empty() && fp.as_deref() != Some(alias.as_str()) {
+                for alias in &clean_aliases {
+                    if fp.as_deref() != Some(alias.as_str()) {
                         aliases.insert(alias.clone());
                     }
                 }
@@ -373,10 +381,27 @@ impl IncidentStore {
         }))
     }
 
+    #[cfg(test)]
     pub fn show(&self, draft_id: &str) -> Result<IncidentDraft, (String, u8)> {
-        for vis in [Visibility::Shareable, Visibility::Private] {
-            let store = self.read_drafts(vis)?;
-            if let Some(d) = store.drafts.into_iter().find(|d| d.draft_id == draft_id) {
+        self.show_scoped(draft_id, true)
+    }
+
+    pub fn show_scoped(
+        &self,
+        draft_id: &str,
+        allow_private: bool,
+    ) -> Result<IncidentDraft, (String, u8)> {
+        let shareable = self.read_drafts(Visibility::Shareable)?;
+        if let Some(d) = shareable
+            .drafts
+            .into_iter()
+            .find(|d| d.draft_id == draft_id)
+        {
+            return Ok(d);
+        }
+        if allow_private {
+            let private = self.read_drafts(Visibility::Private)?;
+            if let Some(d) = private.drafts.into_iter().find(|d| d.draft_id == draft_id) {
                 return Ok(d);
             }
         }
@@ -859,10 +884,20 @@ fn sanitize_occurrence_id(raw: &str) -> String {
     }
 }
 
-fn ensure_dir_mode(dir: &Path, mode: u32) -> Result<(), (String, u8)> {
+pub(crate) fn ensure_dir_mode(dir: &Path, mode: u32) -> Result<(), (String, u8)> {
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err((format!("unsafe incident directory: {}", dir.display()), 1));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err((
+                format!(
+                    "unsafe incident directory permissions ({:o}): {}",
+                    meta.mode() & 0o777,
+                    dir.display()
+                ),
+                1,
+            ));
         }
         return Ok(());
     }
@@ -875,37 +910,50 @@ fn ensure_dir_mode(dir: &Path, mode: u32) -> Result<(), (String, u8)> {
         .map_err(|e| (format!("create {}: {e}", dir.display()), 1))
 }
 
-fn read_json_or_default<T: for<'de> Deserialize<'de>>(
+pub(crate) fn read_json_or_default<T: for<'de> Deserialize<'de>>(
     path: &Path,
     default: impl FnOnce() -> T,
 ) -> Result<T, (String, u8)> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-            return Err((format!("unsafe incident store file: {}", path.display()), 1));
-        }
+    let mut file = match fsutil::open_nofollow(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(default()),
-        Err(e) => return Err((format!("stat {}: {e}", path.display()), 1)),
-        Ok(_) => {}
+        Err(e) => {
+            return Err((
+                format!(
+                    "unsafe or unreadable incident store file {}: {e}",
+                    path.display()
+                ),
+                1,
+            ));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| (format!("fstat {}: {e}", path.display()), 1))?;
+    if !meta.is_file() {
+        return Err((format!("unsafe incident store file: {}", path.display()), 1));
     }
-    let bytes = fs::read(path).map_err(|e| (format!("read {}: {e}", path.display()), 1))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| (format!("read {}: {e}", path.display()), 1))?;
     serde_json::from_slice(&bytes).map_err(|e| (format!("parse {}: {e}", path.display()), 1))
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), (String, u8)> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), (String, u8)> {
     let parent = path
         .parent()
         .ok_or_else(|| ("incident store path missing parent".into(), 1))?;
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| (format!("serialize incident store: {e}"), 1))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{seq}.tmp",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("store"),
         std::process::id()
     ));
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| (format!("open {}: {e}", tmp.display()), 1))?;

@@ -4,7 +4,6 @@ pub mod store;
 mod tests;
 
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
@@ -418,11 +417,18 @@ pub fn run(verb: Verb) -> Outcome {
             format_json(&res)
         }
         Verb::List { include_private } => {
+            if include_private {
+                require_outside_scope("incident list --include-private")?;
+            }
             let val = store.list(include_private)?;
             format_json(&val)
         }
         Verb::Show { draft_id } => {
-            let draft = store.show(&draft_id)?;
+            let allow_private = matches!(classify_scope_detail(None, None).0, ScopeClass::Outside);
+            if !allow_private && draft_id.starts_with("priv-") {
+                require_outside_scope("incident show")?;
+            }
+            let draft = store.show_scoped(&draft_id, allow_private)?;
             format_json(&draft)
         }
         Verb::Reassign {
@@ -472,9 +478,5 @@ fn format_json<T: serde::Serialize>(val: &T) -> Outcome {
 }
 
 fn now_rfc3339_utc() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("epoch-{secs}Z")
+    crate::now_rfc3339()
 }

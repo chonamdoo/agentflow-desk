@@ -529,12 +529,38 @@ pub fn sanitize_issue_ref(raw: &str) -> Result<String, String> {
     Ok(format!("{owner}/{name}#{num}"))
 }
 
+pub fn sanitize_alias(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 || contains_disallowed_leak(trimmed) {
+        return None;
+    }
+    let (prefix, rest) = trimmed.split_once(':')?;
+    let ver = prefix.strip_prefix("fp-v")?;
+    if ver.is_empty()
+        || !ver.bytes().all(|b| b.is_ascii_digit())
+        || rest.is_empty()
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub fn is_sensitive_input(input: &IncidentInput) -> bool {
     if input.sensitive {
         return true;
     }
     if let Some(note) = &input.raw_note_for_sensitivity_check
         && contains_disallowed_leak(note)
+    {
+        return true;
+    }
+    if input
+        .legacy_aliases
+        .iter()
+        .any(|a| contains_disallowed_leak(a) || sanitize_alias(a).is_none())
     {
         return true;
     }
