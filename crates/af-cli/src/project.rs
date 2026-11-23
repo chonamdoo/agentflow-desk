@@ -602,6 +602,313 @@ pub fn last_progress_at(records: &[Record]) -> Option<String> {
         .map(|r| r.ts.clone())
 }
 
+pub struct WaitingState {
+    pub kind: &'static str,
+    pub since: u64,
+    pub retry_at: Option<u64>,
+    pub retries: u64,
+    pub argv: Option<Vec<String>>,
+}
+
+pub struct WaitingInput<'a> {
+    pub run_id: &'a str,
+    pub desired: &'a str,
+    pub waiting_on: &'a str,
+    pub records: Option<&'a [Record]>,
+    pub has_active_members: bool,
+    pub pr_opened_ts: Option<&'a str>,
+    pub fallback_provider: Option<&'a str>,
+}
+
+pub fn counts_against_capacity(kind: &str) -> bool {
+    !matches!(kind, "human" | "provider_backoff" | "ci")
+}
+
+fn parse_ts_secs(ts: &str) -> u64 {
+    af_host::time::parse_rfc3339(ts)
+        .and_then(|inst| u64::try_from(inst.secs).ok())
+        .unwrap_or(0)
+}
+
+fn retries_since_last_turn_end(records: &[Record]) -> u64 {
+    let mut count = 0u64;
+    for r in records.iter().rev() {
+        match &r.payload {
+            Payload::WorkerTurnEnded(_) => break,
+            Payload::ProviderError(_) => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+fn human_wait_since(records: &[Record], decision: &Decision) -> u64 {
+    let found = match decision {
+        Decision::Wait {
+            on: af_core::WaitOn::SpecDeltaPending,
+        } => records
+            .iter()
+            .rev()
+            .find(|r| matches!(r.payload, Payload::SpecObserved(_))),
+        Decision::Wait {
+            on: af_core::WaitOn::UserDecisionPending,
+        } => records.iter().rev().find(|r| {
+            matches!(
+                r.payload,
+                Payload::DecisionOpened(_) | Payload::HandoffWritten(_)
+            )
+        }),
+        Decision::Pause => records.iter().rev().find(|r| {
+            matches!(
+                r.payload,
+                Payload::LeaderObserved(_) | Payload::NodeEntered(_)
+            )
+        }),
+        Decision::Blocked(_) => records.iter().rev().find(|r| {
+            matches!(
+                r.payload,
+                Payload::RunBlocked(_) | Payload::LeaderObserved(_)
+            )
+        }),
+        _ => None,
+    };
+    found
+        .or_else(|| records.last())
+        .map_or(0, |r| parse_ts_secs(&r.ts))
+}
+
+fn run_provider(records: &[Record], fallback_provider: Option<&str>) -> String {
+    for r in records {
+        if let Payload::RunCreated(created) = &r.payload
+            && let Some(worker) = created.providers.iter().find(|p| p.role == "worker")
+        {
+            if let Some((provider, _)) = worker.model.split_once(':') {
+                return provider.to_owned();
+            }
+            if worker.model.starts_with("claude-") {
+                return "claude".to_owned();
+            }
+        }
+    }
+    fallback_provider.unwrap_or("claude").to_owned()
+}
+
+fn is_ci_waiting(records: &[Record], state: &af_core::next::State, decision: &Decision) -> bool {
+    if matches!(decision, Decision::Probe) {
+        return true;
+    }
+    let Some(inv) = state.active() else {
+        return false;
+    };
+    let graph_ci = state
+        .graph()
+        .and_then(|g| g.node(&inv.path).map(|n| n.kind))
+        == Some(af_core::graph::Kind::CiWatch);
+    if graph_ci {
+        return matches!(
+            decision,
+            Decision::Wait {
+                on: af_core::WaitOn::NoHandler
+            } | Decision::Probe
+        );
+    }
+    let entered_ci = records.iter().any(|r| {
+        r.seq == inv.entered
+            && matches!(&r.payload, Payload::NodeEntered(n) if n.kind == "ci_watch")
+    });
+    entered_ci
+        && !records
+            .iter()
+            .any(|r| r.seq > inv.entered && matches!(r.payload, Payload::EvidenceCi(_)))
+        && matches!(
+            decision,
+            Decision::Wait {
+                on: af_core::WaitOn::NoHandler
+            } | Decision::Blocked(Blocked::BundleInvalid)
+        )
+}
+
+pub fn controller_step_argv(
+    run_id: &str,
+    records: &[Record],
+    state: &af_core::next::State,
+    decision: &Decision,
+    fallback_provider: Option<&str>,
+) -> Option<Vec<String>> {
+    match decision {
+        Decision::Verify { .. } | Decision::Review | Decision::Merge => Some(vec![
+            "continue".to_owned(),
+            "--run".to_owned(),
+            run_id.to_owned(),
+        ]),
+        Decision::Advance { node, .. }
+            if state
+                .graph()
+                .and_then(|g| g.node(node).map(|n| n.kind))
+                .is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        af_core::graph::Kind::Verify
+                            | af_core::graph::Kind::Review
+                            | af_core::graph::Kind::SpecCheck
+                            | af_core::graph::Kind::Integrate
+                            | af_core::graph::Kind::TestFirst
+                            | af_core::graph::Kind::Contract
+                            | af_core::graph::Kind::Findings
+                            | af_core::graph::Kind::FanOut
+                    )
+                }) =>
+        {
+            Some(vec![
+                "continue".to_owned(),
+                "--run".to_owned(),
+                run_id.to_owned(),
+            ])
+        }
+        Decision::Wait {
+            on: af_core::WaitOn::NoHandler,
+        } if state.test_first_job().is_some()
+            || state.contract_job().is_some()
+            || state.findings_job().is_some() =>
+        {
+            Some(vec![
+                "continue".to_owned(),
+                "--run".to_owned(),
+                run_id.to_owned(),
+            ])
+        }
+        Decision::Spawn => {
+            let is_managed = records.iter().any(
+                |r| matches!(&r.payload, Payload::RunCreated(c) if c.managed_worker == Some(true)),
+            );
+            let is_fan_out = !state.spawnable().is_empty();
+            if is_managed || is_fan_out {
+                let provider = run_provider(records, fallback_provider);
+                Some(vec![
+                    "run-tasks".to_owned(),
+                    "--run".to_owned(),
+                    run_id.to_owned(),
+                    "--provider".to_owned(),
+                    provider,
+                ])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn stage_entered_since(records: &[Record], state: &af_core::next::State) -> u64 {
+    if let Some(inv) = state.active()
+        && let Some(rec) = records.iter().find(|r| r.seq == inv.entered)
+    {
+        return parse_ts_secs(&rec.ts);
+    }
+    records.last().map_or(0, |r| parse_ts_secs(&r.ts))
+}
+
+pub fn compute_waiting(input: &WaitingInput<'_>) -> WaitingState {
+    let retries = input.records.map_or(0, retries_since_last_turn_end);
+    if input.desired != "live" {
+        return WaitingState {
+            kind: "none",
+            since: 0,
+            retry_at: None,
+            retries,
+            argv: None,
+        };
+    }
+    let Some(records) = input.records else {
+        return WaitingState {
+            kind: "none",
+            since: 0,
+            retry_at: None,
+            retries,
+            argv: None,
+        };
+    };
+    let state = af_core::next::fold(records);
+    let decision = state.decide();
+
+    if input.waiting_on != "none" {
+        return WaitingState {
+            kind: "human",
+            since: human_wait_since(records, &decision),
+            retry_at: None,
+            retries,
+            argv: None,
+        };
+    }
+
+    if let Some((err_idx, pe)) =
+        records
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, r)| match &r.payload {
+                Payload::ProviderError(pe) => Some((idx, pe)),
+                _ => None,
+            })
+    {
+        let has_later_turn_start = records[err_idx + 1..]
+            .iter()
+            .any(|r| matches!(r.payload, Payload::WorkerTurnStarted(_)));
+        if !has_later_turn_start {
+            let since = parse_ts_secs(&records[err_idx].ts);
+            let retry_at = pe.retry_after_s.map(|delta| since.saturating_add(delta));
+            return WaitingState {
+                kind: "provider_backoff",
+                since,
+                retry_at,
+                retries,
+                argv: None,
+            };
+        }
+    }
+
+    if is_ci_waiting(records, &state, &decision) {
+        let since = input
+            .pr_opened_ts
+            .map(parse_ts_secs)
+            .filter(|s| *s > 0)
+            .unwrap_or_else(|| stage_entered_since(records, &state));
+        return WaitingState {
+            kind: "ci",
+            since,
+            retry_at: None,
+            retries,
+            argv: None,
+        };
+    }
+
+    if !input.has_active_members
+        && let Some(argv) = controller_step_argv(
+            input.run_id,
+            records,
+            &state,
+            &decision,
+            input.fallback_provider,
+        )
+    {
+        return WaitingState {
+            kind: "controller",
+            since: stage_entered_since(records, &state),
+            retry_at: None,
+            retries,
+            argv: Some(argv),
+        };
+    }
+
+    WaitingState {
+        kind: "none",
+        since: 0,
+        retry_at: None,
+        retries,
+        argv: None,
+    }
+}
+
 pub fn waiting_on(decision: &Decision) -> &'static str {
     match decision {
         Decision::Blocked(Blocked::ProviderUnavailable { .. }) => "provider",
@@ -790,5 +1097,245 @@ mod closed_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compute_waiting_covers_precedence_retries_and_controller_argv() {
+        use super::{WaitingInput, compute_waiting, counts_against_capacity};
+        use serde_json::json;
+
+        let run = "0194b8c0-1234-7000-8000-000000000014";
+        let genesis = af_core::ledger::seal_genesis(
+            run,
+            json!({
+                "schema": 1,
+                "run": run,
+                "ts": "2026-11-24T00:00:00Z",
+                "actor": {"kind": "human"},
+                "type": "run.created",
+                "payload": {
+                    "kit_version": "2.0.0-alpha.0",
+                    "render_format": "1",
+                    "pricing_digest": "0".repeat(64),
+                    "prompt_protocol_digest": "0".repeat(64),
+                    "providers": [{"role": "worker", "model": "codex:gpt-5.3-codex"}],
+                    "host_compat": {"host": "claude", "registered": false, "roles": []},
+                    "enforcement": "none",
+                    "integration_base_oid": "0".repeat(40),
+                    "cost": {"coverage": "controller_spawned_only"},
+                    "managed_worker": true
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        let append = |buf: &mut Vec<u8>, ts: &str, kind: &str, payload: serde_json::Value| {
+            let line = af_core::ledger::seal_next(
+                buf,
+                run,
+                json!({
+                    "schema": 1,
+                    "run": run,
+                    "ts": ts,
+                    "actor": {"kind": "controller"},
+                    "type": kind,
+                    "payload": payload
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+            buf.extend_from_slice(&line);
+        };
+
+        let mut buf = genesis;
+        append(
+            &mut buf,
+            "2026-11-24T00:01:00Z",
+            "provider.error",
+            json!({
+                "call_id": "c1",
+                "kind": "worker",
+                "category": "rate_limit",
+                "retry_after_s": 30,
+                "observed_from": "result",
+                "observed_at": "2026-11-24T00:01:00Z"
+            }),
+        );
+        append(
+            &mut buf,
+            "2026-11-24T00:01:10Z",
+            "worker.turn_ended",
+            json!({"turn": 1, "tree_hash": "a".repeat(40)}),
+        );
+        append(
+            &mut buf,
+            "2026-11-24T00:02:00Z",
+            "provider.error",
+            json!({
+                "call_id": "c2",
+                "kind": "worker",
+                "category": "rate_limit",
+                "retry_after_s": 30,
+                "observed_from": "result",
+                "observed_at": "2026-11-24T00:02:00Z"
+            }),
+        );
+        append(
+            &mut buf,
+            "2026-11-24T00:03:00Z",
+            "provider.error",
+            json!({
+                "call_id": "c3",
+                "kind": "worker",
+                "category": "rate_limit",
+                "retry_after_s": 30,
+                "observed_from": "result",
+                "observed_at": "2026-11-24T00:03:00Z"
+            }),
+        );
+        let recs = af_core::read(&buf, run).ledger.records;
+        let expected_ts = super::parse_ts_secs("2026-11-24T00:03:00Z");
+
+        let human = compute_waiting(&WaitingInput {
+            run_id: run,
+            desired: "live",
+            waiting_on: "human_decision",
+            records: Some(&recs),
+            has_active_members: false,
+            pr_opened_ts: None,
+            fallback_provider: None,
+        });
+        assert_eq!(human.kind, "human");
+        assert_eq!(human.retries, 2);
+        assert!(!counts_against_capacity(human.kind));
+
+        let backoff = compute_waiting(&WaitingInput {
+            run_id: run,
+            desired: "live",
+            waiting_on: "none",
+            records: Some(&recs),
+            has_active_members: false,
+            pr_opened_ts: None,
+            fallback_provider: None,
+        });
+        assert_eq!(backoff.kind, "provider_backoff");
+        assert_eq!(backoff.since, expected_ts);
+        assert_eq!(backoff.retry_at, Some(expected_ts + 30));
+        assert_eq!(backoff.retries, 2);
+        assert!(!counts_against_capacity(backoff.kind));
+
+        append(
+            &mut buf,
+            "2026-11-24T00:04:00Z",
+            "worker.turn_started",
+            json!({"turn": 2}),
+        );
+        let recs2 = af_core::read(&buf, run).ledger.records;
+        let after_turn = compute_waiting(&WaitingInput {
+            run_id: run,
+            desired: "live",
+            waiting_on: "none",
+            records: Some(&recs2),
+            has_active_members: true,
+            pr_opened_ts: None,
+            fallback_provider: None,
+        });
+        assert_eq!(after_turn.kind, "none");
+        assert!(counts_against_capacity(after_turn.kind));
+
+        let mut ci_buf = af_core::ledger::seal_genesis(
+            run,
+            json!({
+                "schema": 1,
+                "run": run,
+                "ts": "2026-11-24T00:00:00Z",
+                "actor": {"kind": "human"},
+                "type": "run.created",
+                "payload": {
+                    "kit_version": "2.0.0-alpha.0",
+                    "render_format": "1",
+                    "pricing_digest": "0".repeat(64),
+                    "prompt_protocol_digest": "0".repeat(64),
+                    "providers": [{"role": "worker", "model": "codex:gpt-5.3-codex"}],
+                    "host_compat": {"host": "claude", "registered": false, "roles": []},
+                    "enforcement": "none",
+                    "integration_base_oid": "0".repeat(40),
+                    "cost": {"coverage": "controller_spawned_only"},
+                    "managed_worker": true
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        append(
+            &mut ci_buf,
+            "2026-11-24T00:00:02Z",
+            "node.entered",
+            json!({
+                "invocation": "i1",
+                "path": "ci",
+                "kind": "ci_watch",
+                "scope": "run",
+                "cause": "start",
+                "inputs": {}
+            }),
+        );
+        let ci_recs = af_core::read(&ci_buf, run).ledger.records;
+        let ci_wait = compute_waiting(&WaitingInput {
+            run_id: run,
+            desired: "live",
+            waiting_on: "none",
+            records: Some(&ci_recs),
+            has_active_members: false,
+            pr_opened_ts: Some("2026-11-24T00:05:00Z"),
+            fallback_provider: None,
+        });
+        assert_eq!(ci_wait.kind, "ci");
+        assert_eq!(ci_wait.since, super::parse_ts_secs("2026-11-24T00:05:00Z"));
+        assert!(!counts_against_capacity(ci_wait.kind));
+
+        let ci_state = af_core::next::fold(&ci_recs);
+        assert_eq!(
+            super::controller_step_argv(run, &ci_recs, &ci_state, &af_core::Decision::Render, None),
+            None
+        );
+        assert_eq!(
+            super::controller_step_argv(
+                run,
+                &ci_recs,
+                &ci_state,
+                &af_core::Decision::Advance {
+                    node: "spec".to_owned(),
+                    key: "baselined".to_owned(),
+                    to: "plan".to_owned(),
+                },
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            super::controller_step_argv(run, &ci_recs, &ci_state, &af_core::Decision::Review, None),
+            Some(vec![
+                "continue".to_owned(),
+                "--run".to_owned(),
+                run.to_owned(),
+            ])
+        );
+        assert_eq!(
+            super::controller_step_argv(run, &ci_recs, &ci_state, &af_core::Decision::Spawn, None),
+            Some(vec![
+                "run-tasks".to_owned(),
+                "--run".to_owned(),
+                run.to_owned(),
+                "--provider".to_owned(),
+                "codex".to_owned(),
+            ])
+        );
     }
 }
