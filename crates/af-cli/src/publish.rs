@@ -483,7 +483,20 @@ fn resolve_github_ssh_alias(
     leader: &Path,
     url: &str,
 ) -> Option<String> {
-    let (destination, path) = url.split_once(':')?;
+    let (destination, port, path, absolute_path) = if let Some(uri) = url.strip_prefix("ssh://") {
+        let (authority, path) = uri.split_once('/')?;
+        let (destination, port) = match authority.split_once(':') {
+            Some((destination, port)) => (
+                destination,
+                Some(port.parse::<std::num::NonZeroU16>().ok()?),
+            ),
+            None => (authority, None),
+        };
+        (destination, port, path, "/")
+    } else {
+        let (destination, path) = url.split_once(':')?;
+        (destination, None, path, "")
+    };
     let host = destination.strip_prefix("git@").unwrap_or(destination);
     if !host.starts_with(|c: char| c.is_ascii_alphanumeric())
         || !host
@@ -493,8 +506,11 @@ fn resolve_github_ssh_alias(
         return None;
     }
     let slug = parse_repo_slug(path.trim_end_matches('/'))?;
-    let receive_pack = format!("git-receive-pack '{path}'");
+    let receive_pack = format!("git-receive-pack '{absolute_path}{path}'");
     let mut ssh = ssh_command_for_alias(git_bin, ssh_bin, leader)?;
+    if let Some(port) = port {
+        ssh.args(["-p", &port.to_string()]);
+    }
     ssh.args(["--", destination, &receive_pack])
         .env("SHELL", "/dev/null")
         .current_dir(leader);
@@ -2400,24 +2416,29 @@ printf 'ssh\n' >> "$fixture/calls"
 printf '%s\n' "$@" > "$fixture/argv"
 [ "$1" = -G ] && [ "$SHELL" = /dev/null ] || exit 1
 config=$fixture/ssh_config
-while getopts 'G4vE:F:o:' flag; do
+port_arg=
+while getopts 'G4vE:F:o:p:' flag; do
     case $flag in
         E) [ "$OPTARG" = "$fixture/probe.log" ] && : > "$OPTARG" ;;
         F) config=$OPTARG ;;
+        p) port_arg=$OPTARG ;;
         G|4|v|o) ;;
         *) exit 1 ;;
     esac
 done
 shift "$((OPTIND - 1))"
 printf '%s\n' "$config" > "$fixture/config-arg"
-[ "$2" = "git-receive-pack 'example/repo.git'" ] || exit 1
+case "$2" in
+    "git-receive-pack 'example/repo.git'"|"git-receive-pack '/example/repo.git'") ;;
+    *) exit 1 ;;
+esac
 [ "$config" -ef "$fixture/ssh_config" ] || [ "$config" -ef "$fixture/ssh config" ] || exit 1
-awk -v host="${1#git@}" '
+awk -v host="${1#git@}" -v port_arg="$port_arg" '
     $1 == "Match" { exit 1 }
     $1 == "Host" { selected = ($2 == host) }
     selected && $1 == "HostName" { print "hostname " $2; matched = 1 }
     selected && $1 == "Port" { port = $2 }
-    END { if (!matched) exit 1; print "port " (port ? port : 22) }
+    END { if (!matched) exit 1; print "port " (port_arg ? port_arg : (port ? port : 22)) }
 ' "$config"
 "#,
         )
@@ -2450,6 +2471,49 @@ awk -v host="${1#git@}" '
             "github-443:example/repo.git",
         ]);
         assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+
+        for (uri, destination, port) in [
+            (
+                "ssh://git@github-work/example/repo.git",
+                "git@github-work",
+                None,
+            ),
+            (
+                "ssh://github-work:22/example/repo.git",
+                "github-work",
+                Some("22"),
+            ),
+            (
+                "ssh://git@github-443:443/example/repo.git",
+                "git@github-443",
+                Some("443"),
+            ),
+        ] {
+            git(&["remote", "set-url", "--push", "origin", uri]);
+            assert_eq!(resolve(), Ok(Some("example/repo".to_owned())), "{uri}");
+            let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
+            let mut expected = vec!["-G"];
+            if let Some(port) = port {
+                expected.extend(["-p", port]);
+            }
+            expected.extend(["--", destination, "git-receive-pack '/example/repo.git'"]);
+            assert_eq!(argv.lines().collect::<Vec<_>>(), expected, "{uri}");
+        }
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "ssh://github-work:443/example/repo.git",
+        ]);
+        assert!(resolve().is_err());
+        git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "github-443:example/repo.git",
+        ]);
 
         let config = af_install::claude::shell_quote(ssh_config.to_str().unwrap());
         git(&["config", "core.sshCommand", &format!("ssh -F {config}")]);
