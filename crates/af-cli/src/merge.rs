@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -163,19 +162,18 @@ pub fn run(opts: &MergeOpts) -> Outcome {
 fn supervise_merge(opts: &MergeOpts, done_sha: &str) -> Outcome {
     let exe = std::env::current_exe()
         .map_err(|e| (format!("merge: cannot locate local merge helper: {e}"), 1))?;
-    let output = Command::new(exe)
-        .args([
-            "merge",
-            "--run",
-            &opts.run,
-            "--expect",
-            done_sha,
-            "--internal-controller",
-            &getpid().as_raw_nonzero().to_string(),
-        ])
-        .process_group(0)
-        .stdin(Stdio::inherit())
-        .output()
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "merge",
+        "--run",
+        &opts.run,
+        "--expect",
+        done_sha,
+        "--internal-controller",
+        &getpid().as_raw_nonzero().to_string(),
+    ])
+    .stdin(Stdio::inherit());
+    let output = af_sandbox::supervise::output_in_new_session(cmd)
         .map_err(|e| (format!("merge: cannot run local merge helper: {e}"), 1))?;
     let _ = io::stderr().lock().write_all(&output.stderr);
     match output.status.code() {

@@ -974,6 +974,20 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
+/// Spawn `cmd` in a new session (`setsid`) and collect its output.
+pub fn output_in_new_session(mut cmd: Command) -> io::Result<std::process::Output> {
+    // SAFETY: `setsid()` is async-signal-safe and requires only that the child is not a process group leader.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.output()
+}
+
 /// Terminate an entire process group (`kill(-pid, SIGKILL)`) when `pid > 1` (#168 M2).
 pub fn kill_pgrp(pid: u32) {
     if pid <= 1 {
