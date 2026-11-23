@@ -521,15 +521,18 @@ fn safe_directory_matches(git_bin: &Path, leader: &Path, target: &Path) -> Optio
     let normalized_target = git_path_key(target)?;
     let target_spelling_is_supported =
         version >= (2, 47, 0) || target.as_os_str() == normalized_target.as_os_str();
-    let bytes = entries.strip_suffix(b"\0")?;
+    let mut fields = entries.strip_suffix(b"\0")?.split(|&byte| byte == 0);
     let mut trusted = false;
-    for entry in bytes.split(|&byte| byte == 0) {
+    while let Some(origin) = fields.next() {
+        let entry = fields.next()?;
         let (key, value) = match entry.iter().position(|&byte| byte == b'\n') {
             Some(index) => (&entry[..index], &entry[index + 1..]),
             None => (entry, &[][..]),
         };
         if key != b"safe.directory" {
-            trusted = false;
+            trusted = trusted
+                && key == b"include.path"
+                && direct_git_include_is_missing(git_bin, leader, origin, value) == Some(true);
             continue;
         }
         match value {
@@ -560,11 +563,33 @@ fn safe_directory_matches(git_bin: &Path, leader: &Path, target: &Path) -> Optio
     Some(trusted)
 }
 
+fn direct_git_include_is_missing(
+    git_bin: &Path,
+    leader: &Path,
+    origin: &[u8],
+    value: &[u8],
+) -> Option<bool> {
+    let source = Path::new(OsStr::from_bytes(origin.strip_prefix(b"file:")?));
+    let source_dir = source.parent()?;
+    let path = expand_git_config_path(git_bin, leader, OsStr::from_bytes(value))?;
+    if path.is_empty() {
+        return Some(false);
+    }
+    Some(
+        leader
+            .join(source_dir)
+            .join(path)
+            .metadata()
+            .is_err_and(|err| err.raw_os_error() == Some(rustix::io::Errno::NOENT.raw_os_error())),
+    )
+}
+
 fn direct_git_trust_config(git_bin: &Path, leader: &Path) -> Option<Vec<u8>> {
     let mut entries = Vec::new();
     let mut query = |mut cmd: Command| -> Option<()> {
         cmd.args([
             "--no-includes",
+            "--show-origin",
             "--null",
             "--get-regexp",
             r"^(safe\.directory|include\.path|includeif\..*\.path)$",
@@ -607,24 +632,6 @@ fn direct_git_trust_config(git_bin: &Path, leader: &Path) -> Option<Vec<u8>> {
         let mut global = isolated_git(git_bin, leader);
         global.args(["config", "--file"]).arg(path);
         query(global)?;
-    }
-    if std::env::var_os("GIT_CONFIG_COUNT").is_some()
-        || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
-    {
-        let mut command = Command::new(git_bin);
-        command
-            .args(["--no-pager", "--git-dir=/dev/null", "config"])
-            .current_dir(leader)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_TRACE", "0")
-            .env("GIT_TRACE2", "0")
-            .env("GIT_TRACE2_EVENT", "0")
-            .env("GIT_TRACE2_PERF", "0")
-            .env_remove("GIT_CONFIG")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_WORK_TREE");
-        query(command)?;
     }
     Some(entries)
 }
@@ -1967,7 +1974,7 @@ mod tests {
                 .env(FIXTURE, &dir)
                 .env("PATH", std::env::var_os("PATH").unwrap())
                 .env("HOME", &dir)
-                .env("GIT_CONFIG_GLOBAL", dir.join("global.cfg"))
+                .env("GIT_CONFIG_GLOBAL", dir.join("config-dir/global.cfg"))
                 .env("GIT_CONFIG_SYSTEM", dir.join("system.cfg"))
                 .output()
                 .unwrap();
@@ -2010,13 +2017,21 @@ mod tests {
         assert!(!shared(&target));
         std::fs::write(
             dir.join("system.cfg"),
+            "[safe]\n directory = ~/target.git\n[include]\n path = missing.cfg\n",
+        )
+        .unwrap();
+        assert!(shared(&target), "missing system include");
+        std::fs::write(
+            dir.join("system.cfg"),
             "[include]\n path = ignored.cfg\n[safe]\n directory = *\n",
         )
         .unwrap();
-        let global = dir.join("global.cfg");
+        let config_dir = dir.join("config-dir");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let global = config_dir.join("global.cfg");
         std::fs::write(
             &global,
-            "[include]\n path = ignored.cfg\n[safe]\n directory\n directory = ~/target.git\n[url \"ext::fixture-helper\"]\n insteadOf = ./missing.git\n",
+            "[include]\n path = ../ignored.cfg\n[safe]\n directory\n directory = ~/target.git\n[url \"ext::fixture-helper\"]\n insteadOf = ./missing.git\n",
         )
         .unwrap();
         assert!(shared(&target));
@@ -2027,7 +2042,28 @@ mod tests {
             target.display()
         ))));
         std::fs::write(dir.join("reset.cfg"), "[safe]\n directory =\n").unwrap();
-        std::fs::write(&global, "[include]\n path = reset.cfg\n").unwrap();
+        let match_target = "[safe]\n directory =\n directory = ~/target.git\n";
+        for path in ["reset.cfg", "~/missing.cfg"] {
+            std::fs::write(
+                &global,
+                format!("{match_target}[include]\n path = {path}\n"),
+            )
+            .unwrap();
+            assert!(shared(&target), "missing include {path}");
+        }
+        for path in [
+            "../reset.cfg",
+            "~/reset.cfg",
+            "../reset.cfg/not-a-directory",
+        ] {
+            std::fs::write(
+                &global,
+                format!("{match_target}[include]\n path = {path}\n"),
+            )
+            .unwrap();
+            assert!(!shared(&target), "unverified include {path}");
+        }
+        std::fs::write(&global, "[include]\n path = ../reset.cfg\n").unwrap();
         assert!(!shared(&target));
         let pattern = dir.join("fixtures");
         std::fs::create_dir_all(&pattern).unwrap();
@@ -2082,6 +2118,58 @@ mod tests {
             rustix::process::geteuid().as_raw(),
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn local_probe_ignores_sender_command_scope_trust() {
+        const FIXTURE: &str = "AF_PUBLISH_LOCAL_COMMAND_CONFIG_FIXTURE";
+        let Some(dir) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+            let fixture =
+                std::env::temp_dir().join(format!("af-pub-local-command-{}", std::process::id()));
+            for source in ["count", "parameters"] {
+                let dir = fixture.join(source);
+                let mut test = Command::new(std::env::current_exe().unwrap());
+                test.args([
+                    "--exact",
+                    "publish::tests::local_probe_ignores_sender_command_scope_trust",
+                ])
+                .env_clear()
+                .env(FIXTURE, &dir)
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null");
+                if source == "count" {
+                    test.env("GIT_CONFIG_COUNT", "1")
+                        .env("GIT_CONFIG_KEY_0", "safe.directory")
+                        .env("GIT_CONFIG_VALUE_0", "*");
+                } else {
+                    test.env("GIT_CONFIG_PARAMETERS", "'safe.directory=*'");
+                }
+                let out = test.output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{source}: {}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+            std::fs::remove_dir_all(&fixture).unwrap();
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let git_bin = Path::new("git");
+        let init = Command::new(git_bin)
+            .args(["init", "--bare", "-q", "target.git"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+        assert!(!is_local_git_repo(
+            git_bin,
+            &dir,
+            OsStr::new("target.git"),
+            u32::MAX - 1
+        ));
     }
 
     #[test]
