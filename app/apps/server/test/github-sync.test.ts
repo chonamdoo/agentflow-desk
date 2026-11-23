@@ -133,7 +133,7 @@ describe("github sync", () => {
       branch: "codeden/fix",
       issue: { number: 1, url: "https://github.com/acme/widgets/issues/1" },
     });
-    env.gh.addPr("codeden/fix", { body: "Fixes #1" });
+    env.gh.addPr("codeden/fix", { body: "Fixes #1" }, { headSha: "a".repeat(40) });
     await env.service.syncNow(P);
     env.service.start({ sync: false });
 

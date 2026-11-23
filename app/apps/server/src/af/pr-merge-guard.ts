@@ -11,8 +11,26 @@ const AllBoards = z.object({
   schema: z.literal("af-board/1"),
   projects: z.array(z.object({ board: PrBoard })),
 });
+const RunId = z.uuidv7();
+const PrHead = z.object({
+  ref: z.string().refine(isGitBranchRef),
+  sha: z.string().regex(/^[0-9a-f]{40}$/i),
+});
 
 type PrIdentity = NonNullable<ReturnType<typeof parsePrUrl>>;
+
+function isGitBranchRef(ref: string): boolean {
+  if (ref.endsWith(".") || ref.includes("..") || ref.includes("@{") || /[~^:?*[\\]/.test(ref)) {
+    return false;
+  }
+  for (const character of ref) {
+    const code = character.charCodeAt(0);
+    if (code <= 32 || code === 127) return false;
+  }
+  return ref
+    .split("/")
+    .every((part) => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"));
+}
 
 function containsPr(board: z.infer<typeof PrBoard>, target: PrIdentity): boolean {
   return board.prs.some((row) => {
@@ -53,10 +71,26 @@ export async function assertGenericPrMergeAllowed(
       "Could not verify AgentFlow ownership of this pull request.",
     );
   }
-  if (owned) {
-    throw conflict(
-      "Use af merge --run <run> --expect <sha> with the recorded completion SHA.",
-      "af_pr_merge_required",
+  if (owned) throw afPrMergeRequired();
+}
+
+export function requireGenericPrHeadSha(head: unknown): string {
+  const parsed = PrHead.safeParse(head);
+  if (!parsed.success) {
+    throw new ServiceError(
+      502,
+      "github_pr_head_unavailable",
+      "Could not verify the GitHub pull request head.",
     );
   }
+  const { ref, sha } = parsed.data;
+  if (ref.startsWith("af/") && RunId.safeParse(ref.slice(3)).success) throw afPrMergeRequired();
+  return sha;
+}
+
+function afPrMergeRequired(): ServiceError {
+  return conflict(
+    "Use af merge --run <run> --expect <sha> with the recorded completion SHA.",
+    "af_pr_merge_required",
+  );
 }

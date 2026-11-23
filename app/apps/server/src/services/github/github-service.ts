@@ -21,7 +21,7 @@ import {
   type TriageIssueRequest,
   type TriageIssueResult,
 } from "@codeden/contracts";
-import { assertGenericPrMergeAllowed } from "../../af/pr-merge-guard";
+import { assertGenericPrMergeAllowed, requireGenericPrHeadSha } from "../../af/pr-merge-guard";
 import type { AfInvokerLike } from "../../af/routes-table";
 import type { Db } from "../../db/client";
 import type { EventStore } from "../../events/store";
@@ -290,12 +290,13 @@ export class GithubService {
     const { github: repo } = project;
     const res = await this.client.run(async (octokit) => {
       await assertGenericPrMergeAllowed(this.deps.invoker, project.path, { ...repo, number });
+      const target = { owner: repo.owner, repo: repo.repo, pull_number: number };
+      const { data } = await octokit.rest.pulls.get(target);
+      const headSha = requireGenericPrHeadSha(data?.head);
       return octokit.rest.pulls.merge({
-        owner: repo.owner,
-        repo: repo.repo,
-        pull_number: number,
+        ...target,
         merge_method: req.method,
-        ...(req.sha ? { sha: req.sha } : {}),
+        sha: req.sha || headSha,
         ...(req.commitTitle ? { commit_title: req.commitTitle } : {}),
         ...(req.commitMessage ? { commit_message: req.commitMessage } : {}),
       });

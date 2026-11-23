@@ -50,6 +50,7 @@ const invoker = vi.fn(async (call: AfCall) =>
       : { schema: "af-board/1", runs: [], cards: [], prs: [] },
   ),
 );
+const githubFetch = vi.fn<typeof fetch>((...args) => gh.fetch(...args));
 
 const api = async (method: string, path: string, body?: unknown) => {
   const res = await server.request(`/api${path}`, {
@@ -97,7 +98,7 @@ beforeAll(async () => {
     userHome: home,
     exec,
     invoker,
-    github: { fetch: gh.fetch, baseUrl: "https://api.github.test", sync: false },
+    github: { fetch: githubFetch, baseUrl: "https://api.github.test", sync: false },
   });
   const created = CreateProjectResponse.parse(
     (
@@ -122,9 +123,12 @@ describe("github routes", () => {
   it("lists synced issues and PRs with the connection state", async () => {
     gh.addIssue({ title: "Bug", labels: ["bug"] });
     gh.addPr(
-      "codeden/fix",
+      "codeden/fix]docs",
       { body: "Fixes #1" },
-      { checks: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] },
+      {
+        headSha: "a".repeat(40),
+        checks: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+      },
     );
     const synced = await api("POST", `/projects/${projectId}/github/sync`);
     expect(synced.status).toBe(200);
@@ -194,7 +198,7 @@ describe("github routes", () => {
       expect.objectContaining({
         method: "PUT",
         path: "/repos/acme/widgets/pulls/2/merge",
-        body: { merge_method: "squash" },
+        body: { merge_method: "squash", sha: "a".repeat(40) },
       }),
     );
     const prs = GithubPrsResponse.parse(
@@ -205,6 +209,71 @@ describe("github routes", () => {
       error: { code: "invalid_pr_id" },
     });
   });
+
+  it("rejects an AF PR already on GitHub before pr.opened is recorded", async () => {
+    const headSha = "a".repeat(40);
+    const pr = gh.addPr("af/019abcde-1234-789a-8bcd-0123456789ab", {}, { headSha });
+    const remotePath = `/repos/acme/widgets/pulls/${pr.number}`;
+    invoker
+      .mockResolvedValueOnce(allAfStatus([]))
+      .mockResolvedValueOnce(afStatus({ schema: "af-board/1", prs: [] }));
+
+    const res = await api("POST", `/prs/${encodeURIComponent(`${projectId}:${pr.number}`)}/merge`, {
+      sha: headSha,
+    });
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ error: { code: "af_pr_merge_required" } });
+    expect(gh.requests).toContainEqual(
+      expect.objectContaining({ method: "GET", path: remotePath }),
+    );
+    expect(gh.requests).not.toContainEqual(
+      expect.objectContaining({ method: "PUT", path: `${remotePath}/merge` }),
+    );
+  });
+
+  it.each(["caller-supplied", "observed"])(
+    "keeps the %s SHA when a generic PR head moves",
+    async (source) => {
+      const expectedSha = "a".repeat(40);
+      const movedSha = "b".repeat(40);
+      const pr = gh.addPr("af/019abcde-1234-489a-8bcd-0123456789ab", {}, { headSha: expectedSha });
+      const remotePath = `/repos/acme/widgets/pulls/${pr.number}`;
+      const moveHead = () =>
+        gh.touch(pr.number, (issue) => {
+          if (issue.pr) issue.pr.headSha = movedSha;
+        });
+      if (source === "caller-supplied") {
+        moveHead();
+      } else {
+        githubFetch.mockImplementationOnce(async (...args) => {
+          const response = await gh.fetch(...args);
+          moveHead();
+          return response;
+        });
+      }
+
+      const res = await api(
+        "POST",
+        `/prs/${encodeURIComponent(`${projectId}:${pr.number}`)}/merge`,
+        {
+          method: "rebase",
+          ...(source === "caller-supplied" ? { sha: expectedSha } : {}),
+        },
+      );
+
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ error: { code: "github_conflict" } });
+      expect(gh.requests).toContainEqual(
+        expect.objectContaining({
+          method: "PUT",
+          path: `${remotePath}/merge`,
+          body: { merge_method: "rebase", sha: expectedSha },
+        }),
+      );
+      expect(pr.pr?.merged).toBe(false);
+    },
+  );
 
   it("rejects a recorded AF PR with a moved head even before the app projects it", async () => {
     expect(server.services.projectionDb.getProjects()).toEqual([]);
@@ -291,6 +360,77 @@ describe("github routes", () => {
     expect(res.status).toBe(503);
     expect(res.body).toMatchObject({ error: { code: "af_pr_ownership_unavailable" } });
     expect(pr.pr?.merged).toBe(false);
+  });
+
+  it("does not merge when the target checkout's AF board read fails", async () => {
+    const pr = gh.addPr("feature", {}, { headSha: "a".repeat(40) });
+    invoker.mockResolvedValueOnce(allAfStatus([])).mockResolvedValueOnce({
+      code: 1,
+      stdout: "",
+      stderr: "unreadable",
+      timedOut: false,
+    });
+
+    const res = await api(
+      "POST",
+      `/prs/${encodeURIComponent(`${projectId}:${pr.number}`)}/merge`,
+      {},
+    );
+
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({ error: { code: "af_pr_ownership_unavailable" } });
+    expect(invoker.mock.lastCall).toEqual([
+      {
+        argv: ["status", "--board"],
+        kind: "read",
+        cwd: join(home, "widgets"),
+      },
+    ]);
+    expect(gh.requests).not.toContainEqual(
+      expect.objectContaining({
+        method: "PUT",
+        path: `/repos/acme/widgets/pulls/${pr.number}/merge`,
+      }),
+    );
+  });
+
+  it.each([
+    ["remote failure", { message: "Unavailable" }, 503, "github_error"],
+    ["missing head", {}, 200, "github_pr_head_unavailable"],
+    [
+      "empty head ref",
+      { head: { ref: "", sha: "a".repeat(40) } },
+      200,
+      "github_pr_head_unavailable",
+    ],
+    [
+      "malformed head ref",
+      { head: { ref: "feature[x", sha: "a".repeat(40) } },
+      200,
+      "github_pr_head_unavailable",
+    ],
+    [
+      "invalid head SHA",
+      { head: { ref: "feature", sha: "short" } },
+      200,
+      "github_pr_head_unavailable",
+    ],
+  ])("does not merge with %s from GitHub", async (_scenario, response, status, errorCode) => {
+    const headSha = "a".repeat(40);
+    const pr = gh.addPr("feature", {}, { headSha });
+    const remotePath = `/repos/acme/widgets/pulls/${pr.number}`;
+    const requestStart = githubFetch.mock.calls.length;
+    githubFetch.mockResolvedValueOnce(Response.json(response, { status }));
+
+    const res = await api("POST", `/prs/${encodeURIComponent(`${projectId}:${pr.number}`)}/merge`, {
+      sha: headSha,
+    });
+
+    expect(res.status).toBe(502);
+    expect(res.body).toMatchObject({ error: { code: errorCode } });
+    expect(githubFetch.mock.calls.slice(requestStart)).toEqual([
+      [expect.stringContaining(remotePath), expect.objectContaining({ method: "GET" })],
+    ]);
   });
 
   it("exposes the agent tools through the registry", async () => {
