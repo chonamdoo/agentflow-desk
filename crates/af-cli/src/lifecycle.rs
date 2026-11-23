@@ -5545,16 +5545,29 @@ fn verify_supervised_pause_request(
     Ok(())
 }
 
+enum FrozenRunScope<'a> {
+    GradeA(&'a af_sandbox::cgroup::Scope),
+    GradeC,
+}
+
 fn rollback_pause_freeze(
     ctx: &PauseCommitCtx<'_>,
-    frozen: Option<&af_sandbox::cgroup::Scope>,
+    frozen: Option<FrozenRunScope<'_>>,
     lock: RunLock,
     request_lock: scope::PauseRequestLock,
     failure: (String, u8),
     append_busy: bool,
 ) -> Outcome {
-    let thaw_pending = if let Some(sc) = frozen {
-        match scope::without_abort_intent(ctx.dir, ctx.dl, || sc.thaw()) {
+    let thaw_pending = if let Some(target) = frozen {
+        let thaw = match target {
+            FrozenRunScope::GradeA(sc) => {
+                scope::without_abort_intent(ctx.dir, ctx.dl, || sc.thaw())
+            }
+            FrozenRunScope::GradeC => scope::without_abort_intent(ctx.dir, ctx.dl, || {
+                scope::thaw_grade_c_run(ctx.common, ctx.run, ctx.dl)
+            }),
+        };
+        match thaw {
             Ok(Some(())) => None,
             Ok(None) => {
                 let _ = scope::check_intent_under_lock(ctx.dir, ctx.common, ctx.run, &lock);
@@ -5703,21 +5716,36 @@ pub fn perform_pause_procedure(
                 }
                 let freeze_dl = dl.min(Instant::now() + Duration::from_secs(5));
                 if let Some(err) = wait_frozen_outcome_error(run, sc.wait_frozen(freeze_dl)) {
-                    return rollback_pause_freeze(&ctx, Some(sc), lock, request_lock, err, false);
+                    return rollback_pause_freeze(
+                        &ctx,
+                        Some(FrozenRunScope::GradeA(sc)),
+                        lock,
+                        request_lock,
+                        err,
+                        false,
+                    );
                 }
-                Some(sc)
+                Some(FrozenRunScope::GradeA(sc))
             } else {
                 None
             }
         }
         RunScopeLookup::ActiveGradeC { .. } => {
-            if !crate::seams::disabled("frozen_wait")
-                && let Err(e) = scope::freeze_grade_c_run(common, run, dl)
-            {
-                drop(lock);
-                return Err((format!("cannot freeze scope: {e}"), 1));
+            if !crate::seams::disabled("frozen_wait") {
+                if let Err(e) = scope::freeze_grade_c_run(common, run, dl) {
+                    return rollback_pause_freeze(
+                        &ctx,
+                        Some(FrozenRunScope::GradeC),
+                        lock,
+                        request_lock,
+                        (format!("cannot freeze scope: {e}"), 1),
+                        false,
+                    );
+                }
+                Some(FrozenRunScope::GradeC)
+            } else {
+                None
             }
-            None
         }
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => None,
         RunScopeLookup::Error(e) => {

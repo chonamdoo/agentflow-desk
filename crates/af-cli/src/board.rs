@@ -800,11 +800,16 @@ fn run_cleanup_ro(
             if run_receipts_exist(common, run_id) {
                 pending.push("receipt".to_owned());
             }
-            if scope::has_residual_verify(run_id, scope_view.state_root.as_deref()) {
+            if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok()
+                || scope::has_residual_verify(run_id, scope_view.state_root.as_deref())
+            {
                 pending.push("verify_dir".to_owned());
             }
             if run_index_lock_exists(common, records) {
                 pending.push("index_lock".to_owned());
+            }
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
+                pending.push("promote".to_owned());
             }
             if run_has_stale_files(run_dir, known_holder, Some(timer_cap)) {
                 pending.push("stale_files".to_owned());

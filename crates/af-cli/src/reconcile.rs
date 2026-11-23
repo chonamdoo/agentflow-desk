@@ -3936,6 +3936,16 @@ fn read_paused_records(dir: &RunDir, rid: &str, pending: &mut Vec<Value>) -> Opt
     None
 }
 
+fn grade_c_run_is_empty(common: &Path, rid: &str, dl: Instant) -> io::Result<bool> {
+    let receipts = scope::list_grade_c_receipts_until(common, rid, dl)?;
+    for (_, receipt) in &receipts {
+        if scope::count_grade_c_leaf_members(common, rid, receipt, None, dl)? > 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn reconcile_paused(
     common: &Path,
     rid: &str,
@@ -4048,9 +4058,31 @@ fn reconcile_paused_inner(
         }
     };
 
+    if let Err(why) =
+        crate::leader_ff::reconcile_pending_for_run_until(common, rid, false, Some(dl))
+    {
+        push_pending_item(pending_out, "promote", format!("leader_ff:{why}"));
+    }
+
     if scope_empty {
-        if let Err(e) = scope::remove_run_verify(common, rid, pinned_sr.as_deref(), &records) {
-            push_pending_item(pending_out, "verify_dir", format!("{e}"));
+        let verify_ok = match scope::remove_run_verify(common, rid, pinned_sr.as_deref(), &records)
+        {
+            Ok(()) => true,
+            Err(e) => {
+                push_pending_item(pending_out, "verify_dir", format!("{e}"));
+                false
+            }
+        };
+        if verify_ok {
+            match dir.has_checked("verify.cleanup.pending") {
+                Ok(true) => {
+                    if let Err(e) = dir.clear_verify_cleanup(&lock, dl) {
+                        push_pending_item(pending_out, "verify_dir", format!("{e}"));
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => push_pending_item(pending_out, "verify_dir", format!("{e}")),
+            }
         }
         let grade_a_empty = matches!(
             scope_lookup,
@@ -4083,6 +4115,19 @@ fn reconcile_paused_inner(
                 RunScopeLookup::Active { scope: sc, .. } if sc.populated()? => {
                     push_pending_item(pending_out, "rmdir", "scope_not_empty");
                     return Ok(false);
+                }
+                RunScopeLookup::ActiveGradeC { .. } => {
+                    match grade_c_run_is_empty(common, rid, dl) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            push_pending_item(pending_out, "rmdir", "members_remain");
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            push_pending_item(pending_out, "scope_lookup", format!("{e}"));
+                            return Ok(false);
+                        }
+                    }
                 }
                 RunScopeLookup::Error(e) => {
                     push_pending_item(pending_out, "scope_lookup", e);
@@ -4179,6 +4224,19 @@ fn reconcile_paused_inner(
             if let Err((message, _)) = seams::fault("reconcile.pause_cleanup") {
                 push_pending_item(pending_out, "rmdir", message);
                 return;
+            }
+            if !seams::disabled("recheck_empty") {
+                match grade_c_run_is_empty(common, rid, dl) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        push_pending_item(pending_out, "rmdir", "members_remain");
+                        return;
+                    }
+                    Err(e) => {
+                        push_pending_item(pending_out, "scope_lookup", format!("{e}"));
+                        return;
+                    }
+                }
             }
             if scope::is_grade_c_run_frozen(common, rid, dl) {
                 match scope::without_abort_intent(&dir, dl, || {
