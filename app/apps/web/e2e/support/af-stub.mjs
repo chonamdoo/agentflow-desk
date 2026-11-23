@@ -153,14 +153,21 @@ function targetRun(project) {
 
 function abort(project) {
   const requestId = flag("--request");
-  const request = project.board.requests?.find((row) => row.request_id === requestId);
-  if (request) {
+  const origin = flag("--origin");
+  const request = requestId
+    ? project.board.requests?.find((row) => row.request_id === requestId)
+    : origin
+      ? project.board.requests?.findLast((row) => row.origin === origin)
+      : undefined;
+  const run = request
+    ? project.board.runs.find((row) => row.run === request.run)
+    : targetRun(project);
+  if (request && !run) {
     request.state = "cancelled";
-    const card = project.board.cards.find((row) => row.request_id === requestId);
+    const card = project.board.cards.find((row) => row.request_id === request.request_id);
     if (card) card.card_state = "CANCELLED";
     return;
   }
-  const run = targetRun(project);
   transition(project, run, "aborted", run.cleanup.pending.length > 0 ? "ABORTING" : "CANCELLED");
 }
 

@@ -626,8 +626,8 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     const queuedId = "19d80c32-a467-4f0d-9e95-3e7c287d24e4";
     h.calls.length = 0;
     h.setResponder(() => ({ code: 4, stdout: "", stderr: "", timedOut: false }));
-    const queuedAbort = await postOp(h.app, "abort", { project: "proj-1", request_id: queuedId });
-    expect(queuedAbort.status).toBe(200);
+    const cleanupRetry = await postOp(h.app, "abort", { project: "proj-1", request_id: queuedId });
+    expect(cleanupRetry.status).toBe(200);
     expect(h.calls[0]?.argv).toEqual(["abort", "--request", queuedId]);
     const conflictingTarget = await postOp(h.app, "abort", {
       project: "proj-1",

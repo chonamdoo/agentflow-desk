@@ -1,8 +1,9 @@
 import { type AfProjectState, afActionKey, InboxItem } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
+import { AfCardRow } from "@/components/af/af-card-row";
 import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { ApiRequestError, createFetcher } from "@/lib/api/http";
@@ -58,6 +59,41 @@ afterEach(() => {
 });
 
 describe("AgentFlow UI operations", () => {
+  it("cancels a queued card by origin and retries its cleanup by request", () => {
+    const executeAf = vi.fn(async () => true);
+    const requestId = "19d80c32-a467-4f0d-9e95-3e7c287d24e4";
+    const card = {
+      key: "card:task",
+      origin: "card:task",
+      request_id: requestId,
+      run: null,
+    };
+    const row = { projectId: project, onRestart: vi.fn(), executeAf, busy: false };
+    const { rerender } = render(<AfCardRow {...row} card={{ ...card, card_state: "QUEUED" }} />);
+
+    fireEvent.click(screen.getByTestId("af-action-abort"));
+    expect(executeAf).toHaveBeenCalledExactlyOnceWith(
+      "abort",
+      { project, card: "task" },
+      expect.any(String),
+    );
+
+    rerender(
+      <AfCardRow
+        {...row}
+        card={{ ...card, card_state: "ABORTING", cleanup: { pending: ["start_journal"] } }}
+      />,
+    );
+    expect(screen.queryByTestId("af-action-abort")).toBeNull();
+    fireEvent.click(screen.getByTestId("af-action-reconcile"));
+    expect(executeAf).toHaveBeenCalledTimes(2);
+    expect(executeAf).toHaveBeenLastCalledWith(
+      "abort",
+      { project, request_id: requestId },
+      expect.any(String),
+    );
+  });
+
   it("shows a cancelled request's AF refusal from a snapshot with a missing kit", async () => {
     const snapshot = await snapshotResponse({
       ...projectState,

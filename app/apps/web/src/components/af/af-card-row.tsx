@@ -68,12 +68,10 @@ export function AfCardRow({
     ? matchingRun.cleanup.pending
     : (card.cleanup?.pending ?? []);
   const originCard = card.origin?.startsWith("card:") ? card.origin.slice("card:".length) : null;
-  const abort = card.run
-    ? originCard
-      ? { op: "abort", body: { project: projectId, card: originCard } }
-      : { op: "abort-run", body: { project: projectId, run: card.run } }
-    : card.request_id
-      ? { op: "abort", body: { project: projectId, request_id: card.request_id } }
+  const abort = originCard
+    ? { op: "abort", body: { project: projectId, card: originCard } }
+    : card.run
+      ? { op: "abort-run", body: { project: projectId, run: card.run } }
       : null;
   return (
     <div
@@ -241,7 +239,7 @@ export function AfCardRow({
           </Button>
         )}
 
-        {(card.run || (abort && cleanupPending.length > 0)) && (
+        {(card.run || (card.request_id && cleanupPending.length > 0)) && (
           <Button
             size="sm"
             variant="ghost"
@@ -254,8 +252,12 @@ export function AfCardRow({
                   { project: projectId, run: card.run },
                   "정리 다시 하기를 요청했습니다.",
                 );
-              } else if (abort) {
-                void executeAf(abort.op, abort.body, "정리 다시 하기를 요청했습니다.");
+              } else if (card.request_id) {
+                void executeAf(
+                  "abort",
+                  { project: projectId, request_id: card.request_id },
+                  "정리 다시 하기를 요청했습니다.",
+                );
               }
             }}
           >

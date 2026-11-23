@@ -193,7 +193,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(queuedCard.getByRole("button", { name: "시작", exact: true })).toHaveCount(0);
     await expect(queuedCard.getByTestId("af-action-restart")).toHaveCount(0);
     await queuedCard.getByTestId("af-action-abort").click();
-    await expectHumanCall(["abort", "--request", queuedRequestId]);
+    await expectHumanCall(["abort", "--origin", "card:queued"]);
     await expect(queuedCard.getByTestId("af-card-state")).toHaveText("CANCELLED");
 
     await page.getByTestId("af-action-new-task").click();
