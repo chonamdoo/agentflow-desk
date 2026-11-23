@@ -1,0 +1,493 @@
+import type {
+  AfIncidentApprovalRecord,
+  AfIncidentDraft,
+  AfIncidentsOverviewResponse,
+  AfIncidentTrackingRecord,
+} from "@codeden/contracts";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createMockClient } from "@/lib/api/mock";
+import { IncidentsPage } from "@/routes/incidents";
+import { renderWithClient } from "./utils";
+
+const SHA_64 = "a".repeat(64);
+
+function makeOverview(
+  overrides: Partial<AfIncidentsOverviewResponse> = {},
+): AfIncidentsOverviewResponse {
+  const shareable: AfIncidentDraft = {
+    schema: 1,
+    draft_id: "inc-000001",
+    fingerprint: "fp-v1:1111111111111111111111111111111111111111111111111111111111111111",
+    aliases: [],
+    contract_id: "desk_projection_parity",
+    observation_point_id: "desk_surface_parity_check",
+    reason_code: "desk_surface_mismatch",
+    owner_repo: "desk",
+    status: "confirmed",
+    visibility: "shareable",
+    unique_occurrence_count: 2,
+    versions: {
+      "0.7.9": {
+        first_seen_ts: "2026-11-24T00:00:00Z",
+        last_seen_ts: "2026-11-24T01:00:00Z",
+        unique_occurrences: 2,
+        kit_version: null,
+        binary_sha256: null,
+      },
+    },
+    occurrences: [
+      {
+        occurrence_id: "occ-1",
+        source: "desk_observation",
+        observed_repo: "desk",
+        version: "0.7.9",
+        kit_version: null,
+        binary_sha256: null,
+        observed_at: "2026-11-24T00:00:00Z",
+        run_alias: "run-1",
+        approved: false,
+      },
+      {
+        occurrence_id: "occ-2",
+        source: "desk_observation",
+        observed_repo: "desk",
+        version: "0.7.9",
+        kit_version: null,
+        binary_sha256: null,
+        observed_at: "2026-11-24T01:00:00Z",
+        run_alias: "run-2",
+        approved: false,
+      },
+    ],
+    sources: ["desk_observation"],
+    linked_issue: "chonamdoo/agentflow-desk#78",
+    body: JSON.stringify(
+      {
+        schema: "incident-draft-body/1",
+        draft_id: "inc-000001",
+        contract_id: "desk_projection_parity",
+        reason_code: "desk_surface_mismatch",
+      },
+      null,
+      2,
+    ),
+  };
+
+  const privateDraft: AfIncidentDraft = {
+    ...shareable,
+    draft_id: "priv-000001",
+    visibility: "private",
+    linked_issue: null,
+  };
+
+  const investigatingDraft: AfIncidentDraft = {
+    ...shareable,
+    draft_id: "inc-000002",
+    status: "investigating",
+    linked_issue: null,
+  };
+
+  const approval: AfIncidentApprovalRecord = {
+    schema: 1,
+    approval_id: "appr-0123456789abcdef",
+    draft_id: "inc-000001",
+    target_repo: "chonamdoo/agentflow-desk",
+    action: "create",
+    existing_issue_number: null,
+    visibility: "shareable",
+    body_sha256: SHA_64,
+    approved_by: "human_outside_scope",
+    approved_at: "2026-11-24T01:10:00Z",
+    used: false,
+    draft_body_snapshot: shareable.body,
+  };
+
+  const tracking: AfIncidentTrackingRecord = {
+    draftId: "inc-000001",
+    assigned: true,
+    assignedBy: "human",
+    assignedAt: "2026-11-24T01:15:00Z",
+    reproduction: {
+      status: "reproduced",
+      condition: "board CANCELLED while UI stays WORKING",
+      baseSha: "1111111",
+      baseFailedTest: "diagnostics.test.ts",
+    },
+    fixVerification: {
+      fixSha: "2222222",
+      sameTestPassed: true,
+      normalControlPassed: true,
+      normalControlNote: "normal case verified",
+    },
+    independentReview: {
+      reviewer: "verifier-desk",
+      verdict: "approved",
+      reviewedSha: "2222222",
+    },
+    pullRequest: {
+      url: "https://github.com/chonamdoo/agentflow-desk/pull/101",
+      author: "desk-m3-m5",
+      approvalPolicyRef: "chonamdoo/agentflow-core#153",
+      creationApprovedByHuman: true,
+      merged: true,
+      mergeSha: "3333333",
+    },
+    rollout: {
+      buildVersion: null,
+      buildSha256: null,
+      kitVersion: null,
+      kitSha256: null,
+      deskVersion: null,
+      deskSha256: null,
+      provenanceVerified: false,
+      sampleId: null,
+      observedBuildRef: null,
+      contractPremiseObserved: false,
+      normalResultConfirmed: false,
+      verifiedAt: null,
+    },
+    coreTrack: null,
+    deskTrack: null,
+    lateOldKitReports: 2,
+    lastReopenDecision: null,
+    updatedAt: "2026-11-24T01:20:00Z",
+  };
+
+  return {
+    drafts: [shareable, investigatingDraft],
+    privateDrafts: [privateDraft],
+    unobserved: [],
+    envOnly: [],
+    publishSupported: true,
+    publishConfig: {
+      schema: 1,
+      enabled: false,
+      unattended_updates_enabled: false,
+      targets: {},
+    },
+    dispatchLedger: {
+      schema: 1,
+      records: [
+        {
+          request_marker: "req-v1:pending",
+          target_repo: "chonamdoo/agentflow-desk",
+          draft_id: "inc-000001",
+          fingerprint: shareable.fingerprint ?? "",
+          action: "create",
+          issue_number: null,
+          occurrence_ids: ["occ-1", "occ-2"],
+          state: "pending_confirmation",
+          body_sha256: SHA_64,
+          created_at: "2026-11-24T01:00:00Z",
+          updated_at: "2026-11-24T01:00:00Z",
+        },
+        {
+          request_marker: "req-v1:perm",
+          target_repo: "chonamdoo/agentflow-desk",
+          draft_id: "inc-000001",
+          fingerprint: shareable.fingerprint ?? "",
+          action: "create",
+          issue_number: null,
+          occurrence_ids: ["occ-1"],
+          state: { failed: "permission_denied" },
+          body_sha256: SHA_64,
+          created_at: "2026-11-24T01:01:00Z",
+          updated_at: "2026-11-24T01:01:00Z",
+        },
+        {
+          request_marker: "req-v1:done",
+          target_repo: "chonamdoo/agentflow-desk",
+          draft_id: "inc-000001",
+          fingerprint: shareable.fingerprint ?? "",
+          action: "create",
+          issue_number: 78,
+          occurrence_ids: ["occ-1", "occ-2"],
+          state: "confirmed",
+          body_sha256: SHA_64,
+          created_at: "2026-11-24T01:02:00Z",
+          updated_at: "2026-11-24T01:02:00Z",
+        },
+      ],
+      dropped_count: 0,
+      error_counts: {},
+    },
+    approvals: {
+      "inc-000001": approval,
+    },
+    tracking: {
+      "inc-000001": tracking,
+    },
+    diagnosticDrafts: [],
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("Desk #78 IncidentsPage UI (Section A draft review & Section B fix/rollout tracking)", () => {
+  it("shows default-off publish state, shared fields, unknowns, dispatch states, re-approval on target change, and blocks private drafts", async () => {
+    const overview = makeOverview();
+    const client = createMockClient();
+    const splitSpy = vi.fn(async () => ({
+      kept: overview.drafts[0] as AfIncidentDraft,
+      split: overview.drafts[0] as AfIncidentDraft,
+      network_requests: 0,
+    }));
+    const publishSpy = vi.fn(async () => ({
+      outcome: "confirmed_from_pending",
+      target_repo: "chonamdoo/agentflow-desk",
+      draft_id: "inc-000001",
+      request_marker: "req-v1:pending",
+      issue_number: 78,
+      state: "confirmed" as const,
+      external_requests_sent: 1,
+    }));
+    Object.assign(client.incidents, {
+      getOverview: vi.fn(async () => overview),
+      split: splitSpy,
+      publish: publishSpy,
+    });
+
+    renderWithClient(<IncidentsPage />, client);
+
+    expect((await screen.findByTestId("incident-external-status-badge")).textContent).toContain(
+      "외부 전송 꺼짐 (기본값)",
+    );
+    expect(screen.getByTestId("incident-expected-result").textContent).toContain("Core board");
+    expect(screen.getByTestId("incident-actual-result").textContent).toContain(
+      "desk_surface_mismatch",
+    );
+    expect(screen.getByTestId("incident-unknowns-list").textContent).toContain("kit 버전 미확인");
+    expect(screen.getByTestId("incident-shared-fields").textContent).toContain("contract_id");
+
+    expect(screen.getByTestId("incident-dispatch-row-pending_confirmation").textContent).toContain(
+      "확인 대기",
+    );
+    expect(screen.getByTestId("incident-dispatch-row-permission_denied").textContent).toContain(
+      "권한 거부",
+    );
+    expect(screen.getByTestId("incident-dispatch-row-confirmed").textContent).toContain(
+      "등록 완료",
+    );
+    expect(screen.getByTestId("incident-confirmed-issue-link").getAttribute("href")).toBe(
+      "https://github.com/chonamdoo/agentflow-desk/issues/78",
+    );
+
+    const publishBtn = screen.getByTestId("incident-publish-btn") as HTMLButtonElement;
+    expect(publishBtn.disabled).toBe(false);
+
+    fireEvent.click(publishBtn);
+    await waitFor(() =>
+      expect(publishSpy).toHaveBeenCalledWith({
+        draftId: "inc-000001",
+        targetRepo: "chonamdoo/agentflow-desk",
+        action: "create",
+        approvalId: "appr-0123456789abcdef",
+        issueNumber: null,
+      }),
+    );
+
+    const retryButtons = screen.getAllByTestId("incident-retry-dispatch-btn");
+    expect(retryButtons.length).toBeGreaterThan(0);
+
+    fireEvent.change(screen.getByTestId("incident-target-repo-input"), {
+      target: { value: "chonamdoo/agentflow-core" },
+    });
+    expect(screen.getByTestId("incident-reapproval-required-badge").textContent).toContain(
+      "재승인 필요",
+    );
+    expect(publishBtn.disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId("incident-occ-checkbox-occ-2"));
+    fireEvent.click(screen.getByTestId("incident-split-btn"));
+    await waitFor(() =>
+      expect(splitSpy).toHaveBeenCalledWith({ draftId: "inc-000001", occurrences: ["occ-2"] }),
+    );
+
+    fireEvent.click(screen.getByTestId("incident-item-priv-000001"));
+    expect(await screen.findByTestId("incident-private-block-banner")).toBeTruthy();
+    expect((screen.getByTestId("incident-approve-btn") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("incident-publish-btn") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("enforces Section B awaiting_rollout_verification without sample, blocks unconfirmed assignment, and distinguishes old-kit vs fixed-build recurrence", async () => {
+    const overview = makeOverview();
+    const client = createMockClient();
+    const evalSpy = vi.fn(async (input: { kitFixIncluded?: boolean | null }) => ({
+      evaluation: {
+        decision: (input.kitFixIncluded ? "reopen_with_approval" : "aggregate_only") as
+          | "reopen_with_approval"
+          | "aggregate_only",
+        provenance: {
+          binary_version: "0.2.0",
+          provenance_verified: true,
+          binary_fix_included: true,
+          kit_fix_included: input.kitFixIncluded ?? false,
+          same_contract_violation: true,
+        },
+      },
+      tracking: {
+        ...(overview.tracking["inc-000001"] as AfIncidentTrackingRecord),
+        lateOldKitReports: input.kitFixIncluded ? 2 : 3,
+      },
+    }));
+    Object.assign(client.incidents, {
+      getOverview: vi.fn(async () => overview),
+      evaluateReopen: evalSpy,
+    });
+
+    renderWithClient(<IncidentsPage />, client);
+
+    await screen.findByTestId("incident-selected-id");
+    fireEvent.click(screen.getByTestId("incident-tab-tracking"));
+
+    expect((await screen.findByTestId("incident-lifecycle-stage")).textContent).toBe(
+      "배포 확인 대기",
+    );
+    expect(screen.getByTestId("incident-late-old-kit-count").textContent).toContain("2건");
+
+    fireEvent.click(screen.getByTestId("incident-evaluate-reopen-btn"));
+    expect(
+      (await screen.findByTestId("incident-reopen-decision-badge")).getAttribute("data-decision"),
+    ).toBe("aggregate_only");
+
+    fireEvent.change(screen.getByTestId("incident-recurrence-desk-version"), {
+      target: { value: "0.7.10" },
+    });
+    fireEvent.change(screen.getByTestId("incident-recurrence-desk-fixed"), {
+      target: { value: "true" },
+    });
+    fireEvent.click(screen.getByTestId("incident-recurrence-kit-fixed"));
+    fireEvent.click(screen.getByTestId("incident-evaluate-reopen-btn"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("incident-reopen-decision-badge").getAttribute("data-decision"),
+      ).toBe("reopen_with_approval"),
+    );
+    expect(evalSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        deskVersion: "0.7.10",
+        deskFixIncluded: true,
+      }),
+    );
+
+    fireEvent.click(screen.getByTestId("incident-goto-reopen-approval-btn"));
+    expect(await screen.findByTestId("incident-draft-panel")).toBeTruthy();
+    expect((screen.getByTestId("incident-publish-action-select") as HTMLSelectElement).value).toBe(
+      "reopen",
+    );
+
+    fireEvent.click(screen.getByTestId("incident-item-inc-000002"));
+    expect((await screen.findByTestId("incident-selected-id")).textContent).toBe("inc-000002");
+    expect((screen.getByTestId("incident-publish-action-select") as HTMLSelectElement).value).toBe(
+      "create",
+    );
+
+    fireEvent.click(screen.getByTestId("incident-tab-tracking"));
+    expect(((await screen.findByTestId("incident-assign-btn")) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(screen.getByTestId("incident-assign-blocked")).toBeTruthy();
+  });
+
+  it("renders per-repo rollout evidence inputs for owner_repo=both and persists both coreTrack and deskTrack", async () => {
+    const base = makeOverview();
+    const bothDraft: AfIncidentDraft = {
+      ...(base.drafts[0] as AfIncidentDraft),
+      draft_id: "inc-both-1",
+      owner_repo: "both",
+    };
+    const overview = makeOverview({ drafts: [bothDraft], privateDrafts: [], tracking: {} });
+    const client = createMockClient();
+    const updateTrackingSpy = vi.fn(async (input) => ({
+      draftId: input.draftId,
+      assigned: false,
+      assignedBy: null,
+      assignedAt: null,
+      reproduction: input.reproduction,
+      fixVerification: input.fixVerification,
+      independentReview: input.independentReview,
+      pullRequest: input.pullRequest,
+      rollout: input.rollout,
+      coreTrack: input.coreTrack ?? null,
+      deskTrack: input.deskTrack ?? null,
+      lateOldKitReports: 0,
+      lastReopenDecision: null,
+      updatedAt: "2026-11-24T02:00:00Z",
+    }));
+    Object.assign(client.incidents, {
+      getOverview: vi.fn(async () => overview),
+      updateTracking: updateTrackingSpy,
+    });
+
+    renderWithClient(<IncidentsPage />, client);
+    await screen.findByTestId("incident-selected-id");
+    fireEvent.click(screen.getByTestId("incident-tab-tracking"));
+
+    expect(await screen.findByTestId("incident-both-tracks")).toBeTruthy();
+    fireEvent.change(screen.getByTestId("incident-track-core-build-version"), {
+      target: { value: "0.2.1" },
+    });
+    fireEvent.change(screen.getByTestId("incident-track-core-build-sha256"), {
+      target: { value: SHA_64 },
+    });
+    fireEvent.click(screen.getByTestId("incident-track-core-provenance-verified"));
+    fireEvent.change(screen.getByTestId("incident-track-core-sample-id"), {
+      target: { value: "core-sample-1" },
+    });
+    fireEvent.change(screen.getByTestId("incident-track-core-observed-build-ref"), {
+      target: { value: SHA_64.toUpperCase() },
+    });
+    fireEvent.click(screen.getByTestId("incident-track-core-premise-observed"));
+    fireEvent.click(screen.getByTestId("incident-track-core-normal-confirmed"));
+
+    fireEvent.change(screen.getByTestId("incident-track-desk-build-version"), {
+      target: { value: "0.7.10" },
+    });
+    fireEvent.change(screen.getByTestId("incident-track-desk-build-sha256"), {
+      target: { value: SHA_64 },
+    });
+    fireEvent.click(screen.getByTestId("incident-track-desk-provenance-verified"));
+    fireEvent.change(screen.getByTestId("incident-track-desk-sample-id"), {
+      target: { value: "desk-sample-1" },
+    });
+    fireEvent.change(screen.getByTestId("incident-track-desk-observed-build-ref"), {
+      target: { value: SHA_64 },
+    });
+    fireEvent.click(screen.getByTestId("incident-track-desk-premise-observed"));
+    fireEvent.click(screen.getByTestId("incident-track-desk-normal-confirmed"));
+
+    expect(screen.getByTestId("incident-track-core").textContent).toContain("배포 확인 완료");
+    expect(screen.getByTestId("incident-track-desk").textContent).toContain("배포 확인 완료");
+
+    fireEvent.click(screen.getByTestId("incident-save-tracking-btn"));
+    await waitFor(() =>
+      expect(updateTrackingSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          draftId: "inc-both-1",
+          coreTrack: expect.objectContaining({
+            rollout: expect.objectContaining({
+              buildVersion: "0.2.1",
+              sampleId: "core-sample-1",
+              provenanceVerified: true,
+              contractPremiseObserved: true,
+              normalResultConfirmed: true,
+            }),
+          }),
+          deskTrack: expect.objectContaining({
+            rollout: expect.objectContaining({
+              deskVersion: "0.7.10",
+              sampleId: "desk-sample-1",
+              provenanceVerified: true,
+              contractPremiseObserved: true,
+              normalResultConfirmed: true,
+            }),
+          }),
+        }),
+      ),
+    );
+  });
+});

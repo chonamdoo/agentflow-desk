@@ -9,6 +9,7 @@ import {
   Pin,
   Plus,
   Search,
+  ShieldAlert,
   X,
 } from "lucide-react";
 import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
@@ -164,6 +165,10 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         <NavRow href="/reports" link={{ to: "/reports" }}>
           <ChartColumnBig className="size-4 text-muted-foreground" />
           <span className="flex-1">Usage</span>
+        </NavRow>
+        <NavRow href="/incidents" link={{ to: "/incidents" }}>
+          <ShieldAlert className="size-4 text-muted-foreground" />
+          <span className="flex-1">장애 접수</span>
         </NavRow>
       </nav>
 

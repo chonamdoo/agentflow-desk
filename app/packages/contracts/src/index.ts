@@ -3,6 +3,7 @@
  * Everything that crosses a process or network boundary is defined here first.
  */
 export * from "./af-diagnostics";
+export * from "./af-incidents";
 export * from "./agent-config";
 export * from "./agent-config-hooks";
 export * from "./agent-config-loaded";

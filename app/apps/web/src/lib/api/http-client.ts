@@ -64,6 +64,7 @@ import {
   httpVoiceApi,
 } from "./http-features";
 import { httpGithubApi, httpOrchestrationApi, httpSessionConflictApi } from "./http-orchestration";
+import { httpIncidentsApi } from "./incidents-api";
 import { httpAuthApi, httpNetworkApi } from "./network-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
@@ -317,6 +318,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     toggleAfDiagnostics: (enabled) =>
       post("/af/diagnostics/toggle", { enabled }, AfDiagnosticsToggle.parse),
+    incidents: httpIncidentsApi(http),
 
     browser: httpBrowserApi(http, wsBase),
     agentConfig: httpAgentConfigApi(http),
