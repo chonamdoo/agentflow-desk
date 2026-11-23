@@ -7676,6 +7676,72 @@ pub fn enter_control_scope_locked(
     )
 }
 
+pub(crate) fn resolve_managed_launch_scope_locked(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    lock: RunLock,
+) -> Result<(Option<ResolvedScope>, RunLock), (String, u8)> {
+    let (cls, owner, _) = principal::classify_scope_with_owner(Some(common), Some(run));
+    match cls {
+        principal::ScopeClass::Error => Err((
+            "scope_error: failed to inspect cgroup scope; refusing to proceed".to_owned(),
+            1,
+        )),
+        principal::ScopeClass::WorkerLeaf
+        | principal::ScopeClass::RoleScope
+        | principal::ScopeClass::StartScope => Err((
+            "forbidden_in_leaf: run afx run-tasks outside the worker leaf".to_owned(),
+            2,
+        )),
+        principal::ScopeClass::Outside | principal::ScopeClass::ControlOrTaskLeaf => {
+            if matches!(cls, principal::ScopeClass::ControlOrTaskLeaf) {
+                ensure_same_run_owner(&owner, run)?;
+            }
+            if !seams::disabled("run_scope_pin") {
+                match read_run_scope_json(common, run) {
+                    Ok(None) => {
+                        check_intent_under_lock(dir, common, run, &lock)?;
+                        return Ok((None, lock));
+                    }
+                    Ok(Some(_)) => {}
+                    Err(e) => {
+                        return Err((format!("no_scope: invalid run scope.json: {e}"), 78));
+                    }
+                }
+            }
+            check_intent_under_lock(dir, common, run, &lock)?;
+            let bytes = dir
+                .read_ledger()
+                .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+            let read = af_core::read(&bytes, run);
+            if read.error.is_some() {
+                return Err((
+                    "the ledger became unreadable under the run lock".to_owned(),
+                    1,
+                ));
+            }
+            if desired_state_checked(dir, &read)
+                .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?
+                != DesiredState::Live
+            {
+                return Err((format!("run_not_live: run {run} is not live"), 2));
+            }
+            let resolved = match resolve_run_scope(common, run) {
+                Ok(Some(r)) => r,
+                Ok(None) => return Ok((None, lock)),
+                Err(InitError::NoScope(msg)) => return Err((format!("no_scope: {msg}"), 78)),
+                Err(InitError::Io(e)) => return Err((format!("scope error: {e}"), 1)),
+            };
+            if needs_systemd_reexec(resolved.json.delegated) {
+                drop(lock);
+                return Err(reexec_via_systemd(common));
+            }
+            Ok((Some(resolved), lock))
+        }
+    }
+}
+
 fn ensure_same_run_owner(owner: &principal::CallerScope, run: &str) -> Result<(), (String, u8)> {
     match owner {
         principal::CallerScope::Run(caller_run) if caller_run == run => Ok(()),

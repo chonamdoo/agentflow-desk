@@ -912,7 +912,9 @@ fn launch(
     if resolved.is_some() && crate::scope::latest_attempt_for_task(&records, &task) != Some(n) {
         return Err(fail(format!("stale_attempt: {task} attempt {n}")));
     }
-    let generation: u32 = if spawn.is_some() {
+    let generation: u32 = if let Some(pending) = &recovery {
+        pending.allocation.generation
+    } else if spawn.is_some() {
         u32::try_from(n).map_err(io_fail)?
     } else {
         previous_generations
@@ -3361,38 +3363,17 @@ pub fn run(opts: &Options) -> Outcome {
             crate::scope::reexec_for_run(&cx.w.common, run)?;
             lifecycle::observe_for_managed(run)?;
             let lock = crate::scope::lock_run_bounded(&cx.dir, run)?;
-            let (scope, lock) =
-                match crate::principal::classify_scope(Some(&cx.w.common), Some(run)) {
-                    crate::principal::ScopeClass::WorkerLeaf
-                    | crate::principal::ScopeClass::RoleScope
-                    | crate::principal::ScopeClass::StartScope => {
-                        return Err((
-                            "forbidden_in_leaf: run afx run-tasks outside the worker leaf"
-                                .to_owned(),
-                            2,
-                        ));
-                    }
-                    _ => crate::scope::enter_control_scope_locked(
-                        &cx.dir,
-                        &cx.w.leader,
-                        &cx.w.common,
-                        run,
-                        lock,
-                        false,
-                        None,
-                    )?,
-                };
+            let (resolved, lock) = crate::scope::resolve_managed_launch_scope_locked(
+                &cx.dir,
+                &cx.w.common,
+                run,
+                lock,
+            )?;
             drop(lock);
-            let resolved = match &scope {
-                crate::scope::WorkScopeContext::PerInvocation { resolved, .. } => {
-                    Some(resolved.as_ref())
-                }
-                _ => None,
-            };
             if task.is_none() && parallel(&cx.read()?) {
                 return schedule(&cx, provider, resolved.is_some());
             }
-            launch(&cx, provider, task.as_deref(), resolved)
+            launch(&cx, provider, task.as_deref(), resolved.as_ref())
         }
         Options::Collect { task, .. } => {
             lifecycle::observe_for_managed(run)?;
