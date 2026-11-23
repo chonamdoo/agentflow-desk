@@ -1,5 +1,10 @@
 import type {
+  AfCompareDiagnosticsRequest,
+  AfCompareDiagnosticsResponse,
+  AfDiagnosticsStateResponse,
+  AfDiagnosticsToggle,
   AfOperationResult,
+  AfRecordUiRenderRequest,
   AfState,
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
@@ -266,6 +271,10 @@ export interface CodeDenClient {
 
   afOp(op: string, body?: unknown): Promise<AfOperationResult>;
   getAfState(): Promise<AfState>;
+  getAfDiagnostics(): Promise<AfDiagnosticsStateResponse>;
+  compareAfDiagnostics(input: AfCompareDiagnosticsRequest): Promise<AfCompareDiagnosticsResponse>;
+  reportAfRender(input: AfRecordUiRenderRequest): Promise<void>;
+  toggleAfDiagnostics(enabled: boolean): Promise<AfDiagnosticsToggle>;
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;

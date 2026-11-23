@@ -1,4 +1,7 @@
 import {
+  AfCompareDiagnosticsResponse,
+  AfDiagnosticsStateResponse,
+  AfDiagnosticsToggle,
   AfOperationResult,
   AfStartReceipt,
   type AfState,
@@ -299,6 +302,14 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       return res;
     },
     getAfState: () => get("/af/state", (v) => v as AfState),
+    getAfDiagnostics: () => get("/af/diagnostics", AfDiagnosticsStateResponse.parse),
+    compareAfDiagnostics: (input) =>
+      post("/af/diagnostics/compare", input, AfCompareDiagnosticsResponse.parse),
+    reportAfRender: async (input) => {
+      await post("/af/diagnostics/render", input, (v) => v);
+    },
+    toggleAfDiagnostics: (enabled) =>
+      post("/af/diagnostics/toggle", { enabled }, AfDiagnosticsToggle.parse),
 
     browser: httpBrowserApi(http, wsBase),
     agentConfig: httpAgentConfigApi(http),

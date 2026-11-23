@@ -249,6 +249,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     hostId: af.hostId,
     getMachineStateRoot: af.getMachineStateRoot,
     projectionStatus: af.projectionStatus,
+    diagnostics: af.diagnostics,
     refreshProjectDisplay: af.refreshProjectDisplay,
     prepareProjectGit: af.prepareProjectGit,
     getContainment: af.getContainment,

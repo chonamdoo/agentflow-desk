@@ -1,4 +1,4 @@
-import type { AfCard, AfRun } from "@codeden/contracts";
+import type { AfCard, AfRecordUiRenderRequest, AfRun } from "@codeden/contracts";
 import {
   AlertTriangle,
   GitPullRequest,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { recordUiCardRendered } from "@/lib/af-diagnostics";
 import { cn } from "@/lib/utils";
 import { AfCardActions, type ExecuteAf } from "./af-card-actions";
 import { ABORTING_SLOW_HEADING, ABORTING_THRESHOLD_MS } from "./af-scope-badge";
@@ -54,6 +55,7 @@ export function AfCardRow({
   busy,
   cancelBusy = busy,
   executeAf,
+  onRenderReport,
 }: {
   projectId: string;
   card: AfCard;
@@ -66,6 +68,7 @@ export function AfCardRow({
   busy: boolean;
   cancelBusy?: boolean;
   executeAf: ExecuteAf;
+  onRenderReport?: (report: AfRecordUiRenderRequest) => void;
 }) {
   const cardKey = card.key;
   const isSelected = Boolean(card.run && card.run === selectedRunId);
@@ -81,6 +84,23 @@ export function AfCardRow({
   const isAborting = card.card_state === "ABORTING";
   const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
   const [abortingSlow, setAbortingSlow] = useState(false);
+
+  useEffect(() => {
+    const report = recordUiCardRendered(
+      {
+        projectId,
+        runId: card.run,
+        requestId: card.request_id,
+        origin: card.origin,
+      },
+      card.card_state,
+      undefined,
+      { autoPostOnly: true },
+    );
+    if (report && onRenderReport) {
+      onRenderReport(report);
+    }
+  }, [onRenderReport, projectId, card.run, card.request_id, card.origin, card.card_state]);
 
   useEffect(() => {
     if (!isAborting) {

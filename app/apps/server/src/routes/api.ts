@@ -12,6 +12,7 @@ import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { buildAfState } from "../af/af-state";
 import type { createContainmentReader, DoctorScopeSnapshot } from "../af/containment";
+import { AfDiagnosticsTracker } from "../af/diagnostics";
 import { type AfInboxState, getMergedInboxCounts, listMergedInbox } from "../af/inbox";
 import { af } from "../af/invoke";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
@@ -27,6 +28,7 @@ import { afProjectView, type PrepareProjectGit } from "../services/projects/af-p
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
 import { type AfRouteDeps, afRoutes } from "./af";
+import { afDiagnosticsRoutes } from "./af-diagnostics";
 import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
@@ -72,6 +74,7 @@ export interface ApiContext {
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
+  diagnostics?: AfDiagnosticsTracker;
   onAfterOp?: (op: string) => void;
   testMode?: boolean;
   log?: (message: string) => void;
@@ -111,6 +114,7 @@ export function createApi(ctx: ApiContext) {
     return process.env.AGENT_FLOW_STATE_ROOT?.trim() || null;
   };
 
+  const diagnostics = ctx.diagnostics ?? new AfDiagnosticsTracker();
   const afDeps: AfRouteDeps = {
     af: afInvokeFn,
     projection: {
@@ -134,6 +138,7 @@ export function createApi(ctx: ApiContext) {
     hostId: ctx.hostId ?? "",
     homeDir: s.paths.home,
     testMode: ctx.testMode ?? process.env.AFDESK_TEST === "1",
+    diagnostics,
     onAfterOp: ctx.onAfterOp,
     log: ctx.log,
   };
@@ -169,6 +174,16 @@ export function createApi(ctx: ApiContext) {
         );
       })
       .get("/activity", (c) => c.json(buildActivity(ctx, inboxProjectionDb)))
+      .route(
+        "/af/diagnostics",
+        afDiagnosticsRoutes({
+          diagnostics,
+          af: afInvokeFn,
+          homeDir: s.paths.home,
+          getProjectionDb: getConfiguredProjectionDb,
+          log: ctx.log,
+        }),
+      )
       .route("/", afRoutes(afDeps))
       .get("/af/state", async (c) => {
         const machineStateRoot = await getMachineStateRoot();

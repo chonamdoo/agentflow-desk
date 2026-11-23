@@ -4,6 +4,11 @@ import { Plus, ShieldAlert, X } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import {
+  recordAfSnapshotCards,
+  recordUiCancelAfResponse,
+  recordUiCancelClick,
+} from "@/lib/af-diagnostics";
 import { useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import type { ExecuteAf } from "./af-card-actions";
@@ -53,13 +58,26 @@ export function AfCardList({
   const bestEffortEnv = isBestEffortGrade(scopeGrade);
 
   const startKey = `${projectId}:start`;
+  recordAfSnapshotCards(afState);
   const executeAf =
-    (actionKey: string, cancelKey = actionKey): ExecuteAf =>
+    (actionKey: string, cancelKey = actionKey, card?: AfCard): ExecuteAf =>
     async (op, body, successMsg) => {
-      const key = op === "abort" || op === "abort-run" ? cancelKey : actionKey;
+      const isCancel = op === "abort" || op === "abort-run";
+      const key = isCancel ? cancelKey : actionKey;
+      const diagTarget = isCancel
+        ? {
+            projectId,
+            runId: typeof body.run === "string" ? body.run : (card?.run ?? null),
+            requestId:
+              typeof body.request_id === "string" ? body.request_id : (card?.request_id ?? null),
+            origin: typeof body.card === "string" ? `card:${body.card}` : (card?.origin ?? null),
+          }
+        : null;
+      if (diagTarget) recordUiCancelClick(diagTarget);
       setPending((current) => new Set(current).add(key));
       try {
         const result = await client.afOp(op, body);
+        if (diagTarget) recordUiCancelAfResponse(diagTarget);
         await queryClient.refetchQueries({ queryKey: snapshotKey });
         const resultBestEffort = isBestEffortStdout(result.stdout) || bestEffortEnv;
         if (op === "start" && result.code === 0 && resultBestEffort && !hasShownStartNotice) {
@@ -166,7 +184,8 @@ export function AfCardList({
                 onRestart={() => setStartCard(card)}
                 busy={pending.has(actionKey) || cancelBusy}
                 cancelBusy={cancelBusy}
-                executeAf={executeAf(actionKey, cancelKey)}
+                executeAf={executeAf(actionKey, cancelKey, card)}
+                onRenderReport={(report) => void client.reportAfRender(report).catch(() => {})}
               />
             );
           })}
