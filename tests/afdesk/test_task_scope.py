@@ -1015,3 +1015,158 @@ Path(".agent-flow-scratch/handoff.json").write_text(
             proc2.communicate(timeout=10)
         _af_in_repo(ctx2, ["abort", "--run", run_id2], binary=seam_bin)
         _cleanup(ctx2, sroot2)
+
+
+def test_hold_pause_cancels_running_tasks(tmp_path: Path) -> None:
+    worker = """
+binding = json.loads(os.environ["AF_MANAGED_BINDING"])
+task_leaf = os.environ.get("AF_SCOPE_LEAF", "")
+if binding["attempt"] == 1:
+    Path("ready.txt").write_text(str(os.getpid()))
+    signal.pause()
+target_dir = "a" if "-t1-" in task_leaf else "b"
+Path(target_dir).mkdir(exist_ok=True)
+def git(*args):
+    return subprocess.check_output(
+        ["/usr/bin/git", "-c", "user.name=w", "-c", "user.email=w@e", "-c", "commit.gpgsign=false", *args],
+        text=True,
+    ).strip()
+target = f"{target_dir}/result.txt"
+Path(target).write_text("first\\n")
+git("add", target)
+git("commit", "-q", "-m", "RED")
+Path(target).write_text("second\\n")
+git("add", target)
+git("commit", "-q", "-m", "GREEN")
+binding["sha"] = git("rev-parse", "HEAD")
+Path(".agent-flow-scratch").mkdir(exist_ok=True)
+Path(".agent-flow-scratch/handoff.json").write_text(
+    json.dumps(
+        {
+            "schema": 1,
+            "binding": binding,
+            "objective": "fixture work",
+            "open_decisions": [],
+            "final": True,
+        }
+    )
+)
+"""
+    tasks = [
+        {"task_id": "t1", "title": "task 1", "criteria": ["S1"], "write_scope": ["a/**"]},
+        {"task_id": "t2", "title": "task 2", "criteria": ["S1"], "write_scope": ["b/**"]},
+    ]
+    ctx, sroot, run_id, _ = _setup_managed_repo(
+        tmp_path,
+        worker,
+        name="k23-t11",
+        composition="parallel@1",
+        tasks=tasks,
+    )
+    assert sroot is not None
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = _popen_af_in_repo(ctx, ["run-tasks", "--run", run_id, "--provider", "codex"])
+        alloc1 = _wait_allocated(ctx, run_id, "t1")
+        alloc2 = _wait_allocated(ctx, run_id, "t2")
+        _wait_file_text(Path(alloc1["path"]) / "ready.txt")
+        _wait_file_text(Path(alloc2["path"]) / "ready.txt")
+
+        hold_res = _af_in_repo(ctx, ["hold", "--pause"])
+        assert hold_res.returncode == 0, hold_res.stdout + hold_res.stderr
+        proc.communicate(timeout=20)
+        assert not (sroot / f"run-{run_id}" / "task-t1-1").exists()
+        assert not (sroot / f"run-{run_id}" / "task-t2-1").exists()
+
+        records = harness.ledger_records(ctx.common, run_id)
+        assert not any(r["type"] == "run.paused" for r in records), records
+        cancelled_pairs = {
+            (r["payload"]["task"], r["payload"]["attempt"])
+            for r in records
+            if r["type"] == "attempt.cancelled"
+        }
+        assert cancelled_pairs == {("t1", 1), ("t2", 1)}, records
+
+        clear_res = _af_in_repo(ctx, ["hold", "--clear"])
+        assert clear_res.returncode == 0, clear_res.stdout + clear_res.stderr
+
+        relaunch = _af_in_repo(ctx, ["run-tasks", "--run", run_id, "--provider", "codex"], timeout=90.0)
+        assert relaunch.returncode == 0, relaunch.stdout + relaunch.stderr
+
+        collect = _af_in_repo(ctx, ["run-tasks", "--collect", "--run", run_id], timeout=60.0)
+        assert collect.returncode == 0, collect.stdout + collect.stderr
+
+        final_records = harness.ledger_records(ctx.common, run_id)
+        t1_attempts = [
+            r["attempt"]
+            for r in final_records
+            if r["type"] == "managed.allocated" and r.get("task") == "t1"
+        ]
+        t2_attempts = [
+            r["attempt"]
+            for r in final_records
+            if r["type"] == "managed.allocated" and r.get("task") == "t2"
+        ]
+        assert t1_attempts == [1, 2], t1_attempts
+        assert t2_attempts == [1, 2], t2_attempts
+        assert not any(
+            r["type"] in {"task.failed", "task.unknown"} for r in final_records
+        ), [r for r in final_records if r["type"] in {"task.failed", "task.unknown"}]
+
+        status_res = _af_in_repo(ctx, ["status", "--run", run_id])
+        assert status_res.returncode == 0, status_res.stdout + status_res.stderr
+        status_doc = json.loads(status_res.stdout.splitlines()[0])
+        run_row = next(r for r in status_doc["runs"] if r["run"] == run_id)
+        assert run_row.get("recovery") is None, run_row
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=10)
+        _af_in_repo(ctx, ["hold", "--clear"])
+        _af_in_repo(ctx, ["abort", "--run", run_id])
+        _cleanup(ctx, sroot)
+
+    seam_bin = harness.seam_af_bin()
+    ctx2, sroot2, run_id2, _ = _setup_managed_repo(
+        tmp_path,
+        worker,
+        binary=seam_bin,
+        name="k23-t11-disabled",
+        composition="parallel@1",
+        tasks=tasks,
+    )
+    assert sroot2 is not None
+    proc2: subprocess.Popen[str] | None = None
+    try:
+        proc2 = _popen_af_in_repo(ctx2, ["run-tasks", "--run", run_id2, "--provider", "codex"], binary=seam_bin)
+        a1 = _wait_allocated(ctx2, run_id2, "t1")
+        a2 = _wait_allocated(ctx2, run_id2, "t2")
+        _wait_file_text(Path(a1["path"]) / "ready.txt")
+        _wait_file_text(Path(a2["path"]) / "ready.txt")
+
+        hold_dis = _af_in_repo(
+            ctx2,
+            ["hold", "--pause"],
+            env={"AF_TEST_DISABLE": "pause_cancels_tasks"},
+            binary=seam_bin,
+        )
+        assert hold_dis.returncode == 0, hold_dis.stdout + hold_dis.stderr
+        proc2.communicate(timeout=20)
+        recs2 = harness.ledger_records(ctx2.common, run_id2)
+        assert not any(r["type"] == "attempt.cancelled" for r in recs2), recs2
+
+        clear_dis = _af_in_repo(ctx2, ["hold", "--clear"], binary=seam_bin)
+        assert clear_dis.returncode == 0, clear_dis.stdout + clear_dis.stderr
+        relaunch_dis = _af_in_repo(
+            ctx2,
+            ["run-tasks", "--run", run_id2, "--provider", "codex"],
+            binary=seam_bin,
+        )
+        assert relaunch_dis.returncode != 0, relaunch_dis.stdout + relaunch_dis.stderr
+    finally:
+        if proc2 is not None and proc2.poll() is None:
+            proc2.kill()
+            proc2.communicate(timeout=10)
+        _af_in_repo(ctx2, ["hold", "--clear"], binary=seam_bin)
+        _af_in_repo(ctx2, ["abort", "--run", run_id2], binary=seam_bin)
+        _cleanup(ctx2, sroot2)
