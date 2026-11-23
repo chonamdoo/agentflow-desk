@@ -30,22 +30,21 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
 }
 
 /** The mirrored approval or question, answered with the same card as the transcript. */
-function MirroredRequest({ item }: { item: InboxItem }) {
+function MirroredRequest({ item, sessionId }: { item: InboxItem; sessionId: string }) {
   // The latest turn, reaching back to the request if it is older.
-  const { transcript } = useTranscript(item.sessionId ?? undefined, {
+  const { transcript } = useTranscript(sessionId, {
     turns: 1,
     ...(item.itemId ? { item: item.itemId } : {}),
   });
   const mirrored = item.itemId ? transcript?.items[item.itemId]?.item : undefined;
-  if (!item.sessionId) return null;
   if (!transcript) return <Skeleton className="h-24 w-full rounded-xl" />;
   if (mirrored?.kind === "approval_request") {
     const plan =
       mirrored.action === "plan" && item.itemId ? planBefore(transcript, item.itemId) : undefined;
-    return <ApprovalCard item={mirrored} sessionId={item.sessionId} compact plan={plan} />;
+    return <ApprovalCard item={mirrored} sessionId={sessionId} compact plan={plan} />;
   }
   if (mirrored?.kind === "user_question")
-    return <QuestionCard item={mirrored} sessionId={item.sessionId} />;
+    return <QuestionCard item={mirrored} sessionId={sessionId} />;
   return (
     <div className="rounded-xl border border-border bg-card px-4 py-3">
       <h3 className="text-[14px] font-medium">{item.title}</h3>
@@ -76,7 +75,7 @@ export const FOCUSED_ENTRY =
 export function InboxEntry({ item, focused = false }: { item: InboxItem; focused?: boolean }) {
   const project = useProject(item.projectId);
   const resolved = item.status !== "open";
-  const mirrors = item.kind === "approval" || item.kind === "question";
+  const isRequest = item.kind === "approval" || item.kind === "question";
   return (
     <article
       id={inboxEntryId(item.id)}
@@ -124,8 +123,8 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
           )}
         </span>
       </div>
-      {mirrors && !resolved ? (
-        <MirroredRequest item={item} />
+      {isRequest && !resolved && item.sessionId ? (
+        <MirroredRequest item={item} sessionId={item.sessionId} />
       ) : item.kind === "triage" ? (
         <TriageCard item={item} />
       ) : factoryInboxKind(item) ? (
@@ -146,7 +145,7 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
               </p>
             ))}
           {item.kind === "pr_review" && !resolved && <PrReviewStatus item={item} />}
-          {!resolved && !isComputedPrOutageItem(item) && (
+          {!resolved && !isRequest && !isComputedPrOutageItem(item) && (
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
               <InboxActions item={item} />
             </div>

@@ -42,16 +42,16 @@ export function groupInbox(items: InboxItem[], filter: InboxFilter = "all"): Inb
     .filter((g) => g.items.length > 0);
 }
 
-/**
- * A view's items split for the bulk dismiss (§11.1): the notices it dismisses, and the items that
- * wait on the user (`inboxWaitsOnYou`), which stay. The server applies the same rule.
- */
+export function isAfInboxItem(item: Pick<InboxItem, "id">): boolean {
+  return item.id.startsWith("af:");
+}
+
 export function splitForDismiss(items: InboxItem[]): { dismiss: InboxItem[]; stay: InboxItem[] } {
   const dismiss: InboxItem[] = [];
   const stay: InboxItem[] = [];
   for (const item of items) {
     if (item.status !== "open") continue;
-    (inboxWaitsOnYou(item) ? stay : dismiss).push(item);
+    (isAfInboxItem(item) || inboxWaitsOnYou(item) ? stay : dismiss).push(item);
   }
   return { dismiss, stay };
 }
@@ -68,7 +68,5 @@ export function inboxCounts(items: InboxItem[], conflicts: number): Record<Inbox
 }
 
 export function isComputedPrOutageItem(item: Pick<InboxItem, "id" | "kind">): boolean {
-  return (
-    item.kind === "run_failed" && item.id.startsWith("af:") && item.id.endsWith(":pr_unreachable")
-  );
+  return item.kind === "run_failed" && isAfInboxItem(item) && item.id.endsWith(":pr_unreachable");
 }

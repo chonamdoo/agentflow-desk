@@ -306,10 +306,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // A folder may have gained a git checkout or a GitHub remote while CodeDen was away.
   services.redetector.start();
   services.usage.start();
-  let publishedAfInbox: InboxSnapshot["items"] = [];
+  const afInboxItems = (items: InboxSnapshot["items"]) =>
+    items.filter((item) => isAfInboxId(item.id));
+  let publishedAfInbox = afInboxItems(readInbox());
   const publishAfInbox = () => {
     const items = readInbox();
-    const afItems = items.filter((item) => isAfInboxId(item.id));
+    const afItems = afInboxItems(items);
     if (isDeepStrictEqual(publishedAfInbox, afItems)) return;
     publishedAfInbox = afItems;
     hub.broadcastInbox(inboxSnapshot(items));

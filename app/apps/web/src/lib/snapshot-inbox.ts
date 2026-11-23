@@ -1,6 +1,7 @@
 import type { InboxItem, Snapshot, UiServerMessage } from "@codeden/contracts";
 import { type QueryClient, queryOptions, replaceEqualDeep } from "@tanstack/react-query";
 import type { CodeDenClient } from "./api/client";
+import { isAfInboxItem } from "./inbox";
 
 export const snapshotKey = ["snapshot"] as const;
 
@@ -18,18 +19,14 @@ interface SnapshotReadGuard {
   inboxServerId: string | undefined;
 }
 
-function isAfItem(item: InboxItem): boolean {
-  return item.id.startsWith("af:");
-}
-
 function replaceAfInbox(items: InboxItem[], afSource: InboxItem[]): InboxItem[] {
-  return [...items.filter((item) => !isAfItem(item)), ...afSource.filter(isAfItem)];
+  return [...items.filter((item) => !isAfInboxItem(item)), ...afSource.filter(isAfInboxItem)];
 }
 
 function mergeInbox(items: InboxItem[], previous: InboxItem[]): InboxItem[] {
   const incomingIds = new Set(items.map((item) => item.id));
   const preservedResolved = previous.filter(
-    (item) => item.status !== "open" && !isAfItem(item) && !incomingIds.has(item.id),
+    (item) => item.status !== "open" && !isAfInboxItem(item) && !incomingIds.has(item.id),
   );
   return [...items, ...preservedResolved];
 }
