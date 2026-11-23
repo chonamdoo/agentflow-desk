@@ -940,7 +940,6 @@ pub(crate) fn check_with(
             None,
         ),
     };
-    // The build-tool and judge-declared rules `start` judges on its base tree, previewed on HEAD's.
     if let Some(p) = &pins {
         if let Err(r) = start::build_tool_conflict(&p.pinned, &mut |rel| in_head(h, rel)) {
             out["errors"]

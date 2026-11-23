@@ -4371,7 +4371,7 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
     for (_, group) in &groups {
         if !probe && !pre_lock_barrier_done {
             pre_lock_barrier_done = true;
-            crate::seams::verify_barrier("AF_TEST_VERIFY_PRE_LOCK_BARRIER")?;
+            crate::seams::verify_barrier(crate::seams::VerifyBarrier::PreLock)?;
         }
         // Under the lock (5s gate timeout -> busy 3): check ended, compute read-only
         // verify root path, enter control-<pid> leaf BEFORE creating any dirs (CONTRACTS.md §5.2),
@@ -4443,7 +4443,7 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         let mut pending_integrity = if need_integrity {
             if !pre_integrity_barrier_done {
                 pre_integrity_barrier_done = true;
-                crate::seams::verify_barrier("AF_TEST_VERIFY_PRE_INTEGRITY_BARRIER")?;
+                crate::seams::verify_barrier(crate::seams::VerifyBarrier::PreIntegrity)?;
             }
             let Some(fact) = integrity_fact(cx, &records, sha, &expected_tree) else {
                 return Ok(Ran {

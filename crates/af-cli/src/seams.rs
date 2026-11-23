@@ -507,7 +507,11 @@ mod imp {
         .collect()
     }
 
-    pub fn verify_barrier(env_name: &str) -> Result<(), (String, u8)> {
+    pub fn verify_barrier(barrier: super::VerifyBarrier) -> Result<(), (String, u8)> {
+        let env_name = match barrier {
+            super::VerifyBarrier::PreLock => "AF_TEST_VERIFY_PRE_LOCK_BARRIER",
+            super::VerifyBarrier::PreIntegrity => "AF_TEST_VERIFY_PRE_INTEGRITY_BARRIER",
+        };
         let Some(dir) = std::env::var_os(env_name) else {
             return Ok(());
         };
@@ -598,7 +602,7 @@ mod imp {
     }
 
     #[inline]
-    pub fn verify_barrier(_env_name: &str) -> Result<(), (String, u8)> {
+    pub fn verify_barrier(_barrier: super::VerifyBarrier) -> Result<(), (String, u8)> {
         Ok(())
     }
 
@@ -695,8 +699,14 @@ pub(crate) fn active_test_env_pairs() -> Vec<(&'static str, String)> {
     imp::active_test_env_pairs()
 }
 
-pub(crate) fn verify_barrier(env_name: &str) -> Result<(), (String, u8)> {
-    imp::verify_barrier(env_name)
+#[derive(Clone, Copy)]
+pub(crate) enum VerifyBarrier {
+    PreLock,
+    PreIntegrity,
+}
+
+pub(crate) fn verify_barrier(barrier: VerifyBarrier) -> Result<(), (String, u8)> {
+    imp::verify_barrier(barrier)
 }
 
 pub(crate) fn verify_reservation_after_rename_fault() -> bool {
