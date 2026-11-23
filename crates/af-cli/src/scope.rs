@@ -3442,6 +3442,12 @@ fn execute_gated(
                         ));
                     }
                 }
+                let on_hold = crate::control::read(&repo.common)
+                    .map_err(|e| (format!("scope exec: read control ledger: {e}"), 1))?
+                    .is_some_and(|state| state.hold.is_some());
+                if on_hold {
+                    return refuse(req.status, "on_hold", 2, "repository is on hold");
+                }
             }
 
             // Step 3: resolve task and verify requested attempt matches latest for that task.
@@ -3820,6 +3826,7 @@ fn execute_gated(
 
     let admitted_child: Mutex<Option<ProcessStamp>> = Mutex::new(None);
     let refused_step6 = AtomicBool::new(false);
+    let held_step6 = AtomicBool::new(false);
     let unknown_step6 = AtomicBool::new(false);
     let intent_seen_step6 = AtomicBool::new(false);
     let confine = !seams::disabled("landlock");
@@ -4009,6 +4016,13 @@ fn execute_gated(
                 unknown_step6.store(true, Ordering::Release);
                 return Err(io::Error::other("ledger unreadable or damaged"));
             }
+            if crate::control::read(&repo.common)
+                .map_err(|e| io::Error::other(format!("read control ledger: {e}")))?
+                .is_some_and(|state| state.hold.is_some())
+            {
+                held_step6.store(true, Ordering::Release);
+                return Err(io::Error::other("on_hold"));
+            }
         }
 
         let child_stamp = ProcessStamp {
@@ -4102,6 +4116,9 @@ fn execute_gated(
             Ok((String::new(), code))
         }
         Err(e) => {
+            if held_step6.load(Ordering::Acquire) {
+                return refuse(req.status, "on_hold", 2, "repository is on hold");
+            }
             if unknown_step6.load(Ordering::Acquire) {
                 return Err((
                     format!(
@@ -4612,18 +4629,10 @@ pub fn doctor_self_json() -> Value {
 /// Read-only scan of runs in `common` that still have pending abort/cleanup work,
 /// including ledger I/O failures and leftover cgroup scopes (`#108` M17).
 pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
-    let runs_dir = common.join("agent-flow").join("runs");
-    let Ok(entries) = fs::read_dir(&runs_dir) else {
-        return Vec::new();
+    let run_ids = match runsel::directory_ids(common) {
+        Ok(run_ids) => run_ids,
+        Err(e) => return vec![runsel::directory_error(e)],
     };
-    let mut run_ids: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_owned();
-            runsel::is_uuidv7(&name).then_some(name)
-        })
-        .collect();
-    run_ids.sort();
 
     let mut out = Vec::new();
     for run_id in run_ids {

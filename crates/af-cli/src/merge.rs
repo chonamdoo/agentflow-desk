@@ -173,6 +173,9 @@ fn supervise_merge(opts: &MergeOpts, done_sha: &str) -> Outcome {
         &getpid().as_raw_nonzero().to_string(),
     ])
     .stdin(Stdio::inherit());
+    if let Some(pinned) = af_install::state_root::pinned_state_root() {
+        cmd.env("AGENT_FLOW_STATE_ROOT", pinned);
+    }
     let output = af_sandbox::supervise::output_in_new_session(cmd)
         .map_err(|e| (format!("merge: cannot run local merge helper: {e}"), 1))?;
     let _ = io::stderr().lock().write_all(&output.stderr);

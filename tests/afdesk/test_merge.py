@@ -1249,35 +1249,6 @@ def test_merge_requires_human(tmp_path: Path):
     assert "human principal" in res_ci.stderr
     assert _read_pr(pr)["calls"] == []
 
-    systemd_run = _find_systemd_run()
-    pm_parent = _pm_scope_parent(systemd_run)
-    pm_state = tmp_path / "pm-state"
-    pm_init = harness.run_af_env(
-        ["scope", "init", "--root", str(pm_parent)],
-        cwd=repo.path,
-        binary=af,
-        state_root=pm_state,
-        home=home,
-    )
-    assert pm_init.returncode == 0, pm_init.stdout + pm_init.stderr
-    for pm_args in [
-        ["merge", "--run", run.run_id, "--expect", done_sha],
-        ["merge", "--run", run.run_id, "--observed"],
-    ]:
-        res_pm = _run_in_pm_leaf(
-            systemd_run,
-            af,
-            pm_args,
-            cwd=repo.path,
-            state_root=pm_state,
-            home=home,
-            path_env=path_env,
-        )
-        assert res_pm.returncode == 2, res_pm.stdout + res_pm.stderr
-        assert "forbidden_role" in res_pm.stderr
-    assert _read_pr(pr)["calls"] == []
-    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
-
     with harness.scope_root_ctx(binary=af, state_root=state, home=home, repo=repo):
         live_run = harness.start_run(
             repo,
@@ -1320,3 +1291,31 @@ def test_merge_requires_human(tmp_path: Path):
         assert res_leaf.returncode == 2, res_leaf.stdout + res_leaf.stderr
         assert "forbidden_in_leaf" in res_leaf.stderr
     assert _read_pr(pr)["calls"] == []
+
+    systemd_run = _find_systemd_run()
+    pm_parent = _pm_scope_parent(systemd_run)
+    pm_init = harness.run_af_env(
+        ["scope", "init", "--root", str(pm_parent)],
+        cwd=repo.path,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert pm_init.returncode == 0, pm_init.stdout + pm_init.stderr
+    for pm_args in [
+        ["merge", "--run", run.run_id, "--expect", done_sha],
+        ["merge", "--run", run.run_id, "--observed"],
+    ]:
+        res_pm = _run_in_pm_leaf(
+            systemd_run,
+            af,
+            pm_args,
+            cwd=repo.path,
+            state_root=state,
+            home=home,
+            path_env=path_env,
+        )
+        assert res_pm.returncode == 2, res_pm.stdout + res_pm.stderr
+        assert "forbidden_role" in res_pm.stderr
+    assert _read_pr(pr)["calls"] == []
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
