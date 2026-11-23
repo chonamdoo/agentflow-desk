@@ -725,17 +725,20 @@ pub fn pin_run_scope(
     if dir.has("scope.json") {
         return Ok(());
     }
-    let template_path = read_scope_json(&state)
+    let template = read_scope_json(&state)
         .ok()
         .flatten()
-        .filter(|config| config.root == root)
-        .and_then(|config| config.path_env);
+        .filter(|config| config.root == root);
+    let template_grade = template.as_ref().map(|config| config.grade.clone());
+    let template_path = template.and_then(|config| config.path_env);
     let path_env = crate::tools::resolved_path_env(&state).or(template_path);
-    let grade = if cfg!(target_os = "macos") {
-        GRADE_D.to_owned()
-    } else {
-        GRADE_A.to_owned()
-    };
+    let grade = template_grade.unwrap_or_else(|| {
+        if cfg!(target_os = "macos") {
+            GRADE_D.to_owned()
+        } else {
+            GRADE_A.to_owned()
+        }
+    });
     let sj = ScopeJson {
         schema: SCOPE_SCHEMA,
         root,
@@ -6726,15 +6729,12 @@ pub fn sweep_abandoned_verify_leaves(
     if !desired_is_live_locked(dir, run) {
         return false;
     }
-    let Ok(leaf_names) = scope_leaf_names_for_run(common, run, &scope) else {
+    let Ok(leaves) = scope_leaves_for_run_ro(common, run, &scope) else {
         return false;
     };
     let mut all_clear = true;
-    for name in leaf_names {
-        let Ok(leaf) = scope.leaf(&name) else {
-            all_clear = false;
-            continue;
-        };
+    for leaf in leaves {
+        let name = leaf.name().to_owned();
         if !leaf_matches_verify_dir(&name, dir_name) {
             continue;
         }
@@ -6784,15 +6784,12 @@ pub fn sweep_abandoned_review_leaves(
     if !desired_is_live_locked(dir, run) {
         return false;
     }
-    let Ok(leaf_names) = scope_leaf_names_for_run(common, run, &scope) else {
+    let Ok(leaves) = scope_leaves_for_run_ro(common, run, &scope) else {
         return false;
     };
     let mut all_clear = true;
-    for name in leaf_names {
-        let Ok(leaf) = scope.leaf(&name) else {
-            all_clear = false;
-            continue;
-        };
+    for leaf in leaves {
+        let name = leaf.name().to_owned();
         if !name.starts_with("review-") {
             continue;
         }

@@ -4207,12 +4207,10 @@ fn reconcile_done(
                     push_pending_item(pending_out, "thaw", format!("frozen_read:{e}"));
                 }
             }
-            match scope::scope_leaf_names_for_run(common, rid, sc) {
-                Ok(leaf_names) => {
-                    for lname in leaf_names {
-                        let Ok(leaf) = sc.leaf(&lname) else {
-                            continue;
-                        };
+            match scope::scope_leaves_for_run_ro(common, rid, sc) {
+                Ok(leaves) => {
+                    for leaf in leaves {
+                        let lname = leaf.name().to_owned();
                         active_leaf_names.push(lname.clone());
                         let is_aux = board::is_aux_leaf(&lname);
                         let was_dead_initially = initial_dead_leaves.contains(&lname);
@@ -4673,12 +4671,10 @@ fn reconcile_live(
                     _ => None,
                 })
                 .collect();
-            match scope::scope_leaf_names_for_run(common, rid, sc) {
-                Ok(leaf_names) => {
-                    for lname in leaf_names {
-                        let Ok(leaf) = sc.leaf(&lname) else {
-                            continue;
-                        };
+            match scope::scope_leaves_for_run_ro(common, rid, sc) {
+                Ok(leaves) => {
+                    for leaf in leaves {
+                        let lname = leaf.name().to_owned();
                         let is_aux = board::is_aux_leaf(&lname);
                         let was_dead_initially = initial_dead_leaves.contains(&lname);
                         let reap = || {

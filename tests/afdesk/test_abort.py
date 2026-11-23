@@ -752,6 +752,58 @@ def test_doctor_opens_pending_grade_a_leaf_without_creation(tmp_path: Path) -> N
         harness.cleanup_scope_root(sroot)
 
 
+def test_reconcile_opens_grade_a_leaves_without_creation(tmp_path: Path) -> None:
+    assert shutil.which("strace"), "strace is required to trace reconcile leaf access"
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started, _ = _setup_scoped_run(tmp_path, binary=af_bin)
+    run = started.run_id
+    assert run
+    sup = None
+    try:
+        report = tmp_path / "worker.json"
+        sup = _spawn_worker(
+            ctx,
+            run,
+            binary=af_bin,
+            worker_args=["--exit-after", "30", "--report", str(report)],
+            status_file=tmp_path / "worker.status",
+            extra_env={"AF_TEST_DISABLE": "sup_watch,timer"},
+        )
+        worker = _wait_worker_report(report, sup)
+        assert _pid_alive(worker["pid"])
+        trace = tmp_path / "reconcile.trace"
+        rec = subprocess.run(
+            [
+                "strace",
+                "-f",
+                "-y",
+                "-o",
+                str(trace),
+                "-e",
+                "trace=openat,mkdir,mkdirat",
+                str(af_bin),
+                "reconcile",
+                "--run",
+                run,
+            ],
+            cwd=ctx.path,
+            env=harness._build_env({}, state_root=ctx.state_root, home=ctx.home),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert rec.returncode == 0, rec.stdout + rec.stderr
+        assert _pid_alive(worker["pid"])
+        calls = trace.read_text(encoding="utf-8").splitlines()
+        scope_calls = [call for call in calls if f"run-{run}>" in call]
+        assert any("openat(" in call and '"worker-' in call for call in scope_calls), scope_calls
+        assert not any("mkdirat(" in call or "mkdir(" in call for call in scope_calls), scope_calls
+    finally:
+        _kill_proc(sup)
+        _teardown_run(ctx, run, binary=af_bin)
+        harness.cleanup_scope_root(sroot)
+
+
 # ---------------------------------------------------------------------------
 # 3. test_abort_does_not_need_lock
 # ---------------------------------------------------------------------------
