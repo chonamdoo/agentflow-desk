@@ -324,12 +324,16 @@ fn require_direct_merge_branch(
     let [host, owner, repo, "pull", number] = path.split('/').collect::<Vec<_>>()[..] else {
         return Err(invalid_url());
     };
-    if [host, owner, repo].into_iter().any(|part| {
-        !part.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !part
+    if !host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !owner.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !repo.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.')
+        || matches!(repo, "." | "..")
+        || [host, owner, repo].into_iter().any(|part| {
+            !part
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    }) || number.parse::<u64>().ok() != Some(pr.number)
+        })
+        || number.parse::<u64>().ok() != Some(pr.number)
     {
         return Err(invalid_url());
     }
@@ -1267,7 +1271,7 @@ mod tests {
         let pr = PrOpened {
             run: ID.to_owned(),
             sha: SHA.to_owned(),
-            url: "https://github.com/example/repo/pull/42".to_owned(),
+            url: "https://github.com/example/.github/pull/42".to_owned(),
             number: 42,
         };
         let gh = dir.join("gh");
@@ -1277,7 +1281,7 @@ mod tests {
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.calls"
 case "$*" in
-    'api --hostname github.com graphql '*'-f owner=example -f repo=repo -F number=42') printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"mergeQueue":null}}}}}}}}' ;;
+    'api --hostname github.com graphql '*'-f owner=example -f repo=.github -F number=42') printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"mergeQueue":null}}}}}}}}' ;;
     '{merge_call}') exit 0 ;;
     '{view_call}') printf '%s' '{{"state":"MERGED","headRefOid":"{SHA}"}}' ;;
     *) exit 1 ;;
@@ -1287,6 +1291,20 @@ esac
         std::fs::write(&gh, script).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
         let calls = dir.join("gh.calls");
+        for repo in [".", "..", ".github%2frepo", "@repo", "repo=name"] {
+            let invalid = PrOpened {
+                run: pr.run.clone(),
+                sha: pr.sha.clone(),
+                url: format!("https://github.com/example/{repo}/pull/42"),
+                number: pr.number,
+            };
+            assert_eq!(
+                require_direct_merge_branch(&gh, &dir, &invalid).unwrap_err(),
+                ("merge: invalid recorded pull request URL".to_owned(), 1),
+                "{repo}"
+            );
+            assert!(!calls.exists(), "{repo}");
+        }
         for (opts, expected_calls) in [
             (
                 parse(&["--run", ID, "--observed"]).unwrap(),

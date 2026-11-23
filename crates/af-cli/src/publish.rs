@@ -204,12 +204,16 @@ pub(crate) fn run_cmd_bounded(
 }
 
 pub(crate) fn find_gh_executable() -> Option<PathBuf> {
+    find_executable("gh", Path::new(""))
+}
+
+fn find_executable(name: &str, cwd: &Path) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_env) {
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let cand = dir.join("gh");
+        let cand = cwd.join(dir).join(name);
         if let Ok(meta) = std::fs::metadata(&cand)
             && meta.is_file()
         {
@@ -300,6 +304,26 @@ fn looks_like_remote_url(url: &str) -> bool {
     url.contains("://") || has_colon_before_slash(url)
 }
 
+fn configured_ssh_executable(executable: &Path, leader: &Path) -> Option<PathBuf> {
+    if executable == Path::new("ssh") || executable == Path::new("/usr/bin/ssh") {
+        return Some(executable.to_owned());
+    }
+    if executable.file_name()? != "ssh" {
+        return None;
+    }
+    let selected = leader.join(executable).canonicalize().ok()?;
+    let expected = find_executable("ssh", leader)?.canonicalize().ok()?;
+    (selected == expected).then_some(selected)
+}
+
+fn ssh_option_with_separate_value(word: &str) -> Option<u8> {
+    let flags = word.strip_prefix('-')?.as_bytes();
+    let index = flags
+        .iter()
+        .position(|flag| b"BbcDEeFIiJLlmOoPpQRSWw".contains(flag))?;
+    (index + 1 == flags.len()).then_some(flags[index])
+}
+
 fn ssh_command_for_alias(git_bin: &Path, ssh_bin: &Path, leader: &Path) -> Option<Command> {
     let mut config = Command::new(git_bin);
     config
@@ -336,22 +360,37 @@ fn ssh_command_for_alias(git_bin: &Path, ssh_bin: &Path, leader: &Path) -> Optio
         if command.contains(['\0', '\n', '\r', '$', '`', ';', '&', '|', '<', '>']) {
             return None;
         }
-        let words = af_install::claude::shell_words(command)?;
-        let (executable, options) = words.split_first()?;
-        if Path::new(executable).file_name()? != "ssh" {
-            return None;
+        let words = af_install::claude::shell_words_with_home_prefix(command)?;
+        let ((executable, _), options) = words.split_first()?;
+        let mut cmd = Command::new(configured_ssh_executable(Path::new(executable), leader)?);
+        cmd.arg("-G");
+        let mut pending_option = None;
+        let mut parsing_options = true;
+        for (word, home_prefix) in options {
+            let option = pending_option.take();
+            if option == Some(b'F') && *home_prefix {
+                let mut path = std::env::var_os("HOME")?;
+                path.push(word.strip_prefix('~')?);
+                cmd.arg(path);
+            } else {
+                cmd.arg(word);
+            }
+            if parsing_options && option.is_none() {
+                parsing_options = word.starts_with('-') && !matches!(word.as_str(), "-" | "--");
+                if parsing_options {
+                    pending_option = ssh_option_with_separate_value(word);
+                }
+            }
         }
-        let mut cmd = Command::new(executable);
-        cmd.args(options);
         return Some(cmd);
     }
-    if let Some(executable) = std::env::var_os("GIT_SSH") {
-        if Path::new(&executable).file_name()? != "ssh" {
-            return None;
-        }
-        return Some(Command::new(executable));
-    }
-    Some(Command::new(ssh_bin))
+    let executable = match std::env::var_os("GIT_SSH") {
+        Some(executable) => configured_ssh_executable(Path::new(&executable), leader)?,
+        None => ssh_bin.to_owned(),
+    };
+    let mut cmd = Command::new(executable);
+    cmd.arg("-G");
+    Some(cmd)
 }
 
 fn resolve_github_ssh_alias(
@@ -372,7 +411,8 @@ fn resolve_github_ssh_alias(
     let slug = parse_repo_slug(path.trim_end_matches('/'))?;
     let receive_pack = format!("git-receive-pack '{path}'");
     let mut ssh = ssh_command_for_alias(git_bin, ssh_bin, leader)?;
-    ssh.args(["-G", "--", destination, &receive_pack])
+    ssh.args(["--", destination, &receive_pack])
+        .env("SHELL", "/dev/null")
         .current_dir(leader);
     let out = run_cmd_bounded(ssh, Duration::from_secs(10)).ok()?;
     if !out.success() {
@@ -501,7 +541,7 @@ fn resolve_origin_push_slug(
                 )
             })
     } else {
-        let local_path = if first.starts_with('~') && first.contains('/') {
+        let local_path = if first.starts_with('~') {
             PathBuf::from(first)
         } else {
             leader.join(first)
@@ -515,6 +555,31 @@ fn resolve_origin_push_slug(
             ))
         }
     }
+}
+
+fn resolve_authenticated_publish_target(
+    git_bin: &Path,
+    ssh_bin: &Path,
+    gh_bin: &Path,
+    leader: &Path,
+) -> Result<Option<String>, (String, u8)> {
+    let mut auth_cmd = Command::new(gh_bin);
+    auth_cmd.args(["auth", "status"]).current_dir(leader);
+    let auth_out = run_cmd_bounded(auth_cmd, GH_PREFLIGHT_TIMEOUT)
+        .map_err(|e| (format!("publish: failed to invoke gh auth status: {e}"), 1))?;
+    if auth_out.timed_out {
+        return Err(("publish: gh auth status timed out".to_owned(), 1));
+    }
+    if !auth_out.success() {
+        return Err((
+            format!(
+                "publish: gh auth status failed: {}",
+                sanitize_stderr(&auth_out.stderr)
+            ),
+            1,
+        ));
+    }
+    resolve_origin_push_slug(git_bin, ssh_bin, leader)
 }
 
 /// Extract a valid `http(s)://.../pull/<positive-number>` URL and PR number from output.
@@ -902,26 +967,10 @@ pub fn run(opts: &PublishOpts) -> Outcome {
     }
 
     let git_bin = resolve_git_bin(&w.leader, &w.common);
-    let repo_slug = resolve_origin_push_slug(&git_bin, Path::new("ssh"), &w.leader)?;
-
     let gh_bin = find_gh_executable()
         .ok_or_else(|| ("publish: `gh` executable not found in PATH".to_owned(), 1))?;
-    let mut auth_cmd = Command::new(&gh_bin);
-    auth_cmd.args(["auth", "status"]).current_dir(&w.leader);
-    let auth_out = run_cmd_bounded(auth_cmd, GH_PREFLIGHT_TIMEOUT)
-        .map_err(|e| (format!("publish: failed to invoke gh auth status: {e}"), 1))?;
-    if auth_out.timed_out {
-        return Err(("publish: gh auth status timed out".to_owned(), 1));
-    }
-    if !auth_out.success() {
-        return Err((
-            format!(
-                "publish: gh auth status failed: {}",
-                sanitize_stderr(&auth_out.stderr)
-            ),
-            1,
-        ));
-    }
+    let repo_slug =
+        resolve_authenticated_publish_target(&git_bin, Path::new("ssh"), &gh_bin, &w.leader)?;
 
     let refspec = format!("{sha}:refs/heads/{branch}");
     let mut push_cmd = Command::new(&git_bin);
@@ -1457,7 +1506,7 @@ mod tests {
         let git_bin = dir.join("git");
         std::fs::write(
             &git_bin,
-            "#!/bin/sh\nexport HOME=\"${0%/*}/home\"\nexec git \"$@\"\n",
+            "#!/bin/sh\nexport HOME=\"${0%/*}/home\"\nif [ \"$1\" = --git-dir=/dev/null ] && [ \"$6\" = \"~$(id -un)\" ]; then\n    set -- \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$HOME\" \"$7\"\nfi\nexec git \"$@\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&git_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1479,6 +1528,16 @@ mod tests {
         let user = Command::new("id").arg("-un").output().unwrap();
         assert!(user.status.success());
         let login = std::str::from_utf8(&user.stdout).unwrap().trim();
+        git(&[
+            "init",
+            "--bare",
+            "-q",
+            bare.parent().unwrap().to_str().unwrap(),
+        ]);
+        for path in ["~", &format!("~{login}")] {
+            git(&["remote", "set-url", "--push", "origin", path]);
+            assert_eq!(resolve(), Ok(None), "{path}");
+        }
         let named = format!(
             "~{login}/{}{}",
             "../".repeat(32),
@@ -1511,14 +1570,16 @@ mod tests {
             assert!(out.status.success(), "{args:?} -> {out:?}");
         };
         let ssh_bin = dir.join("fixture-ssh");
+        let ssh_config = dir.join("ssh_config");
+        let calls = dir.join("calls");
         std::fs::write(
-            dir.join("ssh_config"),
+            &ssh_config,
             "Host github-work\n  HostName github.com\n  User git\nHost github-443\n  HostName ssh.github.com\n  Port 443\n  User git\nHost other-work\n  HostName example.invalid\n  User git\n",
         )
         .unwrap();
         std::fs::write(
             &ssh_bin,
-            "#!/bin/sh\n[ \"$1\" = -G ] && [ \"$4\" = \"git-receive-pack 'example/repo.git'\" ] || exit 1\nexec ssh -F \"${0%/*}/ssh_config\" \"$@\"\n",
+            "#!/bin/sh\nprintf 'ssh\\n' >> \"${0%/*}/calls\"\n[ \"$1\" = -G ] && [ \"$4\" = \"git-receive-pack 'example/repo.git'\" ] || exit 1\nexec ssh -F \"${0%/*}/ssh_config\" \"$@\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1550,9 +1611,43 @@ mod tests {
         ]);
         assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
 
-        let config = af_install::claude::shell_quote(dir.join("ssh_config").to_str().unwrap());
+        let config = af_install::claude::shell_quote(ssh_config.to_str().unwrap());
         git(&["config", "core.sshCommand", &format!("ssh -F {config}")]);
         assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+        let home_config = format!(
+            "~/{}{}",
+            "../".repeat(32),
+            ssh_config.strip_prefix("/").unwrap().display()
+        );
+        for option in ["-F", "-vF", "-o BatchMode=yes -4F"] {
+            git(&[
+                "config",
+                "core.sshCommand",
+                &format!("ssh {option} {home_config}"),
+            ]);
+            assert_eq!(resolve(), Ok(Some("example/repo".to_owned())), "{option}");
+        }
+        let spaced_config = dir.join("ssh config");
+        std::fs::copy(&ssh_config, &spaced_config).unwrap();
+        let quoted_suffix = af_install::claude::shell_quote(&format!(
+            "{}{}",
+            "../".repeat(32),
+            spaced_config.strip_prefix("/").unwrap().display()
+        ));
+        git(&[
+            "config",
+            "core.sshCommand",
+            &format!("ssh -F ~/{quoted_suffix}"),
+        ]);
+        assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+        for literal in [
+            format!("'{home_config}'"),
+            format!("\"{home_config}\""),
+            format!("\\{home_config}"),
+        ] {
+            git(&["config", "core.sshCommand", &format!("ssh -F {literal}")]);
+            assert_eq!(resolve().unwrap_err().1, 1, "{literal}");
+        }
         git(&["config", "--unset", "core.sshCommand"]);
 
         for url in [
@@ -1577,6 +1672,36 @@ mod tests {
             assert_eq!(resolve().unwrap_err().1, 1, "{key}");
             git(&["config", "--unset", key]);
         }
+
+        let foreign_ssh = dir.join("ssh");
+        std::fs::copy(&ssh_bin, &foreign_ssh).unwrap();
+        git(&["config", "core.sshCommand", foreign_ssh.to_str().unwrap()]);
+        std::fs::write(&calls, "").unwrap();
+        assert_eq!(resolve().unwrap_err().1, 1);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "");
+        git(&["config", "--unset", "core.sshCommand"]);
+
+        let fake_gh = dir.join("gh");
+        std::fs::write(
+            &fake_gh,
+            "#!/bin/sh\nprintf 'auth\\n' >> \"${0%/*}/calls\"\n[ \"$*\" = 'auth status' ] && [ -f \"${0%/*}/authenticated\" ]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolve_authenticated =
+            || resolve_authenticated_publish_target(Path::new("git"), &ssh_bin, &fake_gh, &dir);
+        let (why, code) = resolve_authenticated().unwrap_err();
+        assert_eq!(code, 1);
+        assert!(why.contains("gh auth status failed"), "{why}");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "auth\n");
+        std::fs::write(&calls, "").unwrap();
+        std::fs::write(dir.join("authenticated"), "").unwrap();
+        assert_eq!(resolve_authenticated(), Ok(Some("example/repo".to_owned())));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "auth\nssh\n");
+
+        let config = std::fs::read_to_string(&ssh_config).unwrap();
+        std::fs::write(&ssh_config, format!("{config}Match exec \"exit 0\"\n")).unwrap();
+        assert_eq!(resolve_authenticated().unwrap_err().1, 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
