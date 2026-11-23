@@ -2237,7 +2237,8 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
         (prof_dir / "k5p.yaml").write_text(
             "id: k5p\nbranching:\n  base: main\n  integration: main\n"
             "pr:\n  target_branch: main\ngates:\n  - id: ok\n"
-            "    command: [\"python3\", \"gate.py\"]\n    required: true\n    timeout_s: 30\n",
+            "    command: [\"python3\", \"gate.py\"]\n    required: true\n    timeout_s: 30\n"
+            "judge_inputs: [\"gate.py\"]\n",
             encoding="utf-8",
         )
         s2 = harness.start_run(ctx, profile="k5p", binary=seam_bin)
