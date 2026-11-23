@@ -374,7 +374,7 @@ def test_worker_cannot_weaken_e2e(tmp_path: Path):
         assert integrity, "expected evidence.integrity record"
         last = integrity[-1]
         assert last["ok"] is False, last
-        assert screen_rel in last["flags"].get("assert_weakened", {}).get("paths", []), last
+        assert screen_rel in last["flags"].get("runner_tampered", {}).get("paths", []), last
 
     ctx_cfg, _ = _setup_rn_repo(tmp_path, subdir="weaken-cfg")
     tampered_jest = (

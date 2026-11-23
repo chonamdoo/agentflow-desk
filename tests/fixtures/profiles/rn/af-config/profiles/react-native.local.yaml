@@ -24,3 +24,11 @@ test_config_paths:
   - "jest.config.*"
   - "babel.config.*"
   - "tsconfig.json"
+judge_inputs:
+  - "package.json"
+  - "package-lock.json"
+  - "jest.config.*"
+  - "babel.config.*"
+  - "tsconfig.json"
+  - "scripts/**"
+  - "**/__tests__/**"
