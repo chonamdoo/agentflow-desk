@@ -731,10 +731,15 @@ pub fn pin_run_scope(
         .filter(|config| config.root == root)
         .and_then(|config| config.path_env);
     let path_env = crate::tools::resolved_path_env(&state).or(template_path);
+    let grade = if cfg!(target_os = "macos") {
+        GRADE_D.to_owned()
+    } else {
+        GRADE_A.to_owned()
+    };
     let sj = ScopeJson {
         schema: SCOPE_SCHEMA,
         root,
-        grade: GRADE_A.to_owned(),
+        grade,
         delegated,
         state_root: Some(state),
         path_env,

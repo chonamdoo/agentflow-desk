@@ -4938,10 +4938,15 @@ fn start_scope(
             }
             (None, None) => false,
         };
+        let grade = if cfg!(target_os = "macos") {
+            af_sandbox::cgroup::GRADE_D
+        } else {
+            GRADE_A
+        };
         ScopeJson {
             schema: SCOPE_SCHEMA,
             root: path.to_path_buf(),
-            grade: GRADE_A.to_string(),
+            grade: grade.to_string(),
             delegated,
             state_root: None,
             path_env: None,
