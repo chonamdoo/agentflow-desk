@@ -1653,7 +1653,7 @@ fn kill_lock_holder_with_policy(
         }
         if (require_stopped || require_owner_match)
             && (!process_has_exclusive_flock(pid_raw, major, minor, ino)
-                || flock_holder_pid(major, minor, ino) != Some(pid_raw)
+                || flock_holder_pid(major, minor, ino).ok().flatten() != Some(pid_raw)
                 || af_sandbox::supervise::start_time_of(pid_raw) != live_start_time
                 || (require_stopped && !pid_is_stopped(pid_raw)))
         {
@@ -4620,7 +4620,10 @@ fn guard_fdinfo_holds(pid: u32, st: &rustix::fs::Stat) -> io::Result<bool> {
         if info
             .lines()
             .filter_map(|line| line.strip_prefix("lock:"))
-            .any(|line| flock_entry_pid(line, major, minor, st.st_ino) == Some(pid))
+            .any(|line| {
+                flock_on_inode(line, major, minor, st.st_ino)
+                    .is_some_and(|(holder, _)| holder == pid)
+            })
         {
             return Ok(true);
         }
