@@ -5189,6 +5189,15 @@ fn validate_spec(path: &Path, bytes: &[u8]) -> R<SpecDoc> {
                 ),
             ));
         }
+        if af_core::secret::secret_shaped(item["verifier"].as_str().unwrap_or("")).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                format!(
+                    "spec.baselined.payload.items[{i}].verifier is secret-shaped; remove \
+                     the credential from the SPEC and start again — nothing was recorded"
+                ),
+            ));
+        }
     }
     let trace = doc
         .assumptions
@@ -5466,6 +5475,7 @@ fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
     plan_inputs(opts, ctx, &decls, route.as_ref())?;
     providers(opts)?;
     validate_spec_text(opts, ctx)?;
+    start_policy(opts, &decls)?;
     Ok(())
 }
 
@@ -5935,6 +5945,14 @@ fn validate_spec_text(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> 
                     ),
                 ).into());
             }
+            if af_core::secret::secret_shaped(item["verifier"].as_str().unwrap_or("")).is_some() {
+                return Err(refuse(
+                    "secret_shaped",
+                    format!(
+                        "spec.baselined.payload.items[{i}].verifier is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
+                    ),
+                ).into());
+            }
         }
         let trace = doc
             .assumptions
@@ -6250,7 +6268,9 @@ fn prepare_request(
         let ctl_state = crate::control::read(&ctx.common)
             .map_err(|e| fail("io", format!("{e}")))?
             .unwrap_or_default();
-        check_hold(&ctl_state)?;
+        if !crate::seams::disabled("start_common_checks") {
+            check_hold(&ctl_state)?;
+        }
         let (root, delegated) = start_scope(&ctx.common, state, None)?;
         let scope_root = root.map(|root| root.path().to_string_lossy().into_owned());
         let caller_in_scope = classify(scope_root.as_deref())?;

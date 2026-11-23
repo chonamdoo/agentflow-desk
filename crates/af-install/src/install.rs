@@ -509,6 +509,32 @@ pub fn build_provenance() -> Value {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub fn check_executable_not_executing(
+    leader: &Path,
+    replacement: &[u8],
+) -> Result<(), (String, u8)> {
+    let Ok(root) = Root::open(leader) else {
+        return Ok(());
+    };
+    match root.fence_executable_replacement(Path::new(BINARY), Some(replacement)) {
+        Ok(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) => Err((
+            "busy: installed kit is executing; retry after its command exits".to_owned(),
+            3,
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn check_executable_not_executing(
+    _leader: &Path,
+    _replacement: &[u8],
+) -> Result<(), (String, u8)> {
+    Ok(())
+}
+
 /// The install lease: `<common>/agent-flow/install.lock`, created once and
 /// never unlinked; the held fd must still be the file at that path (G8).
 pub struct Lease {

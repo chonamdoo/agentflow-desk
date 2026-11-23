@@ -4153,7 +4153,7 @@ fn reconcile_one_run_with_actor_cleanup(
     if cleanup_actors
         && !from_guard
         && (final_desired == "aborted"
-            || (matches!(final_desired, "done" | "paused")
+            || (matches!(final_desired, "done" | "paused" | "held")
                 && pending_out.iter().any(is_guard_lock_held_stale_pending)))
     {
         cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
@@ -4959,7 +4959,15 @@ fn reconcile_paused_inner(
                 }
             }
         }
-        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => true,
+        RunScopeLookup::NoActiveScope { .. } => true,
+        RunScopeLookup::Unscoped => {
+            if crate::verify::end_unscoped_children_until(common, rid, pinned_sr.as_deref(), dl) {
+                true
+            } else {
+                push_pending_item(pending_out, "verify_dir", "unscoped_children_running");
+                false
+            }
+        }
         RunScopeLookup::Error(e) => {
             push_pending_item(pending_out, "scope_lookup", e);
             return;

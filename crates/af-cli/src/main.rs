@@ -1105,6 +1105,7 @@ fn install(args: &[String]) -> Outcome {
         bytes: &bytes,
         version: VERSION,
     };
+    inst::check_executable_not_executing(&leader, &bytes)?;
     let install_locks = if linked {
         seams::fault("kit.recover_selected")?;
         let installed = af_install::kitjson::read(&layout);
