@@ -3321,7 +3321,7 @@ mod stub {
         }
 
         pub fn remove_until(&self, _deadline: Instant) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
     }
 
@@ -3331,7 +3331,7 @@ mod stub {
         }
 
         pub fn is_gone(&self) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
 
         pub fn try_clone(&self) -> io::Result<Leaf> {
@@ -3361,7 +3361,7 @@ mod stub {
         }
 
         pub fn remove_until(&self, _deadline: Instant) -> io::Result<bool> {
-            unsupported()
+            Ok(true)
         }
     }
 

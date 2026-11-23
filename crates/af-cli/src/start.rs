@@ -4944,15 +4944,22 @@ fn start_scope(
             }
             (None, None) => false,
         };
-        let grade = if cfg!(target_os = "macos") {
-            af_sandbox::cgroup::GRADE_D
-        } else {
-            GRADE_A
-        };
+        let template_grade = read_scope_json(state)
+            .ok()
+            .flatten()
+            .filter(|config| config.root == path)
+            .map(|config| config.grade);
+        let grade = template_grade.unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                af_sandbox::cgroup::GRADE_D.to_owned()
+            } else {
+                GRADE_A.to_owned()
+            }
+        });
         ScopeJson {
             schema: SCOPE_SCHEMA,
             root: path.to_path_buf(),
-            grade: grade.to_string(),
+            grade,
             delegated,
             state_root: None,
             path_env: None,
