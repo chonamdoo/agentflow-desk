@@ -46,13 +46,14 @@ def _assert_pr_state(
     home: Path,
     *,
     merged: bool,
+    url: str = PR_URL,
 ) -> dict:
     board = _board(repo, run_id, af, state, home)
     assert board["prs"] == [
         {
             "run": run_id,
             "sha": done_sha,
-            "url": PR_URL,
+            "url": url,
             "number": 42,
             "merged": merged,
         }
@@ -218,7 +219,7 @@ def _setup_repo_and_run(tmp_path: Path):
     return repo, run, done_sha, af, state, home
 
 
-def _publish_pr(repo, run, done_sha, af, state, home, tmp_path):
+def _publish_pr(repo, run, done_sha, af, state, home, tmp_path, *, url=PR_URL):
     bare = tmp_path / "remote.git"
     subprocess.run(
         ["git", "init", "--bare", str(bare)], check=True, capture_output=True
@@ -232,7 +233,7 @@ def _publish_pr(repo, run, done_sha, af, state, home, tmp_path):
     fake_gh.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi\n'
-        f'echo "{PR_URL}"\n'
+        f'echo "{url}"\n'
         "exit 0\n",
         encoding="utf-8",
     )
@@ -247,11 +248,11 @@ def _publish_pr(repo, run, done_sha, af, state, home, tmp_path):
         home=home,
     )
     assert res.returncode == 0, res.stdout + res.stderr
-    assert json.loads(res.stdout)["url"] == PR_URL
-    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
+    assert json.loads(res.stdout)["url"] == url
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False, url=url)
 
 
-def _create_fake_gh(bin_dir: Path, head: str) -> Path:
+def _create_fake_gh(bin_dir: Path, head: str, *, repository: str = "repo") -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     fake_gh = bin_dir / "gh"
     state = bin_dir / "pr.json"
@@ -260,6 +261,7 @@ def _create_fake_gh(bin_dir: Path, head: str) -> Path:
         "#!/bin/sh\n"
         f"exec {shlex.quote(sys.executable)} - {shlex.quote(str(state))} \"$@\" <<'PY'\n"
         f"OTHER_BRANCH = {OTHER_BRANCH!r}\n"
+        f"REPOSITORY = {repository!r}\n"
         r"""import json
 import os
 from pathlib import Path
@@ -275,7 +277,7 @@ pr = json.loads(path.read_text(encoding="utf-8"))
 if args[:1] == ["api"]:
     pr.setdefault("preflights", []).append(args)
     path.write_text(json.dumps(pr), encoding="utf-8")
-    if args[1:5] != ["--hostname", "github.com", "graphql", "-f"] or args[6:10] != ["-f", "owner=example", "-f", "repo=repo"]:
+    if args[1:5] != ["--hostname", "github.com", "graphql", "-f"] or args[6:10] != ["-f", "owner=example", "-f", f"repo={REPOSITORY}"]:
         sys.exit("unexpected merge queue preflight")
     mode = os.environ.get("GH_QUEUE_MODE")
     branches = ["main", "invalid branch" if mode == "invalid_branch" else OTHER_BRANCH]
@@ -493,6 +495,29 @@ def test_merge_requires_expected_sha(tmp_path: Path):
     assert "active merge requires --expect" in res.stderr
     assert _read_pr(pr)["calls"] == []
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
+
+
+@pytest.mark.parametrize("repository", ["_repo", "-repo"])
+def test_merge_accepts_a_recorded_repository_name_with_leading_punctuation(tmp_path: Path, repository: str):
+    repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
+    url = f"https://github.com/example/{repository}/pull/42"
+    _publish_pr(repo, run, done_sha, af, state, home, tmp_path, url=url)
+    gh_dir = tmp_path / "gh-bin"
+    pr = _create_fake_gh(gh_dir, done_sha, repository=repository)
+    result = harness.run_af_env(
+        ["merge", "--run", run.run_id, "--expect", done_sha],
+        env={"PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}", "AF_HUMAN_SURFACE": "1"},
+        cwd=repo.path,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _read_pr(pr)["calls"] == [
+        ["pr", "merge", url, "--merge", "--match-head-commit", done_sha],
+        ["pr", "view", url, "--json", "state,headRefOid"],
+    ]
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True, url=url)
 
 
 def test_merge_passes_match_head_commit(tmp_path: Path):

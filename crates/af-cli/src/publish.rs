@@ -584,6 +584,23 @@ fn direct_git_include_is_missing(
     )
 }
 
+fn git_config_bool(git_bin: &Path, leader: &Path, value: &OsStr) -> Option<bool> {
+    let mut query = isolated_git(git_bin, leader);
+    query
+        .args(["config", "--file", "/dev/null", "--type=bool", "--default"])
+        .arg(value)
+        .args(["--get", "core.afNoSystem"]);
+    let output = run_cmd_bounded(query, Duration::from_secs(10)).ok()?;
+    if !output.success() {
+        return None;
+    }
+    match output.stdout.as_slice() {
+        b"true\n" => Some(true),
+        b"false\n" => Some(false),
+        _ => None,
+    }
+}
+
 fn direct_git_trust_config(git_bin: &Path, leader: &Path) -> Option<Vec<u8>> {
     let mut entries = Vec::new();
     let mut query = |mut cmd: Command| -> Option<()> {
@@ -603,12 +620,10 @@ fn direct_git_trust_config(git_bin: &Path, leader: &Path) -> Option<Vec<u8>> {
         Some(())
     };
 
-    let system_disabled = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|value| {
-        !matches!(
-            value.to_ascii_lowercase().as_encoded_bytes(),
-            b"" | b"0" | b"false" | b"no" | b"off"
-        )
-    });
+    let system_disabled = match std::env::var_os("GIT_CONFIG_NOSYSTEM") {
+        Some(value) => git_config_bool(git_bin, leader, &value)?,
+        None => false,
+    };
     if !system_disabled {
         let mut system = isolated_git(git_bin, leader);
         system
@@ -1958,6 +1973,22 @@ mod tests {
         assert_eq!(code, 1);
         assert!(why.contains("not a local Git repository"), "{why}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn system_configuration_switch_uses_git_boolean_syntax() {
+        let git = Path::new("git");
+        let cwd = std::env::current_dir().unwrap();
+        for (value, expected) in [
+            ("00", Some(false)),
+            ("0k", Some(false)),
+            ("-0", Some(false)),
+            ("3k", Some(true)),
+            ("oFF", Some(false)),
+            ("unexpected", None),
+        ] {
+            assert_eq!(git_config_bool(git, &cwd, OsStr::new(value)), expected);
+        }
     }
 
     #[test]

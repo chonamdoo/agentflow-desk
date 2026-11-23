@@ -331,8 +331,7 @@ fn require_direct_merge_branch(
     };
     if !host.starts_with(|c: char| c.is_ascii_alphanumeric())
         || !owner.starts_with(|c: char| c.is_ascii_alphanumeric())
-        || !repo.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.')
-        || matches!(repo, "." | "..")
+        || matches!(repo, "" | "." | "..")
         || [host, owner, repo].into_iter().any(|part| {
             !part
                 .bytes()
