@@ -304,7 +304,12 @@ def test_waiting_kinds(tmp_path: Path):
     spec = _spec_file(tmp_path)
     outage_cfg = {
         "claude": {"exit": 0},
-        "codex": {"exit": 1, "plain": True, "stdout": "", "stderr": "rate limit exceeded; try again in 30s\n"},
+        "codex": {
+            "exit": 1,
+            "plain": True,
+            "stdout": "",
+            "stderr": "ERROR: unexpected status 429 Too Many Requests: try again in 30s\n",
+        },
     }
     policy = "schema: 1\nprofile: fixture\npolicy_envelope:\n  provider_retry:\n    max: 3\n    backoff_s: [0]\n"
     repo = _setup_review_repo(
@@ -590,6 +595,7 @@ def test_default_capacity_is_two_and_settable(tmp_path: Path):
         r1 = harness.start_run(repo, request_id=_req_id(), origin="card:d1", spec=spec, binary=af, state_root=state, home=home)
         harness.start_run(repo, request_id=_req_id(), origin="card:d2", spec=spec, binary=af, state_root=state, home=home)
 
+        d3_req_id = _req_id()
         third_denied = harness.run_af_env(
             [
                 "start",
@@ -598,7 +604,7 @@ def test_default_capacity_is_two_and_settable(tmp_path: Path):
                 "--spec",
                 str(spec),
                 "--request-id",
-                _req_id(),
+                d3_req_id,
                 "--origin",
                 "card:d3",
             ],
@@ -646,7 +652,7 @@ def test_default_capacity_is_two_and_settable(tmp_path: Path):
         pm_state = tmp_path / "pm-state"
         pm_init = harness.run_af_env(
             ["scope", "init", "--root", str(pm_parent)],
-            cwd=repo.path,
+            cwd=tmp_path,
             binary=af,
             state_root=pm_state,
             home=home,
@@ -667,7 +673,7 @@ def test_default_capacity_is_two_and_settable(tmp_path: Path):
         assert set_zero.returncode == 0, set_zero.stdout + set_zero.stderr
         assert _board(repo, binary=af)["capacity"] == {"max_live_runs": 0, "counted": 2}
 
-        r3 = harness.start_run(repo, request_id=_req_id(), origin="card:d3", spec=spec, binary=af, state_root=state, home=home)
+        r3 = harness.start_run(repo, request_id=d3_req_id, origin="card:d3", spec=spec, binary=af, state_root=state, home=home)
         assert len(_board(repo, binary=af)["runs"]) == 3
         assert any(r["run"] == r3.run_id for r in _board(repo, binary=af)["runs"])
 
@@ -679,7 +685,12 @@ def test_retries_and_retry_at_from_provider_error(tmp_path: Path):
     spec = _spec_file(tmp_path)
     outage_cfg = {
         "claude": {"exit": 0},
-        "codex": {"exit": 1, "plain": True, "stdout": "", "stderr": "rate limit exceeded; try again in 30s\n"},
+        "codex": {
+            "exit": 1,
+            "plain": True,
+            "stdout": "",
+            "stderr": "ERROR: unexpected status 429 Too Many Requests: try again in 1s\n",
+        },
     }
     policy = "schema: 1\nprofile: fixture\npolicy_envelope:\n  provider_retry:\n    max: 3\n    backoff_s: [0]\n"
     repo = _setup_review_repo(
@@ -713,23 +724,30 @@ def test_retries_and_retry_at_from_provider_error(tmp_path: Path):
         )
         assert first.returncode == 2, first.stdout + first.stderr
 
-        second = harness.run_af_env(
-            ["continue", "--run", run.run_id],
-            cwd=repo.path,
-            binary=af,
-            state_root=state,
-            home=home,
-        )
-        assert second.returncode == 2, second.stdout + second.stderr
+        def _second_provider_error() -> tuple[bool, str]:
+            res = harness.run_af_env(
+                ["continue", "--run", run.run_id],
+                cwd=repo.path,
+                binary=af,
+                state_root=state,
+                home=home,
+            )
+            assert res.returncode == 2, res.stdout + res.stderr
+            errs = [
+                r for r in harness.ledger_records(repo.common, run.run_id) if r["type"] == "provider.error"
+            ]
+            return len(errs) == 2, f"provider.error count={len(errs)}"
+
+        harness.wait_until(_second_provider_error, timeout_s=10.0, interval_s=0.25)
 
         errors = [
             r for r in harness.ledger_records(repo.common, run.run_id) if r["type"] == "provider.error"
         ]
         assert len(errors) == 2, errors
         last_err = errors[-1]
-        assert last_err["payload"]["retry_after_s"] == 30, last_err
+        assert last_err["payload"]["retry_after_s"] == 1, last_err
 
         waiting = _board(repo, run_id=run.run_id, binary=af)["runs"][0]["waiting"]
         assert waiting["kind"] == "provider_backoff", waiting
         assert waiting["retries"] == 2, waiting
-        assert waiting["retry_at"] == waiting["since"] + 30, waiting
+        assert waiting["retry_at"] == waiting["since"] + 1, waiting
