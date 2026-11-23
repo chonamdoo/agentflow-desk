@@ -51,6 +51,7 @@ mod leader_ff;
 mod lifecycle;
 mod live;
 mod managed;
+mod merge;
 mod observe;
 mod picker;
 mod plan;
@@ -117,6 +118,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af abort [--run <uuidv7>] \
                      | af pause [--run <uuidv7>] [--cause user|hold|request] \
                      | af resume [--run <uuidv7>] \
+                     | af merge --run <run> (--expect <sha> | --observed) \
                      | af verify-done [--run <uuidv7> | --worktree int-<run>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
                      | af gc [--apply] | af doctor [--refresh] \
@@ -144,7 +146,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 45] = [
+const KNOWN: [&str; 46] = [
     "abort",
     "boundary",
     "cancel",
@@ -162,6 +164,7 @@ const KNOWN: [&str; 45] = [
     "host",
     "install",
     "kit",
+    "merge",
     "metrics",
     "next",
     "pause",
@@ -261,6 +264,7 @@ enum Command {
     Uninstall(Vec<String>),
     Status(lifecycle::StatusOpts),
     Publish(publish::PublishOpts),
+    Merge(merge::MergeOpts),
     Tools(tools::ToolsCommand),
     Reconcile(Vec<String>),
     Schema(&'static str),
@@ -362,6 +366,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["help", "stack", ..] => Some(Command::Help(stack_staging::USAGE)),
         ["help", "sandbox", ..] => Some(Command::Help(sandbox_cmd::USAGE)),
         ["help", "install", ..] => Some(Command::Help(inst::USAGE)),
+        ["help", "merge", ..] | ["merge", "--help" | "-h"] => Some(Command::Help(merge::USAGE)),
         ["help", "uninstall", ..] => Some(Command::Help(af_install::uninstall::USAGE)),
         ["help", "pause", ..] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
         ["help", "resume", ..] => Some(Command::Help(lifecycle::RESUME_USAGE)),
@@ -398,6 +403,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["uninstall", ..] => Some(Command::Uninstall(args[1..].to_vec())),
         ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
         ["publish", rest @ ..] => publish::parse(rest).map(Command::Publish),
+        ["merge", rest @ ..] => merge::parse(rest).map(Command::Merge),
         ["tools", rest @ ..] => tools::parse_tools(rest).map(Command::Tools),
         ["reconcile", ..] => Some(Command::Reconcile(args[1..].to_vec())),
         ["spec", rest @ ..] => recorder::parse_spec(rest).map(Command::Recorder),
@@ -484,6 +490,7 @@ fn strip_leading_project_args(mut args: &[String]) -> &[String] {
 fn is_help_request(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         Some("help" | "--help" | "-h") => true,
+        Some("merge") => matches!(args, [_, flag] if matches!(flag.as_str(), "--help" | "-h")),
         Some("skill") => skill_cmd::is_help_args(&args[1..]),
         Some("stack") => stack_staging::is_help_args(&args[1..]),
         Some("pause" | "resume") => {
@@ -867,7 +874,8 @@ fn run(command: &Command, pause_request_lock: &mut Option<scope::PauseRequestLoc
             | Command::Stack(_)
             | Command::Skill(_)
             | Command::Publish(_)
-    ) {
+    ) || matches!(command, Command::Merge(opts) if !opts.is_helper())
+    {
         reconcile::sweep_current_repo();
     }
     match command {
@@ -913,6 +921,7 @@ fn run(command: &Command, pause_request_lock: &mut Option<scope::PauseRequestLoc
         Command::Uninstall(args) => uninstall(args),
         Command::Status(sel) if sel.board => board::status_board_cmd(sel),
         Command::Publish(opts) => publish::run(opts),
+        Command::Merge(opts) => merge::run(opts),
         Command::Tools(cmd) => tools::run(cmd),
         Command::Reconcile(args) => reconcile::run_cmd(args),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
@@ -992,9 +1001,13 @@ fn main() -> ExitCode {
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
         // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
-        let required_cap = (!seams::disabled("relay_capability")).then_some("afdesk/1");
+        let required_caps: &[&str] = match args[0].as_str() {
+            _ if seams::disabled("relay_capability") => &[],
+            "merge" => &["afdesk/1", "afdesk/3"],
+            _ => &["afdesk/1"],
+        };
         let relay = match std::env::current_dir() {
-            Ok(cwd) => af_install::relay_with_cap(&cwd, required_cap),
+            Ok(cwd) => af_install::relay_with_caps(&cwd, required_caps),
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
         };
         let (word, why) = match relay {

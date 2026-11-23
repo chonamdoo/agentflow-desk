@@ -155,6 +155,10 @@ pub fn relay(cwd: &Path) -> Relay {
 /// Resolve relay target like [`relay`], additionally enforcing `required_cap`
 /// against `kit.json`'s `kit.capabilities` (CONTRACTS.md §14).
 pub fn relay_with_cap(cwd: &Path, required_cap: Option<&str>) -> Relay {
+    relay_with_caps(cwd, required_cap.as_slice())
+}
+
+pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
     match af_git::task::journal::managed_cwd(cwd) {
         Ok(Some(_)) => return Relay::Unverified("managed task data cannot supply a controller installation; use the registered controller workspace".into()),
         Err(_) => return Relay::Unverified("managed task registration cannot be verified; use the controller workspace for status or recovery".into()),
@@ -187,8 +191,8 @@ pub fn relay_with_cap(cwd: &Path, required_cap: Option<&str>) -> Relay {
                         _ => false,
                     };
                     if same_repo {
-                        if let Some(cap) = required_cap
-                            && !record.has_capability(cap)
+                        if let Some(&cap) =
+                            required_caps.iter().find(|&&c| !record.has_capability(c))
                         {
                             return Relay::KitTooOld {
                                 required: cap.to_owned(),
@@ -233,9 +237,7 @@ pub fn relay_with_cap(cwd: &Path, required_cap: Option<&str>) -> Relay {
             }
             match launcher::verify_binary(&record) {
                 Ok(file) => {
-                    if let Some(cap) = required_cap
-                        && !record.has_capability(cap)
-                    {
+                    if let Some(&cap) = required_caps.iter().find(|&&c| !record.has_capability(c)) {
                         return Relay::KitTooOld {
                             required: cap.to_owned(),
                             installed: record

@@ -1634,6 +1634,21 @@ impl TimedLock {
         deadline: Instant,
         policy: HolderKillPolicy,
     ) -> Result<Self, LockError> {
+        Self::acquire_inner(lock_path, verb, Some(deadline), policy)
+    }
+
+    pub(crate) fn try_acquire(lock_path: &Path, verb: &str) -> Result<Self, LockError> {
+        Self::acquire_inner(lock_path, verb, None, HolderKillPolicy::Never)
+    }
+
+    fn acquire_inner(
+        lock_path: &Path,
+        verb: &str,
+        deadline: Option<Instant>,
+        policy: HolderKillPolicy,
+    ) -> Result<Self, LockError> {
+        let nonblocking = deadline.is_none();
+        let deadline = deadline.unwrap_or_else(Instant::now);
         let parent = lock_path.parent().ok_or_else(|| {
             LockError::Io(io::Error::other(format!(
                 "lock path {} has no parent",
@@ -1708,7 +1723,7 @@ impl TimedLock {
             );
             LockError::Busy(detail)
         };
-        if Instant::now() >= deadline {
+        if !nonblocking && Instant::now() >= deadline {
             return Err(busy_err());
         }
 
@@ -1719,7 +1734,7 @@ impl TimedLock {
 
         loop {
             let now = Instant::now();
-            if now >= deadline {
+            if !nonblocking && now >= deadline {
                 return Err(busy_err());
             }
             let mut next_wake = deadline;
@@ -1776,7 +1791,7 @@ impl TimedLock {
             }
 
             let now = Instant::now();
-            if now >= deadline {
+            if nonblocking || now >= deadline {
                 return Err(busy_err());
             }
             if !matches!(policy, HolderKillPolicy::Never) {

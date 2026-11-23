@@ -187,7 +187,11 @@ fn run_dir_is_real_dir(common: &Path, run: &str) -> bool {
     open_run_dirfd_nofollow(common, run).is_ok()
 }
 
-fn read_regular_in_dirfd(dir_fd: &OwnedFd, name: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_regular_in_dirfd(
+    dir_fd: &OwnedFd,
+    name: &str,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
     let fd = openat(
         dir_fd,
         name,

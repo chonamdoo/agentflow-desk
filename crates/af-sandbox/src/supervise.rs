@@ -35,6 +35,10 @@ pub const KILL_GRACE: Duration = Duration::from_secs(5);
 const KILL_REAP_LIMIT: Duration = Duration::from_secs(5);
 
 const POLL_INTERVAL_MS: libc::c_int = 20;
+const LEADER_EXIT_PROBE_LIMIT: Duration = Duration::from_millis(20);
+const MAX_DRAIN_PER_TICK: usize = 64 * 1024;
+const FINAL_DRAIN_TIME: Duration = Duration::from_millis(200);
+const FINAL_DRAIN_BYTES_EACH: usize = 256 * 1024;
 
 /// Supervision limits.
 #[derive(Clone, Copy, Debug)]
@@ -66,9 +70,10 @@ pub struct Outcome {
     /// Descendants that had left the group were found (and killed) after it
     /// was gone — the command did not end with its own process group.
     pub escaped: bool,
-    /// The supervisor was interrupted (SIGINT·SIGTERM·SIGHUP with
-    /// [`interrupt_handlers`] installed) and ended the command itself.
+    /// The supervisor ended the command after interruption or controller exit.
     pub interrupted: bool,
+    /// A descendant still held an output pipe after the main process exited.
+    pub leftover_output_pipes: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -380,26 +385,16 @@ impl Stream {
         }
     }
 
-    /// Read what is available without blocking. Closes the stream on EOF.
-    fn drain(&mut self, limit: usize) {
-        let _ = self.drain_inner(limit, usize::MAX);
-    }
-
     /// Read at most `max_bytes` without blocking so a continuous pipe flood
     /// cannot starve `waitpid()`, `getppid()`, `INTERRUPTED`, or timeout checks.
     /// Returns `(bytes_read, hit_cap)`.
-    #[cfg(target_os = "linux")]
     fn drain_bounded(&mut self, limit: usize, max_bytes: usize) -> (usize, bool) {
-        self.drain_inner(limit, max_bytes)
-    }
-
-    fn drain_inner(&mut self, limit: usize, max_bytes: usize) -> (usize, bool) {
         let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
             return (0, false);
         };
         let mut buf = [0u8; 65536];
         let mut total_read = 0usize;
-        loop {
+        for _ in 0..16 {
             if total_read >= max_bytes {
                 return (total_read, true);
             }
@@ -423,10 +418,34 @@ impl Stream {
             }
             match errno() {
                 libc::EINTR => continue,
-                _ => return (total_read, false),
+                libc::EAGAIN => return (total_read, false),
+                _ => {
+                    self.truncated = true;
+                    self.fd = None;
+                    return (total_read, false);
+                }
             }
         }
+        (total_read, true)
     }
+
+    fn writer_closed(&self) -> bool {
+        let Some(fd) = self.fd.as_ref() else {
+            return true;
+        };
+        let mut poll_fd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll_fd` is a valid writable pollfd.
+        (unsafe { libc::poll(&mut poll_fd, 1, 0) }) == 1 && poll_fd.revents & libc::POLLHUP != 0
+    }
+}
+
+fn drain_output_batch(out: &mut Stream, err: &mut Stream, limit: usize, batch: usize) {
+    out.drain_bounded(limit, batch);
+    err.drain_bounded(limit, batch);
 }
 
 fn wait_readable(streams: &[&Stream], timeout_ms: libc::c_int) {
@@ -458,6 +477,31 @@ struct Group {
 }
 
 impl Group {
+    fn exited_unreaped(&self) -> io::Result<bool> {
+        // Keep the exited leader's PID reserved until the helper has sent its
+        // final group signal.
+        // SAFETY: waitid observes only our child, and writes into valid siginfo.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                self.pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) == 0
+            {
+                Ok(info.si_pid() != 0)
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     /// Reap every exited member of the group (the child itself and
     /// descendants re-parented to this subreaper).
     fn reap(&mut self) {
@@ -934,6 +978,20 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
+/// Spawn `cmd` in a new session (`setsid`) and collect its output.
+pub fn output_in_new_session(mut cmd: Command) -> io::Result<std::process::Output> {
+    // SAFETY: `setsid()` is async-signal-safe and requires only that the child is not a process group leader.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.output()
+}
+
 /// Terminate an entire process group (`kill(-pid, SIGKILL)`) when `pid > 1` (#168 M2).
 pub fn kill_pgrp(pid: u32) {
     if pid <= 1 {
@@ -1012,6 +1070,36 @@ pub fn current_user_login_shell() -> Option<String> {
     }
 }
 
+pub fn named_user_home(login: &str) -> Option<std::path::PathBuf> {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    let login = CString::new(login).ok()?;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = [0u8; 16 * 1024];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: getpwnam_r에 유효한 쓰기 버퍼를 넘기고, 성공한 조회의 홈 경로만 버퍼가 살아 있는 동안 복사한다.
+    unsafe {
+        if libc::getpwnam_r(
+            login.as_ptr(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        ) != 0
+            || result.is_null()
+            || (*result).pw_dir.is_null()
+        {
+            return None;
+        }
+        let path = PathBuf::from(OsStr::from_bytes(
+            CStr::from_ptr((*result).pw_dir).to_bytes(),
+        ));
+        path.is_absolute().then_some(path)
+    }
+}
+
 /// Whether an interrupt arrived since the handlers were installed.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
@@ -1037,7 +1125,36 @@ pub fn run_observed<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner::<_, ()>(command, limits, confine, on_start, None, true)
+    run_inner::<_, ()>(command, limits, confine, on_start, None, true, None)
+}
+
+pub enum ParentRun {
+    NotStarted(Option<io::Error>),
+    Started(io::Result<Outcome>),
+}
+
+/// Supervise a command in a helper that must stop its owned descendants if
+/// its controller exits. The helper stays alive to complete bounded cleanup.
+/// As with [`run`], the helper must have no other children.
+pub fn run_for_parent(command: Command, limits: Limits, parent: rustix::process::Pid) -> ParentRun {
+    let mut started = false;
+    let result = run_inner::<_, ()>(
+        command,
+        limits,
+        || Ok(()),
+        &mut |_, _| started = true,
+        None,
+        true,
+        Some(parent),
+    );
+    if started {
+        return ParentRun::Started(result);
+    }
+    let error = match result {
+        Ok(outcome) => outcome.spawn_errno.map(io::Error::from_raw_os_error),
+        Err(error) => Some(error),
+    };
+    ParentRun::NotStarted(error)
 }
 
 /// Grade A in-worker-leaf execution (CONTRACTS.md §4.3(3)): runs `command` in
@@ -1052,7 +1169,7 @@ pub fn run_observed_pgid_only<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner::<_, ()>(command, limits, confine, on_start, None, false)
+    run_inner::<_, ()>(command, limits, confine, on_start, None, false, None)
 }
 
 /// An identified child waiting before confinement and exec.
@@ -1104,7 +1221,15 @@ pub(crate) fn run_admitted_with_guard<F, G>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner(command, limits, confine, &mut |_, _| {}, Some(admit), true)
+    run_inner(
+        command,
+        limits,
+        confine,
+        &mut |_, _| {},
+        Some(admit),
+        true,
+        None,
+    )
 }
 
 /// Standard stream handling for Grade A leaf admission (CONTRACTS.md §4.5, M0 K2).
@@ -2508,7 +2633,6 @@ impl Drop for LeafPostCleanupGuard<'_, '_> {
 /// hang supervisor exit. Subtracts actual bytes read (`n`) and sets
 /// `truncated = true` if reading stops due to cap or deadline before EOF
 /// (preserving regression ledger #186).
-#[cfg(target_os = "linux")]
 fn drain_final_bounded(
     out: &mut Stream,
     err: &mut Stream,
@@ -2880,10 +3004,6 @@ fn run_leaf_inner<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    const MAX_DRAIN_PER_TICK: usize = 64 * 1024;
-    const FINAL_DRAIN_TIME: Duration = Duration::from_millis(200);
-    const FINAL_DRAIN_BYTES_EACH: usize = 256 * 1024;
-
     // Capture observed parent PID and unified overall deadline at the VERY TOP
     // of entry (before `LeafSpawnLock` or `boot_epoch`) so parent death during
     // startup is never masked by reparenting.
@@ -3176,6 +3296,7 @@ where
         unreaped: !cleanup_status.emptied,
         escaped: false,
         interrupted: was_interrupted,
+        leftover_output_pipes: false,
         quiescent: cleanup_status.emptied && cleanup_status.removed && child_status.is_some(),
         stdout: out.kept,
         stderr: err.kept,
@@ -3189,6 +3310,7 @@ fn run_inner<F, G>(
     on_start: &mut dyn FnMut(u32, Option<u64>),
     admit: Option<Admission<'_, G>>,
     use_subreaper: bool,
+    controller: Option<rustix::process::Pid>,
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
@@ -3235,6 +3357,13 @@ where
         })
     };
 
+    let parent_exited = || controller.is_some_and(|pid| rustix::process::getppid() != Some(pid));
+    if parent_exited() {
+        return Ok(Outcome {
+            interrupted: true,
+            ..Outcome::default()
+        });
+    }
     let spawned = if let Some(admit) = admit {
         spawn_admitted(
             command,
@@ -3266,8 +3395,14 @@ where
     let mut out = Stream::new(child.stdout.take().map(OwnedFd::from));
     let mut err = Stream::new(child.stderr.take().map(OwnedFd::from));
     for stream in [&out, &err] {
-        if let Some(fd) = &stream.fd {
-            set_nonblocking(fd.as_raw_fd())?;
+        if let Some(fd) = &stream.fd
+            && let Err(error) = set_nonblocking(fd.as_raw_fd())
+        {
+            if controller.is_some() {
+                kill_pgrp(pid);
+                let _ = kill_remaining_children(KILL_REAP_LIMIT);
+            }
+            return Err(error);
         }
     }
     let mut group = Group {
@@ -3278,12 +3413,47 @@ where
     let mut timed_out = false;
     let mut was_interrupted = false;
     let mut unreaped = false;
+    let mut leftover_output_pipes = false;
+    let mut leader_stop_at = None;
     let mut phase = Phase::Running;
     loop {
-        out.drain(limits.output_limit);
-        err.drain(limits.output_limit);
-        group.reap();
+        drain_output_batch(&mut out, &mut err, limits.output_limit, MAX_DRAIN_PER_TICK);
         let now = Instant::now();
+        if controller.is_some() && matches!(phase, Phase::Running) {
+            let exited = match group.exited_unreaped() {
+                Ok(exited) => exited,
+                Err(error) => {
+                    if error.raw_os_error() != Some(libc::ECHILD) {
+                        kill_pgrp(pid);
+                    }
+                    let _ = kill_remaining_children(KILL_REAP_LIMIT);
+                    return Err(error);
+                }
+            };
+            if !exited && leader_stop_at.is_none() {
+                was_interrupted = parent_exited();
+                timed_out = now.duration_since(started) >= limits.timeout;
+                if was_interrupted || timed_out {
+                    // SAFETY: this is the owned child PID, kept unreaped for group cleanup.
+                    unsafe { libc::kill(group.pid, libc::SIGKILL) };
+                    leader_stop_at = Some(now);
+                    continue;
+                }
+            }
+            if !exited
+                && leader_stop_at.is_none_or(|at| now.duration_since(at) < LEADER_EXIT_PROBE_LIMIT)
+            {
+                wait_readable(&[&out, &err], POLL_INTERVAL_MS);
+                continue;
+            }
+            leftover_output_pipes = !out.writer_closed() || !err.writer_closed();
+            signal_group(group.pgid, libc::SIGKILL);
+            phase = Phase::Terminating {
+                term_at: now,
+                kill_at: Some(now),
+            };
+        }
+        group.reap();
         match phase {
             Phase::Running => {
                 if interrupted() && group.status.is_none() {
@@ -3337,8 +3507,13 @@ where
     if !gone {
         unreaped = true;
     }
-    out.drain(limits.output_limit);
-    err.drain(limits.output_limit);
+    drain_final_bounded(
+        &mut out,
+        &mut err,
+        limits.output_limit,
+        FINAL_DRAIN_TIME,
+        FINAL_DRAIN_BYTES_EACH,
+    );
     // Never wait on the std handle: the child was reaped above.
     drop(child);
 
@@ -3359,6 +3534,7 @@ where
         unreaped,
         escaped,
         interrupted: was_interrupted,
+        leftover_output_pipes,
         quiescent: gone && group.status.is_some() && (!use_subreaper || no_children()),
         stdout: out.kept,
         stderr: err.kept,
@@ -3439,26 +3615,36 @@ mod tests {
     }
 
     #[test]
-    fn stream_keeps_at_most_the_limit_and_flags_truncation() {
+    fn supervision_batch_caps_each_stream_and_preserves_eof() {
         use std::io::Write as _;
-        let (reader, mut writer) = std::io::pipe().expect("pipe");
-        let fd = OwnedFd::from(reader);
-        set_nonblocking(fd.as_raw_fd()).expect("nonblocking");
-        writer.write_all(b"fixture-output").expect("write");
-        let mut stream = Stream::new(Some(fd));
-        stream.drain(7);
-        assert_eq!(stream.kept, b"fixture");
-        assert!(stream.truncated);
-        assert!(stream.fd.is_some(), "still open while the writer lives");
-        drop(writer);
-        stream.drain(7);
-        assert!(stream.fd.is_none(), "EOF closes the stream");
+        let (stdout, mut stdout_writer) = std::io::pipe().expect("stdout pipe");
+        let (stderr, mut stderr_writer) = std::io::pipe().expect("stderr pipe");
+        set_nonblocking(stdout.as_raw_fd()).expect("nonblocking stdout");
+        set_nonblocking(stderr.as_raw_fd()).expect("nonblocking stderr");
+        stdout_writer.write_all(b"stdout-a-stdout-b").unwrap();
+        stderr_writer.write_all(b"stderr-a-stderr-b").unwrap();
+        let mut out = Stream::new(Some(OwnedFd::from(stdout)));
+        let mut err = Stream::new(Some(OwnedFd::from(stderr)));
+        drain_output_batch(&mut out, &mut err, 12, 8);
+        assert_eq!(out.kept, b"stdout-a");
+        assert_eq!(err.kept, b"stderr-a");
+        assert!(!out.writer_closed());
+        assert!(!err.writer_closed());
+        drop(stdout_writer);
+        drop(stderr_writer);
+        assert!(out.writer_closed() && out.fd.is_some());
+        assert!(err.writer_closed() && err.fd.is_some());
+        drain_output_batch(&mut out, &mut err, 12, 16);
+        assert_eq!(out.kept, b"stdout-a-std");
+        assert_eq!(err.kept, b"stderr-a-std");
+        assert!(out.truncated && out.fd.is_none());
+        assert!(err.truncated && err.fd.is_none());
 
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         writer.write_all(b"short").expect("write");
         drop(writer);
         let mut quiet = Stream::new(Some(OwnedFd::from(reader)));
-        quiet.drain(7);
+        quiet.drain_bounded(7, 8);
         assert_eq!(quiet.kept, b"short");
         assert!(!quiet.truncated);
     }

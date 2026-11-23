@@ -337,6 +337,7 @@ def popen_af_env(
     stdin=subprocess.DEVNULL,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
+    start_new_session: bool = False,
 ) -> subprocess.Popen[str]:
     bin_path = _resolve_binary(binary)
     proc_env = _build_env(env, state_root=state_root, home=home)
@@ -347,6 +348,7 @@ def popen_af_env(
         stdin=stdin,
         stdout=stdout,
         stderr=stderr,
+        start_new_session=start_new_session,
         umask=0o022,
         text=True,
     )
