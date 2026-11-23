@@ -4733,6 +4733,84 @@ const SKIP_MARKERS: [&str; 6] = [
     "@skip",
 ];
 
+fn parse_name_status_z(status: &[u8], test_patterns: &[String]) -> (Vec<String>, Vec<String>) {
+    let fields: Vec<&[u8]> = status
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .collect();
+    let mut raw_changed: Vec<&[u8]> = Vec::new();
+    let mut raw_deleted: Vec<&[u8]> = Vec::new();
+    for pair in fields.chunks_exact(2) {
+        let kind = pair[0];
+        let path = pair[1];
+        let encoded = af_core::paths::encode(path);
+        if kind.starts_with(b"D") && af_evidence::glob::any(test_patterns, &encoded) {
+            raw_deleted.push(path);
+        }
+        raw_changed.push(path);
+    }
+    raw_changed.sort_unstable();
+    raw_changed.dedup();
+    raw_deleted.sort_unstable();
+    raw_deleted.dedup();
+    (
+        raw_changed
+            .into_iter()
+            .map(af_core::paths::encode)
+            .collect(),
+        raw_deleted
+            .into_iter()
+            .map(af_core::paths::encode)
+            .collect(),
+    )
+}
+
+fn parse_test_diff_flags(diff: &[u8], test_patterns: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut skips: Vec<String> = Vec::new();
+    let mut asserts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    let (mut file, mut in_hunk) = (String::new(), false);
+    for raw_line in diff.split(|b| *b == b'\n') {
+        if raw_line.starts_with(b"diff --git ") {
+            in_hunk = false;
+            file.clear();
+            continue;
+        }
+        if !in_hunk {
+            if let Some(path) = raw_line.strip_prefix(b"+++ b/") {
+                file = af_core::paths::encode(path);
+            } else if raw_line.starts_with(b"@@") {
+                in_hunk = true;
+            }
+            continue;
+        }
+        let line = String::from_utf8_lossy(raw_line);
+        if line.starts_with("@@")
+            || file.is_empty()
+            || !af_evidence::glob::any(test_patterns, &file)
+        {
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            if SKIP_MARKERS.iter().any(|m| added.contains(m)) && !skips.contains(&file) {
+                skips.push(file.clone());
+            }
+            if added.contains("assert") {
+                *asserts.entry(file.clone()).or_insert(0) += 1;
+            }
+        } else if let Some(removed) = line.strip_prefix('-')
+            && removed.contains("assert")
+        {
+            *asserts.entry(file.clone()).or_insert(0) -= 1;
+        }
+    }
+    let weakened: Vec<String> = asserts
+        .into_iter()
+        .filter(|(_, n)| *n < 0)
+        .map(|(f, _)| f)
+        .collect();
+    (skips, weakened)
+}
+
 /// `evidence.integrity` for `sha` (§9 integrity, v2.10.14): the diff
 /// `base_oid..sha` with fixed options — deleted test paths, skip/xfail
 /// markers added in test paths, assert lines lost in test paths, changed
@@ -4762,26 +4840,13 @@ fn integrity_fact(
                 "-z",
                 "--no-renames",
                 "--no-ext-diff",
+                "--ignore-submodules=none",
                 &base,
                 sha,
             ],
         )
         .ok()?;
-    let fields: Vec<String> = status
-        .split(|b| *b == 0)
-        .filter(|f| !f.is_empty())
-        .map(|f| String::from_utf8_lossy(f).into_owned())
-        .collect();
-    let mut changed = Vec::new();
-    let mut deleted = Vec::new();
-    for pair in fields.chunks(2) {
-        if let [kind, path] = pair {
-            if kind.starts_with('D') && af_evidence::glob::any(&tests, path) {
-                deleted.push(path.clone());
-            }
-            changed.push(path.clone());
-        }
-    }
+    let (changed, deleted) = parse_name_status_z(&status, &tests);
     let diff = cx
         .ctl
         .observe(
@@ -4793,49 +4858,13 @@ fn integrity_fact(
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
+                "--ignore-submodules=none",
                 &base,
                 sha,
             ],
         )
         .ok()?;
-    let mut skips: Vec<String> = Vec::new();
-    let mut asserts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-    let (mut file, mut in_hunk) = (String::new(), false);
-    for line in String::from_utf8_lossy(&diff).lines() {
-        if line.starts_with("diff --git ") {
-            in_hunk = false;
-            file.clear();
-            continue;
-        }
-        if !in_hunk {
-            if let Some(path) = line.strip_prefix("+++ b/") {
-                file = path.to_owned();
-            } else if line.starts_with("@@") {
-                in_hunk = true;
-            }
-            continue;
-        }
-        if line.starts_with("@@") || file.is_empty() || !af_evidence::glob::any(&tests, &file) {
-            continue;
-        }
-        if let Some(added) = line.strip_prefix('+') {
-            if SKIP_MARKERS.iter().any(|m| added.contains(m)) && !skips.contains(&file) {
-                skips.push(file.clone());
-            }
-            if added.contains("assert") {
-                *asserts.entry(file.clone()).or_insert(0) += 1;
-            }
-        } else if let Some(removed) = line.strip_prefix('-')
-            && removed.contains("assert")
-        {
-            *asserts.entry(file.clone()).or_insert(0) -= 1;
-        }
-    }
-    let weakened: Vec<String> = asserts
-        .into_iter()
-        .filter(|(_, n)| *n < 0)
-        .map(|(f, _)| f)
-        .collect();
+    let (skips, weakened) = parse_test_diff_flags(&diff, &tests);
     let compositions: Vec<String> = changed
         .iter()
         .filter(|p| {
@@ -4910,6 +4939,7 @@ fn integrity_fact(
     } else {
         af_evidence::write_scope::violations(&changed, &scope)
     };
+    let target = af_evidence::judge::target_changed(&changed);
     let mut flags = Map::new();
     for (name, paths) in [
         ("test_deleted", deleted),
@@ -4918,6 +4948,7 @@ fn integrity_fact(
         ("composition_changed", compositions),
         ("team_pin_changed", team),
         ("write_scope_violation", outside),
+        ("verification_target_changed", target),
     ] {
         if !paths.is_empty() {
             flags.insert(name.to_owned(), json!({"paths": paths}));
@@ -7808,5 +7839,48 @@ mod k30_r4_tests {
         assert!(d_unset.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod integrity_path_tests {
+    use super::*;
+
+    #[test]
+    fn non_utf8_and_percent_paths_are_encoded_ordered_and_distinct() {
+        let mut status = Vec::new();
+        for entry in [
+            b"M\0.agent-flow/profiles/bad\xff.yaml\0".as_slice(),
+            b"M\0.agent-flow/profiles/bad\xfe.yaml\0".as_slice(),
+            b"M\0.agent-flow/profiles/a.yaml\0".as_slice(),
+            b"A\0.agent-flow/profiles/100%.yaml\0".as_slice(),
+            b"D\0tests/bad\xff.py\0".as_slice(),
+            b"D\0tests/bad\xfe.py\0".as_slice(),
+        ] {
+            status.extend_from_slice(entry);
+        }
+        let tests = vec!["tests/**".to_owned()];
+        let (changed, deleted) = parse_name_status_z(&status, &tests);
+        assert_eq!(
+            changed,
+            vec![
+                ".agent-flow/profiles/100%25.yaml",
+                ".agent-flow/profiles/a.yaml",
+                ".agent-flow/profiles/bad%FE.yaml",
+                ".agent-flow/profiles/bad%FF.yaml",
+                "tests/bad%FE.py",
+                "tests/bad%FF.py",
+            ]
+        );
+        assert_eq!(deleted, vec!["tests/bad%FE.py", "tests/bad%FF.py"]);
+        assert_eq!(
+            af_evidence::judge::target_changed(&changed),
+            vec![
+                ".agent-flow/profiles/100%25.yaml",
+                ".agent-flow/profiles/a.yaml",
+                ".agent-flow/profiles/bad%FE.yaml",
+                ".agent-flow/profiles/bad%FF.yaml",
+            ]
+        );
     }
 }

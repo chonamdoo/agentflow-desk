@@ -1261,9 +1261,11 @@ def test_replay_names_the_running_and_the_pinned_kit_version(af_bin: Path, repo:
     """원장 해당 없음 — 설계 §6 `replay`(실행 kit과 pin `kit_version` 병기, v2.10)."""
     from release_helpers import workspace_version
 
-    _, body = _final(af_bin, repo, lf.base_run())
+    records = [lf.run_created(kit_version="2.0.0-alpha.0"), *lf.base_run()[1:]]
+    _, body = _final(af_bin, repo, records)
     root = Path(__file__).resolve().parent.parent
     assert body["kit_version"] == {"running": workspace_version(root), "pinned": "2.0.0-alpha.0"}
+    assert body["kit_version"]["running"] != body["kit_version"]["pinned"]
 
 
 def _replace_lock(directory: Path, how: str) -> None:
