@@ -138,9 +138,10 @@ describe("killTree on Windows", () => {
         return tableCalls === 1 ? opts.before : (opts.after ?? opts.before);
       },
       posixTable: async () => [],
-      killProcess: (pid) => {
+      terminateWindowsProcess: async ({ pid }) => {
         killed.push(pid);
         alive.delete(pid);
+        return opts.now ?? 20_000;
       },
       signal: () => {},
     };
@@ -273,6 +274,69 @@ describe("killTree on Windows", () => {
     expect(await stop()).toBeUndefined();
     expect(killed).toEqual([root.pid, late.pid, last.pid]);
     expect(rows).toEqual([unrelated]);
+  });
+
+  it("never persists new descendants from a mixed CIM inventory before the root is rechecked", async () => {
+    const exactRow = (pid: number, ppid: number, offset: number): ProcessEntry => ({
+      ...row(pid, ppid, 1_700_000_000_000 + offset),
+      windowsCreationTime: String(133444736000000000n + BigInt(offset) * 10_000n),
+    });
+    const root = exactRow(100, 1, 0);
+    const known = exactRow(300, root.pid, 1_000);
+    const replacement = exactRow(root.pid, 1, 3_000);
+    const unrelated = exactRow(301, replacement.pid, 3_500);
+    let now = 1_700_000_004_000;
+    let elapsed = 0;
+    let inventory = [root, known];
+    let saved: TreeCleanup | undefined;
+    const windowsTable = vi.fn(async () => inventory);
+    const terminateWindowsProcess = vi.fn(async (target: ProcessEntry) => {
+      if (target.pid === root.pid) throw new Error("Windows process operation timed out");
+      inventory = inventory.filter((entry) => entry.pid !== target.pid);
+      return now;
+    });
+    const ops: KillTreeOps = {
+      ...makeOps({ before: [] }),
+      now: () => now,
+      windowsNow: () => elapsed,
+      isAlive: (pid) => inventory.some((entry) => entry.pid === pid),
+      sleep: async (ms) => {
+        elapsed += ms;
+      },
+      windowsTable,
+      signalTable: async () => inventory,
+      terminateWindowsProcess,
+    };
+    const stop = () =>
+      killTree(root.pid, 0, undefined, {
+        ops,
+        waitForTreeMs: 5_000,
+        verifiedRoot: root,
+        cleanup: {
+          previous: saved,
+          save: (state: TreeCleanup) => {
+            saved = state;
+          },
+        },
+      });
+
+    expect(await stop()).toBe(false);
+    expect(saved?.windowsRootTerminationRequested).toBe(true);
+    now += 20_000;
+    windowsTable.mockImplementationOnce(async () => {
+      now -= 19_000;
+      inventory = [replacement, known, unrelated];
+      return [root, known, unrelated];
+    });
+    expect(await stop()).toBe(false);
+    expect(saved?.known.map((entry) => entry.pid)).toEqual([root.pid, known.pid]);
+
+    expect(await stop()).toBeUndefined();
+    expect(terminateWindowsProcess.mock.calls.map(([entry]) => entry.pid)).toEqual([
+      root.pid,
+      known.pid,
+    ]);
+    expect(inventory).toEqual([replacement, unrelated]);
   });
 
   it.each([
@@ -455,7 +519,6 @@ describe("killTree on POSIX", () => {
       sleep: async () => {},
       windowsTable: async () => [],
       posixTable: async () => [reused],
-      killProcess: () => {},
       signal: (pid) => {
         signals.push(pid);
       },
@@ -503,7 +566,6 @@ describe("killTree on POSIX", () => {
         },
         windowsTable: async () => [],
         posixTable: async () => [current, unrelated],
-        killProcess: () => {},
         signal: (pid, signal) => signals.push([pid, signal]),
       };
       expect(
@@ -549,7 +611,6 @@ describe("killTree on POSIX", () => {
         return inventory;
       },
       signalTable: async () => [{ ...root, startedAt: 20_001 }],
-      killProcess: () => {},
       signal: (pid, signal) => signals.push([pid, signal]),
     };
     const tryCleanup = () =>
@@ -602,7 +663,6 @@ describe("killTree on POSIX", () => {
           }
           return rows;
         },
-        killProcess: () => {},
         signal: (pid, signal) => {
           signals.push([pid, signal]);
           if (pid === -root.pid) rows = rows.filter((row) => row.pid !== root.pid);
@@ -661,7 +721,6 @@ describe("killTree on POSIX", () => {
           }
           return rows;
         },
-        killProcess: () => {},
         signal: (pid, signal) => {
           signals.push([pid, signal]);
           if (pid === -root.pid && signal === "SIGTERM") {
@@ -747,7 +806,6 @@ describe("killTree on POSIX", () => {
                 { ...child, ppid: 1, startedAt: survivorStartedAt },
                 { ...child, pid: 400, ppid: 1, startedAt: 17_000 },
               ],
-        killProcess: () => {},
         signal: (target, signal) => signaled.push({ target, signal }),
       };
       await killTree(100, 50, undefined, { ops });
@@ -778,7 +836,6 @@ describe("killTree on POSIX", () => {
       },
       windowsTable: async () => [],
       posixTable: async () => rows,
-      killProcess: () => {},
       signal: (target, signal) => {
         signaled.push({ target, signal });
         if (signal === "SIGKILL") alive.delete(target);
@@ -813,7 +870,6 @@ describe("killTree on POSIX", () => {
         windowsTable: async () => [],
         posixTable: async () =>
           snapshots++ === 0 && !initiallyPresent ? rows.filter(({ pid }) => pid !== 101) : rows,
-        killProcess: () => {},
         signal: (pid, signal) => signals.push([pid, signal]),
       };
       await killTree(100, 0, undefined, { ops });
@@ -854,7 +910,6 @@ describe("killTree on POSIX", () => {
         reads += 1;
         return reads === 1 ? before : after;
       },
-      killProcess: () => {},
       signal: (target, signal) => {
         signaled.push({ target, signal });
       },
@@ -894,7 +949,6 @@ describe("killTree on POSIX", () => {
           reads += 1;
           return reads === 1 && !initialReuse ? before : after;
         },
-        killProcess: () => {},
         signal: (target, signal) => {
           signaled.push({ target, signal });
         },
@@ -934,7 +988,6 @@ describe("killTree on POSIX", () => {
         signals.length === 0
           ? [root]
           : [{ pid: 300, ppid: 1, startedAt: null, pgid: 100, sessionId: "100" }],
-      killProcess: () => {},
       signal: (pid, signal) => signals.push([pid, signal]),
     };
     expect(await killTree(100, 0, undefined, { ops, waitForTreeMs: 0 })).toBe(false);
@@ -965,7 +1018,6 @@ describe("killTree on POSIX", () => {
       },
       windowsTable: async () => [],
       posixTable: async () => current,
-      killProcess: () => {},
       signal: (pid, signal) => {
         signals.push([pid, signal]);
         current = signal === "SIGTERM" ? [child, other] : [other];
@@ -1001,7 +1053,6 @@ describe("killTree on POSIX", () => {
       },
       windowsTable: async () => [],
       posixTable: async () => [afterGap],
-      killProcess: () => {},
       signal: (pid, signal) => signals.push([pid, signal]),
     };
     const cleanup = {
@@ -1050,7 +1101,6 @@ describe("killTree on POSIX", () => {
         },
         windowsTable: async () => [],
         posixTable: async () => current,
-        killProcess: () => {},
         signal: (pid, signal) => {
           signals.push([pid, signal]);
           if (pid === -100) current = [{ ...anchor, ppid: 1 }, child, other];
@@ -1110,7 +1160,6 @@ describe("killTreeAndOrphans on POSIX", () => {
         for (const { pid } of current) live.add(pid);
         return current;
       },
-      killProcess: () => {},
       signal: (pid, name) => {
         signals.push([pid, name]);
         if (name === "SIGKILL") live.delete(pid);
@@ -1124,8 +1173,10 @@ describe("killTreeAndOrphans on POSIX", () => {
       },
       isAlive: internal.isAlive,
       now: internal.now,
+      killProcess: (pid) => {
+        throw new Error(`Unexpected PID-only termination of ${pid}`);
+      },
       killTree: (pid, graceMs, verify) => killTree(pid, graceMs, verify, { ops: internal }),
-      killProcess: internal.killProcess,
     };
     return { ops, signals };
   }

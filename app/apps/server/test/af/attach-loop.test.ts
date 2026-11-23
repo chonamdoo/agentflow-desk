@@ -1556,6 +1556,7 @@ describe("AfAttachLoop", () => {
     expect(startCmd).toBeDefined();
     if (startCmd && startCmd.name === "session.start") {
       expect(startCmd.options.afScope?.afPath).toBe(fakeAfBin);
+      expect(startCmd.options.env?.AGENT_FLOW_STATE_ROOT).toBe(env.dir);
     }
   });
 

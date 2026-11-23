@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
+import { createAfInvoker } from "../af/invoke";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
 import { createAfRuntime } from "../af/runtime";
 import {
@@ -228,6 +229,9 @@ export function createServices(opts: ServicesOptions): AppServices {
   const flags = resolveAfdeskFlags(opts.afdeskFlags);
   const exec = opts.exec ?? runTool;
   const userHome = opts.userHome ?? homedir();
+  const afInvoker = opts.enableAfRuntime
+    ? createAfInvoker({ home: opts.paths.home, userHome })
+    : undefined;
   const runners = opts.runners ?? singleRunner(opts.runner);
   const sandboxes = opts.sandboxes ?? noSandboxes(opts.db, opts.runner);
   const utility =
@@ -276,6 +280,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     worktreesDir: opts.paths.worktrees,
     orchestratorDir: opts.paths.orchestrator,
     tokens: mcpTokens,
+    resolveAfStateRoot: afInvoker?.resolveStateRoot,
     git: gitBroker,
     sandboxes,
     log: opts.log,
@@ -465,10 +470,11 @@ export function createServices(opts: ServicesOptions): AppServices {
     paths: opts.paths,
     flags,
     afLegacyGuard: opts.afLegacyGuard,
-    afRuntime: opts.enableAfRuntime
+    afRuntime: afInvoker
       ? createAfRuntime({
           home: opts.paths.home,
           userHome,
+          invoker: afInvoker,
           runner: opts.runner,
           tokens: mcpTokens,
           launcher,

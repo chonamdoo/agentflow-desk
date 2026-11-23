@@ -3,6 +3,7 @@ import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { open, readdir, readFile, readlink } from "node:fs/promises";
 import { DARWIN_IDENTITY_QUERY } from "./darwin-identity-query";
 import type { ProcessRow } from "./inside";
+import { windowsCreationMicroseconds } from "./windows-process";
 
 /** Run a command for its output. With `partial`, a non-zero exit still returns what it printed. */
 function run(file: string, args: string[], timeoutMs = 30_000, partial = false): Promise<string> {
@@ -36,8 +37,13 @@ const time = (v: unknown) => {
   return Number.isFinite(ms) ? ms : null;
 };
 
+type WindowsCwd = { creationTime: string; cwd: string };
+
 /** Parse the JSON `WINDOWS_QUERY` prints (an array, or one object for a single process). */
-export function parseWindowsTable(json: string): ProcessRow[] {
+export function parseWindowsTable(
+  json: string,
+  cwds?: ReadonlyMap<number, WindowsCwd>,
+): ProcessRow[] {
   const trimmed = json.trim();
   if (!trimmed) return [];
   const parsed = JSON.parse(trimmed) as unknown;
@@ -52,23 +58,29 @@ export function parseWindowsTable(json: string): ProcessRow[] {
       k?: unknown;
     };
     if (typeof r.p !== "number") return [];
+    const creationTime = typeof r.k === "string" && /^\d{17,19}$/.test(r.k) ? r.k : undefined;
+    const observed = cwds?.get(r.p);
+    const sameGeneration =
+      creationTime &&
+      observed &&
+      windowsCreationMicroseconds(creationTime) ===
+        windowsCreationMicroseconds(observed.creationTime);
     return [
       {
         pid: r.p,
         ppid: typeof r.pp === "number" ? r.pp : 0,
         exe: text(r.e),
         commandLine: text(r.c),
-        cwd: null,
+        cwd: sameGeneration ? observed.cwd : null,
         startedAt: time(r.t),
-        ...(typeof r.k === "string" && /^\d{17,19}$/.test(r.k) ? { windowsCreationTime: r.k } : {}),
+        ...(creationTime ? { windowsCreationTime: creationTime } : {}),
       },
     ];
   });
 }
 
 /**
- * PowerShell: `pid<TAB>cwd` for every process whose working directory can be read. Windows
- * doesn't report it, so it is read from the process's own parameters block (64-bit and 32-bit
+ * The working directory is read from the process's own parameters block (64-bit and 32-bit
  * processes of the same user; others are skipped).
  */
 const WINDOWS_CWDS = `[Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -85,6 +97,7 @@ public static class CodedenCwd {
   [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int c, out IntPtr w, int l, out int r);
   [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(int a, bool i, int p);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
   [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr h, IntPtr a, byte[] b, IntPtr n, out IntPtr r);
   static byte[] Read(IntPtr h, long at, int n) {
     byte[] b = new byte[n]; IntPtr r;
@@ -94,6 +107,8 @@ public static class CodedenCwd {
     IntPtr h = OpenProcess(0x1010, false, pid);
     if (h == IntPtr.Zero) return null;
     try {
+      long created, exited, kernel, user;
+      if (!GetProcessTimes(h, out created, out exited, out kernel, out user)) return null;
       IntPtr wow; int r; int len; long buf;
       if (NtQueryInformationProcess(h, 26, out wow, IntPtr.Size, out r) != 0) return null;
       if (wow != IntPtr.Zero) {
@@ -109,14 +124,14 @@ public static class CodedenCwd {
       }
       if (len == 0 || len % 2 != 0) return null;
       byte[] t = Read(h, buf, len);
-      return t == null ? null : Encoding.Unicode.GetString(t);
+      return t == null ? null : pid + "\\t" + created + "\\t" + Encoding.Unicode.GetString(t);
     } finally { CloseHandle(h); }
   }
   public static string[] All() {
     List<string> o = new List<string>();
     if (IntPtr.Size != 8) return o.ToArray();
     foreach (Process p in Process.GetProcesses()) {
-      try { string d = Cwd(p.Id); if (d != null) o.Add(p.Id + "\\t" + d); } catch { } finally { p.Dispose(); }
+      try { string d = Cwd(p.Id); if (d != null) o.Add(d); } catch { } finally { p.Dispose(); }
     }
     return o.ToArray();
   }
@@ -124,14 +139,12 @@ public static class CodedenCwd {
 '@
 [CodedenCwd]::All()`;
 
-/** Parse the `pid<TAB>cwd` lines `WINDOWS_CWDS` prints into pid -> cwd. */
-export function parseWindowsCwds(output: string): Map<number, string> {
-  const cwds = new Map<number, string>();
+export function parseWindowsCwds(output: string): Map<number, WindowsCwd> {
+  const cwds = new Map<number, WindowsCwd>();
   for (const line of output.split(/\r?\n/)) {
-    const tab = line.indexOf("\t");
-    const pid = Number(line.slice(0, tab));
-    const cwd = line.slice(tab + 1);
-    if (tab > 0 && Number.isInteger(pid) && cwd) cwds.set(pid, cwd);
+    const [, rawPid, creationTime, cwd] = /^(\d+)\t(\d{17,19})\t(.+)$/.exec(line) ?? [];
+    const pid = Number(rawPid);
+    if (Number.isSafeInteger(pid) && creationTime && cwd) cwds.set(pid, { creationTime, cwd });
   }
   return cwds;
 }
@@ -149,15 +162,15 @@ async function windowsTable(pid?: number): Promise<ProcessRow[]> {
       : WINDOWS_QUERY.replace("Win32_Process", `Win32_Process -Filter "ProcessId = ${pid}"`);
   const args = ["-NoProfile", "-NonInteractive", "-Command", query];
   if (pid !== undefined) return run("powershell.exe", args).then(parseWindowsTable);
-  const [rows, cwds] = await Promise.all([
-    run("powershell.exe", args).then(parseWindowsTable),
+  const [json, cwds] = await Promise.all([
+    run("powershell.exe", args),
     // Best effort, like lsof: without them processes are still matched by executable and
     // command line.
     run("powershell.exe", powershell(WINDOWS_CWDS))
       .then(parseWindowsCwds)
-      .catch(() => new Map<number, string>()),
+      .catch(() => undefined),
   ]);
-  return rows.map((r) => ({ ...r, cwd: cwds.get(r.pid) ?? null }));
+  return parseWindowsTable(json, cwds);
 }
 
 type ProcessIdentity = Pick<ProcessRow, "pid" | "ppid" | "startedAt"> & {

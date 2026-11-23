@@ -306,7 +306,7 @@ describe("new session attachments", () => {
   });
 
   it.each(["status", "start_meta"])(
-    "rolls back a queued start when SQLite refuses to write %s and retries with the original input",
+    "rolls back a queued start when SQLite refuses to write %s and retries on the queue timer",
     async (column) => {
       const { repo, launch, service, start } = startWith(uploaded, true);
       const result = await start();
@@ -316,6 +316,7 @@ describe("new session attachments", () => {
       if (!original || !artifact) throw new Error("expected a queued session with an artifact");
       expect(original.startMeta?.pending?.workspace.mode).toBe("repo_root");
       const path = artifacts.filePath(artifact);
+      repo.update("s1", (session) => ({ ...session, status: "stopped" }));
       const seq = store.headSeq();
       const published = vi.fn();
       store.subscribe(published);
@@ -323,32 +324,54 @@ describe("new session attachments", () => {
         CREATE TRIGGER refuse_queued_start BEFORE UPDATE OF ${column} ON sessions
         BEGIN SELECT RAISE(ABORT, 'queued start refused'); END
       `);
-
-      expect(() => service.startQueued(original.session)).toThrow();
-      expect(repo.find(result.sessionId)).toEqual(original);
-      expect(artifacts.list({ sessionId: result.sessionId })).toEqual([artifact]);
-      expect(readFileSync(path, "utf8")).toBe(markdown);
-      expect(store.headSeq()).toBe(seq);
-      expect(published).not.toHaveBeenCalled();
-      expect(launch).not.toHaveBeenCalled();
-
-      database.client.exec("DROP TRIGGER refuse_queued_start");
-      service.startQueued(original.session);
-      service.startQueued(original.session);
-      expect(repo.find(result.sessionId)?.startMeta?.pending).toBeNull();
-      expect(repo.get(result.sessionId).status).toBe("starting");
-      expect(published).toHaveBeenCalledOnce();
-      expect(store.headSeq()).toBe(seq + 1);
-      expect(launch).toHaveBeenCalledExactlyOnceWith(result.sessionId, {
-        workspace: { mode: "repo_root" },
-        input: {
-          text: uploaded.text,
-          attachments: [
-            expect.objectContaining({ path, source: { type: "path", path } }),
-            uploaded.attachments[1],
-          ],
-        },
+      const lifecycle = new SessionLifecycle({
+        db: database.db,
+        store,
+        repo,
+        sessions: service,
+      } as LifecycleDeps);
+      vi.useFakeTimers({
+        toFake: ["setImmediate", "clearImmediate", "setTimeout", "clearTimeout"],
       });
+      try {
+        lifecycle.start();
+        await vi.advanceTimersByTimeAsync(10);
+        expect(repo.find(result.sessionId)).toEqual(original);
+        expect(artifacts.list({ sessionId: result.sessionId })).toEqual([artifact]);
+        expect(readFileSync(path, "utf8")).toBe(markdown);
+        expect(store.headSeq()).toBe(seq);
+        expect(published).not.toHaveBeenCalled();
+        expect(launch).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(1);
+
+        database.client.exec("DROP TRIGGER refuse_queued_start");
+        await vi.advanceTimersByTimeAsync(4_980);
+        expect(launch).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(20);
+        expect(repo.find(result.sessionId)?.startMeta?.pending).toBeNull();
+        expect(repo.get(result.sessionId).status).toBe("starting");
+        expect(artifacts.list({ sessionId: result.sessionId })).toEqual([artifact]);
+        expect(published).toHaveBeenCalledOnce();
+        expect(store.headSeq()).toBe(seq + 1);
+        expect(launch).toHaveBeenCalledExactlyOnceWith(result.sessionId, {
+          workspace: { mode: "repo_root" },
+          input: {
+            text: uploaded.text,
+            attachments: [
+              expect.objectContaining({ path, source: { type: "path", path } }),
+              uploaded.attachments[1],
+            ],
+          },
+        });
+        expect(vi.getTimerCount()).toBe(0);
+
+        service.startQueued(original.session);
+        expect(launch).toHaveBeenCalledOnce();
+        expect(store.headSeq()).toBe(seq + 1);
+      } finally {
+        lifecycle.stop();
+        vi.useRealTimers();
+      }
     },
   );
 

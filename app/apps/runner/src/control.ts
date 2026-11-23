@@ -162,7 +162,11 @@ async function stopGeneration(
         },
         { waitForTreeMs: 5_000, verifiedRoot: expected, cleanup },
       );
-      if (deadline !== undefined || stopped === false || !(await waitForExit(lock.pid, 5_000)))
+      if (
+        deadline !== undefined ||
+        stopped === false ||
+        (process.platform !== "win32" && !(await waitForExit(lock.pid, 5_000)))
+      )
         return undefined;
       if (!isCurrentLock(lockFile, lock)) return undefined;
       claim.finishTreeCleanup(true);

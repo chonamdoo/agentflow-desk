@@ -44,6 +44,7 @@ export interface TreeCleanup {
   known: PosixProcessEntry[];
   rootObservedAt: number;
   rootEndedAt?: number;
+  windowsRootTerminationRequested?: true;
   windowsUnverified?: number[];
   sessionObservedAt?: number;
 }
@@ -79,7 +80,6 @@ export interface KillTreeOps {
   posixTable: () => Promise<PosixProcessEntry[]>;
   signalTable?: (pids: readonly number[], deadline?: number) => Promise<PosixProcessEntry[]>;
   terminateWindowsProcess?: (row: ProcessEntry, deadline: number) => Promise<number | null>;
-  killProcess: (pid: number) => void;
   signal: (target: number, signal: NodeJS.Signals) => void;
 }
 
@@ -95,7 +95,6 @@ const defaultKillTreeOps: KillTreeOps = {
   signalTable: (pids, deadline) =>
     isWindows ? windowsProcessRows(undefined, deadline) : posixProcessIdentities(pids),
   terminateWindowsProcess,
-  killProcess,
   signal: (target, sig) => {
     try {
       process.kill(target, sig);

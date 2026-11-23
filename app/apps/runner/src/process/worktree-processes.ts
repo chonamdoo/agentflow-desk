@@ -10,6 +10,7 @@ import {
 } from "./inside";
 import { processTable } from "./table";
 import { killTree } from "./tree";
+import { sameProcessInstance } from "./tree-inventory";
 
 export interface EndProcessesOptions {
   /** The CodeDen home: its `server.json` names the server process, which is never ended. */
@@ -134,10 +135,14 @@ export async function endProcessesInside(
   const kill =
     opts.kill ??
     ((pid: number) => {
-      if (windows) return killTree(pid, 500);
-      const startedAt = byPid.get(pid)?.startedAt;
-      if (startedAt == null) return Promise.resolve();
-      return killTree(pid, 500, (alive, currentStart) => !alive || currentStart === startedAt);
+      const observed = byPid.get(pid);
+      if (observed?.startedAt == null || (windows && !observed.windowsCreationTime))
+        return Promise.resolve();
+      return killTree(
+        pid,
+        500,
+        (alive, _startedAt, current) => !alive || sameProcessInstance(observed, current),
+      );
     });
   await Promise.all(ended.map((pid) => kill(pid).catch(() => undefined)));
   const names = ended.map((pid) => {

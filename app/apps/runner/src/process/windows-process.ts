@@ -40,6 +40,10 @@ function windowsTimestamp(filetime: string): number {
   return Number(BigInt(filetime) - UNIX_EPOCH_FILETIME) / 10_000;
 }
 
+export function windowsCreationMicroseconds(filetime: string): bigint {
+  return BigInt(filetime) / 10n;
+}
+
 export function windowsStartTime(row: ProcessEntry): number | null {
   return row.windowsCreationTime ? windowsTimestamp(row.windowsCreationTime) : row.startedAt;
 }

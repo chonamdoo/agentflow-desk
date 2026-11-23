@@ -220,7 +220,8 @@ async function stopUnresponsiveRunner(
     cleanup,
   });
   if (waitUntil !== undefined) return waitUntil;
-  const exited = stopped !== false && (await waitForExit(lock.pid, 5_000));
+  const exited =
+    stopped !== false && (process.platform === "win32" || (await waitForExit(lock.pid, 5_000)));
   claim.verifyGeneration();
   if (!exited) {
     throw new Error(

@@ -215,8 +215,9 @@ async function validateCached(
 export async function runsVersion(
   command: ResolvedCommand,
   timeoutMs = 8_000,
+  env?: NodeJS.ProcessEnv,
 ): Promise<Validation> {
-  const run = await runCommand(command, ["--version"], { timeoutMs });
+  const run = await runCommand(command, ["--version"], { timeoutMs, env });
   if (run.error) return { ok: false, reason: `could not be started (${run.error.message})` };
   if (run.timedOut) {
     return {

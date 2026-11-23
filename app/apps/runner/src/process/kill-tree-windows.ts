@@ -1,6 +1,11 @@
 import type { ConfirmTreeOptions, KillTreeOps, VerifyProcess } from "./kill-tree";
 import { hasPending, type ProcessEntry, sameProcessStart, treeIn } from "./tree-inventory";
-import { WINDOWS_TREE_TIMEOUT_MS, windowsAncestryRows, windowsStartTime } from "./windows-process";
+import {
+  WINDOWS_TREE_TIMEOUT_MS,
+  windowsAncestryRows,
+  windowsCreationMicroseconds,
+  windowsStartTime,
+} from "./windows-process";
 
 interface WindowsDeadline {
   expiresAt: number;
@@ -79,10 +84,12 @@ async function confirmWindowsTree(
       startedAt: verifiedRoot.startedAt,
       windowsCreationTime: verifiedRoot.windowsCreationTime,
     });
-  const known = new Map(previous?.known.map((row) => [identity(row), row]));
-  const unverified = new Set(previous?.windowsUnverified);
   let rootObservedAt = previous?.rootObservedAt ?? observedAt;
   let rootEndedAt = previous?.rootEndedAt;
+  let windowsRootTerminationRequested = previous?.windowsRootTerminationRequested;
+  const verifiedPrevious = windowsRootTerminationRequested || rootEndedAt !== undefined;
+  const known = new Map(verifiedPrevious ? previous?.known.map((row) => [identity(row), row]) : []);
+  const unverified = new Set(verifiedPrevious ? previous?.windowsUnverified : []);
   const save = (root: ProcessEntry) =>
     confirm.cleanup?.save({
       platform: "win32",
@@ -90,6 +97,7 @@ async function confirmWindowsTree(
       known: [...known.values()],
       rootObservedAt,
       rootEndedAt,
+      windowsRootTerminationRequested,
       windowsUnverified: [...unverified],
     });
   if (expected && !previous) {
@@ -110,64 +118,80 @@ async function confirmWindowsTree(
     if (deadline.remaining() <= 0) return false;
     const current = new Map(rows.map((row) => [row.pid, row]));
     const currentRoot = current.get(pid);
-    const rootAlive = ops.isAlive(pid);
+    const sameRoot = sameProcessStart(root, currentRoot);
+    const pidAlive = ops.isAlive(pid);
+    const canRecover = windowsRootTerminationRequested || rootEndedAt !== undefined;
+    const rootGone =
+      (!pidAlive && (!currentRoot || (sameRoot && rootEndedAt !== undefined))) ||
+      (canRecover && isLaterWindowsProcess(root, currentRoot));
     if (
-      verify?.(rootAlive, currentRoot?.startedAt ?? null, currentRoot) === false ||
-      ((rootAlive || currentRoot) && !sameProcessStart(root, currentRoot))
+      verify?.(!rootGone && pidAlive, currentRoot?.startedAt ?? null, currentRoot) === false ||
+      (!rootGone && !sameRoot)
     )
       return false;
 
-    if (rootAlive && rootEndedAt === undefined) {
-      const observedThrough = ops.now();
+    if (!rootGone) {
+      if (rootEndedAt !== undefined) return false;
       const firstRows = rows;
       const firstObservedAt = observedAt;
-      collectDescendants(rows, known, unverified, root, observedAt, rootObservedAt);
-      save(root);
+      const checkedAt = ops.now();
+      if (checkedAt < firstObservedAt || checkedAt < rootObservedAt) return false;
       if (ops.signalTable) {
-        const checkedAt = ops.now();
         if (deadline.remaining() <= 0) return false;
         const checked = await ops.signalTable([pid], deadline.expiresAt).catch(() => null);
         const checkedRoot = checked?.find((row) => row.pid === pid);
         if (
           !checked ||
           deadline.remaining() <= 0 ||
+          ops.now() < checkedAt ||
           !sameProcessStart(root, checkedRoot) ||
           !ops.isAlive(pid) ||
           verify?.(true, checkedRoot?.startedAt ?? null, checkedRoot) === false
         )
           return false;
-        collectDescendants(rows, known, unverified, root, observedAt, observedThrough);
         rows = checked;
         observedAt = checkedAt;
       }
       rootObservedAt = Math.max(rootObservedAt, observedAt);
-      collectDescendants(rows, known, unverified, root, observedAt, rootObservedAt);
+      collectDescendants(
+        firstRows,
+        known,
+        unverified,
+        root,
+        firstObservedAt,
+        firstObservedAt,
+        new Map(rows.map((row) => [row.pid, row])),
+      );
+      if (root.windowsCreationTime) windowsRootTerminationRequested = true;
       save(root);
       if (deadline.remaining() <= 0) return false;
+      const requestedAt = ops.now();
       const exit = await endProcess(ops, root, deadline);
-      if (exit === null || exit < startTime(root)) return false;
+      if (exit === null || exit < requestedAt || ops.now() < requestedAt) return false;
       rootEndedAt = exit;
       if (firstRows !== rows)
         collectDescendants(firstRows, known, unverified, root, firstObservedAt, rootEndedAt);
       collectDescendants(rows, known, unverified, root, observedAt, rootEndedAt);
       save(root);
     } else {
-      if (rootEndedAt === undefined || rootAlive) return false;
-      for (const child of unverified) {
-        if (current.get(child)?.startedAt != null) unverified.delete(child);
+      if (!canRecover) return false;
+      if (rootEndedAt !== undefined) {
+        for (const child of unverified) {
+          if (current.get(child)?.startedAt != null) unverified.delete(child);
+        }
+        collectDescendants(rows, known, unverified, root, observedAt, rootEndedAt);
       }
-      collectDescendants(rows, known, unverified, root, observedAt, rootEndedAt);
       for (const child of unverified) if (!ops.isAlive(child)) unverified.delete(child);
       save(root);
       if (deadline.remaining() <= 0) return false;
-      if (unverified.size === 0 && !hasPending(known.values(), current, ops.isAlive))
+      const descendants = [...known.values()].filter((row) => row.pid !== pid);
+      if (unverified.size === 0 && !hasPending(descendants, current, ops.isAlive))
         return deadline.remaining() <= 0 ? false : undefined;
-      const targets = [...known.values()].filter(
-        (row) =>
-          row.pid !== pid && sameProcessStart(row, current.get(row.pid)) && ops.isAlive(row.pid),
+      const targets = descendants.filter(
+        (row) => sameProcessStart(row, current.get(row.pid)) && ops.isAlive(row.pid),
       );
       for (const row of targets) {
-        if (ops.isAlive(pid) || verify?.(false, null) === false) return false;
+        if (verify?.(false, null) === false) return false;
         const exit = await endProcess(ops, row, deadline);
         if (exit === null) return false;
         known.set(identity(row), { ...row, observedAt: exit });
@@ -183,6 +207,16 @@ async function confirmWindowsTree(
   }
 }
 
+function isLaterWindowsProcess(root: ProcessEntry, current?: ProcessEntry): boolean {
+  const priorCreation = root.windowsCreationTime;
+  const currentCreation = current?.windowsCreationTime;
+  return (
+    !!priorCreation &&
+    !!currentCreation &&
+    windowsCreationMicroseconds(currentCreation) > windowsCreationMicroseconds(priorCreation)
+  );
+}
+
 function collectDescendants(
   rows: readonly ProcessEntry[],
   known: Map<string, ProcessEntry>,
@@ -190,6 +224,7 @@ function collectDescendants(
   root: ProcessEntry,
   observedAt: number,
   rootUntil: number,
+  rechecked?: ReadonlyMap<number, ProcessEntry>,
 ): void {
   const children = new Map<number, ProcessEntry[]>();
   const current = new Map(rows.map((row) => [row.pid, row]));
@@ -204,6 +239,7 @@ function collectDescendants(
     const from = startTime(parent);
     const replacement = current.get(parent.pid);
     const present = sameProcessStart(parent, replacement);
+    if (rechecked && (!present || !sameProcessStart(parent, rechecked.get(parent.pid)))) continue;
     const until =
       parent.pid === root.pid
         ? rootUntil
@@ -258,9 +294,6 @@ async function endProcess(
   deadline: WindowsDeadline,
 ): Promise<number | null> {
   if (deadline.remaining() <= 0) return null;
-  if (ops.terminateWindowsProcess) {
-    return ops.terminateWindowsProcess(row, deadline.expiresAt).catch(() => null);
-  }
-  ops.killProcess(row.pid);
-  return ops.isAlive(row.pid) ? null : ops.now();
+  const exitedAt = await ops.terminateWindowsProcess?.(row, deadline.expiresAt).catch(() => null);
+  return deadline.remaining() > 0 ? (exitedAt ?? null) : null;
 }

@@ -225,8 +225,8 @@ export class AfAttachLoop {
       (c) => c.card_state === "IDLE" && c.host === localHostId,
     );
 
-    const lockedAfPath = await this.resolveAfPath();
-    if (!lockedAfPath) {
+    const tools = await this.resolveAfTools();
+    if (!tools) {
       return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
     }
 
@@ -270,7 +270,7 @@ export class AfAttachLoop {
           compositeKey,
           worktree,
           runRecord,
-          lockedAfPath,
+          tools,
         );
         if (attached) {
           attachedCardKeys.push(compositeKey);
@@ -357,7 +357,7 @@ export class AfAttachLoop {
     compositeKey: string,
     worktree: string,
     runRecord: { row: Record<string, unknown> } | null,
-    lockedAfPath: string,
+    tools: { afPath: string; stateRoot: string },
   ): Promise<boolean> {
     const sessionId = randomUUID();
     const runId = card.run ?? undefined;
@@ -395,7 +395,7 @@ export class AfAttachLoop {
       task: taskStr,
       attempt: attemptNum,
       statusFile,
-      afPath: lockedAfPath,
+      afPath: tools.afPath,
     };
 
     const rawProvider = runRecord?.row?.provider ?? card.provider;
@@ -466,7 +466,7 @@ export class AfAttachLoop {
     this.sessionStatusFiles.set(sessionId, statusFile);
     this.sessionTokens.set(sessionId, token);
 
-    const options = this.deps.launcher.sessionOptions(session, token);
+    const options = this.deps.launcher.sessionOptions(session, token, tools.stateRoot);
 
     try {
       const result = await this.deps.runner.request(
@@ -668,15 +668,15 @@ export class AfAttachLoop {
     }
   }
 
-  private async resolveAfPath(): Promise<string | null> {
-    if (this.options.lockedAfPath) return this.options.lockedAfPath;
+  private async resolveAfTools(): Promise<{ afPath: string; stateRoot: string } | null> {
     try {
       const stateRoot = this.deps.stateRoot ?? (await this.deps.invoker.resolveStateRoot());
       if (!stateRoot) return null;
       const isApplied = this.options.isLoginShellApplied ?? isLoginShellPathApplied;
-      return resolveLockedAfPath(stateRoot, {
-        isLoginShellApplied: isApplied,
-      });
+      const afPath =
+        this.options.lockedAfPath ??
+        resolveLockedAfPath(stateRoot, { isLoginShellApplied: isApplied });
+      return { afPath, stateRoot };
     } catch {
       return null;
     }

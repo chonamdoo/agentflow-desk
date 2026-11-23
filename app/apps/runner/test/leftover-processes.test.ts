@@ -283,11 +283,11 @@ describe("reading the process table", () => {
     ]);
     expect([
       ...parseWindowsCwds(
-        "4\tC:\\WINDOWS\\system32\\\r\n900\tC:\\wt\\demo\\abcd 1234\\\r\nbad\r\n\r\n",
+        "4\t133444736000000000\tC:\\WINDOWS\\system32\\\r\n900\t133444736000100000\tC:\\wt\\demo\\abcd 1234\\\r\nbad\r\n\r\n",
       ),
     ]).toEqual([
-      [4, "C:\\WINDOWS\\system32\\"],
-      [900, "C:\\wt\\demo\\abcd 1234\\"],
+      [4, { creationTime: "133444736000000000", cwd: "C:\\WINDOWS\\system32\\" }],
+      [900, { creationTime: "133444736000100000", cwd: "C:\\wt\\demo\\abcd 1234\\" }],
     ]);
   });
 });

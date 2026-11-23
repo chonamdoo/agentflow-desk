@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -110,6 +111,36 @@ function sessionOptions(): SessionOptions {
     additionalDirectories: [],
     planMode: false,
   };
+}
+
+function afOptions(stateRoot = dir, sessionId = "s1"): SessionOptions {
+  return {
+    ...sessionOptions(),
+    sessionId,
+    env: { AGENT_FLOW_STATE_ROOT: stateRoot },
+    afScope: {
+      run: sessionId,
+      attempt: 1,
+      statusFile: path.join(dir, sessionId),
+      afPath: process.execPath,
+    },
+  };
+}
+
+function writeLock(provider: "claude" | "codex", executable: string, digest?: string): void {
+  writeFileSync(
+    path.join(dir, "tools.lock.json"),
+    JSON.stringify({
+      schema: 1,
+      af: { path: process.execPath },
+      providers: {
+        [provider]: {
+          path: executable,
+          sha256: digest ?? createHash("sha256").update(readFileSync(executable)).digest("hex"),
+        },
+      },
+    }),
+  );
 }
 
 function stubSdk() {
@@ -228,12 +259,46 @@ describe("cold CLI discovery", () => {
     expect(adapter.models().map((model) => model.id)).toContain("gemini-3-pro-preview");
   });
 
-  it("shares discovery across simultaneous starts and excludes probes from the worker log", async () => {
+  it("shares legacy discovery across simultaneous starts and excludes probes from the worker log", async () => {
     vi.stubEnv("CODEDEN_HOME", dir);
     vi.stubEnv("AFDESK_TEST", "1");
     const fixture = path.join("fake-codex", "app-server.mjs");
     installCli(oldBin, "codex", "broken", null, fixture);
     installCli(newBin, "codex", "current", "codex-cli 0.167.0", fixture);
+    await Promise.all(
+      ["s1", "s2"].map(async (sessionId) => {
+        const session = await withSession(sessionId, () =>
+          new CodexAdapter().openSession({ ...sessionOptions(), sessionId }),
+        );
+        sessions.push(session);
+      }),
+    );
+    expect(launched()).toEqual([
+      "broken version",
+      "current version",
+      "current start",
+      "current start",
+    ]);
+    const spawns = readFileSync(path.join(dir, "spawn-log.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { session: string | null });
+    expect(spawns.slice(0, 2).map((spawn) => spawn.session)).toEqual([null, null]);
+    expect(
+      spawns
+        .slice(2)
+        .map((spawn) => spawn.session)
+        .sort(),
+    ).toEqual(["s1", "s2"]);
+  });
+
+  it("probes and starts only the locked Codex for AF, then uses the legacy PATH cache", async () => {
+    vi.stubEnv("CODEDEN_HOME", dir);
+    vi.stubEnv("AFDESK_TEST", "1");
+    const fixture = path.join("fake-codex", "app-server.mjs");
+    installCli(oldBin, "codex", "first", "codex-cli 0.167.0", fixture);
+    const locked = installCli(newBin, "codex", "locked", "codex-cli 0.167.0", fixture);
+    writeLock("codex", locked);
     writeFileSync(
       path.join(dir, "scope"),
       'const { spawn } = require("node:child_process");\n' +
@@ -244,37 +309,88 @@ describe("cold CLI discovery", () => {
         'const [exe, ...argv] = args.slice(args.indexOf("--") + 1);\n' +
         'spawn(exe, argv, { stdio: "inherit" }).on("exit", (code) => process.exit(code ?? 1));\n',
     );
-    await Promise.all(
-      ["s1", "s2"].map(async (sessionId) => {
-        const statusFile = path.join(dir, sessionId);
-        const session = await withSession(sessionId, () =>
-          new CodexAdapter().openSession({
-            ...sessionOptions(),
-            sessionId,
-            afScope: { run: sessionId, attempt: 1, statusFile, afPath: process.execPath },
-          }),
-        );
-        sessions.push(session);
-        expect(JSON.parse(readFileSync(statusFile, "utf8"))).toEqual({ scope: "admitted" });
-      }),
-    );
-    expect(launched()).toEqual([
-      "broken version",
-      "current version",
-      "current start",
-      "current start",
-    ]);
+    const adapter = new CodexAdapter();
+    sessions.push(await withSession("s1", () => adapter.openSession(afOptions())));
+    expect(JSON.parse(readFileSync(path.join(dir, "s1"), "utf8"))).toEqual({ scope: "admitted" });
+    expect(launched()).toEqual(["locked version", "locked start"]);
     const log = readFileSync(path.join(dir, "spawn-log.jsonl"), "utf8");
     const spawns = log
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as { argv0: string; session: string | null });
-    expect(spawns.slice(0, 2).map((spawn) => spawn.session)).toEqual([null, null]);
-    expect(
-      spawns.slice(2).sort((a, b) => (a.session ?? "").localeCompare(b.session ?? "")),
-    ).toEqual([
+    expect(spawns).toEqual([
+      expect.objectContaining({ session: null }),
       expect.objectContaining({ session: "s1", argv0: process.execPath }),
-      expect.objectContaining({ session: "s2", argv0: process.execPath }),
     ]);
+
+    sessions.push(await adapter.openSession({ ...sessionOptions(), sessionId: "legacy-1" }));
+    sessions.push(await adapter.openSession({ ...sessionOptions(), sessionId: "legacy-2" }));
+    expect(launched()).toEqual([
+      "locked version",
+      "locked start",
+      "first version",
+      "first start",
+      "first start",
+    ]);
+  });
+
+  it("points the AF Claude wrapper at the locked executable and leaves the legacy cache alone", async () => {
+    const first = installCli(oldBin, "claude", "first", CLAUDE_CURRENT);
+    const locked = installCli(newBin, "claude", "locked", CLAUDE_CURRENT);
+    writeLock("claude", locked);
+    const sdk = stubSdk();
+    const adapter = new ClaudeAdapter({ loadSdk: sdk.load });
+
+    sessions.push(await adapter.openSession(afOptions()));
+    const wrapper = sdk.launches[0]?.pathToClaudeCodeExecutable;
+    expect(wrapper).toBeDefined();
+    expect(readFileSync(wrapper ?? "", "utf8")).toContain(shellQuote(locked));
+    expect(launched()).toEqual(["locked version"]);
+
+    sessions.push(await adapter.openSession(sessionOptions()));
+    sessions.push(await adapter.openSession(sessionOptions()));
+    expect(sdk.launches.slice(1).map((opts) => opts.pathToClaudeCodeExecutable)).toEqual([
+      first,
+      first,
+    ]);
+    expect(launched()).toEqual(["locked version", "first version"]);
+  });
+
+  it("fails closed on missing, foreign, or changed AF provider locks before starting providers", async () => {
+    const codex = new CodexAdapter();
+    const sdk = stubSdk();
+    const claude = new ClaudeAdapter({ loadSdk: sdk.load });
+    installCli(oldBin, "codex", "path-codex", "codex-cli 0.167.0");
+    installCli(oldBin, "claude", "path-claude", CLAUDE_CURRENT);
+    const locked = installCli(newBin, "codex", "locked", "codex-cli 0.167.0");
+    await expect(codex.openSession(afOptions())).rejects.toThrow("af tools resolve");
+
+    writeLock("codex", locked);
+    vi.stubEnv("AGENT_FLOW_STATE_ROOT", dir);
+    await expect(codex.openSession(afOptions(newBin))).rejects.toThrow("af tools resolve");
+    await expect(claude.openSession(afOptions())).rejects.toThrow("af tools resolve");
+
+    writeLock("codex", locked, "0".repeat(64));
+    await expect(codex.openSession(afOptions())).rejects.toThrow("af tools resolve");
+    writeLock("codex", path.join(newBin, "missing"), "0".repeat(64));
+    await expect(codex.openSession(afOptions())).rejects.toThrow("af tools resolve");
+    expect(sdk.launches).toEqual([]);
+    expect(existsSync(launchLog)).toBe(false);
+  });
+
+  it("rejects an unsupported locked executable without choosing a supported PATH copy", async () => {
+    installCli(oldBin, "claude", "first", CLAUDE_CURRENT);
+    const locked = installCli(newBin, "claude", "locked", CLAUDE_OLD);
+    writeLock("claude", locked);
+    const sdk = stubSdk();
+
+    await expect(
+      new ClaudeAdapter({ loadSdk: sdk.load }).openSession(afOptions()),
+    ).rejects.toMatchObject({
+      code: "version_unsupported",
+      message: expect.stringContaining("af tools resolve"),
+    });
+    expect(launched()).toEqual(["locked version"]);
+    expect(sdk.launches).toEqual([]);
   });
 });

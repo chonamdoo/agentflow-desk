@@ -15,6 +15,7 @@ import {
 } from "../adapter";
 import { executableFingerprint, ModelFreshness } from "../freshness";
 import { ModelCatalog } from "../models";
+import { resolveAfProvider } from "../util/af-provider";
 import type { ResolvedCommand } from "../util/exec";
 import { ensureLocated, type LocateOptions, quickLocate } from "../util/locate";
 import { DEFAULT_MODEL_ID } from "../util/model";
@@ -150,15 +151,22 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   async openSession(opts: SessionOptions): Promise<ProviderSession> {
-    const executable = await this.locatedExecutable();
+    const scoped = opts.afScope
+      ? await resolveAfProvider({ ...opts, afScope: opts.afScope }, "codex", CODEX_MIN_VERSION)
+      : undefined;
+    const executable = scoped?.executable ?? (await this.locatedExecutable());
     if (!executable) throw new Error("Codex is not installed (no `codex` on PATH)");
-    const session = new CodexSession(await withFork(this, opts), {
+    let scopedModels: ModelInfo[] = [];
+    const session = new CodexSession(await withFork(this, scoped?.options ?? opts), {
       executable,
       onModels: (models) => {
         const visible = visibleCodexModels(models);
-        if (visible.length) this.setModels(visible, executable);
+        if (!visible.length) return;
+        if (scoped) scopedModels = visible;
+        else this.setModels(visible, executable);
       },
-      modelEfforts: (model) => this.catalog.list().find((m) => m.id === model)?.efforts,
+      modelEfforts: (model) =>
+        (scoped ? scopedModels : this.catalog.list()).find((m) => m.id === model)?.efforts,
     });
     try {
       await session.start();

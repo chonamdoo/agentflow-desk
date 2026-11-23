@@ -4,7 +4,7 @@ import {
   type RawEventEnvelope,
   type Session,
 } from "@codeden/contracts";
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, DrizzleQueryError, desc, eq } from "drizzle-orm";
 import type { Db } from "../../db/client";
 import { rowToItemRecord } from "../../db/rows";
 import { items } from "../../db/schema";
@@ -35,7 +35,15 @@ export interface LifecycleDeps {
  * old one is revoked once the runner has started it (`SessionLauncher`).
  */
 const ENDED = new Set(["stopped", "completed"]);
-const ATTACHMENT_RETRY_MS = 5_000;
+const QUEUE_RETRY_MS = 5_000;
+
+function isRetryableQueueStart(error: unknown): boolean {
+  if (error instanceof ServiceError) {
+    return error.code === "artifact_file_missing" || error.code === "unknown_artifact";
+  }
+  const cause = error instanceof DrizzleQueryError ? error.cause : error;
+  return cause instanceof Error && "code" in cause && cause.code === "ERR_SQLITE_ERROR";
+}
 
 /**
  * Reacts to committed events: starts queued sessions whose blockers finished (§8.4 `wait`),
@@ -68,7 +76,7 @@ export class SessionLifecycle {
   /** Start every queued session that no longer conflicts with earlier work. */
   drainQueue(): void {
     const queued = this.deps.repo.queued();
-    let attachmentMissing = false;
+    let retryNeeded = false;
     queued.forEach((session, index) => {
       const later = new Set(queued.slice(index + 1).map((s) => s.id));
       const others = this.deps.repo
@@ -80,20 +88,15 @@ export class SessionLifecycle {
         this.deps.sessions.startQueued(session);
       } catch (error) {
         this.deps.log?.(`queue ${session.id}: ${errorMessage(error)}`);
-        if (
-          error instanceof ServiceError &&
-          (error.code === "artifact_file_missing" || error.code === "unknown_artifact")
-        ) {
-          attachmentMissing = true;
-        }
+        retryNeeded ||= isRetryableQueueStart(error);
       }
     });
-    if (!attachmentMissing) this.cancelQueueRetry();
+    if (!retryNeeded) this.cancelQueueRetry();
     else if (this.unsubscribe && !this.queueRetry) {
       this.queueRetry = setTimeout(() => {
         this.queueRetry = undefined;
         this.scheduleDrain();
-      }, ATTACHMENT_RETRY_MS).unref();
+      }, QUEUE_RETRY_MS).unref();
     }
   }
 

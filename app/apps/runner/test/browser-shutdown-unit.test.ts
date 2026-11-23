@@ -34,7 +34,6 @@ it.each(["owned", "reused", "CIM failure", "no launch identity"])(
       },
       posixTable: async () => [],
       terminateWindowsProcess,
-      killProcess: vi.fn(),
       signal: vi.fn(),
     };
     const killTree = tree.killTree;
@@ -57,7 +56,7 @@ it.each(["owned", "reused", "CIM failure", "no launch identity"])(
       await manager.shutdown();
       expect(close).toHaveBeenCalledOnce();
       expect(kill).toHaveBeenCalledTimes(scenario === "no launch identity" ? 0 : 1);
-      expect(ops.killProcess).not.toHaveBeenCalled();
+      expect(ops.signal).not.toHaveBeenCalled();
       if (scenario === "owned") {
         expect(terminateWindowsProcess).toHaveBeenCalledExactlyOnceWith(root, 1_700_000_006_000);
       } else {
