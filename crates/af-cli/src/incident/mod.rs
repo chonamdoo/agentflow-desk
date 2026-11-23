@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use crate::Outcome;
-use crate::principal::{ScopeClass, classify_scope_detail};
+use crate::principal::{Principal, ScopeClass, classify_scope_detail, derive};
 
 use model::{
     ContractId, DraftStatus, EvidenceSource, IncidentInput, NormalizedReasonCode,
@@ -603,6 +603,19 @@ fn parse_evaluate_reopen(tail: &[&str]) -> Option<Verb> {
     Some(Verb::EvaluateReopen(prov))
 }
 
+fn require_human_outside_scope(verb: &str) -> Result<(), (String, u8)> {
+    require_outside_scope(verb)?;
+    if derive() != Principal::Human {
+        return Err((
+            format!(
+                "needs_human: `{verb}` requires a human principal outside execution scope; nothing was written"
+            ),
+            2,
+        ));
+    }
+    Ok(())
+}
+
 fn require_outside_scope(verb: &str) -> Result<(), (String, u8)> {
     require_outside_scope_with(verb, || classify_scope_detail(None, None))
 }
@@ -717,7 +730,7 @@ pub fn run(verb: Verb) -> Outcome {
             registry_dir,
             enable,
         } => {
-            require_outside_scope("incident publish-config")?;
+            require_human_outside_scope("incident publish-config")?;
             let pub_store = PublishStore::from_process()?;
             let cfg = pub_store.configure_target(
                 &target_repo,
@@ -733,7 +746,7 @@ pub fn run(verb: Verb) -> Outcome {
             action,
             issue_number,
         } => {
-            require_outside_scope("incident approve")?;
+            require_human_outside_scope("incident approve")?;
             let pub_store = PublishStore::from_process()?;
             let rec = pub_store.approve(
                 &draft_id,

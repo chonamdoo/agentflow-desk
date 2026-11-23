@@ -588,3 +588,164 @@ fn approved_reopen_reopens_closed_issue_and_errors_are_typed_nonblocking() {
     assert_eq!(ledger.error_counts.get("rate_limited"), Some(&1));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn approval_path_traversal_missing_issue_comment_flood_linked_issue_and_desk_triage() {
+    let root = temp_dir("hardening");
+    let target = "fixture-org/fixture-repo";
+    let inc = IncidentStore::from_state_root(&root);
+    let draft_id = inc
+        .submit(&sample_input("occ-h1"))
+        .unwrap()
+        .draft_id
+        .unwrap();
+    let pub_store = PublishStore::from_state_root(&root);
+    pub_store
+        .configure_target(target, "writer-main", None, true)
+        .unwrap();
+
+    let mut gh = MockGitHubTransport::new();
+    let trav = pub_store
+        .publish_with_transport(
+            &PublishRequest {
+                draft_id: &draft_id,
+                target_repo: target,
+                action: PublishAction::Create,
+                existing_issue_number: None,
+                approval_id: "../../../../tmp/forged",
+                now_ts: "2026-11-24T02:02:00Z",
+            },
+            &mut gh,
+        )
+        .unwrap_err();
+    assert_eq!(trav.1, 2);
+    assert!(trav.0.contains("invalid_approval_id"));
+    assert_eq!(gh.create_calls, 0);
+
+    assert!(
+        pub_store
+            .approve(
+                &draft_id,
+                target,
+                PublishAction::Update,
+                None,
+                "2026-11-24T02:02:00Z",
+            )
+            .is_err()
+    );
+    assert!(pub_store.read_ledger().unwrap().records.is_empty());
+
+    let appr_u1 = pub_store
+        .approve(
+            &draft_id,
+            target,
+            PublishAction::Update,
+            Some(77),
+            "2026-11-24T02:00:00Z",
+        )
+        .unwrap();
+    gh.issues.push(RemoteIssue {
+        number: 77,
+        closed: false,
+        body: "existing issue".into(),
+    });
+    let u1 = pub_store
+        .publish_with_transport(
+            &PublishRequest {
+                draft_id: &draft_id,
+                target_repo: target,
+                action: PublishAction::Update,
+                existing_issue_number: Some(77),
+                approval_id: &appr_u1.approval_id,
+                now_ts: "2026-11-24T02:00:00Z",
+            },
+            &mut gh,
+        )
+        .unwrap();
+    assert_eq!(u1.outcome, "confirmed");
+    assert_eq!(gh.comment_calls, 1);
+
+    inc.submit(&sample_input("occ-h2")).unwrap();
+    let appr_u2 = pub_store
+        .approve(
+            &draft_id,
+            target,
+            PublishAction::Update,
+            Some(77),
+            "2026-11-24T02:01:00Z",
+        )
+        .unwrap();
+    let throttled = pub_store
+        .publish_with_transport(
+            &PublishRequest {
+                draft_id: &draft_id,
+                target_repo: target,
+                action: PublishAction::Update,
+                existing_issue_number: Some(77),
+                approval_id: &appr_u2.approval_id,
+                now_ts: "2026-11-24T02:01:00Z",
+            },
+            &mut gh,
+        )
+        .unwrap();
+    assert_eq!(throttled.outcome, "comment_throttled");
+    assert_eq!(throttled.external_requests_sent, 0);
+    assert_eq!(gh.comment_calls, 1);
+
+    let draft_linked = inc
+        .submit(&IncidentInput {
+            contract_id: ContractId::Inv1LedgerIntegrity,
+            observation_point_id: ObservationPointId::LedgerReadCheck,
+            reason_code: NormalizedReasonCode::IntegrityDamaged,
+            ..sample_input("occ-linked")
+        })
+        .unwrap()
+        .draft_id
+        .unwrap();
+    inc.link(&draft_linked, "fixture-org/fixture-repo#99")
+        .unwrap();
+    let appr_l = pub_store
+        .approve(
+            &draft_linked,
+            target,
+            PublishAction::Create,
+            None,
+            "2026-11-24T02:02:00Z",
+        )
+        .unwrap();
+    let linked_out = pub_store
+        .publish_with_transport(
+            &PublishRequest {
+                draft_id: &draft_linked,
+                target_repo: target,
+                action: PublishAction::Create,
+                existing_issue_number: None,
+                approval_id: &appr_l.approval_id,
+                now_ts: "2026-11-24T02:02:00Z",
+            },
+            &mut gh,
+        )
+        .unwrap();
+    assert_eq!(linked_out.outcome, "existing_issue_found");
+    assert_eq!(linked_out.issue_number, Some(99));
+    assert_eq!(linked_out.external_requests_sent, 0);
+
+    let desk_unknown = RecurrenceProvenance {
+        binary_version: "2.11.0".into(),
+        binary_sha256: Some("1".repeat(64)),
+        kit_version: Some("2.0.0-alpha.1".into()),
+        kit_sha256: Some("2".repeat(64)),
+        desk_version: Some("0.8.0".into()),
+        desk_sha256: Some("3".repeat(64)),
+        provenance_verified: true,
+        binary_fix_included: Some(true),
+        kit_fix_included: Some(true),
+        desk_fix_included: None,
+        same_contract_violation: true,
+    };
+    assert_eq!(
+        evaluate_reopen(&desk_unknown),
+        ReopenDecision::NeedsHumanTriage
+    );
+    let _ = fs::remove_dir_all(&root);
+}

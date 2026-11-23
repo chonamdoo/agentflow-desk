@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use af_install::fsutil;
 use serde::{Deserialize, Serialize};
@@ -399,11 +401,18 @@ pub fn evaluate_reopen(prov: &RecurrenceProvenance) -> ReopenDecision {
     if !prov.provenance_verified {
         return ReopenDecision::NeedsHumanTriage;
     }
+    let desk_present = prov.desk_version.is_some() || prov.desk_sha256.is_some();
     match (prov.binary_fix_included, prov.kit_fix_included) {
         (None, _) | (_, None) => ReopenDecision::NeedsHumanTriage,
         (Some(true), Some(false)) => ReopenDecision::AggregateOnly,
         (Some(true), Some(true)) => {
-            if prov.desk_fix_included == Some(false) {
+            if desk_present {
+                match prov.desk_fix_included {
+                    Some(true) => ReopenDecision::ReopenWithApproval,
+                    Some(false) => ReopenDecision::AggregateOnly,
+                    None => ReopenDecision::NeedsHumanTriage,
+                }
+            } else if prov.desk_fix_included == Some(false) {
                 ReopenDecision::AggregateOnly
             } else {
                 ReopenDecision::ReopenWithApproval
@@ -466,10 +475,32 @@ impl PublishStore {
         self.incidents_root.join("dispatch_ledger.json")
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.incidents_root.join(".publish.lock")
+    }
+
     fn ensure_dirs(&self) -> Result<(), (String, u8)> {
         ensure_dir_mode(&self.incidents_root, 0o700)?;
         ensure_dir_mode(&self.approvals_dir(), 0o700)?;
         Ok(())
+    }
+
+    fn with_lock<T>(&self, f: impl FnOnce() -> Result<T, (String, u8)>) -> Result<T, (String, u8)> {
+        self.ensure_dirs()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let lock = crate::control::TimedLock::acquire_until(
+            &self.lock_path(),
+            "incident-publish",
+            deadline,
+            crate::control::HolderKillPolicy::AfterOwnerAge,
+        )
+        .map_err(|e| match e {
+            crate::control::LockError::Busy(m) => (format!("busy: {m}"), 3),
+            crate::control::LockError::Io(ioe) => (format!("incident publish lock: {ioe}"), 1),
+        })?;
+        let out = f();
+        drop(lock);
+        out
     }
 
     pub fn read_config(&self) -> Result<PublishConfig, (String, u8)> {
@@ -489,50 +520,52 @@ impl PublishStore {
         enable: bool,
     ) -> Result<PublishConfig, (String, u8)> {
         validate_repo_slug(target_repo)?;
-        self.ensure_dirs()?;
-        let canonical_root = fs::canonicalize(&self.state_root)
-            .unwrap_or_else(|_| self.state_root.clone())
-            .to_string_lossy()
-            .into_owned();
-        let mut cfg = self.read_config()?;
-        cfg.schema = 1;
-        if enable {
-            cfg.enabled = true;
-        }
-        let mut allowed_fields = BTreeSet::new();
-        for f in [
-            "schema",
-            "draft_id",
-            "fingerprint",
-            "aliases",
-            "contract_id",
-            "observation_point_id",
-            "reason_code",
-            "owner_repo",
-            "status",
-            "unique_occurrence_count",
-            "versions",
-            "request_marker",
-        ] {
-            allowed_fields.insert(f.to_owned());
-        }
-        if let Some(reg_dir) = writer_registry_dir {
-            claim_single_writer(reg_dir, target_repo, writer_id, &canonical_root)?;
-        }
-        cfg.targets.insert(
-            target_repo.to_owned(),
-            TargetRepoConfig {
-                enabled: enable,
-                writer_id: writer_id.to_owned(),
-                authoritative_state_root: canonical_root,
-                writer_registry_dir: writer_registry_dir.map(|p| p.to_string_lossy().into_owned()),
-                allowed_fields,
-                max_pending_queue: 32,
-                min_comment_interval_secs: 300,
-            },
-        );
-        write_json_atomic(&self.config_path(), &cfg)?;
-        Ok(cfg)
+        self.with_lock(|| {
+            let canonical_root = fs::canonicalize(&self.state_root)
+                .unwrap_or_else(|_| self.state_root.clone())
+                .to_string_lossy()
+                .into_owned();
+            let mut cfg = self.read_config()?;
+            cfg.schema = 1;
+            if enable {
+                cfg.enabled = true;
+            }
+            let mut allowed_fields = BTreeSet::new();
+            for f in [
+                "schema",
+                "draft_id",
+                "fingerprint",
+                "aliases",
+                "contract_id",
+                "observation_point_id",
+                "reason_code",
+                "owner_repo",
+                "status",
+                "unique_occurrence_count",
+                "versions",
+                "request_marker",
+            ] {
+                allowed_fields.insert(f.to_owned());
+            }
+            if let Some(reg_dir) = writer_registry_dir {
+                claim_single_writer(reg_dir, target_repo, writer_id, &canonical_root)?;
+            }
+            cfg.targets.insert(
+                target_repo.to_owned(),
+                TargetRepoConfig {
+                    enabled: enable,
+                    writer_id: writer_id.to_owned(),
+                    authoritative_state_root: canonical_root,
+                    writer_registry_dir: writer_registry_dir
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    allowed_fields,
+                    max_pending_queue: 32,
+                    min_comment_interval_secs: 300,
+                },
+            );
+            write_json_atomic(&self.config_path(), &cfg)?;
+            Ok(cfg)
+        })
     }
 
     pub fn read_ledger(&self) -> Result<DispatchLedger, (String, u8)> {
@@ -553,57 +586,71 @@ impl PublishStore {
         approved_at: &str,
     ) -> Result<ApprovalRecord, (String, u8)> {
         validate_repo_slug(target_repo)?;
-        self.ensure_dirs()?;
-        let incident_store = IncidentStore::from_state_root(&self.state_root);
-        let draft = incident_store.show_scoped(draft_id, true)?;
-        if draft.visibility != Visibility::Shareable {
-            return Err((
-                "private_draft_forbidden: sensitive/private drafts cannot be approved for external publishing"
-                    .into(),
-                2,
-            ));
+        if matches!(action, PublishAction::Update | PublishAction::Reopen)
+            && existing_issue_number.is_none()
+        {
+            return Err((format!("{} requires --issue <number>", action.as_str()), 2));
         }
-        let fp = draft.fingerprint.as_deref().ok_or_else(|| {
-            (
-                "unclassified_draft_forbidden: draft must have a contract fingerprint before approval"
-                    .into(),
-                2,
-            )
-        })?;
-        let marker = compute_request_marker(target_repo, fp, action, &draft);
-        let payload = render_publish_body(&draft, &marker)?;
-        let body_sha256 = fsutil::sha256_hex(payload.as_bytes());
-        let approval_id = format!(
-            "appr-{}",
-            &fsutil::sha256_hex(
-                format!(
-                    "{draft_id}|{target_repo}|{}|{body_sha256}|{approved_at}",
-                    action.as_str()
+        self.with_lock(|| {
+            let incident_store = IncidentStore::from_state_root(&self.state_root);
+            let draft = incident_store.show_scoped(draft_id, true)?;
+            if draft.visibility != Visibility::Shareable {
+                return Err((
+                    "private_draft_forbidden: sensitive/private drafts cannot be approved for external publishing"
+                        .into(),
+                    2,
+                ));
+            }
+            let fp = draft.fingerprint.as_deref().ok_or_else(|| {
+                (
+                    "unclassified_draft_forbidden: draft must have a contract fingerprint before approval"
+                        .into(),
+                    2,
                 )
-                .as_bytes()
-            )[..16]
-        );
-        let rec = ApprovalRecord {
-            schema: 1,
-            approval_id: approval_id.clone(),
-            draft_id: draft_id.to_owned(),
-            target_repo: target_repo.to_owned(),
-            action,
-            existing_issue_number,
-            visibility: draft.visibility,
-            body_sha256,
-            approved_by: "human_outside_scope".into(),
-            approved_at: approved_at.to_owned(),
-            used: false,
-        };
-        write_json_atomic(
-            &self.approvals_dir().join(format!("{approval_id}.json")),
-            &rec,
-        )?;
-        Ok(rec)
+            })?;
+            let marker = compute_request_marker(target_repo, fp, action, &draft);
+            let payload = render_publish_body(&draft, &marker)?;
+            let body_sha256 = fsutil::sha256_hex(payload.as_bytes());
+            let approval_id = format!(
+                "appr-{}",
+                &fsutil::sha256_hex(
+                    format!(
+                        "{draft_id}|{target_repo}|{}|{body_sha256}|{approved_at}",
+                        action.as_str()
+                    )
+                    .as_bytes()
+                )[..16]
+            );
+            let rec = ApprovalRecord {
+                schema: 1,
+                approval_id: approval_id.clone(),
+                draft_id: draft_id.to_owned(),
+                target_repo: target_repo.to_owned(),
+                action,
+                existing_issue_number,
+                visibility: draft.visibility,
+                body_sha256,
+                approved_by: "human_outside_scope".into(),
+                approved_at: approved_at.to_owned(),
+                used: false,
+            };
+            write_json_atomic(
+                &self.approvals_dir().join(format!("{approval_id}.json")),
+                &rec,
+            )?;
+            Ok(rec)
+        })
     }
 
     pub fn publish_with_transport(
+        &self,
+        req: &PublishRequest<'_>,
+        transport: &mut impl IssueTransport,
+    ) -> Result<PublishOutcome, (String, u8)> {
+        self.with_lock(|| self.publish_locked(req, transport))
+    }
+
+    fn publish_locked(
         &self,
         req: &PublishRequest<'_>,
         transport: &mut impl IssueTransport,
@@ -617,7 +664,12 @@ impl PublishStore {
             now_ts,
         } = *req;
         validate_repo_slug(target_repo)?;
-        self.ensure_dirs()?;
+        validate_approval_id(approval_id)?;
+        if matches!(action, PublishAction::Update | PublishAction::Reopen)
+            && existing_issue_number.is_none()
+        {
+            return Err((format!("{} requires --issue <number>", action.as_str()), 2));
+        }
 
         let cfg = self.read_config()?;
         let Some(target) = cfg.targets.get(target_repo) else {
@@ -810,6 +862,48 @@ impl PublishStore {
                 state: Some(DispatchState::Failed(DispatchErrorKind::QueueSaturated)),
                 external_requests_sent: 0,
             });
+        }
+
+        if action == PublishAction::Create
+            && let Some(linked) = draft.linked_issue.as_deref()
+            && let Some(num) = linked_issue_number_for_repo(linked, target_repo)
+        {
+            return Ok(PublishOutcome {
+                outcome: "existing_issue_found".into(),
+                target_repo: target_repo.into(),
+                draft_id: draft_id.into(),
+                request_marker: Some(marker),
+                issue_number: Some(num),
+                state: None,
+                external_requests_sent: 0,
+            });
+        }
+
+        if action == PublishAction::Update && target.min_comment_interval_secs > 0 {
+            let now_secs = parse_rfc3339_secs(now_ts);
+            let throttled = ledger.records.iter().rev().find(|r| {
+                r.target_repo == target_repo
+                    && r.fingerprint == fp
+                    && r.action == PublishAction::Update
+                    && matches!(
+                        r.state,
+                        DispatchState::Confirmed | DispatchState::PendingConfirmation
+                    )
+            });
+            if let (Some(now_s), Some(last)) = (now_secs, throttled)
+                && let Some(last_s) = parse_rfc3339_secs(&last.updated_at)
+                && now_s.saturating_sub(last_s) < target.min_comment_interval_secs
+            {
+                return Ok(PublishOutcome {
+                    outcome: "comment_throttled".into(),
+                    target_repo: target_repo.into(),
+                    draft_id: draft_id.into(),
+                    request_marker: Some(marker),
+                    issue_number: existing_issue_number,
+                    state: Some(DispatchState::Failed(DispatchErrorKind::RateLimited)),
+                    external_requests_sent: 0,
+                });
+            }
         }
 
         let mut search_terms = vec![fp.clone()];
@@ -1010,6 +1104,58 @@ fn writer_lease_path(reg_dir: &Path, target_repo: &str) -> PathBuf {
     reg_dir.join(format!("writer-{key}.json"))
 }
 
+fn validate_approval_id(id: &str) -> Result<(), (String, u8)> {
+    let valid = id.strip_prefix("appr-").is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    });
+    if !valid {
+        return Err((
+            "invalid_approval_id: approval id must match appr-<16 lowercase hex>".into(),
+            2,
+        ));
+    }
+    Ok(())
+}
+
+fn linked_issue_number_for_repo(linked: &str, target_repo: &str) -> Option<u64> {
+    let prefix = format!("{target_repo}#");
+    linked.strip_prefix(&prefix)?.parse::<u64>().ok()
+}
+
+fn parse_rfc3339_secs(ts: &str) -> Option<u64> {
+    let b = ts.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = ts[0..4].parse().ok()?;
+    let month: i64 = ts[5..7].parse().ok()?;
+    let day: i64 = ts[8..10].parse().ok()?;
+    let hour: i64 = ts[11..13].parse().ok()?;
+    let min: i64 = ts[14..16].parse().ok()?;
+    let sec: i64 = ts[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    u64::try_from(total).ok()
+}
+
 fn claim_single_writer(
     reg_dir: &Path,
     target_repo: &str,
@@ -1018,26 +1164,48 @@ fn claim_single_writer(
 ) -> Result<(), (String, u8)> {
     ensure_dir_mode(reg_dir, 0o700)?;
     let path = writer_lease_path(reg_dir, target_repo);
-    if path.exists() {
-        let existing: WriterLease = read_json_strict(&path)?;
-        if existing.writer_id != writer_id || existing.authoritative_state_root != canonical_root {
-            return Err((
-                format!(
-                    "single_writer_conflict: target {target_repo} is already claimed by writer {}",
-                    existing.writer_id
-                ),
-                2,
-            ));
-        }
-        return Ok(());
-    }
     let lease = WriterLease {
         schema: 1,
         target_repo: target_repo.to_owned(),
         writer_id: writer_id.to_owned(),
         authoritative_state_root: canonical_root.to_owned(),
     };
-    write_json_atomic(&path, &lease)
+    let bytes = serde_json::to_vec_pretty(&lease)
+        .map_err(|e| (format!("serialize writer lease: {e}"), 1))?;
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            f.write_all(&bytes)
+                .and_then(|()| f.write_all(b"\n"))
+                .and_then(|()| f.sync_all())
+                .map_err(|e| (format!("write writer lease: {e}"), 1))?;
+            drop(f);
+            let dir = fs::File::open(reg_dir).map_err(|e| (format!("open reg dir: {e}"), 1))?;
+            dir.sync_all()
+                .map_err(|e| (format!("sync reg dir: {e}"), 1))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing: WriterLease = read_json_strict(&path)?;
+            if existing.writer_id != writer_id
+                || existing.authoritative_state_root != canonical_root
+            {
+                return Err((
+                    format!(
+                        "single_writer_conflict: target {target_repo} is already claimed by writer {}",
+                        existing.writer_id
+                    ),
+                    2,
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err((format!("claim writer lease: {e}"), 1)),
+    }
 }
 
 fn verify_single_writer(
@@ -1047,10 +1215,22 @@ fn verify_single_writer(
     canonical_root: &str,
 ) -> Result<bool, (String, u8)> {
     let path = writer_lease_path(reg_dir, target_repo);
-    if !path.is_file() {
+    let mut file = match fsutil::open_nofollow(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err((format!("open writer lease {}: {e}", path.display()), 1)),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| (format!("fstat writer lease: {e}"), 1))?;
+    if !meta.is_file() {
         return Ok(false);
     }
-    let lease: WriterLease = read_json_strict(&path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| (format!("read writer lease: {e}"), 1))?;
+    let lease: WriterLease =
+        serde_json::from_slice(&bytes).map_err(|e| (format!("parse writer lease: {e}"), 2))?;
     Ok(lease.target_repo == target_repo
         && lease.writer_id == writer_id
         && lease.authoritative_state_root == canonical_root)
