@@ -325,15 +325,20 @@ def run_x08a(
             assert runtime.is_dir(), runtime
             owned_dir = runtime.resolve(strict=True)
             (runtime / "x08a-marker").touch()
-            leaf = cell.scope_root / f"run-{run.run_id}" / "worker-1"
             _wait_worker_leaf_live(cell, run.run_id)
-            for pid in rep["all_pids"]:
-                assert pid in {int(p) for p in (leaf / "cgroup.procs").read_text().split()}
-                fd = os.pidfd_open(pid)
-                if pid not in {int(p) for p in (leaf / "cgroup.procs").read_text().split()}:
-                    os.close(fd)
-                    raise AssertionError(f"worker {pid} left {leaf} during pidfd verification")
-                pidfds.append(fd)
+            if cell.grade == "C":
+                assert not sc.check_p1a(cell, run.run_id, rep["all_pids"])[0]
+                for pid in rep["all_pids"]:
+                    pidfds.append(os.pidfd_open(pid))
+            else:
+                leaf = cell.scope_root / f"run-{run.run_id}" / "worker-1"
+                for pid in rep["all_pids"]:
+                    assert pid in {int(p) for p in (leaf / "cgroup.procs").read_text().split()}
+                    fd = os.pidfd_open(pid)
+                    if pid not in {int(p) for p in (leaf / "cgroup.procs").read_text().split()}:
+                        os.close(fd)
+                        raise AssertionError(f"worker {pid} left {leaf} during pidfd verification")
+                    pidfds.append(fd)
             wproc.kill()
             wproc.wait(timeout=10)
             env = {"AF_TEST_DISABLE": disable} if disable else None
