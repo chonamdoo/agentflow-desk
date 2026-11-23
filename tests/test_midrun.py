@@ -186,6 +186,10 @@ def test_spec_delta_recorder_writes_only_the_active_run_of_its_int_checkout(af_b
     for cwd in (rp.leader, sibling, sh.ws_of(other)):
         refused = _confirm(rp, body, 1, digest, cwd=cwd)
         assert refused.returncode == 2, (cwd, refused.stdout, refused.stderr)
+    for cwd in (sibling, sh.ws_of(other)):
+        refused = sh.af(rp, "spec", "confirm", "--worktree", body["ws"]["name"], "--run", run,
+                        "--spec-rev", "1", "--delta", digest, cwd=cwd, extra_env=HOST)
+        assert refused.returncode == 2, (cwd, refused.stdout, refused.stderr)
     assert _confirm(rp, body, 1, digest, env={"CI": "true"}).returncode == 2
     assert _ledger(rp, run) == ledger
     assert _confirm(rp, body, 1, digest).returncode == 0
