@@ -446,6 +446,7 @@ fn is_definite_refusal_line(diagnostic: &str) -> bool {
     if let Some(reason) = diagnostic.strip_prefix("pull request ") {
         let reason = named_pr_diagnostic(reason);
         if [
+            "has merge conflicts",
             "is not mergeable",
             "cannot be merged",
             "is still a draft",
@@ -1085,6 +1086,11 @@ mod tests {
             (1, "Required status check \"HTTP 503\" is expected."),
             (1, "HTTP 403: Forbidden (https://api.github.com/graphql)"),
             (1, "GraphQL: Merge conflict (mergePullRequest)"),
+            (
+                1,
+                "GraphQL: Pull Request has merge conflicts (mergePullRequest)",
+            ),
+            (1, "Pull request example/repo#42 has merge conflicts"),
             (1, "GraphQL: At least 1 approving review is required."),
             (
                 1,
@@ -1383,6 +1389,12 @@ mod tests {
 
         git(&["init", "--bare", "-q", local_bare.to_str().unwrap()]);
         git(&["remote", "set-url", "origin", local_bare.to_str().unwrap()]);
+        validate_origin_remote(&leader, &common).unwrap();
+        git(&["config", "remote.origin.vcs", "ext"]);
+        let (why_vcs, code_vcs) = validate_origin_remote(&leader, &common).unwrap_err();
+        assert_eq!(code_vcs, 1);
+        assert!(why_vcs.contains("remote.origin.vcs"), "{why_vcs}");
+        git(&["config", "--unset", "remote.origin.vcs"]);
         validate_origin_remote(&leader, &common).unwrap();
         let local_url = format!("file://localhost{}/%62are.git", dir.display());
         git(&["remote", "set-url", "origin", &local_url]);

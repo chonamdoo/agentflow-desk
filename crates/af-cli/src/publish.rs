@@ -329,6 +329,29 @@ fn is_local_git_repo(git_bin: &Path, leader: &Path, target: &std::ffi::OsStr) ->
     })
 }
 
+fn validate_origin_transport(git_bin: &Path, leader: &Path) -> Result<(), (String, u8)> {
+    let mut cmd = Command::new(git_bin);
+    cmd.args([
+        "config",
+        "--includes",
+        "--name-only",
+        "--get-regexp",
+        r"^remote\.origin\.vcs$",
+    ])
+    .env_remove("GIT_CONFIG")
+    .current_dir(leader);
+    let out = run_cmd_bounded(cmd, Duration::from_secs(10))
+        .map_err(|e| (format!("publish: cannot inspect remote.origin.vcs: {e}"), 1))?;
+    match (out.timed_out, out.exit_code) {
+        (false, Some(1)) => Ok(()),
+        (false, Some(0)) => Err((
+            "publish: origin uses an unsupported remote helper (remote.origin.vcs)".to_owned(),
+            1,
+        )),
+        _ => Err(("publish: cannot inspect remote.origin.vcs".to_owned(), 1)),
+    }
+}
+
 /// Resolve the single push target slug for `origin`. Rejects ambiguous multiple push URLs
 /// and unparseable remote URLs rather than falling back to a mismatched fetch URL (#167 M7).
 pub(crate) fn resolve_origin_push_slug(
@@ -352,6 +375,7 @@ pub(crate) fn resolve_origin_push_slug(
             1,
         ));
     }
+    validate_origin_transport(git_bin, leader)?;
     let urls: Vec<&str> = std::str::from_utf8(&out.stdout)
         .unwrap_or("")
         .lines()
@@ -490,10 +514,15 @@ fn percent_decode_once(input: &[u8], escaped: &[bool]) -> Option<(Vec<u8>, Vec<b
 }
 
 fn ipv6_host_len(rest: &[u8]) -> Option<usize> {
+    const MAX_IPV6_LITERAL_LEN: usize = 45;
     if rest.first() != Some(&b'[') {
         return None;
     }
-    let close = rest[1..].iter().position(|&b| b == b']')? + 1;
+    let close = rest[1..]
+        .iter()
+        .take(MAX_IPV6_LITERAL_LEN + 1)
+        .position(|&b| b == b']')?
+        + 1;
     if close == 1
         || !rest[1..close]
             .iter()
@@ -516,7 +545,6 @@ fn has_url_userinfo(input: &[u8], escaped: &[bool]) -> bool {
     let mut has_colon = false;
     let mut colon_in_authority = false;
     let mut non_digit_after_authority_colon = false;
-    let mut authority_credential_slash = false;
     let mut i = 0;
     while let Some(&byte) = input.get(i) {
         if byte == b':' && input.get(i + 1..i + 3) == Some(b"//") {
@@ -525,7 +553,6 @@ fn has_url_userinfo(input: &[u8], escaped: &[bool]) -> bool {
             has_colon = false;
             colon_in_authority = false;
             non_digit_after_authority_colon = false;
-            authority_credential_slash = false;
             i += 3;
             continue;
         }
@@ -537,24 +564,16 @@ fn has_url_userinfo(input: &[u8], escaped: &[bool]) -> bool {
             has_colon = false;
             colon_in_authority = false;
             non_digit_after_authority_colon = false;
-            authority_credential_slash = false;
             i += 1;
             continue;
         }
         if byte == b'/' && !escaped[i] {
-            if authority_credential_slash
-                || (in_authority && colon_in_authority && non_digit_after_authority_colon)
-            {
-                in_authority = false;
-                colon_in_authority = false;
-                non_digit_after_authority_colon = false;
-                authority_credential_slash = true;
-            } else {
-                in_authority = false;
+            if in_authority && !(colon_in_authority && non_digit_after_authority_colon) {
                 has_colon = false;
-                colon_in_authority = false;
-                non_digit_after_authority_colon = false;
             }
+            in_authority = false;
+            colon_in_authority = false;
+            non_digit_after_authority_colon = false;
             i += 1;
             continue;
         }
@@ -1076,6 +1095,8 @@ mod tests {
             "https://user:pass/a/b'c@example.com",
             "user:pass'word@example.com",
             "user%3Apass'word%2Fpart%40example.com",
+            "user%3Apass'word/part%40example.com",
+            "user:pass/a/b'c@example.com",
             "fatal: unable to access 'https://user:pass'word%2Fpart%40github.com/org/repo.git/'",
             "fatal: failed to access 'https://github.com/example/repo.git?access%5Ftoken=secret_val'",
             "fatal: failed to access 'https://github.com/example/repo.git?token%3Dsecret_val'",
@@ -1109,6 +1130,17 @@ mod tests {
             );
             assert_eq!(sanitize_stderr(sample.as_bytes()), "<redacted>", "{depth}");
         }
+    }
+
+    #[test]
+    fn ipv6_host_check_bounds_the_bracket_scan() {
+        let longest = "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]";
+        let with_port = format!("{longest}:8080/path/user@example.com");
+        assert_eq!(ipv6_host_len(with_port.as_bytes()), Some(longest.len()));
+        let too_long = format!("[{}]", "f".repeat(46));
+        assert_eq!(ipv6_host_len(too_long.as_bytes()), None);
+        let unterminated = "https://[".repeat(4096);
+        assert_ne!(sanitize_stderr(unterminated.as_bytes()), "<redacted>");
     }
 
     #[test]
