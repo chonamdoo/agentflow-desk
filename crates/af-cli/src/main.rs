@@ -1886,6 +1886,33 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if matches!(verb, "pause" | "resume" | "hold")
+        && !is_help_request(&args)
+        && !seams::disabled("relay_capability")
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(common) = af_git::common_dir(&cwd)
+        && let Some(leader) = af_install::target::leader_of(&common)
+    {
+        let layout = af_install::kitjson::Layout::new(&leader, &common);
+        if let af_install::kitjson::Installed::Present(record) = af_install::kitjson::read(&layout)
+        {
+            let required_caps = required_relay_caps(&cwd, &args);
+            if let Some(&missing) = required_caps
+                .iter()
+                .find(|&&cap| !record.has_capability(cap))
+            {
+                let installed: Vec<String> = record
+                    .capabilities()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af: kit_too_old: installed kit lacks required capability {missing:?} (installed: {installed:?}) — run `af install` to upgrade"
+                );
+                return ExitCode::from(78);
+            }
+        }
     }
     drop(start_relay_lock);
     if args.first().is_some_and(|word| word == "sandbox") {
