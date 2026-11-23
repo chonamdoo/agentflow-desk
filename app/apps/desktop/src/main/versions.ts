@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   type Dirent,
   existsSync,
@@ -595,7 +596,15 @@ export function findUnsupportedCapabilities(
   });
 }
 
-function extractCapabilitiesFromJson(stdout: string): string[] {
+function sha256FileHex(filePath: string): string | null {
+  try {
+    return createHash("sha256").update(readFileSync(filePath)).digest("hex").toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function extractCapabilitiesFromJson(stdout: string, targetSha256: string | null): string[] {
   try {
     const parsed = JSON.parse(stdout) as {
       self?: { capabilities?: unknown };
@@ -617,9 +626,16 @@ function extractCapabilitiesFromJson(stdout: string): string[] {
         : [];
     for (const entry of projects) {
       if (!entry || typeof entry !== "object") continue;
-      const kit = (entry as { kit?: { differs_from_machine?: unknown; capabilities?: unknown } })
-        .kit;
+      const kit = (
+        entry as {
+          kit?: { differs_from_machine?: unknown; capabilities?: unknown; digest?: unknown };
+        }
+      ).kit;
       if (kit?.differs_from_machine === false) {
+        const digest = typeof kit.digest === "string" ? kit.digest.trim().toLowerCase() : "";
+        if (targetSha256 && (!digest || digest !== targetSha256)) {
+          continue;
+        }
         const caps = parseCapabilities(kit.capabilities);
         if (caps.length > 0) return caps;
       }
@@ -635,6 +651,7 @@ async function discoverTargetCapabilities(
   env: NodeJS.ProcessEnv,
   runAf: AfBootstrapRunner,
 ): Promise<string[] | null> {
+  const targetSha256 = sha256FileHex(targetBinary);
   const candidates: string[][] = [
     ["status", "--all", "--board"],
     ["doctor", "--all"],
@@ -647,7 +664,7 @@ async function discoverTargetCapabilities(
       timeoutMs: 15_000,
     });
     if (res.timedOut || (res.code !== 0 && res.code !== 1)) continue;
-    const caps = extractCapabilitiesFromJson(res.stdout);
+    const caps = extractCapabilitiesFromJson(res.stdout, targetSha256);
     if (caps.length > 0) return caps;
   }
   return null;

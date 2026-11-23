@@ -1302,6 +1302,58 @@ describe("M5 C28 two-layer machine update, pruning, kit compatibility, and rollb
     if (!unknownTargetCapsRollback.ok) {
       expect(unknownTargetCapsRollback.code).toBe("doctor_failed");
     }
+    const mismatchedDigestRollback = await checkRollbackAllowed({
+      stateRoot,
+      targetDirName: v1DirName,
+      env,
+      runAf: async ({ argv }) => {
+        if (argv[0] === "doctor") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              projects: [
+                {
+                  id: "p1",
+                  path: "/tmp/p1",
+                  kit: {
+                    version: "2.0.0",
+                    digest: "f".repeat(64),
+                    capabilities: ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"],
+                    differs_from_machine: false,
+                  },
+                },
+              ],
+            }),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            self: { exe: "/tmp/v1/af", sha256: "a".repeat(64), version: "2.0.0" },
+            projects: [
+              {
+                id: "p1",
+                path: "/tmp/p1",
+                kit: {
+                  version: "2.0.0",
+                  digest: "f".repeat(64),
+                  capabilities: ["afdesk/1", "afdesk/2", "afdesk/3", "afdesk/4"],
+                  differs_from_machine: false,
+                },
+              },
+            ],
+          }),
+          stderr: "",
+          timedOut: false,
+        };
+      },
+    });
+    expect(mismatchedDigestRollback.ok).toBe(false);
+    if (!mismatchedDigestRollback.ok) {
+      expect(mismatchedDigestRollback.code).toBe("doctor_failed");
+    }
     const statusSelfCapsRollback = await checkRollbackAllowed({
       stateRoot,
       targetDirName: v1DirName,
