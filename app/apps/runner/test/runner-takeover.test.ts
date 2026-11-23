@@ -2015,6 +2015,11 @@ describe("stopRunner forced takeover identity", () => {
       expect(kill).toHaveBeenCalledExactlyOnceWith(lock.pid, 2_000, expect.any(Function), {
         waitForTreeMs: 5_000,
         cleanup: expect.objectContaining({ save: expect.any(Function) }),
+        verifiedRoot: expect.objectContaining({
+          pid: lock.pid,
+          cwd: home,
+          startedAt: Date.parse(lock.startedAt) - 1_000,
+        }),
       });
       expect(health).not.toHaveBeenCalled();
     } finally {
