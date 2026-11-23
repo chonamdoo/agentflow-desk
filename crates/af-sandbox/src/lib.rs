@@ -100,6 +100,7 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "task_gate",
     "runtasks_outside",
     "pause_cancels_tasks",
+    "role_gate_hold",
 ];
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]

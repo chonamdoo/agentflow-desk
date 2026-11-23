@@ -886,6 +886,7 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
     env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}
     fault_log = tmp_path / "legacy.log"
     start = None
+    legacy_pid = None
     runs = []
 
     def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -920,9 +921,9 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
                                   "AF_TEST_FAULT_LOG": str(fault_log)}),
         )
         hit = harness.wait_fault(fault_log, "start.worktree")
-        assert hit.pid == start.pid
-        assert os.path.samefile(f"/proc/{start.pid}/exe", installed)
-        _wait_stopped(start.pid)
+        legacy_pid = hit.pid
+        assert os.path.samefile(f"/proc/{legacy_pid}/exe", installed)
+        _wait_stopped(legacy_pid)
         for mode in ("--pause", "--cancel", "--clear"):
             refused = run(["hold", mode])
             assert refused.returncode == 78 and "kit_too_old" in refused.stderr, (
@@ -930,7 +931,7 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
             )
             assert not control.exists()
             check_installed_legacy()
-        _wait_stopped(start.pid)
+        _wait_stopped(legacy_pid)
         migration = run(["install", "--ci"])
         assert migration.returncode == 3 and "installed kit is executing" in migration.stderr, (
             migration.stdout, migration.stderr,
@@ -938,7 +939,7 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
         check_installed_legacy()
         assert not control.exists()
 
-        start.send_signal(signal.SIGCONT)
+        os.kill(legacy_pid, signal.SIGCONT)
         out, err = start.communicate(timeout=15)
         assert start.returncode == 0, (out, err)
         runs.append(json.loads(out.splitlines()[0])["run"])
@@ -979,6 +980,12 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
         cleared = run(["hold", "--clear"])
         assert cleared.returncode == 0, (cleared.stdout, cleared.stderr)
     finally:
+        if legacy_pid is not None:
+            for sig in (signal.SIGCONT, signal.SIGKILL):
+                try:
+                    os.kill(legacy_pid, sig)
+                except ProcessLookupError:
+                    break
         _kill_proc(start)
         for rid in runs:
             _teardown_run(ctx, rid, binary=binary)
@@ -1037,7 +1044,8 @@ def test_compatible_hold_blocks_verify_with_unidentified_stopped_install_owner(t
     gate = vh.gate_script("junit([('test_ok', 'passed')])")
     reviewers = rh.write_fixture(tmp_path)
     rp, body = vh.setup(binary, tmp_path, [vh.gate("test", ["python3", "gate.py"])],
-                        files={"gate.py": gate}, install_args=rh.install_args(reviewers))
+                        files={"gate.py": gate}, install_args=rh.install_args(reviewers),
+                        judge_inputs=["gate.py"])
     rid = body["run"]
     installed = rp.common / "agent-flow" / "kit" / "bin" / "af"
     manifest = installed.parents[1] / "kit.json"
@@ -2446,6 +2454,7 @@ def test_unscoped_running_verify_stopped_and_pending_on_hold_pause(
         tmp_path,
         [vh.gate("slow", ["python3", "gate.py"], timeout_s=60)],
         files={"gate.py": "import os, pathlib, time\npathlib.Path(os.environ['TMPDIR'], 'gate.ready').write_text('ok')\ntime.sleep(30)\n"},
+        judge_inputs=["gate.py"],
     )
     rid = body["run"]
     assert not (rp.common / "agent-flow" / "runs" / rid / "scope.json").exists()

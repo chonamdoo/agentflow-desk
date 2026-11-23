@@ -143,6 +143,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "task_gate",
     "runtasks_outside",
     "pause_cancels_tasks",
+    "role_gate_hold",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -774,7 +775,7 @@ mod tests {
         assert_eq!(points.len(), FAULT_POINTS.len());
         assert_eq!(devices.len(), DISABLE_DEVICES.len());
         assert_eq!(points.len(), 75);
-        assert_eq!(devices.len(), 52);
+        assert_eq!(devices.len(), 53);
         assert!(devices.contains("worker_dedicated_pgrp"));
         assert!(devices.contains("guard_parallel_reconcile"));
         assert!(devices.contains("start_common_checks"));
@@ -819,6 +820,7 @@ mod tests {
         assert!(devices.contains("task_gate"));
         assert!(devices.contains("runtasks_outside"));
         assert!(devices.contains("pause_cancels_tasks"));
+        assert!(devices.contains("role_gate_hold"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

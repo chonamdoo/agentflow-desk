@@ -69,19 +69,19 @@ pub const INTENT_SCHEMA: u32 = 1;
 pub(crate) const GATE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Gate step 4 wait for a live old supervisor to finish cleanup (CONTRACTS.md §5.1, §12).
-const LIVE_SUPERVISOR_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const LIVE_SUPERVISOR_WAIT: Duration = Duration::from_secs(2);
 
 /// Gate step 4 bounded overall deadline for orphan leaf cleanup.
 const ORPHAN_CLEANUP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Gate step 5 join confirmation deadline (CONTRACTS.md §5.1, §12).
-const JOIN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const JOIN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Supervisor `run.lock` cleanup timeout (CONTRACTS.md §4.5).
-const CLEANUP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CLEANUP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Leaf/scope kill confirmation timeout (CONTRACTS.md §12).
-const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Freeze confirmation timeout (CONTRACTS.md §12).
 const FREEZE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -93,13 +93,13 @@ const SUP_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 const SUP_RECONCILE_CAP: Duration = Duration::from_secs(60);
 
 /// Safe long-running timeout for interactive worker supervision (~365 days).
-const WORKER_RUN_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
+pub(crate) const WORKER_RUN_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// SIGINT/SIGTERM/SIGHUP grace window before supervisor cleans up leaf (§4.5).
 const WORKER_SIGNAL_GRACE: Duration = Duration::from_secs(2);
 
 /// Pipe mode capture limit per stream (4 MiB).
-const PIPE_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const PIPE_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -114,6 +114,11 @@ pub enum ScopeCommand {
     },
     Exec(ScopeExecOpts),
     Keeper,
+    ExecRole(crate::roles::RoleExecOpts),
+    EndRole {
+        role: String,
+        project: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,7 +147,14 @@ pub struct WorkOpts {
 pub fn parse(args: &[&str]) -> Option<ScopeCommand> {
     match args {
         ["init", rest @ ..] => parse_init(rest),
-        ["exec", rest @ ..] => parse_exec(rest).map(ScopeCommand::Exec),
+        ["exec", rest @ ..] => {
+            if let Some(role_opts) = crate::roles::parse_exec_role(rest) {
+                return Some(ScopeCommand::ExecRole(role_opts));
+            }
+            parse_exec(rest).map(ScopeCommand::Exec)
+        }
+        ["end", rest @ ..] => crate::roles::parse_end_role(rest)
+            .map(|(role, project)| ScopeCommand::EndRole { role, project }),
         ["keeper"] => Some(ScopeCommand::Keeper),
         _ => None,
     }
@@ -365,6 +377,8 @@ pub fn run(command: &ScopeCommand) -> Outcome {
         } => run_init(root.as_deref(), *delegate, grade.as_deref()),
         ScopeCommand::Exec(opts) => run_exec(opts),
         ScopeCommand::Keeper => run_keeper(),
+        ScopeCommand::ExecRole(opts) => crate::roles::run_exec_role(opts),
+        ScopeCommand::EndRole { role, project } => crate::roles::run_end_role(role, project),
     }
 }
 
@@ -751,13 +765,13 @@ pub fn current_boot_id() -> String {
     read_current_boot_id().unwrap_or_else(|| "unknown".to_owned())
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-fn self_process_stamp() -> io::Result<ProcessStamp> {
+pub(crate) fn self_process_stamp() -> io::Result<ProcessStamp> {
     let pid = std::process::id();
     #[cfg(target_os = "linux")]
     let start_time = start_time_of(pid)
@@ -767,7 +781,7 @@ fn self_process_stamp() -> io::Result<ProcessStamp> {
     Ok(ProcessStamp { pid, start_time })
 }
 
-fn safe_argv0(argv0: &str) -> Option<String> {
+pub(crate) fn safe_argv0(argv0: &str) -> Option<String> {
     if af_core::secret::secret_shaped(argv0).is_some() {
         Some("<redacted>".to_owned())
     } else {
@@ -776,19 +790,19 @@ fn safe_argv0(argv0: &str) -> Option<String> {
 }
 
 /// Cap regular receipt/intent file reads at 1 MiB to guard against unbounded reads.
-const MAX_SMALL_FILE_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_SMALL_FILE_BYTES: u64 = 1 << 20;
 
-fn current_ppid() -> u32 {
+pub(crate) fn current_ppid() -> u32 {
     rustix::process::getppid().map_or(1, |p| p.as_raw_nonzero().get() as u32)
 }
 
-fn next_tmp_seq() -> u64 {
+pub(crate) fn next_tmp_seq() -> u64 {
     TMP_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 // --- Dirfd no-follow helpers (CONTRACTS.md §4.4, hardened against symlink races) -----------
 
-fn dir_nofollow_flags() -> OFlags {
+pub(crate) fn dir_nofollow_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
@@ -4932,7 +4946,7 @@ fn run_init_with(
 
 // --- Status line writer (CONTRACTS.md §3.2) ------------------------------------------------
 
-fn write_status_line(target: Option<&StatusTarget>, payload: &Value) -> io::Result<()> {
+pub(crate) fn write_status_line(target: Option<&StatusTarget>, payload: &Value) -> io::Result<()> {
     let Some(target) = target else {
         return Ok(());
     };
@@ -4956,7 +4970,7 @@ fn write_status_line(target: Option<&StatusTarget>, payload: &Value) -> io::Resu
     }
 }
 
-fn refuse(
+pub(crate) fn refuse(
     status: Option<&StatusTarget>,
     code: &'static str,
     exit_code: u8,
@@ -6799,26 +6813,7 @@ fn execute_gated(
     }
 
     match run_result {
-        Ok(outcome) => {
-            if req.stdio == StdioMode::Pipe {
-                if !outcome.stderr.is_empty() {
-                    let _ = io::stderr().write_all(&outcome.stderr);
-                    let _ = io::stderr().flush();
-                }
-                if !outcome.stdout.is_empty() {
-                    let _ = io::stdout().write_all(&outcome.stdout);
-                    let _ = io::stdout().flush();
-                }
-            }
-            let code = if let Some(c) = outcome.exit_code {
-                u8::try_from(c).unwrap_or(1)
-            } else if let Some(sig) = outcome.signal {
-                u8::try_from(128 + sig).unwrap_or(1)
-            } else {
-                1
-            };
-            Ok((String::new(), code))
-        }
+        Ok(outcome) => finish_child_outcome(req.stdio, &outcome),
         Err(e) => {
             if held_step6.load(Ordering::Acquire) {
                 return refuse(req.status, "on_hold", 2, "repository is on hold");
@@ -7188,6 +7183,42 @@ pub(crate) fn worker_path(scope_json: &ScopeJson) -> String {
     }
 }
 
+pub(crate) fn finish_child_outcome(stdio: StdioMode, outcome: &af_sandbox::Outcome) -> Outcome {
+    if stdio == StdioMode::Pipe {
+        if !outcome.stderr.is_empty() {
+            let _ = io::stderr().write_all(&outcome.stderr);
+            let _ = io::stderr().flush();
+        }
+        if !outcome.stdout.is_empty() {
+            let _ = io::stdout().write_all(&outcome.stdout);
+            let _ = io::stdout().flush();
+        }
+    }
+    let code = if let Some(c) = outcome.exit_code {
+        u8::try_from(c).unwrap_or(1)
+    } else if let Some(sig) = outcome.signal {
+        u8::try_from(128 + sig).unwrap_or(1)
+    } else {
+        1
+    };
+    Ok((String::new(), code))
+}
+
+pub(crate) fn strip_test_seams_env(cmd: &mut Command) {
+    #[cfg(feature = "test-seams")]
+    let _ = cmd;
+    #[cfg(not(feature = "test-seams"))]
+    {
+        for (k, _) in std::env::vars_os() {
+            if let Some(name) = k.to_str()
+                && name.starts_with("AF_TEST_")
+            {
+                cmd.env_remove(&k);
+            }
+        }
+    }
+}
+
 /// Build the child `Command` with CONTRACTS.md §5.4 environment rules.
 fn build_worker_command(
     argv: &[String],
@@ -7231,18 +7262,7 @@ fn build_worker_command(
 
     cmd.env("AF_RUN", run);
     cmd.env("AF_SCOPE_LEAF", leaf_name);
-
-    // Non-test-seams builds strip all `AF_TEST_*` variables (CONTRACTS.md §5.4).
-    #[cfg(not(feature = "test-seams"))]
-    {
-        for (k, _) in std::env::vars_os() {
-            if let Some(name) = k.to_str()
-                && name.starts_with("AF_TEST_")
-            {
-                cmd.env_remove(&k);
-            }
-        }
-    }
+    strip_test_seams_env(&mut cmd);
 
     cmd
 }
@@ -7964,7 +7984,7 @@ pub(crate) fn live_control_verify_reservations(
     (max_seq, jobs)
 }
 
-fn remove_leaf_strict(leaf: &Leaf) -> bool {
+pub(crate) fn remove_leaf_strict(leaf: &Leaf) -> bool {
     match leaf.remove() {
         Ok(true) => true,
         Ok(false) => false,

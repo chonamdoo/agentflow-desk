@@ -4063,12 +4063,7 @@ fn request_cleanups(
             if crate::board::probe_genesis_ro(common, &req.run)
                 == crate::board::GenesisProbe::Absent
             {
-                pending_for_request(
-                    common,
-                    req,
-                    ctl_state.cancellation(req_id).is_some() || ctl_state.active_hold().is_some(),
-                    true,
-                )
+                pending_start_cleanup(common, req, true)
             } else {
                 Vec::new()
             }
