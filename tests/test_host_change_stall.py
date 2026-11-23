@@ -1051,9 +1051,9 @@ def test_fanout_lone_refused_receipt_surfaces_abort_only_and_abort_closes_run(
     """Issue #148 (INV-9): a lone kept fan-out branch holding a quiescent collector-refused receipt surfaces abort_only in af status, continue leaves it unclosed, and af abort closes the run cleanly."""
     rp, body = fan_stopped(af_bin, tmp_path, ERR + "own()\nfinish()\n")
     edit_stop(rp, body, **refusal)
-    status_res = sh.af(rp, "status", "--json")
+    status_res = sh.af(rp, "status")
     need(status_res.returncode == 0, f"status exit {status_res.returncode}")
-    rows = json.loads(status_res.stdout)["runs"]
+    rows = sh.report(status_res)["runs"]
     [row] = [r for r in rows if r["run"] == body["run"]]
     need(row["active"] is True, "run must be active before abort")
     need(
@@ -1069,8 +1069,8 @@ def test_fanout_lone_refused_receipt_surfaces_abort_only_and_abort_closes_run(
 
     aborted = sh.af(rp, "abort", "--run", body["run"])
     need(aborted.returncode == 0, f"abort exit {aborted.returncode}")
-    after_res = sh.af(rp, "status", "--json")
+    after_res = sh.af(rp, "status")
     need(after_res.returncode == 0, f"post-abort status exit {after_res.returncode}")
-    after_rows = json.loads(after_res.stdout)["runs"]
+    after_rows = sh.report(after_res)["runs"]
     [after_row] = [r for r in after_rows if r["run"] == body["run"]]
     need(after_row["active"] is False, "run must be inactive after abort")
