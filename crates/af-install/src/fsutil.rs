@@ -42,23 +42,50 @@ pub fn open_nofollow(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// The bytes of a regular file (never through a final symlink); `None` when absent.
-pub fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
+#[derive(Debug)]
+pub enum RegularRead {
+    Missing,
+    NotRegular,
+    Bytes(Vec<u8>),
+    Io(io::Error),
+}
+
+pub fn read_regular_kind(path: &Path) -> RegularRead {
     match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::other(format!(
-                "{} is not a regular file",
-                path.display()
-            )));
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return RegularRead::Missing,
+        Err(e) => return RegularRead::Io(e),
+        Ok(meta) if !meta.is_file() => return RegularRead::NotRegular,
         Ok(_) => {}
     }
-    let mut file = open_nofollow(path)?;
+    let mut file = match open_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return RegularRead::Missing,
+        Err(e) if rustix::io::Errno::from_io_error(&e) == Some(rustix::io::Errno::LOOP) => {
+            return RegularRead::NotRegular;
+        }
+        Err(e) => return RegularRead::Io(e),
+    };
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    if let Err(e) = file.read_to_end(&mut bytes) {
+        if rustix::io::Errno::from_io_error(&e) == Some(rustix::io::Errno::ISDIR) {
+            return RegularRead::NotRegular;
+        }
+        return RegularRead::Io(e);
+    }
+    RegularRead::Bytes(bytes)
+}
+
+/// The bytes of a regular file (never through a final symlink); `None` when absent.
+pub fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match read_regular_kind(path) {
+        RegularRead::Missing => Ok(None),
+        RegularRead::NotRegular => Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        ))),
+        RegularRead::Bytes(bytes) => Ok(Some(bytes)),
+        RegularRead::Io(e) => Err(e),
+    }
 }
 
 /// The first existing component of `base/rel` (below `base`) that is a
