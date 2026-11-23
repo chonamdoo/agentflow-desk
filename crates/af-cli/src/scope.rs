@@ -1044,20 +1044,32 @@ pub(crate) fn check_not_held(common: &Path, run: &str) -> Result<(), (String, u8
     }
 }
 
-pub(crate) fn check_not_held_or_paused(
-    dir: &RunDir,
-    common: &Path,
-    run: &str,
-) -> Result<(), (String, u8)> {
+pub(crate) fn check_run_live(dir: &RunDir, common: &Path, run: &str) -> Result<(), (String, u8)> {
+    if dir
+        .read_abort_intent()
+        .map_err(|e| (format!("cannot read abort.intent: {e}"), 1))?
+        .is_some()
+    {
+        return Err((
+            format!("run_not_live: run {run} has pending abort intent"),
+            2,
+        ));
+    }
+    if dir
+        .has_checked("aborted.json")
+        .map_err(|e| (format!("cannot inspect aborted.json: {e}"), 1))?
+    {
+        return Err((format!("run_not_live: run {run} has an abort marker"), 2));
+    }
     let bytes = dir
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
     let read = af_core::read(&bytes, run);
     if read.error.is_some() {
-        return Err((
-            "the ledger became unreadable under the run lock".to_owned(),
-            1,
-        ));
+        return Err(("the ledger became unreadable".to_owned(), 1));
+    }
+    if runsel::ended(&read.ledger.records) {
+        return Err((format!("run_not_live: run {run} is terminal"), 2));
     }
     check_not_held(common, run)?;
     if is_run_paused(&read.ledger.records) {
@@ -1250,12 +1262,16 @@ pub fn valid_aborted_marker(common: &Path, run: &str) -> io::Result<bool> {
     open_aborted_marker_dir(common, run)?.valid_aborted_marker()
 }
 
-pub(crate) fn valid_aborted_marker_in_dirfd(
-    run_fd: &OwnedFd,
-    run: &str,
-    read_ledger: impl FnOnce() -> io::Result<Vec<u8>>,
-) -> io::Result<bool> {
-    let Some(bytes) = read_run_sidecar(run_fd, "aborted.json")? else {
+pub(crate) fn valid_aborted_marker_in_dirfd(run_fd: &OwnedFd, dir: &RunDir) -> io::Result<bool> {
+    let run = dir.run();
+    let marker_bytes = read_run_sidecar(run_fd, "aborted.json").map_err(|e| {
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            io::Error::new(io::ErrorKind::InvalidData, "aborted.json is a symlink")
+        } else {
+            e
+        }
+    })?;
+    let Some(bytes) = marker_bytes else {
         return Ok(false);
     };
     let marker: Value = serde_json::from_slice(&bytes).map_err(|e| {
@@ -1291,11 +1307,9 @@ pub(crate) fn valid_aborted_marker_in_dirfd(
         .and_then(crate::project::epoch_seconds)
         .is_some();
     let valid_records = obj.get("valid_records").and_then(Value::as_u64);
+    let kind = obj.get("kind").and_then(Value::as_str);
     let kind_matches = matches!(
-        (
-            obj.get("kind").and_then(Value::as_str),
-            obj.get("corrupt").and_then(Value::as_bool),
-        ),
+        (kind, obj.get("corrupt").and_then(Value::as_bool)),
         (Some("corrupt"), Some(true)) | (Some("schema_ahead" | "aborted"), Some(false))
     );
     let last_hash = obj.get("last_valid_hash").and_then(Value::as_str);
@@ -1305,11 +1319,10 @@ pub(crate) fn valid_aborted_marker_in_dirfd(
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     });
-    let recorded_abort = obj.get("kind").and_then(Value::as_str) == Some("aborted");
+    let recorded_abort = kind == Some("aborted");
     let payload_ok = if let Some(unreadable) = obj.get("unreadable") {
-        unreadable.as_str().is_some_and(|s| !s.is_empty())
-            && obj.get("kind").and_then(Value::as_str) == Some("corrupt")
-            && obj.get("corrupt").and_then(Value::as_bool) == Some(true)
+        unreadable.as_str().is_some()
+            && kind == Some("corrupt")
             && valid_records == Some(0)
             && obj.get("last_valid_hash").is_some_and(Value::is_null)
             && obj.get("archive").is_some_and(Value::is_null)
@@ -1324,14 +1337,8 @@ pub(crate) fn valid_aborted_marker_in_dirfd(
         valid_records.is_some()
             && hash_ok
             && (valid_records != Some(0) || last_hash == Some(af_core::ledger::GENESIS))
-            && obj
-                .get("archive")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-            && obj
-                .get("sealed")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
+            && obj.get("archive").and_then(Value::as_str) == Some("ledger.corrupt.jsonl")
+            && obj.get("sealed").and_then(Value::as_str).is_some()
     };
     if !has_all_required || !has_only_allowed || !run_ok || !ts_ok || !kind_matches || !payload_ok {
         return Err(io::Error::new(
@@ -1339,22 +1346,92 @@ pub(crate) fn valid_aborted_marker_in_dirfd(
             "aborted.json schema or run mismatch",
         ));
     }
-    if recorded_abort {
-        let read = af_core::read(&read_ledger()?, run);
-        if read.error.is_some()
-            || valid_records != u64::try_from(read.ledger.records.len()).ok()
-            || !read.ledger.records.last().is_some_and(|record| {
-                matches!(record.payload, af_core::record::Payload::RunAborted(_))
-                    && last_hash == Some(record.hash.as_str())
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "aborted.json does not match the recorded abort",
-            ));
+    let matches_state = if let Some(unreadable) = obj.get("unreadable") {
+        dir.ledger_not_regular()?
+            .is_some_and(|kind| unreadable.as_str() == Some(kind))
+    } else if recorded_abort {
+        dir.ledger_not_regular()?.is_none() && {
+            let read = af_core::read(&dir.read_ledger_quiet()?, run);
+            read.error.is_none()
+                && valid_records == u64::try_from(read.ledger.records.len()).ok()
+                && read.ledger.records.last().is_some_and(|record| {
+                    matches!(record.payload, af_core::record::Payload::RunAborted(_))
+                        && last_hash == Some(record.hash.as_str())
+                })
         }
+    } else {
+        aborted_archive_matches(dir, &marker)
+    };
+    if !matches_state {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "aborted.json does not match the ledger or sealed archive",
+        ));
     }
     Ok(true)
+}
+
+fn aborted_archive_matches(dir: &RunDir, marker: &Value) -> bool {
+    let Ok(Some(bytes)) = dir.read_sidecar("ledger.corrupt.jsonl") else {
+        return false;
+    };
+    let read = af_core::read(&bytes, dir.run());
+    let kind = match read.error {
+        None => return false,
+        Some(af_core::ReadError::SchemaAhead { .. }) => "schema_ahead",
+        Some(_) => "corrupt",
+    };
+    if marker["kind"] != kind
+        || marker["last_valid_hash"] != read.ledger.tail_hash()
+        || marker["valid_records"] != read.ledger.records.len()
+    {
+        return false;
+    }
+    if !matches!(dir.read_abort_intent(), Ok(Some(_)))
+        && !(matches!(dir.has_checked("ledger.jsonl"), Ok(true))
+            && matches!(dir.read_ledger_quiet(), Ok(ledger) if ledger == bytes))
+    {
+        return false;
+    }
+    let Some(path) = marker["sealed"].as_str().map(Path::new) else {
+        return false;
+    };
+    let local = dir
+        .common()
+        .join("agent-flow/runs")
+        .join(dir.run())
+        .join("archive");
+    let repo_archive = || {
+        let repo = af_install::repoid::read(dir.common()).ok()?;
+        Some(Path::new("archive").join(repo).join(dir.run()))
+    };
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        || (path != local && !repo_archive().is_some_and(|suffix| path.ends_with(suffix)))
+    {
+        return false;
+    }
+    let Ok(archive) = af_install::fsutil::Root::open(path) else {
+        return false;
+    };
+    let Ok(Some(seal)) = archive.read(Path::new("seal.json")) else {
+        return false;
+    };
+    let Ok(seal) = serde_json::from_slice::<Value>(&seal) else {
+        return false;
+    };
+    ["run", "kind", "last_valid_hash", "valid_records"]
+        .into_iter()
+        .all(|key| seal[key] == marker[key])
+        && seal["files"]
+            == serde_json::json!([{
+                "path": "ledger.jsonl",
+                "sha256": af_core::ledger::sha256_hex(&bytes),
+                "bytes": bytes.len(),
+            }])
+        && matches!(archive.read(Path::new("ledger.jsonl")), Ok(Some(sealed)) if sealed == bytes)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4509,7 +4586,7 @@ fn enter_control_scope_locked_for_caller(
                 }
             }
             check_intent_under_lock(dir, common, run, lock)?;
-            check_not_held_or_paused(dir, common, run)?;
+            check_run_live(dir, common, run)?;
             Ok(WorkScopeContext::InWorkerLeaf)
         }
         principal::ScopeClass::Outside | principal::ScopeClass::ControlOrTaskLeaf => {
@@ -4519,7 +4596,7 @@ fn enter_control_scope_locked_for_caller(
                 match read_scope_json(&run_dir) {
                     Ok(None) => {
                         check_intent_under_lock(dir, common, run, lock)?;
-                        check_not_held_or_paused(dir, common, run)?;
+                        check_run_live(dir, common, run)?;
                         return Ok(WorkScopeContext::Unscoped);
                     }
                     Ok(Some(_)) => {}
@@ -5824,16 +5901,36 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&bad_unreadable).unwrap()).unwrap();
         assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).is_err());
 
-        let regular = json!({
-            "run": SAMPLE_RUN,
-            "ts": "2026-01-01T00:00:00Z",
-            "last_valid_hash": "0".repeat(64),
-            "valid_records": 2,
-            "kind": "corrupt",
-            "corrupt": true,
-            "archive": "ledger.corrupt.jsonl",
-            "sealed": "/tmp/sealed"
-        });
+        let archive = run_dir.join("archive");
+        fs::create_dir(&archive).unwrap();
+        let archive_marker = |bytes: &[u8], kind: &str| {
+            let mut marker = json!({
+                "run": SAMPLE_RUN,
+                "ts": "2026-01-01T00:00:00Z",
+                "last_valid_hash": af_core::ledger::GENESIS,
+                "valid_records": 0,
+                "kind": kind,
+            });
+            let mut seal = marker.clone();
+            seal["files"] = json!([{
+                "path": "ledger.jsonl",
+                "sha256": af_core::ledger::sha256_hex(bytes),
+                "bytes": bytes.len(),
+            }]);
+            fs::write(run_dir.join("ledger.corrupt.jsonl"), bytes).unwrap();
+            fs::write(run_dir.join("ledger.jsonl"), bytes).unwrap();
+            fs::write(archive.join("ledger.jsonl"), bytes).unwrap();
+            fs::write(
+                archive.join("seal.json"),
+                serde_json::to_vec(&seal).unwrap(),
+            )
+            .unwrap();
+            marker["corrupt"] = json!(kind == "corrupt");
+            marker["archive"] = json!("ledger.corrupt.jsonl");
+            marker["sealed"] = json!(archive);
+            marker
+        };
+        let regular = archive_marker(b"{corrupt\n", "corrupt");
         fs::write(&path, serde_json::to_vec(&regular).unwrap()).unwrap();
         assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).unwrap());
 
@@ -5856,20 +5953,10 @@ mod tests {
         }
         let mut leap_day = regular;
         leap_day["ts"] = json!("2024-02-29T23:59:59Z");
-        leap_day["last_valid_hash"] = json!("ab".repeat(32));
         fs::write(&path, serde_json::to_vec(&leap_day).unwrap()).unwrap();
         assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).unwrap());
 
-        let schema_ahead = json!({
-            "run": SAMPLE_RUN,
-            "ts": "2026-01-01T00:00:00Z",
-            "last_valid_hash": "0".repeat(64),
-            "valid_records": 2,
-            "kind": "schema_ahead",
-            "corrupt": false,
-            "archive": "ledger.corrupt.jsonl",
-            "sealed": "/tmp/sealed"
-        });
+        let schema_ahead = archive_marker(b"{\"schema\":999}\n", "schema_ahead");
         fs::write(&path, serde_json::to_vec(&schema_ahead).unwrap()).unwrap();
         assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).unwrap());
 
@@ -5884,6 +5971,8 @@ mod tests {
             "sealed": null,
             "unreadable": "directory"
         });
+        fs::remove_file(run_dir.join("ledger.jsonl")).unwrap();
+        fs::create_dir(run_dir.join("ledger.jsonl")).unwrap();
         fs::write(&path, serde_json::to_vec(&unreadable).unwrap()).unwrap();
         assert!(valid_aborted_marker(&tmp, SAMPLE_RUN).unwrap());
 

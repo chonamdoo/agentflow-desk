@@ -869,33 +869,38 @@ pub(crate) fn scan_run_cleanups_ro(
     common: &Path,
     only_run: Option<&str>,
     mut next_timer_cap: impl FnMut(u32, u32) -> Option<Duration>,
-) -> (Vec<Value>, Vec<String>) {
+) -> (Vec<Value>, bool) {
     let mut out = Vec::new();
-    let names: Vec<String> = if let Some(rid) = only_run {
-        vec![rid.to_owned()]
+    let names = if let Some(rid) = only_run {
+        BTreeSet::from([rid.to_owned()])
     } else {
+        if next_timer_cap(0, 1).is_none() {
+            return (out, false);
+        }
         let runs_dir = common.join("agent-flow").join("runs");
         let Ok(entries) = fs::read_dir(&runs_dir) else {
-            return (out, Vec::new());
+            return (out, true);
         };
-        let mut n: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| runsel::is_uuidv7(name))
-            .collect();
-        n.sort();
-        n
+        let mut names = BTreeSet::new();
+        for entry in entries {
+            if next_timer_cap(0, 1).is_none() {
+                return (out, false);
+            }
+            if let Ok(entry) = entry
+                && let Ok(name) = entry.file_name().into_string()
+                && runsel::is_uuidv7(&name)
+            {
+                names.insert(name);
+            }
+        }
+        names
     };
     let active_hold = std::cell::OnceCell::new();
     let total = u32::try_from(names.len().max(1)).unwrap_or(u32::MAX);
-    let mut names = names.into_iter().enumerate();
-    while let Some((idx, run_id)) = names.next() {
+    for (idx, run_id) in names.into_iter().enumerate() {
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
         let Some(timer_cap) = next_timer_cap(idx_u32, total) else {
-            let unscanned = std::iter::once(run_id)
-                .chain(names.map(|(_, name)| name))
-                .collect();
-            return (out, unscanned);
+            return (out, false);
         };
         let active_hold = active_hold.get_or_init(|| control::check_held(common).ok().flatten());
         let probe = probe_genesis_ro(common, &run_id);
@@ -950,7 +955,7 @@ pub(crate) fn scan_run_cleanups_ro(
             }));
         }
     }
-    (out, Vec::new())
+    (out, true)
 }
 
 fn collect_all_run_ids(common: &Path) -> Vec<String> {

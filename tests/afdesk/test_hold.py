@@ -1049,7 +1049,7 @@ def test_hold_cancel_covers_paused_run(tmp_path: Path, obligation_disabled: bool
         _cleanup_sroot(sroot)
 
 
-def test_hold_clear_requires_pre_genesis_tombstone(tmp_path: Path) -> None:
+def test_hold_clear_allows_queued_request_without_residue(tmp_path: Path) -> None:
     af_bin = harness.seam_af_bin()
     ctx = harness.new_repo(tmp_path / "repo", binary=af_bin)
     spec_path = tmp_path / "spec.md"
@@ -1068,18 +1068,29 @@ def test_hold_clear_requires_pre_genesis_tombstone(tmp_path: Path) -> None:
             timeout=15.0,
         )
 
-    starter = run(
-        ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec_path), "--request-id", request_id],
-        AF_TEST_FAULT="start.requested:kill",
+    args = ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec_path), "--request-id", request_id]
+    log = tmp_path / "start.log"
+    starter = harness.popen_af_env(
+        args, cwd=ctx.path, binary=af_bin, home=ctx.home, state_root=ctx.state_root,
+        env=_merged_test_env({**env, "AF_TEST_FAULT": "start.requested:hang", "AF_TEST_FAULT_LOG": str(log)}),
     )
-    assert starter.returncode in (137, -9), starter.stderr
-    assert run(["hold", "--cancel"]).returncode == 0
+    try:
+        harness.wait_fault(log, "start.requested")
+        _wait_stopped(starter.pid)
+        assert run(["hold", "--cancel"]).returncode == 0
+        starter.send_signal(signal.SIGCONT)
+        out, err = starter.communicate(timeout=15.0)
+        assert starter.returncode == 2 and "on_hold" in err, (out, err)
+        queued_run = json.loads(out.splitlines()[0])["run"]
+        assert not (ctx.common / "agent-flow" / "runs" / queued_run / "ledger.jsonl").exists()
 
-    clear = run(["hold", "--clear"])
-    assert clear.returncode == 2 and "hold_unfulfilled" in clear.stderr
-    aborted = run(["abort", "--request", request_id])
-    assert aborted.returncode == 0, f"abort rc={aborted.returncode} {aborted.stdout} {aborted.stderr}"
-    assert run(["hold", "--clear"]).returncode == 0
+        clear = run(["hold", "--clear"])
+        assert clear.returncode == 0, (clear.stdout, clear.stderr)
+        restarted = run(args)
+        assert restarted.returncode == 0, (restarted.stdout, restarted.stderr)
+        assert json.loads(restarted.stdout.splitlines()[-1])["run"] == queued_run
+    finally:
+        _kill_proc(starter)
 
 
 def test_hold_clear_refuses_unfsynced_intent_while_commit_gate_held(tmp_path: Path) -> None:
@@ -1349,8 +1360,8 @@ def test_unscoped_hold_and_pause_keep_young_index_lock(tmp_path: Path) -> None:
         _teardown_run(ctx, rid, binary=af_bin)
 
 
-@pytest.mark.parametrize("verb", ["pause", "resume"])
-def test_pause_and_resume_sweep_cancel_hold_after_crash(tmp_path: Path, verb: str) -> None:
+@pytest.mark.parametrize("verb", ["pause", "resume", "hold"])
+def test_repo_sweep_hands_over_with_unusable_tmpdir(tmp_path: Path, verb: str) -> None:
     binary = harness.seam_af_bin()
     ctx = harness.new_repo(tmp_path / "repo", binary=binary)
     runs = [
@@ -1371,11 +1382,13 @@ def test_pause_and_resume_sweep_cancel_hold_after_crash(tmp_path: Path, verb: st
         "AF_TEST_FAULT": "hold.recorded:kill",
     })
     assert crashed.returncode in (-9, 137), crashed.stderr
-    followup = run([verb, "--run", runs[1]], {
+    args = ["hold", "--cancel"] if verb == "hold" else [verb, "--run", runs[1]]
+    followup = run(args, {
         "AF_TEST_DISABLE": "timer",
         "AF_TEST_FAULT": "sweep.scan_budget_elapsed:fail",
+        "TMPDIR": str(tmp_path / "missing-tmpdir"),
     })
-    assert followup.returncode == 2, (followup.stdout, followup.stderr)
+    assert followup.returncode == (0 if verb == "hold" else 2), (followup.stdout, followup.stderr)
 
     def aborted() -> tuple[bool, str]:
         tails = [harness.ledger_records(ctx.common, rid)[-1] for rid in runs]
@@ -1387,6 +1400,7 @@ def test_pause_and_resume_sweep_cancel_hold_after_crash(tmp_path: Path, verb: st
 @pytest.mark.parametrize(("fault", "state", "code", "reason"), [
     ("review.before_launch", "hold", 2, "on_hold"),
     ("review.before_launch", "pause", 2, "is paused"),
+    ("review.before_launch", "abort", 2, "pending abort intent"),
     ("review.collected", "hold", 2, "on_hold"),
     ("review.collected", "pause", 2, "is paused"),
 ])
@@ -1406,11 +1420,16 @@ def test_unscoped_review_rechecks_before_spawn_and_keeps_collected_costs(
     try:
         harness.wait_fault(log, fault, timeout=20.0)
         _wait_stopped(cont.pid)
-        args = ["hold", "--pause"] if state == "hold" else ["pause", "--run", rid]
+        args = {
+            "hold": ["hold", "--pause"],
+            "pause": ["pause", "--run", rid],
+            "abort": ["abort", "--run", rid],
+        }[state]
+        interrupt = "abort.intent_written" if state == "abort" else f"{state}.recorded"
         changed = sh.af(rp, *args, extra_env={
             **HUMAN_ENV,
             "AF_TEST_DISABLE": "sweep,guard,timer",
-            "AF_TEST_FAULT": f"{state}.recorded:kill",
+            "AF_TEST_FAULT": f"{interrupt}:kill",
         })
         assert changed.returncode in (-9, 137), (changed.stdout, changed.stderr)
 
@@ -1425,5 +1444,47 @@ def test_unscoped_review_rechecks_before_spawn_and_keeps_collected_costs(
         else:
             assert any(c.get("usd") == 0.9 for c in costs), costs
             assert any(c.get("total_tokens") == 1234 for c in costs), costs
+    finally:
+        _kill_proc(cont)
+
+
+@pytest.mark.parametrize("state", ["hold", "pause"])
+@pytest.mark.parametrize("budget", [None, 3.0])
+def test_unscoped_review_retains_cost_after_reconcile_removes_owner(
+    tmp_path: Path, state: str, budget: float | None,
+) -> None:
+    binary = harness.seam_af_bin()
+    rp, body = real_run(binary, tmp_path, total=budget)
+    rid = body["run"]
+    assert not (rp.common / "agent-flow" / "runs" / rid / "scope.json").exists()
+    rh.config(tmp_path, {"claude": {"usd": 0.9}, "codex": {"tokens": "1234"}})
+    log = tmp_path / "fault.log"
+    fault = "review.between_slots"
+    cont = harness.popen_af_env(
+        ["continue", "--run", rid], cwd=rp.leader, binary=binary, home=rp.home,
+        env={"AF_TEST_FAULT": f"{fault}:hang", "AF_TEST_FAULT_LOG": str(log)},
+    )
+    try:
+        harness.wait_fault(log, fault, timeout=20.0)
+        _wait_stopped(cont.pid)
+        owners = list((sh.state_root(rp) / "verify").glob(f"*/{rid}/review-job/ctl/owner"))
+        assert len(owners) == 1
+        assert len(rh.launches(rp)) == 1
+        assert not any(c["status"] == "observed" for c in reviewer_costs(rp, body))
+
+        args = ["hold", "--pause"] if state == "hold" else ["pause", "--run", rid]
+        changed = sh.af(rp, *args, extra_env=HUMAN_ENV)
+        assert changed.returncode == 0, (changed.stdout, changed.stderr)
+        assert not owners[0].exists()
+        assert rh.launches(rp) == []
+
+        cont.send_signal(signal.SIGCONT)
+        out, err = cont.communicate(timeout=20.0)
+        reason = "on_hold" if state == "hold" else "is paused"
+        assert cont.returncode == 2 and reason in err, (out, err)
+        assert rh.launches(rp) == []
+        assert rh.reviews(rp, body) == []
+        costs = [c for c in reviewer_costs(rp, body) if c["status"] == "observed"]
+        assert [c["usd"] for c in costs] == [0.9], costs
     finally:
         _kill_proc(cont)

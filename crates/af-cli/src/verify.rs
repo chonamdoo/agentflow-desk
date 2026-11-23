@@ -1236,8 +1236,7 @@ impl Sandbox<'_> {
         if matches!(
             self.scope_ctx,
             crate::scope::WorkScopeContext::Unscoped | crate::scope::WorkScopeContext::InWorkerLeaf
-        ) && let Err(err) =
-            crate::scope::check_not_held_or_paused(self.dir, self.common, self.run)
+        ) && let Err(err) = crate::scope::check_run_live(self.dir, self.common, self.run)
         {
             *self.refused.borrow_mut() = Some(err);
             return Exec::Unavailable("run_not_live".into());
@@ -1315,11 +1314,12 @@ impl Sandbox<'_> {
                     ),
                     on_start: &mut |_, _| {},
                     before_spawn: &mut || {
-                        crate::scope::check_not_held_or_paused(self.dir, self.common, self.run)
-                            .map_err(|err| {
+                        crate::scope::check_run_live(self.dir, self.common, self.run).map_err(
+                            |err| {
                                 *self.refused.borrow_mut() = Some(err);
                                 io::Error::other("verify launch refused")
-                            })
+                            },
+                        )
                     },
                 },
             ),

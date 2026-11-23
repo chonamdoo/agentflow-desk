@@ -1157,15 +1157,7 @@ impl RunDir {
     }
 
     pub(crate) fn valid_aborted_marker(&self) -> io::Result<bool> {
-        crate::scope::valid_aborted_marker_in_dirfd(&self.dir, &self.run, || {
-            if self.ledger_not_regular()?.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "ledger is not a regular file",
-                ));
-            }
-            self.read_ledger_quiet()
-        })
+        crate::scope::valid_aborted_marker_in_dirfd(&self.dir, self)
     }
 
     pub(crate) fn aborted_marker_for_recovery(&self) -> io::Result<crate::scope::AbortedMarker> {

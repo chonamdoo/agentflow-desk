@@ -168,7 +168,12 @@ fn run_hold_set(leader: &Path, common: &Path, by: &str, mode: &str) -> Outcome {
     if pending.is_empty() {
         return Ok((crate::line(&body), 0));
     }
-    reconcile::handoff_run_guards(leader, common, &unconverged);
+    if !unconverged.is_empty() {
+        let runs = unconverged.clone();
+        if let Err(e) = reconcile::handoff_run_guards(leader, None, None, move || runs, deadline) {
+            pending.push(json!({"what": "guard_handoff", "why": format!("{e}")}));
+        }
+    }
     let mut recovery = vec!["next_af_call"];
     for run in unconverged {
         for actor in lifecycle::recovery_list(common, &run, deadline) {
@@ -381,11 +386,10 @@ fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<
             },
             GenesisProbe::Absent => {}
         }
-        let cancelled = ctl.cancellation(&req.request_id).is_some();
-        let pending = control::pending_for_request(common, req, cancelled, true);
+        let pending = control::pending_start_cleanup(common, req, true);
         let journal_exists = crate::journal::exists_checked(common, &req.run)
             .map_err(|e| (format!("cannot check journal for run {}: {e}", req.run), 1))?;
-        if !cancelled || !pending.is_empty() || journal_exists {
+        if !pending.is_empty() || journal_exists {
             return Err((
                 format!(
                     "hold_unfulfilled: starting run {} request {} is unfulfilled",
@@ -450,6 +454,7 @@ fn run_hold_clear(common: &Path) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn stale_cancel_generation_cannot_publish_for_a_new_run() {
@@ -739,6 +744,13 @@ mod tests {
 
         fs::write(&marker, b"{corrupt\n").unwrap();
         repair();
+        fs::remove_file(&marker).unwrap();
+        let target = run_dir.join("marker-target");
+        fs::write(&target, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        repair();
+        assert!(fs::symlink_metadata(&marker).unwrap().is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"unchanged");
         assert_eq!(
             fs::read(run_dir.join("ledger.jsonl")).unwrap(),
             terminal_bytes
@@ -802,21 +814,55 @@ mod tests {
         assert_eq!(code, 2, "{msg}");
         assert!(msg.contains("hold_unfulfilled"), "{msg}");
 
-        fs::write(
-            run_dir.join("aborted.json"),
-            serde_json::to_vec(&json!({
-                "run": run,
-                "ts": "2026-01-01T00:00:00Z",
-                "last_valid_hash": "0".repeat(64),
-                "valid_records": 0,
-                "kind": "corrupt",
-                "corrupt": true,
-                "archive": "ledger.corrupt.jsonl",
-                "sealed": "/tmp/sealed",
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let marker = run_dir.join("aborted.json");
+        let mut unbacked = json!({
+            "run": run,
+            "ts": "2026-01-01T00:00:00Z",
+            "last_valid_hash": af_core::ledger::GENESIS,
+            "valid_records": 0,
+            "kind": "corrupt",
+            "corrupt": true,
+            "archive": "ledger.corrupt.jsonl",
+            "sealed": run_dir.join("archive"),
+        });
+        fs::write(&marker, crate::line(&unbacked)).unwrap();
+        assert_eq!(run_hold_clear(&common).unwrap_err().1, 2);
+
+        unbacked["unreadable"] = json!("directory");
+        unbacked["last_valid_hash"] = Value::Null;
+        unbacked["archive"] = Value::Null;
+        unbacked["sealed"] = Value::Null;
+        seed_run_genesis(&common, run);
+        fs::write(&marker, crate::line(&unbacked)).unwrap();
+        assert_eq!(run_hold_clear(&common).unwrap_err().1, 2);
+
+        let ledger = run_dir.join("ledger.jsonl");
+        let bytes = b"{corrupt\n";
+        let sealed = run_dir.join("archive");
+        fs::create_dir(&sealed).unwrap();
+        fs::write(&ledger, bytes).unwrap();
+        fs::write(run_dir.join("ledger.corrupt.jsonl"), bytes).unwrap();
+        fs::write(sealed.join("ledger.jsonl"), bytes).unwrap();
+
+        unbacked.as_object_mut().unwrap().remove("unreadable");
+        unbacked["last_valid_hash"] = json!(af_core::ledger::GENESIS);
+        let mut seal = unbacked.clone();
+        seal["files"] = json!([{
+            "path": "ledger.jsonl",
+            "sha256": af_core::ledger::sha256_hex(bytes),
+            "bytes": bytes.len(),
+        }]);
+        fs::write(sealed.join("seal.json"), crate::line(&seal)).unwrap();
+        unbacked["archive"] = json!("ledger.corrupt.jsonl");
+        unbacked["sealed"] = json!(sealed);
+        fs::write(&marker, crate::line(&unbacked)).unwrap();
+        assert!(scope::valid_aborted_marker(&common, run).unwrap());
+        fs::write(sealed.join("ledger.jsonl"), b"unrelated").unwrap();
+        assert_eq!(run_hold_clear(&common).unwrap_err().1, 2);
+        fs::write(sealed.join("ledger.jsonl"), bytes).unwrap();
+        seed_run_genesis(&common, run);
+        assert_eq!(run_hold_clear(&common).unwrap_err().1, 2);
+        fs::write(&ledger, bytes).unwrap();
         let (_, code) = run_hold_clear(&common).unwrap();
         assert_eq!(code, 0);
         assert!(control::check_held(&common).unwrap().is_none());

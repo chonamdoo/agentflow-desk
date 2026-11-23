@@ -3043,10 +3043,18 @@ pub fn pending_for_request(
     cancelled: bool,
     check_cgroup: bool,
 ) -> Vec<String> {
-    let mut pending = Vec::new();
     if !cancelled || ledger_exists(common, &req.run) {
-        return pending;
+        return Vec::new();
     }
+    pending_start_cleanup(common, req, check_cgroup)
+}
+
+pub(crate) fn pending_start_cleanup(
+    common: &Path,
+    req: &StartRequested,
+    check_cgroup: bool,
+) -> Vec<String> {
+    let mut pending = Vec::new();
     if let Some(ref sr) = req.scope_root {
         if !check_cgroup {
             pending.push("start_scope".to_owned());

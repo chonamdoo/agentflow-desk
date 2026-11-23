@@ -24,9 +24,9 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, Read as _, Seek as _, Write as _};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::fd::OwnedFd;
@@ -1102,7 +1102,7 @@ fn cleanup_owner_files_in_dirfd(
     removed_any
 }
 
-fn sweep_common_agent_flow_stale_owners(common: &Path) {
+fn sweep_common_agent_flow_stale_owners(common: &Path, deadline: Instant) {
     let dir_path = common.join("agent-flow");
     let Ok(dir_fd) = rustix::fs::open(
         &dir_path,
@@ -1116,6 +1116,9 @@ fn sweep_common_agent_flow_stale_owners(common: &Path) {
     };
     let mut names = Vec::new();
     for entry in dir.by_ref().flatten() {
+        if Instant::now() >= deadline {
+            return;
+        }
         if let Ok(n) = entry.file_name().to_str()
             && (n.ends_with(".owner") || n.contains(".owner.tmp-"))
         {
@@ -1123,7 +1126,7 @@ fn sweep_common_agent_flow_stale_owners(common: &Path) {
         }
     }
     drop(dir);
-    if !names.is_empty() {
+    if !names.is_empty() && Instant::now() < deadline {
         let mut _err = None;
         let _ = cleanup_owner_files_in_dirfd(&dir_fd, &names, &mut _err);
     }
@@ -1715,7 +1718,7 @@ fn scan_run_cleanups_ro_until(
     common: &Path,
     deadline: Instant,
     only_run: Option<&str>,
-) -> (Vec<Value>, Vec<String>) {
+) -> (Vec<Value>, bool) {
     board::scan_run_cleanups_ro(leader, common, only_run, |idx, total| {
         let now = Instant::now();
         if now >= deadline {
@@ -2463,13 +2466,7 @@ pub fn sweep_current_repo_capped_excluding(max_budget: Duration, exclude_run: Op
     let Ok(cwd) = std::env::current_dir() else {
         return;
     };
-    let Ok(common) = af_git::common_dir(&cwd) else {
-        return;
-    };
-    let Some(leader) = af_install::target::leader_of(&common) else {
-        return;
-    };
-    sweep_repo_until_with_request(&leader, &common, exclude_run, None, sweep_deadline);
+    sweep_with_handoff(&cwd, None, exclude_run, None, sweep_deadline);
 }
 
 fn board_row_is_unactionable_unreadable(common: &Path, row: &Value) -> bool {
@@ -2510,63 +2507,141 @@ pub(crate) fn sweep_repo_until_with_request(
     exclude_request: Option<&str>,
     sweep_deadline: Instant,
 ) {
-    if seams::disabled("sweep") {
+    sweep_with_handoff(
+        leader,
+        Some(common),
+        exclude_run,
+        exclude_request,
+        sweep_deadline,
+    );
+}
+
+fn run_before_deadline<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "sweep deadline elapsed");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        if Instant::now() < deadline {
+            let _ = tx.send(work());
+        }
+    })?;
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => Ok(result),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if Instant::now() >= deadline => {
+            Err(timed_out())
+        }
+        Err(err) => Err(io::Error::other(err)),
+    }
+}
+
+fn sweep_with_handoff(
+    cwd: &Path,
+    common: Option<&Path>,
+    exclude_run: Option<&str>,
+    exclude_request: Option<&str>,
+    deadline: Instant,
+) {
+    if seams::disabled("sweep") || Instant::now() >= deadline {
         return;
     }
+    let reserve =
+        (deadline.saturating_duration_since(Instant::now()) / 2).min(Duration::from_millis(300));
+    let work_deadline = deadline - reserve;
+    let work_cwd = cwd.to_path_buf();
+    let work_common = common.map(Path::to_path_buf);
+    let work_run = exclude_run.map(str::to_owned);
+    let work_request = exclude_request.map(str::to_owned);
+    let known_pending = Arc::new(Mutex::new(BTreeSet::new()));
+    let foreground_pending = Arc::clone(&known_pending);
+    let complete = run_before_deadline(work_deadline, move || {
+        let (leader, common) = if let Some(common) = work_common {
+            (work_cwd, common)
+        } else {
+            let Ok(common) = af_git::common_dir(&work_cwd) else {
+                return true;
+            };
+            let Some(leader) = af_install::target::leader_of(&common) else {
+                return true;
+            };
+            (leader, common)
+        };
+        sweep_repo_cleanup(
+            &leader,
+            &common,
+            work_run.as_deref(),
+            work_request.as_deref(),
+            work_deadline,
+            &foreground_pending,
+        )
+    });
+    if !matches!(complete, Ok(true))
+        && !seams::disabled("sweep_handover")
+        && let Err(e) = handoff_run_guards(
+            cwd,
+            exclude_run,
+            exclude_request,
+            move || std::mem::take(&mut *known_pending.lock().unwrap_or_else(|e| e.into_inner())),
+            deadline,
+        )
+    {
+        eprintln!("af: cannot hand over repository sweep: {e}");
+    }
+}
+
+fn sweep_repo_cleanup(
+    leader: &Path,
+    common: &Path,
+    exclude_run: Option<&str>,
+    exclude_request: Option<&str>,
+    deadline: Instant,
+    known_pending: &Mutex<BTreeSet<String>>,
+) -> bool {
     if !seams::disabled("inleaf_no_sweep") && caller_is_in_scope_fail_closed(common, None).is_err()
     {
-        return;
+        return true;
     }
 
-    // Reserve a tail inside `sweep_deadline` for fast guard handover so total elapsed NEVER exceeds 2s!
-    let total_rem = sweep_deadline.saturating_duration_since(Instant::now());
-    let handover_reserve = total_rem.min(Duration::from_millis(300)).min(total_rem / 2);
-    let work_deadline = sweep_deadline
-        .checked_sub(handover_reserve)
-        .unwrap_or(sweep_deadline);
-
-    // 1. Tombstoned requests & common agent-flow stale lock owners.
-    let work_rem = work_deadline.saturating_duration_since(Instant::now());
-    let req_deadline = work_deadline.min(Instant::now() + work_rem / 2);
+    let req_deadline = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
     sweep_tombstoned_requests_until(leader, common, req_deadline, exclude_request);
-    if Instant::now() < work_deadline {
-        sweep_common_agent_flow_stale_owners(common);
-    }
+    sweep_common_agent_flow_stale_owners(common, deadline);
 
-    // 2. Runs with pending cleanup (K5 §6.6) strictly within `work_deadline` (#189 #14).
     let scan_deadline = if seams::fault_fail("sweep.scan_budget_elapsed") {
         Instant::now()
     } else {
-        Instant::now() + work_deadline.saturating_duration_since(Instant::now()) / 2
+        Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2
     };
-    let (pending_runs, unscanned) = scan_run_cleanups_ro_until(leader, common, scan_deadline, None);
-    let mut needs_handover: Vec<String> = Vec::new();
+    let (pending_runs, mut complete) =
+        scan_run_cleanups_ro_until(leader, common, scan_deadline, None);
 
     for (index, row) in pending_runs.iter().enumerate() {
+        if Instant::now() >= deadline {
+            return false;
+        }
         let Some(rid) = row["run"].as_str() else {
             continue;
         };
-        if exclude_run == Some(rid) {
+        if exclude_run == Some(rid)
+            || !run_dir_is_real_dir(common, rid)
+            || board_row_is_unactionable_unreadable(common, row)
+        {
             continue;
         }
-        if Instant::now() >= work_deadline {
-            needs_handover.push(rid.to_owned());
-            continue;
-        }
-        if !run_dir_is_real_dir(common, rid) || board_row_is_unactionable_unreadable(common, row) {
-            continue;
-        }
+        known_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rid.to_owned());
         let remaining_runs = u32::try_from(pending_runs.len() - index).unwrap_or(u32::MAX);
-        let run_deadline = Instant::now()
-            + work_deadline.saturating_duration_since(Instant::now()) / remaining_runs;
+        let run_deadline =
+            Instant::now() + deadline.saturating_duration_since(Instant::now()) / remaining_runs;
         let _ = evict_invalid_guard_if_present(common, rid, run_deadline);
-
         if Instant::now() >= run_deadline {
-            needs_handover.push(rid.to_owned());
+            complete = false;
             continue;
         }
 
-        let mut done_items = Vec::new();
         let mut pending_items = Vec::new();
         let desired = reconcile_one_run(
             leader,
@@ -2575,58 +2650,93 @@ pub(crate) fn sweep_repo_until_with_request(
             false,
             run_deadline,
             false,
-            &mut done_items,
+            &mut Vec::new(),
             &mut pending_items,
         );
-        if desired == "unknown" || !pending_items.is_empty() {
-            needs_handover.push(rid.to_owned());
+        if desired != "unknown" && pending_items.is_empty() {
+            known_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(rid);
+        } else {
+            complete = false;
         }
     }
-
-    if !seams::disabled("sweep_handover") {
-        needs_handover.extend(
-            unscanned
-                .into_iter()
-                .filter(|run| exclude_run != Some(run.as_str())),
-        );
-        handoff_run_guards(leader, common, &needs_handover);
-    }
+    complete
 }
 
-pub(crate) fn handoff_run_guards(leader: &Path, common: &Path, runs: &[String]) {
-    if runs.is_empty()
-        || seams::disabled("guard")
-        || (!seams::disabled("inleaf_no_sweep") && principal::is_in_scope(Some(common), None))
-    {
-        return;
+pub(crate) fn handoff_run_guards<R: IntoIterator<Item = String>>(
+    cwd: &Path,
+    exclude_run: Option<&str>,
+    exclude_request: Option<&str>,
+    known_pending: impl FnOnce() -> R + Send + 'static,
+    deadline: Instant,
+) -> io::Result<()> {
+    if seams::disabled("guard") {
+        return Ok(());
     }
-    let dispatched = spawn_guard_handoff(leader, runs);
-    if dispatched.is_err() {
-        let _result = spawn_guard_handoff(leader, runs);
-    }
+    let cwd = cwd.to_path_buf();
+    let exclude_run = exclude_run.unwrap_or_default().to_owned();
+    let exclude_request = exclude_request.unwrap_or_default().to_owned();
+    run_before_deadline(deadline, move || {
+        let mut input = guard_handoff_input()?;
+        for run in known_pending() {
+            writeln!(input, "{run}")?;
+        }
+        let mut spawn = || {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "guard handoff deadline elapsed",
+                ));
+            }
+            input.rewind()?;
+            let mut cmd = Command::new(std::env::current_exe()?);
+            cmd.args([
+                "reconcile",
+                "--internal-guard-handoff",
+                &exclude_run,
+                &exclude_request,
+            ])
+            .current_dir(&cwd);
+            af_sandbox::supervise::spawn_detached_with_input(
+                &mut cmd,
+                Stdio::from(input.try_clone()?),
+            )
+        };
+        match spawn() {
+            Err(_) if Instant::now() < deadline => spawn(),
+            result => result,
+        }
+    })?
 }
 
-fn spawn_guard_handoff(leader: &Path, runs: &[String]) -> io::Result<()> {
-    let path = std::env::temp_dir().join(format!(
+#[cfg(target_os = "linux")]
+fn guard_handoff_input() -> io::Result<File> {
+    Ok(File::from(rustix::fs::memfd_create(
+        "af-guard-handoff",
+        rustix::fs::MemfdFlags::CLOEXEC,
+    )?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn guard_handoff_input() -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = Path::new("/tmp").join(format!(
         "af-guard-handoff-{}",
         af_install::repoid::uuidv7()?
     ));
-    let mut input = fs::OpenOptions::new()
+    let input = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
     fs::remove_file(&path)?;
-    input.write_all(runs.join("\n").as_bytes())?;
-    input.rewind()?;
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["reconcile", "--internal-guard-handoff"])
-        .current_dir(leader);
-    af_sandbox::supervise::spawn_detached_with_input(&mut cmd, Stdio::from(input))
+    Ok(input)
 }
 
-fn run_internal_guard_handoff() -> Outcome {
+fn run_internal_guard_handoff(exclude_run: &str, exclude_request: &str) -> Outcome {
     let w = lifecycle::here()?;
     if !seams::disabled("inleaf_no_sweep") {
         caller_is_in_scope_fail_closed(&w.common, None)?;
@@ -2634,34 +2744,49 @@ fn run_internal_guard_handoff() -> Outcome {
     if seams::disabled("guard") {
         return Ok((String::new(), 0));
     }
-    let launch = |run: &str| {
-        let run_dir = w.common.join("agent-flow").join("runs").join(run);
-        !run_dir_is_real_dir(&w.common, run)
-            || run_guard_is_valid(&run_dir)
-            || spawn_detached_run_guard(&w.leader, &w.common, run, false)
+    let mut failed = Vec::new();
+    let mut dispatched = BTreeSet::new();
+    let mut dispatch = |run: &str| {
+        if run == exclude_run
+            || !run_dir_is_real_dir(&w.common, run)
+            || !dispatched.insert(run.to_owned())
+        {
+            return;
+        }
+        let launch = || {
+            launch_run_guard_if_needed(&w.leader, &w.common, run, Instant::now() + SWEEP_CAP, false)
+        };
+        if matches!(launch(), GuardLaunch::Failed)
+            && matches!(launch(), GuardLaunch::Failed)
+            && !arm_os_timer_with_deadline(
+                &w.leader,
+                &w.common,
+                run,
+                Instant::now() + SWEEP_CAP,
+                false,
+            )
+        {
+            failed.push(run.to_owned());
+        }
     };
-    let mut retry = Vec::new();
     for run in io::stdin().lock().lines() {
         let run = run.map_err(|e| (format!("cannot read guard handoff: {e}"), 1))?;
         if !runsel::is_uuidv7(&run) {
             return Err(("invalid run ID in guard handoff".to_owned(), 1));
         }
-        if !launch(&run) {
-            retry.push(run);
-        }
+        dispatch(&run);
     }
-    let mut failed = Vec::new();
-    for run in retry {
-        if !launch(&run)
-            && !arm_os_timer_with_deadline(
-                &w.leader,
-                &w.common,
-                &run,
-                Instant::now() + SWEEP_CAP,
-                false,
-            )
+    sweep_tombstoned_requests_until(
+        &w.leader,
+        &w.common,
+        Instant::now() + SWEEP_CAP,
+        Some(exclude_request),
+    );
+    for row in board::pending_run_cleanups_ro(&w.leader, &w.common) {
+        if let Some(run) = row["run"].as_str()
+            && !board_row_is_unactionable_unreadable(&w.common, &row)
         {
-            failed.push(run);
+            dispatch(run);
         }
     }
     Ok((
@@ -5190,8 +5315,10 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
 
 /// Public CLI handler for `af reconcile (--run <id> | --all) [--end-workers] [--timeout <s=30>] [--rearm]`.
 pub fn run_cmd(args: &[String]) -> Outcome {
-    if matches!(args, [arg] if arg == "--internal-guard-handoff") {
-        return run_internal_guard_handoff();
+    if let [arg, exclude_run, exclude_request] = args
+        && arg == "--internal-guard-handoff"
+    {
+        return run_internal_guard_handoff(exclude_run, exclude_request);
     }
     let opts = parse_args(args)?;
     let dl = saturating_deadline_secs(opts.timeout_secs.unwrap_or(DEFAULT_RECONCILE_TIMEOUT_SECS));
@@ -6177,6 +6304,15 @@ mod k5_reconcile_unit_tests {
     }
 
     #[test]
+    fn sweep_deadline_does_not_wait_for_unfinished_work() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let result = run_before_deadline(deadline, move || blocked.recv_timeout(SWEEP_CAP));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(release);
+    }
+
+    #[test]
     fn pending_run_cleanups_ro_until_stops_when_deadline_expired() {
         let base = std::env::temp_dir().join(format!("af-pending-scan-dl-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -6189,9 +6325,9 @@ mod k5_reconcile_unit_tests {
 
         let expired = Instant::now() - Duration::from_millis(1);
         assert!(pending_run_cleanups_ro_until(&leader, &common, expired, None).is_empty());
-        let (pending, unscanned) = scan_run_cleanups_ro_until(&leader, &common, expired, None);
+        let (pending, complete) = scan_run_cleanups_ro_until(&leader, &common, expired, None);
         assert!(pending.is_empty());
-        assert_eq!(unscanned, vec![rid]);
+        assert!(!complete);
 
         let _ = fs::remove_dir_all(&base);
     }
