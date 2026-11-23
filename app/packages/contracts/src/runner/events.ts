@@ -24,7 +24,7 @@ export const RunnerEvent = z.discriminatedUnion("kind", [
     sessionId: Id,
     /** `worker_started` timestamps the runner's first execution witness for this scoped session. */
     state: z.enum(["starting", "ready", "worker_started", "exited", "crashed"]),
-    /** 범위 안 워커의 시작 또는 종료를 기록한 호스트의 단조 시각(ms). */
+    /** Monotonic host timestamp (ms) recorded when the scoped worker starts or exits. */
     workerMonotonicMs: z.number().nonnegative().optional(),
     exitCode: z.int().nullable().optional(),
     error: ErrorInfo.optional(),

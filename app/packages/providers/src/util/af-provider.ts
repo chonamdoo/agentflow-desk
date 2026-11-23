@@ -99,7 +99,7 @@ export async function resolveAfProvider(
     ) {
       throw unavailable(provider, "executable does not match the locked SHA-256");
     }
-    const executable = classify(path, false);
+    const executable = classify(path, process.platform === "win32");
     const version = await withoutSession(() => runsVersion(executable, undefined, agentEnv()));
     if (identity !== (await executableIdentity(path))) {
       throw unavailable(provider, "executable changed during the version check");

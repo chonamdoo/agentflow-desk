@@ -16,7 +16,7 @@ import type {
 } from "@codeden/contracts";
 import type { UtilityModel } from "./utility";
 
-/** 러너 호스트의 단조 시계로 기록한 워커의 시작 및 종료 시각(ms). */
+/** Monotonic runner-host timestamps (ms) recorded for worker start and exit. */
 export interface WorkerExecution {
   readonly startedAtMs: number;
   readonly exitedAtMs?: number;

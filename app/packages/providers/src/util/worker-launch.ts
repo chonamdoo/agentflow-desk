@@ -191,9 +191,8 @@ if (preloadOption) {
 ${emitWorkerTiming}
 const child = spawn(command, args, { env, stdio: 'inherit' });
 const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'];
-// Terminal signals already reach the worker, and af owns scoped descendant cleanup.
-const waitForChild = () => {};
-for (const signal of signals) process.on(signal, waitForChild);
+const deferExitToChild = () => {};
+for (const signal of signals) process.on(signal, deferExitToChild);
 if (kind === 'native') observeWorker(child);
 if (kind === 'node') child.once('exit', () => writeTiming('e', process.hrtime.bigint()));
 child.once('error', (error) => {
@@ -201,7 +200,7 @@ child.once('error', (error) => {
   process.exitCode = 127;
 });
 child.once('exit', (code, signal) => {
-  for (const name of signals) process.off(name, waitForChild);
+  for (const name of signals) process.off(name, deferExitToChild);
   process.exitCode = signal ? 128 + constants.signals[signal] : code;
   if (signal) process.kill(process.pid, signal);
 });
