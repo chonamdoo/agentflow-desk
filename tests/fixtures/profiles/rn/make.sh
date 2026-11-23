@@ -28,6 +28,10 @@ cp -- "$script_dir/package.json" "$target/package.json"
 cp -- "$script_dir/package-lock.json" "$target/package-lock.json"
 cp -- "$script_dir/jest.config.js" "$target/jest.config.js"
 cp -- "$script_dir/babel.config.js" "$target/babel.config.js"
+cp -- "$script_dir/tsconfig.json" "$target/tsconfig.json"
+
+mkdir -p -- "$target/scripts"
+cp -- "$script_dir/scripts/lint.mjs" "$target/scripts/lint.mjs"
 
 mkdir -p -- "$target/src"
 mkdir -p -- "$target/src/__tests__"
