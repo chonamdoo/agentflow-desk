@@ -1,8 +1,17 @@
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { DesktopUpdateCommand } from "@codeden/contracts";
 import type { LaunchArgs } from "./args";
 import { DEFAULT_PORT } from "./args";
-import { homeFiles, planServer, readToken } from "./server-plan";
+import {
+  clearDesktopBackendRecord,
+  homeFiles,
+  type ProcessIdentity,
+  planServer,
+  type RecoverBackendOptions,
+  readToken,
+  recordDesktopBackend,
+  recoverOrphanedBackend,
+} from "./server-plan";
 import {
   type ServerExit,
   ServerProcess,
@@ -29,6 +38,8 @@ export interface ConnectOptions {
   onUnexpectedExit: (code: number | null) => void;
   log: (message: string) => void;
   signal?: AbortSignal;
+  recovery?: Omit<RecoverBackendOptions, "log" | "signal">;
+  inspectProcess?: (pid: number) => ProcessIdentity | null;
 }
 
 /**
@@ -49,18 +60,44 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
       server: null,
     };
   }
+  const recovery = await recoverOrphanedBackend(args.home, {
+    ...opts.recovery,
+    log,
+    signal: opts.signal,
+  });
+  if (opts.signal?.aborted) throw new ServerStartError("Server start cancelled", null);
+  if (recovery.outcome === "healthy") {
+    const replan = await planServer(args.home);
+    if (opts.signal?.aborted) throw new ServerStartError("Server start cancelled", null);
+    const retryToken = replan.kind === "attach" ? readToken(args.home) : null;
+    if (replan.kind === "attach" && retryToken) {
+      log(`server: attaching to pid ${replan.lock.pid} on port ${replan.lock.port}`);
+      return {
+        url: `http://127.0.0.1:${replan.lock.port}`,
+        token: retryToken,
+        version: replan.lock.version,
+        server: null,
+      };
+    }
+  }
+  const resolvedHome = resolve(args.home);
+  const resolvedEntry = resolve(opts.serverEntry);
   const ports = args.port !== null ? [args.port] : [DEFAULT_PORT, 0];
   let lastError: unknown;
   for (const port of ports) {
     if (opts.signal?.aborted) throw new ServerStartError("Server start cancelled", null);
+    let ownedPid: number | undefined;
     const server = new ServerProcess({
-      entry: opts.serverEntry,
-      home: args.home,
+      entry: resolvedEntry,
+      home: resolvedHome,
       port,
       fake: args.fake,
-      logFile: join(homeFiles(args.home).logs, "desktop-server.log"),
+      logFile: join(homeFiles(resolvedHome).logs, "desktop-server.log"),
       onUpdateCommand: opts.onUpdateCommand,
-      onExit: opts.onExit,
+      onExit: (exit) => {
+        if (ownedPid !== undefined) clearDesktopBackendRecord(resolvedHome, ownedPid);
+        opts.onExit?.(exit);
+      },
       onUnexpectedExit: opts.onUnexpectedExit,
       log,
     });
@@ -71,8 +108,21 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
         await server.stop({ stopRunner: false });
         throw new ServerStartError("Server start cancelled", null);
       }
-      const started = readToken(args.home);
+      const started = readToken(resolvedHome);
       if (!started) throw new Error("The server started without an install token");
+      const pid = server.pid;
+      if (pid !== undefined) {
+        ownedPid = pid;
+        try {
+          recordDesktopBackend(
+            resolvedHome,
+            { pid, port: ready.port, entry: resolvedEntry },
+            opts.inspectProcess,
+          );
+        } catch (error) {
+          log(`server: could not record backend identity: ${String(error)}`);
+        }
+      }
       return { url: ready.url, token: started, version: ready.version, server };
     } catch (error) {
       if (
