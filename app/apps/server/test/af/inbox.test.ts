@@ -725,6 +725,7 @@ describe("C12 computed af INBOX module", () => {
       c.key === "card:10" ? { ...c, card_state: "BLOCKED" } : c,
     );
     const mockDb = {
+      canReadProjectSnapshot: (project: string) => projDb.canReadProjectSnapshot(project),
       getCards: () => mutatedCards,
       getRun: (p: string, r: string) => {
         const actual = projDb.getRun(p, r);

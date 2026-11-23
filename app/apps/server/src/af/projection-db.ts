@@ -535,7 +535,8 @@ export class ProjectionDb {
   private openedIno: number | null = null;
   private rebuildCount = 0;
   private rebuiltOnOpen = false;
-  private snapshotCoverage: "all" | "reopened" | Set<string> = new Set();
+  private snapshotCoverage: "reopened" | Set<string> = new Set();
+  private registeredProjectIds: ReadonlySet<string> | null = null;
   private closed = false;
   private readonly changeListeners = new Set<() => void>();
 
@@ -557,8 +558,8 @@ export class ProjectionDb {
 
   hasAuthoritativeProject(projectId: string): boolean {
     return (
-      this.snapshotCoverage === "all" ||
-      (this.snapshotCoverage instanceof Set && this.snapshotCoverage.has(projectId))
+      (this.snapshotCoverage instanceof Set && this.snapshotCoverage.has(projectId)) ||
+      this.registeredProjectIds?.has(projectId) === false
     );
   }
 
@@ -567,7 +568,12 @@ export class ProjectionDb {
   }
 
   needsRebuildSnapshot(): boolean {
-    return this.rebuildCount > 0 && this.snapshotCoverage !== "all";
+    return (
+      this.rebuildCount > 0 &&
+      this.snapshotCoverage instanceof Set &&
+      this.snapshotCoverage.size === 0 &&
+      this.registeredProjectIds === null
+    );
   }
 
   replaceProject(entry: AfBoardProjectEntry): void {
@@ -594,6 +600,7 @@ export class ProjectionDb {
     const duplicateIds = new Set<string>();
     const validEntries: AfBoardProjectEntry[] = [];
     const validationErrors: string[] = [];
+    let registryComplete = true;
 
     for (let i = 0; i < snapshot.projects.length; i += 1) {
       const rawEntry: unknown = snapshot.projects[i];
@@ -606,7 +613,9 @@ export class ProjectionDb {
         validationErrors.push(`${entryId}: duplicate project id at index ${i}`);
         continue;
       }
-      if (entryId !== null) {
+      if (entryId === null) {
+        registryComplete = false;
+      } else {
         activeIds.add(entryId);
       }
       try {
@@ -618,6 +627,7 @@ export class ProjectionDb {
     }
 
     this.snapshotCoverage = new Set();
+    this.registeredProjectIds = null;
     const { committedEntries, writeErrors } = this.withRecovery(() => {
       const attemptCommitted: AfBoardProjectEntry[] = [];
       const attemptErrors: string[] = [];
@@ -637,17 +647,7 @@ export class ProjectionDb {
       }
 
       runInTransaction(this.client, () => {
-        const existingProjects = this.client.prepare("SELECT id FROM projects").all() as Array<{
-          id: string;
-        }>;
-        for (const row of existingProjects) {
-          if (!activeIds.has(row.id)) {
-            this.client.prepare("DELETE FROM runs WHERE project = ?").run(row.id);
-            this.client.prepare("DELETE FROM cards WHERE project = ?").run(row.id);
-            this.client.prepare("DELETE FROM projects WHERE id = ?").run(row.id);
-            this.client.prepare("DELETE FROM meta WHERE k = ?").run(`project_board:${row.id}`);
-          }
-        }
+        if (registryComplete) this.pruneUnregisteredProjects(activeIds);
 
         const upsertMeta = this.client.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)");
         upsertMeta.run("board_schema", snapshot.schema);
@@ -659,10 +659,10 @@ export class ProjectionDb {
     });
 
     const allErrors = [...validationErrors, ...writeErrors];
-    this.snapshotCoverage =
-      allErrors.length === 0
-        ? "all"
-        : new Set(committedEntries.map(({ id }) => id).filter((id) => !duplicateIds.has(id)));
+    this.snapshotCoverage = new Set(
+      committedEntries.map(({ id }) => id).filter((id) => !duplicateIds.has(id)),
+    );
+    this.registeredProjectIds = registryComplete ? activeIds : null;
     this.notifyChange();
 
     if (allErrors.length > 0) {
@@ -796,6 +796,19 @@ export class ProjectionDb {
   private notifyChange(): void {
     for (const listener of [...this.changeListeners]) {
       listener();
+    }
+  }
+
+  private pruneUnregisteredProjects(activeIds: ReadonlySet<string>): void {
+    const existingProjects = this.client.prepare("SELECT id FROM projects").all() as Array<{
+      id: string;
+    }>;
+    for (const { id } of existingProjects) {
+      if (activeIds.has(id)) continue;
+      this.client.prepare("DELETE FROM runs WHERE project = ?").run(id);
+      this.client.prepare("DELETE FROM cards WHERE project = ?").run(id);
+      this.client.prepare("DELETE FROM projects WHERE id = ?").run(id);
+      this.client.prepare("DELETE FROM meta WHERE k = ?").run(`project_board:${id}`);
     }
   }
 
@@ -962,6 +975,7 @@ export class ProjectionDb {
 
   private rebuildFresh(): void {
     this.snapshotCoverage = new Set();
+    this.registeredProjectIds = null;
     if (this.client?.isOpen) {
       this.client.close();
     }

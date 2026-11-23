@@ -23,12 +23,14 @@ export interface AfItemSeenEntry {
 export interface AfInboxState {
   readonly abortingSince: Map<string, AfAbortingEntry>;
   readonly itemFirstSeenAt: Map<string, AfItemSeenEntry>;
+  readonly confirmedItems: Map<string, InboxItem>;
 }
 
 export function createAfInboxState(): AfInboxState {
   return {
     abortingSince: new Map<string, AfAbortingEntry>(),
     itemFirstSeenAt: new Map<string, AfItemSeenEntry>(),
+    confirmedItems: new Map<string, InboxItem>(),
   };
 }
 
@@ -68,6 +70,7 @@ export function resetAfInboxState(): void {
   PATH_INBOX_STATES.clear();
   DEFAULT_INBOX_STATE.abortingSince.clear();
   DEFAULT_INBOX_STATE.itemFirstSeenAt.clear();
+  DEFAULT_INBOX_STATE.confirmedItems.clear();
 }
 
 export interface AfInboxComputeOptions {
@@ -158,6 +161,7 @@ export function computeAfInboxItems(
   const activeItemIds = new Set<string>();
 
   for (const card of cards) {
+    if (!db.canReadProjectSnapshot(card.project)) continue;
     if (card.card_state === "NEEDS_YOU") {
       const runRecord = card.run ? db.getRun(card.project, card.run) : null;
       const actions = runRecord?.row?.actions;
@@ -477,7 +481,21 @@ export function computeAfInboxItems(
     items.push(...unreachableItems);
   }
 
-  return items;
+  const confirmedItems = new Map(
+    items
+      .filter(({ projectId }) => projectId && db.canReadProjectSnapshot(projectId))
+      .map((item) => [item.id, item]),
+  );
+  for (const [id, item] of state.confirmedItems) {
+    if (query?.projectId && query.projectId !== item.projectId) continue;
+    if (item.projectId && db.canReadProjectSnapshot(item.projectId) && !confirmedItems.has(id)) {
+      state.confirmedItems.delete(id);
+    }
+  }
+  for (const [id, item] of confirmedItems) state.confirmedItems.set(id, item);
+  return [...state.confirmedItems.values()].filter(
+    (item) => !query?.projectId || query.projectId === item.projectId,
+  );
 }
 
 export function withProjectionDb<T>(
