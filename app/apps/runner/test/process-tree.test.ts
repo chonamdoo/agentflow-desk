@@ -344,6 +344,38 @@ describe("killTree on POSIX", () => {
 });
 
 describe("killTreeAndOrphans on POSIX", () => {
+  it.each([false, true])(
+    "rejects a reused leader PID before observing the original exit (table unavailable: %s)",
+    async (tableUnavailable) => {
+      const rows: PosixProcessEntry[] = [
+        { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 24_000 },
+        { pid: 105, ppid: 100, pgid: 100, sessionId: "100", startedAt: 25_000 },
+      ];
+      const treeKilled: number[] = [];
+      const groupsKilled: number[] = [];
+      const ops: TreeOps = {
+        platform: "linux",
+        table: async () => {
+          if (tableUnavailable) throw new Error("Process table unavailable");
+          return rows;
+        },
+        isAlive: () => true,
+        now: () => 26_000,
+        killTree: async (pid, _graceMs, verify) => {
+          const startedAt = rows.find((row) => row.pid === pid)?.startedAt ?? null;
+          if (!verify || verify(true, startedAt)) treeKilled.push(pid);
+        },
+        killProcess: () => {},
+        killGroup: (pgid) => {
+          groupsKilled.push(pgid);
+        },
+      };
+      await killTreeAndOrphans(100, { startedAt: 10_000 }, { ops });
+      expect(treeKilled).toEqual([]);
+      expect(groupsKilled).toEqual([]);
+    },
+  );
+
   it.each([
     [
       "new leader still alive",
@@ -415,15 +447,23 @@ describe("killTreeAndOrphans on POSIX", () => {
     ]);
   });
 
-  it("does not call killGroup when PGID 100 is taken over by a new group between table reads", async () => {
+  it.each([
+    [
+      "the leader exits while an original group member remains",
+      [{ pid: 300, ppid: 1, pgid: 100, sessionId: "100", startedAt: 12_000 }],
+    ],
+    [
+      "a new group takes over PGID 100",
+      [
+        { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 25_000 },
+        { pid: 500, ppid: 100, pgid: 100, sessionId: "100", startedAt: 25_500 },
+      ],
+    ],
+  ])("does not call killGroup when %s between table reads", async (_label, afterRows) => {
     const signaled: Array<[number, NodeJS.Signals]> = [];
     const beforeRows: PosixProcessEntry[] = [
       { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 10_000 },
       { pid: 300, ppid: 100, pgid: 100, sessionId: "100", startedAt: 12_000 },
-    ];
-    const afterRows: PosixProcessEntry[] = [
-      { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 25_000 },
-      { pid: 500, ppid: 100, pgid: 100, sessionId: "100", startedAt: 25_500 },
     ];
     let reads = 0;
     const ops: TreeOps = {

@@ -44,7 +44,10 @@ export async function probeRunner(lock: RunnerLock, timeoutMs = 3_000) {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return "unreachable";
-    const body: unknown = await res.json().catch(() => null);
+    const body: unknown = await res.json().catch((error: unknown) => {
+      if (!(error instanceof SyntaxError)) throw error;
+      return null;
+    });
     return RunnerShutdownHealth.safeParse(body).success ? "shuttingDown" : "ready";
   } catch {
     return "unreachable";
@@ -503,20 +506,23 @@ async function waitForShutdownRelease(
   lock: RunnerLock,
   deadline: number,
   healthPollMs: number,
-): Promise<"released" | "unreachable" | "ready" | "timedOut"> {
+): Promise<void> {
   const pollMs = Math.max(50, healthPollMs);
   let nextProbeAt = Date.now() + pollMs;
-  while (Date.now() < deadline && isCurrentLock(lockFile, lock) && isAlive(lock.pid)) {
-    if (Date.now() >= nextProbeAt) {
-      const probeTimeout = Math.min(10_000, Math.max(100, deadline - Date.now()));
-      const health = await probeRunner(lock, probeTimeout);
-      if (!isCurrentLock(lockFile, lock) || !isAlive(lock.pid)) return "released";
-      if (health !== "shuttingDown") return health;
+  while (isCurrentLock(lockFile, lock) && isAlive(lock.pid)) {
+    const now = Date.now();
+    const remaining = deadline - now;
+    if (remaining <= 0) return;
+    if (now >= nextProbeAt) {
+      const health = await probeRunner(lock, Math.min(10_000, remaining));
+      if (health === "ready" && isCurrentLock(lockFile, lock) && isAlive(lock.pid)) {
+        throw new Error(`Another runner (pid ${lock.pid}) is already running for this home`);
+      }
       nextProbeAt = Date.now() + pollMs;
+      continue;
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(50, remaining)));
   }
-  return !isCurrentLock(lockFile, lock) || !isAlive(lock.pid) ? "released" : "timedOut";
 }
 
 /** Throw when another live runner owns this home; claim the lock for this process. */
@@ -548,11 +554,12 @@ export async function assertSingleInstance(
       if (attempt.acquired) {
         lock = readLock(lockFile);
         if (!lock || lock.pid === process.pid || !isAlive(lock.pid)) break;
+        if (shutdownToken === lock.token && Date.now() >= shutdownDeadline) break;
         const health = await probeRunner(lock, 10_000);
         if (health === "ready") {
           throw new Error(`Another runner (pid ${lock.pid}) is already running for this home`);
         }
-        if (health !== "shuttingDown") break;
+        if (health !== "shuttingDown" && shutdownToken !== lock.token) break;
         if (shutdownToken !== lock.token) {
           shutdownToken = lock.token;
           shutdownDeadline = Date.now() + shutdownGraceMs;

@@ -1,7 +1,9 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SQLInputValue } from "node:sqlite";
 import { agentEventToNewEvent, type NewEvent, SessionSnapshot } from "@codeden/contracts";
+import { drizzle } from "drizzle-orm/node-sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type RunningServer, startServer } from "../src";
 import { openDatabase } from "../src/db/client";
@@ -16,7 +18,7 @@ const auth = { authorization: `Bearer ${TOKEN}` };
 let home: string;
 let server: RunningServer;
 
-beforeEach(async () => {
+async function startSnapshotServer() {
   home = mkdtempSync(join(tmpdir(), "codeden-snapshot-size-"));
   server = await startServer({
     port: 0,
@@ -26,25 +28,24 @@ beforeEach(async () => {
     secrets: "memory",
     checkSetupOnStart: false,
   });
-});
+}
 
-afterEach(async () => {
+async function stopSnapshotServer() {
   await server.close();
   await removeTree(home);
-});
+}
 
 const a = (e: Parameters<typeof agentEventToNewEvent>[1]) => agentEventToNewEvent("s1", e);
 
 /** Session s1 with root thread t1 and no turns yet. */
-function seedSession() {
-  const [created, thread] = sampleSessionEvent();
-  server.store.append([created as NewEvent, thread as NewEvent]);
+function seedSession(store = server.store) {
+  store.append(sampleSessionEvent().slice(0, 2));
 }
 
 /** Root turn `u<n>`: a message and a reply (`in-<n>`, `out-<n>`). */
-function rootTurn(n: number, reply = `Reply ${n}`) {
+function rootTurn(n: number, reply = `Reply ${n}`, store = server.store) {
   const turnId = `u${n}`;
-  server.store.append([
+  store.append([
     a({ type: "turn.started", threadId: "t1", turnId }),
     a({
       type: "item.completed",
@@ -68,7 +69,7 @@ function rootTurn(n: number, reply = `Reply ${n}`) {
 }
 
 /** Root turn `u<n>` that runs a subagent (card `sub-<n>`, thread `c<n>`, its item `c<n>-msg`). */
-function subagentTurn(n: number) {
+function subagentTurn(n: number, store = server.store) {
   const turnId = `u${n}`;
   const child = `c${n}`;
   const card = {
@@ -77,7 +78,7 @@ function subagentTurn(n: number) {
     childThreadId: child,
     agentType: "reviewer",
   };
-  server.store.append([
+  store.append([
     a({ type: "turn.started", threadId: "t1", turnId }),
     a({
       type: "thread.started",
@@ -109,6 +110,9 @@ const itemIds = (snap: SessionSnapshot) => snap.items.map((r) => r.item.id);
 const turnIds = (snap: SessionSnapshot) => snap.turns.map((t) => t.id).sort();
 
 describe("opening a long-lived session (#321)", () => {
+  beforeEach(startSnapshotServer);
+  afterEach(stopSnapshotServer);
+
   it("loads a page of the latest transcript, not every item the session ever had", async () => {
     seedSession();
     const turns = 1_000;
@@ -138,6 +142,9 @@ describe("opening a long-lived session (#321)", () => {
 });
 
 describe("session snapshot by root turns", () => {
+  beforeEach(startSnapshotServer);
+  afterEach(stopSnapshotServer);
+
   it("returns the latest turns with their items and the subagent threads they started", async () => {
     seedSession();
     for (let n = 0; n < 6; n++) (n === 1 || n === 4 ? subagentTurn : rootTurn)(n);
@@ -391,113 +398,149 @@ describe("session snapshot by root turns", () => {
     const empty = parse((await snapshot("?turns=5")).body);
     expect(turnIds(empty)).toEqual(["u0"]);
   });
+});
 
-  it("uses indexes without temporary B-tree sorting for paginated snapshot queries", () => {
-    const explain = (sql: string, ...params: (string | number)[]) =>
-      (
-        server.database.client.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{
-          detail: string;
-        }>
-      ).map((row) => row.detail);
+describe("sessionSnapshot with SQLite", () => {
+  it("focuses an older item through 17 card-linked child threads without parentItemId", () => {
+    const mem = openDatabase(":memory:");
+    try {
+      const store = new EventStore(mem.db);
+      const artifacts = new ArtifactService(mem.db, store, tmpdir());
+      const [created, rootThread] = sampleSessionEvent();
+      store.append([
+        created as NewEvent,
+        rootThread as NewEvent,
+        a({ type: "turn.started", threadId: "t1", turnId: "u1" }),
+      ]);
+      let parentThreadId = "t1";
+      let parentTurnId = "u1";
+      const childIds = Array.from({ length: 17 }, (_, i) => `deep-${i + 1}`);
+      for (const id of childIds) {
+        const turnId = `${id}-turn`;
+        store.append([
+          a({ type: "thread.started", thread: { id, parentThreadId, agentType: "reviewer" } }),
+          a({
+            type: "item.completed",
+            threadId: parentThreadId,
+            turnId: parentTurnId,
+            item: { id: `${id}-card`, kind: "subagent", status: "completed", childThreadId: id },
+          }),
+          a({ type: "turn.completed", threadId: parentThreadId, turnId: parentTurnId }),
+          a({ type: "turn.started", threadId: id, turnId }),
+        ]);
+        parentThreadId = id;
+        parentTurnId = turnId;
+      }
+      store.append([
+        a({
+          type: "item.completed",
+          threadId: parentThreadId,
+          turnId: parentTurnId,
+          item: {
+            id: "deep-message",
+            kind: "assistant_message",
+            status: "completed",
+            text: "Done",
+          },
+        }),
+        a({ type: "turn.completed", threadId: parentThreadId, turnId: parentTurnId }),
+        a({ type: "turn.started", threadId: "t1", turnId: "u2" }),
+        a({ type: "turn.completed", threadId: "t1", turnId: "u2" }),
+      ]);
 
-    const latestPlan = explain(
-      "SELECT * FROM turns WHERE session_id = ? AND thread_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 20",
-      "s1",
-      "t1",
+      const snap = parse(
+        sessionSnapshot({ db: mem.db, store, artifacts }, "s1", {
+          turns: 1,
+          countEarlier: false,
+          item: "deep-message",
+        }),
+      );
+      expect(turnIds(snap)).toEqual(["u2"]);
+      expect(snap.focused?.turns.map((turn) => turn.id).sort()).toEqual(
+        ["u1", ...childIds.map((id) => `${id}-turn`)].sort(),
+      );
+      expect(snap.focused?.threads.map((thread) => thread.id).sort()).toEqual(
+        ["t1", ...childIds].sort(),
+      );
+      expect(snap.focused?.items.map((entry) => entry.item.id)).toContain("deep-message");
+    } finally {
+      mem.close();
+    }
+  });
+
+  it("executes index seeks without temporary B-tree sorting for paginated snapshot queries", () => {
+    using client = openDatabase(":memory:").client;
+    const store = new EventStore(drizzle({ client }));
+    seedSession(store);
+    subagentTurn(1, store);
+    for (const n of [0, 2, 3, 4, 5]) rootTurn(n, undefined, store);
+    client.exec(`
+      UPDATE turns SET started_at = CASE WHEN id IN ('u0', 'u5')
+        THEN '2026-11-21T12:00:00.000Z' ELSE '2026-11-21T12:01:00.000Z' END
+      WHERE session_id = 's1' AND thread_id = 't1'
+    `);
+    client.exec("UPDATE threads SET parent_item_id = NULL WHERE session_id = 's1' AND id = 'c1'");
+    const logQuery = vi.fn<(sql: string, params: unknown[]) => void>();
+    const db = drizzle({ client, logger: { logQuery } });
+    const deps = { db, store, artifacts: new ArtifactService(db, store, tmpdir()) };
+    const plansFor = (pattern: RegExp) =>
+      logQuery.mock.calls
+        .filter(([sql]) => pattern.test(sql))
+        .map(([sql, params]) =>
+          (
+            client
+              .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+              .all(...(params as SQLInputValue[])) as Array<{
+              detail: string;
+            }>
+          )
+            .map((row) => row.detail)
+            .join("\n"),
+        );
+    const pageQueries = /from "turns".*order by .*limit /i;
+    const countQueries = /count\(\*\).*from "turns"/i;
+    const sameTimeRange =
+      "turns_thread_started (session_id=? AND thread_id=? AND started_at=? AND rowid<?)";
+    const olderRange = "turns_thread_started (session_id=? AND thread_id=? AND started_at<?)";
+
+    sessionSnapshot(deps, "s1", { turns: 2, countEarlier: false, item: "c1-msg" });
+    const latest = plansFor(pageQueries);
+    expect(latest).toEqual([expect.stringContaining("turns_thread_started")]);
+    expect(latest[0]).not.toContain("TEMP B-TREE");
+    expect(plansFor(/from "items".*"turn_id" in/i)).toEqual(
+      expect.arrayContaining([expect.stringContaining("items_turn")]),
     );
-    expect(latestPlan.some((d) => d.includes("turns_thread_started"))).toBe(true);
-    expect(latestPlan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
-
-    const sameTimeBeforePlan = explain(
-      "SELECT * FROM turns WHERE session_id = ? AND thread_id = ? AND started_at = ? AND rowid < ? ORDER BY rowid DESC LIMIT 20",
-      "s1",
-      "t1",
-      "2026-11-21T12:00:00.000Z",
-      10,
+    expect(plansFor(/from "threads".*"parent_item_id" in/i)).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("threads_parent_item (session_id=? AND parent_item_id=?)"),
+      ]),
     );
-    expect(
-      sameTimeBeforePlan.some((d) =>
-        d.includes(
-          "turns_thread_started (session_id=? AND thread_id=? AND started_at=? AND rowid<?)",
-        ),
-      ),
-    ).toBe(true);
-    expect(sameTimeBeforePlan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
+    expect(plansFor(/from "items".*json_extract/i)).toEqual([
+      expect.stringContaining("items_thread_kind (session_id=? AND thread_id=? AND kind=?)"),
+    ]);
 
-    const earlierBeforePlan = explain(
-      "SELECT * FROM turns WHERE session_id = ? AND thread_id = ? AND started_at < ? ORDER BY started_at DESC, rowid DESC LIMIT 20",
-      "s1",
-      "t1",
-      "2026-11-21T12:00:00.000Z",
-    );
-    expect(
-      earlierBeforePlan.some((d) =>
-        d.includes("turns_thread_started (session_id=? AND thread_id=? AND started_at<?)"),
-      ),
-    ).toBe(true);
-    expect(earlierBeforePlan.some((d) => d.includes("TEMP B-TREE"))).toBe(false);
+    logQuery.mockClear();
+    const tiedPage = sessionSnapshot(deps, "s1", { turns: 1, before: "u4", countEarlier: false });
+    expect(turnIds(tiedPage)).toEqual(["u3"]);
+    expect(tiedPage.hasMoreTurns).toBe(true);
+    const tied = plansFor(pageQueries);
+    expect(tied).toEqual([expect.stringContaining(sameTimeRange)]);
+    expect(tied[0]).not.toContain("TEMP B-TREE");
+    expect(plansFor(countQueries)).toEqual([]);
 
-    const countSameTimePlan = explain(
-      "SELECT count(*) FROM turns WHERE session_id = ? AND thread_id = ? AND started_at = ? AND rowid < ?",
-      "s1",
-      "t1",
-      "2026-11-21T12:00:00.000Z",
-      10,
-    );
-    expect(
-      countSameTimePlan.some((d) =>
-        d.includes(
-          "COVERING INDEX turns_thread_started (session_id=? AND thread_id=? AND started_at=? AND rowid<?)",
-        ),
-      ),
-    ).toBe(true);
-
-    const countOlderPlan = explain(
-      "SELECT count(*) FROM turns WHERE session_id = ? AND thread_id = ? AND started_at < ?",
-      "s1",
-      "t1",
-      "2026-11-21T12:00:00.000Z",
-    );
-    expect(
-      countOlderPlan.some((d) =>
-        d.includes(
-          "COVERING INDEX turns_thread_started (session_id=? AND thread_id=? AND started_at<?)",
-        ),
-      ),
-    ).toBe(true);
-
-    const itemsPlan = explain(
-      "SELECT * FROM items WHERE session_id = ? AND thread_id = ? AND turn_id IN (?, ?)",
-      "s1",
-      "t1",
-      "u1",
-      "u2",
-    );
-    expect(itemsPlan.some((d) => d.includes("items_turn"))).toBe(true);
-
-    const threadsParentItemPlan = explain(
-      "SELECT * FROM threads WHERE session_id = ? AND parent_item_id IN (?, ?)",
-      "s1",
-      "i1",
-      "i2",
-    );
-    expect(
-      threadsParentItemPlan.some((d) =>
-        d.includes("threads_parent_item (session_id=? AND parent_item_id=?)"),
-      ),
-    ).toBe(true);
-
-    const subagentCardPlan = explain(
-      "SELECT thread_id, turn_id FROM items WHERE session_id = ? AND thread_id = ? AND kind = ? AND json_extract(data, '$.childThreadId') = ? LIMIT 1",
-      "s1",
-      "t1",
-      "subagent",
-      "c1",
-    );
-    expect(
-      subagentCardPlan.some((d) =>
-        d.includes("items_thread_kind (session_id=? AND thread_id=? AND kind=?)"),
-      ),
-    ).toBe(true);
+    logQuery.mockClear();
+    const mixedPage = sessionSnapshot(deps, "s1", { turns: 2, before: "u2" });
+    expect(turnIds(mixedPage)).toEqual(["c1-turn", "u1", "u5"]);
+    expect(mixedPage.earlierTurns).toBe(1);
+    const mixed = plansFor(pageQueries);
+    expect(mixed).toEqual([
+      expect.stringContaining(sameTimeRange),
+      expect.stringContaining(olderRange),
+    ]);
+    expect(mixed.join("\n")).not.toContain("TEMP B-TREE");
+    expect(plansFor(countQueries)).toEqual([
+      expect.stringContaining(`COVERING INDEX ${sameTimeRange}`),
+      expect.stringContaining(`COVERING INDEX ${olderRange}`),
+    ]);
   });
 });

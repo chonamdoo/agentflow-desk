@@ -9,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import { createServer, Socket } from "node:net";
 import { join } from "node:path";
 import {
   RUNNER_PROTOCOL_VERSION,
@@ -777,7 +777,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
     }
   });
 
-  it("falls back to killTree when a shutting-down runner stops answering health or exceeds grace", async () => {
+  it("falls back to killTree only after grace expires even if shutdown health stops answering", async () => {
     const lockFile = join(home, "runner", "runner.json");
     const targetPid = process.pid + 1;
     const ownerRow = (startedAt: number): ProcessRow => ({
@@ -820,11 +820,11 @@ describe("starting beside a runner that does not answer (#588)", () => {
         if (mode === "unreachable") {
           answering = false;
           await vi.advanceTimersByTimeAsync(1_200);
-        } else {
-          await vi.advanceTimersByTimeAsync(RUNNER_SHUTDOWN_GRACE_MS - 1_000);
           expect(kill).not.toHaveBeenCalled();
-          await vi.advanceTimersByTimeAsync(1_500);
         }
+        await vi.advanceTimersByTimeAsync(RUNNER_SHUTDOWN_GRACE_MS - 2_000);
+        expect(kill).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(2_000);
 
         await starting;
         expect(kill).toHaveBeenCalledOnce();
@@ -1308,11 +1308,11 @@ describe("stopRunner forced takeover identity", () => {
     }
   });
 
-  it("lets a runner reporting shuttingDown finish journal.close() past 20s without calling killTree", async () => {
+  it("lets journal.close() finish inside shutdown grace when health stalls for 19s", async () => {
     const runnerDir = join(home, "runner");
     const lockFile = join(runnerDir, "runner.json");
     const targetPid = process.pid + 1;
-    const old = lockOf({ pid: targetPid, port: await closedPort() });
+    const old = lockOf({ pid: targetPid });
     writeLockFile(old);
     const journal = new Journal(runnerDir, {
       persistMs: 60_000,
@@ -1321,31 +1321,54 @@ describe("stopRunner forced takeover identity", () => {
     const appended = journal.append({ kind: "runner.draining", reason: "stop-grace" });
     journal.ack(appended.seq);
 
-    let oldAlive = true;
-    const alive = vi
-      .spyOn(tree, "isAlive")
-      .mockImplementation((pid) => (pid === targetPid ? oldAlive : true));
+    const alive = vi.spyOn(tree, "isAlive").mockReturnValue(true);
+    const tableSpy = vi.spyOn(table, "processTable").mockResolvedValue([
+      {
+        pid: targetPid,
+        ppid: process.pid,
+        argv: [process.execPath, "runner.js", "--home", home],
+        exe: process.execPath,
+        commandLine: null,
+        cwd: home,
+        startedAt: Date.parse(old.startedAt) - 1_000,
+      },
+    ]);
     const kill = vi.spyOn(tree, "killTree").mockResolvedValue();
-    const health = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async () => Response.json({ ok: false, shuttingDown: true }));
-    const realSetTimeout = globalThis.setTimeout;
+    const waitExit = vi.spyOn(tree, "waitForExit").mockResolvedValue(false);
+    const connect = vi.spyOn(Socket.prototype, "connect").mockImplementation(function (
+      this: Socket,
+    ) {
+      process.nextTick(() => this.destroy(new Error("Runner WebSocket is closed")));
+      return this;
+    });
 
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const startedAt = Date.now();
+    const probed = Promise.withResolvers<void>();
+    const health = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      probed.resolve();
+      const elapsed = Date.now() - startedAt;
+      if (elapsed >= 45_000 && elapsed < 64_000) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(10_000, 64_000 - elapsed)));
+        if (Date.now() - startedAt < 64_000) {
+          throw new DOMException("Health probe timed out", "TimeoutError");
+        }
+      }
+      return Response.json({ ok: false, shuttingDown: true });
+    });
+    setTimeout(() => {
+      journal.close();
+      unlinkSync(lockFile);
+    }, 64_000);
     const stopping = stopRunner(lockFile);
     void stopping.catch(() => undefined);
     try {
-      while (health.mock.calls.length === 0) {
-        await new Promise((resolve) => realSetTimeout(resolve, 10));
-      }
-      await vi.advanceTimersByTimeAsync(25_000);
+      await probed.promise;
+      await vi.advanceTimersByTimeAsync(55_500);
       expect(kill).not.toHaveBeenCalled();
       expect(readLock(lockFile)).toEqual(old);
 
-      journal.close();
-      unlinkSync(lockFile);
-      oldAlive = false;
-      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(8_600);
       await expect(stopping).resolves.toBe(targetPid);
       expect(kill).not.toHaveBeenCalled();
       expect(JSON.parse(readFileSync(join(runnerDir, "state.json"), "utf8"))).toMatchObject({
@@ -1354,12 +1377,16 @@ describe("stopRunner forced takeover identity", () => {
       });
       expect(readFileSync(join(runnerDir, "journal.jsonl"), "utf8")).toBe("");
     } finally {
+      await vi.advanceTimersByTimeAsync(RUNNER_SHUTDOWN_GRACE_MS);
       vi.useRealTimers();
       journal.disable();
       if (existsSync(lockFile)) unlinkSync(lockFile);
       await stopping.catch(() => undefined);
       health.mockRestore();
+      connect.mockRestore();
+      waitExit.mockRestore();
       kill.mockRestore();
+      tableSpy.mockRestore();
       alive.mockRestore();
     }
   });

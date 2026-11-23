@@ -23,8 +23,8 @@ export interface FindRunnerOptions {
 /**
  * The live runner in `lockFile`, or a newly started one (§4.2): a lock whose pid is alive and
  * that answers `/health` with its token as ready is used as is; one answering `shuttingDown: true`
- * is waited on (while it keeps reporting `shuttingDown`, up to `RUNNER_SHUTDOWN_GRACE_MS`) for its
- * lock to clear or change before starting a new runner; otherwise a new runner is started.
+ * is given up to `RUNNER_SHUTDOWN_GRACE_MS` to release its lock or exit before a replacement is
+ * started. A replacement lock is probed before attaching to its runner.
  */
 export async function findOrStartRunner(opts: FindRunnerOptions): Promise<RunnerLock> {
   let existing = readLiveRunnerLock(opts.lockFile);
@@ -39,25 +39,20 @@ export async function findOrStartRunner(opts: FindRunnerOptions): Promise<Runner
     const deadline = Date.now() + RUNNER_SHUTDOWN_GRACE_MS;
     const token = existing.token;
     let nextProbeAt = Date.now() + 1_000;
-    let lostHealthPid: number | undefined;
-    do {
-      await sleep(50, undefined, { signal: opts.signal });
-      existing = readLiveRunnerLock(opts.lockFile);
-      if (existing?.token === token && Date.now() >= nextProbeAt) {
-        const probeTimeout = Math.min(3_000, Math.max(100, deadline - Date.now()));
-        const nextHealth = await probeRunnerLock(existing, probeTimeout, opts.signal);
+    while (existing?.token === token) {
+      const now = Date.now();
+      const remaining = deadline - now;
+      if (remaining <= 0) break;
+      if (now >= nextProbeAt) {
+        const nextHealth = await probeRunnerLock(existing, Math.min(3_000, remaining), opts.signal);
         opts.signal?.throwIfAborted();
-        if (nextHealth === "ready") return existing;
-        if (nextHealth === "unreachable") {
-          lostHealthPid = existing.pid;
-          break;
-        }
+        existing = readLiveRunnerLock(opts.lockFile);
+        if (existing?.token === token && nextHealth === "ready") return existing;
         nextProbeAt = Date.now() + 1_000;
+        continue;
       }
-    } while (existing?.token === token && Date.now() < deadline);
-    if (lostHealthPid !== undefined) {
-      opts.log?.(`runner: pid ${lostHealthPid} does not answer; starting a new runner`);
-      break;
+      await sleep(Math.min(50, remaining), undefined, { signal: opts.signal });
+      existing = readLiveRunnerLock(opts.lockFile);
     }
     if (existing?.token === token) {
       opts.log?.(`runner: pid ${existing.pid} did not finish shutting down in time`);

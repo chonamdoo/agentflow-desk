@@ -60,23 +60,14 @@ async function waitForGracefulExit(
   lockFile: string,
   lock: RunnerLock,
   timeoutMs: number,
-  healthPollMs = 1_000,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  const pollMs = Math.max(50, healthPollMs);
-  let nextProbeAt = Date.now() + pollMs;
-  while (Date.now() < deadline) {
-    if (!isAlive(lock.pid)) return true;
-    if (Date.now() >= nextProbeAt && isCurrentLock(lockFile, lock)) {
-      const probeTimeout = Math.min(10_000, Math.max(100, deadline - Date.now()));
-      const health = await probeRunner(lock, probeTimeout);
-      if (!isAlive(lock.pid)) return true;
-      if (health !== "shuttingDown" && isCurrentLock(lockFile, lock)) return false;
-      nextProbeAt = Date.now() + pollMs;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  while (isAlive(lock.pid) && isCurrentLock(lockFile, lock)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(50, remaining)));
   }
-  return !isAlive(lock.pid);
+  return true;
 }
 
 /**

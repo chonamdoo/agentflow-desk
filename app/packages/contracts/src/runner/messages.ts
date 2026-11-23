@@ -188,8 +188,8 @@ export const RunnerShutdownHealth = z.object({
 export type RunnerShutdownHealth = z.infer<typeof RunnerShutdownHealth>;
 
 /**
- * Maximum time callers wait for a gracefully shutting-down runner to release its lock before
- * falling back to forced recovery; covers bounded session close, process kill-all, and journal close.
+ * Grace period once shutdown is confirmed. Callers allow the runner this long to exit or
+ * release its lock before forced recovery, even if a health probe times out during cleanup.
  */
 export const RUNNER_SHUTDOWN_GRACE_MS = 65_000;
 

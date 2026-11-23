@@ -287,6 +287,12 @@ describe("older item deep-links under live events", () => {
       agentType: "reviewer",
       createdAt: "2026-11-21T00:01:00.000Z",
     };
+    const lateThread = {
+      ...childThread,
+      id: "c-late",
+      parentThreadId: childThread.id,
+      title: "Nested card-linked subagent",
+    };
     const cardLinkedSnapshot: SessionSnapshot = {
       seq: 10,
       session,
@@ -373,13 +379,28 @@ describe("older item deep-links under live events", () => {
             createdAt: "2026-11-21T00:02:10.000Z",
             updatedAt: "2026-11-21T00:02:10.000Z",
           },
+          {
+            sessionId: "s-card-deep",
+            threadId: "c-old",
+            turnId: "c-old-turn",
+            position: 2,
+            item: {
+              id: "sub-late",
+              kind: "subagent",
+              status: "in_progress",
+              childThreadId: lateThread.id,
+            },
+            createdAt: "2026-11-21T00:02:12.000Z",
+            updatedAt: "2026-11-21T00:02:12.000Z",
+          },
         ],
       },
     };
+    let currentSnapshot = cardLinkedSnapshot;
     const watchListeners: Array<(msg: TranscriptMessage) => void> = [];
     const client = Object.assign(base, {
       getSnapshot: vi.fn(async () => ({ ...baseSnapshot, sessions: [session] })),
-      getSessionSnapshot: vi.fn(async () => cardLinkedSnapshot),
+      getSessionSnapshot: vi.fn<typeof base.getSessionSnapshot>(async () => currentSnapshot),
       watchSession: vi.fn((_sessionId, _seq, onMessage) => {
         watchListeners.push(onMessage);
         return () => {};
@@ -409,38 +430,40 @@ describe("older item deep-links under live events", () => {
       focusItemId: "c2-msg-2",
     });
 
+    const focused = cardLinkedSnapshot.focused;
+    if (!focused) throw new Error("missing focused turn fixture");
+    const focusedRequests = () =>
+      client.getSessionSnapshot.mock.calls.filter(([, query]) => query?.item === "c2-msg-2");
+    expect(focusedRequests()).toHaveLength(1);
+    currentSnapshot = {
+      ...cardLinkedSnapshot,
+      seq: 11,
+      focused: {
+        ...focused,
+        threads: [...focused.threads, lateThread],
+        items: focused.items.map((entry) =>
+          entry.item.id === "c2-msg-2" && entry.item.kind === "assistant_message"
+            ? { ...entry, item: { ...entry.item, text: "Focused older child message updated" } }
+            : entry,
+        ),
+      },
+    };
     await act(async () => {
-      const focused = cardLinkedSnapshot.focused;
-      const parentItem = focused?.items[0];
-      if (!focused || !parentItem) throw new Error("missing focused turn fixture");
       for (const listener of watchListeners) {
         listener({
           type: "transcript",
           sessionId: "s-card-deep",
           seq: 11,
-          threads: [childThread],
-          turns: focused.turns,
-          items: [
-            parentItem,
-            {
-              sessionId: "s-card-deep",
-              threadId: "c-old",
-              turnId: "c-old-turn",
-              position: 1,
-              item: {
-                id: "c2-msg-2",
-                kind: "assistant_message",
-                status: "completed",
-                text: "Focused older child message updated",
-              },
-              createdAt: "2026-11-21T00:02:10.000Z",
-              updatedAt: "2026-11-21T00:20:05.000Z",
-            },
-          ],
+          threads: [lateThread],
+          turns: [],
+          items: [],
         });
       }
     });
 
+    expect(await screen.findByText("Focused older child message updated")).toBeTruthy();
+    expect(screen.queryByText("Focused older child message")).toBeNull();
+    expect(focusedRequests()).toHaveLength(2);
     expect(screen.getByText("Earlier turn")).toBeTruthy();
     expect(screen.getByText("First older child message")).toBeTruthy();
     expect(useLayoutStore.getState().childThread).toEqual({

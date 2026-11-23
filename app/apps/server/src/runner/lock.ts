@@ -35,7 +35,10 @@ export async function probeRunnerLock(
       signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     });
     if (!res.ok) return "unreachable";
-    const body: unknown = await res.json().catch(() => null);
+    const body: unknown = await res.json().catch((error: unknown) => {
+      if (!(error instanceof SyntaxError)) throw error;
+      return null;
+    });
     return RunnerShutdownHealth.safeParse(body).success ? "shuttingDown" : "ready";
   } catch {
     return "unreachable";

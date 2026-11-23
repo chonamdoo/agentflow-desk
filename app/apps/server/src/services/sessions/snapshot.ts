@@ -293,7 +293,7 @@ function rootTurnOf(s: Deps, sessionId: string, itemId: string, rootId: string):
       .get();
   const seenThreads = new Set<string>();
   let at = find(itemId);
-  for (let depth = 0; at && depth < 16; depth++) {
+  while (at) {
     if (at.threadId === rootId) return at.turnId;
     if (seenThreads.has(at.threadId)) return null;
     seenThreads.add(at.threadId);

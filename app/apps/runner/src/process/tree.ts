@@ -314,9 +314,9 @@ export interface ProcessLife {
  *   time (`treeIn` with `life`). The process, if it still runs, is ended first, then each one
  *   found on its own: never `taskkill /T`, which follows parent ids without that check.
  * - POSIX: such children are adopted by init, so the process must have been spawned as a
- *   process-group leader (`detached`): its tree is killed, then its group, which outlives the
- *   leader. (A descendant that started a session of its own after its parent exited can't be
- *   found there.)
+ *   process-group leader (`detached`): known members of its group are checked individually,
+ *   and a group signal requires the verified leader to still be present. (A descendant that
+ *   started a session of its own after its parent exited can't be found there.)
  */
 export async function killTreeAndOrphans(
   pid: number,
@@ -338,12 +338,14 @@ export async function killTreeAndOrphans(
   }
   const beforeRows = await ops.table().catch(() => null);
   const from = life.startedAt - CLOCK_SLACK_MS;
+  const matchesStart = (startedAt: number | null) =>
+    startedAt !== null && Math.abs(startedAt - life.startedAt) <= CLOCK_SLACK_MS;
   if (!beforeRows) {
     if (life.endedAt === undefined && ops.isAlive(pid)) {
       await ops.killTree(
         pid,
         graceMs,
-        (rootAlive, startedAt) => !rootAlive || (startedAt !== null && startedAt >= from),
+        (rootAlive, startedAt) => !rootAlive || matchesStart(startedAt),
       );
     }
     return;
@@ -351,10 +353,7 @@ export async function killTreeAndOrphans(
   const beforeStarts = new Map(beforeRows.map((row) => [row.pid, row.startedAt]));
   const rootRow = beforeRows.find((row) => row.pid === pid);
   const rootIsOurs =
-    life.endedAt === undefined &&
-    rootRow !== undefined &&
-    rootRow.startedAt !== null &&
-    rootRow.startedAt >= from;
+    life.endedAt === undefined && rootRow !== undefined && matchesStart(rootRow.startedAt);
   const rootIsGroupLeader = rootIsOurs && rootRow.pgid === pid;
   const rootSession = rootIsGroupLeader ? (rootRow.sessionId ?? null) : null;
   const reusedLeader = rootRow !== undefined && !rootIsOurs && rootRow.pgid === pid;
@@ -422,20 +421,15 @@ export async function killTreeAndOrphans(
   if (!rootIsGroupLeader) return;
   const afterRows = await ops.table().catch(() => null);
   if (!afterRows) return;
-  const afterStarts = new Map(afterRows.map((row) => [row.pid, row.startedAt]));
   const currentRoot = afterRows.find((row) => row.pid === pid);
-  const currentGroup = afterRows.filter((row) => row.pgid === pid);
-  if (currentGroup.length === 0) return;
-  const sameGroup = currentRoot
-    ? currentRoot.pgid === pid &&
-      currentRoot.startedAt === rootRow.startedAt &&
-      (currentRoot.sessionId ?? null) === rootSession
-    : rootSession !== null &&
-      currentGroup.every((row) => (row.sessionId ?? null) === rootSession) &&
-      currentGroup.some(
-        (row) => originalGroupMembers.has(row.pid) && sameStart(row.pid, beforeStarts, afterStarts),
-      );
-  if (sameGroup) ops.killGroup(pid);
+  if (
+    currentRoot?.pgid === pid &&
+    currentRoot.startedAt === rootRow.startedAt &&
+    (currentRoot.sessionId ?? null) === rootSession &&
+    ops.isAlive(pid)
+  ) {
+    ops.killGroup(pid);
+  }
 }
 
 /** What `killTreeAndOrphans` does to processes; tests pass fakes. */
