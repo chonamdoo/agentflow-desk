@@ -703,7 +703,7 @@ def test_doctor_opens_pending_grade_a_leaf_without_creation(tmp_path: Path) -> N
     try:
         report = tmp_path / "worker.json"
         sup = _spawn_worker(
-            ctx, run, binary=af_bin, worker_args=["--report", str(report)],
+            ctx, run, binary=af_bin, worker_args=["--exit-after", "30", "--report", str(report)],
             status_file=tmp_path / "worker.status",
             extra_env={"AF_TEST_DISABLE": "sup_watch,timer"},
         )
