@@ -1518,18 +1518,32 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
     const initial = makeBoardSnapshot({ cardState: "WORKING", includeSecondProject: true });
     db.applySnapshot(initial);
 
-    const saboteur = new DatabaseSync(dbPath);
-    saboteur.exec(
-      "CREATE TRIGGER sabotage BEFORE INSERT ON cards WHEN NEW.project = 'proj-beta' BEGIN SELECT RAISE(ABORT, 'malformed disk image'); END;",
-    );
-    saboteur.close();
+    const corruptPath = join(home, "corrupt.db");
+    writeFileSync(corruptPath, "CORRUPT_BYTES_NOT_A_VALID_SQLITE_DATABASE_HEADER_XYZ");
+    const corrupt = new DatabaseSync(corruptPath);
+    const exec = DatabaseSync.prototype.exec;
+    let openedTransactions = 0;
+    const failAfterFirstProject = vi
+      .spyOn(DatabaseSync.prototype, "exec")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        if (sql === "BEGIN IMMEDIATE;" && ++openedTransactions === 2) {
+          expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("READY_TO_MERGE");
+          return exec.call(corrupt, "SELECT * FROM sqlite_schema;");
+        }
+        return exec.call(this, sql);
+      });
 
     const updated = makeBoardSnapshot({
       cardState: "READY_TO_MERGE",
       desired: "done",
       includeSecondProject: true,
     });
-    db.applySnapshot(updated);
+    try {
+      db.applySnapshot(updated);
+    } finally {
+      failAfterFirstProject.mockRestore();
+      corrupt.close();
+    }
     expect(db.getStats().rebuildCount).toBe(1);
     expect(db.getProjects().map((p) => p.id)).toEqual(["proj-alpha", "proj-beta"]);
     expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("READY_TO_MERGE");
@@ -1577,16 +1591,17 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
     expect(snapshots).toHaveLength(1);
 
     const blocker = new DatabaseSync(dbPath);
-    blocker.exec(
-      "CREATE TRIGGER lock_sim BEFORE INSERT ON cards BEGIN SELECT RAISE(ABORT, 'SQLITE_BUSY: database is locked'); END;",
-    );
-    blocker.close();
-
-    await flushMicrotasks();
-    watches[0]?.emitLine('{"event":"write_blocked"}');
-    await flushMicrotasks();
+    try {
+      blocker.exec("BEGIN IMMEDIATE;");
+      await flushMicrotasks();
+      watches[0]?.emitLine('{"event":"write_blocked"}');
+      await flushMicrotasks();
+    } finally {
+      blocker.close();
+    }
 
     expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ code: "ERR_SQLITE_ERROR", errcode: 5 });
     expect(errors[0]).not.toBeInstanceOf(SnapshotValidationError);
     expect(snapshots).toHaveLength(1);
     expect(projector.getStats().lastRefreshAt).toBe(initialRefreshAt);
@@ -1594,7 +1609,7 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
 
     projector.stop();
     db.close();
-  });
+  }, 12_000);
 
   it("synchronous post-spawn stop() guards rejecting watch result without unhandledRejection", async () => {
     const home = makeTempHome();
