@@ -1,4 +1,4 @@
-import type { CodedenDesktopApi } from "@codeden/contracts";
+import type { CodedenDesktopApi, DesktopInfo } from "@codeden/contracts";
 import type { PlatformBridge } from "./platform";
 
 /** Click handlers kept for notifications still on screen (oldest dropped first). */
@@ -18,7 +18,11 @@ export function createDesktopPlatform(api: CodedenDesktopApi, web: PlatformBridg
     clicks.delete(tag);
     handler?.();
   });
-  let loginSupport: Promise<boolean> | undefined;
+  let desktopInfo: Promise<DesktopInfo | null> | undefined;
+  const readInfo = () => {
+    desktopInfo ??= api.info().catch(() => null);
+    return desktopInfo;
+  };
   // A native view swallows keys; CodeDen's own shortcuts come back here and are replayed on
   // the window, where the shortcut handlers listen.
   api.browser?.onShortcut((s) => {
@@ -60,11 +64,10 @@ export function createDesktopPlatform(api: CodedenDesktopApi, web: PlatformBridg
     pickFolder: (opts) => api.pickFolder(opts),
     onNavigate: (listener) => api.onNavigate(listener),
     launchAtLoginSupported() {
-      loginSupport ??= api.info().then(
-        (info) => info.launchAtLoginSupported,
-        () => false,
-      );
-      return loginSupport;
+      return readInfo().then((info) => info?.launchAtLoginSupported ?? false);
+    },
+    firstRunAfNotice() {
+      return readInfo().then((info) => info?.firstRunAf ?? null);
     },
   };
 }

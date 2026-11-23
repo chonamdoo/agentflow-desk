@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./af-bootstrap": "./src/af/invoke.ts",
     "./afdesk-flags": "./src/afdesk-flags.ts"
   },
   "scripts": {

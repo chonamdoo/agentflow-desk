@@ -1,4 +1,8 @@
-import type { CodedenDesktopApi, CodedenDesktopBrowserApi } from "@codeden/contracts";
+import type {
+  CodedenDesktopApi,
+  CodedenDesktopBrowserApi,
+  DesktopFirstRunAfNotice,
+} from "@codeden/contracts";
 import { copyText } from "./clipboard";
 import { createDesktopPlatform } from "./platform-desktop";
 
@@ -38,6 +42,7 @@ export interface PlatformBridge {
   onNavigate(listener: (path: string) => void): () => void;
   /** Launch at login is possible on this OS (only meaningful with `osIntegration`). */
   launchAtLoginSupported(): Promise<boolean>;
+  firstRunAfNotice(): Promise<DesktopFirstRunAfNotice | null>;
 }
 
 const baseTitle = typeof document !== "undefined" ? document.title : "AgentFlow Desk";
@@ -98,6 +103,7 @@ export function createWebPlatform(): PlatformBridge {
     pickFolder: async () => null,
     onNavigate: () => () => {},
     launchAtLoginSupported: async () => false,
+    firstRunAfNotice: async () => null,
   };
 }
 

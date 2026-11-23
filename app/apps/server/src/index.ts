@@ -1,5 +1,6 @@
 /** @codeden/server public API. */
 export {
+  type AfBootstrapCall,
   type AfCall,
   type AfInvoker,
   type AfInvokerOptions,
@@ -10,6 +11,7 @@ export {
   createAfInvoker,
   defaultTimeoutMs,
   resetDefaultAfInvoker,
+  runAfBootstrap,
   scopeExecArgv,
   setDefaultAfHome,
 } from "./af/invoke";

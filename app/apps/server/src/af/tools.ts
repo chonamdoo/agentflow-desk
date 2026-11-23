@@ -1,5 +1,5 @@
-import { accessSync, constants, readFileSync, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { accessSync, constants, lstatSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { AfProjectRegistration } from "@codeden/contracts";
 import { usesLoginShellPath } from "@codeden/providers";
 import { z } from "zod";
@@ -99,6 +99,17 @@ export function assertLoginShellPathApplied(
 
 function verifyExecutableFile(filePath: string, platform: NodeJS.Platform): void {
   try {
+    const parent = dirname(filePath);
+    if (
+      lstatSync(filePath).isSymbolicLink() ||
+      (basename(parent) === "current" && lstatSync(parent).isSymbolicLink())
+    ) {
+      throw new AfToolsError(
+        "tools_lock_invalid",
+        `Locked af path must point to a real versioned executable rather than a symlink: ${filePath}. Run \`af tools resolve\`.`,
+        "Run `af tools resolve --af <versioned-af-path>` to record the real versioned executable.",
+      );
+    }
     const stat = statSync(filePath);
     if (!stat.isFile()) {
       throw new AfToolsError(

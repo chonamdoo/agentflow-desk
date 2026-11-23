@@ -203,6 +203,15 @@ export function deepLinkUrl(target: DeepLinkTarget): string {
 
 // ---------------------------------------------------------------- the preload bridge
 
+export const DesktopFirstRunAfNotice = z.object({
+  stateRoot: z.string(),
+  currentLink: z.string(),
+  pathExportLine: z.string().nullable(),
+  scopeInitPrompt: z.string().nullable(),
+  toolsResolveError: z.string().nullable(),
+});
+export type DesktopFirstRunAfNotice = z.infer<typeof DesktopFirstRunAfNotice>;
+
 /** Facts about the desktop app, for About and feature detection. */
 export const DesktopInfo = z.object({
   version: z.string(),
@@ -218,6 +227,7 @@ export const DesktopInfo = z.object({
    * `CodedenDesktopApi.browser`. Absent from older apps.
    */
   nativeBrowser: z.boolean().optional(),
+  firstRunAf: DesktopFirstRunAfNotice.nullable().optional(),
 });
 export type DesktopInfo = z.infer<typeof DesktopInfo>;
 

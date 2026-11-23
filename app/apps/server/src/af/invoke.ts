@@ -170,12 +170,8 @@ function extractResolvedJson(raw: string): string | null {
   return null;
 }
 
-function parseMarkedStateRoot(output: string, mark: string): string | null {
-  const start = output.indexOf(mark);
-  if (start < 0) return null;
-  const end = output.indexOf(mark, start + mark.length);
-  if (end < 0) return null;
-  const payload = output.slice(start + mark.length, end).trim();
+function parseStateRootPayload(rawPayload: string): string | null {
+  const payload = rawPayload.trim();
   if (!payload) return null;
 
   const whole = extractResolvedJson(payload);
@@ -205,6 +201,14 @@ function parseMarkedStateRoot(output: string, mark: string): string | null {
   }
 
   return null;
+}
+
+function parseMarkedStateRoot(output: string, mark: string): string | null {
+  const start = output.indexOf(mark);
+  if (start < 0) return null;
+  const end = output.indexOf(mark, start + mark.length);
+  if (end < 0) return null;
+  return parseStateRootPayload(output.slice(start + mark.length, end));
 }
 
 function stopProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
@@ -796,6 +800,111 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
     af: invokeAf,
     resolveStateRoot,
   };
+}
+
+export interface AfBootstrapCall {
+  executable: string;
+  argv: readonly string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  killGraceMs?: number;
+}
+
+export interface AfBootstrapStateRootOptions {
+  executable: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  userHome?: string;
+  timeoutMs?: number;
+  killGraceMs?: number;
+}
+
+export async function resolveAfBootstrapStateRoot(
+  opts: AfBootstrapStateRootOptions,
+): Promise<string> {
+  const executable = opts.executable.trim();
+  if (!executable || !isAbsolute(executable)) {
+    throw new AfToolsError(
+      "af_not_executable",
+      `Bootstrap af executable must be an absolute path: ${opts.executable}`,
+      "Pass an absolute path to the bundled or installed af executable.",
+    );
+  }
+  const env = opts.env ?? process.env;
+  const explicitEnvRoot = env.AGENT_FLOW_STATE_ROOT?.trim();
+  if (explicitEnvRoot) {
+    return validateExplicitStateRoot(explicitEnvRoot, "AGENT_FLOW_STATE_ROOT");
+  }
+  const platform = opts.platform ?? process.platform;
+  const userHome = opts.userHome ?? env.HOME ?? homedir();
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_STATE_ROOT_TIMEOUT_MS;
+  const killGraceMs = opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+
+  if (platform === "win32" || env.CODEDEN_LOGIN_SHELL === "0") {
+    const res = await runAfBootstrap({
+      executable,
+      argv: ["state-root"],
+      cwd: userHome,
+      env,
+      timeoutMs,
+      killGraceMs,
+    });
+    if (res.timedOut || res.code !== 0) {
+      throw new AfToolsError(
+        "state_root_resolution_failed",
+        `Bundled state-root check failed (${res.code}): ${res.stderr || res.stdout}`.trim(),
+        "Ensure `af state-root` returns valid JSON or set AGENT_FLOW_STATE_ROOT.",
+      );
+    }
+    const parsed = parseStateRootPayload(res.stdout);
+    if (!parsed) {
+      throw new AfToolsError(
+        "state_root_resolution_failed",
+        `Invalid state-root output: ${res.stdout.trim()}`,
+        "Ensure `af state-root` returns valid JSON or set AGENT_FLOW_STATE_ROOT.",
+      );
+    }
+    return parsed;
+  }
+
+  return resolveStateRootFromLoginShell(env, userHome, {
+    bootstrapAfPath: executable,
+    timeoutMs,
+    killGraceMs,
+  });
+}
+
+export async function runAfBootstrap(call: AfBootstrapCall): Promise<AfResult> {
+  const executable = call.executable.trim();
+  if (!executable || !isAbsolute(executable)) {
+    throw new AfToolsError(
+      "af_not_executable",
+      `Bootstrap af executable must be an absolute path: ${call.executable}`,
+      "Pass an absolute path to the bundled or installed af executable.",
+    );
+  }
+  const childEnv: NodeJS.ProcessEnv = { ...(call.env ?? process.env) };
+  delete childEnv.AF_HUMAN_SURFACE;
+  const argv = [...call.argv];
+  const timeoutMs = defaultTimeoutMs({
+    kind: "read",
+    argv,
+    timeoutMs: call.timeoutMs ?? DEFAULT_STATE_ROOT_TIMEOUT_MS,
+  });
+  return spawnAfProcess(
+    executable,
+    {
+      argv,
+      cwd: call.cwd ?? dirname(executable),
+      kind: "read",
+      timeoutMs,
+    },
+    childEnv,
+    timeoutMs,
+    call.killGraceMs ?? DEFAULT_KILL_GRACE_MS,
+    DEFAULT_STREAMING_OUTPUT_BYTES,
+  );
 }
 
 export async function checkAfStartup(opts: AfInvokerOptions = {}): Promise<AfStartupCheckResult> {

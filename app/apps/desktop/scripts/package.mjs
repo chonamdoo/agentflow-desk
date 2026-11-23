@@ -16,8 +16,13 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Arch, build, Platform } from "electron-builder";
-import config, { keyringBinary } from "../electron-builder.config.mjs";
+import config, {
+  keyringBinary,
+  refreshAfSumsAfterSign,
+  stageAfAfterPack,
+} from "../electron-builder.config.mjs";
 import { DESKTOP_HOMEPAGE, DESKTOP_PRODUCT_NAME } from "../src/shared/app-identity.mjs";
+import { resolveVendorAfDir, verifyVendorAfBundle } from "./af-bundle.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const { values } = parseArgs({
@@ -25,9 +30,17 @@ const { values } = parseArgs({
     dir: { type: "boolean", default: false },
     publish: { type: "string", default: "never" },
     arch: { type: "string", multiple: true },
+    "vendor-af-dir": { type: "string" },
   },
 });
 const archs = values.arch?.length ? values.arch : [process.arch];
+if (values["vendor-af-dir"]) {
+  process.env.AFDESK_VENDOR_AF_DIR = resolve(values["vendor-af-dir"]);
+}
+const vendorAfDir = resolveVendorAfDir(root);
+for (const arch of archs) {
+  verifyVendorAfBundle({ vendorDir: vendorAfDir, platform: process.platform, arch });
+}
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const require = createRequire(join(root, "package.json"));
 const electronVersion = JSON.parse(
@@ -121,6 +134,14 @@ const artifacts = await build({
   publish: values.publish,
   config: {
     ...config,
+    afterPack: async (context) => {
+      await config.afterPack?.(context);
+      await stageAfAfterPack(context);
+    },
+    afterSign: async (context) => {
+      await config.afterSign?.(context);
+      await refreshAfSumsAfterSign(context);
+    },
     electronVersion,
     // The installed Electron for host builds; electron-builder downloads other architectures.
     // (The electron package downloads its binary on first `require`.) electronDist is the
