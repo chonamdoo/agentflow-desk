@@ -114,7 +114,24 @@ def make_run(repo: Repo, n: int, *, extra: list | None = None, claim: bool = Tru
     if claim:
         claim_dir = repo.leader / ".agent-flow" / "runs" / run_id
         claim_dir.mkdir(parents=True, exist_ok=True)
-        (claim_dir / "active").write_text(json.dumps({"run": run_id, "ws": ws}) + "\n", encoding="utf-8")
+        gitdir_raw = (path / ".git").read_text(encoding="utf-8").strip().removeprefix("gitdir: ")
+        gitdir = Path(gitdir_raw)
+        if not gitdir.is_absolute():
+            gitdir = (path / gitdir).resolve()
+        st = gitdir.stat()
+        claim_body = {
+            "schema": 1,
+            "run": run_id,
+            "ws": ws,
+            "checkout_identity": {
+                "path": str(path),
+                "entry": gitdir.name,
+                "dev": st.st_dev,
+                "ino": st.st_ino,
+            },
+            "ws_allocated_seq": 4,
+        }
+        (claim_dir / "active").write_text(json.dumps(claim_body) + "\n", encoding="utf-8")
     return run
 
 
