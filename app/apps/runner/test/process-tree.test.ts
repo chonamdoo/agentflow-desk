@@ -207,9 +207,174 @@ describe("killTree on Windows", () => {
     expect(alive.has(300)).toBe(true);
     expect(killed).toEqual([100]);
   });
+
+  it("retains children found during the final CIM lookup and until verified root exit", async () => {
+    const root = row(100, 1, 10_000);
+    const older = row(300, root.pid, 12_000);
+    const late = row(300, root.pid, 20_010);
+    const last = row(301, root.pid, 20_030);
+    const unrelated = row(400, root.pid, 20_100);
+    const killed: number[] = [];
+    let rows = [root, older];
+    let now = 20_000;
+    let failInventory = true;
+    let saved: TreeCleanup | undefined;
+    const ops: KillTreeOps = {
+      ...makeOps({ before: [] }),
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      isAlive: (pid) => rows.some((entry) => entry.pid === pid),
+      windowsTable: async () => {
+        if (killed.length && failInventory) {
+          failInventory = false;
+          throw new Error("CIM unavailable");
+        }
+        return rows;
+      },
+      signalTable: async () => {
+        now += 20;
+        rows = [root, late];
+        return rows;
+      },
+      terminateWindowsProcess: async (target) => {
+        killed.push(target.pid);
+        if (target.pid === root.pid) {
+          now += 20;
+          rows = [late, last, unrelated];
+        } else {
+          rows = rows.filter((entry) => entry.pid !== target.pid);
+        }
+        return now;
+      },
+    };
+    const stop = () =>
+      killTree(root.pid, 0, undefined, {
+        ops,
+        waitForTreeMs: 5_000,
+        cleanup: {
+          previous: saved,
+          save: (state: TreeCleanup) => {
+            saved = state;
+          },
+        },
+      });
+
+    expect(await stop()).toBe(false);
+    expect(saved?.known.map((entry) => entry.startedAt)).toEqual([
+      root.startedAt,
+      older.startedAt,
+      late.startedAt,
+    ]);
+    expect(saved?.rootEndedAt).toBe(20_040);
+    expect(killed).toEqual([root.pid]);
+    now = unrelated.startedAt ?? now;
+    expect(await stop()).toBeUndefined();
+    expect(killed).toEqual([root.pid, late.pid, last.pid]);
+    expect(rows).toEqual([unrelated]);
+  });
+
+  it("refuses completion while an unverified child is alive but missing from CIM", async () => {
+    const root = row(100, 1, 10_000);
+    const child = row(300, root.pid, null);
+    const alive = new Set([root.pid, child.pid]);
+    const killed: number[] = [];
+    const ops = makeOps({ before: [root, child], alive, killed });
+    let now = 20_000;
+    let reads = 0;
+    ops.now = () => now;
+    ops.sleep = async (ms) => {
+      now += ms;
+    };
+    ops.windowsTable = async () => (reads++ === 0 ? [root, child] : []);
+
+    expect(await killTree(root.pid, 0, undefined, { ops, waitForTreeMs: 500 })).toBe(false);
+    expect(killed).toEqual([root.pid]);
+    expect(alive.has(child.pid)).toBe(true);
+  });
+
+  it("does not adopt the new child of a PID recycled during a mixed CIM lookup", async () => {
+    const root = row(100, 1, 10_000);
+    const parent = row(300, root.pid, 12_000);
+    const unrelated = row(301, parent.pid, 20_020);
+    const ops = makeOps({ before: [root, parent] });
+    let now = 20_000;
+    let inventory = [root, parent];
+    const terminated: number[] = [];
+    ops.now = () => now;
+    ops.isAlive = (pid) => inventory.some((entry) => entry.pid === pid);
+    ops.windowsTable = async () => {
+      if (!terminated.length) return inventory;
+      now += 30;
+      inventory = [parent, unrelated];
+      return inventory;
+    };
+    ops.terminateWindowsProcess = async (target) => {
+      if (target.pid === parent.pid) return null;
+      terminated.push(target.pid);
+      return now;
+    };
+    await killTree(root.pid, 0, (alive, startedAt) => !alive || startedAt === root.startedAt, {
+      ops,
+    });
+    expect(terminated).toEqual([root.pid]);
+  });
 });
 
 describe("killTree on POSIX", () => {
+  it("does not trust a Linux PID recycled in the same start tick into a different session", async () => {
+    const root = {
+      pid: 100,
+      ppid: 1,
+      startedAt: 10_000,
+      pgid: 100,
+      sessionId: "100",
+      sessionLeader: true,
+      processInstance: "boot:device:1000",
+    };
+    const child = {
+      pid: 300,
+      ppid: root.pid,
+      startedAt: 11_000,
+      pgid: root.pid,
+      sessionId: root.sessionId,
+      processInstance: "boot:device:1001",
+    };
+    const reused = {
+      ...child,
+      ppid: 1,
+      pgid: child.pid,
+      sessionId: String(child.pid),
+      processInstance: "boot:device:1002",
+    };
+    const signals: number[] = [];
+    const ops: KillTreeOps = {
+      platform: "linux",
+      isAlive: (pid) => pid === child.pid,
+      isGroupAlive: () => false,
+      now: () => 12_000,
+      sleep: async () => {},
+      windowsTable: async () => [],
+      posixTable: async () => [reused],
+      killProcess: () => {},
+      signal: (pid) => {
+        signals.push(pid);
+      },
+    };
+    expect(
+      await killTree(root.pid, 0, undefined, {
+        ops,
+        waitForTreeMs: 0,
+        cleanup: {
+          previous: { root, known: [root, child], rootObservedAt: 12_000 },
+          save: () => {},
+        },
+      }),
+    ).toBe(false);
+    expect(signals).toEqual([]);
+  });
+
   it.each(["exited", "changed session", "missing session"])(
     "does not extend a verified session from an anchor with %s identity",
     async (state) => {

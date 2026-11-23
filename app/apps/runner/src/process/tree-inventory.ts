@@ -6,6 +6,7 @@ import {
   linuxProcessIdentity,
   linuxProcessIdentityAtSpawn,
 } from "./table";
+import { windowsProcessRows } from "./windows-process";
 
 const isWindows = process.platform === "win32";
 
@@ -56,17 +57,26 @@ export interface PosixProcessEntry extends ProcessEntry {
   pgid?: number | null;
   sessionId?: string | null;
   sessionLeader?: boolean;
+  processInstance?: string;
+  parentInstance?: string;
 }
 
 export function samePosixIdentity(before?: PosixProcessEntry, after?: PosixProcessEntry): boolean {
   return (
-    before !== undefined &&
-    after !== undefined &&
-    before.startedAt !== null &&
-    before.startedAt === after.startedAt &&
-    before.pgid === after.pgid &&
-    before.sessionId === after.sessionId &&
-    before.sessionLeader === after.sessionLeader
+    sameProcessInstance(before, after) &&
+    before?.pgid === after?.pgid &&
+    before?.sessionId === after?.sessionId &&
+    before?.sessionLeader === after?.sessionLeader
+  );
+}
+
+export function sameProcessInstance(
+  before?: PosixProcessEntry,
+  after?: PosixProcessEntry,
+): boolean {
+  return (
+    sameProcessStart(before, after) &&
+    (before?.processInstance === undefined || before.processInstance === after?.processInstance)
   );
 }
 
@@ -97,11 +107,7 @@ export async function posixProcessIdentities(
   pids?: readonly number[],
 ): Promise<PosixProcessEntry[]> {
   if (pids?.length === 0) return [];
-  if (process.platform === "linux") {
-    if (!pids) return linuxProcessIdentities();
-    const rows = await Promise.all(pids.map((pid) => linuxProcessIdentity(pid)));
-    return rows.filter((row) => row !== null);
-  }
+  if (process.platform === "linux") return linuxProcessIdentities(pids);
   if (process.platform === "darwin") return darwinProcessIdentities(pids);
   const selection = pids ? ["-p", pids.join(",")] : ["-A"];
   return exec("/bin/ps", [...selection, "-ww", "-o", POSIX_IDENTITY_COLUMNS]).then(
@@ -161,6 +167,7 @@ export interface ProcessEntry {
   ppid: number;
   startedAt: number | null;
   observedAt?: number;
+  windowsCreationTime?: string;
 }
 
 /**
@@ -188,15 +195,8 @@ export function parseProcessTable(output: string): Map<number, number[]> {
 
 /** Every process with its parent (and, on Windows, its start time). */
 export async function processRows(): Promise<ProcessEntry[]> {
-  const output = isWindows
-    ? await exec("powershell.exe", [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        'Get-CimInstance Win32_Process -ErrorAction Stop -Property ProcessId,ParentProcessId,CreationDate | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() })" }',
-      ])
-    : await exec("ps", ["-A", "-o", "pid=,ppid="]);
-  return parseProcessRows(output);
+  if (isWindows) return windowsProcessRows();
+  return parseProcessRows(await exec("ps", ["-A", "-o", "pid=,ppid="]));
 }
 
 /**
@@ -275,17 +275,20 @@ export async function listPosixDescendants(rootPid: number): Promise<PosixProces
 }
 export function sameProcessStart(before?: ProcessEntry, after?: ProcessEntry): boolean {
   return (
-    before?.startedAt != null && before.pid === after?.pid && before.startedAt === after.startedAt
+    before?.startedAt != null &&
+    before.pid === after?.pid &&
+    before.startedAt === after.startedAt &&
+    before.windowsCreationTime === after.windowsCreationTime
   );
 }
 
 export function hasPending(
-  known: ReadonlyMap<number, ProcessEntry>,
+  known: Iterable<ProcessEntry>,
   current: ReadonlyMap<number, ProcessEntry>,
   isAlive: (pid: number) => boolean,
 ): boolean {
-  return [...known].some(([id, row]) => {
-    const live = current.get(id);
-    return (live?.startedAt == null || sameProcessStart(row, live)) && isAlive(id);
+  return [...known].some((row) => {
+    const live = current.get(row.pid);
+    return (live?.startedAt == null || sameProcessStart(row, live)) && isAlive(row.pid);
   });
 }

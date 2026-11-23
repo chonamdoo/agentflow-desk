@@ -5,14 +5,18 @@ import { childEnv } from "./env";
 import {
   captureProcessLife,
   isAlive,
-  killProcess,
   killTree,
   killTreeAndOrphans,
-  listDescendants,
   listPosixDescendants,
   type ProcessLife,
   samePosixIdentity,
+  treeIn,
 } from "./tree";
+import {
+  terminateWindowsProcesses,
+  windowsAncestryRows,
+  windowsProcessRows,
+} from "./windows-process";
 
 /** A process the runner started (or adopted, like a pty shell). */
 export interface TrackedProcess {
@@ -216,8 +220,18 @@ export class ProcessSupervisor {
     await Promise.all(this.list().map((p) => this.kill(p.pid)));
     if (!sweepDescendants) return;
     if (process.platform === "win32") {
-      const rest = await listDescendants(process.pid).catch(() => []);
-      for (const pid of rest) killProcess(pid);
+      const observedAt = Date.now();
+      const rows = await windowsProcessRows().catch(() => []);
+      const descendants = new Set(
+        treeIn(windowsAncestryRows(rows), process.pid, {
+          checkStarts: true,
+          slackMs: 0,
+          observedAt,
+        }),
+      );
+      await terminateWindowsProcesses(rows.filter((row) => descendants.has(row.pid))).catch(
+        () => undefined,
+      );
       return;
     }
     const rest = await listPosixDescendants(process.pid).catch(() => []);

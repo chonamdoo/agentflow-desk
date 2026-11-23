@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { readdir, readFile, readlink } from "node:fs/promises";
+import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { open, readdir, readFile, readlink } from "node:fs/promises";
+import { DARWIN_IDENTITY_QUERY } from "./darwin-identity-query";
 import type { ProcessRow } from "./inside";
 
 /** Run a command for its output. With `partial`, a non-zero exit still returns what it printed. */
@@ -26,7 +27,7 @@ function run(file: string, args: string[], timeoutMs = 30_000, partial = false):
 /** PowerShell: every process with its parent, executable, command line and start time. */
 const WINDOWS_QUERY = [
   "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
-  "@(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ p = $_.ProcessId; pp = $_.ParentProcessId; e = $_.ExecutablePath; c = $_.CommandLine; t = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { $null } } }) | ConvertTo-Json -Compress",
+  "@(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ p = $_.ProcessId; pp = $_.ParentProcessId; e = $_.ExecutablePath; c = $_.CommandLine; t = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { $null }; k = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc().ToString() } else { $null } } }) | ConvertTo-Json -Compress",
 ].join("; ");
 
 const text = (v: unknown) => (typeof v === "string" && v ? v : null);
@@ -42,7 +43,14 @@ export function parseWindowsTable(json: string): ProcessRow[] {
   const parsed = JSON.parse(trimmed) as unknown;
   const list = Array.isArray(parsed) ? parsed : [parsed];
   return list.flatMap((raw) => {
-    const r = raw as { p?: unknown; pp?: unknown; e?: unknown; c?: unknown; t?: unknown };
+    const r = raw as {
+      p?: unknown;
+      pp?: unknown;
+      e?: unknown;
+      c?: unknown;
+      t?: unknown;
+      k?: unknown;
+    };
     if (typeof r.p !== "number") return [];
     return [
       {
@@ -52,6 +60,7 @@ export function parseWindowsTable(json: string): ProcessRow[] {
         commandLine: text(r.c),
         cwd: null,
         startedAt: time(r.t),
+        ...(typeof r.k === "string" && /^\d{17,19}$/.test(r.k) ? { windowsCreationTime: r.k } : {}),
       },
     ];
   });
@@ -137,7 +146,7 @@ async function windowsTable(pid?: number): Promise<ProcessRow[]> {
   const query =
     pid === undefined
       ? WINDOWS_QUERY
-      : WINDOWS_QUERY.replace("Win32_Process |", `Win32_Process -Filter "ProcessId = ${pid}" |`);
+      : WINDOWS_QUERY.replace("Win32_Process", `Win32_Process -Filter "ProcessId = ${pid}"`);
   const args = ["-NoProfile", "-NonInteractive", "-Command", query];
   if (pid !== undefined) return run("powershell.exe", args).then(parseWindowsTable);
   const [rows, cwds] = await Promise.all([
@@ -156,6 +165,8 @@ type ProcessIdentity = Pick<ProcessRow, "pid" | "ppid" | "startedAt"> & {
   sessionId?: string | null;
   sessionLeader?: boolean;
   observedAt?: number;
+  processInstance?: string;
+  parentInstance?: string;
 };
 
 function linuxBootSeconds(stat: string): number {
@@ -183,127 +194,110 @@ function parseLinuxIdentity(
   };
 }
 
-export async function linuxProcessIdentity(
+async function linuxClock() {
+  const [stat, uptime, bootId] = await Promise.all([
+    readFile("/proc/stat", "utf8"),
+    readFile("/proc/uptime", "utf8"),
+    readFile("/proc/sys/kernel/random/boot_id", "utf8"),
+  ]);
+  const bootSeconds = linuxBootSeconds(stat);
+  const elapsed = Number(uptime.split(" ", 1)[0]);
+  if (!Number.isFinite(bootSeconds) || !Number.isFinite(elapsed) || !bootId.trim()) {
+    throw new Error("Could not read the Linux process clock");
+  }
+  return { bootSeconds, bootId: bootId.trim(), observedAt: (bootSeconds + elapsed) * 1000 - 1 };
+}
+
+async function readLinuxProcessIdentity(
   pid: number,
-  bootSeconds?: number,
+  sample: Awaited<ReturnType<typeof linuxClock>>,
 ): Promise<ProcessIdentity | null> {
-  const observedAt = Date.now();
-  const line = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
-  const boot =
-    bootSeconds ?? linuxBootSeconds(await readFile("/proc/stat", "utf8").catch(() => ""));
-  const identity = parseLinuxIdentity(pid, line, boot);
-  return identity && { ...identity, observedAt };
+  try {
+    const stat = await open(`/proc/${pid}/stat`, "r");
+    try {
+      const line = await stat.readFile("utf8");
+      const row = parseLinuxIdentity(pid, line, sample.bootSeconds);
+      if (!row) return null;
+      const { dev, ino } = await stat.stat({ bigint: true });
+      return {
+        ...row,
+        observedAt: sample.observedAt,
+        processInstance: `${sample.bootId}:${dev}:${ino}`,
+      };
+    } finally {
+      await stat.close();
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") return null;
+    throw error;
+  }
+}
+
+export async function linuxProcessIdentity(pid: number): Promise<ProcessIdentity | null> {
+  return linuxClock()
+    .then((clock) => readLinuxProcessIdentity(pid, clock))
+    .catch(() => null);
 }
 
 /** Read the PID before the caller yields and libuv can reap its child. */
 export function linuxProcessIdentityAtSpawn(pid: number): ProcessIdentity | null {
   try {
-    const line = readFileSync(`/proc/${pid}/stat`, "utf8");
-    return parseLinuxIdentity(pid, line, linuxBootSeconds(readFileSync("/proc/stat", "utf8")));
+    const bootSeconds = linuxBootSeconds(readFileSync("/proc/stat", "utf8"));
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const stat = openSync(`/proc/${pid}/stat`, "r");
+    try {
+      const row = parseLinuxIdentity(pid, readFileSync(stat, "utf8"), bootSeconds);
+      if (!row || !bootId) return row;
+      const { dev, ino } = fstatSync(stat, { bigint: true });
+      return { ...row, processInstance: `${bootId}:${dev}:${ino}` };
+    } finally {
+      closeSync(stat);
+    }
   } catch {
     return null;
   }
 }
 
-export async function linuxProcessIdentities(): Promise<ProcessIdentity[]> {
-  const bootSeconds = linuxBootSeconds(await readFile("/proc/stat", "utf8").catch(() => ""));
-  const pids = (await readdir("/proc")).filter((name) => /^\d+$/.test(name));
-  const rows = await Promise.all(
-    pids.map((name) => linuxProcessIdentity(Number(name), bootSeconds)),
-  );
+export async function linuxProcessIdentities(pids?: readonly number[]): Promise<ProcessIdentity[]> {
+  const clock = await linuxClock();
+  const ids = pids ?? (await readdir("/proc")).filter((name) => /^\d+$/.test(name)).map(Number);
+  const rows = await Promise.all(ids.map((pid) => readLinuxProcessIdentity(pid, clock)));
   return rows.filter((row): row is ProcessIdentity => row !== null);
 }
 
-const DARWIN_IDENTITY_QUERY = `
-ObjC.import("Foundation");
-ObjC.bindFunction("proc_listpids", ["int", ["uint32_t", "uint32_t", "void *", "int"]]);
-ObjC.bindFunction("proc_pidinfo", ["int", ["int", "int", "uint64_t", "void *", "int"]]);
-ObjC.bindFunction("getsid", ["int", ["int"]]);
-
-const PROC_ALL_PIDS = 1;
-const PROC_PGRP_ONLY = 2;
-const PROC_PIDTBSDINFO = 3;
-const SZOMB = 5;
-const BSDINFO = { size: 136, status: 4, pid: 12, ppid: 16, pgid: 100, seconds: 120, micros: 128 };
-const info = $.NSMutableData.dataWithLength(BSDINFO.size);
-
-function uint32(bytes, offset) {
-  return (bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16 |
-    bytes[offset + 3] << 24) >>> 0;
-}
-
-function uint64(bytes, offset) {
-  return uint32(bytes, offset) + uint32(bytes, offset + 4) * 0x100000000;
-}
-
-function listPids(kind, id) {
-  const size = $.proc_listpids(kind, id, null, 0) * 2;
-  if (size <= 0) throw new Error("Could not size the process list");
-  const data = $.NSMutableData.dataWithLength(size);
-  const length = $.proc_listpids(kind, id, data.mutableBytes, size);
-  if (length < 0 || length >= size) throw new Error("Incomplete process list");
-  const bytes = data.bytes;
-  const pids = [];
-  for (let offset = 0; offset < length; offset += 4) {
-    const pid = uint32(bytes, offset);
-    if (pid > 0) pids.push(pid);
-  }
-  return pids;
-}
-
-function snapshot(pid, includeZombie) {
-  const length = $.proc_pidinfo(pid, PROC_PIDTBSDINFO, Number(includeZombie), info.mutableBytes, BSDINFO.size);
-  if (length !== BSDINFO.size) return null;
-  const bytes = info.bytes;
-  const ppid = uint32(bytes, BSDINFO.ppid);
-  const pgid = uint32(bytes, BSDINFO.pgid);
-  const seconds = uint64(bytes, BSDINFO.seconds);
-  const micros = uint64(bytes, BSDINFO.micros);
-  if (uint32(bytes, BSDINFO.pid) !== pid || seconds === 0 || micros >= 1000000) return null;
-  return { pid, ppid, pgid, seconds, micros, zombie: uint32(bytes, BSDINFO.status) === SZOMB };
-}
-
-function identity(pid, includeZombie) {
-  const observedAt = Date.now();
-  const before = snapshot(pid, includeZombie);
-  if (!before) return null;
-  let sid = $.getsid(pid);
-  if (sid <= 0 && includeZombie && before.zombie && before.pgid === pid) {
-    if (listPids(PROC_PGRP_ONLY, pid).some(member => member !== pid && $.getsid(member) === pid)) {
-      sid = pid;
-    }
-  }
-  const after = snapshot(pid, includeZombie);
-  if (!after || before.seconds !== after.seconds || before.micros !== after.micros ||
-      before.ppid !== after.ppid || before.pgid !== after.pgid) return null;
-  return { pid, ppid: after.ppid, pgid: after.pgid, sessionId: sid > 0 ? String(sid) : null,
-    sessionLeader: sid === pid, startedAt: after.seconds * 1000 + after.micros / 1000, observedAt };
-}
-
-function run(argv) {
-  const atSpawn = argv[1] === "spawn";
-  const pids = atSpawn ? [Number(argv[0])] : argv.length ? argv.map(Number) : listPids(PROC_ALL_PIDS, 0);
-  return JSON.stringify(pids.map(pid => identity(pid, atSpawn)).filter(row => row !== null));
-}
-`;
-
 const DARWIN_IDENTITY_COMMAND = "/usr/bin/osascript";
 const DARWIN_IDENTITY_ARGS = ["-l", "JavaScript", "-e", DARWIN_IDENTITY_QUERY, "--"];
+let darwinBootSession: string | undefined;
+
+function darwinIdentityArgs(): string[] {
+  if (darwinBootSession === undefined) {
+    try {
+      darwinBootSession = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
+        encoding: "utf8",
+        timeout: 1_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      darwinBootSession = "";
+    }
+  }
+  return [...DARWIN_IDENTITY_ARGS, darwinBootSession];
+}
 
 export async function darwinProcessIdentities(
   pids?: number | readonly number[],
 ): Promise<ProcessIdentity[]> {
   const selection = typeof pids === "number" ? [pids] : pids;
-  const args = selection
-    ? [...DARWIN_IDENTITY_ARGS, ...selection.map(String)]
-    : DARWIN_IDENTITY_ARGS;
+  const args = darwinIdentityArgs();
+  if (selection) args.push(...selection.map(String));
   return JSON.parse(await run(DARWIN_IDENTITY_COMMAND, args, 15_000));
 }
 
 export function darwinProcessIdentityAtSpawn(pid: number): ProcessIdentity | undefined {
   const output = execFileSync(
     DARWIN_IDENTITY_COMMAND,
-    [...DARWIN_IDENTITY_ARGS, String(pid), "spawn"],
+    [...darwinIdentityArgs(), String(pid), "spawn"],
     {
       encoding: "utf8",
       timeout: 1_000,
@@ -338,18 +332,25 @@ export function parsePsTable(
   output: string,
   darwin?: { before: ProcessIdentity[]; after: ProcessIdentity[] },
 ): ProcessRow[] {
-  const first = new Map(darwin?.before.map(({ pid, startedAt }) => [pid, startedAt]));
-  const last = new Map(darwin?.after.map(({ pid, startedAt }) => [pid, startedAt]));
+  const first = new Map(darwin?.before.map((row) => [row.pid, row]));
+  const last = new Map(darwin?.after.map((row) => [row.pid, row]));
   return output.split(/\r?\n/).flatMap((line) => {
     const match = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s*(.*)$/.exec(line);
     if (!match) return [];
     const pid = Number(match[1]);
     let startedAt = time(match[3]);
+    let processInstance: string | undefined;
     if (darwin) {
-      const start = first.get(pid);
+      const before = first.get(pid);
+      const after = last.get(pid);
+      const start = before?.startedAt;
       const verified =
-        start != null && start === last.get(pid) && Math.floor(start / 1_000) * 1_000 === startedAt;
+        start != null &&
+        start === after?.startedAt &&
+        before?.processInstance === after?.processInstance &&
+        Math.floor(start / 1_000) * 1_000 === startedAt;
       startedAt = verified ? start : null;
+      if (verified) processInstance = before?.processInstance;
     }
     return [
       {
@@ -359,6 +360,7 @@ export function parsePsTable(
         commandLine: match[4] || null,
         cwd: null,
         startedAt,
+        ...(processInstance ? { processInstance } : {}),
       },
     ];
   });

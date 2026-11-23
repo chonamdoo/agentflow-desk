@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import { logSpawn, ownNodeEnv } from "@codeden/providers";
 import { type Browser, chromium } from "playwright-core";
 import { CommandError } from "../errors";
-import { capturePosixProcess, type PosixProcessEntry } from "../process/tree";
+import { capturePosixProcess, type PosixProcessEntry, type ProcessEntry } from "../process/tree";
+import { windowsProcessRows } from "../process/windows-process";
 import { VIEWPORT_LIMITS } from "./viewport";
 
 /** Installed Chromium-family browsers playwright-core can drive by `channel`. */
@@ -34,6 +35,7 @@ export interface LaunchedBrowser {
   /** Browser process id (for process-tree cleanup); null if it could not be determined. */
   pid: number | null;
   posixIdentity?: PosixProcessEntry;
+  windowsIdentity?: ProcessEntry;
 }
 
 const isWindows = process.platform === "win32";
@@ -71,18 +73,33 @@ export function findInstalledChannels(): BrowserChannel[] {
   return defaultChannels().filter((channel) => knownPaths(channel).some((p) => existsSync(p)));
 }
 
+export async function captureWindowsBrowserProcess(
+  pid: number,
+  cdp: { send(method: "Browser.getVersion"): Promise<unknown> },
+): Promise<ProcessEntry | undefined> {
+  const rows = await windowsProcessRows(pid).catch(() => []);
+  const identity = rows.find(
+    (row) => row.pid === pid && row.ppid === process.pid && row.windowsCreationTime,
+  );
+  if (identity && (await cdp.send("Browser.getVersion").catch(() => null))) return identity;
+}
+
 async function browserProcess(
   browser: Browser,
-): Promise<Pick<LaunchedBrowser, "pid" | "posixIdentity">> {
+): Promise<Pick<LaunchedBrowser, "pid" | "posixIdentity" | "windowsIdentity">> {
   try {
     const cdp = await browser.newBrowserCDPSession();
-    const info = (await cdp.send("SystemInfo.getProcessInfo")) as {
-      processInfo: { type: string; id: number }[];
-    };
-    const pid = info.processInfo.find((p) => p.type === "browser")?.id ?? null;
-    const identity = pid !== null && browser.isConnected() ? capturePosixProcess(pid) : undefined;
-    await cdp.detach().catch(() => undefined);
-    return { pid, ...(identity ? { posixIdentity: identity } : {}) };
+    try {
+      const info = (await cdp.send("SystemInfo.getProcessInfo")) as {
+        processInfo: { type: string; id: number }[];
+      };
+      const pid = info.processInfo.find((p) => p.type === "browser")?.id ?? null;
+      if (pid === null || !browser.isConnected()) return { pid };
+      if (!isWindows) return { pid, posixIdentity: capturePosixProcess(pid) };
+      return { pid, windowsIdentity: await captureWindowsBrowserProcess(pid, cdp) };
+    } finally {
+      await cdp.detach().catch(() => undefined);
+    }
   } catch {
     return { pid: null };
   }

@@ -127,14 +127,14 @@ async function stopGeneration(
     deadline = undefined;
     const result = await withStopClaim(lockFile, lock, async (claim) => {
       const cleanup = claim.treeCleanup(lock);
-      let expectedStart = cleanup.previous?.root.startedAt;
-      if (expectedStart === undefined) {
+      let expected = cleanup.previous?.root;
+      if (!expected) {
         if (!isAlive(lock.pid)) return undefined;
         const rows = await processTable(lock.pid).catch(() => [] as ProcessRow[]);
         const target = rows.find((row) => row.pid === lock.pid);
         if (!target || !isLockOwner(target, lock, home) || !isCurrentLock(lockFile, lock))
           return undefined;
-        expectedStart = target.startedAt;
+        expected = target;
       }
       const activeDeadline = () => {
         const published = readShutdownDeadline(lockFile, lock);
@@ -147,13 +147,20 @@ async function stopGeneration(
       const stopped = await killTree(
         lock.pid,
         2_000,
-        (rootAlive, currentStart) => {
+        (rootAlive, currentStart, row) => {
           if (!isCurrentLock(lockFile, lock)) return false;
           claim.verifyGeneration();
           deadline = activeDeadline();
-          return deadline === undefined && (!rootAlive || currentStart === expectedStart);
+          return (
+            deadline === undefined &&
+            (!rootAlive ||
+              (currentStart === expected.startedAt &&
+                expected.windowsCreationTime === row?.windowsCreationTime &&
+                (expected.processInstance === undefined ||
+                  expected.processInstance === row?.processInstance)))
+          );
         },
-        { waitForTreeMs: 5_000, cleanup },
+        { waitForTreeMs: 5_000, verifiedRoot: expected, cleanup },
       );
       if (deadline !== undefined || stopped === false || !(await waitForExit(lock.pid, 5_000)))
         return undefined;

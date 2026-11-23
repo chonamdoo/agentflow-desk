@@ -44,6 +44,11 @@ function isCleanupEntry(row: Partial<PosixProcessEntry> | null): row is PosixPro
     (row.pgid == null || (Number.isSafeInteger(row.pgid) && row.pgid > 0)) &&
     (row.sessionId == null || typeof row.sessionId === "string") &&
     (row.sessionLeader === undefined || typeof row.sessionLeader === "boolean") &&
+    (row.windowsCreationTime === undefined ||
+      (typeof row.windowsCreationTime === "string" &&
+        /^\d{17,19}$/.test(row.windowsCreationTime))) &&
+    (row.processInstance === undefined || typeof row.processInstance === "string") &&
+    (row.parentInstance === undefined || typeof row.parentInstance === "string") &&
     (row.observedAt === undefined || Number.isFinite(row.observedAt))
   );
 }
@@ -67,6 +72,10 @@ export function readTreeCleanup(lockFile: string, lock: RunnerLock): TreeCleanup
     !Array.isArray(tree.known) ||
     !tree.known.every(isCleanupEntry) ||
     !Number.isFinite(tree.rootObservedAt) ||
+    (tree.rootEndedAt !== undefined && !Number.isFinite(tree.rootEndedAt)) ||
+    (tree.windowsUnverified !== undefined &&
+      (!Array.isArray(tree.windowsUnverified) ||
+        !tree.windowsUnverified.every((pid) => Number.isSafeInteger(pid) && pid > 1))) ||
     (tree.platform !== undefined && tree.platform !== "win32") ||
     (tree.sessionObservedAt !== undefined && !Number.isFinite(tree.sessionObservedAt))
   )

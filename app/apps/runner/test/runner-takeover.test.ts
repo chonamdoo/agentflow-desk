@@ -30,7 +30,12 @@ import {
   startRunner,
   stopRunner,
 } from "../src";
-import { assertSingleInstance, isLockOwner, readShutdownDeadline } from "../src/lock";
+import {
+  assertSingleInstance,
+  isLockOwner,
+  readShutdownDeadline,
+  readTreeCleanup,
+} from "../src/lock";
 import type { ProcessRow } from "../src/process/inside";
 import * as table from "../src/process/table";
 import * as tree from "../src/process/tree";
@@ -703,6 +708,231 @@ describe("a runner replaced by another (#588)", () => {
 });
 
 describe("starting beside a runner that does not answer (#588)", () => {
+  it.each([
+    "late child alone",
+    "late Linux child after root recheck",
+    "group change",
+    "session change",
+    "unknown ownership",
+  ])("handles %s after the first post-TERM inventory fails", async (scenario) => {
+    const lockFile = join(home, "runner", "runner.json");
+    const linux = scenario === "late Linux child after root recheck";
+    const lock = lockOf({ pid: 500_000 });
+    const root = {
+      pid: lock.pid,
+      ppid: 1,
+      pgid: lock.pid,
+      sessionId: String(lock.pid),
+      sessionLeader: true,
+      startedAt: Date.parse(lock.startedAt) - 1_000,
+      processInstance: "boot:root",
+    };
+    const known = {
+      pid: root.pid + 1,
+      ppid: root.pid,
+      pgid: root.pid,
+      sessionId: root.sessionId,
+      startedAt: root.startedAt + 5,
+      processInstance: "boot:known",
+      parentInstance: root.processInstance,
+    };
+    const changesGroup = scenario === "group change" || scenario === "session change";
+    const moved = {
+      ...known,
+      ppid: 1,
+      pgid: known.pid,
+      sessionId: scenario === "session change" ? String(known.pid) : root.sessionId,
+      sessionLeader: scenario === "session change",
+    };
+    let now = Date.parse(lock.startedAt) + 1;
+    const late = {
+      ...moved,
+      pid: root.pid + 2,
+      pgid: root.pid + 2,
+      sessionId: root.sessionId,
+      sessionLeader: false,
+      startedAt: now + 10,
+      processInstance: "boot:late",
+      parentInstance: linux
+        ? undefined
+        : scenario === "unknown ownership"
+          ? "boot:reused-root"
+          : root.processInstance,
+    };
+    const unrelated = {
+      ...late,
+      pid: root.pid + 3,
+      pgid: root.pid + 3,
+      sessionId: String(root.pid + 3),
+      sessionLeader: true,
+      processInstance: "boot:unrelated",
+      parentInstance: "boot:other",
+    };
+    writeLockFile(lock);
+    let rows: tree.PosixProcessEntry[] = changesGroup
+      ? [root, known, unrelated]
+      : [root, unrelated];
+    let failed = false;
+    const signals: Array<[number, NodeJS.Signals]> = [];
+    const ops: tree.KillTreeOps = {
+      platform: linux ? "linux" : "darwin",
+      isAlive: (pid) => rows.some((row) => row.pid === pid),
+      isGroupAlive: (pgid) => rows.some((row) => row.pgid === pgid),
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable: async () => [],
+      posixTable: async () => {
+        if (signals.length && !failed) {
+          failed = true;
+          throw new Error("process table unavailable");
+        }
+        return rows;
+      },
+      signalTable: async (pids) => rows.filter((row) => pids.includes(row.pid)),
+      killProcess: vi.fn(),
+      signal: (pid, signal) => {
+        signals.push([pid, signal]);
+        if (pid === -root.pid && signal === "SIGTERM") {
+          now += 20;
+          rows = linux
+            ? [root, late, unrelated]
+            : changesGroup
+              ? [moved, late, unrelated]
+              : [late, unrelated];
+        } else if (signal === "SIGKILL") {
+          rows = rows.filter((row) => row.pid !== pid);
+        }
+      },
+    };
+    const killTree = tree.killTree;
+    const kill = vi
+      .spyOn(tree, "killTree")
+      .mockImplementation((pid, grace, verify, options) =>
+        killTree(pid, grace, verify, { ...options, ops }),
+      );
+    const alive = vi.spyOn(tree, "isAlive").mockImplementation(ops.isAlive);
+    const start = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(root.startedAt);
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Runner is silent"));
+    const lookup = vi.spyOn(table, "processTable").mockResolvedValue([
+      {
+        ...root,
+        argv: [process.execPath, "runner.js", "--home", home],
+        exe: null,
+        commandLine: null,
+        cwd: null,
+      },
+    ]);
+    try {
+      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "Failed to stop previous runner",
+      );
+      if (linux) {
+        expect(readTreeCleanup(lockFile, lock)?.sessionObservedAt).toBe(now);
+        rows = [late, unrelated];
+      }
+      expect(readLock(lockFile)).toEqual(lock);
+      expect(readTreeCleanup(lockFile, lock)?.known.map((row) => row.pid)).toEqual(
+        changesGroup ? [root.pid, known.pid] : [root.pid],
+      );
+      expect(signals).toEqual([[-root.pid, "SIGTERM"]]);
+
+      if (scenario === "unknown ownership") {
+        await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+          "Failed to stop previous runner",
+        );
+        expect(readLock(lockFile)).toEqual(lock);
+        expect(signals).toEqual([[-root.pid, "SIGTERM"]]);
+        expect(rows).toEqual([late, unrelated]);
+      } else {
+        const claim = await assertSingleInstance(lockFile, home);
+        try {
+          const expected = changesGroup ? [known.pid, late.pid] : [late.pid];
+          expect(signals).toEqual([
+            [-root.pid, "SIGTERM"],
+            ...expected.map((pid) => [pid, "SIGKILL"]),
+          ]);
+          expect(rows).toEqual([unrelated]);
+          expect(existsSync(`${lockFile}.cleanup`)).toBe(false);
+        } finally {
+          claim.release();
+        }
+      }
+      expect(lookup).toHaveBeenCalledExactlyOnceWith(root.pid);
+    } finally {
+      lookup.mockRestore();
+      fetch.mockRestore();
+      start.mockRestore();
+      alive.mockRestore();
+      kill.mockRestore();
+    }
+  });
+
+  it("keeps the Windows lock when the verified owner exits before the first CIM inventory", async () => {
+    const lockFile = join(home, "runner", "runner.json");
+    const lock = lockOf({ pid: 500_000 });
+    const root = {
+      pid: lock.pid,
+      ppid: 1,
+      startedAt: Date.parse(lock.startedAt) - 1_000,
+      windowsCreationTime: "133444736000000000",
+    };
+    writeLockFile(lock);
+    let rootAlive = true;
+    const ops: tree.KillTreeOps = {
+      platform: "win32",
+      isAlive: (pid) => pid === root.pid && rootAlive,
+      isGroupAlive: () => false,
+      now: () => Date.parse(lock.startedAt) + 1,
+      sleep: async () => {},
+      windowsTable: async () => {
+        if (!rootAlive) return [];
+        rootAlive = false;
+        throw new Error("CIM unavailable");
+      },
+      posixTable: async () => [],
+      killProcess: vi.fn(),
+      signal: vi.fn(),
+    };
+    const killTree = tree.killTree;
+    const kill = vi
+      .spyOn(tree, "killTree")
+      .mockImplementation((pid, grace, verify, options) =>
+        killTree(pid, grace, verify, { ...options, ops }),
+      );
+    const alive = vi.spyOn(tree, "isAlive").mockImplementation(ops.isAlive);
+    const start = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(root.startedAt);
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Runner is silent"));
+    const lookup = vi.spyOn(table, "processTable").mockResolvedValue([
+      {
+        ...root,
+        argv: [process.execPath, "runner.js", "--home", home],
+        exe: null,
+        commandLine: null,
+        cwd: null,
+      },
+    ]);
+    try {
+      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "Failed to stop previous runner",
+      );
+      expect(readTreeCleanup(lockFile, lock)?.root).toEqual(root);
+      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "Failed to stop previous runner",
+      );
+      expect(readLock(lockFile)).toEqual(lock);
+      expect(ops.killProcess).not.toHaveBeenCalled();
+      expect(lookup).toHaveBeenCalledExactlyOnceWith(root.pid);
+    } finally {
+      lookup.mockRestore();
+      fetch.mockRestore();
+      start.mockRestore();
+      alive.mockRestore();
+      kill.mockRestore();
+    }
+  });
+
   it("retains Windows descendant identities when CIM fails after the runner dies", async () => {
     const lockFile = join(home, "runner", "runner.json");
     const now = Date.now();
@@ -787,9 +1017,14 @@ describe("starting beside a runner that does not answer (#588)", () => {
     }
   });
 
-  it.each(["stop", "takeover"])(
-    "rejects a same-second Darwin replacement before %s can signal it",
-    async (action) => {
+  it.each([
+    ["stop", "darwin"],
+    ["takeover", "darwin"],
+    ["stop", "linux"],
+    ["takeover", "linux"],
+  ] as const)(
+    "rejects a same-tick replacement before %s can signal it on %s",
+    async (action, platform) => {
       const lockFile = join(home, "runner", "runner.json");
       const written = Date.parse("2026-11-21T10:00:05.500Z");
       const old = lockOf({ pid: 42, startedAt: new Date(written).toISOString() });
@@ -811,17 +1046,22 @@ describe("starting beside a runner that does not answer (#588)", () => {
         argv: [process.execPath, "runner.js", "--home", home],
         commandLine: null,
         cwd: home,
-        startedAt: written - 0.25,
+        startedAt: platform === "linux" ? written - 10 : written - 0.25,
+        processInstance: platform === "linux" ? "boot:device:old" : undefined,
       };
+      const replacement =
+        platform === "linux"
+          ? { ...owner, processInstance: "boot:device:new" }
+          : { ...owner, startedAt: written + 0.25 };
       const signal = vi.fn();
       const ops: tree.KillTreeOps = {
-        platform: "darwin",
+        platform,
         isAlive: () => true,
         isGroupAlive: () => true,
         now: () => 0,
         sleep: async () => {},
         windowsTable: async () => [],
-        posixTable: async () => [{ ...owner, startedAt: written + 0.25 }],
+        posixTable: async () => [replacement],
         killProcess: vi.fn(),
         signal,
       };

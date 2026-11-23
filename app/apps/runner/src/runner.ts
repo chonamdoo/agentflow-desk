@@ -1,8 +1,6 @@
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { monitorEventLoopDelay } from "node:perf_hooks";
 import {
   CODEDEN_VERSION,
   RUNNER_PROTOCOL_VERSION,
@@ -24,9 +22,6 @@ import {
   type ResolvedCommand,
   resolveExecutable,
 } from "@codeden/providers";
-import { serve, upgradeWebSocket } from "@hono/node-server";
-import { Hono } from "hono";
-import { WebSocketServer } from "ws";
 import { BrowserManager, createBrowserCommandHandlers } from "./browser";
 import type { RunnerCore } from "./commands";
 import { connectionHandlers, type ServerConnection } from "./connection";
@@ -34,9 +29,11 @@ import { DeltaBatcher, type DeltaBatcherOptions } from "./delta-batcher";
 import { Journal } from "./journal";
 import { assertSingleInstance, readLock } from "./lock";
 import { LinkMcpUpstream } from "./mcp/link-upstream";
-import { HttpMcpUpstream, handleMcpRequest, type McpUpstream } from "./mcp/proxy";
+import { HttpMcpUpstream, type McpUpstream } from "./mcp/proxy";
 import { ProcessSupervisor } from "./process/supervisor";
 import { TerminalHost } from "./pty/terminal-host";
+import { closeRunnerProcesses, monitorRunner } from "./runner-lifecycle";
+import { RunnerListener } from "./runner-listener";
 import { SessionHost } from "./session-host";
 import { CheckRunner } from "./workspace/checks";
 import { WorkspaceFsHost } from "./workspace/fs";
@@ -91,11 +88,8 @@ export interface RunningRunner {
   journal?: Journal;
 }
 
-const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 const DEFAULT_DRAIN_TIMEOUT = 5 * 60_000;
 const LOCK_CHECK_MS = 5_000;
-const CLOSE_GRACE_MS = 10_000;
-const KILL_ALL_GRACE_MS = 35_000;
 /**
  * A server attaching refreshes provider model lists confirmed longer ago than this (or by an
  * executable that has changed since). Each refresh starts a provider CLI, so not on every
@@ -128,31 +122,11 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
   const lockFile = join(dir, "runner.json");
   const claim = await assertSingleInstance(lockFile, opts.home, log);
 
-  const wss = new WebSocketServer({ noServer: true });
-  let app: Hono;
-  let server: ReturnType<typeof serve> | undefined;
-  let diagnostics: ReturnType<typeof setInterval> | undefined;
-  let loopDelay: ReturnType<typeof monitorEventLoopDelay> | undefined;
+  const listener = new RunnerListener();
+  let stopDiagnostics: (() => void) | undefined;
 
   try {
-    server = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {
-      const s = serve(
-        {
-          fetch: (req: Request, ...rest: unknown[]) =>
-            (
-              app as unknown as {
-                fetch: (r: Request, ...args: unknown[]) => Response | Promise<Response>;
-              }
-            ).fetch(req, ...rest),
-          port: opts.port ?? 0,
-          hostname: "127.0.0.1",
-          websocket: { server: wss },
-        },
-        () => resolve(s),
-      );
-      s.once("error", reject);
-    });
-    const port = (server.address() as AddressInfo).port;
+    const port = await listener.listen(opts.port ?? 0);
     const stateFile = join(dir, "state.json");
     let runnerId: string;
     try {
@@ -316,37 +290,15 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       shutdown: () => finish(),
     };
 
-    app = new Hono();
-    app.use("*", async (c, next) => {
-      if (!LOOPBACK.test(c.req.header("host") ?? "")) return c.text("Forbidden host", 403);
-      // Only the server and agents' MCP clients call the runner; a browser page never may.
-      if (c.req.header("origin") !== undefined) return c.text("Forbidden origin", 403);
-      return next();
-    });
-    // Agents authenticate with their session-scoped token, validated by the server.
-    app.all("/mcp", (c) => handleMcpRequest(c.req.raw, mcpUpstream));
-    app.use("*", async (c, next) => {
-      const auth = c.req.header("authorization") ?? "";
-      const given = Buffer.from(auth.replace(/^Bearer\s+/i, ""));
-      const expected = Buffer.from(token);
-      if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
-        return c.text("Unauthorized", 401);
-      }
-      return next();
-    });
-    app.get("/health", (c) => {
-      if (shuttingDown) {
-        return c.json({ ok: false, shuttingDown: true, version, runnerId: journal.runnerId });
-      }
-      return c.json({ ok: true, version, runnerId: journal.runnerId });
-    });
-    app.use("/runner", async (c, next) => {
-      if (shuttingDown) return c.text("Runner is shutting down", 503);
-      return next();
-    });
-    app.get(
-      "/runner",
-      upgradeWebSocket(() =>
+    listener.configure({
+      token,
+      health: () =>
+        shuttingDown
+          ? { ok: false, shuttingDown: true, version, runnerId: journal.runnerId }
+          : { ok: true, version, runnerId: journal.runnerId },
+      isShuttingDown: () => shuttingDown,
+      mcpUpstream: () => mcpUpstream,
+      connect: () =>
         connectionHandlers(
           core,
           (conn) => {
@@ -376,30 +328,10 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
             void registry.refreshModels(undefined, { maxAgeMs: MODEL_LIST_MAX_AGE_MS });
           },
         ),
-      ),
-    );
+    });
 
     log(`runner ${journal.runnerId} listening on 127.0.0.1:${port}`);
-    loopDelay = monitorEventLoopDelay({ resolution: 20 });
-    loopDelay.enable();
-    diagnostics = setInterval(() => {
-      if (!loopDelay) return;
-      const eventLoopMaxMs = Math.round(loopDelay.max / 1e6);
-      loopDelay.reset();
-      const { appendCount, appendMaxMs, journalQueuedBytes } = journal.takeAppendDiagnostics();
-      const { replayMaxMs = 0, socketQueuedBytes = 0 } = attached?.takeDiagnostics() ?? {};
-      if (
-        appendCount ||
-        replayMaxMs ||
-        journalQueuedBytes ||
-        socketQueuedBytes ||
-        eventLoopMaxMs >= 100
-      ) {
-        log(
-          `runner diagnostics: eventLoopMaxMs=${eventLoopMaxMs} appendCount=${appendCount} appendMaxMs=${appendMaxMs.toFixed(1)} replayMaxMs=${replayMaxMs.toFixed(1)} journalQueuedBytes=${journalQueuedBytes} socketQueuedBytes=${socketQueuedBytes}`,
-        );
-      }
-    }, 60_000).unref();
+    stopDiagnostics = monitorRunner(journal, () => attached, log);
     // Ask providers for their models now, so pickers are right before the first session.
     // Spawns provider CLIs, so it runs in the background; it never throws.
     void registry.refreshModels();
@@ -433,56 +365,19 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         }
         // Stop advertising first so a new server spawns a fresh runner instead of reconnecting.
         clearInterval(lockWatch);
-        if (diagnostics) clearInterval(diagnostics);
-        loopDelay?.disable();
+        stopDiagnostics?.();
         stopProviderUpdates();
-        const graceful = (async () => {
-          files.closeAll();
-          await Promise.allSettled([
-            host.closeAll(),
-            terminals.closeAll(),
-            browserManager.shutdown().catch((error: unknown) => log(`browser: ${String(error)}`)),
-          ]);
-        })();
-        const graceMs = opts.closeGraceMs ?? CLOSE_GRACE_MS;
-        let timer: NodeJS.Timeout | undefined;
-        const late = await Promise.race([
-          graceful.then(
-            () => false,
-            (error: unknown) => {
-              log(`closing sessions: ${String(error)}`);
-              return false;
-            },
-          ),
-          new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => resolve(true), graceMs);
-          }),
-        ]);
-        clearTimeout(timer);
-        if (late) {
-          log(`sessions did not close within ${graceMs} ms; ending their processes`);
-          files.closeAll();
-        }
-        const killGraceMs = opts.killAllGraceMs ?? KILL_ALL_GRACE_MS;
-        let killTimer: NodeJS.Timeout | undefined;
-        const killLate = await Promise.race([
-          supervisor.killAll(opts.sweepDescendants ?? false).then(
-            () => false,
-            (error: unknown) => {
-              log(`stopping processes: ${String(error)}`);
-              return false;
-            },
-          ),
-          new Promise<boolean>((resolve) => {
-            killTimer = setTimeout(() => resolve(true), killGraceMs);
-          }),
-        ]);
-        clearTimeout(killTimer);
-        if (killLate) {
-          log(`processes did not stop within ${killGraceMs} ms; continuing shutdown`);
-        }
+        await closeRunnerProcesses({
+          files,
+          host,
+          terminals,
+          browserManager,
+          supervisor,
+          opts,
+          log,
+        });
         for (const conn of connections) conn.close("runner stopping");
-        wss.close();
+        listener.closeSockets();
         try {
           deltas.flush();
           stopped = true;
@@ -495,13 +390,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
         } finally {
           process.off("exit", removeLock);
           removeLock();
-          if (server) {
-            const runningServer = server;
-            await new Promise<void>((resolve) => {
-              runningServer.close(() => resolve());
-              if ("closeAllConnections" in runningServer) runningServer.closeAllConnections();
-            });
-          }
+          await listener.closeServer();
         }
         log("runner stopped");
       })();
@@ -510,15 +399,12 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
 
     return { port, token, lockFile, mcpUrl: `http://127.0.0.1:${port}/mcp`, close, journal };
   } catch (error) {
-    if (diagnostics) clearInterval(diagnostics);
-    loopDelay?.disable();
+    stopDiagnostics?.();
     try {
       claim.release();
     } finally {
-      wss.close();
-      server?.close();
-      if (server && "closeAllConnections" in server)
-        (server as { closeAllConnections?: () => void }).closeAllConnections?.();
+      listener.closeSockets();
+      void listener.closeServer();
     }
     throw error;
   }

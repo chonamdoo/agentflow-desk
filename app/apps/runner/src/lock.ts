@@ -11,7 +11,13 @@ import {
 import { isLockOwner } from "./lock-owner";
 import type { ProcessRow } from "./process/inside";
 import { processTable } from "./process/table";
-import { getProcessStartTime, isAlive, killTree, waitForExit } from "./process/tree";
+import {
+  getProcessStartTime,
+  isAlive,
+  killTree,
+  type PosixProcessEntry,
+  waitForExit,
+} from "./process/tree";
 
 export { readShutdownDeadline, readTreeCleanup } from "./lock-claim";
 export { isLockOwner, runnerArgOptions } from "./lock-owner";
@@ -172,25 +178,36 @@ async function stopUnresponsiveRunner(
   };
   let waitUntil = activeDeadline();
   if (waitUntil !== undefined) return waitUntil;
-  let expectedStart = cleanup.previous?.root.startedAt;
-  if (expectedStart === undefined) {
+  let expected = cleanup.previous?.root;
+  if (!expected) {
     const rows = await processTable(lock.pid).catch(() => [] as ProcessRow[]);
-    if (!isAlive(lock.pid)) return undefined;
     const target = rows.find((row) => row.pid === lock.pid);
     waitUntil = activeDeadline();
     if (waitUntil !== undefined) return waitUntil;
     if (target?.startedAt != null && target.startedAt > Date.parse(lock.startedAt))
       return undefined;
     if (!target || !isLockOwner(target, lock, home)) {
+      if (!isAlive(lock.pid)) return undefined;
       throw new Error(`Could not verify previous runner process (pid ${lock.pid})`);
     }
-    expectedStart = target.startedAt;
+    if (!target.windowsCreationTime && !isAlive(lock.pid)) return undefined;
+    expected = target;
   }
-  const verifyIdentity = (rootAlive: boolean, startedAt: number | null): boolean => {
+  const verifyIdentity = (
+    rootAlive: boolean,
+    startedAt: number | null,
+    row?: PosixProcessEntry,
+  ): boolean => {
     claim.verifyGeneration();
     waitUntil = activeDeadline();
     if (waitUntil !== undefined) return false;
-    if (rootAlive && startedAt !== expectedStart) {
+    if (
+      rootAlive &&
+      (startedAt !== expected.startedAt ||
+        expected.windowsCreationTime !== row?.windowsCreationTime ||
+        (expected.processInstance !== undefined &&
+          expected.processInstance !== row?.processInstance))
+    ) {
       throw new Error("Previous runner process identity changed");
     }
     return true;
@@ -199,6 +216,7 @@ async function stopUnresponsiveRunner(
   log(`runner pid ${lock.pid} holds the lock but does not answer; stopping it`);
   const stopped = await killTree(lock.pid, 5_000, verifyIdentity, {
     waitForTreeMs: 5_000,
+    verifiedRoot: expected,
     cleanup,
   });
   if (waitUntil !== undefined) return waitUntil;

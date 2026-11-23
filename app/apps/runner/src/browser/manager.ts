@@ -7,6 +7,7 @@ import type {
 } from "@codeden/contracts";
 import { CommandError } from "../errors";
 import { isAlive, killTree, samePosixIdentity } from "../process/tree";
+import { sameProcessStart } from "../process/tree-inventory";
 import { DEFAULT_EVALUATE_GUARD, type EvaluateGuard } from "./agent";
 import { type LaunchedBrowser, type LaunchOptions, launchChromium } from "./launcher";
 import { connectRelay, type RelayConnection, toPlaywrightCookies } from "./relay";
@@ -189,8 +190,13 @@ export class BrowserManager {
       new Promise((resolve) => setTimeout(resolve, 5_000)),
     ]);
     if (launched.pid === null || !isAlive(launched.pid)) return;
-    if (process.platform === "win32") await killTree(launched.pid);
-    else if (launched.posixIdentity) {
+    if (launched.windowsIdentity) {
+      await killTree(
+        launched.pid,
+        2_000,
+        (alive, _startedAt, row) => !alive || sameProcessStart(launched.windowsIdentity, row),
+      );
+    } else if (launched.posixIdentity) {
       await killTree(
         launched.pid,
         2_000,

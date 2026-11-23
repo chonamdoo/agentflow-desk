@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as windowsProcess from "../src/process/windows-process";
 
 /**
  * Issue #318: the runner's one shared Chromium holds every session's context, so it must not
@@ -23,7 +24,7 @@ vi.mock("playwright-core", () => ({
   },
 }));
 
-const { launchChromium } = await import("../src/browser/launcher");
+const { captureWindowsBrowserProcess, launchChromium } = await import("../src/browser/launcher");
 
 describe("launchChromium arguments", () => {
   beforeEach(() => {
@@ -49,3 +50,41 @@ describe("launchChromium arguments", () => {
     expect(launches[0]?.args?.some((a) => a.startsWith("--remote-debugging"))).toBe(false);
   });
 });
+
+it.each(["owned", "unrelated", "CIM failure", "pipe closed"])(
+  "captures a Windows browser identity only while its original pipe responds (%s)",
+  async (scenario) => {
+    const row = {
+      pid: 500_000,
+      ppid: scenario === "unrelated" ? 1 : process.pid,
+      startedAt: 1_700_000_000_000,
+      windowsCreationTime: "133444736000000000",
+    };
+    const inventory = vi
+      .spyOn(windowsProcess, "windowsProcessRows")
+      .mockImplementation(async () => {
+        if (scenario === "CIM failure") throw new Error("CIM unavailable");
+        return [row];
+      });
+    const send = vi.fn(async () => {
+      if (scenario === "pipe closed") throw new Error("disconnected");
+      return { product: "Chromium" };
+    });
+    try {
+      expect(await captureWindowsBrowserProcess(row.pid, { send })).toEqual(
+        scenario === "owned" ? row : undefined,
+      );
+      expect(inventory).toHaveBeenCalledExactlyOnceWith(row.pid);
+      if (scenario === "owned" || scenario === "pipe closed") {
+        expect(send).toHaveBeenCalledExactlyOnceWith("Browser.getVersion");
+        expect(inventory.mock.invocationCallOrder[0]).toBeLessThan(
+          send.mock.invocationCallOrder[0] as number,
+        );
+      } else {
+        expect(send).not.toHaveBeenCalled();
+      }
+    } finally {
+      inventory.mockRestore();
+    }
+  },
+);
