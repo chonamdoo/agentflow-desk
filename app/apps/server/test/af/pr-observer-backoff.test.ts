@@ -22,6 +22,78 @@ describe("M2 C18 AfPrObserver rate-limit backoff", () => {
     fx.close();
   });
 
+  it("keeps local read failures out of GitHub downtime and retries at the next eligible poll", async () => {
+    fx.commitBoard("PR_OPEN");
+    const raised = vi.fn();
+    const observer = new AfPrObserver(
+      { invoker: fx.fakeAf, db: fx.projDb, fetch: fx.fakeFetch, onInboxRaise: raised },
+      { now: () => fx.simulatedTime },
+    );
+    const startedAt = fx.simulatedTime;
+    const tickAt = (offset: number) => {
+      fx.simulatedTime = startedAt + offset;
+      return observer.tick();
+    };
+    const state = () => observer.getPollState(PR_PROJECT_ID, "run-1");
+    const deny = () => {
+      throw Object.assign(new Error("projection read denied"), { code: "EACCES" });
+    };
+    const read = vi.spyOn(fx.projDb, "getBoardMeta").mockImplementation(deny);
+
+    for (const at of [0, 60_000, 600_001]) await tickAt(at);
+    expect(fx.httpRequests).toHaveLength(0);
+    expect(raised).not.toHaveBeenCalled();
+    expect(state()).toMatchObject({ consecutiveFailures: 0 });
+    expect(state()?.firstFailureAt).toBeUndefined();
+    expect(state()?.githubBackoffUntil).toBeUndefined();
+    expect(state()?.lastPolledAt).toBeUndefined();
+
+    read.mockRestore();
+    fx.httpConfig = { status: 503 };
+    await tickAt(600_002);
+    const outage = {
+      consecutiveFailures: 1,
+      firstFailureAt: startedAt + 600_002,
+      lastFailureAt: startedAt + 600_002,
+      lastPolledAt: startedAt + 600_002,
+      lastError: expect.stringContaining("503"),
+      githubBackoffUntil: startedAt + 660_002,
+    };
+    expect(state()).toMatchObject(outage);
+    const failedRead = vi.spyOn(fx.projDb, "getBoardMeta").mockImplementation(deny);
+    await tickAt(660_001);
+    expect(failedRead).not.toHaveBeenCalled();
+    await tickAt(660_002);
+    await tickAt(1_200_002);
+    expect(raised).not.toHaveBeenCalled();
+    await tickAt(1_200_003);
+    expect(raised).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ body: expect.stringContaining("503"), attempts: 1 }),
+    );
+    expect(fx.httpRequests).toHaveLength(1);
+    expect(state()).toMatchObject(outage);
+
+    failedRead.mockRestore();
+    fx.httpConfig = { handler: fx.mergedPrResponse };
+    vi.spyOn(fx.projDb, "getCard").mockImplementationOnce(deny);
+    await tickAt(1_200_004);
+    expect(fx.httpRequests).toHaveLength(2);
+    expect(fx.invokerCalls).toHaveLength(0);
+    expect(state()).toMatchObject({ consecutiveFailures: 0, lastPolledAt: fx.simulatedTime });
+    expect(state()?.firstFailureAt).toBeUndefined();
+    expect(state()?.githubBackoffUntil).toBeUndefined();
+    expect(getPrUnreachableInboxItems(observer, fx.projDb)).toEqual([]);
+
+    await tickAt(1_260_003);
+    expect(fx.httpRequests).toHaveLength(2);
+    await tickAt(1_260_004);
+    expect(fx.httpRequests).toHaveLength(3);
+    expect(fx.httpRequests[2]?.headers.get("if-none-match")).toBe('"merged-etag"');
+    expect(fx.invokerCalls.map(({ argv }) => argv)).toEqual([
+      ["merge", "--run", "run-1", "--observed"],
+    ]);
+  });
+
   it.each([false, true])(
     "preserves a timed outage through file-backed reconstruction (timer read fails: %s)",
     async (timerReadFails) => {

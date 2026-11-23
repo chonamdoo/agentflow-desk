@@ -9,6 +9,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import type { CodeDenClient } from "./api/client";
+import { ApiRequestError } from "./api/http";
 import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
 import { invalidateFactory } from "./factory";
@@ -69,6 +70,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let unsubscribe: (() => void) | undefined;
   let stopped = false;
   let resyncing = false;
+  let resetSequence = false;
+  let snapshotRetry: ReturnType<typeof setTimeout> | undefined;
+  let retryDelay = 1000;
   conn().setSocket("connecting");
   const offState = client.onConnectionChange((state) => conn().setSocket(state));
 
@@ -97,6 +101,19 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       staleTime: 0,
     });
 
+  const retrySnapshot = (error: unknown, retry: () => void) => {
+    if (stopped) return;
+    if (error instanceof ApiRequestError && error.status >= 400 && error.status < 500) {
+      conn().setSocket("closed");
+      return;
+    }
+    snapshotRetry = setTimeout(() => {
+      snapshotRetry = undefined;
+      retry();
+    }, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 10_000);
+  };
+
   const connect = (fromSeq: number) => {
     const previousSubscription = unsubscribe;
     unsubscribe = client.subscribe(fromSeq, (msg) => {
@@ -119,7 +136,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           break;
         case "resync":
           // The server can't replay the gap: reload everything and resubscribe.
-          if (!resyncing) void resync(msg.reason === "server_restarted");
+          resetSequence ||= msg.reason === "server_restarted";
+          if (!resyncing && snapshotRetry === undefined) void resync();
           break;
         default:
           break;
@@ -128,7 +146,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     previousSubscription?.();
   };
 
-  const resync = async (resetSequence: boolean) => {
+  const resync = async () => {
     resyncing = true;
     const read = snapshotReadGuard(queryClient);
     try {
@@ -147,28 +165,38 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         resetSequence,
       );
       if (resetSequence) advanceSnapshotEpoch(queryClient);
+      resetSequence = false;
+      retryDelay = 1000;
       queryClient.setQueryData(snapshotKey, next);
       conn().setSeq(next.seq);
       void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
       connect(next.seq);
+    } catch (error) {
+      retrySnapshot(error, () => void resync());
     } finally {
       resyncing = false;
     }
   };
 
-  load()
-    .then((loaded) => {
+  const start = async () => {
+    try {
+      const loaded = await load();
       if (stopped) return;
       const snap = queryClient.getQueryData<Snapshot>(snapshotKey) ?? loaded;
+      retryDelay = 1000;
       conn().setAuth("ok");
       conn().setSeq(snap.seq);
       conn().setRunner(snap.runner, snap.runners);
       connect(snap.seq);
-    })
-    .catch(() => conn().setSocket("closed"));
+    } catch (error) {
+      retrySnapshot(error, () => void start());
+    }
+  };
+  void start();
 
   return () => {
     stopped = true;
+    clearTimeout(snapshotRetry);
     offState();
     unsubscribe?.();
   };

@@ -94,6 +94,7 @@ function latestAfInbox(
 ): Snapshot {
   const current = prev.afInboxVersion;
   const incoming = snap.afInboxVersion;
+  if (current && !incoming) return prev;
   if (incoming && isRetiredInboxServer(queryClient, incoming)) return prev;
   if (current && incoming?.serverId === current.serverId) {
     return incoming.revision > current.revision ? snap : prev;

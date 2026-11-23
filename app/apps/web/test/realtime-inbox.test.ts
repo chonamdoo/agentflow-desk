@@ -21,6 +21,65 @@ let stop: (() => void) | undefined;
 afterEach(() => stop?.());
 
 describe("realtime inbox", () => {
+  it("retries a failed resync and keeps the held approval until live inbox delivery", async () => {
+    const { MockWebSocket, sockets } = createMockWebSocketClass();
+    const snapshot = await createMockClient().getSnapshot();
+    const approval = approvalItem(snapshot.generatedAt);
+    const regular = snapshot.inbox.find((item) => !item.id.startsWith("af:"));
+    if (!regular) throw new Error("Expected a regular inbox item");
+    const held = {
+      ...snapshot,
+      seq: 1000,
+      inbox: [approval],
+      afInboxVersion: { serverId: "old", revision: 2 },
+    };
+    const degraded = { ...snapshot, seq: 10, inbox: [regular], afInboxVersion: undefined };
+    const fetchSnapshot = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(held))
+      .mockResolvedValueOnce(new Response(null, { status: 500 }))
+      .mockResolvedValueOnce(Response.json(degraded));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal("fetch", fetchSnapshot);
+    vi.useFakeTimers();
+    stop = startRealtime(createHttpClient("http://localhost"), queryClient);
+
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const ws = sockets[0];
+      if (!ws) throw new Error("Expected an active WebSocket");
+      ws.open();
+      ws.receive({ type: "resync", reason: "server_restarted", seq: degraded.seq });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+      expect(queryClient.getQueryData(snapshotKey)).toMatchObject(held);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetchSnapshot).toHaveBeenCalledTimes(3);
+      expect(ws.send).toHaveBeenLastCalledWith(
+        JSON.stringify({ type: "subscribe", fromSeq: degraded.seq, agentEvents: false }),
+      );
+      expect(queryClient.getQueryData(snapshotKey)).toMatchObject({
+        seq: degraded.seq,
+        inbox: [regular, approval],
+        afInboxVersion: held.afInboxVersion,
+      });
+      expect(sockets).toEqual([ws]);
+      ws.receive({
+        type: "inbox",
+        items: [regular],
+        afInboxVersion: { serverId: "new", revision: 1 },
+      });
+      expect(queryClient.getQueryData(snapshotKey)).toMatchObject({ inbox: [regular] });
+    } finally {
+      stop?.();
+      queryClient.clear();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("applies live inbox updates for PR outage entry, recovery, and run replacement while preserving resolved items", async () => {
     const { snapshot, client, push } = await liveClient();
     const resolvedItem = snapshot.inbox.find((item) => item.status !== "open");

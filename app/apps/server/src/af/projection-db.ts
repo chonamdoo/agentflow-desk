@@ -566,6 +566,10 @@ export class ProjectionDb {
     return this.snapshotCoverage === "reopened" || this.hasAuthoritativeProject(projectId);
   }
 
+  needsRebuildSnapshot(): boolean {
+    return this.rebuildCount > 0 && this.snapshotCoverage !== "all";
+  }
+
   replaceProject(entry: AfBoardProjectEntry): void {
     validateProjectEntry(entry, 0);
     this.withRecovery(() => {

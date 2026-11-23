@@ -223,37 +223,26 @@ export class AfPrObserver {
     projectedPath: string | undefined,
     signal: AbortSignal,
   ): Promise<PollOutcome> {
+    let outcome: PollOutcome = "skipped";
     try {
       const pr = db.getBoardMeta(state.project)?.prs.find((row) => row.run === state.run);
       if (!db.canReadProjectSnapshot(state.project) || !pr) return "skipped";
-      const request = prApiRequest(pr.url, this.options.githubBaseUrl);
-      if (!request) throw new Error("Disallowed or invalid PR URL");
 
       const path =
         projectedPath ?? (await withAbort(signal, () => this.deps.getProjectPath?.(state.project)));
       if (!path) return "skipped";
 
-      const token = request.url.origin === GITHUB_API ? await this.lookupToken(signal) : undefined;
-      if (token && !/^[!-~]+$/.test(token)) {
-        throw new Error("Invalid GitHub authentication token format");
+      try {
+        outcome = await this.observeGithub(pr.url, state, signal);
+      } catch (error) {
+        if (signal.aborted || this.states.get(state.compositeKey) !== state) return "skipped";
+        outcome = "polled";
+        this.inbox.recordFailure(state, error, this.now(), this.pollIntervalMs);
+        const current = readObservedCard(db, state);
+        if (current) this.inbox.notify(current, state, this.now());
+        return outcome;
       }
-      const scope = token ? createHash("sha256").update(token).digest("hex") : "anonymous";
-      const now = this.now();
-      const until = this.rateLimits.get(scope);
-      const changedPr = request.url.href !== state.requestUrl;
-      if (scope !== state.authScope || changedPr) {
-        state.etag = undefined;
-        state.mergedEtag = null;
-        state.observedMergePending = false;
-      }
-      if (changedPr) this.merge.resetBackoff(state);
-      state.authScope = scope;
-      state.requestUrl = request.url.href;
-      setRateLimit(state, until, now);
-      if (now < (until ?? 0)) return "backedOff";
-      state.lastPolledAt = now;
-      const observation = await this.readGithub(request, state, token, scope, signal);
-      if (observation !== "merged") return observation;
+      if (outcome !== "merged") return outcome;
 
       signal.throwIfAborted();
       const current = db.getCard(state.project, state.cardKey);
@@ -266,14 +255,41 @@ export class AfPrObserver {
       }
       return this.merge.record(state, path, signal);
     } catch (error) {
-      if (signal.aborted || this.states.get(state.compositeKey) !== state) return "skipped";
-      this.inbox.recordFailure(state, error, this.now(), this.pollIntervalMs);
-      const current = readObservedCard(db, state);
-      if (current) this.inbox.notify(current, state, this.now());
-      return "polled";
+      if (signal.aborted) return "skipped";
+      this.deps.log?.(`PR observer local poll failed: ${String(error)}`);
+      return outcome === "merged" ? "polled" : outcome;
     } finally {
       this.activeCards.delete(state.compositeKey);
     }
+  }
+
+  private async observeGithub(
+    url: string,
+    state: CardPollState,
+    signal: AbortSignal,
+  ): Promise<PollOutcome> {
+    const request = prApiRequest(url, this.options.githubBaseUrl);
+    if (!request) throw new Error("Disallowed or invalid PR URL");
+    const token = request.url.origin === GITHUB_API ? await this.lookupToken(signal) : undefined;
+    if (token && !/^[!-~]+$/.test(token)) {
+      throw new Error("Invalid GitHub authentication token format");
+    }
+    const scope = token ? createHash("sha256").update(token).digest("hex") : "anonymous";
+    const now = this.now();
+    const until = this.rateLimits.get(scope);
+    const changedPr = request.url.href !== state.requestUrl;
+    if (scope !== state.authScope || changedPr) {
+      state.etag = undefined;
+      state.mergedEtag = null;
+      state.observedMergePending = false;
+    }
+    if (changedPr) this.merge.resetBackoff(state);
+    state.authScope = scope;
+    state.requestUrl = request.url.href;
+    setRateLimit(state, until, now);
+    if (now < (until ?? 0)) return "backedOff";
+    state.lastPolledAt = now;
+    return this.readGithub(request, state, token, scope, signal);
   }
 
   private resolveDb(): ProjectionDb | null | undefined {

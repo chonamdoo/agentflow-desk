@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   CODEDEN_VERSION,
   HOME_RUNNER_ID,
+  type InboxItem,
   type ServerLock,
   TerminalQuery,
 } from "@codeden/contracts";
@@ -11,7 +12,7 @@ import { ImageEngineRegistry } from "@codeden/providers";
 import { createAdaptorServer, upgradeWebSocket } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
-import { isAfInboxId, listMergedInbox } from "./af/inbox";
+import { computeMergedAfInbox, mergeInboxItems } from "./af/inbox";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "./af/legacy-guard";
 import type { AfPrObserver } from "./af/pr-observer";
 import {
@@ -237,11 +238,28 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const inboxServerId = randomUUID();
   let inboxRevision = 0;
   const sentAfInboxIds = new Set<string>();
-  const readInbox = () => listMergedInbox(services, { status: "open" });
-  const inboxSnapshot = (items = readInbox()) => {
-    for (const item of items) {
-      if (isAfInboxId(item.id)) sentAfInboxIds.add(item.id);
+  const openInbox = { status: "open" } as const;
+  let lastAfInbox: InboxItem[] = [];
+  const readAfInbox = () => {
+    const items = computeMergedAfInbox(services, openInbox);
+    if (services.projectionDb.needsRebuildSnapshot()) {
+      throw new Error("Rebuilt AF projection is waiting for a board snapshot");
     }
+    lastAfInbox = items;
+    return lastAfInbox;
+  };
+  const readAfInboxForHttp = () => {
+    try {
+      return { items: readAfInbox(), live: true };
+    } catch (error) {
+      log(`AF inbox read failed: ${String(error)}`);
+      return { items: lastAfInbox, live: false };
+    }
+  };
+  const inboxItems = (afItems: InboxItem[]) =>
+    mergeInboxItems(services.inbox.list(openInbox), afItems);
+  const inboxSnapshot = (afItems = readAfInbox(), items = inboxItems(afItems)): InboxSnapshot => {
+    for (const { id } of afItems) sentAfInboxIds.add(id);
     inboxRevision += 1;
     return { items, afInboxVersion: { serverId: inboxServerId, revision: inboxRevision } };
   };
@@ -318,26 +336,31 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // A folder may have gained a git checkout or a GitHub remote while CodeDen was away.
   services.redetector.start();
   services.usage.start();
-  const afInboxItems = (items: InboxSnapshot["items"]) =>
-    items.filter((item) => isAfInboxId(item.id));
-  let publishedAfInbox = afInboxItems(readInbox());
+  let publishedAfInbox = readAfInboxForHttp().items;
   const publishAfInbox = () => {
-    const items = readInbox();
-    const afItems = afInboxItems(items);
+    const afItems = readAfInbox();
+    const items = inboxItems(afItems);
     const currentIds = new Set(afItems.map(({ id }) => id));
     const removedSinceSnapshot = [...sentAfInboxIds].some((id) => !currentIds.has(id));
     const changed = removedSinceSnapshot || !isDeepStrictEqual(publishedAfInbox, afItems);
     if (!changed) {
-      hub.broadcastInbox(() => inboxSnapshot(items), true);
+      hub.broadcastInbox(() => inboxSnapshot(afItems, items), true);
       return;
     }
     publishedAfInbox = afItems;
     sentAfInboxIds.clear();
-    hub.broadcastInbox(() => inboxSnapshot(items));
+    hub.broadcastInbox(() => inboxSnapshot(afItems, items));
   };
   const stopPrObserverInbox = services.prObserver.onInboxChange(publishAfInbox);
   services.prObserver.start();
-  const stopProjectionInbox = services.projectionDb.onChange(publishAfInbox);
+  const stopProjectionInbox = services.projectionDb.onChange(() => {
+    try {
+      publishAfInbox();
+    } catch (error) {
+      services.prObserver.queueInboxChange(publishAfInbox);
+      log(`AF inbox publication failed: ${String(error)}`);
+    }
+  });
   if (isAfdeskFeatureEnabled(flags, "automations")) services.automations.start();
   if (isAfdeskFeatureEnabled(flags, "factory")) services.factory.start();
   services.worktreeCleanup.start();
@@ -402,7 +425,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const api = createApi({
     services,
     runnerStatus,
-    inboxSnapshot,
+    inboxSnapshot: () => {
+      const af = readAfInboxForHttp();
+      return af.live ? inboxSnapshot(af.items) : { items: inboxItems(af.items) };
+    },
+    afInboxCount: () => readAfInboxForHttp().items.length,
     startedAt,
     network: { network, sessionCookie, tokenCookie, token: opts.token },
     log,

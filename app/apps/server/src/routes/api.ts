@@ -10,7 +10,6 @@ import {
 } from "@codeden/contracts";
 import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
-import { getMergedOpenInboxCount } from "../af/inbox";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
@@ -47,6 +46,7 @@ export interface ApiContext {
   /** The home runner's connection and every runner (`RunnerHub.status`). */
   runnerStatus: () => Pick<Snapshot, "runner" | "runners">;
   inboxSnapshot: () => InboxSnapshot;
+  afInboxCount: () => number;
   startedAt: number;
   /** Stop the server (and optionally the runner) after the response is sent. */
   shutdown: (opts: { stopRunner: boolean }) => void;
@@ -75,7 +75,7 @@ export function createApi(ctx: ApiContext) {
         return c.json(body);
       })
       .get("/snapshot", (c) => c.json(buildSnapshot(ctx)))
-      .get("/activity", (c) => c.json(buildActivity(s)))
+      .get("/activity", (c) => c.json(buildActivity(ctx)))
       // A session's transcript: whole, or its latest root turns a page at a time (`?turns=`).
       .get("/sessions/:id/snapshot", queryOf(SessionSnapshotQuery), (c) =>
         c.json(sessionSnapshot(s, c.req.param("id"), c.req.valid("query"))),
@@ -179,11 +179,12 @@ function buildSnapshot(ctx: ApiContext): Snapshot {
 }
 
 /** Running and waiting sessions and open inbox items, for the desktop tray and badge (§17). */
-function buildActivity(s: AppServices): ActivitySummary {
+function buildActivity(ctx: ApiContext): ActivitySummary {
+  const s = ctx.services;
   const active = s.db
     .select({ status: sessions.status })
     .from(sessions)
     .where(inArray(sessions.status, ["starting", "running", "waiting"]))
     .all() as Array<{ status: Session["status"] }>;
-  return { ...summarizeActivity(active, []), inbox: getMergedOpenInboxCount(s) };
+  return { ...summarizeActivity(active, []), inbox: s.inbox.countOpen() + ctx.afInboxCount() };
 }

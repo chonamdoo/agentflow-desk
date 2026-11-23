@@ -122,7 +122,6 @@ export class WsHub {
           case "unsubscribe":
             client.lastSent = undefined;
             client.pending = [];
-            client.inboxPending = false;
             break;
           case "subscribe":
             this.subscribe(client, msg.fromSeq, msg.sessionIds, msg.agentEvents);
@@ -179,7 +178,6 @@ export class WsHub {
   ): void {
     const head = this.store.headSeq();
     client.pending = [];
-    client.inboxPending = false;
     if (fromSeq > head) {
       send(client.ws, { type: "resync", reason: "server_restarted", seq: head });
       return;
@@ -261,7 +259,6 @@ export class WsHub {
         if (client.pending.length > MAX_PENDING) {
           client.pending = [];
           client.lastSent = undefined;
-          client.inboxPending = false;
           send(client.ws, { type: "resync", reason: "gap", seq: this.store.headSeq() });
           schedule = false;
         }

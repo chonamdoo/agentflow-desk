@@ -454,7 +454,7 @@ export function computeAfInboxItems(
     if (query?.projectId && entry.project !== query.projectId) {
       continue;
     }
-    if (!activeAbortingKeys.has(key)) {
+    if (!activeAbortingKeys.has(key) && db.canReadProjectSnapshot(entry.project)) {
       state.abortingSince.delete(key);
     }
   }
@@ -462,7 +462,7 @@ export function computeAfInboxItems(
     if (query?.projectId && seen.project !== query.projectId) {
       continue;
     }
-    if (!activeItemIds.has(id)) {
+    if (!activeItemIds.has(id) && db.canReadProjectSnapshot(seen.project)) {
       state.itemFirstSeenAt.delete(id);
     }
   }
@@ -509,7 +509,7 @@ export function withProjectionDb<T>(
   }
 }
 
-function computeMergedAfInbox(
+export function computeMergedAfInbox(
   s: AppServices,
   query: ListInboxQuery,
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined),
@@ -532,6 +532,10 @@ export function listMergedInbox(
 ): InboxItem[] {
   const cdItems = s.inbox.list(query);
   const afItems = computeMergedAfInbox(s, query, projectionDb, options);
+  return mergeInboxItems(cdItems, afItems);
+}
+
+export function mergeInboxItems(cdItems: InboxItem[], afItems: InboxItem[]): InboxItem[] {
   if (afItems.length === 0) return cdItems;
 
   const combined = [...cdItems, ...afItems];
@@ -561,10 +565,6 @@ export function getMergedInboxCounts(
     byKind[item.kind] = (byKind[item.kind] ?? 0) + 1;
   }
   return { open: base.open + afItems.length, byProject, byKind };
-}
-
-export function getMergedOpenInboxCount(s: AppServices): number {
-  return s.inbox.countOpen() + computeMergedAfInbox(s, { status: "open" }).length;
 }
 
 export function getMergedInboxItem(
