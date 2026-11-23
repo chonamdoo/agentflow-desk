@@ -1,0 +1,26 @@
+#!/bin/sh
+status=""
+if [ -n "$FAKE_AF_LOG" ]; then
+  printf '%s\n' "$*" >> "$FAKE_AF_LOG"
+fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --status-file)
+      status="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+if [ -n "$FAKE_AF_REFUSE" ]; then
+  printf '{"scope":"refused","code":"busy"}' > "$status"
+  exit 3
+fi
+printf '{"scope":"admitted"}' > "$status"
+exec "$@"

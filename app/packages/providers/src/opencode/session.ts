@@ -10,6 +10,7 @@ import type {
 import { type ProviderSession, ProviderSessionError, type SessionConfigChange } from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
+import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
 import { explicitModel } from "../util/model";
 import { type ApprovalDeps, handleForm, handlePermission } from "./approvals";
@@ -110,7 +111,7 @@ export class OpenCodeSession implements ProviderSession {
         extraRoots: opts.additionalDirectories,
         ...(opts.codedenHome ? { codedenHome: opts.codedenHome } : {}),
         ...(opts.artifactsDir ? { artifactsDir: opts.artifactsDir } : {}),
-        ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+        env: agentEnv(opts.env),
       },
       opts.readOnly ?? false,
     );

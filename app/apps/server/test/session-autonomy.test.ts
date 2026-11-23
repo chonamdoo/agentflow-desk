@@ -145,7 +145,7 @@ describe("PATCH /api/sessions/:id with autonomy, through a real runner", () => {
 
   it("applies the level to the live session from its next tool call", async () => {
     const id = await h.startFakeSession("first");
-    expect((await h.detail(id)).session.autonomy).toBe("auto");
+    expect((await h.detail(id)).session.autonomy).toBe("supervised");
 
     const full = await h.api("PATCH", `/sessions/${id}`, { autonomy: "full" });
     expect(full.status).toBe(200);

@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
 import os from "node:os";
+import { dirname } from "node:path";
 import type {
   CanUseTool,
   PermissionResult,
@@ -17,9 +19,11 @@ import type {
 import { type ProviderSession, ProviderSessionError, type SessionConfigChange } from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
+import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
 import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
+import { readScopeStatus } from "../util/scope";
 import { str, toJson } from "../util/text";
 import { policyHook, type ShellState } from "./hook";
 import { ClaudeEventMapper } from "./mapper";
@@ -86,6 +90,7 @@ export class ClaudeSession implements ProviderSession {
   private abort: AbortController | undefined;
   private stderrTail = "";
   private closed = false;
+  private readonly wrapperDirs = new Set<string>();
   /** The shell's current directory from the latest PreToolUse hook, for relative paths. */
   private readonly shell: ShellState = {};
   /** Current autonomy: a query restarted after the CLI exits starts with it. */
@@ -129,7 +134,7 @@ export class ClaudeSession implements ProviderSession {
         ...(opts.ownBranch ? { ownBranch: opts.ownBranch } : {}),
         ...(opts.codedenHome ? { codedenHome: opts.codedenHome } : {}),
         ...(opts.artifactsDir ? { artifactsDir: opts.artifactsDir } : {}),
-        ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+        env: agentEnv(opts.env),
         notesRoots:
           config.notesRoots ?? claudeNotesDirs({ cwd: opts.cwd, ...claudeHomes(opts.env) }),
       },
@@ -278,6 +283,8 @@ export class ClaudeSession implements ProviderSession {
       this.abort?.abort();
     }
     this.mcpConfig.remove();
+    for (const dir of this.wrapperDirs) rmSync(dir, { recursive: true, force: true });
+    this.wrapperDirs.clear();
     this.events.close();
   }
 
@@ -356,23 +363,26 @@ export class ClaudeSession implements ProviderSession {
     const preToolUse = policyHook(this.policy, this.shell);
     let q: Query;
     try {
-      q = this.config.query({
-        prompt: prompts,
-        options: buildQueryOptions({
-          session: { ...this.opts, autonomy: this.autonomy, planMode: this.planMode },
-          executable: this.config.executable,
-          canUseTool: this.canUseTool,
-          hooks: { PreToolUse: [{ hooks: [preToolUse] }] },
-          abortController: abort,
-          resume: this.resumeToken(),
-          mcpConfigFile: this.mcpConfig.file(),
-          stderr: (data) => {
-            this.stderrTail = (this.stderrTail + data).slice(-4000);
-          },
-        }),
+      const options = buildQueryOptions({
+        session: { ...this.opts, autonomy: this.autonomy, planMode: this.planMode },
+        executable: this.config.executable,
+        canUseTool: this.canUseTool,
+        hooks: { PreToolUse: [{ hooks: [preToolUse] }] },
+        abortController: abort,
+        resume: this.resumeToken(),
+        mcpConfigFile: this.mcpConfig.file(),
+        stderr: (data) => {
+          this.stderrTail = (this.stderrTail + data).slice(-4000);
+        },
       });
+      if (this.opts.afScope && options.pathToClaudeCodeExecutable) {
+        this.wrapperDirs.add(dirname(options.pathToClaudeCodeExecutable));
+      }
+      q = this.config.query({ prompt: prompts, options });
     } catch (error) {
       this.mcpConfig.remove();
+      for (const dir of this.wrapperDirs) rmSync(dir, { recursive: true, force: true });
+      this.wrapperDirs.clear();
       throw error;
     }
     this.q = q;
@@ -426,6 +436,22 @@ export class ClaudeSession implements ProviderSession {
     }
     if (this.closed) return;
     this.broker.cancelAll();
+    const scopeStatus = this.opts.afScope ? readScopeStatus(this.opts.afScope.statusFile) : null;
+    if (scopeStatus?.scope === "refused") {
+      if (this.mapper.turnId) {
+        this.mapper.endTurn({
+          type: "failed",
+          error: {
+            code: "scope_refused",
+            message: `Scope execution refused: ${scopeStatus.code ?? "scope_refused"}`,
+            retryable: false,
+            kind: "fatal",
+          },
+        });
+      }
+      await this.close();
+      return;
+    }
     if (this.mapper.turnId) {
       const message =
         failure instanceof Error ? failure.message : "Claude Code exited unexpectedly";

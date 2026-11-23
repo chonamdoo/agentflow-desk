@@ -1,6 +1,6 @@
 import { CommandError } from "../errors";
 
-const ALLOWED_SCHEMES = new Set(["http:", "https:", "file:", "data:", "about:"]);
+const ALLOWED_SCHEMES = new Set(["http:", "https:", "data:", "about:"]);
 
 /**
  * Validate and normalize a URL for navigation. A bare `host[:port][/path]` gets `http://`;

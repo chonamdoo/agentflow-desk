@@ -42,6 +42,7 @@ export class CheckRunner {
         // Like an agent's shell (§4.2): tools behave as in CI and never wait on a prompt.
         env: cmd.ciEnv === false ? {} : { CI: this.env.CI || "true" },
         label: `check: ${cmd.command}`,
+        sessionId: cmd.sessionId,
         signal: abort.signal,
         // A server or watcher a check leaves behind goes with it, and can't hold up its end.
         endTree: true,

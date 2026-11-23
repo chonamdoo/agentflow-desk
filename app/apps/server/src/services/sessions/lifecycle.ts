@@ -105,7 +105,7 @@ export class SessionLifecycle {
   private async titleFromFirstMessage(sessionId: string, text: string): Promise<void> {
     if (this.titling.has(sessionId)) return;
     const session = this.deps.repo.find(sessionId)?.session;
-    if (!session || session.title) return;
+    if (!session || session.title || session.af_run || session.afScope) return;
     this.titling.add(sessionId);
     try {
       const title = await this.deps.utility.sessionTitle({
@@ -141,7 +141,8 @@ export class SessionLifecycle {
   private async afterTurn(sessionId: string, event: AgentEventOf<"turn.completed">): Promise<void> {
     try {
       const session = this.deps.repo.find(sessionId)?.session;
-      if (!session || session.rootThreadId !== event.threadId) return;
+      if (!session || session.af_run || session.afScope) return;
+      if (session.rootThreadId !== event.threadId) return;
       if (this.deps.repo.turn(sessionId, event.turnId)?.kind === "compact") return;
       const settings = this.deps.settings.get();
       const turnItems = this.deps.db

@@ -163,26 +163,28 @@ export class UpdateService {
   /** The current status without contacting the registry. */
   snapshot(): UpdateStatus {
     const enabled = this.enabled;
+    const selfUpdate = this.selfUpdateEnabled;
     const current = this.current;
-    const pointer = readPointer(this.deps.home);
-    let state = this.state;
-    let target = this.target;
+    const pointer = selfUpdate ? readPointer(this.deps.home) : null;
+    let state = selfUpdate ? this.state : ("idle" as const);
+    let target = selfUpdate ? this.target : null;
     // Installed by `codeden update`, auto mode or an earlier session: ready for a restart.
-    if (state === "idle" && pointer && isNewerVersion(pointer.version, current)) {
+    if (selfUpdate && state === "idle" && pointer && isNewerVersion(pointer.version, current)) {
       if (!installProblem(packageRoot(this.deps.home, pointer.version), pointer.version)) {
         state = "installed";
         target = pointer.version;
       }
     }
-    const rollbackTo = pointer
-      ? (rollbackTarget(this.deps.home, this.host.launcherVersion) ?? this.host.launcherVersion)
-      : null;
+    const rollbackTo =
+      selfUpdate && pointer
+        ? (rollbackTarget(this.deps.home, this.host.launcherVersion) ?? this.host.launcherVersion)
+        : null;
     return {
       current,
       latest: this.latest,
       updateAvailable: enabled && this.latest !== null && isNewerVersion(this.latest, current),
       enabled,
-      mode: this.deps.mode(),
+      mode: selfUpdate ? this.deps.mode() : "off",
       checkedAt: this.checkedAt === null ? null : new Date(this.checkedAt).toISOString(),
       error: enabled ? this.error : null,
       command: "npm i -g codeden@latest",
@@ -191,11 +193,11 @@ export class UpdateService {
       target,
       progress: state === "installing" ? this.progress : null,
       installError: state === "failed" ? this.installError : null,
-      canRestart: this.host.source === "packaged" && this.host.restart !== undefined,
+      canRestart: selfUpdate && this.host.source === "packaged" && this.host.restart !== undefined,
       restartCommand: this.host.restartCommand,
-      installed: listInstalled(this.deps.home),
+      installed: selfUpdate ? listInstalled(this.deps.home) : [],
       rollbackTo,
-      canRollback: this.host.source === "packaged" && pointer !== null,
+      canRollback: selfUpdate && this.host.source === "packaged" && pointer !== null,
       warning: this.host.warning ?? null,
     };
   }

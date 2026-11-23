@@ -16,7 +16,10 @@ const SETTINGS_DEFAULT = "default";
  */
 export function ProjectSettings({ project }: { project: Project }) {
   const providers = useSnapshotData((s) => s.runner.providers, []);
-  const globalAutonomy = useSnapshotData<AutonomyLevel>((s) => s.settings.autonomy.default, "auto");
+  const globalAutonomy = useSnapshotData<AutonomyLevel>(
+    (s) => s.settings.autonomy.default,
+    "supervised",
+  );
   const { setSessionDefaults } = useProjectActions();
   const inherits = project.defaultProvider === null;
   const toSettings = (

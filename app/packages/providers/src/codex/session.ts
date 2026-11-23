@@ -9,9 +9,11 @@ import type {
 import { type ProviderSession, ProviderSessionError, type SessionConfigChange } from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
+import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
 import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
+import { readScopeStatus } from "../util/scope";
 import { handleServerRequest } from "./approvals";
 import {
   codexConfigOverrides,
@@ -347,7 +349,7 @@ export class CodexSession implements ProviderSession {
               ...(this.opts.ownBranch ? { ownBranch: this.opts.ownBranch } : {}),
               ...(this.opts.codedenHome ? { codedenHome: this.opts.codedenHome } : {}),
               ...(this.opts.artifactsDir ? { artifactsDir: this.opts.artifactsDir } : {}),
-              ...(this.opts.env ? { env: { ...process.env, ...this.opts.env } } : {}),
+              env: agentEnv(this.opts.env),
             },
             autonomy: () => (this.opts.readOnly ? "read_only" : this.autonomy),
             ctx: (threadId, turnId) => this.mapper.requestCtx(threadId, turnId),
@@ -355,7 +357,12 @@ export class CodexSession implements ProviderSession {
           }),
         onExit: (code, stderr) => this.onExit(code, stderr, started),
       },
-      { env: this.opts.env, cwd: this.opts.cwd },
+      {
+        env: this.opts.env,
+        cwd: this.opts.cwd,
+        scope: this.opts.afScope,
+        session: this.opts.sessionId,
+      },
     );
     started = rpc;
     this.rpc = rpc;
@@ -459,6 +466,17 @@ export class CodexSession implements ProviderSession {
   private onExit(code: number | null, stderr: string, exited?: CodexRpc): void {
     if (this.closed) return;
     this.broker.cancelAll();
+    const scopeStatus = this.opts.afScope ? readScopeStatus(this.opts.afScope.statusFile) : null;
+    if (scopeStatus?.scope === "refused") {
+      this.mapper.endAll({
+        type: "failed",
+        code: "scope_refused",
+        kind: "fatal",
+        message: `Scope execution refused: ${scopeStatus.code ?? "scope_refused"}`,
+      });
+      this.turnPending = false;
+      return;
+    }
     // Sub-agents ran in the same process: their turns end with it.
     this.mapper.endAll({
       type: "failed",
@@ -479,6 +497,7 @@ export class CodexSession implements ProviderSession {
    * still writes to the thread). The next start waits for this archive (`boot`).
    */
   private archiveAfterExit(exited: CodexRpc | undefined): void {
+    if (this.opts.afScope) return;
     const threadId = this.mapper.codexThreadId;
     if (!exited || exited !== this.openedOn || !threadId) return;
     this.openedOn = undefined;

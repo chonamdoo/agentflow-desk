@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
+import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
 import {
   type AfdeskFlagOverrides,
   type AfdeskFlags,
@@ -137,6 +138,7 @@ export interface ServicesOptions {
   /** Shorter retry waits (tests). */
   autoRetry?: Pick<AutoRetryDeps, "delaysMs" | "usageMarginMs">;
   afdeskFlags?: AfdeskFlagOverrides;
+  afLegacyGuard?: AfLegacyRouteGuard;
   log?: (message: string) => void;
 }
 
@@ -147,6 +149,7 @@ export interface AppServices {
   settings: SettingsStore;
   paths: HomePaths;
   flags: Readonly<AfdeskFlags>;
+  afLegacyGuard?: AfLegacyRouteGuard;
   /** The home runner (global work). Session work goes through `runners.forSession`. */
   runner: RunnerPort;
   /** Which runner serves each session. */
@@ -297,6 +300,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     utility,
     sandboxes,
     projectChecks: redetector,
+    legacyGuard: opts.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD,
   });
   const checksLoop = new ChecksLoop({
     db: opts.db,
@@ -419,6 +423,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     stopSession: (id) => (sessions as SessionService).stop(id),
     sandboxes,
     inbox,
+    legacyGuard: opts.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD,
     ...opts.worktreeCleanup,
     log: opts.log,
   });
@@ -456,6 +461,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     settings: opts.settings,
     paths: opts.paths,
     flags,
+    afLegacyGuard: opts.afLegacyGuard,
     runner: opts.runner,
     runners,
     sandboxes,

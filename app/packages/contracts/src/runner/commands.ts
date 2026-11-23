@@ -90,6 +90,7 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     /** Provider model id; the provider's small default when omitted. */
     model: z.string().optional(),
     timeoutMs: z.int().positive().max(300_000).optional(),
+    sessionId: Id.optional(),
   }),
   /**
    * Copy a conversation into a new one (`capabilities.fork`): the result is the copy's resume

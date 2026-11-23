@@ -14,6 +14,7 @@ import {
 } from "../common";
 import { Item } from "../items";
 import { McpServerState } from "../mcp-status";
+import { AfScope } from "../provider";
 import { StartedBy, workFields } from "../work";
 import { SessionResult } from "../workbench";
 
@@ -154,6 +155,8 @@ export const Session = z.object({
    * a provider without the capability or a session that hasn't started.
    */
   mcpServers: z.array(McpServerState).nullable().optional(),
+  af_run: z.string().nullable().optional(),
+  afScope: AfScope.nullable().optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
   endedAt: Timestamp.nullable(),

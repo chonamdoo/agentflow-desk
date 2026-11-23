@@ -173,6 +173,7 @@ describe("update controller", () => {
     });
     await expect(controller.run("check")).rejects.toThrow(/disabled/i);
     await expect(controller.run("download")).rejects.toThrow(/disabled/i);
+    await expect(controller.run("install")).rejects.toThrow(/disabled/i);
     await controller.installOnQuit();
     expect(load).not.toHaveBeenCalled();
   });

@@ -17,7 +17,7 @@ import { ItemRecord, Session, SessionStatus, Thread, Turn } from "./entities/ses
 import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem } from "./items";
-import { BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
+import { AfScope, BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
 import { ConflictDecision, StartedBy, StartWorkResult, WorkKey } from "./work";
 import { SetupStep } from "./workbench";
 import { ClientSubscribe, ClientToServerMessage, ServerToClientMessage } from "./ws";
@@ -208,6 +208,8 @@ export const StartSessionRequest = z.object({
    * a conflict that is closed already or belongs to another project is left alone.
    */
   replacesConflict: Id.optional(),
+  af_run: z.string().optional(),
+  afScope: AfScope.optional(),
 });
 export type StartSessionRequest = z.infer<typeof StartSessionRequest>;
 export type StartSessionRequestInit = z.input<typeof StartSessionRequest>;
@@ -561,6 +563,7 @@ export const DismissInboxResponse = z.object({
   dismissed: z.int().nonnegative(),
   ids: z.array(Id).default([]),
   kept: z.int().nonnegative().default(0),
+  skippedAfIds: z.array(Id).optional(),
 });
 export type DismissInboxResponse = z.infer<typeof DismissInboxResponse>;
 
@@ -576,6 +579,7 @@ export type RestoreInboxRequest = z.infer<typeof RestoreInboxRequest>;
 export const RestoreInboxResponse = z.object({
   restored: z.int().nonnegative(),
   ids: z.array(Id),
+  skippedAfIds: z.array(Id).optional(),
 });
 export type RestoreInboxResponse = z.infer<typeof RestoreInboxResponse>;
 

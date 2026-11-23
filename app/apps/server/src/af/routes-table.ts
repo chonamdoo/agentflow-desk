@@ -1,0 +1,358 @@
+import type { z } from "zod";
+import { conflict, ServiceError } from "../services/errors";
+import {
+  type ActInput,
+  ActSchema,
+  CardScopedSchema,
+  type HoldMode,
+  HoldSchema,
+  ProjectAddSchema,
+  ProjectRemoveSchema,
+  ProjectScopedSchema,
+  RunScopedSchema,
+  type StartInput,
+  StartSchema,
+} from "./routes-schemas";
+
+export interface AfCall {
+  argv: string[];
+  cwd: string;
+  kind: "read" | "write";
+  timeoutMs?: number;
+  human?: boolean;
+  onLine?: (line: string) => void;
+  signal?: AbortSignal;
+}
+
+export interface AfResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+export type AfInvokeFn = (call: AfCall) => Promise<AfResult>;
+export type AfInvokerLike = AfInvokeFn | { readonly af: AfInvokeFn };
+
+export interface ProjectedProject {
+  id: string;
+  path: string;
+}
+
+export interface BoardActionChoice {
+  label?: string;
+  argv: readonly string[];
+}
+
+export interface BoardAction {
+  op: string;
+  label?: string;
+  rev?: number;
+  delta?: string;
+  decision?: string;
+  question?: string;
+  argv?: readonly string[];
+  choices?: readonly BoardActionChoice[];
+}
+
+export interface ProjectedRun {
+  project?: string;
+  run?: string;
+  origin?: string | null;
+  card_state?: string;
+  desired?: string;
+  actions?: readonly BoardAction[];
+  row_json?: string;
+  rowJson?: string;
+  row?: { actions?: readonly BoardAction[] };
+}
+
+export interface ProjectionReader {
+  getProjects(): readonly ProjectedProject[] | Promise<readonly ProjectedProject[]>;
+  getRun(
+    projectId: string,
+    runId: string,
+  ): ProjectedRun | null | undefined | Promise<ProjectedRun | null | undefined>;
+}
+
+export type AfCwdScope = "project" | "home";
+export type AfResponseMode = "on_requested_line" | "exit";
+
+export interface AfBuildContext {
+  cwd: string;
+  getHostId: () => Promise<string>;
+  resolveRequestId: (candidate: unknown) => string;
+  newCardId: () => string;
+  readRunActions: (project: string, run: string) => Promise<readonly BoardAction[]>;
+}
+
+export interface AfRouteEntry<TInput = unknown> {
+  readonly schema: z.ZodType<TInput>;
+  readonly cwdScope: AfCwdScope;
+  readonly responseMode: AfResponseMode;
+  readonly buildCall: (input: TInput, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
+}
+
+const AF_WRITE_TIMEOUT_MS = 60_000;
+const AF_START_TIMEOUT_MS = 600_000;
+
+const HOLD_MODE_FLAGS: Readonly<Record<HoldMode, string>> = Object.freeze({
+  pause: "--pause",
+  cancel: "--cancel",
+  clear: "--clear",
+});
+
+function buildStartS2Args(input: StartInput): string[] {
+  const args: string[] = [];
+  if (input.composition !== undefined) args.push("--composition", input.composition);
+  if (input.route !== undefined) args.push("--route", input.route);
+  if (input.flow !== undefined) args.push("--flow", input.flow);
+  if (input.reason !== undefined) args.push("--reason", input.reason);
+  if (input.spec !== undefined) args.push("--spec", input.spec);
+  if (input.profile !== undefined) args.push("--profile", input.profile);
+  if (input.model !== undefined) {
+    const models = Array.isArray(input.model) ? input.model : [input.model];
+    for (const model of models) {
+      args.push("--model", model);
+    }
+  }
+  if (input.allowDirty === true) args.push("--allow-dirty");
+  if (input.reuseExistingWorktree === true) args.push("--reuse-existing-worktree");
+  if (input.noApproval === true) args.push("--no-approval");
+  if (input.budget !== undefined) args.push("--budget", String(input.budget));
+  if (input.managed === true) args.push("--managed");
+  return args;
+}
+
+function isValidArgv(argv: unknown): argv is readonly string[] {
+  return (
+    Array.isArray(argv) &&
+    argv.length > 0 &&
+    argv.every((item) => typeof item === "string" && item.length > 0)
+  );
+}
+
+export function extractRunActions(run: ProjectedRun | null | undefined): readonly BoardAction[] {
+  if (!run) return [];
+  if (Array.isArray(run.actions)) return run.actions;
+  if (run.row && Array.isArray(run.row.actions)) return run.row.actions;
+  const raw = run.row_json ?? run.rowJson;
+  if (typeof raw === "string" && raw.length > 0) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const actions = (parsed as { actions?: unknown }).actions;
+        if (Array.isArray(actions)) return actions as BoardAction[];
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function isValidChoice(choice: unknown): choice is BoardActionChoice {
+  return (
+    Boolean(choice) &&
+    typeof choice === "object" &&
+    !Array.isArray(choice) &&
+    isValidArgv((choice as { argv?: unknown }).argv)
+  );
+}
+
+function findChoiceByLabel(
+  choices: readonly unknown[],
+  label: string | undefined,
+): BoardActionChoice | undefined {
+  if (label === undefined) return undefined;
+  for (const item of choices) {
+    if (
+      item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      (item as { label?: unknown }).label === label &&
+      isValidChoice(item)
+    ) {
+      return item;
+    }
+  }
+  return undefined;
+}
+
+function resolveActionArgv(input: ActInput, actions: readonly BoardAction[]): string[] {
+  const action = actions[input.index];
+  if (!action || typeof action !== "object" || Array.isArray(action) || action.op !== input.op) {
+    throw conflict("Action is not available in projection", "action_unavailable");
+  }
+  if (input.op === "decide") {
+    if (!Array.isArray(action.choices)) {
+      throw conflict("Action choices are not available in projection", "action_unavailable");
+    }
+    const choices: readonly unknown[] = action.choices;
+    if (typeof input.choice === "number") {
+      const matched = choices[input.choice];
+      if (!isValidChoice(matched)) {
+        throw conflict("Action choice is not available in projection", "action_unavailable");
+      }
+      return [...matched.argv];
+    }
+    const targetLabel = typeof input.choice === "string" ? input.choice : input.text;
+    const matched = findChoiceByLabel(choices, targetLabel);
+    if (!matched) {
+      throw conflict("Action choice is not available in projection", "action_unavailable");
+    }
+    return [...matched.argv];
+  }
+  if (!isValidArgv(action.argv)) {
+    throw conflict("Action argv is not available in projection", "action_unavailable");
+  }
+  return [...action.argv];
+}
+
+function defineRoute<TSchema extends z.ZodType>(entry: {
+  readonly schema: TSchema;
+  readonly cwdScope: AfCwdScope;
+  readonly responseMode: AfResponseMode;
+  readonly buildCall: (input: z.infer<TSchema>, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
+}): AfRouteEntry {
+  return Object.freeze({
+    schema: entry.schema,
+    cwdScope: entry.cwdScope,
+    responseMode: entry.responseMode,
+    buildCall: entry.buildCall as (input: unknown, ctx: AfBuildContext) => AfCall | Promise<AfCall>,
+  });
+}
+
+function runScopedRoute(buildArgv: (run: string) => string[]): AfRouteEntry {
+  return defineRoute({
+    schema: RunScopedSchema,
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv: buildArgv(input.run),
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  });
+}
+
+function cardScopedRoute(buildArgv: (card: string) => string[]): AfRouteEntry {
+  return defineRoute({
+    schema: CardScopedSchema,
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv: buildArgv(input.card),
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  });
+}
+
+const ROUTE_DEFINITIONS = {
+  start: defineRoute({
+    schema: StartSchema,
+    cwdScope: "project",
+    responseMode: "on_requested_line",
+    buildCall: async (input, ctx) => {
+      const requestId = ctx.resolveRequestId(input.request_id);
+      const hostId = await ctx.getHostId();
+      if (!hostId || hostId.startsWith("-") || /[\s\0\p{Cc}]/u.test(hostId)) {
+        throw new ServiceError(500, "missing_host_id", "Host ID is unavailable");
+      }
+      const card = input.card ?? ctx.newCardId();
+      return {
+        argv: [
+          "start",
+          "--request-id",
+          requestId,
+          "--origin",
+          `card:${card}`,
+          "--host",
+          hostId,
+          "--title",
+          input.title,
+          "--provider",
+          input.provider,
+          ...buildStartS2Args(input),
+          input.task,
+        ],
+        cwd: ctx.cwd,
+        kind: "write",
+        timeoutMs: AF_START_TIMEOUT_MS,
+      };
+    },
+  }),
+  abort: cardScopedRoute((card) => ["abort", "--origin", `card:${card}`]),
+  "abort-run": runScopedRoute((run) => ["abort", "--run", run]),
+  pause: runScopedRoute((run) => ["pause", "--run", run]),
+  resume: runScopedRoute((run) => ["resume", "--run", run]),
+  act: defineRoute({
+    schema: ActSchema,
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: async (input, ctx) => {
+      const actions = await ctx.readRunActions(input.project, input.run);
+      return {
+        argv: resolveActionArgv(input, actions),
+        cwd: ctx.cwd,
+        kind: "write",
+        timeoutMs: AF_WRITE_TIMEOUT_MS,
+      };
+    },
+  }),
+  reconcile: runScopedRoute((run) => ["reconcile", "--run", run]),
+  close: runScopedRoute((run) => ["reconcile", "--run", run, "--end-workers"]),
+  gc: runScopedRoute((run) => ["gc", "--run", run]),
+  publish: runScopedRoute((run) => ["publish", "--run", run]),
+  hold: defineRoute({
+    schema: HoldSchema,
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv: ["hold", HOLD_MODE_FLAGS[input.mode]],
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  }),
+  claim: cardScopedRoute((card) => ["host", "claim", "--origin", `card:${card}`]),
+  "project-add": defineRoute({
+    schema: ProjectAddSchema,
+    cwdScope: "home",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv: ["project", "add", input.path],
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  }),
+  "project-remove": defineRoute({
+    schema: ProjectRemoveSchema,
+    cwdScope: "home",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv: ["project", "remove", input.id],
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  }),
+  install: defineRoute({
+    schema: ProjectScopedSchema,
+    cwdScope: "project",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv: ["install", "--project", input.project],
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  }),
+} as const;
+
+export type AfOp = keyof typeof ROUTE_DEFINITIONS;
+export const AF_ROUTES: Readonly<Record<AfOp, AfRouteEntry>> = Object.freeze(ROUTE_DEFINITIONS);

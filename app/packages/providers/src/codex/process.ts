@@ -1,6 +1,7 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import { agentEnv } from "../util/agent-env";
 import { type ResolvedCommand, spawnResolved } from "../util/exec";
+import { type AfScope, readScopeStatus } from "../util/scope";
 import type { InitializeParams, InitializeResponse } from "./protocol";
 import { CodexRpc, type CodexRpcHandlers } from "./rpc";
 
@@ -20,13 +21,28 @@ const OPT_OUT = [
 export async function startAppServer(
   exe: ResolvedCommand,
   handlers: CodexRpcHandlers,
-  opts: { env?: Record<string, string>; cwd?: string; signal?: AbortSignal } = {},
+  opts: {
+    env?: Record<string, string>;
+    cwd?: string;
+    signal?: AbortSignal;
+    scope?: AfScope;
+    session?: string;
+  } = {},
 ): Promise<{ rpc: CodexRpc; info: InitializeResponse }> {
-  const child = spawnResolved(exe, ["app-server"], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: agentEnv(opts.env),
-    ...(opts.cwd ? { cwd: opts.cwd } : {}),
-  });
+  const env = agentEnv(opts.env);
+  const child = spawnResolved(
+    exe,
+    ["app-server"],
+    {
+      stdio: ["pipe", "pipe", "pipe"],
+      env,
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    },
+    {
+      session: opts.session,
+      scope: opts.scope,
+    },
+  );
   const rpc = new CodexRpc(child, handlers);
   if (opts.signal) {
     if (opts.signal.aborted) void rpc.close();
@@ -46,6 +62,14 @@ export async function startAppServer(
     return { rpc, info };
   } catch (error) {
     rpc.close();
+    if (opts.scope) {
+      const status = readScopeStatus(opts.scope.statusFile);
+      if (status?.scope === "refused") {
+        const err = new Error(status.code ?? "scope_refused");
+        (err as { code?: string }).code = "scope_refused";
+        throw err;
+      }
+    }
     throw error;
   }
 }

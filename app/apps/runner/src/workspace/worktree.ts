@@ -9,6 +9,7 @@ import { git, gitOk, isWorkTree } from "../git/exec";
 import { currentBranch, defaultBranch } from "../git/ops";
 import type { ProcessSupervisor } from "../process/supervisor";
 import { endProcessesInside } from "../process/worktree-processes";
+import { insideAgentFlow } from "../util/af-paths";
 import { prepareClone } from "./clone";
 import { PROJECT_CONFIG_PATH, readProjectConfig } from "./project-config";
 import { pruneWorktrees, removeWorkspace, worktreeState } from "./removal";
@@ -19,6 +20,8 @@ export interface WorkspaceContext {
   home: string;
   supervisor: ProcessSupervisor;
   emit: (event: RunnerEvent) => void;
+  isAfSession?: (sessionId: string) => boolean;
+  isAfWorktree?: (worktreePath: string) => boolean;
 }
 
 /** Short, path-safe form of a session id (worktree directory and default branch name). */
@@ -69,7 +72,10 @@ async function resolveBase(
   let fetched = false;
   const hasOrigin = await gitOk(repo, ["remote", "get-url", "origin"]);
   if (cmd.fetch && hasOrigin) {
-    fetched = await git(repo, ["fetch", "--prune", "origin"], { timeoutMs: 120_000 }).then(
+    fetched = await git(repo, ["fetch", "--prune", "origin"], {
+      timeoutMs: 120_000,
+      sessionId: cmd.sessionId,
+    }).then(
       () => true,
       () => false,
     );
@@ -142,12 +148,16 @@ async function createWorktree(
   await mkdir(dirname(path), { recursive: true });
   const base = await resolveBase(repo, cmd);
   if (cmd.branch && (await branchExists(repo, cmd.branch))) {
-    await git(repo, ["worktree", "add", path, cmd.branch], { timeoutMs: 10 * 60_000 });
+    await git(repo, ["worktree", "add", path, cmd.branch], {
+      timeoutMs: 10 * 60_000,
+      sessionId: cmd.sessionId,
+    });
     return { cwd: path, branch: cmd.branch, created: true };
   }
   const branch = cmd.branch ?? (await uniqueBranch(repo, `codeden/${short}`));
   await git(repo, ["worktree", "add", "--no-track", "-b", branch, path, base], {
     timeoutMs: 10 * 60_000,
+    sessionId: cmd.sessionId,
   });
   return { cwd: path, branch, created: true, newBranch: true };
 }
@@ -234,9 +244,14 @@ export async function prepareWorkspace(
       output: error,
     });
   }
-  const project = target.created && cmd.runProjectSetup !== false ? (config?.setup ?? []) : [];
+  const isAf =
+    (ctx.isAfSession?.(cmd.sessionId) ?? false) ||
+    (ctx.isAfWorktree?.(target.cwd) ?? false) ||
+    insideAgentFlow(target.cwd);
+  const project =
+    !isAf && target.created && cmd.runProjectSetup !== false ? (config?.setup ?? []) : [];
   const held = project.length > 0 && !seen(project, cmd.seenSetups);
-  const commands = [...(held ? [] : project), ...cmd.setupCommands];
+  const commands = isAf ? [] : [...(held ? [] : project), ...cmd.setupCommands];
   let setup: SetupStep[] = [];
   if (commands.length > 0) {
     setup = await runSetup({

@@ -8,6 +8,7 @@ import {
   type UserInput,
   type WorkspaceRequest,
 } from "@codeden/contracts";
+import { readScopeStatus } from "@codeden/providers";
 import type { SandboxService } from "../../execution/sandboxes";
 import { codedenSystemPrompt, MCP_SERVER_NAME } from "../../mcp/prompt";
 import type { McpTokenStore } from "../../mcp/tokens";
@@ -29,6 +30,7 @@ import { slugWords } from "./conflicts";
 import type { ForkStart } from "./fork";
 import { withHandoffBrief } from "./handoff";
 import { ownBranch } from "./own-branch";
+import { clampAutonomyForProvider } from "./permissions";
 import type { SessionRepo } from "./repo";
 import { withSetupNote } from "./setup-failure";
 import { seenSetups, settleSetup } from "./setup-gate";
@@ -107,6 +109,10 @@ export class SessionLauncher {
     try {
       await this.start(sessionId, opts);
     } catch (error) {
+      if (this.isScopeRefused(sessionId, error)) {
+        this.handleScopeRefused(sessionId);
+        return;
+      }
       const code = unansweredCode(error);
       if (code) setUnanswered(this.deps.repo, sessionId, { code, at: new Date().toISOString() });
       this.fail(sessionId, "start", error);
@@ -232,6 +238,7 @@ export class SessionLauncher {
     }
     const project = this.deps.projects.get(session.projectId);
     const runner = runnerForSession(this.deps, session.id);
+    const isAf = Boolean(session.af_run || session.afScope);
     const result = await runner.request(
       {
         name: "workspace.prepare",
@@ -243,6 +250,7 @@ export class SessionLauncher {
         baseRef: session.baseBranch ?? project.defaultBranch ?? undefined,
         setupCommands: [],
         seenSetups: seenSetups(project),
+        ...(isAf ? { runProjectSetup: false } : {}),
       },
       PREPARE_TIMEOUT_MS,
     );
@@ -256,7 +264,7 @@ export class SessionLauncher {
     }));
     return {
       session: updated,
-      setupNote: await settleSetup(this.gate(runner), updated, project, result),
+      setupNote: isAf ? null : await settleSetup(this.gate(runner), updated, project, result),
     };
   }
 
@@ -271,15 +279,39 @@ export class SessionLauncher {
    * (or updated the session's open one), so no second item is raised for the same failure.
    */
   fail(sessionId: string, key: string, error: unknown): void {
+    const found = this.deps.repo.find(sessionId);
+    if (found && (found.session.af_run || found.session.afScope)) {
+      this.handleScopeRefused(sessionId);
+      return;
+    }
     const message = errorMessage(error);
     this.deps.log?.(`session ${sessionId}: ${message}`);
-    const found = this.deps.repo.find(sessionId);
     if (!found) return;
     const session = this.deps.repo.update(sessionId, (s) =>
       s.status === "stopped" ? s : { ...s, status: "failed" },
     );
     if (runnerErrorCode(error) === "open_failed") return;
     this.deps.inbox.raiseRunFailed(session, key, message);
+  }
+
+  private isScopeRefused(sessionId: string, error: unknown): boolean {
+    const found = this.deps.repo.find(sessionId);
+    const scope = found?.session.afScope;
+    if (!scope) return false;
+    const code = runnerErrorCode(error);
+    if (code === "scope_refused") return true;
+    const status = readScopeStatus(scope.statusFile);
+    if (status?.scope === "refused") return true;
+    return false;
+  }
+
+  private handleScopeRefused(sessionId: string): void {
+    this.deps.log?.(`session ${sessionId}: scope execution refused`);
+    this.deps.repo.update(sessionId, (s) => ({
+      ...s,
+      status: "stopped",
+      endedAt: s.endedAt ?? new Date().toISOString(),
+    }));
   }
 
   /**
@@ -372,7 +404,7 @@ export class SessionLauncher {
       cwd: session.cwd,
       model: session.model ?? undefined,
       effort: session.effort ?? undefined,
-      autonomy: session.autonomy,
+      autonomy: clampAutonomyForProvider(session.provider, session.autonomy),
       planMode: session.planMode ?? false,
       resumeToken: session.resumeToken ?? undefined,
       systemPrompt: codedenSystemPrompt(session, project),
@@ -384,6 +416,7 @@ export class SessionLauncher {
       mcpServers,
       ...(ownBranch(session) ? { ownBranch: ownBranch(session) } : {}),
       ...(project?.agentCiEnv === false ? { ciEnv: false } : {}),
+      ...(session.afScope ? { afScope: session.afScope } : {}),
     });
   }
 
@@ -486,6 +519,7 @@ export class SessionLauncher {
     // local one is merely behind (§9); the pull request still targets the default branch.
     const fetch =
       req.fetch ?? (project.kind === "github" && req.mode === "worktree" && !req.baseRef);
+    const isAf = Boolean(session.af_run || session.afScope);
     try {
       const result = await runner.request(
         {
@@ -496,8 +530,9 @@ export class SessionLauncher {
           path,
           branch,
           baseRef,
-          setupCommands: req.setupCommands ?? [],
+          setupCommands: isAf ? [] : (req.setupCommands ?? []),
           seenSetups: seenSetups(project),
+          ...(isAf ? { runProjectSetup: false } : {}),
           ...(fetch ? { fetch: true } : {}),
           ...(fork?.restoreCheckpoint ? { restoreCheckpoint: fork.restoreCheckpoint } : {}),
         },
@@ -509,7 +544,7 @@ export class SessionLauncher {
         branch: result.branch,
         baseBranch: fork ? fork.baseBranch : (baseRef ?? null),
         fallback: null,
-        setupNote: await settleSetup(this.gate(runner), session, project, result),
+        setupNote: isAf ? null : await settleSetup(this.gate(runner), session, project, result),
       };
     } catch (error) {
       // A fork needs its own worktree (the source's code); it never falls back to the root.

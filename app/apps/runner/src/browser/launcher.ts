@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { ownNodeEnv } from "@codeden/providers";
+import { logSpawn, ownNodeEnv } from "@codeden/providers";
 import { type Browser, chromium } from "playwright-core";
 import { CommandError } from "../errors";
 import { VIEWPORT_LIMITS } from "./viewport";
@@ -23,6 +23,7 @@ export interface LaunchOptions {
   /** Default true. */
   headless?: boolean;
   log?: (message: string) => void;
+  sessionId?: string;
 }
 
 export interface LaunchedBrowser {
@@ -99,7 +100,11 @@ const CHROMIUM_ARGS = [
   `--force-device-scale-factor=${VIEWPORT_LIMITS.maxDeviceScaleFactor}`,
 ];
 
-async function launchTarget(target: Target, headless: boolean): Promise<LaunchedBrowser> {
+async function launchTarget(
+  target: Target,
+  headless: boolean,
+  sessionId?: string,
+): Promise<LaunchedBrowser> {
   const browser = await chromium.launch({
     ...(target.channel ? { channel: target.channel } : {}),
     ...(target.executablePath ? { executablePath: target.executablePath } : {}),
@@ -109,7 +114,9 @@ async function launchTarget(target: Target, headless: boolean): Promise<Launched
     handleSIGHUP: false,
     args: [...CHROMIUM_ARGS],
   });
-  return { browser, channel: target.label, pid: await browserPid(browser) };
+  const pid = await browserPid(browser);
+  if (pid) logSpawn(pid, target.label, sessionId);
+  return { browser, channel: target.label, pid };
 }
 
 /** Download Playwright's Chromium build with the bundled playwright-core CLI. */
@@ -118,12 +125,13 @@ export function installChromium(log?: (message: string) => void): Promise<void> 
   const cli = join(dirname(require.resolve("playwright-core/package.json")), "cli.js");
   log?.("downloading Chromium (consented fallback)");
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       process.execPath,
       [cli, "install", "chromium"],
       { windowsHide: true, timeout: 10 * 60_000, env: ownNodeEnv() },
       (error) => (error ? reject(error) : resolve()),
     );
+    logSpawn(child.pid, process.execPath);
   });
 }
 
@@ -141,7 +149,7 @@ export async function launchChromium(opts: LaunchOptions = {}): Promise<Launched
 
   for (const target of targets) {
     try {
-      const launched = await launchTarget(target, headless);
+      const launched = await launchTarget(target, headless, opts.sessionId);
       opts.log?.(`browser: launched ${launched.channel} (pid ${launched.pid})`);
       return launched;
     } catch (error) {
@@ -151,7 +159,7 @@ export async function launchChromium(opts: LaunchOptions = {}): Promise<Launched
 
   if (opts.allowDownloadedChromium) {
     if (!existsSync(chromium.executablePath())) await installChromium(opts.log);
-    return launchTarget({ label: "chromium" }, headless);
+    return launchTarget({ label: "chromium" }, headless, opts.sessionId);
   }
   throw new CommandError(
     "browser_unavailable",

@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import type {
   AgentEvent,
   RunnerCommandOf,
@@ -14,6 +14,7 @@ import { CommandError } from "./errors";
 import { createCheckpoint, nextCheckpointIndex } from "./git/checkpoints";
 import { cwdMissing, isWorkTree } from "./git/exec";
 import { agentSessionOptions } from "./session-env";
+import { canonicalPath, insideAgentFlow, isPathWithin } from "./util/af-paths";
 
 export { CommandError };
 
@@ -24,6 +25,7 @@ interface Hosted {
   rootThreadId: string | undefined;
   cwd: string;
   checkpoints: boolean;
+  afScope?: boolean;
   /** Serializes checkpoint writes for this session. */
   checkpointChain: Promise<void>;
   /** Why the session is closing, reported with its exit event. */
@@ -56,6 +58,8 @@ export class SessionHost {
   private readonly sessions = new Map<string, Hosted>();
   /** Sessions a `start` is opening, until they are hosted. */
   private readonly opening = new Set<string>();
+  private readonly afSessionIds = new Set<string>();
+  private readonly afWorktrees = new Set<string>();
 
   constructor(
     private readonly registry: ProviderRegistry,
@@ -82,6 +86,21 @@ export class SessionHost {
     return [...this.sessions.values()].filter((h) => h.state === "running").length;
   }
 
+  registerAfSession(sessionId: string, worktreePath?: string): void {
+    this.afSessionIds.add(sessionId);
+    if (worktreePath) this.afWorktrees.add(canonicalPath(worktreePath));
+  }
+
+  isAfSession(sessionId: string): boolean {
+    return this.afSessionIds.has(sessionId) || Boolean(this.sessions.get(sessionId)?.afScope);
+  }
+
+  isAfWorktree(path: string): boolean {
+    if (insideAgentFlow(path)) return true;
+    for (const worktree of this.afWorktrees) if (isPathWithin(worktree, path)) return true;
+    return false;
+  }
+
   /**
    * Open a provider session and host it. A session that is hosted, or still being opened by
    * an earlier start, is refused with `session_exists`: a second open would run the
@@ -100,6 +119,14 @@ export class SessionHost {
           (available.length > 0 ? ` (available: ${available.join(", ")})` : ""),
       );
     }
+    if (cmd.options.afScope) {
+      this.registerAfSession(cmd.sessionId, cmd.options.cwd);
+      if (cmd.options.afScope.statusFile && existsSync(cmd.options.afScope.statusFile)) {
+        try {
+          unlinkSync(cmd.options.afScope.statusFile);
+        } catch {}
+      }
+    }
     // A folder that isn't there (a host path sent to a sandbox, a removed worktree) is named as
     // such instead of failing later as a provider's `spawn ENOENT`.
     if (!existsSync(cmd.options.cwd)) throw cwdMissing(cmd.options.cwd);
@@ -112,6 +139,20 @@ export class SessionHost {
         opened = await adapter.openSession(agentSessionOptions(cmd.options));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        const isRefused =
+          (error instanceof CommandError && error.code === "scope_refused") ||
+          (error as { code?: string }).code === "scope_refused" ||
+          message.includes("scope_refused");
+        if (isRefused) {
+          this.emit({
+            kind: "session.process",
+            sessionId: cmd.sessionId,
+            state: "exited",
+            exitCode: 2,
+            reason: "ended",
+          });
+          throw new CommandError("scope_refused", `Scope execution refused: ${message}`);
+        }
         // How the provider classified it (a CLI too old, not signed in): the server keeps new
         // work off the provider instead of trying it again.
         const kind = error instanceof ProviderSessionError ? error.kind : undefined;
@@ -123,7 +164,8 @@ export class SessionHost {
         });
         throw new CommandError("open_failed", `Could not open the session: ${message}`);
       }
-      const checkpoints = cmd.checkpoints !== false && (await isWorkTree(cmd.options.cwd));
+      const checkpoints =
+        cmd.checkpoints !== false && !cmd.options.afScope && (await isWorkTree(cmd.options.cwd));
       hosted = {
         providerId: cmd.providerId,
         session: opened,
@@ -131,6 +173,7 @@ export class SessionHost {
         rootThreadId: undefined,
         cwd: cmd.options.cwd,
         checkpoints,
+        afScope: Boolean(cmd.options.afScope),
         checkpointChain: Promise.resolve(),
         drainInterrupted: false,
         turnCutOff: false,
@@ -346,10 +389,12 @@ export class SessionHost {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const isAf = Boolean(hosted.afScope);
       this.emit({
         kind: "session.process",
         sessionId,
-        state: "crashed",
+        state: isAf ? "exited" : "crashed",
+        ...(isAf ? { exitCode: 1, reason: "ended" } : {}),
         error: { code: "provider_crashed", message },
       });
     } finally {

@@ -81,7 +81,7 @@ function PreviewRow({
 }) {
   const a = item.automation;
   const action = a?.action;
-  const level = action?.type === "start_session" ? (action.autonomy ?? "auto") : null;
+  const level = action?.type === "start_session" ? (action.autonomy ?? "supervised") : null;
   const text =
     action?.type === "start_session"
       ? action.prompt

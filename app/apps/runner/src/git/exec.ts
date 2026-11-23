@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { GitCredential } from "@codeden/contracts";
+import { logSpawn } from "@codeden/providers";
 import { CommandError } from "../errors";
 import { childEnv } from "../process/env";
 import { killTree } from "../process/tree";
@@ -17,6 +18,7 @@ export interface GitOptions {
   okCodes?: number[];
   /** A brokered credential for this git process only (`./credentials`). */
   credential?: GitCredential;
+  sessionId?: string;
 }
 
 export interface GitResult {
@@ -67,6 +69,7 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise
       }),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    logSpawn(child.pid, "git", opts.sessionId);
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let timedOut = false;

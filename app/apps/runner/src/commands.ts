@@ -5,7 +5,12 @@ import type {
   RunnerCommandResult,
   RunnerEvent,
 } from "@codeden/contracts";
-import { FORK_POINT_MISSING, type ProviderRegistry, refreshProcessPath } from "@codeden/providers";
+import {
+  FORK_POINT_MISSING,
+  type ProviderRegistry,
+  refreshProcessPath,
+  withSession,
+} from "@codeden/providers";
 import type { BrowserCommandHandlers } from "./browser";
 import { CommandError } from "./errors";
 import {
@@ -62,6 +67,15 @@ type AnyResult = RunnerCommandResult<RunnerCommand["name"]>;
 
 /** Execute one server command (§4.3). Throws `CommandError` for expected failures. */
 export async function executeCommand(core: RunnerCore, command: RunnerCommand): Promise<AnyResult> {
+  const sessionId =
+    "sessionId" in command && typeof command.sessionId === "string" ? command.sessionId : undefined;
+  if (sessionId) {
+    return withSession(sessionId, () => executeCommandInner(core, command));
+  }
+  return executeCommandInner(core, command);
+}
+
+async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Promise<AnyResult> {
   const { host, journal, registry, terminals } = core;
   switch (command.name) {
     case "runner.status":
@@ -113,6 +127,7 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
         );
       }
       const model = command.model ?? utility.defaultModel;
+      if (command.sessionId && host.isAfSession(command.sessionId)) return { text: "", model };
       const text = await utility.runOneShot({
         prompt: command.prompt,
         system: command.system,
@@ -163,6 +178,8 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
         home: core.home,
         supervisor: core.supervisor,
         emit: core.emit,
+        isAfSession: (id) => host.isAfSession(id),
+        isAfWorktree: (p) => host.isAfWorktree(p),
       });
     case "workspace.remove":
       return removeWithLeftovers(command, {
@@ -218,8 +235,12 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
       await terminals.close(command.ptyId);
       return {};
 
-    case "check.run":
+    case "check.run": {
+      if (host.isAfSession(command.sessionId) || host.isAfWorktree(command.cwd)) {
+        throw new CommandError("unsupported", "Checks are disabled for af sessions");
+      }
       return core.checks.run(command);
+    }
     case "check.cancel":
       return { cancelled: core.checks.cancel(command.sessionId) };
 
@@ -280,6 +301,17 @@ export async function executeCommand(core: RunnerCore, command: RunnerCommand): 
     default: {
       // Only `browser.*` commands reach here (checked by the type below).
       const browserCommand: Extract<RunnerCommand, { name: `browser.${string}` }> = command;
+      const sessionId =
+        "sessionId" in browserCommand && typeof browserCommand.sessionId === "string"
+          ? browserCommand.sessionId
+          : undefined;
+      const cwd =
+        "cwd" in browserCommand && typeof browserCommand.cwd === "string"
+          ? browserCommand.cwd
+          : undefined;
+      if ((sessionId && host.isAfSession(sessionId)) || (cwd && host.isAfWorktree(cwd))) {
+        throw new CommandError("unsupported", "Browser is disabled for af sessions");
+      }
       return core.browser.execute(browserCommand);
     }
   }

@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { RunnerLock } from "@codeden/contracts";
-import { ownNodeEnv } from "@codeden/providers";
+import { logSpawn, ownNodeEnv } from "@codeden/providers";
 import { isProcessAlive, readLiveRunnerLock } from "./lock";
 
 /** How to start the runner process. */
@@ -60,6 +60,7 @@ function spawnRunnerChild(config: RunnerLaunchConfig, home: string): ChildProces
       // In the desktop app `process.execPath` is the Electron binary: run it as Node.js (§17).
       env: config.command === process.execPath ? ownNodeEnv(env) : env,
     });
+    logSpawn(child.pid, config.command);
     // A failed spawn (missing command) is reported through `exit` below, never thrown later.
     child.on("error", () => undefined);
     child.unref();

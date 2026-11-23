@@ -448,7 +448,7 @@ describe("entities", () => {
 describe("settings", () => {
   it("parses an empty object into complete defaults", () => {
     const s = Settings.parse({});
-    expect(s.autonomy.default).toBe("auto");
+    expect(s.autonomy.default).toBe("supervised");
     expect(s.voice.readAloud.enabled).toBe(false);
     expect(s.imageGeneration.engine).toBe("auto");
     expect(s.utilityModel.jobs.followups).toBe(true);

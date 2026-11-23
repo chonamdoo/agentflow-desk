@@ -9,6 +9,7 @@ import { ImageEngineRegistry } from "@codeden/providers";
 import { createAdaptorServer, upgradeWebSocket } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
+import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "./af/legacy-guard";
 import {
   type AfdeskFlagOverrides,
   isAfdeskFeatureEnabled,
@@ -41,6 +42,7 @@ import {
 } from "./runner/launcher";
 import { loopbackOrigins, securityMiddleware } from "./security";
 import { type AppServices, createServices, type ServicesOptions } from "./services/container";
+import { ServiceError } from "./services/errors";
 import { type Exec, runTool } from "./services/exec";
 import { FILE_RESET_NOTICES, reportFileReset } from "./services/file-reset-notice";
 import { SearchBackfill } from "./services/search/backfill";
@@ -160,6 +162,7 @@ export interface StartServerOptions {
   /** Network interfaces for the address list (tests). */
   networkInterfaces?: () => InterfaceMap;
   afdeskFlags?: AfdeskFlagOverrides;
+  afLegacyGuard?: AfLegacyRouteGuard;
   log?: (message: string) => void;
 }
 
@@ -274,6 +277,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     autoRetry: opts.autoRetry,
     gitBroker: opts.gitBroker,
     afdeskFlags: opts.afdeskFlags,
+    afLegacyGuard: opts.afLegacyGuard,
     log,
   });
   // Find out early whether `generate_image` can be offered to agents.
@@ -304,7 +308,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // The HTTP server never listens itself: `HttpListener` hands it connections, so network
   // access can move between 127.0.0.1 and 0.0.0.0 without touching open connections.
   const httpServer = createAdaptorServer({ fetch: app.fetch, websocket: { server: wss } });
-  const listener = new HttpListener(httpServer as import("node:http").Server);
+  const listener = new HttpListener(
+    httpServer as import("node:http").Server,
+    isAfdeskFeatureEnabled(flags, "remoteAccess"),
+  );
   const network = new NetworkAccess({
     store: new RemoteAccessStore(paths.remoteAccess, Date.now, (reset) =>
       reportFileReset(reset, FILE_RESET_NOTICES.remoteAccess, { store, log }),
@@ -361,6 +368,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     "/ws",
     upgradeWebSocket(() => hub.handlers()),
   );
+  const afGuard = opts.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const terminals = new TerminalBridge({
     runner: services.runner,
     runners,
@@ -368,6 +376,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       const session = sessionId ? services.sessionRepo.find(sessionId)?.session : undefined;
       return session ? sessionWorkdir(session) : paths.home;
     },
+    legacyGuard: afGuard,
     log,
   });
   const stopTerminalEvents = store.subscribe((events) => terminals.onEvents(events));
@@ -375,6 +384,25 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     const query = TerminalQuery.safeParse(c.req.query());
     if (!query.success)
       return c.json({ error: { code: "bad_request", message: "Invalid terminal query" } }, 400);
+    if (!query.data.ptyId) {
+      const explicitCwd = c.req.query("cwd");
+      const session = query.data.sessionId
+        ? services.sessionRepo.find(query.data.sessionId)?.session
+        : undefined;
+      const candidateCwds = [
+        ...(explicitCwd ? [explicitCwd] : []),
+        ...(session?.worktreePath ? [session.worktreePath] : []),
+        ...(session ? [session.cwd] : !explicitCwd ? [paths.home] : []),
+      ];
+      try {
+        for (const candidate of candidateCwds) afGuard.assertTerminalOpenAllowed(candidate);
+      } catch (error) {
+        if (error instanceof ServiceError) {
+          return c.json({ error: { code: error.code, message: error.message } }, error.status);
+        }
+        throw error;
+      }
+    }
     return upgradeWebSocket(() => terminals.handlers(query.data))(c, next);
   });
   const browserBridge = mountBrowserSockets(app, services, log);
