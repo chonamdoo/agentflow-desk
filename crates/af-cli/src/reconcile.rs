@@ -7900,6 +7900,10 @@ fn reconcile_repo_internal(
     match reconcile_request_cleanups(common, dl) {
         Ok(initial_reqs) if !initial_reqs.is_empty() => {
             sweep_tombstoned_requests_until(leader, common, dl, None);
+            let committed = control::cleanup_empty_committed_start_scopes(common, None, dl);
+            if committed.removed {
+                push_done_once(all_done, "start_scope");
+            }
             match reconcile_request_cleanups(common, dl) {
                 Ok(remaining_reqs) if remaining_reqs.is_empty() => {
                     push_done_once(all_done, "start_scope");
