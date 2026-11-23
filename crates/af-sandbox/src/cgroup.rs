@@ -21,6 +21,7 @@ pub const SCOPE_SCHEMA: u32 = 1;
 
 /// Execution scope grade (M0 supports Grade A only; CONTRACTS.md §4.1).
 pub const GRADE_A: &str = "A";
+pub const GRADE_C: &str = "C";
 
 /// Parsed representation of `<state>/scope.json` and `<run_dir>/scope.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,8 +156,15 @@ pub(crate) fn read_scope_json_validated(
         Err(e) if allow_missing_dir && e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    read_scope_json_in_dir(&dir_fd, require_state_root)
+}
+
+pub fn read_scope_json_in_dir(
+    dir_fd: &OwnedFd,
+    require_state_root: bool,
+) -> io::Result<Option<ScopeJson>> {
     let fd = match openat(
-        &dir_fd,
+        dir_fd,
         c"scope.json",
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -185,7 +193,7 @@ pub(crate) fn read_scope_json_validated(
             format!("unsupported scope.json schema {}", cfg.schema),
         ));
     }
-    if cfg.grade != GRADE_A {
+    if cfg.grade != GRADE_A && cfg.grade != GRADE_C {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("unsupported scope grade {:?}", cfg.grade),
@@ -222,10 +230,12 @@ mod linux {
         AtFlags, Dir, FileType, Mode, OFlags, fstat, fstatfs, fsync, lstat, mkdirat, open, openat,
         renameat, statat, unlinkat,
     };
+    use rustix::process::{PidfdFlags, getpid, pidfd_open};
 
     use super::{
-        DIR_NOFOLLOW_FLAGS, GRADE_A, InitError, SCOPE_SCHEMA, ScopeJson, open_base_dir,
+        DIR_NOFOLLOW_FLAGS, GRADE_A, GRADE_C, InitError, SCOPE_SCHEMA, ScopeJson, open_base_dir,
         open_dir_nofollow, read_scope_json_validated, split_abs_normal_components,
+        validate_abs_no_parent,
     };
 
     const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
@@ -1780,6 +1790,12 @@ mod linux {
             else {
                 return Ok(None);
             };
+            if cfg.grade != GRADE_A {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("Root requires Grade A scope, found {:?}", cfg.grade),
+                ));
+            }
             let (root_fd, actual_path, mnt_id) = open_verified_cgroup2_root(&cfg.root)?;
             Ok(Some(Root {
                 dir: root_fd,
@@ -1804,6 +1820,12 @@ mod linux {
             else {
                 return Ok(None);
             };
+            if cfg.grade != GRADE_A {
+                return Err(InitError::NoScope(format!(
+                    "Root requires Grade A scope, found {:?}",
+                    cfg.grade
+                )));
+            }
             check_delegate_keeper(&cfg)?;
             check_grade_a_non_mutating(Path::new("/proc/locks"), crate::probe(), true)?;
             match open_verified_cgroup2_root(&cfg.root) {
@@ -1923,6 +1945,44 @@ mod linux {
                 )?;
             }
             Ok(())
+        }
+
+        pub fn init_grade_c(
+            state: &Path,
+            root: Option<&Path>,
+        ) -> Result<(PathBuf, String, Option<String>), InitError> {
+            let root_path = root.unwrap_or(state).to_path_buf();
+            validate_abs_no_parent(&root_path, "root")
+                .map_err(|error| InitError::NoScope(error.to_string()))?;
+            let pidfd = pidfd_open(getpid(), PidfdFlags::empty()).map_err(|error| {
+                InitError::NoScope(format!("Grade C requires pidfd_open: {error}"))
+            })?;
+            // SAFETY: 자기 pidfd에 신호 번호 0을 전달해 지원 여부만 확인한다.
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    0,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            } != 0
+            {
+                let error = io::Error::last_os_error();
+                return Err(InitError::NoScope(format!(
+                    "Grade C requires pidfd_send_signal: {error}"
+                )));
+            }
+            let cfg = ScopeJson {
+                schema: SCOPE_SCHEMA,
+                root: root_path.clone(),
+                grade: GRADE_C.to_owned(),
+                delegated: false,
+                state_root: None,
+                path_env: None,
+            };
+            write_scope_json(state, &cfg, || {}).map_err(InitError::Io)?;
+            Ok((root_path, GRADE_C.to_owned(), None))
         }
 
         pub fn path(&self) -> &Path {
@@ -3102,6 +3162,15 @@ mod stub {
         pub fn init_checked(_state: &Path, _root: Option<&Path>) -> Result<Root, InitError> {
             Err(InitError::NoScope(
                 "cgroups v2 are only supported on Linux".to_owned(),
+            ))
+        }
+
+        pub fn init_grade_c(
+            _state: &Path,
+            _root: Option<&Path>,
+        ) -> Result<(PathBuf, String, Option<String>), InitError> {
+            Err(InitError::NoScope(
+                "Grade C is only supported on Linux".to_owned(),
             ))
         }
 
