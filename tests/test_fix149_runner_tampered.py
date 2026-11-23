@@ -342,10 +342,10 @@ def test_controls_c4_c5_c6_c7_c8_and_c13(af_bin: Path, tmp_path: Path):
         af_bin,
         tmp_path / "c5",
         {"pytest.ini": "[pytest]\n"},
-        base={"scripts/g.sh": "#!/bin/sh\nexit 0\n"},
-        gates=[vh.gate("sh", ["sh", "scripts/g.sh"])],
+        base={"scripts/g.py": "pass\n"},
+        gates=[vh.gate("sh", ["python3", "scripts/g.py"])],
         provision=[],
-        judge_inputs=["scripts/g.sh"],
+        judge_inputs=["scripts/g.py"],
     )
     _assert_tampered(c5, "pytest.ini")
 

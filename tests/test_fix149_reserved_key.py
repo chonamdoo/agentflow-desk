@@ -25,8 +25,8 @@ def test_composition_prompt_ref_rejects_reserved_key(af_bin: Path, tmp_path: Pat
     src = (REPO_ROOT / "assets" / "compositions" / "core-stage1" / "1.yaml").read_text(encoding="utf-8")
     assert "prompts/work.md" in src
     bad = sh.write(tmp_path / "bad-comp.yaml", src.replace("prompts/work.md", RESERVED_KEY))
-    proc = sh.af(bh.Repo(tmp=tmp_path, home=tmp_path, leader=tmp_path, af_bin=af_bin),
-                 "decl", "check", "composition", str(bad), binary=af_bin)
+    rp = sh.setup(af_bin, tmp_path)
+    proc = sh.af(rp, "decl", "check", "composition", str(bad))
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert RESERVED_KEY in (proc.stdout + proc.stderr)
 

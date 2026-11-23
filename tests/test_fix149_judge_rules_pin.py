@@ -97,11 +97,23 @@ def test_judge_rules_compat_enforced_from_ledger_only_and_allows_status_abort_re
 
     plan_file = tmp_path / "plan.json"
     plan_file.write_text(json.dumps(sh.plan_body()), encoding="utf-8")
-    res_plan = sh.af(rp, "plan", "--run", run, "--file", str(plan_file))
+    res_plan = sh.af(rp, "plan", "submit", str(plan_file), "--run", run)
     assert res_plan.returncode == 2
     assert "judge_rules" in res_plan.stderr and "plan refused" in res_plan.stderr, res_plan.stderr
 
-    res_spec = sh.af(rp, "spec", "--run", run, "--spec", str(sh.spec_file(rp)))
+    res_spec = sh.af(
+        rp,
+        "spec",
+        "confirm",
+        "--worktree",
+        body["ws"]["name"],
+        "--run",
+        run,
+        "--spec-rev",
+        "1",
+        "--delta",
+        "0" * 64,
+    )
     assert res_spec.returncode == 2
     assert "incompatible judge_rules" in res_spec.stderr, res_spec.stderr
 
@@ -109,7 +121,7 @@ def test_judge_rules_compat_enforced_from_ledger_only_and_allows_status_abort_re
     assert res_render.returncode == 2
     assert "render bytes belong to the run's judge_rules" in res_render.stderr, res_render.stderr
 
-    res_managed = sh.af(rp, "run-tasks", "--run", run)
+    res_managed = sh.af(rp, "run-tasks", "--run", run, "--provider", "claude")
     assert res_managed.returncode != 0
     assert "managed run judge_rules mismatch" in res_managed.stderr, res_managed.stderr
 

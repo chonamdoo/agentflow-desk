@@ -71,6 +71,7 @@ def test_u5_dirty_and_untracked_declaration_banner_in_stack_check_and_start(af_b
         vh.profile_yaml([vh.gate("unit", ["python3", "gate.py"])], judge_inputs=["gate.py"]),
     )
     sh.team(rp, "schema: 1\nstacks:\n  - {id: main, profile: fixture, root: .}\n")
+    rp.git("add", "-f", ".agent-flow/profiles/fixture.yaml")
     sh.commit_all(rp, "clean declarations")
 
     rc_clean, check_clean = _stack_check(rp)

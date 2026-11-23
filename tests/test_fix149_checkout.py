@@ -27,12 +27,15 @@ def test_gl1_and_gl2_tracked_symlink_materializes_as_regular_file_without_checko
     af_bin: Path, tmp_path: Path
 ):
     """원장 해당 없음 — #149 G-L1·G-L2: 추적 symlink는 verify checkout에 대상 문자열을 담은 일반 파일로 생성되며 `checkout_changed` 오탐 없이 green이다."""
-    gate_script = "\n".join([
-        "import os, pathlib",
-        "p = pathlib.Path('docs/link')",
-        "assert not os.path.islink(p), 'expected regular file, got symlink'",
-        "assert p.read_text(encoding='utf-8') == '../README.md'",
-    ]) + "\n"
+    gate_script = vh.gate_script(
+        "\n".join([
+            "import os, pathlib",
+            "p = pathlib.Path('../docs/link')",
+            "assert not os.path.islink(p), 'expected regular file, got symlink'",
+            "assert p.read_text(encoding='utf-8') == '../README.md'",
+            "junit([('test_flag', 'passed')])",
+        ])
+    )
     paths = rh.write_fixture(tmp_path)
     rp = sh.setup(af_bin, tmp_path, files={"svc/gate.py": gate_script, "README.md": "ok\n"}, install_args=rh.install_args(paths))
     link = rp.leader / "docs/link"

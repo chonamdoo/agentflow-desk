@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import ledger_fixture as lf
+import review_helpers as rh
 import start_helpers as sh
 import verify_helpers as vh
 
@@ -30,20 +31,24 @@ def af_seam_bin() -> Path:
 
 
 def _setup_single(af_bin: Path, tmp_path: Path, *, extra_files: dict[str, str] | None = None):
+    paths = rh.write_fixture(tmp_path)
     rp, body = vh.setup(
         af_bin,
         tmp_path,
         [vh.gate("test", ["python3", "gate.py"])],
-        files={"gate.py": "pass\n", **(extra_files or {})},
+        files={"gate.py": rh.PASS_GATE, **(extra_files or {})},
+        install_args=rh.install_args(paths),
         judge_inputs=["gate.py"],
     )
+    rh.config(tmp_path, {})
     return rp, body
 
 
 def test_1_to_7_and_12_reservation_batch_order_probes_reverify_and_task(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — #149 U16 (1)·(2)·(3)·(4)·(5)·(6)·(7)·(12): verify 예약은 `[integrity, incomplete...]`를 원자 batch로 쓰고 kill 전엔 0건이며 probe·지연 RED·task는 integrity를 쓰지 않고 review 재검증은 새 SHA마다 integrity를 쓴다."""
     rp, body = _setup_single(af_bin, tmp_path / "atomic")
-    head = vh.work(rp, body, {"a.txt": "1\n"})
+    rh.config(tmp_path / "atomic", {"*": {"stdout": "## Review\nNeeds changes.\n\nverdict: request-changes\n"}})
+    head = vh.work(rp, body, {"flag.txt": "x\n", "a.txt": "1\n"})
     expected_tree = rp.git("rev-parse", f"{head}^{{tree}}", cwd=vh.ws(body)).strip()
 
     killed = vh.cont(rp, body, extra_env={"AF_TEST_KILL_BEFORE": "evidence.integrity"})
@@ -69,7 +74,7 @@ def test_1_to_7_and_12_reservation_batch_order_probes_reverify_and_task(af_bin: 
         rp_probe.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
         vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]),
     )
-    b_probe, _ = sh.ok_start(rp_probe, "--composition", "bugfix@1", "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp_probe)))
+    b_probe, _ = sh.ok_start(rp_probe, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp_probe)), composition="bugfix@1")
     sh.to_work(rp_probe, b_probe["run"], ws=sh.ws_of(b_probe))
     sha_a = vh.work(rp_probe, b_probe, {"tests/test_repro.py": "pass\n"})
     sh.cont(rp_probe, b_probe["run"])
@@ -109,7 +114,7 @@ def test_8_double_triple_quadruple_and_9_missing_integrity_status(af_bin: Path, 
     """원장 해당 없음 — #149 U16 (8″)·(8‴)·(8⁗)·(9): 커밋 후 kill 중복 없음, `jobs[i]` incomplete seq, integrity 삭제 변조 시 done 불가 + status 안내."""
     rp, body = _setup_single(af_bin, tmp_path)
     run = body["run"]
-    head = vh.work(rp, body, {"a.txt": "1\n"})
+    head = vh.work(rp, body, {"flag.txt": "x\n", "a.txt": "1\n"})
     killed = vh.cont(rp, body, extra_env={"AF_TEST_KILL_AFTER": "evidence.verify"})
     assert killed.returncode == -9
     records_after = vh.records(rp, body)
@@ -123,7 +128,7 @@ def test_8_double_triple_quadruple_and_9_missing_integrity_status(af_bin: Path, 
     recs = lf.read_records(ledger)
     stripped = []
     for rec in recs:
-        if rec["type"] == "evidence.integrity":
+        if rec["type"] in ("evidence.integrity", "run.done"):
             continue
         item = {"ts": rec["ts"], "actor": rec["actor"], "type": rec["type"], "payload": rec["payload"], "schema": rec["schema"]}
         if "task" in rec:
@@ -142,7 +147,7 @@ def test_8_double_triple_quadruple_and_9_missing_integrity_status(af_bin: Path, 
 def test_8_fifth_reservation_dir_fsync_failure_seam_resumes_without_duplicate(af_seam_bin: Path, tmp_path: Path):
     """원장 해당 없음 — #149 U16 (8⁵): rename 뒤 디렉터리 fsync 실패 seam 시 오류로 끝나고 재진입이 원장 재독으로 integrity 중복 없이 진행한다."""
     rp, body = _setup_single(af_seam_bin, tmp_path)
-    head = vh.work(rp, body, {"a.txt": "1\n"})
+    head = vh.work(rp, body, {"flag.txt": "x\n", "a.txt": "1\n"})
     err = vh.cont(rp, body, extra_env={"AF_TEST_VERIFY_RESERVATION_FAULT": "after_rename"})
     assert err.returncode != 0
     vh.cont(rp, body)
@@ -153,7 +158,7 @@ def test_10_f9_pre_lock_barrier_writes_singleton_integrity_batch_when_members_em
     """원장 해당 없음 — #149 U16 (10) F9: verify job 선택 뒤 예약 lock 재독 전 다른 continue가 member를 확정하면 `members == 0`에서도 `[integrity]` 한 건 batch를 써서 `done`에 도달한다."""
     rp, body = _setup_single(af_seam_bin, tmp_path)
     run = body["run"]
-    head = vh.work(rp, body, {"a.txt": "1\n"})
+    head = vh.work(rp, body, {"flag.txt": "x\n", "a.txt": "1\n"})
     barrier = tmp_path / "f9-barrier"
     barrier.mkdir()
 

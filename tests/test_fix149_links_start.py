@@ -16,7 +16,8 @@ def _commit_symlink(rp, rel: str, target: str) -> None:
     if link.exists() or link.is_symlink():
         link.unlink()
     os.symlink(target, link)
-    sh.commit_all(rp, f"symlink {rel}")
+    rp.git("add", "-f", rel)
+    rp.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", f"symlink {rel}")
 
 
 def _commit_gitlink(rp, rel: str) -> None:

@@ -433,15 +433,6 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
     if let Err((msg, code)) = crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock) {
         return answer(if code == 2 { "superseded" } else { "unknown" }, &msg, code);
     }
-    if reference(&run, &read, request.action.kind()) != request.expected
-        || runsel::ended(&read.ledger.records)
-    {
-        return answer(
-            "superseded",
-            "original action changed; no next action attempted",
-            2,
-        );
-    }
     if pinned_kit(&read.ledger.records).is_some_and(|v| v != VERSION) {
         return answer("rejected", "run belongs to a different kit version", 2);
     }
@@ -449,6 +440,15 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
         return answer(
             "rejected",
             &format!("run belongs to incompatible judge_rules (post-lock): {reason}"),
+            2,
+        );
+    }
+    if reference(&run, &read, request.action.kind()) != request.expected
+        || runsel::ended(&read.ledger.records)
+    {
+        return answer(
+            "superseded",
+            "original action changed; no next action attempted",
             2,
         );
     }

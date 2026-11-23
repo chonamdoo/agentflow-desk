@@ -14,7 +14,7 @@ import verify_helpers as vh
 
 
 def _setup_svc_repo(af_bin: Path, tmp_path: Path, *, extra_files: dict[str, str] | None = None, links: dict[str, str] | None = None):
-    files = {"svc/gate.py": "pass\n", "svc/x.txt": "1\n", "README.md": "base\n", **(extra_files or {})}
+    files = {"svc/gate.py": rh.PASS_GATE, "svc/x.txt": "1\n", "README.md": "base\n", **(extra_files or {})}
     paths = rh.write_fixture(tmp_path)
     rp = sh.setup(af_bin, tmp_path, files=files, install_args=rh.install_args(paths))
     for rel, target in (links or {}).items():
@@ -34,6 +34,7 @@ def _run_worker(rp, body, env, mutate):
     ws = vh.ws(body)
     mutate(ws)
     (ws / "flag.txt").write_text("x\n", encoding="utf-8")
+    (ws / "svc/flag.txt").write_text("x\n", encoding="utf-8")
     rp.git("add", "-A", cwd=ws)
     rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "worker", cwd=ws)
     vh.attest_handoff(rp, body)
@@ -93,9 +94,11 @@ def test_rl9_run_gitlink_added_outside_root_flags_runner_tampered(af_bin: Path, 
     rp, body, env = _setup_svc_repo(af_bin, tmp_path / "repo")
     ws = vh.ws(body)
     (ws / "flag.txt").write_text("x\n", encoding="utf-8")
+    (ws / "svc/flag.txt").write_text("x\n", encoding="utf-8")
     rp.git("update-index", "--add", "--cacheinfo", f"160000,{oid},shared/submod", cwd=ws)
-    rp.git("add", "flag.txt", cwd=ws)
+    rp.git("add", "flag.txt", "svc/flag.txt", cwd=ws)
     rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "gitlink", cwd=ws)
+    (ws / "shared/submod").mkdir(parents=True, exist_ok=True)
     vh.attest_handoff(rp, body)
     head = rp.git("rev-parse", "HEAD", cwd=ws)
     res = vh.cont(rp, body, extra_env=env)
