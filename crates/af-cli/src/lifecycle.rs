@@ -5742,6 +5742,12 @@ pub fn pause_cmd(opts: &PauseOpts, request_lock: &mut Option<scope::PauseRequest
     if let Some(err) = scope_verb_refusal("pause", scope_cls, scope_detail, &run) {
         return Err(err);
     }
+    if principal::derive_scoped(Some(&w.common), Some(&run)) != Principal::Human {
+        return Err((
+            "needs_human: pause requires a human principal (CONTRACTS.md §5.3)".to_owned(),
+            2,
+        ));
+    }
 
     let cause = opts.cause.as_deref().unwrap_or("user");
     let dl = Instant::now() + Duration::from_secs(20);
@@ -5878,6 +5884,12 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     let (scope_cls, scope_detail) = principal::classify_scope_detail(Some(&w.common), Some(&run));
     if let Some(err) = scope_verb_refusal("resume", scope_cls, scope_detail, &run) {
         return Err(err);
+    }
+    if principal::derive_scoped(Some(&w.common), Some(&run)) != Principal::Human {
+        return Err((
+            "needs_human: resume requires a human principal (CONTRACTS.md §5.3)".to_owned(),
+            2,
+        ));
     }
 
     crate::reconcile::sweep_current_repo();
