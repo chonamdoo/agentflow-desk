@@ -280,7 +280,10 @@ pub fn diagnose_run_state(
     let raw = match ledger_bytes {
         Some(b) => b,
         None => {
-            bytes_storage = fs::read(run_dir.join("ledger.jsonl")).unwrap_or_default();
+            bytes_storage = af_install::fsutil::read_regular(&run_dir.join("ledger.jsonl"))
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             &bytes_storage
         }
     };

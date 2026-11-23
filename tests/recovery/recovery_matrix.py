@@ -80,7 +80,8 @@ REASONS: dict[str, dict] = {
         "test_revision::test_recovery_matrix_revision_cap_row"]),
     # 재평가형(환경·관측)
     "io": row(RESUME, ["env", "continue"], [
-        "test_ledger::test_an_unreadable_bundle_copy_is_io_and_the_same_run_resumes"]),
+        "test_ledger::test_an_unreadable_bundle_copy_is_io_and_the_same_run_resumes",
+        "test_recovery_matrix::test_an_unreadable_regular_ledger_is_io_and_resumes_after_env_fix"]),
     "drift_unmeasured": row(RESUME, ["env", "continue"], [
         "test_start_review::test_unmeasured_leader_is_a_ledger_fact_that_replay_reproduces",
         "test_worktree::test_git_failure_is_fail_closed_not_an_empty_fact"]),
