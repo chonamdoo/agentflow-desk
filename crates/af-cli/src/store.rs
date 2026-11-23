@@ -1250,15 +1250,6 @@ impl RunDir {
         }
     }
 
-    fn replace_ledger(
-        &self,
-        lock: &RunLock,
-        bytes: &[u8],
-        before_rename: impl FnOnce() -> Result<Option<CommitGateLock>, AppendError>,
-    ) -> Result<(), AppendError> {
-        self.replace_ledger_with_fault(lock, bytes, false, before_rename)
-    }
-
     fn replace_ledger_with_fault(
         &self,
         lock: &RunLock,
@@ -1374,15 +1365,20 @@ impl RunDir {
         }
         #[cfg(feature = "test-seams")]
         if target == LEDGER
-            && (std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename")
-                || (reservation_fault && crate::seams::verify_reservation_after_rename_fault()))
+            && std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename")
         {
             return Err(AppendError::DurabilityPending(io::Error::other(
                 "injected command directory sync failure",
             )));
         }
-        #[cfg(not(feature = "test-seams"))]
-        let _ = reservation_fault;
+        if target == LEDGER
+            && reservation_fault
+            && crate::seams::verify_reservation_after_rename_fault()
+        {
+            return Err(AppendError::DurabilityPending(io::Error::other(
+                "injected command directory sync failure",
+            )));
+        }
         if let Err(e) = fsync(&self.dir) {
             return Err(AppendError::DurabilityPending(e.into()));
         }
