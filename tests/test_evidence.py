@@ -128,8 +128,8 @@ junit([('test_rel', 'passed')])
 
 def test_verify_commands_come_from_pinned_profile_gates_only(af_bin: Path, tmp_path: Path):
     """원장 #96 — 유지(build/test/lint 명령은 활성 profile gate 선언에서 해석하고 임의 명령으로 대체하지 않는다 — worker가 돌린 명령(spool)·Makefile·README의 명령은 실행되지 않고 receipt의 gate 목록은 pin된 profile과 같다)."""
-    gates = [vh.gate("test", ["python3", "gate.py"]), vh.gate("lint", ["python3", "-c", "pass"], required=False)]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": FAIL})
+    gates = [vh.gate("test", ["python3", "gate.py"]), vh.gate("lint", ["python3", "pass.py"], required=False)]
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": FAIL, "pass.py": "pass\n"})
     root = vh.ws(body)
     payload = bh.post_bash("make test-fast", root, stdout="ok\n")
     assert bh.hook(rp, "spool-command-run", payload, cwd=root).returncode == 0
@@ -137,7 +137,7 @@ def test_verify_commands_come_from_pinned_profile_gates_only(af_bin: Path, tmp_p
     vh.cont(rp, body)
     rec = vh.receipt(rp, body)
     assert [(g["id"], g["argv"], g["required"]) for g in rec["gates"]] == [
-        ("test", ["python3", "gate.py"], True), ("lint", ["python3", "-c", "pass"], False)]
+        ("test", ["python3", "gate.py"], True), ("lint", ["python3", "pass.py"], False)]
     assert vh.results(rp, body)[-1]["payload"]["result"] == "fail"
 
 

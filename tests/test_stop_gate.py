@@ -199,7 +199,8 @@ def test_project_tool_runs_in_checkout_environment(af_bin, tmp_path: Path):
     """
     pyproject = "[project]\nname = \"fixture\"\nversion = \"0\"\nrequires-python = \">=3.8\"\ndependencies = []\n"
     install_args = ("--toolchain", f"uv={vh.uv_path()}")
-    rp = sh.setup(af_bin, tmp_path, files={"pyproject.toml": pyproject}, install_args=install_args)
+    env_py = "import sys; print('PREFIX=' + sys.prefix)\n"
+    rp = sh.setup(af_bin, tmp_path, files={"pyproject.toml": pyproject, "env.py": env_py}, install_args=install_args)
     (rp.leader / "uv.lock").unlink()  # the fixture placeholder; lock for real
     _uv_lock(rp)
     sh.commit_all(rp, "lock")
@@ -207,7 +208,7 @@ def test_project_tool_runs_in_checkout_environment(af_bin, tmp_path: Path):
     fake.parent.mkdir(parents=True)
     fake.write_text("#!/bin/sh\necho LEADER-VENV\n")
     fake.chmod(0o755)
-    gates = [vh.gate("env", ["python", "-c", "import sys; print('PREFIX=' + sys.prefix)"])]
+    gates = [vh.gate("env", ["python", "env.py"])]
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml", vh.profile_yaml(gates))
     body, _ = sh.ok_start(rp, "--profile", "fixture", "--allow-dirty", "--spec", str(sh.spec_file(rp)))
     sh.to_work(rp, body["run"], ws=sh.ws_of(body))
@@ -217,7 +218,7 @@ def test_project_tool_runs_in_checkout_environment(af_bin, tmp_path: Path):
     rec = vh.receipt(rp, body)
     assert rec["provisioning"]["kind"] == "uv_lock" and rec["provisioning"]["result"] == "ok"
     env_gate = vh.gate_of(rec, "env")
-    assert env_gate["argv"] == ["python", "-c", "import sys; print('PREFIX=' + sys.prefix)"]
+    assert env_gate["argv"] == ["python", "env.py"]
     assert "PREFIX=.venv" in env_gate["stdout"].splitlines()
     assert "LEADER-VENV" not in json.dumps(rec)
     tools = {r["payload"]["tool"] for r in vh.of_type(rp, body, "toolchain.observed")}
@@ -250,8 +251,8 @@ def test_no_lock_required_gate_needs_profile_declaration_and_self_import(af_bin,
 def test_unavailable_required_gate_blocks_without_consuming_attempt(af_bin, tmp_path: Path):
     """원장 #382 — 유지(시작할 수 없는 필수 gate(ENOENT·exit 126/127)는 실패가 아니라 `unavailable` → `blocked(gate_unavailable)`, attempt·round 비소비·fix-loop 없음; 선택 gate의 unavailable은 판정에 무영향)."""
     gates = [vh.gate("missing", ["./no-such-tool"]),
-             vh.gate("not_found", ["python3", "-c", "raise SystemExit(127)"])]
-    rp, body = vh.setup(af_bin, tmp_path / "req", gates)
+             vh.gate("not_found", ["python3", "exit127.py"])]
+    rp, body = vh.setup(af_bin, tmp_path / "req", gates, files={"exit127.py": "raise SystemExit(127)\n"})
     vh.work(rp, body, {"a.txt": "a\n"})
     first = vh.cont(rp, body)
     assert first.returncode == 2
@@ -325,8 +326,9 @@ def test_self_declared_behavior_preserving_never_skips_test_first(af_bin, tmp_pa
 def test_verify_timeout_is_failure_not_green(af_bin, tmp_path: Path):
     """원장 #119·#127 — 유지(timeout된 gate는 optional이어도 green이 아니라 error; 선언 timeout이 상한이고 유한하다)."""
     gates = [vh.gate("test", ["python3", "gate.py"]),
-             vh.gate("slow", ["python3", "-c", "import time; time.sleep(30)"], required=False, timeout_s=1)]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": PASS})
+             vh.gate("slow", ["python3", "sleep30.py"], required=False, timeout_s=1)]
+    rp, body = vh.setup(af_bin, tmp_path, gates,
+                        files={"gate.py": PASS, "sleep30.py": "import time; time.sleep(30)\n"})
     vh.work(rp, body, {"a.txt": "a\n"})
     result = vh.cont(rp, body)
     final = _result(rp, body)
@@ -361,8 +363,8 @@ def test_profile_gate_resolves_to_installed_kit_path(af_bin, tmp_path: Path):
     rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": FAIL})
     # After start: the leader profile is edited and the checkout plants its own profile and scripts/.
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "-c", "pass"])]))
-    vh.work(rp, body, {".agent-flow/profiles/fixture.yaml": vh.profile_yaml([vh.gate("x", ["python3", "-c", "pass"])]),
+             vh.profile_yaml([vh.gate("test", ["python3", "pass.py"])]))
+    vh.work(rp, body, {".agent-flow/profiles/fixture.yaml": vh.profile_yaml([vh.gate("x", ["python3", "pass.py"])]),
                        "scripts/gate": "#!/bin/sh\nexit 0\n"})
     vh.cont(rp, body)
     rec = vh.receipt(rp, body)
@@ -415,8 +417,8 @@ def test_partial_gate_phase_never_routes_green(af_bin, tmp_path: Path):
 def test_gate_runtime_never_resolves_from_worker_copy_or_ancestor(af_bin, tmp_path: Path):
     """원장 #320 — 유지(gate runtime은 install pin(§13 (ii))이고 checkout에 심은 사본·조상 디렉터리·HOME·호출자 PATH의 같은 이름 실행 파일을 쓰지 않는다)."""
     planted = "#!/bin/sh\necho PLANTED-$0\nexit 0\n"
-    gates = [vh.gate("rt", ["python3", "-c", "import sys; print('EXE=' + sys.executable)"])]
-    rp, body = vh.setup(af_bin, tmp_path, gates)
+    gates = [vh.gate("rt", ["python3", "exe.py"])]
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"exe.py": "import sys; print('EXE=' + sys.executable)\n"})
     home_bin = rp.home / "bin"
     home_bin.mkdir()
     for directory in (home_bin, tmp_path):

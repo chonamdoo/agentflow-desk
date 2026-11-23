@@ -610,9 +610,9 @@ def test_init_scripts_are_pinned_at_start_and_copied_byte_exact_into_each_verify
 
 def test_a_stack_without_init_scripts_has_no_gradle_init_pin(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.x `feat/1a-gradle-home-provision`: init script를 선언하지 않은 스택의 pin에는 `gradle_init` 키가 없다(기존 pin 바이트 그대로)."""
-    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "-c", "pass"])])
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"})
     assert "gradle_init" not in _stack_pin(rp, body)
-    rp2, body2 = vh.setup(af_bin, tmp_path / "run2", [vh.gate("test", ["python3", "-c", "pass"])], gradle={})
+    rp2, body2 = vh.setup(af_bin, tmp_path / "run2", [vh.gate("test", ["python3", "pass.py"])], files={"pass.py": "pass\n"}, gradle={})
     assert "gradle_init" not in _stack_pin(rp2, body2)
 
 
@@ -663,10 +663,10 @@ def test_start_refuses_an_init_script_it_cannot_pin(af_bin, tmp_path: Path, case
         target.write_text("// x\n" * (70 * 1024 // 5))
     elif case == "not_utf8":
         target.write_bytes(b"// caf\xe9\n")
-    files = {"tools/mirror.gradle": MIRROR_SCRIPT} if case == "in_leader" else {}
+    files = {"pass.py": "pass\n", **({"tools/mirror.gradle": MIRROR_SCRIPT} if case == "in_leader" else {})}
     rp = sh.setup(af_bin, run_root, files=files)
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "-c", "pass"])], gradle={"init_scripts": [str(target)]}))
+             vh.profile_yaml([vh.gate("test", ["python3", "pass.py"])], gradle={"init_scripts": [str(target)]}))
     result = sh.start(rp, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp)))
     body = sh.refused(result)
     out = result.stdout + result.stderr
@@ -900,12 +900,13 @@ def test_start_warns_what_offline_gradle_verify_cannot_classify_yet(af_bin, tmp_
         script.parent.mkdir()
         script.write_text(init)
         gradle["init_scripts"] = [str(script)]
-    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "-c", "pass"])],
-                        files=files, gradle=gradle, install_args=("--toolchain", f"java={jdk}"))
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "pass.py"])],
+                        files={"pass.py": "pass\n", **files}, gradle=gradle, install_args=("--toolchain", f"java={jdk}"))
     codes = [b["code"] for b in body["banners"]]
     assert codes.count("W-GRADLE-OFFLINE") == 1 and "#103" in json.dumps(body["banners"])
     assert ("W-ROBOLECTRIC" in codes) is robolectric
-    _, plain = vh.setup(af_bin, tmp_path / "plain", [vh.gate("test", ["python3", "-c", "pass"])], files=files)
+    _, plain = vh.setup(af_bin, tmp_path / "plain", [vh.gate("test", ["python3", "pass.py"])],
+                        files={"pass.py": "pass\n", **files})
     assert not {"W-GRADLE-OFFLINE", "W-ROBOLECTRIC"} & {b["code"] for b in plain["banners"]}
 
 
