@@ -245,7 +245,7 @@ def test_pause_converges(tmp_path: Path) -> None:
 
         records = harness.ledger_records(ctx.common, run_id)
         assert records, "ledger must not be empty"
-        assert records[-1]["kind"] == "run.paused", f"last record must be run.paused: {records[-1]}"
+        assert records[-1]["type"] == "run.paused", f"last record must be run.paused: {records[-1]}"
     finally:
         _kill_proc(sup)
         _teardown_run(ctx, run_id, binary=af_bin)
@@ -372,7 +372,7 @@ def test_pause_busy_changes_nothing(tmp_path: Path) -> None:
 
         assert all(_pid_alive(p) for p in pids), "worker processes must keep running"
         records = harness.ledger_records(ctx.common, run_id)
-        assert not any(r["kind"] == "run.paused" for r in records), "no run.paused record on exit 3"
+        assert not any(r["type"] == "run.paused" for r in records), "no run.paused record on exit 3"
     finally:
         _kill_proc(cont_proc)
         _kill_proc(sup)
@@ -430,7 +430,7 @@ def test_pause_from_inside_leaf(tmp_path: Path) -> None:
 
         def _converged_to_paused() -> tuple[bool, str]:
             recs = harness.ledger_records(ctx.common, run_id)
-            if recs and recs[-1]["kind"] == "run.paused":
+            if recs and recs[-1]["type"] == "run.paused":
                 payload = recs[-1].get("payload", {})
                 if payload.get("cause") == "request":
                     return True, "ok"
@@ -528,7 +528,7 @@ def test_stale_pause_request_is_dropped(tmp_path: Path) -> None:
         _wait_worker_report(report2, sup2, timeout_s=15.0)
 
         records = harness.ledger_records(ctx.common, run_id)
-        assert not any(r["kind"] == "run.paused" for r in records), "run must not be paused"
+        assert not any(r["type"] == "run.paused" for r in records), "run must not be paused"
     finally:
         _kill_proc(sup2)
         _kill_proc(sup)
@@ -580,12 +580,12 @@ def test_resume_reserves_new_attempt(tmp_path: Path) -> None:
         assert r_res.returncode == 0, f"resume rc={r_res.returncode} out={r_res.stdout} err={r_res.stderr}"
 
         records = harness.ledger_records(ctx.common, run_id)
-        kinds = [r["kind"] for r in records]
+        kinds = [r["type"] for r in records]
         assert "run.resumed" in kinds, f"run.resumed missing in {kinds}"
         resumed_idx = len(kinds) - 1 - kinds[::-1].index("run.resumed")
         assert resumed_idx + 1 < len(records), "attempt.reserved must follow run.resumed"
         attempt_rec = records[resumed_idx + 1]
-        assert attempt_rec["kind"] == "attempt.reserved"
+        assert attempt_rec["type"] == "attempt.reserved"
         assert attempt_rec["payload"]["cause"] == "resume"
         new_attempt = attempt_rec["payload"]["attempt"]
         assert new_attempt == 2
@@ -910,7 +910,7 @@ def test_pause_crash_points(tmp_path: Path) -> None:
         assert res1.returncode != 0
 
         recs1 = harness.ledger_records(ctx1.common, run_id1)
-        assert not any(r["kind"] == "run.paused" for r in recs1), "run must remain live after pause.locked:kill"
+        assert not any(r["type"] == "run.paused" for r in recs1), "run must remain live after pause.locked:kill"
     finally:
         _teardown_run(ctx1, run_id1, binary=af_bin)
         harness.cleanup_scope_root(sroot1)
@@ -951,7 +951,7 @@ def test_pause_crash_points(tmp_path: Path) -> None:
         harness.wait_until(lambda: (all(_pid_alive(p) for p in pids2), "wait thawed worker"), timeout=15.0, interval=0.1)
 
         recs2 = harness.ledger_records(ctx2.common, run_id2)
-        assert not any(r["kind"] == "run.paused" for r in recs2), "run must remain live"
+        assert not any(r["type"] == "run.paused" for r in recs2), "run must remain live"
     finally:
         _kill_proc(sup2)
         _teardown_run(ctx2, run_id2, binary=af_bin)
@@ -1001,7 +1001,7 @@ def test_pause_crash_points(tmp_path: Path) -> None:
         assert not leaves3, f"all worker/task leaves must be removed: {leaves3}"
 
         recs3 = harness.ledger_records(ctx3.common, run_id3)
-        assert recs3 and recs3[-1]["kind"] == "run.paused", "last record must be run.paused"
+        assert recs3 and recs3[-1]["type"] == "run.paused", "last record must be run.paused"
     finally:
         _kill_proc(sup3)
         _teardown_run(ctx3, run_id3, binary=af_bin)
@@ -1060,7 +1060,7 @@ def test_abort_while_paused(tmp_path: Path) -> None:
         assert not claim_file.exists(), "claim file must be released after abort"
 
         recs = harness.ledger_records(ctx.common, run_id)
-        assert recs and recs[-1]["kind"] == "run.aborted", f"last record must be run.aborted, got {recs[-1]}"
+        assert recs and recs[-1]["type"] == "run.aborted", f"last record must be run.aborted, got {recs[-1]}"
     finally:
         _kill_proc(sup)
         _teardown_run(ctx, run_id, binary=af_bin)
@@ -1110,7 +1110,7 @@ def test_progress_verbs_refuse_while_paused(tmp_path: Path) -> None:
         assert "run_not_live" in cont_res.stderr or "run_not_live" in cont_res.stdout or "paused" in cont_res.stderr or "paused" in cont_res.stdout
 
         recs = harness.ledger_records(ctx.common, run_id)
-        assert recs[-1]["kind"] == "run.paused", "ledger must remain paused without append"
+        assert recs[-1]["type"] == "run.paused", "ledger must remain paused without append"
     finally:
         _kill_proc(sup)
         _teardown_run(ctx, run_id, binary=af_bin)
@@ -1136,6 +1136,36 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
         )
         assert p_res.returncode == 0, f"pause rc={p_res.returncode}"
 
+        export_file = tmp_path / "paused.afexport"
+        exp_res = harness.run_af_env(
+            ["export", "--run", run_id, "--out", str(export_file)],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            timeout=15.0,
+        )
+        assert exp_res.returncode == 0, f"export rc={exp_res.returncode} {exp_res.stdout}{exp_res.stderr}"
+        assert export_file.is_file()
+
+        old_replay = harness.run_af_env(
+            ["replay", "--export", str(export_file)],
+            cwd=tmp_path,
+            binary=old_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            timeout=15.0,
+        )
+        assert old_replay.returncode == 2, f"old replay must fail on paused ledger: {old_replay.stdout}{old_replay.stderr}"
+        old_report = json.loads(old_replay.stdout)
+        paused_line = next(
+            line for line, record in enumerate(harness.ledger_records(ctx.common, run_id), 1)
+            if record["type"] == "run.paused"
+        )
+        assert old_report["error"]["line"] == paused_line
+        assert old_report["error"]["kind"] == "ledger_corrupt"
+        assert old_report["error"]["detail"] == 'unknown record type "run.paused"'
+
         old_res = harness.run_af_env(
             ["continue", "--run", run_id],
             cwd=ctx.path,
@@ -1145,27 +1175,50 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
             env=_merged_test_env(HUMAN_ENV),
             timeout=15.0,
         )
-        assert old_res.returncode != 0, f"old bin must reject paused ledger, got rc={old_res.returncode}"
-
-        old_status = harness.run_af_env(
-            ["status", "--run", run_id],
-            cwd=ctx.path,
-            binary=old_bin,
-            home=ctx.home,
-            state_root=ctx.state_root,
-            timeout=15.0,
-        )
-        assert old_status.returncode != 0 or "corrupt" in old_status.stdout or "unknown" in old_status.stdout
+        assert old_res.returncode == 2, f"old bin must reject paused ledger with rc=2, got rc={old_res.returncode}"
     finally:
         _teardown_run(ctx, run_id, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
-    ctx_old, sroot_old, started_old, _ = _setup_scoped_run(
-        tmp_path, subdir="new_read_old", binary=old_bin
+    base_old = tmp_path / "new_read_old"
+    ctx_old = harness.new_repo(
+        base_old / "repo",
+        binary=old_bin,
+        state_root=base_old / "state",
+        home=base_old / "home",
+        install_args=("--ci",),
+    )
+    started_old = harness.start_run(
+        ctx_old,
+        binary=old_bin,
+        composition=harness.DEFAULT_COMPOSITION,
+        spec_text=harness.DEFAULT_SPEC,
     )
     run_id_old = started_old.run_id
     assert run_id_old
     try:
+        old_export = tmp_path / "old.afexport"
+        old_exp_res = harness.run_af_env(
+            ["export", "--run", run_id_old, "--out", str(old_export)],
+            cwd=ctx_old.path,
+            binary=old_bin,
+            home=ctx_old.home,
+            state_root=ctx_old.state_root,
+            timeout=15.0,
+        )
+        assert old_exp_res.returncode == 0, f"old export rc={old_exp_res.returncode} {old_exp_res.stdout}{old_exp_res.stderr}"
+        assert old_export.is_file()
+
+        new_replay = harness.run_af_env(
+            ["replay", "--export", str(old_export)],
+            cwd=tmp_path,
+            binary=af_bin,
+            home=ctx_old.home,
+            state_root=ctx_old.state_root,
+            timeout=15.0,
+        )
+        assert new_replay.returncode == 0, f"new replay must succeed on old ledger: {new_replay.stdout}{new_replay.stderr}"
+
         new_status = harness.run_af_env(
             ["status", "--run", run_id_old],
             cwd=ctx_old.path,
@@ -1177,7 +1230,6 @@ def test_old_kit_cannot_read_paused_ledger(tmp_path: Path) -> None:
         assert new_status.returncode == 0, f"new af must read old ledger cleanly: {new_status.stdout}{new_status.stderr}"
     finally:
         _teardown_run(ctx_old, run_id_old, binary=af_bin)
-        harness.cleanup_scope_root(sroot_old)
 
 
 def test_pause_and_resume_scope_and_principal_refusals(tmp_path: Path) -> None:
