@@ -19,12 +19,18 @@ export function IncidentsPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<"draft" | "tracking">("draft");
   const [requestedAction, setRequestedAction] = useState<{
+    draftId: string;
     action: AfIncidentPublishAction;
     issueNumber: number | null;
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [forwardingId, setForwardingId] = useState<string | null>(null);
+
+  const selectDraft = (draftId: string) => {
+    setSelectedId(draftId);
+    setRequestedAction((prev) => (prev?.draftId === draftId ? prev : null));
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -116,7 +122,7 @@ export function IncidentsPage() {
                     key={d.draft_id}
                     type="button"
                     data-testid={`incident-item-${d.draft_id}`}
-                    onClick={() => setSelectedId(d.draft_id)}
+                    onClick={() => selectDraft(d.draft_id)}
                     className={`flex flex-col gap-1 rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
                       selectedId === d.draft_id
                         ? "border-primary bg-primary/5"
@@ -258,7 +264,9 @@ export function IncidentsPage() {
                   publishConfig={overview.publishConfig}
                   dispatchRecords={overview.dispatchLedger.records}
                   approval={overview.approvals[selectedDraft.draft_id] ?? null}
-                  requestedAction={requestedAction}
+                  requestedAction={
+                    requestedAction?.draftId === selectedDraft.draft_id ? requestedAction : null
+                  }
                   onChanged={load}
                 />
               )}
@@ -271,7 +279,11 @@ export function IncidentsPage() {
                   dispatchRecords={overview.dispatchLedger.records}
                   onChanged={load}
                   onRequestReopenApproval={(issueNumber) => {
-                    setRequestedAction({ action: "reopen", issueNumber });
+                    setRequestedAction({
+                      draftId: selectedDraft.draft_id,
+                      action: "reopen",
+                      issueNumber,
+                    });
                     setActiveSection("draft");
                   }}
                 />

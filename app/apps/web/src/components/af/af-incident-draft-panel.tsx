@@ -133,6 +133,7 @@ export function AfIncidentDraftPanel({
     parsedIssueNumber !== null && Number.isInteger(parsedIssueNumber) && parsedIssueNumber > 0
       ? parsedIssueNumber
       : null;
+  const effectiveIssueNumber = action === "create" ? null : validIssueNumber;
 
   const isPrivate = draft.visibility !== "shareable" || draft.draft_id.startsWith("priv-");
   const isUnclassified = !draft.fingerprint;
@@ -144,7 +145,7 @@ export function AfIncidentDraftPanel({
     draft,
     targetRepo,
     action,
-    validIssueNumber,
+    effectiveIssueNumber,
   );
   const needsReapproval = Boolean(approval && !approval.used && !approvalValid);
 
@@ -503,6 +504,7 @@ export function AfIncidentDraftPanel({
               id="incident-issue-number"
               data-testid="incident-issue-number-input"
               placeholder="예: 78"
+              disabled={action === "create"}
               value={issueNumberInput}
               onChange={(e) => setIssueNumberInput(e.target.value)}
               className="h-9 text-xs"
@@ -560,7 +562,7 @@ export function AfIncidentDraftPanel({
                   draftId: draft.draft_id,
                   targetRepo,
                   action,
-                  issueNumber: validIssueNumber,
+                  issueNumber: effectiveIssueNumber,
                 });
                 setFeedback(
                   `승인 완료 (${rec.approval_id}). 대상/내용 변경 시 재승인이 필요합니다.`,
@@ -583,7 +585,7 @@ export function AfIncidentDraftPanel({
                   targetRepo,
                   action,
                   approvalId: approval.approval_id,
-                  issueNumber: validIssueNumber,
+                  issueNumber: effectiveIssueNumber,
                 });
                 setLastOutcome(out);
                 setFeedback(`공용 발송 결과: ${out.outcome}`);
@@ -646,6 +648,18 @@ export function AfIncidentDraftPanel({
               {draftDispatches.map((rec) => {
                 const badge = dispatchStateDisplay(rec.state);
                 const url = issueUrlFromRepoNumber(rec.target_repo, rec.issue_number);
+                const recIssueNumber = rec.action === "create" ? null : (rec.issue_number ?? null);
+                const canRetry = Boolean(
+                  rec.state !== "confirmed" &&
+                    approval &&
+                    isApprovalValidForDraft(
+                      approval,
+                      draft,
+                      rec.target_repo,
+                      rec.action,
+                      recIssueNumber,
+                    ),
+                );
                 return (
                   <div
                     key={rec.request_marker}
@@ -672,7 +686,7 @@ export function AfIncidentDraftPanel({
                         </a>
                       )}
                     </div>
-                    {rec.state !== "confirmed" && approvalValid && approval && (
+                    {canRetry && approval && (
                       <Button
                         size="sm"
                         variant="outline"
@@ -685,7 +699,7 @@ export function AfIncidentDraftPanel({
                               targetRepo: rec.target_repo,
                               action: rec.action,
                               approvalId: approval.approval_id,
-                              issueNumber: rec.issue_number ?? validIssueNumber,
+                              issueNumber: recIssueNumber,
                             });
                             setLastOutcome(out);
                             setFeedback(

@@ -646,7 +646,7 @@ describe("Desk #78 incidents server routes & Core #179/#180 contract integration
           deskSha256: DESK_SHA_64,
           provenanceVerified: true,
           sampleId: "sample-001",
-          observedBuildRef: BASE_SHA_64,
+          observedBuildRef: BASE_SHA_64.toUpperCase(),
           contractPremiseObserved: true,
           normalResultConfirmed: true,
           verifiedAt: "2026-11-24T02:00:00Z",

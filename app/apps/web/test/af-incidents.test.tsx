@@ -94,7 +94,7 @@ function makeOverview(
     draft_id: "inc-000001",
     target_repo: "chonamdoo/agentflow-desk",
     action: "create",
-    existing_issue_number: 78,
+    existing_issue_number: null,
     visibility: "shareable",
     body_sha256: SHA_64,
     approved_by: "human_outside_scope",
@@ -279,6 +279,20 @@ describe("Desk #78 IncidentsPage UI (Section A draft review & Section B fix/roll
     const publishBtn = screen.getByTestId("incident-publish-btn") as HTMLButtonElement;
     expect(publishBtn.disabled).toBe(false);
 
+    fireEvent.click(publishBtn);
+    await waitFor(() =>
+      expect(publishSpy).toHaveBeenCalledWith({
+        draftId: "inc-000001",
+        targetRepo: "chonamdoo/agentflow-desk",
+        action: "create",
+        approvalId: "appr-0123456789abcdef",
+        issueNumber: null,
+      }),
+    );
+
+    const retryButtons = screen.getAllByTestId("incident-retry-dispatch-btn");
+    expect(retryButtons.length).toBeGreaterThan(0);
+
     fireEvent.change(screen.getByTestId("incident-target-repo-input"), {
       target: { value: "chonamdoo/agentflow-core" },
     });
@@ -340,12 +354,24 @@ describe("Desk #78 IncidentsPage UI (Section A draft review & Section B fix/roll
       (await screen.findByTestId("incident-reopen-decision-badge")).getAttribute("data-decision"),
     ).toBe("aggregate_only");
 
+    fireEvent.change(screen.getByTestId("incident-recurrence-desk-version"), {
+      target: { value: "0.7.10" },
+    });
+    fireEvent.change(screen.getByTestId("incident-recurrence-desk-fixed"), {
+      target: { value: "true" },
+    });
     fireEvent.click(screen.getByTestId("incident-recurrence-kit-fixed"));
     fireEvent.click(screen.getByTestId("incident-evaluate-reopen-btn"));
     await waitFor(() =>
       expect(
         screen.getByTestId("incident-reopen-decision-badge").getAttribute("data-decision"),
       ).toBe("reopen_with_approval"),
+    );
+    expect(evalSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        deskVersion: "0.7.10",
+        deskFixIncluded: true,
+      }),
     );
 
     fireEvent.click(screen.getByTestId("incident-goto-reopen-approval-btn"));
@@ -355,10 +381,113 @@ describe("Desk #78 IncidentsPage UI (Section A draft review & Section B fix/roll
     );
 
     fireEvent.click(screen.getByTestId("incident-item-inc-000002"));
+    expect((await screen.findByTestId("incident-selected-id")).textContent).toBe("inc-000002");
+    expect((screen.getByTestId("incident-publish-action-select") as HTMLSelectElement).value).toBe(
+      "create",
+    );
+
     fireEvent.click(screen.getByTestId("incident-tab-tracking"));
     expect(((await screen.findByTestId("incident-assign-btn")) as HTMLButtonElement).disabled).toBe(
       true,
     );
     expect(screen.getByTestId("incident-assign-blocked")).toBeTruthy();
+  });
+
+  it("renders per-repo rollout evidence inputs for owner_repo=both and persists both coreTrack and deskTrack", async () => {
+    const base = makeOverview();
+    const bothDraft: AfIncidentDraft = {
+      ...(base.drafts[0] as AfIncidentDraft),
+      draft_id: "inc-both-1",
+      owner_repo: "both",
+    };
+    const overview = makeOverview({ drafts: [bothDraft], privateDrafts: [], tracking: {} });
+    const client = createMockClient();
+    const updateTrackingSpy = vi.fn(async (input) => ({
+      draftId: input.draftId,
+      assigned: false,
+      assignedBy: null,
+      assignedAt: null,
+      reproduction: input.reproduction,
+      fixVerification: input.fixVerification,
+      independentReview: input.independentReview,
+      pullRequest: input.pullRequest,
+      rollout: input.rollout,
+      coreTrack: input.coreTrack ?? null,
+      deskTrack: input.deskTrack ?? null,
+      lateOldKitReports: 0,
+      lastReopenDecision: null,
+      updatedAt: "2026-11-24T02:00:00Z",
+    }));
+    Object.assign(client.incidents, {
+      getOverview: vi.fn(async () => overview),
+      updateTracking: updateTrackingSpy,
+    });
+
+    renderWithClient(<IncidentsPage />, client);
+    await screen.findByTestId("incident-selected-id");
+    fireEvent.click(screen.getByTestId("incident-tab-tracking"));
+
+    expect(await screen.findByTestId("incident-both-tracks")).toBeTruthy();
+    fireEvent.change(screen.getByTestId("incident-track-core-build-version"), {
+      target: { value: "0.2.1" },
+    });
+    fireEvent.change(screen.getByTestId("incident-track-core-build-sha256"), {
+      target: { value: SHA_64 },
+    });
+    fireEvent.click(screen.getByTestId("incident-track-core-provenance-verified"));
+    fireEvent.change(screen.getByTestId("incident-track-core-sample-id"), {
+      target: { value: "core-sample-1" },
+    });
+    fireEvent.change(screen.getByTestId("incident-track-core-observed-build-ref"), {
+      target: { value: SHA_64.toUpperCase() },
+    });
+    fireEvent.click(screen.getByTestId("incident-track-core-premise-observed"));
+    fireEvent.click(screen.getByTestId("incident-track-core-normal-confirmed"));
+
+    fireEvent.change(screen.getByTestId("incident-track-desk-build-version"), {
+      target: { value: "0.7.10" },
+    });
+    fireEvent.change(screen.getByTestId("incident-track-desk-build-sha256"), {
+      target: { value: SHA_64 },
+    });
+    fireEvent.click(screen.getByTestId("incident-track-desk-provenance-verified"));
+    fireEvent.change(screen.getByTestId("incident-track-desk-sample-id"), {
+      target: { value: "desk-sample-1" },
+    });
+    fireEvent.change(screen.getByTestId("incident-track-desk-observed-build-ref"), {
+      target: { value: SHA_64 },
+    });
+    fireEvent.click(screen.getByTestId("incident-track-desk-premise-observed"));
+    fireEvent.click(screen.getByTestId("incident-track-desk-normal-confirmed"));
+
+    expect(screen.getByTestId("incident-track-core").textContent).toContain("배포 확인 완료");
+    expect(screen.getByTestId("incident-track-desk").textContent).toContain("배포 확인 완료");
+
+    fireEvent.click(screen.getByTestId("incident-save-tracking-btn"));
+    await waitFor(() =>
+      expect(updateTrackingSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          draftId: "inc-both-1",
+          coreTrack: expect.objectContaining({
+            rollout: expect.objectContaining({
+              buildVersion: "0.2.1",
+              sampleId: "core-sample-1",
+              provenanceVerified: true,
+              contractPremiseObserved: true,
+              normalResultConfirmed: true,
+            }),
+          }),
+          deskTrack: expect.objectContaining({
+            rollout: expect.objectContaining({
+              deskVersion: "0.7.10",
+              sampleId: "desk-sample-1",
+              provenanceVerified: true,
+              contractPremiseObserved: true,
+              normalResultConfirmed: true,
+            }),
+          }),
+        }),
+      ),
+    );
   });
 });

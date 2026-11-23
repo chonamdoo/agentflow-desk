@@ -645,7 +645,7 @@ export function hasValidRolloutEvidence(
     Boolean(rollout.sampleId?.trim()) &&
     Boolean(rollout.observedBuildRef?.trim()) &&
     Boolean(expectedBuildRef) &&
-    rollout.observedBuildRef?.trim() === expectedBuildRef &&
+    rollout.observedBuildRef?.trim().toLowerCase() === expectedBuildRef?.trim().toLowerCase() &&
     rollout.contractPremiseObserved &&
     rollout.normalResultConfirmed;
   return hasBuildProof && hasObservationSample;

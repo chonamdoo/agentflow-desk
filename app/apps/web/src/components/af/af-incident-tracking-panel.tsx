@@ -124,9 +124,11 @@ export function AfIncidentTrackingPanel({
 
   const [recurrenceBinaryVersion, setRecurrenceBinaryVersion] = useState("0.2.0");
   const [recurrenceKitVersion, setRecurrenceKitVersion] = useState("0.2.0");
+  const [recurrenceDeskVersion, setRecurrenceDeskVersion] = useState("");
   const [recurrenceProvenanceVerified, setRecurrenceProvenanceVerified] = useState(true);
   const [recurrenceBinaryFixed, setRecurrenceBinaryFixed] = useState(true);
   const [recurrenceKitFixed, setRecurrenceKitFixed] = useState(false);
+  const [recurrenceDeskFixed, setRecurrenceDeskFixed] = useState<"" | "true" | "false">("");
   const [recurrenceSameViolation, setRecurrenceSameViolation] = useState(true);
   const [lastDecision, setLastDecision] = useState<AfIncidentReopenDecision | null>(
     tracking?.lastReopenDecision ?? null,
@@ -242,9 +244,11 @@ export function AfIncidentTrackingPanel({
         draftId: draft.draft_id,
         binaryVersion: recurrenceBinaryVersion.trim() || "0.2.0",
         kitVersion: recurrenceKitVersion.trim() || null,
+        deskVersion: recurrenceDeskVersion.trim() || null,
         provenanceVerified: recurrenceProvenanceVerified,
         binaryFixIncluded: recurrenceBinaryFixed,
         kitFixIncluded: recurrenceKitFixed,
+        deskFixIncluded: recurrenceDeskFixed === "" ? null : recurrenceDeskFixed === "true",
         sameContractViolation: recurrenceSameViolation,
       });
       setLastDecision(res.evaluation.decision);
@@ -532,82 +536,178 @@ export function AfIncidentTrackingPanel({
             data-testid="incident-both-tracks"
             className="mt-4 grid gap-4 rounded-md border border-border/70 bg-muted/20 p-3 md:grid-cols-2"
           >
-            <div className="flex flex-col gap-2 text-xs">
-              <div className="font-semibold">
-                Core 책임별 추적 (
-                {hasValidRolloutEvidence(coreTrack.rollout) ? "배포 확인 완료" : "배포 확인 대기"})
-              </div>
-              <Input
-                placeholder="Core 이슈 (chonamdoo/agentflow-core#N)"
-                value={coreTrack.issueRef ?? ""}
-                onChange={(e) =>
-                  setCoreTrack((prev) => ({ ...prev, issueRef: e.target.value || null }))
-                }
-                className="h-8 text-xs"
-              />
-              <Input
-                placeholder="Core 수정 PR URL"
-                value={coreTrack.pullRequest.url ?? ""}
-                onChange={(e) =>
-                  setCoreTrack((prev) => ({
-                    ...prev,
-                    pullRequest: { ...prev.pullRequest, url: e.target.value || null },
-                  }))
-                }
-                className="h-8 text-xs"
-              />
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={coreTrack.pullRequest.merged}
+            {(
+              [
+                {
+                  key: "core",
+                  label: "Core",
+                  issuePlaceholder: "Core 이슈 (chonamdoo/agentflow-core#N)",
+                  track: coreTrack,
+                  setTrack: setCoreTrack,
+                  isDesk: false,
+                },
+                {
+                  key: "desk",
+                  label: "Desk",
+                  issuePlaceholder: "Desk 이슈 (chonamdoo/agentflow-desk#N)",
+                  track: deskTrack,
+                  setTrack: setDeskTrack,
+                  isDesk: true,
+                },
+              ] as const
+            ).map(({ key, label, issuePlaceholder, track, setTrack, isDesk }) => (
+              <div
+                key={key}
+                className="flex flex-col gap-2 text-xs"
+                data-testid={`incident-track-${key}`}
+              >
+                <div className="font-semibold">
+                  {label} 책임별 추적 (
+                  {hasValidRolloutEvidence(track.rollout) ? "배포 확인 완료" : "배포 확인 대기"})
+                </div>
+                <Input
+                  placeholder={issuePlaceholder}
+                  data-testid={`incident-track-${key}-issue`}
+                  value={track.issueRef ?? ""}
                   onChange={(e) =>
-                    setCoreTrack((prev) => ({
+                    setTrack((prev) => ({ ...prev, issueRef: e.target.value || null }))
+                  }
+                  className="h-8 text-xs"
+                />
+                <Input
+                  placeholder={`${label} 수정 PR URL`}
+                  data-testid={`incident-track-${key}-pr-url`}
+                  value={track.pullRequest.url ?? ""}
+                  onChange={(e) =>
+                    setTrack((prev) => ({
                       ...prev,
-                      pullRequest: { ...prev.pullRequest, merged: e.target.checked },
+                      pullRequest: { ...prev.pullRequest, url: e.target.value || null },
                     }))
                   }
+                  className="h-8 text-xs"
                 />
-                Core PR 병합 완료
-              </label>
-            </div>
-            <div className="flex flex-col gap-2 text-xs">
-              <div className="font-semibold">
-                Desk 책임별 추적 (
-                {hasValidRolloutEvidence(deskTrack.rollout) ? "배포 확인 완료" : "배포 확인 대기"})
-              </div>
-              <Input
-                placeholder="Desk 이슈 (chonamdoo/agentflow-desk#N)"
-                value={deskTrack.issueRef ?? ""}
-                onChange={(e) =>
-                  setDeskTrack((prev) => ({ ...prev, issueRef: e.target.value || null }))
-                }
-                className="h-8 text-xs"
-              />
-              <Input
-                placeholder="Desk 수정 PR URL"
-                value={deskTrack.pullRequest.url ?? ""}
-                onChange={(e) =>
-                  setDeskTrack((prev) => ({
-                    ...prev,
-                    pullRequest: { ...prev.pullRequest, url: e.target.value || null },
-                  }))
-                }
-                className="h-8 text-xs"
-              />
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={deskTrack.pullRequest.merged}
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid={`incident-track-${key}-pr-merged`}
+                    checked={track.pullRequest.merged}
+                    onChange={(e) =>
+                      setTrack((prev) => ({
+                        ...prev,
+                        pullRequest: { ...prev.pullRequest, merged: e.target.checked },
+                      }))
+                    }
+                  />
+                  {label} PR 병합 완료
+                </label>
+                <Input
+                  placeholder={`${label} 병합 SHA`}
+                  data-testid={`incident-track-${key}-merge-sha`}
+                  value={track.pullRequest.mergeSha ?? ""}
                   onChange={(e) =>
-                    setDeskTrack((prev) => ({
+                    setTrack((prev) => ({
                       ...prev,
-                      pullRequest: { ...prev.pullRequest, merged: e.target.checked },
+                      pullRequest: { ...prev.pullRequest, mergeSha: e.target.value || null },
                     }))
                   }
+                  className="h-8 font-mono text-xs"
                 />
-                Desk PR 병합 완료
-              </label>
-            </div>
+                <Input
+                  placeholder={`${label} 배포 빌드 버전`}
+                  data-testid={`incident-track-${key}-build-version`}
+                  value={(isDesk ? track.rollout.deskVersion : track.rollout.buildVersion) ?? ""}
+                  onChange={(e) =>
+                    setTrack((prev) => ({
+                      ...prev,
+                      rollout: isDesk
+                        ? { ...prev.rollout, deskVersion: e.target.value || null }
+                        : { ...prev.rollout, buildVersion: e.target.value || null },
+                    }))
+                  }
+                  className="h-8 text-xs"
+                />
+                <Input
+                  placeholder={`${label} 배포 빌드 SHA-256 (64 hex)`}
+                  data-testid={`incident-track-${key}-build-sha256`}
+                  value={(isDesk ? track.rollout.deskSha256 : track.rollout.buildSha256) ?? ""}
+                  onChange={(e) =>
+                    setTrack((prev) => ({
+                      ...prev,
+                      rollout: isDesk
+                        ? { ...prev.rollout, deskSha256: e.target.value || null }
+                        : { ...prev.rollout, buildSha256: e.target.value || null },
+                    }))
+                  }
+                  className="h-8 font-mono text-xs"
+                />
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid={`incident-track-${key}-provenance-verified`}
+                    checked={track.rollout.provenanceVerified}
+                    onChange={(e) =>
+                      setTrack((prev) => ({
+                        ...prev,
+                        rollout: { ...prev.rollout, provenanceVerified: e.target.checked },
+                      }))
+                    }
+                  />
+                  {label} #180 빌드 출처 검증됨
+                </label>
+                <Input
+                  placeholder={`${label} 관측 표본 ID`}
+                  data-testid={`incident-track-${key}-sample-id`}
+                  value={track.rollout.sampleId ?? ""}
+                  onChange={(e) =>
+                    setTrack((prev) => ({
+                      ...prev,
+                      rollout: { ...prev.rollout, sampleId: e.target.value || null },
+                    }))
+                  }
+                  className="h-8 text-xs"
+                />
+                <Input
+                  placeholder={`${label} 표본 관측 빌드 SHA-256`}
+                  data-testid={`incident-track-${key}-observed-build-ref`}
+                  value={track.rollout.observedBuildRef ?? ""}
+                  onChange={(e) =>
+                    setTrack((prev) => ({
+                      ...prev,
+                      rollout: { ...prev.rollout, observedBuildRef: e.target.value || null },
+                    }))
+                  }
+                  className="h-8 font-mono text-xs"
+                />
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid={`incident-track-${key}-premise-observed`}
+                    checked={track.rollout.contractPremiseObserved}
+                    onChange={(e) =>
+                      setTrack((prev) => ({
+                        ...prev,
+                        rollout: { ...prev.rollout, contractPremiseObserved: e.target.checked },
+                      }))
+                    }
+                  />
+                  {label} 계약 전제 관측됨
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    data-testid={`incident-track-${key}-normal-confirmed`}
+                    checked={track.rollout.normalResultConfirmed}
+                    onChange={(e) =>
+                      setTrack((prev) => ({
+                        ...prev,
+                        rollout: { ...prev.rollout, normalResultConfirmed: e.target.checked },
+                      }))
+                    }
+                  />
+                  {label} 정상 결과 확인됨
+                </label>
+              </div>
+            ))}
           </div>
         )}
 
@@ -654,6 +754,24 @@ export function AfIncidentTrackingPanel({
             onChange={(e) => setRecurrenceKitVersion(e.target.value)}
             className="h-8 text-xs"
           />
+          <Input
+            placeholder="보고된 Desk 버전 (선택)"
+            data-testid="incident-recurrence-desk-version"
+            value={recurrenceDeskVersion}
+            onChange={(e) => setRecurrenceDeskVersion(e.target.value)}
+            className="h-8 text-xs"
+          />
+          <select
+            aria-label="Desk 수정 포함 여부"
+            data-testid="incident-recurrence-desk-fixed"
+            value={recurrenceDeskFixed}
+            onChange={(e) => setRecurrenceDeskFixed(e.target.value as "" | "true" | "false")}
+            className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+          >
+            <option value="">Desk 수정 포함 여부: 미확인 (null)</option>
+            <option value="true">Desk 수정 포함 (true)</option>
+            <option value="false">Desk 수정 미포함 (false)</option>
+          </select>
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
