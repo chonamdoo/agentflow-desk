@@ -152,6 +152,16 @@ export const AfPresetSummarySchema = z.object({
 });
 export type AfPresetSummary = z.infer<typeof AfPresetSummarySchema>;
 
+export const AfUnregisteredScopeSchema = z.object({
+  leaf: z.string(),
+  project: z.string().nullable().optional(),
+  path: z.string().nullable().optional(),
+  run: z.string().nullable().optional(),
+  members: z.number().int().nonnegative().optional(),
+  supervisor_alive: z.boolean().optional(),
+});
+export type AfUnregisteredScope = z.infer<typeof AfUnregisteredScopeSchema>;
+
 export const AfProjectStateSchema = z.object({
   id: z.string(),
   path: z.string(),
@@ -194,6 +204,7 @@ export const AfStateSchema = z.object({
   /** Host recovery timer availability reported by `af doctor`. */
   recovery: z.object({ timer: z.boolean() }).nullable().optional(),
   presets: z.array(AfPresetSummarySchema).optional(),
+  unregistered_scopes: z.array(AfUnregisteredScopeSchema).optional(),
   projects: z.array(AfProjectStateSchema).default([]),
   cards: z.array(AfCardSchema).default([]),
   runs: z.array(AfRunSchema).default([]),

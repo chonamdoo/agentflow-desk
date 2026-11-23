@@ -1,5 +1,6 @@
 import { Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useEffect } from "react";
+import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useRoleSession } from "@/components/orchestration/role-chat";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
@@ -85,6 +86,8 @@ export function AppShell() {
 
       <main className="relative flex min-w-0 flex-1 flex-col">
         <UpdateBanner />
+        <AfHoldBanner globalOnly />
+        <AfUnregisteredScopesBanner />
         <div className="flex min-h-0 flex-1 flex-col">
           <Outlet />
         </div>

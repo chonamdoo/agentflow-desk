@@ -280,7 +280,14 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       if (res.timedOut) {
         throw new Error(`af ${op} timed out`);
       }
-      const reportsPartial = ["abort", "abort-run", "resume", "hold", "reconcile"].includes(op);
+      const reportsPartial = [
+        "abort",
+        "abort-run",
+        "resume",
+        "hold",
+        "hold-global",
+        "reconcile",
+      ].includes(op);
       if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
         const detail = (res.stderr || res.stdout).trim();
         throw new Error(

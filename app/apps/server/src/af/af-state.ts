@@ -1,4 +1,9 @@
-import type { AfHoldState, AfState } from "@codeden/contracts";
+import {
+  type AfHoldState,
+  type AfState,
+  type AfUnregisteredScope,
+  AfUnregisteredScopeSchema,
+} from "@codeden/contracts";
 import type { DoctorScopeSnapshot } from "./containment";
 import type { AfInboxState } from "./inbox";
 import { canonicalPath } from "./legacy-guard";
@@ -23,6 +28,16 @@ function enrichAfCard(
     refused: req?.refused,
     ...(abortingSince !== undefined ? { aborting_since: abortingSince } : {}),
   };
+}
+
+function parseUnregisteredScopes(raw: unknown): AfUnregisteredScope[] {
+  if (!Array.isArray(raw)) return [];
+  const items: AfUnregisteredScope[] = [];
+  for (const entry of raw) {
+    const parsed = AfUnregisteredScopeSchema.safeParse(entry);
+    if (parsed.success) items.push(parsed.data);
+  }
+  return items;
 }
 
 export function buildAfState(
@@ -51,10 +66,14 @@ export function buildAfState(
   const dump = projectionDb.dumpSnapshot();
   const globalMetaRaw = projectionDb.getMeta("global_json");
   let globalHold: AfHoldState | null = null;
+  let unregisteredScopes: AfUnregisteredScope[] = [];
   if (globalMetaRaw) {
     try {
       const parsed = JSON.parse(globalMetaRaw);
       globalHold = parsed?.hold ?? null;
+      unregisteredScopes = parseUnregisteredScopes(
+        parsed?.unregistered_scopes ?? parsed?.unregistered,
+      );
     } catch (err) {
       log?.(`Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -151,6 +170,7 @@ export function buildAfState(
     ...(doctorTopScope ? { scope: doctorTopScope } : {}),
     ...(doctorRecovery ? { recovery: doctorRecovery } : {}),
     ...(presets.length > 0 ? { presets } : {}),
+    ...(unregisteredScopes.length > 0 ? { unregistered_scopes: unregisteredScopes } : {}),
     projects,
     cards: allCards,
     runs: allRuns,

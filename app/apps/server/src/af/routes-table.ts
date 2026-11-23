@@ -14,6 +14,7 @@ import {
   type ActInput,
   ActSchema,
   CardScopedSchema,
+  GlobalHoldSchema,
   type HoldMode,
   HoldSchema,
   MergeSchema,
@@ -134,6 +135,7 @@ export interface AfRouteEntry<TInput = unknown> {
 
 const AF_WRITE_TIMEOUT_MS = 60_000;
 const AF_START_TIMEOUT_MS = 600_000;
+const AF_GLOBAL_HOLD_TIMEOUT_MS = 600_000;
 
 const HOLD_MODE_FLAGS: Readonly<Record<HoldMode, string>> = Object.freeze({
   pause: "--pause",
@@ -404,6 +406,17 @@ const ROUTE_DEFINITIONS = {
       cwd: ctx.cwd,
       kind: "write",
       timeoutMs: AF_WRITE_TIMEOUT_MS,
+    }),
+  }),
+  "hold-global": defineRoute({
+    schema: GlobalHoldSchema,
+    cwdScope: "home",
+    responseMode: "exit",
+    buildCall: (input, ctx) => ({
+      argv: ["hold", "--global", HOLD_MODE_FLAGS[input.mode]],
+      cwd: ctx.cwd,
+      kind: "write",
+      timeoutMs: AF_GLOBAL_HOLD_TIMEOUT_MS,
     }),
   }),
   claim: cardScopedRoute((card) => ["host", "claim", "--origin", `card:${card}`]),

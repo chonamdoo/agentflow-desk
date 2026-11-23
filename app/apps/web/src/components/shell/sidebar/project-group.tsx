@@ -80,6 +80,14 @@ export function ProjectGroup({
     (s) => s.af?.projects?.find((p) => p.id === project.id) ?? null,
     null,
   );
+  const projectInbox = useSnapshotData(
+    (s) => s.inbox.filter((item) => item.status === "open" && item.projectId === project.id),
+    [],
+  );
+  const projectInboxUrgent = projectInbox.some(
+    (item) => item.kind === "approval" || item.kind === "question" || item.kind === "conflict",
+  );
+  const afCards = afProject?.cards ?? [];
   const afKit = afProject?.kit ?? null;
   const entries = useProjectMenu(
     project,
@@ -141,7 +149,21 @@ export function ProjectGroup({
             )}
           </span>
         )}
-        {!open && (attention || running > 0) && (
+        {projectInbox.length > 0 && (
+          <span
+            data-testid="sidebar-project-inbox-badge"
+            data-project-id={project.id}
+            className={cn(
+              "ml-auto flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 text-3xs font-semibold tabular-nums",
+              projectInboxUrgent
+                ? "bg-status-waiting text-black/80"
+                : "bg-sidebar-accent text-sidebar-foreground",
+            )}
+          >
+            {projectInbox.length}
+          </span>
+        )}
+        {!open && projectInbox.length === 0 && (attention || running > 0) && (
           <span className="ml-auto flex items-center gap-1 pr-1">
             {attention && <span className="size-1.5 rounded-full bg-status-waiting" />}
             {running > 0 && (
@@ -221,6 +243,46 @@ export function ProjectGroup({
             </span>
             {pm && <StatusDot status={pm.status} />}
           </NavRow>
+          {afCards.map((card) => {
+            const attached = card.run ? agents.find((s) => s.af_run === card.run) : undefined;
+            return attached ? (
+              <NavRow
+                key={`af-card-${card.key}`}
+                href={`/sessions/${attached.id}`}
+                link={{ to: "/sessions/$sessionId", params: { sessionId: attached.id } }}
+                className={childRow}
+              >
+                <span
+                  data-testid="sidebar-af-card"
+                  data-card-key={card.key}
+                  className="flex min-w-0 flex-1 items-center gap-1.5"
+                >
+                  <span className="truncate">{card.title ?? card.key}</span>
+                  <span className="ml-auto shrink-0 rounded bg-sidebar-accent px-1 text-3xs font-mono text-muted-foreground">
+                    {card.card_state}
+                  </span>
+                </span>
+              </NavRow>
+            ) : (
+              <NavRow
+                key={`af-card-${card.key}`}
+                href={`/projects/${project.id}`}
+                link={{ to: "/projects/$projectId", params: { projectId: project.id } }}
+                className={childRow}
+              >
+                <span
+                  data-testid="sidebar-af-card"
+                  data-card-key={card.key}
+                  className="flex min-w-0 flex-1 items-center gap-1.5"
+                >
+                  <span className="truncate">{card.title ?? card.key}</span>
+                  <span className="ml-auto shrink-0 rounded bg-sidebar-accent px-1 text-3xs font-mono text-muted-foreground">
+                    {card.card_state}
+                  </span>
+                </span>
+              </NavRow>
+            );
+          })}
           {visible.map((s) => (
             <SessionRow key={s.id} session={s} />
           ))}

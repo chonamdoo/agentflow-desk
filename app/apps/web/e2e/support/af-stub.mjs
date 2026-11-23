@@ -79,7 +79,8 @@ function registerProject(board, projectPath) {
 
 function start(board) {
   const project = targetProject(board);
-  if (project.board.control?.hold) throw new Error("start: project is on hold");
+  if (board.global?.hold || project.board.control?.hold)
+    throw new Error("start: project is on hold");
   const requestId = flag("--request-id") ?? null;
   const origin = flag("--origin") ?? null;
   const previous = requestId && project.board.runs.find((row) => row.request_id === requestId);
@@ -229,7 +230,45 @@ function reconcile(project, run) {
   if (run.desired === "aborted") transition(project, run, "aborted", "CANCELLED");
 }
 
+function applyGlobalHold(board) {
+  const previous = board.global?.hold;
+  if (command === "unhold" || args.includes("--clear")) {
+    board.global = { ...board.global, hold: null };
+    for (const project of board.projects) {
+      if (project.board.control?.hold?.scope === "repo") continue;
+      for (const run of project.board.runs) {
+        if (run.desired === "held") transition(project, run, "live", "IDLE");
+      }
+    }
+    return;
+  }
+  const mode = args.includes("--cancel") ? "cancel" : args.includes("--pause") ? "pause" : null;
+  required(mode, "global hold mode");
+  board.global = {
+    ...board.global,
+    hold: { gen: (previous?.gen ?? 0) + 1, mode, scope: "global", drained: true },
+  };
+  for (const project of board.projects) {
+    for (const run of project.board.runs) {
+      if (mode === "cancel" && ["live", "paused", "held"].includes(run.desired)) {
+        transition(
+          project,
+          run,
+          "aborted",
+          run.cleanup.pending.length > 0 ? "ABORTING" : "CANCELLED",
+        );
+      } else if (mode === "pause" && run.desired === "live") {
+        transition(project, run, "held", "PAUSED");
+      }
+    }
+  }
+}
+
 function applyCommand(board) {
+  if (command === "hold" && args.includes("--global")) {
+    applyGlobalHold(board);
+    return { ok: true };
+  }
   if (command === "project" && args[0] === "add") {
     const projectPath = required(args[1], "project path");
     const added = !board.projects.some((project) => project.path === projectPath);
