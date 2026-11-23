@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::Outcome;
 use crate::board::{self, GenesisProbe};
@@ -123,89 +125,149 @@ fn run_hold_set(leader: &Path, common: &Path, by: &str, mode: &str) -> Outcome {
         json!({"gen": next_gen, "mode": mode, "by": by}),
     )
     .map_err(|e| (format!("control append: {e}"), 1))?;
-    let runs = repo_run_ids(common);
     drop(ctl_lock);
+    let deadline = Instant::now() + Duration::from_secs(10);
 
     seams::fault("hold.recorded")?;
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    Ok(reconcile_hold(leader, common, mode, next_gen, deadline))
+}
+
+fn reconcile_hold(
+    leader: &Path,
+    common: &Path,
+    mode: &str,
+    generation: u64,
+    deadline: Instant,
+) -> (String, u8) {
     let work_deadline = deadline - Duration::from_millis(300);
+    let work_leader = leader.to_path_buf();
+    let work_common = common.to_path_buf();
+    let known_pending = Arc::new(Mutex::new(BTreeSet::new()));
+    let foreground_pending = Arc::clone(&known_pending);
+    let mut pending = reconcile::run_before_deadline(work_deadline, move || {
+        reconcile_hold_runs(
+            &work_leader,
+            &work_common,
+            work_deadline,
+            &foreground_pending,
+        )
+    })
+    .unwrap_or_else(|e| vec![json!({"what": "reconcile", "why": format!("{e}")})]);
+
+    let mut body = json!({"hold": mode, "gen": generation});
+    if pending.is_empty() {
+        return (crate::line(&body), 0);
+    }
+    let unconverged = Arc::new(std::mem::take(
+        &mut *known_pending.lock().unwrap_or_else(|e| e.into_inner()),
+    ));
+    let runs = Arc::clone(&unconverged);
+    if let Err(e) = reconcile::handoff_run_guards(
+        leader,
+        None,
+        None,
+        move || runs.iter().cloned().collect::<Vec<_>>(),
+        deadline,
+    ) {
+        pending.push(json!({"what": "guard_handoff", "why": format!("{e}")}));
+    }
+    let probe_common = common.to_path_buf();
+    let recovery = reconcile::run_before_deadline(deadline, move || {
+        let mut recovery = vec!["next_af_call"];
+        for run in unconverged.iter().take_while(|_| Instant::now() < deadline) {
+            for actor in lifecycle::recovery_list(&probe_common, run, deadline) {
+                if !recovery.contains(&actor) {
+                    recovery.push(actor);
+                }
+            }
+        }
+        recovery
+    })
+    .unwrap_or_else(|_| vec!["next_af_call"]);
+    body["accepted"] = json!(true);
+    body["pending"] = json!(pending);
+    body["recovery"] = json!(recovery);
+    (crate::line(&body), 4)
+}
+
+fn reconcile_hold_runs(
+    leader: &Path,
+    common: &Path,
+    deadline: Instant,
+    known_pending: &Mutex<BTreeSet<String>>,
+) -> Vec<Value> {
     let mut pending = Vec::new();
-    let runs = runs.unwrap_or_else(|e| {
-        pending.push(json!({"what": "runs", "why": format!("{e}")}));
-        Vec::new()
-    });
-    let mut unconverged = Vec::new();
-    for run in &runs {
-        if board::probe_genesis_ro(common, run) == GenesisProbe::Absent {
+    let runs = match repo_run_ids(common, Some(deadline)) {
+        Ok(runs) => runs,
+        Err(e) => return vec![json!({"what": "runs", "why": format!("{e}")})],
+    };
+    for run in runs {
+        if Instant::now() >= deadline {
+            pending.push(json!({"what": "reconcile", "why": "timeout"}));
+            break;
+        }
+        let genesis = board::probe_genesis_ro(common, &run);
+        if Instant::now() >= deadline {
+            pending.push(json!({"run": run, "what": "reconcile", "why": "timeout"}));
+            break;
+        }
+        if genesis == GenesisProbe::Absent {
             continue;
         }
+        known_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(run.clone());
         let mut run_pending = Vec::new();
-        if Instant::now() >= work_deadline {
-            run_pending.push(json!({"what": "reconcile", "why": "timeout"}));
+        reconcile::reconcile_one_run(
+            leader,
+            common,
+            &run,
+            false,
+            deadline,
+            false,
+            &mut Vec::new(),
+            &mut run_pending,
+        );
+        if run_pending.is_empty() {
+            known_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&run);
         } else {
-            reconcile::reconcile_one_run(
-                leader,
-                common,
-                run,
-                false,
-                work_deadline,
-                false,
-                &mut Vec::new(),
-                &mut run_pending,
-            );
-        }
-        if !run_pending.is_empty() {
-            unconverged.push(run.clone());
             pending.extend(run_pending.into_iter().map(|mut item| {
                 item["run"] = json!(run);
                 item
             }));
         }
     }
-
-    let mut body = json!({"hold": mode, "gen": next_gen});
-    if pending.is_empty() {
-        return Ok((crate::line(&body), 0));
-    }
-    if !unconverged.is_empty() {
-        let runs = unconverged.clone();
-        if let Err(e) = reconcile::handoff_run_guards(leader, None, None, move || runs, deadline) {
-            pending.push(json!({"what": "guard_handoff", "why": format!("{e}")}));
-        }
-    }
-    let mut recovery = vec!["next_af_call"];
-    for run in unconverged {
-        for actor in lifecycle::recovery_list(common, &run, deadline) {
-            if !recovery.contains(&actor) {
-                recovery.push(actor);
-            }
-        }
-    }
-    body["accepted"] = json!(true);
-    body["pending"] = json!(pending);
-    body["recovery"] = json!(recovery);
-    Ok((crate::line(&body), 4))
+    pending
 }
 
-fn repo_run_ids(common: &Path) -> io::Result<Vec<String>> {
+fn repo_run_ids(common: &Path, deadline: Option<Instant>) -> io::Result<Vec<String>> {
     let entries = match fs::read_dir(common.join("agent-flow").join("runs")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut runs = Vec::new();
+    let mut runs = BTreeSet::new();
     for entry in entries {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "run enumeration deadline elapsed",
+            ));
+        }
         let entry = entry?;
         let name = entry.file_name();
         if let Some(name) = name.to_str()
             && runsel::is_uuidv7(name)
         {
-            runs.push(name.to_owned());
+            runs.insert(name.to_owned());
         }
     }
-    runs.sort();
-    Ok(runs)
+    Ok(runs.into_iter().collect())
 }
 
 pub(crate) fn cancel_covers(desired: &str) -> bool {
@@ -273,7 +335,7 @@ pub(crate) fn publish_cancel_obligation(
 }
 
 fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<(), (String, u8)> {
-    let runs = repo_run_ids(common).map_err(|e| (format!("cannot list runs: {e}"), 1))?;
+    let runs = repo_run_ids(common, None).map_err(|e| (format!("cannot list runs: {e}"), 1))?;
     for run in runs {
         match scope::valid_aborted_marker(common, &run) {
             Ok(true) => {
@@ -386,10 +448,22 @@ fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<
             },
             GenesisProbe::Absent => {}
         }
-        let pending = control::pending_start_cleanup(common, req, true);
         let journal_exists = crate::journal::exists_checked(common, &req.run)
             .map_err(|e| (format!("cannot check journal for run {}: {e}", req.run), 1))?;
-        if !pending.is_empty() || journal_exists {
+        let scope_pending = if ctl.cancellation(&req.request_id).is_some() {
+            !control::pending_start_cleanup(common, req, true).is_empty()
+        } else {
+            queued_start_scope_populated(req).map_err(|e| {
+                (
+                    format!(
+                        "hold_unfulfilled: starting run {} request {}: {e}",
+                        req.run, req.request_id
+                    ),
+                    2,
+                )
+            })?
+        };
+        if scope_pending || journal_exists {
             return Err((
                 format!(
                     "hold_unfulfilled: starting run {} request {} is unfulfilled",
@@ -400,6 +474,23 @@ fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<
         }
     }
     Ok(())
+}
+
+fn queued_start_scope_populated(req: &control::StartRequested) -> Result<bool, String> {
+    let Some(scope_root) = req.scope_root.as_deref() else {
+        return Ok(false);
+    };
+    let root = control::open_root_for_scope_checked(None, Some(scope_root))?
+        .ok_or_else(|| format!("start scope root {scope_root:?} unavailable"))?;
+    let leaf = root
+        .open_start_scope_with_prefix(&req.request_id, control::use_legacy_start_scope_prefix())
+        .map_err(|e| format!("open start scope: {e}"))?;
+    match leaf {
+        None => Ok(false),
+        Some(leaf) => leaf
+            .populated()
+            .map_err(|e| format!("read start scope population: {e}")),
+    }
 }
 
 fn run_hold_clear(common: &Path) -> Outcome {
@@ -454,7 +545,37 @@ fn run_hold_clear(common: &Path) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+
+    #[test]
+    fn run_enumeration_stops_at_the_hold_deadline() {
+        let common = std::env::temp_dir().join(af_install::repoid::uuidv7().unwrap());
+        let run = "0196f3a0-1111-7222-8333-888888888888";
+        fs::create_dir_all(common.join("agent-flow/runs").join(run)).unwrap();
+        assert_eq!(repo_run_ids(&common, None).unwrap(), [run]);
+        assert_eq!(
+            repo_run_ids(&common, Some(Instant::now()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut,
+        );
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn queued_start_scope_requires_a_verified_recorded_root() {
+        let mut req = control::StartRequested {
+            request_id: "0d2e8695-dd33-4fd6-b576-9e19c4c19198".to_owned(),
+            run: "0196f3a0-1111-7222-8333-888888888888".to_owned(),
+            origin: String::new(),
+            title: None,
+            provider: None,
+            scope_root: None,
+            by: "human".to_owned(),
+        };
+        assert!(!queued_start_scope_populated(&req).unwrap());
+        req.scope_root = Some("/nonexistent/afdesk-start-scope".to_owned());
+        assert!(queued_start_scope_populated(&req).is_err());
+    }
 
     #[test]
     fn stale_cancel_generation_cannot_publish_for_a_new_run() {

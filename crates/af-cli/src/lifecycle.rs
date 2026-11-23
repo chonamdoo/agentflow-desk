@@ -3285,11 +3285,6 @@ fn real_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Seal a damaged ledger into the user state root archive (§5 v2.10.10):
-/// the directory `archive/<repo_id>/<run>/` holding `ledger.jsonl` and
-/// `seal.json{run, kind, files[{path, sha256, bytes}], last_valid_hash}`,
-/// assembled in a temporary directory and published by one rename. An
-/// archive already there is reused only when its file list is the same.
 fn seal_archive(
     common: &Path,
     run: &str,
@@ -3324,31 +3319,30 @@ fn seal_archive(
             "archive".to_owned(),
         ),
     };
-    let files = json!([{
-        "path": "ledger.jsonl",
-        "sha256": af_core::ledger::sha256_hex(bytes),
-        "bytes": bytes.len(),
-    }]);
     let dir = parent.join(&name);
-    if std::fs::symlink_metadata(&dir).is_ok() {
-        let existing = af_install::fsutil::read_regular(&dir.join("seal.json"))?
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        return match existing {
-            Some(seal) if seal["files"] == files => Ok(dir),
-            _ => Err(io::Error::other(format!(
-                "{} exists with other contents — not overwritten",
-                dir.display()
-            ))),
-        };
-    }
-    let seal = json!({
+    let mut seal = json!({
         "run": run,
         "kind": kind,
-        "files": files,
         "last_valid_hash": last_valid,
         "valid_records": valid,
         "ts": crate::now_rfc3339(),
     });
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) if scope::sealed_archive_matches(&dir, bytes, &seal) => return Ok(dir),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} does not match the ledger and its seal", dir.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    seal["files"] = json!([{
+        "path": "ledger.jsonl",
+        "sha256": af_core::ledger::sha256_hex(bytes),
+        "bytes": bytes.len(),
+    }]);
     let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let result = (|| -> io::Result<()> {
@@ -4654,9 +4648,13 @@ pub(crate) fn seal_and_write_corrupt_aborted_marker(
     {
         return Ok(None);
     }
-    if !dir.has("ledger.corrupt.jsonl") {
-        dir.write_sidecar(lock, "ledger.corrupt.jsonl", bytes)
-            .map_err(|e| format!("cannot archive the ledger: {e}"))?;
+    match dir.read_sidecar("ledger.corrupt.jsonl") {
+        Ok(Some(archived)) if archived == bytes => {}
+        Ok(Some(_)) => return Err("ledger.corrupt.jsonl does not match the ledger".to_owned()),
+        Ok(None) => dir
+            .write_sidecar(lock, "ledger.corrupt.jsonl", bytes)
+            .map_err(|e| format!("cannot archive the ledger: {e}"))?,
+        Err(e) => return Err(format!("cannot read ledger.corrupt.jsonl: {e}")),
     }
     let kind = match read.error {
         Some(af_core::ReadError::SchemaAhead { .. }) => "schema_ahead",

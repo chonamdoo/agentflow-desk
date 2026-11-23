@@ -74,7 +74,11 @@ def _safe_kill_pid(pid: int, expected_start_time: int | None, sig: int = signal.
 
 def _wait_stopped(pid: int, timeout_s: float = 15.0) -> None:
     def _pred() -> tuple[bool, str]:
-        st = harness._proc_state(pid)
+        if sys.platform == "linux":
+            st = harness._proc_state(pid)
+        else:
+            status = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG | os.WNOWAIT)
+            st = "T" if status is not None else None
         if st in ("T", "t"):
             return True, "ok"
         return False, f"pid {pid} state={st!r}"
@@ -934,6 +938,7 @@ def test_hold_cancel_covers_paused_run(tmp_path: Path, obligation_disabled: bool
     report = tmp_path / "worker.json"
     wstatus = tmp_path / "worker.status"
     sup = None
+    isolated_env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}
     try:
         sup = _spawn_worker(
             ctx,
@@ -950,7 +955,7 @@ def test_hold_cancel_covers_paused_run(tmp_path: Path, obligation_disabled: bool
             binary=af_bin,
             home=ctx.home,
             state_root=ctx.state_root,
-            env=_merged_test_env(HUMAN_ENV),
+            env=_merged_test_env(isolated_env),
             timeout=20.0,
         )
         assert p_res.returncode == 0, f"pause rc={p_res.returncode} {p_res.stderr}"
@@ -965,13 +970,7 @@ def test_hold_cancel_covers_paused_run(tmp_path: Path, obligation_disabled: bool
             binary=af_bin,
             home=ctx.home,
             state_root=ctx.state_root,
-            env=_merged_test_env(
-                {
-                    **HUMAN_ENV,
-                    "AF_TEST_DISABLE": "sweep,guard,timer",
-                    "AF_TEST_FAULT": "hold.recorded:kill",
-                }
-            ),
+            env=_merged_test_env({**isolated_env, "AF_TEST_FAULT": "hold.recorded:kill"}),
             timeout=10.0,
         )
         assert h_res.returncode in (137, -9)
@@ -982,7 +981,7 @@ def test_hold_cancel_covers_paused_run(tmp_path: Path, obligation_disabled: bool
             binary=af_bin,
             home=ctx.home,
             state_root=ctx.state_root,
-            env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep"}),
+            env=_merged_test_env(isolated_env),
             timeout=10.0,
         )
         assert cl_early.returncode == 2, f"clear before fulfillment must be 2, got {cl_early.returncode}"
@@ -995,7 +994,7 @@ def test_hold_cancel_covers_paused_run(tmp_path: Path, obligation_disabled: bool
                 binary=af_bin,
                 home=ctx.home,
                 state_root=ctx.state_root,
-                env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "obligation_paused"}),
+                env=_merged_test_env({**isolated_env, "AF_TEST_DISABLE": "sweep,guard,timer,obligation_paused"}),
                 timeout=10.0,
             )
             assert cl_dis.returncode == 0, f"disabled obligation_paused must allow clear, got {cl_dis.returncode}"
@@ -1049,7 +1048,8 @@ def test_hold_cancel_covers_paused_run(tmp_path: Path, obligation_disabled: bool
         _cleanup_sroot(sroot)
 
 
-def test_hold_clear_allows_queued_request_without_residue(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scoped", [False, True], ids=["unscoped", "scoped"])
+def test_hold_clear_allows_queued_request_without_residue(tmp_path: Path, scoped: bool) -> None:
     af_bin = harness.seam_af_bin()
     ctx = harness.new_repo(tmp_path / "repo", binary=af_bin)
     spec_path = tmp_path / "spec.md"
@@ -1057,40 +1057,64 @@ def test_hold_clear_allows_queued_request_without_residue(tmp_path: Path) -> Non
     request_id = _uuid()
     env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}
 
-    def run(args: list[str], **overrides: str) -> subprocess.CompletedProcess[str]:
+    def run(args: list[str]) -> subprocess.CompletedProcess[str]:
         return harness.run_af_env(
             args,
             cwd=ctx.path,
             binary=af_bin,
             home=ctx.home,
             state_root=ctx.state_root,
-            env=_merged_test_env({**env, **overrides}),
+            env=_merged_test_env(env),
             timeout=15.0,
         )
 
     args = ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec_path), "--request-id", request_id]
     log = tmp_path / "start.log"
-    starter = harness.popen_af_env(
-        args, cwd=ctx.path, binary=af_bin, home=ctx.home, state_root=ctx.state_root,
-        env=_merged_test_env({**env, "AF_TEST_FAULT": "start.requested:hang", "AF_TEST_FAULT_LOG": str(log)}),
-    )
+    sroot = harness.scope_root(binary=af_bin, home=ctx.home, state_root=ctx.state_root) if scoped else None
+    leaf = sroot / f"start-{request_id}" if sroot is not None else None
+    fault = "start.scope_joined" if scoped else "start.requested"
+    starter = None
+    queued_run = None
     try:
-        harness.wait_fault(log, "start.requested")
+        starter = harness.popen_af_env(
+            args, cwd=ctx.path, binary=af_bin, home=ctx.home, state_root=ctx.state_root,
+            env=_merged_test_env({**env, "AF_TEST_FAULT": f"{fault}:hang", "AF_TEST_FAULT_LOG": str(log)}),
+        )
+        harness.wait_fault(log, fault)
         _wait_stopped(starter.pid)
         assert run(["hold", "--cancel"]).returncode == 0
+        if leaf is not None:
+            assert str(starter.pid) in (leaf / "cgroup.procs").read_text().split()
+            blocked = run(["hold", "--clear"])
+            assert blocked.returncode == 2 and "hold_unfulfilled" in blocked.stderr
+
         starter.send_signal(signal.SIGCONT)
         out, err = starter.communicate(timeout=15.0)
         assert starter.returncode == 2 and "on_hold" in err, (out, err)
-        queued_run = json.loads(out.splitlines()[0])["run"]
+        requested = json.loads(out.splitlines()[0])
+        assert requested["requested"] == request_id
+        queued_run = requested["run"]
         assert not (ctx.common / "agent-flow" / "runs" / queued_run / "ledger.jsonl").exists()
+        if leaf is not None:
+            assert "populated 0" in (leaf / "cgroup.events").read_text().splitlines()
 
         clear = run(["hold", "--clear"])
         assert clear.returncode == 0, (clear.stdout, clear.stderr)
         restarted = run(args)
         assert restarted.returncode == 0, (restarted.stdout, restarted.stderr)
-        assert json.loads(restarted.stdout.splitlines()[-1])["run"] == queued_run
+        assert harness.parse_report(restarted)["run"] == queued_run
+        for line in restarted.stdout.splitlines():
+            if line.startswith("continue_receipt: "):
+                receipt = json.loads(line.removeprefix("continue_receipt: "))
+                assert receipt["verb"] == "start" and receipt["run"] == queued_run
     finally:
         _kill_proc(starter)
+        if sroot is not None:
+            if queued_run is not None and (ctx.common / "agent-flow/runs" / queued_run / "ledger.jsonl").exists():
+                _teardown_run(ctx, queued_run, binary=af_bin)
+            else:
+                run(["abort", "--request", request_id])
+            harness.cleanup_scope_root(sroot)
 
 
 def test_hold_clear_refuses_unfsynced_intent_while_commit_gate_held(tmp_path: Path) -> None:

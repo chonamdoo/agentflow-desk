@@ -2516,7 +2516,7 @@ pub(crate) fn sweep_repo_until_with_request(
     );
 }
 
-fn run_before_deadline<T: Send + 'static>(
+pub(crate) fn run_before_deadline<T: Send + 'static>(
     deadline: Instant,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {

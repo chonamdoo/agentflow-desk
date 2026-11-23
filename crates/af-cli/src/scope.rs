@@ -1413,6 +1413,10 @@ fn aborted_archive_matches(dir: &RunDir, marker: &Value) -> bool {
     {
         return false;
     }
+    sealed_archive_matches(path, &bytes, marker)
+}
+
+pub(crate) fn sealed_archive_matches(path: &Path, bytes: &[u8], marker: &Value) -> bool {
     let Ok(archive) = af_install::fsutil::Root::open(path) else {
         return false;
     };
@@ -1428,7 +1432,7 @@ fn aborted_archive_matches(dir: &RunDir, marker: &Value) -> bool {
         && seal["files"]
             == serde_json::json!([{
                 "path": "ledger.jsonl",
-                "sha256": af_core::ledger::sha256_hex(&bytes),
+                "sha256": af_core::ledger::sha256_hex(bytes),
                 "bytes": bytes.len(),
             }])
         && matches!(archive.read(Path::new("ledger.jsonl")), Ok(Some(sealed)) if sealed == bytes)
@@ -5828,6 +5832,31 @@ mod tests {
         )
         .unwrap();
         assert!(!ok, "ScopeLookup::Error MUST NOT confirm frozen!");
+    }
+
+    #[test]
+    fn sealed_archive_requires_matching_ledger_bytes() {
+        let path = std::env::temp_dir().join(af_install::repoid::uuidv7().unwrap());
+        fs::create_dir(&path).unwrap();
+        let ledger = b"{corrupt\n";
+        let seal = json!({
+            "run": SAMPLE_RUN,
+            "kind": "corrupt",
+            "last_valid_hash": "0".repeat(64),
+            "valid_records": 0,
+            "files": [{
+                "path": "ledger.jsonl",
+                "sha256": af_core::ledger::sha256_hex(ledger),
+                "bytes": ledger.len(),
+            }],
+        });
+        fs::write(path.join("seal.json"), serde_json::to_vec(&seal).unwrap()).unwrap();
+        assert!(!sealed_archive_matches(&path, ledger, &seal));
+        fs::write(path.join("ledger.jsonl"), ledger).unwrap();
+        assert!(sealed_archive_matches(&path, ledger, &seal));
+        fs::write(path.join("ledger.jsonl"), b"{changed\n").unwrap();
+        assert!(!sealed_archive_matches(&path, ledger, &seal));
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
