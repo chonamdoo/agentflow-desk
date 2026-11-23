@@ -3,17 +3,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use af_core::record::Payload;
 use serde_json::{Value, json};
 
 use crate::Outcome;
 use crate::control::{self, ControlState, LockError, PrMerged, PrOpened, TimedLock};
 use crate::principal::{Principal, ScopeClass};
 use crate::publish::{
-    CmdRunError, find_gh_executable, resolve_git_bin, resolve_origin_push_slug, run_cmd_bounded,
-    sanitize_stderr,
+    CmdRunError, find_gh_executable, load_done_run_sha, resolve_git_bin, resolve_origin_push_slug,
+    run_cmd_bounded, sanitize_stderr,
 };
-use crate::store::RunDir;
 
 pub const USAGE: &str =
     "usage: af merge --run <run> --expect <sha>\n       af merge --run <run> --observed";
@@ -173,39 +171,7 @@ fn enforce_merge_caller(
 }
 
 fn load_done_sha(common: &Path, opts: &MergeOpts) -> Result<String, MergeError> {
-    let run_dir = RunDir::open(common, &opts.run)
-        .map_err(|e| crate::lifecycle::open_error(common, &opts.run, &e))?;
-    let bytes = run_dir
-        .read_ledger()
-        .map_err(|e| (format!("merge: cannot read ledger: {e}"), 1))?;
-    let read = af_core::ledger::read(&bytes, &opts.run);
-    if read.error.is_some() {
-        return Err(("merge: run ledger is corrupt or unreadable".to_owned(), 1));
-    }
-    let records = &read.ledger.records;
-
-    let run_path = common.join("agent-flow").join("runs").join(&opts.run);
-    let has_aborted_marker = std::fs::symlink_metadata(run_path.join("aborted.json")).is_ok()
-        || std::fs::symlink_metadata(run_path.join("corrupt.aborted")).is_ok();
-    let has_aborted = records
-        .iter()
-        .any(|r| matches!(r.payload, Payload::RunAborted(_)));
-    let has_done = records
-        .iter()
-        .any(|r| matches!(r.payload, Payload::RunDone(_)));
-    if has_aborted || has_aborted_marker || !has_done {
-        return Err((
-            format!("merge: run {} is not in desired=done state", opts.run),
-            2,
-        ));
-    }
-
-    let summary = crate::summary::card(&opts.run, records)
-        .ok_or_else(|| ("merge: failed to build run summary".to_owned(), 2))?;
-    let done_sha = summary["summary"]["sha"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ("merge: run.done summary has no sha".to_owned(), 2))?;
+    let done_sha = load_done_run_sha(common, &opts.run, "merge")?;
 
     if let Some(expected) = opts.expect.as_deref()
         && expected != done_sha
@@ -220,7 +186,7 @@ fn load_done_sha(common: &Path, opts: &MergeOpts) -> Result<String, MergeError> 
         ));
     }
 
-    Ok(done_sha.to_owned())
+    Ok(done_sha)
 }
 
 fn read_control(common: &Path) -> Result<Option<ControlState>, MergeError> {
@@ -366,19 +332,111 @@ fn named_pr_diagnostic(reason: &str) -> &str {
     reason
 }
 
-fn is_definite_merge_refusal(raw: &[u8]) -> bool {
-    let stderr = String::from_utf8_lossy(raw).to_ascii_lowercase();
-    let Some(line) = stderr
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("warning:") && !line.starts_with("! "))
-    else {
-        return false;
-    };
-    let diagnostic = ["graphql: ", "message: ", "error: ", "x ", "✗ ", "× "]
+fn strip_ansi(raw: &[u8]) -> String {
+    let lossy = String::from_utf8_lossy(raw);
+    let bytes = lossy.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if bytes.get(i + 1) == Some(&b'[') {
+                i += 2;
+                while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
+                    i += 1;
+                }
+                while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b']') {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_diagnostic_prefixes(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = ["graphql: ", "message: ", "error: ", "x ", "✗ ", "× "]
+            .iter()
+            .find_map(|prefix| trimmed.strip_prefix(prefix))
+        {
+            line = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn is_debug_trace_line(line: &str) -> bool {
+    line.is_empty()
+        || line.starts_with("warning:")
+        || line.starts_with("! ")
+        || line.starts_with("* ")
+        || line.starts_with("> ")
+        || line.starts_with("< ")
+        || matches!(line, ">" | "<")
+        || line.starts_with("[git ")
+        || (line.starts_with('{') && line.ends_with('}'))
+        || (line.starts_with('[') && line.ends_with(']'))
+}
+
+fn is_http_5xx(diagnostic: &str) -> bool {
+    diagnostic
+        .strip_prefix("http ")
+        .or_else(|| diagnostic.strip_prefix("non-200 ok status code: "))
+        .and_then(|rest| rest.split([' ', ':']).next())
+        .is_some_and(|code| {
+            code.len() == 3 && code.starts_with('5') && code.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn is_ambiguous_transport_line(diagnostic: &str) -> bool {
+    is_http_5xx(diagnostic)
+        || matches!(diagnostic, "eof" | "unexpected eof")
+        || [
+            "post ",
+            "get ",
+            "put ",
+            "patch ",
+            "delete ",
+            "invalid character ",
+            "unexpected end of json input",
+            "json: cannot unmarshal",
+            "context deadline exceeded",
+            "context canceled",
+            "i/o timeout",
+            "dial tcp ",
+            "read tcp ",
+            "write tcp ",
+            "tls:",
+            "net/http:",
+        ]
         .iter()
-        .find_map(|prefix| line.strip_prefix(prefix))
-        .unwrap_or(line);
+        .any(|prefix| diagnostic.starts_with(prefix))
+}
+
+fn is_definite_refusal_line(diagnostic: &str) -> bool {
     if let Some(status) = diagnostic
         .strip_prefix("http ")
         .or_else(|| diagnostic.strip_prefix("non-200 ok status code: "))
@@ -431,6 +489,7 @@ fn is_definite_merge_refusal(raw: &[u8]) -> bool {
         "protected branch update failed",
         "branch protection rules",
         "repository rule violations found",
+        "changes must be made through the merge queue",
         "merge commits are not allowed on this repository",
         "auto merge is not allowed for this repository",
         "required status check ",
@@ -452,6 +511,29 @@ fn is_definite_merge_refusal(raw: &[u8]) -> bool {
     ]
     .iter()
     .any(|prefix| diagnostic.starts_with(prefix))
+}
+
+fn is_definite_merge_refusal(raw: &[u8]) -> bool {
+    let cleaned = strip_ansi(raw).to_ascii_lowercase();
+    let lines: Vec<&str> = cleaned.lines().map(str::trim).collect();
+    let start = lines
+        .iter()
+        .rposition(|line| line.starts_with("* request took "))
+        .map_or(0, |idx| idx + 1);
+    let mut saw_refusal = false;
+    for line in &lines[start..] {
+        if is_debug_trace_line(line) {
+            continue;
+        }
+        let diagnostic = strip_diagnostic_prefixes(line);
+        if is_ambiguous_transport_line(diagnostic) {
+            return false;
+        }
+        if is_definite_refusal_line(diagnostic) {
+            saw_refusal = true;
+        }
+    }
+    saw_refusal
 }
 
 fn request_pr_merge_with_timeout(
@@ -900,6 +982,18 @@ mod tests {
                 "unmarshal",
             ),
             ("echo 'EOF' >&2; exit 1", "EOF"),
+            (
+                "printf '%s\\n' '* Request at 2026-11-23' '< HTTP/2.0 503 Service Unavailable' '< ' 'Forbidden' '* Request took 512ms' 'HTTP 503: Service Unavailable' >&2; exit 1",
+                "HTTP 503",
+            ),
+            (
+                "printf '%s\\n' '* Request at 2026-11-23' '< HTTP/2.0 200 OK' '< ' '<html>Forbidden</html>' '* Request took 123ms' \"invalid character '<' looking for beginning of value\" >&2; exit 1",
+                "invalid character",
+            ),
+            (
+                "printf '\\033[0;31mHTTP 503: Service Unavailable\\033[0m\\nForbidden\\n' >&2; exit 1",
+                "HTTP 503",
+            ),
             ("exit 1", "ambiguous transport error"),
             ("exit 4", "ambiguous transport error"),
             ("sleep 2 & exit 0", "pipe"),
@@ -995,6 +1089,38 @@ mod tests {
             (
                 1,
                 "could not resolve to a PullRequest with the number of 42",
+            ),
+            (
+                1,
+                "\x1b[0;31mX\x1b[0m Pull request example/repo#42 is not mergeable: the base branch policy prohibits the merge.",
+            ),
+            (
+                1,
+                "\x1b[0;31m✗\x1b[0m Pull request \x1b]8;;https://github.com/example/repo/pull/42\x1b\\example/repo#42\x1b]8;;\x1b\\ is not mergeable",
+            ),
+            (
+                1,
+                "\x1b[0;31mX\x1b[0m \x1b[1mGraphQL: Required status check \"service unavailable\" is expected.\x1b[0m",
+            ),
+            (
+                1,
+                "GraphQL: Changes must be made through the merge queue (mergePullRequest)",
+            ),
+            (
+                1,
+                "\x1b[0;33m!\x1b[0m The merge strategy for main is set by the merge queue\n\x1b[0;31mGraphQL:\x1b[0m Changes must be made through the merge queue (mergePullRequest)",
+            ),
+            (
+                1,
+                "* Request at 2026-11-23 09:00:00\n> POST /graphql HTTP/1.1\n< HTTP/2.0 200 OK\n{\"data\":{\"mergePullRequest\":null}}\n* Request took 142ms\n\x1b[0;31mGraphQL:\x1b[0m Changes must be made through the merge queue (mergePullRequest)",
+            ),
+            (
+                1,
+                "* Request at 2026-11-23 09:00:00\n> POST /graphql HTTP/1.1\n< HTTP/2.0 200 OK\n{\"data\":{\"mergePullRequest\":null}}\nGraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)",
+            ),
+            (
+                1,
+                "[git remote -v]\nGraphQL: Changes must be made through the merge queue (mergePullRequest)",
             ),
         ] {
             let mut gh = Command::new("sh");
@@ -1296,6 +1422,25 @@ mod tests {
         validate_origin_remote(&leader, &common).unwrap();
         git(&["remote", "set-url", "origin", "docs"]);
         validate_origin_remote(&leader, &common).unwrap();
+
+        let scp_repo = leader.join("host:repo.git");
+        let scp_nested = leader.join("host:org").join("repo.git");
+        std::fs::create_dir_all(&scp_nested).unwrap();
+        git(&["init", "--bare", "-q", scp_repo.to_str().unwrap()]);
+        git(&["init", "--bare", "-q", scp_nested.to_str().unwrap()]);
+        for remote in ["host:repo.git", "host:org/repo.git", "[::1]:repo.git"] {
+            git(&["remote", "set-url", "origin", remote]);
+            let (why_scp, code_scp) = validate_origin_remote(&leader, &common).unwrap_err();
+            assert_eq!(code_scp, 1, "{remote} -> {why_scp}");
+            assert!(
+                why_scp.contains("cannot parse GitHub owner/repo"),
+                "{remote} -> {why_scp}"
+            );
+        }
+        for local_rel in ["./host:repo.git", "./host:org/repo.git"] {
+            git(&["remote", "set-url", "origin", local_rel]);
+            validate_origin_remote(&leader, &common).unwrap();
+        }
 
         for (raw_url, leaked) in [
             (

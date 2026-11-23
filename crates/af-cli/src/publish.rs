@@ -284,14 +284,16 @@ fn parse_github_repo_slug(url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+fn has_colon_before_slash(url: &str) -> bool {
+    match (url.find(':'), url.find('/')) {
+        (Some(colon), Some(slash)) => colon < slash,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 fn looks_like_remote_url(url: &str) -> bool {
-    let t = url.trim();
-    t.starts_with("http://")
-        || t.starts_with("https://")
-        || t.starts_with("ssh://")
-        || t.starts_with("git@")
-        || t.contains("://")
-        || t.contains("github.com")
+    url.contains("://") || has_colon_before_slash(url)
 }
 
 fn is_local_git_repo(git_bin: &Path, leader: &Path, target: &std::ffi::OsStr) -> bool {
@@ -487,26 +489,95 @@ fn percent_decode_once(input: &[u8], escaped: &[bool]) -> Option<(Vec<u8>, Vec<b
     changed.then_some((out, out_escaped))
 }
 
+fn ipv6_host_len(rest: &[u8]) -> Option<usize> {
+    if rest.first() != Some(&b'[') {
+        return None;
+    }
+    let close = rest[1..].iter().position(|&b| b == b']')? + 1;
+    if close == 1
+        || !rest[1..close]
+            .iter()
+            .all(|&b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+    {
+        return None;
+    }
+    let next = rest.get(close + 1).copied();
+    if next.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'/' | b'?' | b'#' | b'"'))
+    {
+        Some(close + 1)
+    } else {
+        None
+    }
+}
+
 fn has_url_userinfo(input: &[u8], escaped: &[bool]) -> bool {
     let mut in_authority = false;
+    let mut authority_start = 0usize;
     let mut has_colon = false;
+    let mut colon_in_authority = false;
+    let mut non_digit_after_authority_colon = false;
+    let mut authority_credential_slash = false;
     let mut i = 0;
     while let Some(&byte) = input.get(i) {
-        match byte {
-            b':' if input.get(i + 1..i + 3) == Some(b"//") => {
-                in_authority = true;
-                i += 3;
-                continue;
-            }
-            b':' => has_colon = true,
-            b'@' if in_authority || has_colon => return true,
-            b if !escaped[i]
-                && (b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'\'' | b'"')) =>
+        if byte == b':' && input.get(i + 1..i + 3) == Some(b"//") {
+            in_authority = true;
+            authority_start = i + 3;
+            has_colon = false;
+            colon_in_authority = false;
+            non_digit_after_authority_colon = false;
+            authority_credential_slash = false;
+            i += 3;
+            continue;
+        }
+        if byte == b'@' && (in_authority || has_colon) {
+            return true;
+        }
+        if !escaped[i] && (byte.is_ascii_whitespace() || matches!(byte, b'?' | b'#' | b'"')) {
+            in_authority = false;
+            has_colon = false;
+            colon_in_authority = false;
+            non_digit_after_authority_colon = false;
+            authority_credential_slash = false;
+            i += 1;
+            continue;
+        }
+        if byte == b'/' && !escaped[i] {
+            if authority_credential_slash
+                || (in_authority && colon_in_authority && non_digit_after_authority_colon)
             {
                 in_authority = false;
+                colon_in_authority = false;
+                non_digit_after_authority_colon = false;
+                authority_credential_slash = true;
+            } else {
+                in_authority = false;
                 has_colon = false;
+                colon_in_authority = false;
+                non_digit_after_authority_colon = false;
             }
-            _ => {}
+            i += 1;
+            continue;
+        }
+        if in_authority {
+            if i == authority_start
+                && let Some(len) = ipv6_host_len(&input[i..])
+            {
+                i += len;
+                continue;
+            }
+            if byte == b':' {
+                if colon_in_authority {
+                    non_digit_after_authority_colon = true;
+                } else {
+                    has_colon = true;
+                    colon_in_authority = true;
+                    non_digit_after_authority_colon = false;
+                }
+            } else if colon_in_authority && !byte.is_ascii_digit() {
+                non_digit_after_authority_colon = true;
+            }
+        } else if byte == b':' {
+            has_colon = true;
         }
         i += 1;
     }
@@ -645,26 +716,23 @@ fn ensure_control_ledger_synced(common: &Path) -> Result<(), (String, u8)> {
         .map_err(|e| (format!("publish: control ledger sync failed: {e}"), 1))
 }
 
-pub fn run(opts: &PublishOpts) -> Outcome {
-    let w = crate::lifecycle::here()?;
-    if crate::principal::is_in_scope(Some(&w.common), Some(&opts.run)) {
-        return Err((
-            "publish: cannot run from inside an execution scope".to_owned(),
-            2,
-        ));
-    }
-    let run_dir = RunDir::open(&w.common, &opts.run)
-        .map_err(|e| crate::lifecycle::open_error(&w.common, &opts.run, &e))?;
+pub(crate) fn load_done_run_sha(
+    common: &Path,
+    run_id: &str,
+    verb: &str,
+) -> Result<String, (String, u8)> {
+    let run_dir = RunDir::open(common, run_id)
+        .map_err(|e| crate::lifecycle::open_error(common, run_id, &e))?;
     let bytes = run_dir
         .read_ledger()
-        .map_err(|e| (format!("publish: cannot read ledger: {e}"), 1))?;
-    let read = af_core::ledger::read(&bytes, &opts.run);
+        .map_err(|e| (format!("{verb}: cannot read ledger: {e}"), 1))?;
+    let read = af_core::ledger::read(&bytes, run_id);
     if read.error.is_some() {
-        return Err(("publish: run ledger is corrupt or unreadable".to_owned(), 1));
+        return Err((format!("{verb}: run ledger is corrupt or unreadable"), 1));
     }
     let records = &read.ledger.records;
 
-    let run_path = w.common.join("agent-flow").join("runs").join(&opts.run);
+    let run_path = common.join("agent-flow").join("runs").join(run_id);
     let has_aborted_marker = std::fs::symlink_metadata(run_path.join("aborted.json")).is_ok()
         || std::fs::symlink_metadata(run_path.join("corrupt.aborted")).is_ok();
     let has_aborted = records
@@ -675,18 +743,30 @@ pub fn run(opts: &PublishOpts) -> Outcome {
         .any(|r| matches!(r.payload, Payload::RunDone(_)));
     if has_aborted || has_aborted_marker || !has_done {
         return Err((
-            format!("publish: run {} is not in desired=done state", opts.run),
+            format!("{verb}: run {run_id} is not in desired=done state"),
             2,
         ));
     }
 
-    let summary = crate::summary::card(&opts.run, records)
-        .ok_or_else(|| ("publish: failed to build run summary".to_owned(), 2))?;
+    let summary = crate::summary::card(run_id, records)
+        .ok_or_else(|| (format!("{verb}: failed to build run summary"), 2))?;
     let sha = summary["summary"]["sha"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ("publish: run.done summary has no sha".to_owned(), 2))?
+        .ok_or_else(|| (format!("{verb}: run.done summary has no sha"), 2))?
         .to_owned();
+    Ok(sha)
+}
+
+pub fn run(opts: &PublishOpts) -> Outcome {
+    let w = crate::lifecycle::here()?;
+    if crate::principal::is_in_scope(Some(&w.common), Some(&opts.run)) {
+        return Err((
+            "publish: cannot run from inside an execution scope".to_owned(),
+            2,
+        ));
+    }
+    let sha = load_done_run_sha(&w.common, &opts.run, "publish")?;
 
     let _pub_lock = TimedLock::acquire(
         &publish_lock_path(&w.common),
@@ -934,6 +1014,30 @@ mod tests {
     }
 
     #[test]
+    fn looks_like_remote_url_distinguishes_scp_from_local_paths() {
+        for remote in [
+            "host:repo.git",
+            "host:org/repo.git",
+            "[::1]:repo.git",
+            "user@host:repo.git",
+            "ext::sh -c true",
+            "foo/bar://baz",
+            "https://example.com/org/repo.git",
+        ] {
+            assert!(looks_like_remote_url(remote), "{remote}");
+        }
+        for local in [
+            "./host:repo.git",
+            "../host:repo.git",
+            "/tmp/host:repo.git",
+            "sub/host:repo.git",
+            "docs",
+        ] {
+            assert!(!looks_like_remote_url(local), "{local}");
+        }
+    }
+
+    #[test]
     fn sanitize_stderr_checks_secrets_before_truncation() {
         let prefix = "x".repeat(300);
         let with_late_secret = format!("{prefix} ghp_1234567890abcdefghijklmnopqrstuvwxyz1234");
@@ -962,6 +1066,17 @@ mod tests {
             "https%253A%2F%252Ftoken%2Fpart%2540example.com",
             "user:pass@localhost",
             "user%3Apass%2Fword%2540example.com",
+            "https://user:pass'word@example.com/repo.git",
+            "https://token'word@example.com/repo.git",
+            "https://user:pass'word%2Fpart@example.com/repo.git",
+            "https://user%3Apass'word%2Fpart%40example.com/repo.git",
+            "https://token'word%2Fpart%40example.com/repo.git",
+            "https%3A%2F%2Fuser%3Apass'word%2Fpart%40example.com",
+            "https://user:pass/word'x@example.com",
+            "https://user:pass/a/b'c@example.com",
+            "user:pass'word@example.com",
+            "user%3Apass'word%2Fpart%40example.com",
+            "fatal: unable to access 'https://user:pass'word%2Fpart%40github.com/org/repo.git/'",
             "fatal: failed to access 'https://github.com/example/repo.git?access%5Ftoken=secret_val'",
             "fatal: failed to access 'https://github.com/example/repo.git?token%3Dsecret_val'",
             "fatal: failed to access 'https://github.com/example/repo.git?x=1%26api%5Fkey%3Dsecret_val'",
@@ -970,12 +1085,17 @@ mod tests {
         ] {
             assert_eq!(sanitize_stderr(sample.as_bytes()), "<redacted>", "{sample}");
         }
-        let benign = "fatal: repository 'file://localhost/tmp/%62are.git' not found";
-        assert_ne!(sanitize_stderr(benign.as_bytes()), "<redacted>");
-        assert_ne!(
-            sanitize_stderr(b"https://example.com/path/user@example.com"),
-            "<redacted>"
-        );
+        for benign in [
+            "fatal: repository 'file://localhost/tmp/%62are.git' not found",
+            "https://example.com/path/user@example.com",
+            "fatal: repository 'https://example.com/org/repo.git' not found",
+            "fatal: unable to access 'https://example.com': contact user@example.com",
+            "https://example.com:8080/path/user@example.com",
+            "https://[::1]:8080/path/user@example.com",
+            "{\"author\":\"user@example.com\"}",
+        ] {
+            assert_ne!(sanitize_stderr(benign.as_bytes()), "<redacted>", "{benign}");
+        }
         for depth in [5, 16, 17] {
             let escape = |tail| format!("%{}{tail}", "25".repeat(depth - 1));
             let sample = format!(
