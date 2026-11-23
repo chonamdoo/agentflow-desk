@@ -674,6 +674,8 @@ def test_a_refused_adoption_changes_no_bytes_and_leaves_the_retry_open(af_bin: P
         assert sh.residue(rp) == before, cwd
     # The leader's installed binary makes no run in the other repository either (#164).
     assert "another repository" in sh.refused(sh.start(rp, "--reuse-existing-worktree", cwd=other_wt))["message"]
+    non_start = sh.af(rp, "continue", cwd=other_wt)
+    assert non_start.returncode == 2 and "installation could not be found" in non_start.stderr, (non_start.stdout, non_start.stderr)
     assert not (other / ".agent-flow").exists() and not (other / ".git" / "agent-flow").exists()
     assert {p: _tree_bytes(p) for p in snapshot} == snapshot
     adopted, _ = sh.ok_start(rp, "--reuse-existing-worktree", "--allow-dirty", cwd=external)

@@ -1754,11 +1754,24 @@ fn main() -> ExitCode {
             Err((msg, code)) => return write_all("", &format!("af: {}\n", diagnostic(&msg)), code),
         }
     }
+    let mut foreign_installed_start = false;
     let start_repo = if verb == "start" && !is_help_request(&args) && !seams::disabled("kit_check")
     {
         std::env::current_dir().ok().and_then(|cwd| {
             let common = af_git::common_dir(&cwd).ok()?;
             let leader = af_install::target::leader_of(&common)?;
+            if let Some(af_install::kitjson::Installed::Present(record)) =
+                af_install::self_installation()
+            {
+                let own_common = record
+                    .str_at("root", "common_dir")
+                    .and_then(|cp| std::fs::canonicalize(cp).ok());
+                let cwd_common = std::fs::canonicalize(&common).ok();
+                if own_common.is_some() && own_common != cwd_common {
+                    foreign_installed_start = true;
+                    return None;
+                }
+            }
             Some((cwd, common, leader))
         })
     } else {
@@ -1918,6 +1931,7 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(78);
             }
+            af_install::Relay::NotFound(_) if foreign_installed_start => ("", String::new()),
             af_install::Relay::NotFound(why) => ("found", why),
             af_install::Relay::Unverified(why) => ("verified", why),
         };

@@ -146,6 +146,17 @@ def _profile_yaml(gates: list[dict], *, pid: str = PROFILE_ID) -> str:
         for key in ("command", "required", "phase", "timeout_s", "execution", "network"):
             if key in g:
                 lines.append(f"    {key}: {json.dumps(g[key])}")
+    scripts = sorted({
+        g["command"][1]
+        for g in gates
+        if isinstance(g.get("command"), list)
+        and len(g["command"]) >= 2
+        and g["command"][0] == "python3"
+        and isinstance(g["command"][1], str)
+        and g["command"][1].endswith(".py")
+    })
+    if scripts:
+        lines.append(f"judge_inputs: {json.dumps(scripts)}")
     return "\n".join(lines) + "\n"
 
 
@@ -176,6 +187,7 @@ def _setup_run_at_work(
         binary=binary,
         state_root=base / "state",
         home=base / "home",
+        files=gate_files,
         install_args=install_args,
     )
     prof_path = ctx.path / ".agent-flow" / "profiles" / f"{PROFILE_ID}.yaml"
@@ -237,11 +249,8 @@ def _setup_run_at_work(
     )
     assert r3.returncode == 0, r3.stdout + r3.stderr
 
-    for rel, content in gate_files.items():
-        p = ws / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
-    harness.run_git(ws, "add", "-A", "-f", "--", *sorted(gate_files.keys()))
+    (ws / "work.txt").write_text("work\n", encoding="utf-8")
+    harness.run_git(ws, "add", "-A", "-f", "--", "work.txt")
     harness.run_git(
         ws, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "work"
     )

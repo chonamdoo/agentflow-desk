@@ -80,6 +80,7 @@ gates:
   - id: test
     command: ["python3", "gate.py"]
     required: true
+judge_inputs: ["gate.py"]
 """
 
 FIXTURE_REVIEWER_SCRIPT = r"""#!/usr/bin/python3 -I

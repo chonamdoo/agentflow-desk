@@ -2237,9 +2237,13 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
         (prof_dir / "k5p.yaml").write_text(
             "id: k5p\nbranching:\n  base: main\n  integration: main\n"
             "pr:\n  target_branch: main\ngates:\n  - id: ok\n"
-            "    command: [\"python3\", \"gate.py\"]\n    required: true\n    timeout_s: 30\n",
+            "    command: [\"python3\", \"gate.py\"]\n    required: true\n    timeout_s: 30\n"
+            "judge_inputs: [\"gate.py\"]\n",
             encoding="utf-8",
         )
+        (ctx.path / "gate.py").write_text(gate_py, encoding="utf-8")
+        harness.run_git(ctx.path, "add", "-A", "-f", "--", "gate.py")
+        harness.run_git(ctx.path, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "base gate")
         s2 = harness.start_run(ctx, profile="k5p", binary=seam_bin)
         harness.run_af_env(["abort", "--run", started.run_id], cwd=ctx.path, binary=seam_bin, home=ctx.home, state_root=ctx.state_root)
         ws = Path(s2.ws_path)
@@ -2252,9 +2256,9 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
         pf.write_text(json.dumps({"schema": 1, "spec_rev": 1, "tasks": [{"task_id": "t1", "title": "work", "criteria": ["S1"], "write_scope": ["**"]}]}), encoding="utf-8")
         assert harness.run_af_env(["plan", "submit", str(pf), "--run", s2.run_id], cwd=ctx.path, binary=seam_bin, home=ctx.home, state_root=ctx.state_root).returncode == 0
         assert harness.run_af_env(["continue", "--run", s2.run_id], cwd=ctx.path, binary=seam_bin, home=ctx.home, state_root=ctx.state_root).returncode == 0
-        (ws / "gate.py").write_text(gate_py, encoding="utf-8")
-        harness.run_git(ws, "add", "-A", "-f", "--", "gate.py")
-        harness.run_git(ws, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "gate")
+        (ws / "work.txt").write_text("work\n", encoding="utf-8")
+        harness.run_git(ws, "add", "-A", "-f", "--", "work.txt")
+        harness.run_git(ws, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "work")
         head = harness.run_git(ws, "rev-parse", "HEAD").stdout.strip()
         recs = harness.ledger_records(ctx.common, s2.run_id)
         inv = [r["payload"].get("to_invocation") or r["payload"].get("invocation") for r in recs if r["type"] in ("node.entered", "edge.taken")][-1]

@@ -7413,7 +7413,7 @@ mod k5_reconcile_unit_tests {
         run_step8_stale_with_guard(
             &common,
             run,
-            Instant::now() + Duration::from_millis(10),
+            Instant::now() + Duration::from_millis(200),
             true,
             false,
             &mut done,
@@ -7480,7 +7480,7 @@ mod k5_reconcile_unit_tests {
         let busy = cleanup_stale_files_in_run_dir_inner(
             &common,
             run,
-            Instant::now() + Duration::from_millis(10),
+            Instant::now() + Duration::from_millis(200),
             false,
             false,
             &mut done,

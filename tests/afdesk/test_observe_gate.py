@@ -43,6 +43,8 @@ def _profile_yaml(
         for key in ("command", "required", "mode", "phase", "timeout_s", "execution", "network"):
             if key in g:
                 lines.append(f"    {key}: {json.dumps(g[key])}")
+    if gates:
+        lines.append('judge_inputs: ["README.md"]')
     return "\n".join(lines) + "\n"
 
 
