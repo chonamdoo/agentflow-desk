@@ -264,24 +264,43 @@ def run_x08a(base_dir: Path, *, column: str, disable: str | None = None) -> tupl
             ["--ignore-term", "--setsid-children", "3"],
             tag="x8a",
         )
+        pidfds = []
         try:
+            runtime_name = rep.get("runtime_dir")
+            assert runtime_name is not None
+            runtime = Path(runtime_name)
+            assert runtime.is_dir(), runtime
+            owned_dir = runtime.resolve(strict=True)
+            (runtime / "x08a-marker").touch()
+            leaf = cell.scope_root / f"run-{run.run_id}" / "worker-1"
             _wait_worker_leaf_live(cell, run.run_id)
-            os.kill(wproc.pid, signal.SIGKILL)
+            for pid in rep["all_pids"]:
+                assert pid in {int(p) for p in (leaf / "cgroup.procs").read_text().split()}
+                fd = os.pidfd_open(pid)
+                if pid not in {int(p) for p in (leaf / "cgroup.procs").read_text().split()}:
+                    os.close(fd)
+                    raise AssertionError(f"worker {pid} left {leaf} during pidfd verification")
+                pidfds.append(fd)
+            wproc.kill()
             wproc.wait(timeout=10)
             env = {"AF_TEST_DISABLE": disable} if disable else None
             ab = cell.abort(column=column, run_id=run.run_id, origin=origin, env=env)
-            if disable:
+            if disable == "cgroup_kill":
                 return harness.p1a_members_dead(rep["child_pids"], cell.scope_root / f"run-{run.run_id}")
             assert ab.returncode == 0, ab.stdout + ab.stderr
             sc.wait_p1_to_p3(cell, run.run_id, rep["all_pids"], run.ws_path)
+            assert not os.path.lexists(runtime), runtime
+            assert not owned_dir.exists(), owned_dir
             return True, "ok"
         finally:
             sc.cleanup_proc(wproc)
-            for pid in rep.get("all_pids", []):
+            for fd in pidfds:
                 try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                except ProcessLookupError:
                     pass
+                finally:
+                    os.close(fd)
 
 
 def run_x08b(base_dir: Path, *, column: str) -> None:

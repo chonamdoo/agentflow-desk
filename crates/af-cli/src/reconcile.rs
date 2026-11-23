@@ -2718,7 +2718,11 @@ fn run_has_any_receipts(common: &Path, rid: &str) -> bool {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".json")))
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".json") || n.ends_with(".runtime"))
+        })
 }
 
 /// Inspect leaf owner liveness fail-closed: returns `Err` on receipt read I/O error rather
@@ -2812,34 +2816,33 @@ fn cleanup_orphaned_dead_receipts_locked(
         let Ok(name) = e.file_name().to_str() else {
             continue;
         };
-        let Some(lname) = name.strip_suffix(".json") else {
+        let lease = name.strip_suffix(".runtime");
+        let Some(lname) = name.strip_suffix(".json").or(lease) else {
             continue;
         };
         if active_leaves.iter().any(|a| a == lname) {
             continue;
         }
-        match scope::read_receipt_checked(common, rid, lname) {
-            Ok(Some(receipt)) if !scope::receipt_supervisor_alive(&receipt) => {
-                match scope::remove_receipt_checked(common, rid, lname) {
-                    Ok(()) => {
-                        removed_any = true;
-                        if board::is_aux_leaf(lname) {
-                            removed_aux = true;
-                        }
-                        push_done_once(done_out, "receipt");
-                    }
-                    Err(err) => {
-                        push_pending_item(pending_out, "receipt", format!("{err}"));
-                    }
-                }
-            }
-            Ok(_) => {}
+        let should_remove = match scope::read_receipt_checked(common, rid, lname) {
+            Ok(Some(receipt)) => !scope::receipt_supervisor_alive(&receipt),
+            Ok(None) => lease.is_some(),
             Err(err) => {
                 push_pending_item(
                     pending_out,
                     "receipt",
                     format!("receipt_read:{lname}:{err}"),
                 );
+                false
+            }
+        };
+        if should_remove {
+            match scope::remove_receipt_checked(common, rid, lname) {
+                Ok(()) => {
+                    removed_any = true;
+                    removed_aux |= board::is_aux_leaf(lname);
+                    push_done_once(done_out, "receipt");
+                }
+                Err(err) => push_pending_item(pending_out, "receipt", format!("{err}")),
             }
         }
     }
@@ -4581,7 +4584,10 @@ fn reconcile_live(
         RunScopeLookup::Error(why) => {
             push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
         }
-        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
+        RunScopeLookup::NoActiveScope { .. } => {
+            cleanup_orphaned_dead_receipts_locked(common, rid, &[], done_out, pending_out);
+        }
+        RunScopeLookup::Unscoped => {}
     }
 
     drop(lock);

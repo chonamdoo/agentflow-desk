@@ -1413,7 +1413,7 @@ fn with_collected((text, code): (String, u8), collected: Vec<Value>) -> (String,
     (format!("{}{rest}", line(&report)), code)
 }
 
-fn continue_can_reexec(opts: &ContinueOpts, read: &af_core::Read) -> bool {
+fn continue_may_run_controller_jobs(opts: &ContinueOpts, read: &af_core::Read) -> bool {
     !opts.observe_only
         && !opts.take_over
         && read.error.is_none()
@@ -1449,18 +1449,18 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     let ledger_approval = (opts.approve.is_some() || opts.reject.is_some())
         && crate::scope::run_uses_delegated_scope(&w.common, &run);
     if !ledger_approval
-        && continue_can_reexec(opts, &read)
+        && continue_may_run_controller_jobs(opts, &read)
         && crate::scope::run_needs_systemd_reexec(&w.common, &run)
     {
         let lock = crate::scope::acquire_run_lock(&dir, &run)?;
         read = read_records(&dir)?;
-        if continue_can_reexec(opts, &read) {
+        if continue_may_run_controller_jobs(opts, &read) {
             crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock)?;
             if !dir
                 .has_checked("aborted.json")
                 .map_err(|e| (e.to_string(), 1))?
             {
-                crate::scope::reexec_for_run(&w.common, &run)?;
+                crate::scope::reexec_for_run(&w.common, &run, false)?;
             }
         }
     }
@@ -1992,7 +1992,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     };
     decision = decide(&wr.records);
     let run_controller_jobs =
-        !(ledger_approval || opts.take_over || approval_refused || opts.observe_only);
+        !(ledger_approval || approval_refused) && continue_may_run_controller_jobs(opts, &read);
     // A fan-out (proposal parallel-fanout §3.2·§3.3): each branch's task
     // verify, one at a time under the run's verify lock, then — after the
     // join — the controller integration in `task_id` order.
@@ -2229,7 +2229,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
             )
     ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
         if node == "verify" && key == "error");
-    let job = if reevaluate && !ledger_approval && !approval_refused && !opts.observe_only {
+    let job = if reevaluate && run_controller_jobs {
         af_core::next::verify_job(&wr.records)
     } else {
         None
@@ -5025,8 +5025,11 @@ mod tests {
         genesis.insert("run".into(), json!(run));
         let opts = ContinueOpts::default();
         let live = af_core::ledger::seal_genesis(run, genesis).unwrap();
-        assert!(continue_can_reexec(&opts, &af_core::read(&live, run)));
-        assert!(!continue_can_reexec(
+        assert!(continue_may_run_controller_jobs(
+            &opts,
+            &af_core::read(&live, run)
+        ));
+        assert!(!continue_may_run_controller_jobs(
             &opts,
             &af_core::read(b"corrupt\n", run)
         ));
@@ -5047,7 +5050,7 @@ mod tests {
             let read = af_core::read(&bytes, run);
             assert!(read.error.is_none());
             assert!(runsel::ended(&read.ledger.records));
-            assert!(!continue_can_reexec(&opts, &read));
+            assert!(!continue_may_run_controller_jobs(&opts, &read));
         }
     }
 

@@ -18,7 +18,10 @@ from afdesk import test_delegate as delegate
 from afdesk.matrix.scenario import wait_report
 
 
-def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("receipt_failure", [False, True], ids=["default", "receipt-write-failure"])
+def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, monkeypatch, receipt_failure):
+    if receipt_failure:
+        af_bin = harness.seam_af_bin()
     _, _, delegate_env = delegate._delegate_env(tmp_path / "delegate")
     manager_env = {
         key: delegate_env[key]
@@ -64,9 +67,13 @@ def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, mon
                 cleanup.callback(harness.cleanup_scope_root, root)
 
         program = (
+            "import socket\n"
             "runtime = Path(os.environ['XDG_RUNTIME_DIR'])\n"
+            "empty = runtime.is_dir() and not any(runtime.iterdir())\n"
+            "sock = socket.socket(socket.AF_UNIX)\n"
+            "sock.bind(str(runtime / 'provider.sock'))\n"
             "Path('ready.json').write_text(json.dumps(dict(pid=os.getpid(), path=os.environ['PATH'], "
-            "runtime=str(runtime), empty=runtime.is_dir() and not any(runtime.iterdir()), "
+            "runtime=str(runtime), empty=empty, "
             "dbus='DBUS_SESSION_BUS_ADDRESS' in os.environ)))\n"
             "time.sleep(90)\n"
         )
@@ -102,6 +109,20 @@ def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, mon
             assert not leaf.exists()
             receipt_path.unlink()
 
+            if receipt_failure:
+                injected = delegate._run_cmd(
+                    cmd, env={**launch_env, "AF_TEST_FAULT": "scope.admitted:fail"}, cwd=repo.leader,
+                )
+                assert injected.returncode != 0 and "injected fault: scope.admitted" in injected.stderr, injected
+                for kind in ("managed.allocated", "managed.started", "worker.started"):
+                    assert not mh.records(repo, started, kind)
+                journal = runtime_parent.parent / ".af-managed-task"
+                assert (journal / "manifest.json").is_file()
+                assert not (journal / "launch.json").exists()
+                assert not (runtime_parent.parent / "checkout" / "ready.json").exists()
+                assert not leaf.exists() and not receipt_path.exists()
+                assert not any(runtime_parent.iterdir())
+
             cut = delegate._run_cmd(cmd, env={**launch_env, "AF_TEST_KILL_AFTER": "managed.allocated"}, cwd=repo.leader)
             assert cut.returncode != 0, cut
             [existing] = mh.records(repo, started, "managed.allocated")
@@ -121,7 +142,10 @@ def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, mon
                 delegate._assert_worker_joined(proc, worker, leaf)
                 assert worker["path"] == f"{repo.binary.parent}:{config['path_env']}"
                 assert worker["empty"] and not worker["dbus"]
-                assert Path(worker["runtime"]).parent == runtime_parent
+                runtime = Path(worker["runtime"])
+                actual_runtime = runtime.resolve(strict=True)
+                assert actual_runtime.parent == runtime_parent.resolve()
+                assert (actual_runtime / "provider.sock").is_socket()
                 receipt = json.loads(receipt_path.read_text())
                 assert receipt["state"] == "admitted"
                 assert (receipt["run"], receipt["task"], receipt["attempt"], receipt["leaf"]) == (run, "t1", 1, leaf.name)
@@ -138,6 +162,7 @@ def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, mon
                 assert leaf.is_dir() and receipt_path.is_file()
                 delegate._assert_ok(delegate._run_cmd(reconcile, env=launch_env, cwd=repo.leader))
                 assert not leaf.exists() and not receipt_path.exists()
+                assert not os.path.lexists(runtime) and not actual_runtime.exists()
         finally:
             delegate._assert_ok(delegate._run_cmd(abort, env=launch_env, cwd=repo.leader))
 

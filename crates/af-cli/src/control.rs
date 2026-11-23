@@ -621,9 +621,14 @@ pub(crate) fn append_start_requested_under_lock(
     common: &Path,
     _lock: &TimedLock,
     payload: Value,
-    scope_delegated: Option<bool>,
+    scope_delegated: bool,
 ) -> Result<ControlState, ControlError> {
-    append_control(common, "start.requested", payload, scope_delegated)
+    append_control(
+        common,
+        "start.requested",
+        payload,
+        scope_delegated.then_some(true),
+    )
 }
 
 fn append_control(
@@ -4255,22 +4260,31 @@ mod tests {
             HolderKillPolicy::Never,
         )
         .unwrap();
-        let st1 = append_under_lock(
-            &common,
-            &lock,
-            "start.requested",
-            json!({
-                "request_id": "0196f3a0-1111-7222-8333-444444444444",
-                "origin": "card:u1",
-                "run": "0196f3a0-2222-7333-8444-555555555555",
-                "by": "human"
-            }),
-        )
-        .unwrap();
+        let payload = json!({
+            "request_id": "0196f3a0-1111-7222-8333-444444444444",
+            "origin": "card:u1",
+            "run": "0196f3a0-2222-7333-8444-555555555555",
+            "scope_root": "/sys/fs/cgroup/manual",
+            "by": "human"
+        });
+        let st1 =
+            append_start_requested_under_lock(&common, &lock, payload.clone(), false).unwrap();
         assert_eq!(st1.records.len(), 2);
         assert_eq!(st1.records[0].kind, "control.created");
         assert_eq!(st1.records[1].kind, "start.requested");
         assert_eq!(st1.records[1].prev_hash, st1.records[0].hash);
+        let mut old_envelope = json!({
+            "seq": 2,
+            "type": "start.requested",
+            "ts": st1.records[1].ts,
+            "prev_hash": st1.records[0].hash,
+            "payload": payload,
+        });
+        old_envelope["hash"] = json!(sha256_hex(&canonical(&old_envelope)));
+        let mut old_bytes = canonical(&old_envelope);
+        old_bytes.push(b'\n');
+        let first_newline = st1.raw_bytes.iter().position(|b| *b == b'\n').unwrap();
+        assert_eq!(&st1.raw_bytes[first_newline + 1..], old_bytes);
         // Case-insensitive lookup finds canonicalized request_id (#114 #9).
         assert!(
             st1.request("0196F3A0-1111-7222-8333-444444444444")

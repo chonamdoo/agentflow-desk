@@ -15,7 +15,10 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -358,6 +361,7 @@ impl LeafReceipt {
             argv0: safe_argv0(argv0),
             ..self.clone()
         };
+        seams::fault("scope.admitted").map_err(|(m, _)| io::Error::other(m))?;
         write_receipt(common, &self.run, &receipt)?;
         Ok(receipt)
     }
@@ -749,10 +753,13 @@ pub fn read_receipt_checked(
     let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
         return Ok(None);
     };
-    let name = format!("{leaf}.json");
+    read_receipt_at(&scope_fd, run, leaf)
+}
+
+fn read_scope_entry(scope_fd: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>>> {
     let fd = match openat(
-        &scope_fd,
-        &name,
+        scope_fd,
+        name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
@@ -770,6 +777,14 @@ pub fn read_receipt_checked(
     let file = File::from(fd);
     let mut bytes = Vec::new();
     file.take(MAX_SMALL_FILE_BYTES).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn read_receipt_at(scope_fd: &OwnedFd, run: &str, leaf: &str) -> io::Result<Option<LeafReceipt>> {
+    let name = format!("{leaf}.json");
+    let Some(bytes) = read_scope_entry(scope_fd, &name)? else {
+        return Ok(None);
+    };
     let receipt: LeafReceipt = serde_json::from_slice(&bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -792,10 +807,20 @@ pub fn read_receipt_checked(
 /// Atomically write `<run_dir>/scope/<leaf>.json` using dirfd + `O_CREAT|O_EXCL|O_NOFOLLOW`
 /// + unique temp name + file `fsync` + `renameat` + directory `fsync`.
 pub fn write_receipt(common: &Path, run: &str, receipt: &LeafReceipt) -> io::Result<()> {
-    if !valid_leaf_name(&receipt.leaf) {
+    write_scope_entry(common, run, &receipt.leaf, "json", receipt)
+}
+
+fn write_scope_entry(
+    common: &Path,
+    run: &str,
+    leaf: &str,
+    suffix: &str,
+    value: &impl Serialize,
+) -> io::Result<()> {
+    if !valid_leaf_name(leaf) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid leaf name: {:?}", receipt.leaf),
+            format!("invalid leaf name: {leaf:?}"),
         ));
     }
     let run_fd = open_run_dirfd(common, run)?;
@@ -804,13 +829,12 @@ pub fn write_receipt(common: &Path, run: &str, receipt: &LeafReceipt) -> io::Res
 
     let stamp = self_process_stamp()?;
     let seq = next_tmp_seq();
+    let final_name = format!("{leaf}.{suffix}");
     let tmp_name = format!(
-        ".{}.json.tmp.{}.{}.{}",
-        receipt.leaf, stamp.pid, stamp.start_time, seq
+        ".{final_name}.tmp.{}.{}.{}",
+        stamp.pid, stamp.start_time, seq
     );
-    let final_name = format!("{}.json", receipt.leaf);
-
-    let mut bytes = serde_json::to_vec(receipt).map_err(io::Error::other)?;
+    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     bytes.push(b'\n');
 
     let tmp_fd = openat(
@@ -854,14 +878,69 @@ pub fn remove_receipt_checked(common: &Path, run: &str, leaf: &str) -> io::Resul
     let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
         return Ok(());
     };
-    let name = format!("{leaf}.json");
-    match unlinkat(&scope_fd, &name, AtFlags::empty()) {
-        Ok(()) => {}
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io::Error::from(e)),
-    }
-    fsync(&scope_fd).map_err(io::Error::from)?;
+    remove_receipt_at(&scope_fd, common, run, leaf)?;
+    fsync(&scope_fd)?;
     Ok(())
+}
+
+fn runtime_parent(common: &Path, run: &str, leaf: &str) -> io::Result<PathBuf> {
+    let Some(task_leaf) = leaf.strip_prefix("task-") else {
+        return Ok(common
+            .join("agent-flow")
+            .join("runs")
+            .join(run)
+            .join("scope"));
+    };
+    let (task, attempt) = task_leaf
+        .rsplit_once('-')
+        .filter(|(task, _)| !task.is_empty())
+        .ok_or_else(|| io::Error::other("invalid managed worker runtime leaf"))?;
+    let attempt = attempt.parse::<u64>().map_err(io::Error::other)?;
+    let dir = RunDir::open(common, run)?;
+    let bytes = dir.read_ledger_quiet()?;
+    let read = af_core::read(&bytes, run);
+    let records = &read.ledger.records;
+    let workspace = runsel::integration_ws(records)
+        .ok_or_else(|| io::Error::other("managed worker runtime has no integration workspace"))?;
+    let parent = workspace
+        .1
+        .parent()
+        .ok_or_else(|| io::Error::other("managed worker runtime has no workspace parent"))?;
+    let generation = if crate::managed::parallel(records) {
+        attempt
+    } else {
+        1
+    };
+    Ok(parent
+        .join(format!("task-{run}-{task}-g{generation}"))
+        .join("scratch"))
+}
+
+fn unlink_scope_entry(scope_fd: &OwnedFd, name: &str) -> io::Result<()> {
+    match unlinkat(scope_fd, name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_receipt_at(scope_fd: &OwnedFd, common: &Path, run: &str, leaf: &str) -> io::Result<()> {
+    if leaf.starts_with("worker-") || leaf.starts_with("task-") {
+        let runtime_name = format!("{leaf}.runtime");
+        if let Some(bytes) = read_scope_entry(scope_fd, &runtime_name)? {
+            let runtime: WorkerRuntimeDir =
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            let expected = runtime_parent(common, run, leaf)?;
+            let expected = fs::canonicalize(&expected).unwrap_or(expected);
+            if runtime.parent != expected {
+                return Err(io::Error::other(
+                    "worker runtime parent is outside its run allocation",
+                ));
+            }
+            runtime.cleanup()?;
+            unlink_scope_entry(scope_fd, &runtime_name)?;
+        }
+    }
+    unlink_scope_entry(scope_fd, &format!("{leaf}.json"))
 }
 
 /// Remove all receipt files under `<run_dir>/scope/` via dirfd + `O_NOFOLLOW`
@@ -885,11 +964,22 @@ pub fn remove_all_receipts_checked(common: &Path, run: &str) -> io::Result<()> {
         if name == "." || name == ".." {
             continue;
         }
-        if name.ends_with(".json") || name.contains(".json.tmp.") {
+        if name.ends_with(".json")
+            || name.ends_with(".runtime")
+            || name.contains(".json.tmp.")
+            || name.contains(".runtime.tmp.")
+        {
             to_remove.push(name.to_owned());
         }
     }
     for name in to_remove {
+        if let Some(leaf) = name
+            .strip_suffix(".json")
+            .or_else(|| name.strip_suffix(".runtime"))
+        {
+            remove_receipt_at(&scope_fd, common, run, leaf)?;
+            continue;
+        }
         match unlinkat(&scope_fd, &name, AtFlags::empty()) {
             Ok(()) => {}
             Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {}
@@ -2579,6 +2669,7 @@ fn systemd_exec() -> Result<std::convert::Infallible, (String, u8)> {
         cmd.arg(&exe);
         cmd.args(std::env::args_os().skip(1));
         cmd.env("AF_SCOPE_REEXEC", "1");
+        crate::control::apply_xdg_runtime_fallback(&mut cmd);
         let err = cmd.exec();
         Err((format!("systemd-run re-exec failed: {err}"), 1))
     }
@@ -2601,13 +2692,27 @@ pub(crate) fn run_needs_systemd_reexec(common: &Path, run: &str) -> bool {
     needs_systemd_reexec(run_uses_delegated_scope(common, run))
 }
 
-pub(crate) fn reexec_for_run(common: &Path, run: &str) -> Result<(), (String, u8)> {
+pub(crate) fn reexec_for_run(
+    common: &Path,
+    run: &str,
+    require_ready: bool,
+) -> Result<(), (String, u8)> {
     if run_needs_systemd_reexec(common, run) {
         match resolve_run_scope(common, run) {
             Ok(Some(resolved)) if resolved.json.delegated => {
+                #[cfg(target_os = "linux")]
+                if !require_ready
+                    && crate::control::run_systemctl_bounded(
+                        &["--user", "is-active", "--quiet", "afdesk-root.service"],
+                        Duration::from_secs(1),
+                    ) != Some(0)
+                {
+                    return Ok(());
+                }
                 return Err(reexec_via_systemd());
             }
             Ok(_) => {}
+            Err(_) if !require_ready => {}
             Err(InitError::NoScope(why)) => return Err((format!("no_scope: {why}"), 78)),
             Err(InitError::Io(e)) => return Err((format!("scope: {e}"), 1)),
         }
@@ -3112,9 +3217,11 @@ fn execute_gated(
         }
     };
 
-    let runtime = WorkerRuntimeDir::create_in_temp()
-        .map_err(|e| (format!("scope exec: worker runtime directory: {e}"), 1))?;
-
+    if !seams::disabled("worker_env") {
+        fs::canonicalize(std::env::temp_dir())
+            .and_then(|path| open(path, dir_nofollow_flags(), Mode::empty()).map_err(Into::into))
+            .map_err(|e| (format!("scope exec: worker runtime directory: {e}"), 1))?;
+    }
     // Step 5: ONLY NOW create `run-<id>` scope and `worker-<attempt>` leaf, write `preparing` receipt.
     let scope = resolved
         .root
@@ -3200,6 +3307,17 @@ fn execute_gated(
         ));
     }
 
+    let runtime = WorkerRuntimeDir::prepare(
+        &repo.common,
+        req.run,
+        &leaf_name,
+        &runtime_parent(&repo.common, req.run, &leaf_name).map_err(|e| (e.to_string(), 1))?,
+    )
+    .map_err(|e| {
+        let _ = leaf.remove();
+        (format!("scope exec: worker runtime directory: {e}"), 1)
+    })?;
+
     // Re-verify pinned executable fd immediately before spawn (after sweep, `run.lock`, and gate)
     // so same-inode overwrites during lock waits are rejected (#167 B1).
     if let Some(ref verified) = req.verified_exec {
@@ -3216,7 +3334,7 @@ fn execute_gated(
     );
     if let Some(runtime) = &runtime {
         cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
-        cmd.env("XDG_RUNTIME_DIR", &runtime.0);
+        cmd.env("XDG_RUNTIME_DIR", runtime.alias());
     }
 
     // Prepare watcher thread (activated strictly inside `after_admit_byte`, 0.5s interval per §4.5,
@@ -3475,20 +3593,14 @@ fn execute_gated(
 
         // Step 6 passed: write `admitted` receipt, then flush status line BEFORE exec!
         let admitted_receipt = LeafReceipt {
-            schema: RECEIPT_SCHEMA,
             state: "admitted".to_owned(),
-            run: req.run.to_owned(),
-            leaf: leaf_name.clone(),
-            role: req.role.to_owned(),
-            task: task.clone(),
-            attempt,
-            supervisor: sup_stamp,
-            boot_id: boot_id.clone(),
-            created,
             child: Some(child_stamp),
-            argv0: safe_argv.clone(),
+            ..preparing.clone()
         };
         write_receipt(&repo.common, req.run, &admitted_receipt)?;
+        if let Some(runtime) = &runtime {
+            runtime.publish(&repo.common, req.run, &leaf_name)?;
+        }
         write_status_line(
             req.status,
             &json!({
@@ -3522,9 +3634,7 @@ fn execute_gated(
 
     let run_result = run_admitted_in_leaf(cmd, limits, admission, &mut admit);
 
-    if run_result.is_ok() {
-        receipt_guard.disarmed = true;
-    }
+    receipt_guard.disarmed = lock_slot.lock().is_ok_and(|slot| slot.is_none());
     // Drop `receipt_guard` FIRST while `lock_slot` still holds `run.lock` (removes our
     // preparing receipt on any pre-admission failure), then release `run.lock` and join watcher.
     drop(receipt_guard);
@@ -3593,62 +3703,237 @@ fn execute_gated(
     }
 }
 
-pub(crate) struct WorkerRuntimeDir(pub(crate) PathBuf);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerRuntimeDir {
+    parent: PathBuf,
+    parent_id: (u64, u64),
+    token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<(u64, u64)>,
+}
 
 impl WorkerRuntimeDir {
-    fn create_in_temp() -> io::Result<Option<Self>> {
+    pub(crate) fn prepare(
+        common: &Path,
+        run: &str,
+        leaf: &str,
+        parent: &Path,
+    ) -> io::Result<Option<Self>> {
+        let Some(mut runtime) = Self::plan(parent)? else {
+            return Ok(None);
+        };
+        let run_fd = open_run_dirfd(common, run)?;
+        let scope_fd = open_scope_receipts_dirfd(&run_fd, false)?
+            .ok_or_else(|| io::Error::other("worker runtime requires a preparing receipt"))?;
+        let name = format!("{leaf}.runtime");
+        if read_scope_entry(&scope_fd, &name)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "previous worker runtime has not been collected",
+            ));
+        }
+        write_scope_entry(common, run, leaf, "runtime", &runtime)?;
+        match runtime.create() {
+            Ok(()) => Ok(Some(runtime)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                unlink_scope_entry(&scope_fd, &name)?;
+                fsync(&scope_fd)?;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn publish(&self, common: &Path, run: &str, leaf: &str) -> io::Result<()> {
+        write_scope_entry(common, run, leaf, "runtime", self)?;
+        self.publish_alias()
+    }
+
+    fn plan(parent: &Path) -> io::Result<Option<Self>> {
         if seams::disabled("worker_env") {
             return Ok(None);
         }
-        let mut parent = fs::canonicalize(std::env::temp_dir())?;
-        if Self::is_cgroupfs(&open(&parent, dir_nofollow_flags(), Mode::empty())?)? {
-            parent = fs::canonicalize("/tmp")?;
-        }
-        Self::create(&parent)
-    }
-
-    fn is_cgroupfs(dir: &OwnedFd) -> io::Result<bool> {
-        #[cfg(target_os = "linux")]
-        {
-            let magic = rustix::fs::fstatfs(dir)?.f_type as u64;
-            Ok(matches!(magic, 0x0027_e0eb | 0x6367_7270))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = dir;
-            Ok(false)
-        }
-    }
-
-    fn validate_empty(dir: &Path) -> io::Result<OwnedFd> {
-        let fd = open(dir, dir_nofollow_flags(), Mode::empty())?;
-        if Self::is_cgroupfs(&fd)? || fs::read_dir(dir)?.next().is_some() {
+        let parent = fs::canonicalize(parent)?;
+        let fd = open(&parent, dir_nofollow_flags(), Mode::empty())?;
+        let fd = File::from(fd);
+        let st = fd.metadata()?;
+        if st.uid() != rustix::process::geteuid().as_raw() || st.mode() & 0o022 != 0 {
             return Err(io::Error::other(
-                "worker runtime directory is not an empty filesystem directory",
+                "worker runtime parent is not owned by this user",
             ));
+        }
+        let runtime = Self {
+            parent,
+            parent_id: (st.dev(), st.ino()),
+            token: start::nonce()?,
+            identity: None,
+        };
+        match rustix::fs::statat(&fd, runtime.name(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(Some(runtime)),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "worker runtime reservation is already occupied",
+            )),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn open_parent(&self) -> io::Result<OwnedFd> {
+        if !self.parent.is_absolute()
+            || self.token.len() != 32
+            || !self.token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(io::Error::other("invalid worker runtime reservation"));
+        }
+        let fd = open(&self.parent, dir_nofollow_flags(), Mode::empty())?;
+        let st = File::from(fd.try_clone()?).metadata()?;
+        if self.parent_id != (st.dev(), st.ino())
+            || st.uid() != rustix::process::geteuid().as_raw()
+            || st.mode() & 0o022 != 0
+        {
+            return Err(io::Error::other("worker runtime parent changed"));
         }
         Ok(fd)
     }
 
-    pub(crate) fn create(parent: &Path) -> io::Result<Option<Self>> {
-        use std::os::unix::fs::DirBuilderExt;
+    fn name(&self) -> String {
+        format!("runtime-{}", self.token)
+    }
 
-        if seams::disabled("worker_env") {
-            return Ok(None);
-        }
-        if Self::is_cgroupfs(&open(parent, dir_nofollow_flags(), Mode::empty())?)? {
-            return Err(io::Error::other(
-                "worker runtime directory parent is on cgroupfs",
-            ));
-        }
+    pub(crate) fn alias(&self) -> PathBuf {
+        Path::new("/tmp").join(format!("af-{}", self.token))
+    }
 
-        let dir =
-            fs::canonicalize(parent)?.join(format!("af-worker-runtime-{}", crate::start::nonce()?));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let runtime = Self(dir);
-        let fd = Self::validate_empty(&runtime.0)?;
+    fn create(&mut self) -> io::Result<()> {
+        let parent = self.open_parent()?;
+        let name = self.name();
+        mkdirat(&parent, &name, Mode::from_raw_mode(0o700))?;
+        let fd = openat(&parent, &name, dir_nofollow_flags(), Mode::empty())?;
         rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700))?;
-        Ok(Some(runtime))
+        let st = File::from(fd).metadata()?;
+        self.identity = Some((st.dev(), st.ino()));
+        fsync(&parent)?;
+        Ok(())
+    }
+
+    fn publish_alias(&self) -> io::Result<()> {
+        if self.identity.is_none() {
+            return Err(io::Error::other("worker runtime has no directory identity"));
+        }
+        let alias = self.alias();
+        std::os::unix::fs::symlink(self.parent.join(self.name()), alias)
+    }
+
+    fn cleanup_alias(&self) -> io::Result<()> {
+        let alias = self.alias();
+        let initial = ignore_missing(fs::symlink_metadata(&alias))?;
+        if let Some(initial) = initial
+            && initial.is_symlink()
+            && initial.uid() == rustix::process::geteuid().as_raw()
+        {
+            let target = match fs::read_link(&alias) {
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => None,
+                result => ignore_missing(result)?,
+            };
+            if target.as_ref() == Some(&self.parent.join(self.name()))
+                && let Some(current) = ignore_missing(fs::symlink_metadata(&alias))?
+                && current.is_symlink()
+                && current.uid() == initial.uid()
+                && (current.dev(), current.ino()) == (initial.dev(), initial.ino())
+            {
+                ignore_missing(fs::remove_file(&alias))?;
+            }
+        }
+        let tmp = open(
+            "/tmp",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        fsync(tmp)?;
+        Ok(())
+    }
+
+    fn cleanup(&self) -> io::Result<()> {
+        let opened = self.open_parent();
+        if let Err(e) = &opened
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(io::Error::new(e.kind(), e.to_string()));
+        }
+        if self.identity.is_some() {
+            self.cleanup_alias()?;
+        }
+        let Ok(parent) = opened else {
+            return Ok(());
+        };
+        let name = self.name();
+        let fd = match openat(&parent, &name, dir_nofollow_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let fd = File::from(fd);
+        let st = fd.metadata()?;
+        if st.uid() != rustix::process::geteuid().as_raw() {
+            return Ok(());
+        }
+        match self.identity {
+            Some(id) if id == (st.dev(), st.ino()) => {
+                self.remove_runtime_tree(&parent, &name, &fd)?
+            }
+            Some(_) => return Ok(()),
+            None if st.mode() & 0o777 == 0o700 => {
+                ignore_missing(unlinkat(&parent, &name, AtFlags::REMOVEDIR).map_err(Into::into))?;
+            }
+            None => {
+                return Err(io::Error::other(
+                    "unpublished worker runtime directory changed",
+                ));
+            }
+        }
+        fsync(&parent)?;
+        Ok(())
+    }
+
+    fn remove_runtime_tree(&self, parent: &OwnedFd, name: &str, dir: &File) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        #[cfg(not(target_os = "linux"))]
+        let path = self.parent.join(name);
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if let Some(kind) = ignore_missing(entry.file_type())? {
+                let remove = if kind.is_dir() {
+                    fs::remove_dir_all(entry.path())
+                } else {
+                    fs::remove_file(entry.path())
+                };
+                ignore_missing(remove)?;
+            }
+        }
+        let current = match openat(parent, name, dir_nofollow_flags(), Mode::empty()) {
+            Ok(fd) => File::from(fd).metadata()?,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let owned = dir.metadata()?;
+        if (current.dev(), current.ino()) == (owned.dev(), owned.ino()) {
+            ignore_missing(unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(Into::into))?;
+        }
+        Ok(())
+    }
+}
+
+fn ignore_missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -3670,12 +3955,6 @@ pub(crate) fn worker_path(scope_json: &ScopeJson) -> String {
         }
     } else {
         base_path
-    }
-}
-
-impl Drop for WorkerRuntimeDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -4690,6 +4969,12 @@ fn enter_control_scope_locked_for_caller(
                 return Err((format!("run_not_live: run {run} is not live"), 2));
             }
 
+            if run_needs_systemd_reexec(common, run) {
+                return Err((
+                    format!("no_scope: run {run} requires a ready delegated scope from this login"),
+                    78,
+                ));
+            }
             let resolved = match resolve_run_scope(common, run) {
                 Ok(Some(r)) => r,
                 Ok(None) => return Ok(WorkScopeContext::Unscoped),
@@ -5702,15 +5987,87 @@ XDG_CONFIG_HOME=''
 
     #[test]
     fn worker_runtime_directory_rejects_real_entries_and_symlinks() {
-        let parent = fs::canonicalize(std::env::temp_dir()).unwrap();
-        let runtime = WorkerRuntimeDir::create(&parent).unwrap().unwrap();
-        assert!(fs::read_dir(&runtime.0).unwrap().next().is_none());
-        let subdir = runtime.0.join("target");
-        fs::create_dir(&subdir).unwrap();
-        assert!(WorkerRuntimeDir::validate_empty(&runtime.0).is_err());
-        let link = runtime.0.join("link");
-        std::os::unix::fs::symlink(&subdir, &link).unwrap();
-        assert!(WorkerRuntimeDir::validate_empty(&link).is_err());
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::SocketAddr;
+
+        let parent = std::env::temp_dir().join(start::nonce().unwrap());
+        fs::create_dir(&parent).unwrap();
+        let mut runtime = WorkerRuntimeDir::plan(&parent).unwrap().unwrap();
+        let path = runtime.parent.join(runtime.name());
+        let target = parent.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("sentinel"), "keep").unwrap();
+        assert!(runtime.create().is_err());
+        assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"keep");
+        fs::remove_dir_all(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(runtime.create().is_err());
+        fs::remove_file(&path).unwrap();
+
+        runtime.create().unwrap();
+        assert!(fs::read_dir(&path).unwrap().next().is_none());
+        runtime.publish_alias().unwrap();
+        let alias = runtime.alias();
+        let socket_path = alias.join("provider.sock");
+        assert!(SocketAddr::from_pathname(&socket_path).is_ok());
+        {
+            #[cfg(target_os = "linux")]
+            let _socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            fs::write(&socket_path, b"runtime file").unwrap();
+            assert!(path.join("provider.sock").exists());
+        }
+        symlink(&target, path.join("link")).unwrap();
+        runtime.cleanup().unwrap();
+        runtime.cleanup().unwrap();
+        assert!(!alias.is_symlink());
+        assert!(!path.exists());
+        assert!(target.is_dir());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn worker_runtime_sidecar_can_cleanup_with_a_corrupt_leaf_receipt() {
+        let common = std::env::temp_dir().join(start::nonce().unwrap());
+        let parent = runtime_parent(&common, SAMPLE_RUN, "worker-1").unwrap();
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(parent.join("worker-1.json"), b"corrupt").unwrap();
+        let runtime = WorkerRuntimeDir::prepare(&common, SAMPLE_RUN, "worker-1", &parent)
+            .unwrap()
+            .unwrap();
+        runtime.publish(&common, SAMPLE_RUN, "worker-1").unwrap();
+        let alias = runtime.alias();
+        assert!(alias.is_dir());
+
+        remove_all_receipts_checked(&common, SAMPLE_RUN).unwrap();
+        assert!(!alias.is_symlink());
+        assert!(!parent.exists());
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn worker_runtime_cleanup_preserves_replaced_paths() {
+        use std::os::unix::fs::symlink;
+
+        let parent = std::env::temp_dir().join(start::nonce().unwrap());
+        fs::create_dir(&parent).unwrap();
+        let mut runtime = WorkerRuntimeDir::plan(&parent).unwrap().unwrap();
+        runtime.create().unwrap();
+        runtime.publish_alias().unwrap();
+        let alias = runtime.alias();
+        let path = runtime.parent.join(runtime.name());
+        fs::rename(&path, parent.join("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("sentinel"), "keep").unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&parent, &alias).unwrap();
+
+        runtime.cleanup().unwrap();
+        assert_eq!(fs::read_link(&alias).unwrap(), parent);
+        assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"keep");
+        fs::remove_file(alias).unwrap();
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

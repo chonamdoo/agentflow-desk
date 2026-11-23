@@ -4899,6 +4899,11 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
     let template_scope =
         af_sandbox::cgroup::read_scope_json(&state).map_err(|e| scope_error(e.to_string()))?;
     let template_scope_root = if let Some(config) = &template_scope {
+        #[cfg(target_os = "linux")]
+        if config.delegated {
+            af_sandbox::cgroup::Root::inspect_grade_a_root(config)
+                .map_err(|e| scope_error(e.to_string()))?;
+        }
         let root = af_sandbox::cgroup::Root::open_existing_path(&config.root)
             .map_err(|e| scope_error(e.to_string()))?
             .ok_or_else(|| scope_error(format!("root {} does not exist", config.root.display())))?;
@@ -5036,10 +5041,9 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
         Some(req) => req.scope_root.as_deref(),
         None => template_scope_root.as_deref(),
     };
-    let request_delegated = existing
-        .as_ref()
-        .and_then(|req| req.scope_delegated)
-        .unwrap_or_else(|| request_root == template_scope_root.as_deref() && template_delegated);
+    let request_delegated = existing.as_ref().map_or(template_delegated, |req| {
+        req.scope_delegated.unwrap_or(false)
+    });
     if !caller_in_scope
         && !crate::seams::disabled("start_scope")
         && let Some(root) = request_root
@@ -5090,7 +5094,7 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
                 &ctx.common,
                 &ctl_lock,
                 payload,
-                template_scope_root.as_ref().map(|_| template_delegated),
+                template_delegated,
             )
             .map_err(|e| fail("io", format!("{e}")))?;
             (run, template_scope_root, origin_str)

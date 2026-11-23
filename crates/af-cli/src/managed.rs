@@ -777,13 +777,9 @@ fn launch(
         Err(e) => return Err(io_fail(e)),
     }
     let scratch = parent.join("scratch");
-    let runtime = if resolved.is_some() {
+    if resolved.is_some() {
         prepare_directory(&scratch)?;
-        crate::scope::WorkerRuntimeDir::create(&scratch)
-            .map_err(|e| fail(format!("managed worker runtime directory: {e}")))?
-    } else {
-        None
-    };
+    }
     let journal_path = parent.join(journal::MANAGED_JOURNAL);
     match fs::create_dir(&journal_path) {
         Ok(()) => {}
@@ -974,7 +970,7 @@ fn launch(
     let paths = af_sandbox::ManagedWorkerPaths {
         checkout: allocation.path.clone(),
         provider_home: parent.join("home"),
-        scratch,
+        scratch: scratch.clone(),
         toolchain_dirs: vec![],
         input_files: vec![
             PathBuf::from(&provider_path),
@@ -1004,12 +1000,6 @@ fn launch(
     let mut argv: Vec<OsString> = vec![provider_path.clone().into()];
     argv.extend(args.iter().map(OsString::from));
     let leaf_name = format!("task-{task}-{n}");
-    if let Some(runtime) = &runtime {
-        profile.env.push((
-            "XDG_RUNTIME_DIR".into(),
-            runtime.0.to_string_lossy().into_owned(),
-        ));
-    }
     if let Some(resolved) = resolved {
         profile.env.retain(|(key, _)| key != "PATH");
         profile
@@ -1027,9 +1017,12 @@ fn launch(
         }
     }
     let scoped_task = if let Some(resolved) = resolved {
-        if crate::scope::read_receipt_checked(&cx.w.common, &cx.run, &leaf_name)
-            .map_err(io_fail)?
-            .is_some_and(|r| crate::scope::receipt_supervisor_alive(&r) || r.state != "preparing")
+        let previous_receipt =
+            crate::scope::read_receipt_checked(&cx.w.common, &cx.run, &leaf_name)
+                .map_err(io_fail)?;
+        if previous_receipt
+            .as_ref()
+            .is_some_and(|r| crate::scope::receipt_supervisor_alive(r) || r.state != "preparing")
         {
             return Err(fail(format!(
                 "already_running: {leaf_name} has a live supervisor"
@@ -1043,8 +1036,34 @@ fn launch(
         if leaf.populated().map_err(io_fail)? {
             return Err(fail(format!("already_running: {leaf_name} is populated")));
         }
-        match crate::scope::LeafReceipt::prepare_task(&cx.w.common, &cx.run, &leaf_name, &task, n) {
-            Ok(receipt) => Some((leaf, receipt)),
+        if previous_receipt.is_some() {
+            crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, &leaf_name)
+                .map_err(io_fail)?;
+        }
+        let prepared = (|| {
+            let receipt = crate::scope::LeafReceipt::prepare_task(
+                &cx.w.common,
+                &cx.run,
+                &leaf_name,
+                &task,
+                n,
+            )?;
+            let runtime = crate::scope::WorkerRuntimeDir::prepare(
+                &cx.w.common,
+                &cx.run,
+                &leaf_name,
+                &scratch,
+            )?;
+            if let Some(runtime) = &runtime {
+                profile.env.push((
+                    "XDG_RUNTIME_DIR".into(),
+                    runtime.alias().to_string_lossy().into_owned(),
+                ));
+            }
+            Ok::<_, io::Error>((receipt, runtime))
+        })();
+        match prepared {
+            Ok((receipt, runtime)) => Some((leaf, receipt, runtime)),
             Err(e) => {
                 if leaf.remove().unwrap_or(false) {
                     let _ = crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, &leaf_name);
@@ -1125,6 +1144,19 @@ fn launch(
                 pgid: id.pgid,
             },
         };
+        if let Some((_, preparing, runtime)) = &scoped_task {
+            let child = crate::scope::ProcessStamp {
+                pid: id.pid,
+                start_time: id.start_time,
+            };
+            let receipt = preparing.admit_task(&cx.w.common, child, &provider_path)?;
+            if let Some(runtime) = runtime {
+                runtime.publish(&cx.w.common, &cx.run, &leaf_name)?;
+            }
+            *admitted_receipt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
+        }
         if let Some(fact) = allocation_fact.take() {
             verify::append_held(&cx.dir, lock, &cx.run, vec![fact], &[])
                 .map_err(|e| io::Error::other(e.0))?;
@@ -1153,16 +1185,6 @@ fn launch(
         verify::append_held(&cx.dir, lock, &cx.run, facts, &[])
             .map_err(|e| io::Error::other(e.0))?;
         cx.dir.confirm_durable(lock)?;
-        if let Some((_, preparing)) = &scoped_task {
-            let child = crate::scope::ProcessStamp {
-                pid: id.pid,
-                start_time: id.start_time,
-            };
-            let receipt = preparing.admit_task(&cx.w.common, child, &provider_path)?;
-            *admitted_receipt
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
-        }
         Ok(())
     };
     let mut after_admit = || {
@@ -1197,7 +1219,7 @@ fn launch(
         Ok(supervise::LeafCleanupStatus { emptied, removed })
     };
     let outcome = match &scoped_task {
-        Some((leaf, _)) => af_sandbox::execute_admitted_in_leaf(
+        Some((leaf, _, _)) => af_sandbox::execute_admitted_in_leaf(
             backend,
             &profile,
             &[],
@@ -1216,7 +1238,7 @@ fn launch(
         None => af_sandbox::execute_admitted(backend, &profile, &[], &argv, limits, &mut admit),
     };
     supervise::interrupt_handlers(false);
-    if let Some((leaf, _)) = scoped_task
+    if let Some((leaf, _, _)) = scoped_task
         && admission_lock
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1227,7 +1249,13 @@ fn launch(
     }
     drop(admission_lock);
     drop(journal);
-    let outcome = outcome.map_err(|_| unknown())?;
+    let outcome = outcome.map_err(|e| {
+        if resolved.is_some() {
+            fail(format!("managed worker could not enter {leaf_name}: {e}"))
+        } else {
+            unknown()
+        }
+    })?;
     if resolved.is_some()
         && admitted_receipt
             .into_inner()
@@ -3183,7 +3211,7 @@ pub fn run(opts: &Options) -> Outcome {
     match opts {
         Options::Cancel { task, .. } => cancel(&cx, task.as_deref()),
         Options::Launch { provider, task, .. } => {
-            crate::scope::reexec_for_run(&cx.w.common, run)?;
+            crate::scope::reexec_for_run(&cx.w.common, run, true)?;
             lifecycle::observe_for_managed(run)?;
             let lock = crate::scope::lock_run_bounded(&cx.dir, run)?;
             let scope = match crate::principal::classify_scope(Some(&cx.w.common), Some(run)) {

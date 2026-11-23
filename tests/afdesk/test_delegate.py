@@ -92,51 +92,75 @@ class DelegateService:
     def __init__(self, unit_path: Path):
         self.unit_path = unit_path
         self.marker = f"afdesk-k16-{uuid.uuid4().hex}"
-        self.executables: set[Path] = set()
+        self.executables: dict[Path, tuple[int, int]] = {}
         self.invocation: str | None = None
+        self.group: str | None = None
 
     def executable(self, binary: Path, directory: Path) -> Path:
         target = directory / self.marker / binary.name
         target.parent.mkdir()
         shutil.copy2(binary, target)
         target = target.resolve(strict=True)
-        self.executables.add(target)
+        st = target.stat()
+        self.executables[target] = (st.st_dev, st.st_ino)
         return target
 
-    def claim(self, *, restarted_from: str | None = None) -> tuple[str, int]:
-        invocation, pid = _unit_identity()
-        assert len(invocation) == 32 and int(invocation, 16) and pid > 0
-        assert Path(f"/proc/{pid}/exe").resolve(strict=True) in self.executables, (
-            f"refusing unowned {UNIT} invocation {invocation}"
-        )
-        assert Path(_unit_value("FragmentPath")) == self.unit_path
-        assert _unit_identity() == (invocation, pid)
-        if restarted_from is not None:
-            assert self.invocation == restarted_from and invocation != restarted_from
-        else:
-            assert self.invocation in (None, invocation)
-        self.invocation = invocation
-        return invocation, pid
-
     @contextmanager
-    def keeper(self):
-        identity = self.claim()
-        pidfd = os.pidfd_open(identity[1])
+    def owned_keeper(self):
+        invocation, pid = _unit_identity()
+        if pid <= 0:
+            raise ProcessLookupError(f"{UNIT} has no MainPID")
+        assert len(invocation) == 32 and int(invocation, 16)
+        pidfd = os.pidfd_open(pid)
         try:
-            assert self.claim() == identity
-            yield (*identity, pidfd)
+            exe = Path(f"/proc/{pid}/exe")
+            st = exe.stat()
+            exe_path = exe.resolve(strict=True)
+            assert self.executables.get(exe_path) == (st.st_dev, st.st_ino), (
+                f"refusing unowned {UNIT} invocation {invocation}"
+            )
+            assert Path(_unit_value("FragmentPath")) == self.unit_path
+            group = _unit_value("ControlGroup")
+            assert group.startswith("/") and group.endswith(f"/{UNIT}")
+            assert self.group in (None, group)
+            assert _pid_group(pid) in (group, f"{group}/keeper")
+            if _unit_identity() != (invocation, pid):
+                raise ProcessLookupError(f"{UNIT} changed while its identity was checked")
+            yield invocation, pid, pidfd, group
         finally:
             os.close(pidfd)
 
+    def claim(self, *, restarted_from: str | None = None) -> tuple[str, int]:
+        with self.owned_keeper() as (invocation, pid, _, group):
+            if restarted_from is not None:
+                assert self.invocation == restarted_from and invocation != restarted_from
+            else:
+                assert self.invocation in (None, invocation)
+            self.invocation, self.group = invocation, group
+            return invocation, pid
+
+    @contextmanager
+    def keeper(self):
+        with self.owned_keeper() as (invocation, pid, pidfd, group):
+            assert self.invocation == invocation and self.group == group
+            yield invocation, pid, pidfd
+
     def stop(self):
-        if _unit_state()[1] in {"inactive", "unknown"}:
-            return
-        with self.keeper() as (_, _, pidfd):
-            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+        signalled = None
 
         def stopped():
+            nonlocal signalled
             state = _unit_state()[1]
-            return state in {"inactive", "unknown"}, f"{UNIT} is {state}"
+            if state in {"inactive", "unknown"}:
+                return True, f"{UNIT} is {state}"
+            try:
+                with self.owned_keeper() as (invocation, _, pidfd, _):
+                    if signalled != invocation:
+                        signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+                        signalled = invocation
+            except (FileNotFoundError, ProcessLookupError, AssertionError) as err:
+                return False, f"{UNIT} is {state}: {err}"
+            return False, f"{UNIT} is {state}"
 
         harness.wait_until(stopped, timeout_s=10, interval_s=0.1)
 
@@ -757,6 +781,81 @@ def test_keeper_death_is_reboot(tmp_path: Path, delegate_service: DelegateServic
         finally:
             _assert_ok(_run_cmd([str(af_bin), "abort", "--run", run.run_id], env=env, cwd=repo.path))
             proc.wait(timeout=10)
+
+
+def test_keeper_restart_before_claim_still_restores_unit(tmp_path: Path):
+    _require_systemd_user()
+    prior_state = _unit_state()
+    _, _, env = _delegate_env(tmp_path)
+    with pytest.raises(AssertionError, match="injected before claim"):
+        with delegate_service_restored() as service:
+            root = _init_delegate(service, harness.default_af_bin(), env, tmp_path, tmp_path)
+            with service.keeper() as (previous, keeper, pidfd):
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+
+            def restarted():
+                current, pid = _unit_identity()
+                return current != previous and pid not in (0, keeper) and root.is_dir(), (
+                    f"{UNIT}: {current} PID={pid}"
+                )
+
+            harness.wait_until(restarted, timeout_s=15, interval_s=0.2)
+            assert service.invocation == previous
+            raise AssertionError("injected before claim")
+    assert _unit_state() == prior_state
+
+
+def test_continue_requires_keeper_only_when_it_has_control_work(
+    tmp_path: Path, delegate_service: DelegateService, monkeypatch,
+):
+    af_bin = harness.default_af_bin()
+    _, _, env = _delegate_env(tmp_path)
+    root = _init_delegate(delegate_service, af_bin, env, tmp_path, tmp_path)
+    (owned_bin,) = delegate_service.executables
+    seams_dir = tmp_path / "seams"
+    seams_dir.mkdir()
+    seam = delegate_service.executable(harness.seam_af_bin(), seams_dir)
+    for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if key in env:
+            monkeypatch.setenv(key, env[key])
+    monkeypatch.setenv("AF_BIN", str(owned_bin))
+    monkeypatch.setenv("AF_SEAM_BIN", str(seam))
+    monkeypatch.setenv("AF_MATRIX_DELEGATED_ROOT", str(root))
+
+    with (
+        scenario.open_cell(tmp_path / "waiting", done_capable=True) as waiting_cell,
+        scenario.open_cell(tmp_path / "verifying", done_capable=True) as cell,
+    ):
+        waiting = waiting_cell.start_run(origin="card:k16-human")
+        verifying = cell.start_run(origin="card:k16-verifying")
+        assert waiting.run_id and waiting.ws_path and verifying.run_id and verifying.ws_path
+        scenario.prepare_work_handoff(cell, verifying.run_id, verifying.ws_path)
+        command = ["continue", "--run", waiting.run_id]
+        (waiting_cell.repo.path / "README.md").write_text("changed by the user\n", encoding="utf-8")
+        baseline = waiting_cell.run_af(command, cwd=waiting.ws_path)
+        assert baseline.returncode == 2, baseline
+        before = harness.parse_report(baseline)
+        assert before["decision"] == {"decision": "blocked", "reason": "leader_status_drift"}, before
+
+        delegate_service.stop()
+        harness.wait_until(lambda: (not root.exists(), f"{root} still exists"), timeout_s=10)
+        fault_log = tmp_path / "continue.faults"
+        attempt_env = {"AF_TEST_FAULT_LOG": str(fault_log)}
+        retry = waiting_cell.run_af(command, cwd=waiting.ws_path, env=attempt_env, timeout=15)
+        assert retry.returncode == baseline.returncode, retry
+        assert harness.parse_report(retry)["decision"] == before["decision"]
+        assert "reexec " not in fault_log.read_text()
+
+        refused = cell.run_af(
+            ["continue", "--run", verifying.run_id], cwd=verifying.ws_path, timeout=15,
+        )
+        assert refused.returncode == 78 and "no_scope" in refused.stderr, refused
+        assert not any((cell.state_root / "verify").glob(f"*/{verifying.run_id}"))
+
+        start = ["start", "--spec", str(cell.spec_file), "--composition", harness.DEFAULT_COMPOSITION]
+        for args in ([], ["--origin", "card:k16-no-keeper", "--request-id", str(uuid.uuid4())]):
+            refused = cell.run_af(start + args, timeout=15)
+            assert refused.returncode == 78 and "no_scope" in refused.stderr, refused
 
 
 def test_matrix_run_column_as_user(tmp_path: Path, delegate_service: DelegateService):
