@@ -777,6 +777,7 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
       runner: false,
       secrets: "memory",
       checkSetupOnStart: false,
+      hostId: "test-host",
       afInvoker: {
         af: async (call) => {
           if (!call.argv.includes("--board")) return new Promise(() => {});
