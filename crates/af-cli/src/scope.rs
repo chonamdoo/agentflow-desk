@@ -31,8 +31,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use af_core::ledger::Record;
 use af_core::record::{AbortCause, Payload};
 use af_sandbox::cgroup::{
-    GRADE_A, GRADE_C, InitError, Leaf, Root, SCOPE_SCHEMA, Scope, ScopeJson, join_self_hint,
-    read_scope_json, read_scope_json_in_dir,
+    GRADE_A, GRADE_C, GRADE_D, InitError, Leaf, Root, SCOPE_SCHEMA, Scope, ScopeJson,
+    join_self_hint, read_scope_json, read_scope_json_in_dir,
 };
 use af_sandbox::groups::{
     GroupKeeperIdentity, GroupMember, PinnedProcess, ProcessGroup, ProcessOrigin, ProcessTable,
@@ -349,9 +349,15 @@ pub struct LeafReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child: Option<ProcessStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub argv0: Option<String>,
+    pub child_unique_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pgid_leader_start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv0: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader: Option<ProcessStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,8 +392,11 @@ impl LeafReceipt {
             boot_id: current_boot_id(),
             created: now_unix_secs(),
             child: None,
-            argv0: None,
+            child_unique_id: None,
             pgid: None,
+            pgid_leader_start_time: None,
+            worktree: None,
+            argv0: None,
             leader: None,
             leader_start_time: None,
             sid: None,
@@ -513,62 +522,106 @@ impl RunScopeLookup {
 /// and `doctor` (ZERO `fork()`, ZERO Landlock probes, ZERO `mkdir` on cgroups — #130 M2).
 /// Only execution gates (`run_exec`, `run_work`) call `resolve_run_scope` (`ensure_from_run`).
 pub fn lookup_run_scope(common: &Path, run: &str) -> RunScopeLookup {
-    if seams::disabled("run_scope_pin") {
+    let template = seams::disabled("run_scope_pin");
+    let dir = if template {
         let env = af_install::state_root::Env::from_process();
         let Ok(state) = af_install::state_root::state_root(&env) else {
+            #[cfg(target_os = "macos")]
+            return lookup_macos_run_scope(common, run, None, template);
+            #[cfg(not(target_os = "macos"))]
             return RunScopeLookup::Unscoped;
         };
-        let sj = match read_scope_json(&state) {
-            Ok(Some(sj)) => sj,
-            Ok(None) => return RunScopeLookup::Unscoped,
-            Err(e) => return RunScopeLookup::Error(format!("read template scope.json: {e}")),
-        };
-        let sr = sj.state_root.clone();
-        if sj.grade == GRADE_C {
-            return RunScopeLookup::ActiveGradeC { state_root: sr };
+        state
+    } else {
+        common.join("agent-flow").join("runs").join(run)
+    };
+    let json = match if template {
+        read_scope_json(&dir)
+    } else {
+        read_run_scope_json(common, run)
+    } {
+        Ok(json) => json,
+        Err(e) if template => {
+            return RunScopeLookup::Error(format!("read template scope.json: {e}"));
         }
-        return match Root::from_template(&state) {
+        Err(e) => return RunScopeLookup::Error(format!("read scope.json: {e}")),
+    };
+    if !cfg!(target_os = "macos") && json.as_ref().is_some_and(|j| j.grade == GRADE_C) {
+        return RunScopeLookup::ActiveGradeC {
+            state_root: json.and_then(|j| j.state_root),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        lookup_macos_run_scope(common, run, json, template)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Some(json) = json else {
+            return RunScopeLookup::Unscoped;
+        };
+        let state_root = json.state_root;
+        let root = if template {
+            Root::from_template(&dir)
+        } else {
+            Root::from_run(&dir)
+        };
+        match root {
             Ok(Some(root)) => match root.open_scope(run) {
-                Ok(Some(scope)) => RunScopeLookup::Active {
-                    state_root: sr,
-                    scope,
-                },
-                Ok(None) => RunScopeLookup::NoActiveScope { state_root: sr },
+                Ok(Some(scope)) => RunScopeLookup::Active { state_root, scope },
+                Ok(None) => RunScopeLookup::NoActiveScope { state_root },
                 Err(e) => RunScopeLookup::Error(format!("open scope: {e}")),
             },
             Ok(None) => RunScopeLookup::Unscoped,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                RunScopeLookup::NoActiveScope { state_root: sr }
+                RunScopeLookup::NoActiveScope { state_root }
             }
-            Err(e) => RunScopeLookup::Error(format!("open template root: {e}")),
-        };
-    }
-
-    let run_dir = common.join("agent-flow").join("runs").join(run);
-    let sj = match read_run_scope_json(common, run) {
-        Ok(Some(sj)) => sj,
-        Ok(None) => return RunScopeLookup::Unscoped,
-        Err(e) => return RunScopeLookup::Error(format!("read scope.json: {e}")),
-    };
-    let sr = sj.state_root.clone();
-    if sj.grade == GRADE_C {
-        return RunScopeLookup::ActiveGradeC { state_root: sr };
-    }
-    match Root::from_run(&run_dir) {
-        Ok(Some(root)) => match root.open_scope(run) {
-            Ok(Some(scope)) => RunScopeLookup::Active {
-                state_root: sr,
-                scope,
-            },
-            Ok(None) => RunScopeLookup::NoActiveScope { state_root: sr },
-            Err(e) => RunScopeLookup::Error(format!("open scope: {e}")),
-        },
-        Ok(None) => RunScopeLookup::Unscoped,
-        // Cgroup root directory vanished (e.g. post-reboot): run-<id> cannot exist!
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            RunScopeLookup::NoActiveScope { state_root: sr }
+            Err(e) if template => RunScopeLookup::Error(format!("open template root: {e}")),
+            Err(e) => RunScopeLookup::Error(format!("open run scope root: {e}")),
         }
-        Err(e) => RunScopeLookup::Error(format!("open run scope root: {e}")),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_macos_run_scope(
+    common: &Path,
+    run: &str,
+    json: Option<ScopeJson>,
+    template: bool,
+) -> RunScopeLookup {
+    let has_receipts = match list_receipt_names(common, run) {
+        Ok(names) => !names.is_empty(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && json.is_none() => false,
+        Err(e) => return RunScopeLookup::Error(format!("list scope receipts: {e}")),
+    };
+    let Some(json) = json else {
+        return if has_receipts {
+            RunScopeLookup::Error("missing scope.json with scope receipts".to_owned())
+        } else {
+            RunScopeLookup::Unscoped
+        };
+    };
+    let state_root = json.state_root;
+    if !template && state_root.is_none() {
+        return RunScopeLookup::Error(
+            "run scope.json missing required 'state_root' field".to_owned(),
+        );
+    }
+    if json.grade != GRADE_D {
+        if json.grade == "C" && !has_receipts {
+            return RunScopeLookup::NoActiveScope { state_root };
+        }
+        return RunScopeLookup::Error(format!("unverified macOS scope grade {:?}", json.grade));
+    }
+    if !has_receipts {
+        return RunScopeLookup::NoActiveScope { state_root };
+    }
+    match Root::open_existing_path(&json.root).and_then(|root| {
+        root.ok_or_else(|| io::Error::other("missing Grade D scope root"))?
+            .scope(run)
+    }) {
+        Ok(scope) => RunScopeLookup::Active { state_root, scope },
+        Err(e) => RunScopeLookup::Error(format!("open scope: {e}")),
     }
 }
 
@@ -595,15 +648,15 @@ pub(crate) fn confirm_empty_under_lock_with_mode(
             let empty = if !seams::disabled("empty_under_lock") {
                 kill_scope(sc, common, run, deadline).unwrap_or(false)
             } else {
-                !sc.populated().unwrap_or(true)
+                !scope_populated_for_run(common, run, sc).unwrap_or(true)
             };
             if empty {
                 return (true, Vec::new());
             }
             let mut items = Vec::new();
-            if let Ok(leaves) = sc.leaves() {
+            if let Ok(leaves) = scope_leaves_for_run_ro(common, run, sc) {
                 for leaf in leaves {
-                    if leaf.populated().unwrap_or(true) {
+                    if leaf_populated_for_run(common, run, &leaf).unwrap_or(true) {
                         items.push(format!("leaf:{}", leaf.name()));
                     }
                 }
@@ -628,6 +681,10 @@ pub(crate) fn confirm_empty_under_lock_with_mode(
 // --- Boot ID & time helpers ----------------------------------------------------------------
 
 fn read_current_boot_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        af_sandbox::epoch::current().ok().map(|e| e.to_string())
+    }
     #[cfg(target_os = "linux")]
     {
         let raw = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -637,7 +694,7 @@ fn read_current_boot_id() -> Option<String> {
         }
         None
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Some("unknown".to_owned())
     }
@@ -767,18 +824,30 @@ pub fn pin_run_scope(
     };
     let (root, grade, delegated, template_path) = match root.map(PathBuf::from) {
         Some(root) => {
-            let template_path = read_scope_json(&state)
+            let template = read_scope_json(&state)
                 .ok()
                 .flatten()
-                .filter(|config| config.root == root)
-                .and_then(|config| config.path_env);
-            (root, GRADE_A.to_owned(), delegated, template_path)
+                .filter(|config| config.root == root);
+            let grade = template
+                .as_ref()
+                .map(|config| config.grade.clone())
+                .unwrap_or_else(|| {
+                    if cfg!(target_os = "macos") {
+                        GRADE_D.to_owned()
+                    } else {
+                        GRADE_A.to_owned()
+                    }
+                });
+            let template_path = template.and_then(|config| config.path_env);
+            (root, grade, delegated, template_path)
         }
         None => {
-            let Some(template) = read_scope_json(&state)?.filter(|c| c.grade == GRADE_C) else {
+            let Some(template) = read_scope_json(&state)?.filter(|c| {
+                c.grade == GRADE_C || (cfg!(target_os = "macos") && c.grade == GRADE_D)
+            }) else {
                 return Ok(());
             };
-            (template.root, GRADE_C.to_owned(), false, template.path_env)
+            (template.root, template.grade, false, template.path_env)
         }
     };
     let dir = RunDir::open(common, run)?;
@@ -824,7 +893,10 @@ pub fn resolve_run_scope(common: &Path, run: &str) -> Result<Option<ResolvedScop
         let Some(sj) = read_scope_json(&state).map_err(map_scope_json_err)? else {
             return Ok(None);
         };
-        if sj.grade != GRADE_A && sj.grade != "C" {
+        let valid_grade = sj.grade == GRADE_A
+            || sj.grade == GRADE_C
+            || (cfg!(target_os = "macos") && sj.grade == GRADE_D);
+        if !valid_grade {
             return Err(InitError::NoScope(format!(
                 "unsupported scope grade {:?}",
                 sj.grade
@@ -848,7 +920,10 @@ pub fn resolve_run_scope(common: &Path, run: &str) -> Result<Option<ResolvedScop
     let Some(sj) = read_run_scope_json(common, run).map_err(map_scope_json_err)? else {
         return Ok(None);
     };
-    if sj.grade != GRADE_A && sj.grade != "C" {
+    let valid_grade = sj.grade == GRADE_A
+        || sj.grade == GRADE_C
+        || (cfg!(target_os = "macos") && sj.grade == GRADE_D);
+    if !valid_grade {
         return Err(InitError::NoScope(format!(
             "unsupported scope grade {:?}",
             sj.grade
@@ -1374,7 +1449,18 @@ fn process_stamp_alive(process: ProcessStamp, allow_stopped: bool) -> bool {
             Err(_) => allow_stopped,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        if allow_stopped {
+            af_sandbox::still_running(process.pid, process.start_time)
+        } else {
+            let Ok(raw_pid) = i32::try_from(process.pid) else {
+                return false;
+            };
+            af_sandbox::groups::proc_is_alive_not_stopped(raw_pid, Some(process.start_time))
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = allow_stopped;
         af_sandbox::still_running(process.pid, process.start_time)
@@ -2145,7 +2231,7 @@ pub fn confirm_frozen_for_abort(
     if seams::disabled("frozen_wait") {
         return Ok(true);
     }
-    if sc.freeze_nowait().is_err() {
+    if freeze_scope(sc, common, run).is_err() {
         return Ok(false);
     }
     let now0 = Instant::now();
@@ -2155,7 +2241,8 @@ pub fn confirm_frozen_for_abort(
         .max(Duration::from_millis(200))
         .min(total_rem);
     let first_dl = now0 + first_budget;
-    if sc.wait_frozen(first_dl).unwrap_or(false) {
+    let frozen_first = wait_scope_frozen(sc, common, run, first_dl);
+    if frozen_first {
         seams::fault("freeze.confirmed")?;
         return Ok(true);
     }
@@ -2168,13 +2255,13 @@ pub fn confirm_frozen_for_abort(
     if let Err(error) = kill_scope(sc, common, run, kill_dl) {
         eprintln!("af: cannot kill run scope during freeze retry: {error}");
     }
-    if sc.freeze_nowait().is_err() {
+    if freeze_scope(sc, common, run).is_err() {
         return Ok(false);
     }
     if Instant::now() >= deadline {
         return Ok(false);
     }
-    if sc.wait_frozen(deadline).unwrap_or(false) {
+    if wait_scope_frozen(sc, common, run, deadline) {
         seams::fault("freeze.confirmed")?;
         return Ok(true);
     }
@@ -3033,6 +3120,7 @@ pub fn check_intent_under_lock(
 
 // --- Scope / Leaf Kill Helpers (respecting AF_TEST_DISABLE=cgroup_kill) --------------------
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn parse_proc_stat_pgid_verified(stat: &str, expected_start: u64) -> Option<i32> {
     let after_comm = stat.rsplit_once(") ")?.1;
     let mut fields = after_comm.split_whitespace();
@@ -3050,11 +3138,13 @@ fn parse_proc_stat_pgid_verified(stat: &str, expected_start: u64) -> Option<i32>
     Some(pgrp)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn proc_pgid_verified(pid: u32, expected_start: u64) -> Option<i32> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_proc_stat_pgid_verified(&stat, expected_start)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn fallback_kill_direct_child(common: &Path, run: &str, leaf_name: &str) {
     let Some(boot_id) = read_current_boot_id() else {
         return;
@@ -3072,22 +3162,422 @@ fn fallback_kill_direct_child(common: &Path, run: &str, leaf_name: &str) {
     }
 }
 
-pub fn kill_leaf(leaf: &Leaf, common: &Path, run: &str, deadline: Instant) -> io::Result<bool> {
-    if seams::disabled("cgroup_kill") {
-        fallback_kill_direct_child(common, run, leaf.name());
-        return Ok(leaf.members()?.is_empty());
+pub fn run_is_grade_d(common: &Path, run: &str) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
     }
-    leaf.kill(deadline)
+    if seams::disabled("run_scope_pin") {
+        let env = af_install::state_root::Env::from_process();
+        if let Ok(state) = af_install::state_root::state_root(&env)
+            && let Ok(Some(sj)) = read_scope_json(&state)
+        {
+            return sj.grade == GRADE_D;
+        }
+        return false;
+    }
+    let run_dir = common.join("agent-flow").join("runs").join(run);
+    matches!(read_scope_json(&run_dir), Ok(Some(sj)) if sj.grade == GRADE_D)
+}
+
+pub fn run_is_best_effort(common: &Path, run: Option<&str>) -> bool {
+    if let Some(run_id) = run
+        && !seams::disabled("run_scope_pin")
+    {
+        let run_dir = common.join("agent-flow").join("runs").join(run_id);
+        if let Ok(Some(sj)) = read_scope_json(&run_dir) {
+            return sj.grade == GRADE_D || sj.grade == "C";
+        }
+    }
+    let env = af_install::state_root::Env::from_process();
+    if let Ok(state) = af_install::state_root::state_root(&env)
+        && let Ok(Some(sj)) = read_scope_json(&state)
+    {
+        return sj.grade == GRADE_D || sj.grade == "C";
+    }
+    false
+}
+
+pub fn list_receipt_names(common: &Path, run: &str) -> io::Result<Vec<String>> {
+    let run_fd = open_run_dirfd(common, run)?;
+    let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut names = Vec::new();
+    for entry in Dir::read_from(&scope_fd)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let Some(leaf) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if valid_leaf_name(leaf) {
+            names.push(leaf.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn pgid_leader_start(pgid: u32, child_pid: u32, child_start: u64) -> Option<u64> {
+    if pgid == 0 {
+        None
+    } else if pgid == child_pid {
+        Some(child_start)
+    } else {
+        start_time_of(pgid)
+    }
+}
+
+fn child_unique_id(child: ProcessStamp) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    return af_sandbox::groups::child_unique_id(i32::try_from(child.pid).ok()?, child.start_time);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = child;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn grade_d_worker_group(
+    receipt: &LeafReceipt,
+) -> io::Result<Option<af_sandbox::groups::WorkerGroup<'_>>> {
+    if receipt.role == "control" || (receipt.state == "preparing" && receipt.child.is_none()) {
+        return Ok(None);
+    }
+    let boot = current_boot_id();
+    if boot == "unknown" || receipt.boot_id == "unknown" {
+        return Err(io::Error::other("unconfirmed worker boot identity"));
+    }
+    if receipt.boot_id != boot {
+        return Ok(None);
+    }
+    let group = receipt.child.zip(receipt.pgid).and_then(|(child, pgid)| {
+        Some(af_sandbox::groups::WorkerGroup {
+            pgid: i32::try_from(pgid).ok()?,
+            child: i32::try_from(child.pid).ok()?,
+            child_start: child.start_time,
+            group_start: receipt.pgid_leader_start_time,
+            child_unique_id: receipt.child_unique_id,
+            worktree: receipt.worktree.as_deref(),
+        })
+    });
+    group
+        .map(Some)
+        .ok_or_else(|| io::Error::other("missing worker group identity"))
+}
+
+#[cfg(target_os = "macos")]
+fn grade_d_control_process(receipt: &LeafReceipt) -> io::Result<Option<(i32, u64)>> {
+    let boot = current_boot_id();
+    if boot == "unknown" || receipt.boot_id == "unknown" {
+        return Err(io::Error::other("unconfirmed control boot identity"));
+    }
+    if boot != receipt.boot_id {
+        return Ok(None);
+    }
+    let Some(child) = receipt.child else {
+        return Err(io::Error::other("missing control process identity"));
+    };
+    if receipt.state != "admitted"
+        || receipt.supervisor != child
+        || receipt.leaf != format!("control-{}", child.pid)
+    {
+        return Err(io::Error::other("invalid control process identity"));
+    }
+    let pid = i32::try_from(child.pid).map_err(io::Error::other)?;
+    Ok(
+        af_sandbox::groups::process_alive_at_start(pid, child.start_time)?
+            .then_some((pid, child.start_time)),
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn grade_d_leaf_members(receipt: &LeafReceipt) -> io::Result<Vec<i32>> {
+    if receipt.role == "control" {
+        return Ok(grade_d_control_process(receipt)?
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect());
+    }
+    match grade_d_worker_group(receipt)? {
+        Some(group) => group.live_members(),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn observe_grade_d_leaf_members_ro(
+    receipt: &LeafReceipt,
+) -> io::Result<(Vec<i32>, bool)> {
+    if receipt.role == "control" {
+        return grade_d_leaf_members(receipt).map(|members| (members, true));
+    }
+    match grade_d_worker_group(receipt)? {
+        Some(group) => group.observe_members_ro(),
+        None => Ok((Vec::new(), true)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_grade_d_scope_run(scope: &Scope, run: &str) -> io::Result<()> {
+    if scope.run() == run {
+        Ok(())
+    } else {
+        Err(io::Error::other("Grade D scope belongs to another run"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn scope_leaves_for_run_ro(
+    common: &Path,
+    run: &str,
+    scope: &Scope,
+) -> io::Result<Vec<Leaf>> {
+    verify_grade_d_scope_run(scope, run)?;
+    list_receipt_names(common, run)?
+        .iter()
+        .map(|name| scope.leaf(name))
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn scope_leaves_for_run_ro(_: &Path, _: &str, scope: &Scope) -> io::Result<Vec<Leaf>> {
+    scope.leaves()
+}
+
+pub fn scope_leaf_names_for_run(
+    common: &Path,
+    run: &str,
+    scope: &Scope,
+) -> io::Result<Vec<String>> {
+    Ok(scope_leaves_for_run_ro(common, run, scope)?
+        .into_iter()
+        .map(|l| l.name().to_owned())
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+pub fn leaf_populated_for_run(common: &Path, run: &str, leaf: &Leaf) -> io::Result<bool> {
+    Ok(match read_receipt_checked(common, run, leaf.name())? {
+        Some(r) => !grade_d_leaf_members(&r)?.is_empty(),
+        None => false,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn leaf_populated_for_run(_: &Path, _: &str, leaf: &Leaf) -> io::Result<bool> {
+    leaf.populated()
+}
+
+#[cfg(target_os = "macos")]
+pub fn scope_populated_for_run(common: &Path, run: &str, scope: &Scope) -> io::Result<bool> {
+    grade_d_scope_populated(common, run, scope, None)
+}
+
+#[cfg(target_os = "macos")]
+fn grade_d_scope_populated(
+    common: &Path,
+    run: &str,
+    scope: &Scope,
+    deadline: Option<Instant>,
+) -> io::Result<bool> {
+    verify_grade_d_scope_run(scope, run)?;
+    for name in list_receipt_names(common, run)? {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(true);
+        }
+        if let Some(r) = read_receipt_checked(common, run, &name)?
+            && !grade_d_leaf_members(&r)?.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(deadline.is_some_and(|deadline| Instant::now() >= deadline))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn scope_populated_for_run(_: &Path, _: &str, scope: &Scope) -> io::Result<bool> {
+    scope.populated()
+}
+
+#[cfg(target_os = "macos")]
+pub fn freeze_scope(scope: &Scope, common: &Path, run: &str) -> io::Result<()> {
+    verify_grade_d_scope_run(scope, run)?;
+    for name in list_receipt_names(common, run)? {
+        if let Some(r) = read_receipt_checked(common, run, &name)?
+            && let Some(group) = grade_d_worker_group(&r)?
+        {
+            group.freeze()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn freeze_scope(scope: &Scope, _: &Path, _: &str) -> io::Result<()> {
+    scope.freeze_nowait()
+}
+
+#[cfg(target_os = "macos")]
+pub fn thaw_scope(scope: &Scope, common: &Path, run: &str) -> io::Result<()> {
+    verify_grade_d_scope_run(scope, run)?;
+    for name in list_receipt_names(common, run)? {
+        if let Some(r) = read_receipt_checked(common, run, &name)?
+            && let Some(group) = grade_d_worker_group(&r)?
+        {
+            group.thaw()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn thaw_scope(scope: &Scope, _: &Path, _: &str) -> io::Result<()> {
+    scope.thaw()
+}
+
+#[cfg(target_os = "macos")]
+pub fn scope_is_frozen(scope: &Scope, common: &Path, run: &str) -> bool {
+    if verify_grade_d_scope_run(scope, run).is_err() {
+        return false;
+    }
+    let Ok(names) = list_receipt_names(common, run) else {
+        return false;
+    };
+    for name in names {
+        let r = match read_receipt_checked(common, run, &name) {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(_) => return false,
+        };
+        match grade_d_worker_group(&r) {
+            Ok(None) => {}
+            Ok(Some(group)) if group.is_frozen() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn wait_scope_frozen(scope: &Scope, common: &Path, run: &str, deadline: Instant) -> bool {
+    loop {
+        if scope_is_frozen(scope, common, run) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wait_scope_frozen(scope: &Scope, _: &Path, _: &str, deadline: Instant) -> bool {
+    scope.wait_frozen(deadline).unwrap_or(false)
+}
+
+pub fn kill_leaf(leaf: &Leaf, common: &Path, run: &str, deadline: Instant) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(receipt) = read_receipt_checked(common, run, leaf.name())?
+            && let Some(mut target) = grade_d_termination(&receipt)?
+        {
+            return target.wait(deadline);
+        }
+        Ok(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if seams::disabled("cgroup_kill") {
+            fallback_kill_direct_child(common, run, leaf.name());
+            return Ok(leaf.members()?.is_empty());
+        }
+        leaf.kill(deadline)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn grade_d_termination(
+    receipt: &LeafReceipt,
+) -> io::Result<Option<af_sandbox::groups::Termination<'_>>> {
+    use af_sandbox::groups::Termination;
+    if receipt.role == "control" {
+        if let Some((pid, start)) = grade_d_control_process(receipt)? {
+            return Ok(Some(Termination::control(pid, start)));
+        }
+        return Ok(None);
+    }
+    Ok(grade_d_worker_group(receipt)?.map(Termination::worker))
 }
 
 pub fn kill_scope(scope: &Scope, common: &Path, run: &str, deadline: Instant) -> io::Result<bool> {
-    if seams::disabled("cgroup_kill") {
-        for leaf in scope.leaves()? {
-            fallback_kill_direct_child(common, run, leaf.name());
+    #[cfg(target_os = "macos")]
+    {
+        verify_grade_d_scope_run(scope, run)?;
+        if Instant::now() >= deadline {
+            return Ok(false);
         }
-        return Ok(!scope.populated()?);
+        let mut receipts = Vec::new();
+        let mut verified = true;
+        for name in list_receipt_names(common, run)? {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            match read_receipt_checked(common, run, &name) {
+                Ok(Some(receipt)) => receipts.push(receipt),
+                Ok(None) => {}
+                Err(_) => verified = false,
+            }
+        }
+        let mut active = Vec::new();
+        for receipt in &receipts {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            match grade_d_termination(receipt) {
+                Ok(Some(target)) => active.push(target),
+                Ok(None) => {}
+                Err(_) => verified = false,
+            }
+        }
+        loop {
+            active.retain_mut(|target| {
+                if Instant::now() >= deadline {
+                    return true;
+                }
+                match target.poll(deadline) {
+                    Ok(empty) => !empty,
+                    Err(_) => {
+                        verified = false;
+                        false
+                    }
+                }
+            });
+            if active.is_empty() {
+                return Ok(verified
+                    && Instant::now() < deadline
+                    && !grade_d_scope_populated(common, run, scope, Some(deadline))?);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(25).min(remaining));
+        }
     }
-    scope.kill(deadline)
+    #[cfg(not(target_os = "macos"))]
+    {
+        if seams::disabled("cgroup_kill") {
+            for leaf in scope.leaves()? {
+                fallback_kill_direct_child(common, run, leaf.name());
+            }
+            return Ok(!scope.populated()?);
+        }
+        scope.kill(deadline)
+    }
 }
 
 // --- Verify / cache / stale residue cleanup (CONTRACTS.md §6.2) ----------------------------
@@ -3953,7 +4443,7 @@ fn run_init_with(
                 "root": root_path,
                 "grade": grade,
             });
-            if grade == GRADE_C {
+            if grade == GRADE_C || grade == GRADE_D {
                 body["guarantee"] = json!("best_effort");
             }
             Ok((line(&body), 0))
@@ -4677,7 +5167,7 @@ fn execute_gated(
 
     // Steps 2–4 MUST NOT create `run-<id>` cgroup before passing validation (#108 M7):
     // use `open_scope` (no mkdir!) until Step 5!
-    let (task, attempt) = {
+    let (task, attempt, run_ws) = {
         let mut live_sup_deadline: Option<Instant> = None;
         let orphan_deadline = Instant::now() + ORPHAN_CLEANUP_DEADLINE;
         loop {
@@ -4685,6 +5175,7 @@ fn execute_gated(
                 .read_ledger()
                 .map_err(|e| (format!("scope exec: cannot read ledger: {e}"), 1))?;
             let read = af_core::read(&bytes, req.run);
+            let run_ws = runsel::integration_ws(&read.ledger.records).map(|(_, p, _, _)| p);
             let principal =
                 principal::of_run_scoped(Some(&repo.common), Some(req.run), &read.ledger.records);
 
@@ -4794,14 +5285,27 @@ fn execute_gated(
 
             // Step 4: inspect existing `worker-*` leaves via `open_scope` (NO mkdir!).
             let leaves = if let Some(ref rt) = resolved.root {
-                let existing_scope = rt
-                    .open_scope(req.run)
-                    .map_err(|e| (format!("scope exec: open scope: {e}"), 1))?;
-                match &existing_scope {
-                    Some(sc) => sc
-                        .leaves()
-                        .map_err(|e| (format!("scope exec: cannot list leaves: {e}"), 1))?,
-                    None => Vec::new(),
+                if resolved.json.grade == GRADE_D {
+                    let names = list_receipt_names(&repo.common, req.run)
+                        .map_err(|e| (format!("scope exec: cannot list receipts: {e}"), 1))?;
+                    let scope = rt
+                        .scope(req.run)
+                        .map_err(|e| (format!("scope exec: open scope for leaves: {e}"), 1))?;
+                    names
+                        .into_iter()
+                        .map(|name| scope.leaf(&name))
+                        .collect::<io::Result<Vec<_>>>()
+                        .map_err(|e| (format!("scope exec: open receipt leaf: {e}"), 1))?
+                } else {
+                    let existing_scope = rt
+                        .open_scope(req.run)
+                        .map_err(|e| (format!("scope exec: open scope: {e}"), 1))?;
+                    match &existing_scope {
+                        Some(sc) => sc
+                            .leaves()
+                            .map_err(|e| (format!("scope exec: cannot list leaves: {e}"), 1))?,
+                        None => Vec::new(),
+                    }
                 }
             } else {
                 Vec::new()
@@ -4922,8 +5426,7 @@ fn execute_gated(
                     continue;
                 }
                 // Propagate `populated()` errors rather than treating unreadable leaves as empty!
-                let populated = existing
-                    .populated()
+                let populated = leaf_populated_for_run(&repo.common, req.run, &existing)
                     .map_err(|e| (format!("scope exec: cannot read leaf populated: {e}"), 1))?;
                 let receipt = read_receipt_checked(&repo.common, req.run, existing.name())
                     .map_err(|e| (format!("scope exec: cannot read receipt: {e}"), 1))?;
@@ -5064,9 +5567,10 @@ fn execute_gated(
                 };
                 continue;
             }
-            break (task, attempt);
+            break (task, attempt, run_ws);
         }
     };
+    let leaf_worktree = run_ws.or_else(|| req.child_cwd.clone());
 
     if !seams::disabled("worker_env") {
         fs::canonicalize(std::env::temp_dir())
@@ -5173,8 +5677,11 @@ fn execute_gated(
         boot_id: boot_id.clone(),
         created,
         child: None,
-        argv0: safe_argv.clone(),
+        child_unique_id: None,
         pgid: None,
+        pgid_leader_start_time: None,
+        worktree: leaf_worktree.clone(),
+        argv0: safe_argv.clone(),
         leader: None,
         leader_start_time: None,
         sid: None,
@@ -5672,7 +6179,10 @@ fn execute_gated(
         let admitted_receipt = LeafReceipt {
             state: "admitted".to_owned(),
             child: Some(child_stamp),
+            child_unique_id: child_unique_id(child_stamp),
             pgid: Some(child.pgid),
+            pgid_leader_start_time: pgid_leader_start(child.pgid, child.pid, child.start_time),
+            worktree: leaf_worktree.clone(),
             leader: Some(child_stamp),
             leader_start_time: Some(child.start_time),
             sid: {
@@ -6248,9 +6758,21 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
 
     match sj {
         Some(sj) => {
-            if sj.grade == af_sandbox::cgroup::GRADE_C {
+            #[cfg(target_os = "macos")]
+            if sj.grade == GRADE_D {
                 return json!({
-                    "grade": "C",
+                    "grade": GRADE_D,
+                    "guarantee": "best_effort",
+                    "root": sj.root,
+                    "can_freeze": false,
+                    "can_kill": false,
+                    "lock_evidence": false,
+                    "containment": "none",
+                });
+            }
+            if sj.grade == GRADE_C {
+                return json!({
+                    "grade": GRADE_C,
                     "root": sj.root,
                     "can_freeze": false,
                     "can_kill": false,
@@ -6364,20 +6886,21 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
         }
         match scope_lookup {
             RunScopeLookup::Active { scope: sc, .. } => {
-                if sc.populated().unwrap_or(true) {
+                let d_mode = run_is_grade_d(common, &run_id);
+                if scope_populated_for_run(common, &run_id, &sc).unwrap_or(true) {
                     let mut pushed = false;
-                    if let Ok(leaves) = sc.leaves() {
+                    if let Ok(leaves) = scope_leaves_for_run_ro(common, &run_id, &sc) {
                         for leaf in leaves {
-                            if leaf.populated().unwrap_or(true) {
+                            if leaf_populated_for_run(common, &run_id, &leaf).unwrap_or(true) {
                                 pending.push(format!("leaf:{}", leaf.name()));
                                 pushed = true;
                             }
                         }
                     }
-                    if !pushed {
+                    if !pushed && !d_mode {
                         pending.push("rmdir".to_owned());
                     }
-                } else {
+                } else if !d_mode {
                     pending.push("rmdir".to_owned());
                 }
             }
@@ -6937,6 +7460,8 @@ pub struct ControlLeafGuard {
     orig_cgroup_procs: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     keeper_cgroup_procs: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    joined: Option<principal::JoinedControl>,
     receipt_written: bool,
     takeover_on_drop: Arc<AtomicBool>,
 }
@@ -7048,9 +7573,9 @@ pub enum WorkScopeContext {
     /// Caller is inside a worker/task/role/start leaf: NEVER open or write cgroup files,
     /// NEVER call `become_subreaper` or adopted-child kills, signal strictly `-pgid` only.
     InWorkerLeaf { scope_env: Vec<(String, String)> },
-    /// Caller is outside a worker leaf on a Grade A scoped run.
-    OutsideScoped {
+    PerInvocation {
         resolved: Box<ResolvedScope>,
+        in_worker_leaf: bool,
         in_control_leaf: bool,
         takeover_on_drop: Option<Arc<AtomicBool>>,
         _control_guard: Option<Box<ControlLeafGuard>>,
@@ -7151,6 +7676,22 @@ pub fn enter_control_scope_locked(
     )
 }
 
+fn ensure_same_run_owner(owner: &principal::CallerScope, run: &str) -> Result<(), (String, u8)> {
+    match owner {
+        principal::CallerScope::Run(caller_run) if caller_run == run => Ok(()),
+        principal::CallerScope::Run(caller_run) => Err((
+            format!(
+                "forbidden_in_leaf: cross-run scope reuse denied for caller run {caller_run} and target run {run}"
+            ),
+            2,
+        )),
+        _ => Err((
+            format!("forbidden_in_leaf: caller scope cannot prove ownership of run {run}"),
+            2,
+        )),
+    }
+}
+
 fn enter_control_scope_locked_for_caller(
     ControlScopeTarget {
         dir,
@@ -7171,26 +7712,23 @@ fn enter_control_scope_locked_for_caller(
         principal::ScopeClass::WorkerLeaf
         | principal::ScopeClass::RoleScope
         | principal::ScopeClass::StartScope => {
-            match owner {
-                principal::CallerScope::Run(caller_run) if caller_run == run => {}
-                principal::CallerScope::Run(caller_run) => {
-                    return Err((
-                        format!(
-                            "forbidden_in_leaf: cross-run scope reuse denied for caller run {caller_run} and target run {run}"
-                        ),
-                        2,
-                    ));
-                }
-                _ => {
-                    return Err((
-                        format!(
-                            "forbidden_in_leaf: caller scope cannot prove ownership of run {run}"
-                        ),
-                        2,
-                    ));
-                }
-            }
+            ensure_same_run_owner(&owner, run)?;
             check_intent_under_lock(dir, common, run, &lock)?;
+            if run_is_grade_d(common, run) {
+                let resolved = resolve_run_scope(common, run)
+                    .map_err(|e| (format!("scope error: {e}"), 1))?
+                    .ok_or_else(|| ("no_scope: missing Grade D run scope".to_owned(), 78))?;
+                return Ok((
+                    WorkScopeContext::PerInvocation {
+                        resolved: Box::new(resolved),
+                        in_worker_leaf: true,
+                        in_control_leaf: false,
+                        takeover_on_drop: None,
+                        _control_guard: None,
+                    },
+                    lock,
+                ));
+            }
             Ok((
                 WorkScopeContext::InWorkerLeaf {
                     scope_env: worker_leaf_scope_env(common, run),
@@ -7199,6 +7737,9 @@ fn enter_control_scope_locked_for_caller(
             ))
         }
         principal::ScopeClass::Outside | principal::ScopeClass::ControlOrTaskLeaf => {
+            if matches!(cls, principal::ScopeClass::ControlOrTaskLeaf) {
+                ensure_same_run_owner(&owner, run)?;
+            }
             // Fast path for legacy unscoped runs (no `<run_dir>/scope.json`).
             if !seams::disabled("run_scope_pin") {
                 match read_run_scope_json(common, run) {
@@ -7253,8 +7794,9 @@ fn enter_control_scope_locked_for_caller(
 
             if matches!(cls, principal::ScopeClass::ControlOrTaskLeaf) {
                 return Ok((
-                    WorkScopeContext::OutsideScoped {
+                    WorkScopeContext::PerInvocation {
                         resolved: Box::new(resolved),
+                        in_worker_leaf: false,
                         in_control_leaf: true,
                         takeover_on_drop: None,
                         _control_guard: None,
@@ -7265,8 +7807,9 @@ fn enter_control_scope_locked_for_caller(
 
             if seams::disabled("control_leaf") {
                 return Ok((
-                    WorkScopeContext::OutsideScoped {
+                    WorkScopeContext::PerInvocation {
                         resolved: Box::new(resolved),
+                        in_worker_leaf: false,
                         in_control_leaf: false,
                         takeover_on_drop: None,
                         _control_guard: None,
@@ -7343,6 +7886,8 @@ fn enter_control_scope_locked_for_caller(
                 orig_cgroup_procs,
                 #[cfg(target_os = "linux")]
                 keeper_cgroup_procs,
+                #[cfg(target_os = "macos")]
+                joined: None,
                 receipt_written: false,
                 takeover_on_drop: Arc::clone(&takeover_on_drop),
             };
@@ -7398,8 +7943,11 @@ fn enter_control_scope_locked_for_caller(
                     boot_id,
                     created: now_unix_secs(),
                     child: Some(my_stamp),
-                    argv0: Some("af".to_owned()),
+                    child_unique_id: None,
                     pgid: None,
+                    pgid_leader_start_time: None,
+                    worktree: None,
+                    argv0: Some("af".to_owned()),
                     leader: None,
                     leader_start_time: None,
                     sid: None,
@@ -7410,6 +7958,13 @@ fn enter_control_scope_locked_for_caller(
                 write_receipt(common, run, &receipt)
                     .map_err(|e| (format!("cannot write control leaf receipt: {e}"), 1))?;
                 guard.receipt_written = true;
+                #[cfg(target_os = "macos")]
+                {
+                    guard.joined = Some(
+                        principal::JoinedControl::enter(common, run, my_stamp)
+                            .map_err(|e| (format!("cannot join Grade D control leaf: {e}"), 1))?,
+                    );
+                }
 
                 if emit_verify_joined {
                     seams::fault("verify.joined")?;
@@ -7428,8 +7983,9 @@ fn enter_control_scope_locked_for_caller(
             }
 
             Ok((
-                WorkScopeContext::OutsideScoped {
+                WorkScopeContext::PerInvocation {
                     resolved: Box::new(resolved),
+                    in_worker_leaf: false,
                     in_control_leaf: true,
                     takeover_on_drop: Some(takeover_on_drop),
                     _control_guard: Some(Box::new(guard)),
@@ -7570,6 +8126,7 @@ pub(crate) fn execute_in_run_leaf(
         },
     };
 
+    let mut leaf_worktree: Option<PathBuf> = None;
     // Step 2: check desired == live && !abort.intent && !aborted.json (only `spawn_gate` skips).
     if !seams::disabled("spawn_gate") {
         let has_intent = match dir.has_checked("abort.intent") {
@@ -7608,6 +8165,7 @@ pub(crate) fn execute_in_run_leaf(
                 1,
             );
         }
+        leaf_worktree = runsel::integration_ws(&read.ledger.records).map(|(_, p, _, _)| p);
         let desired = match desired_state_checked(dir, &read) {
             Ok(d) => d,
             Err(e) => return refused_clean(format!("cannot inspect desired state: {e}"), 1),
@@ -7665,7 +8223,7 @@ pub(crate) fn execute_in_run_leaf(
         };
 
         // Fail-closed check if the leaf already has live processes or an unreadable receipt.
-        match l.populated() {
+        match leaf_populated_for_run(common, run, &l) {
             Ok(true) => {
                 match read_receipt_checked(common, run, leaf_name) {
                     Ok(Some(prev)) => {
@@ -7801,6 +8359,9 @@ pub(crate) fn execute_in_run_leaf(
         None
     };
 
+    if resolved.json.grade == GRADE_D {
+        leaf_worktree = Some(profile.cwd.clone());
+    }
     let origin = if leaf.is_none() {
         match seams::uuidv7() {
             Ok(id) => Some(format!("{}:{}:{id}", my_stamp.pid, my_stamp.start_time)),
@@ -7834,8 +8395,11 @@ pub(crate) fn execute_in_run_leaf(
             boot_id: boot_id.clone(),
             created: now_unix_secs(),
             child: None,
-            argv0: None,
+            child_unique_id: None,
             pgid: None,
+            pgid_leader_start_time: None,
+            worktree: leaf_worktree.clone(),
+            argv0: None,
             leader: None,
             leader_start_time: None,
             sid: None,
@@ -7982,8 +8546,11 @@ pub(crate) fn execute_in_run_leaf(
                 boot_id: boot_id.clone(),
                 created,
                 child: Some(child_stamp),
-                argv0: argv0_safe.clone(),
+                child_unique_id: child_unique_id(child_stamp),
                 pgid: (id.pgid > 0).then_some(id.pgid),
+                pgid_leader_start_time: pgid_leader_start(id.pgid, id.pid, id.start_time),
+                worktree: leaf_worktree.clone(),
+                argv0: argv0_safe.clone(),
                 leader: (id.pgid > 0).then_some(child_stamp),
                 leader_start_time: (id.pgid > 0).then_some(id.start_time),
                 sid: rustix::process::Pid::from_raw(id.pid as i32)
@@ -8010,6 +8577,17 @@ pub(crate) fn execute_in_run_leaf(
     let watch_stop_start = Arc::clone(&watch_stop);
     let intent_triggered_start = Arc::clone(&intent_triggered);
     let watch_err_start = Arc::clone(&watch_err_triggered);
+    let grade_d = run_is_grade_d(common, run);
+    let watch_kill_timeout = if grade_d {
+        KILL_TIMEOUT
+    } else {
+        Duration::from_millis(600)
+    };
+    let interrupt_timeout = if grade_d {
+        KILL_TIMEOUT
+    } else {
+        Duration::from_millis(800)
+    };
     let watch_common = common.to_path_buf();
     let watch_run = run.to_owned();
     let watch_leaf_name = leaf_name.to_owned();
@@ -8047,7 +8625,7 @@ pub(crate) fn execute_in_run_leaf(
                     // Release condvar lock before filesystem / cgroup I/O.
                     drop(done);
                     let kill_watch = || {
-                        let dl = Instant::now() + Duration::from_millis(600);
+                        let dl = Instant::now() + watch_kill_timeout;
                         if let Some(ref wl) = wleaf {
                             let _ = kill_leaf(wl, &wcommon, &wrun, dl);
                         } else if let Ok(Some(r)) = read_receipt_checked(&wcommon, &wrun, &wlname) {
@@ -8102,7 +8680,7 @@ pub(crate) fn execute_in_run_leaf(
         };
         let interrupt_dl = (reason == PostCleanupReason::Interrupted
             && (cleanup_leaf.is_some() || !has_intent))
-            .then(|| Instant::now() + Duration::from_millis(800));
+            .then(|| Instant::now() + interrupt_timeout);
 
         let kill_and_remove_target =
             |dl: Instant, remove_receipt: bool| -> io::Result<(bool, bool)> {
@@ -8438,7 +9016,7 @@ pub fn sweep_abandoned_verify_leaves(
     if !desired_is_live_locked(dir, run) {
         return false;
     }
-    let Ok(leaves) = scope.leaves() else {
+    let Ok(leaves) = scope_leaves_for_run_ro(common, run, &scope) else {
         return false;
     };
     let mut all_clear = true;
@@ -8498,7 +9076,7 @@ pub fn sweep_abandoned_review_leaves(
     if !desired_is_live_locked(dir, run) {
         return false;
     }
-    let Ok(leaves) = scope.leaves() else {
+    let Ok(leaves) = scope_leaves_for_run_ro(common, run, &scope) else {
         return false;
     };
     let mut all_clear = true;
@@ -8644,8 +9222,11 @@ mod tests {
                 pid: 42,
                 start_time: 7,
             }),
-            argv0: None,
+            child_unique_id: None,
             pgid: None,
+            pgid_leader_start_time: None,
+            worktree: None,
+            argv0: None,
             leader: None,
             leader_start_time: None,
             sid: None,
@@ -8735,8 +9316,11 @@ mod tests {
                 pid: 42,
                 start_time: 7,
             }),
-            argv0: None,
+            child_unique_id: None,
             pgid: None,
+            pgid_leader_start_time: None,
+            worktree: None,
+            argv0: None,
             leader: None,
             leader_start_time: None,
             sid: None,
@@ -8937,8 +9521,11 @@ mod tests {
                 boot_id: boot.clone(),
                 created: 1,
                 child: Some(live_owner),
-                argv0: Some("worker".to_owned()),
+                child_unique_id: None,
                 pgid: None,
+                pgid_leader_start_time: None,
+                worktree: None,
+                argv0: Some("worker".to_owned()),
                 leader: None,
                 leader_start_time: None,
                 sid: None,
@@ -9021,6 +9608,61 @@ mod tests {
         assert!(message.contains("cross-run"));
         assert!(message.contains(SAMPLE_RUN));
         assert!(message.contains(other_run));
+    }
+
+    #[test]
+    fn control_leaf_reuse_requires_the_target_run_owner() {
+        let other_run = "0194b8c0-1234-7000-8000-000000000002";
+        let common =
+            std::env::temp_dir().join(format!("af-scope-control-owner-{}", std::process::id()));
+        let enter = |run, caller| {
+            fs::create_dir_all(common.join("agent-flow").join("runs").join(run)).unwrap();
+            let dir = RunDir::open(&common, run).unwrap();
+            let lock = dir.lock().unwrap();
+            enter_control_scope_locked_for_caller(
+                ControlScopeTarget {
+                    dir: &dir,
+                    leader: &common,
+                    common: &common,
+                    run,
+                },
+                lock,
+                false,
+                None,
+                caller,
+            )
+            .map(|(ctx, _)| ctx)
+        };
+        let control = (
+            principal::ScopeClass::ControlOrTaskLeaf,
+            principal::CallerScope::Run(SAMPLE_RUN.to_owned()),
+        );
+        let unowned = (
+            principal::ScopeClass::ControlOrTaskLeaf,
+            principal::CallerScope::UnownedOrError,
+        );
+
+        let same_run = enter(SAMPLE_RUN, control.clone());
+        let cross_run = enter(other_run, control);
+        let unowned_err = enter(SAMPLE_RUN, unowned);
+        let _ = fs::remove_dir_all(&common);
+
+        assert!(matches!(same_run, Ok(WorkScopeContext::Unscoped)));
+        let (cross_msg, cross_code) = cross_run
+            .err()
+            .expect("cross-run control leaf must be refused");
+        assert_eq!(cross_code, 2);
+        assert!(cross_msg.starts_with("forbidden_in_leaf:"));
+        assert!(cross_msg.contains("cross-run"));
+        assert!(cross_msg.contains(SAMPLE_RUN));
+        assert!(cross_msg.contains(other_run));
+
+        let (unowned_msg, unowned_code) = unowned_err
+            .err()
+            .expect("unowned control leaf must be refused");
+        assert_eq!(unowned_code, 2);
+        assert!(unowned_msg.starts_with("forbidden_in_leaf:"));
+        assert!(unowned_msg.contains(SAMPLE_RUN));
     }
 
     #[test]
@@ -9520,6 +10162,9 @@ XDG_CONFIG_HOME=''
             boot_id: "previous-boot".to_owned(),
             created: 0,
             child: Some(stamp),
+            child_unique_id: None,
+            pgid_leader_start_time: None,
+            worktree: None,
             argv0: None,
             pgid: Some(pid),
             leader: Some(stamp),
@@ -9604,8 +10249,11 @@ XDG_CONFIG_HOME=''
             boot_id: "boot-1".to_owned(),
             created: 1_700_000_000,
             child: None,
-            argv0: None,
+            child_unique_id: None,
             pgid: None,
+            pgid_leader_start_time: None,
+            worktree: None,
+            argv0: None,
             leader: None,
             leader_start_time: None,
             sid: None,
@@ -9664,6 +10312,263 @@ XDG_CONFIG_HOME=''
         )
         .unwrap();
         assert!(!ok, "ScopeLookup::Error MUST NOT confirm frozen!");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn grade_d_abort_requires_scope_and_process_evidence() {
+        let test_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let common = std::env::temp_dir().join(format!("af-grade-d-scope-{test_id}"));
+        let run_dir = common.join("agent-flow/runs").join(SAMPLE_RUN);
+        let receipts = run_dir.join("scope");
+        let receipt = receipts.join("worker-1.json");
+        fs::create_dir_all(&receipts).unwrap();
+        assert!(matches!(
+            lookup_run_scope(&common, SAMPLE_RUN),
+            RunScopeLookup::Unscoped
+        ));
+        fs::write(&receipt, b"{}").unwrap();
+
+        let missing = lookup_run_scope(&common, SAMPLE_RUN);
+        assert!(matches!(missing, RunScopeLookup::Error(_)));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(!confirm_frozen_for_abort(&missing, &common, SAMPLE_RUN, deadline).unwrap());
+        assert!(!confirm_empty_under_lock(&missing, &common, SAMPLE_RUN, deadline).0);
+
+        let pin = ScopeJson {
+            schema: SCOPE_SCHEMA,
+            grade: GRADE_D.to_owned(),
+            delegated: false,
+            root: common.join("scopes"),
+            state_root: Some(common.join("state")),
+            path_env: None,
+        };
+        let pinned = lookup_macos_run_scope(&common, SAMPLE_RUN, Some(pin), false);
+        assert!(matches!(pinned, RunScopeLookup::Active { .. }));
+        assert!(!confirm_frozen_for_abort(&pinned, &common, SAMPLE_RUN, deadline).unwrap());
+        assert!(!confirm_empty_under_lock(&pinned, &common, SAMPLE_RUN, deadline).0);
+        assert_eq!(fs::read(&receipt).unwrap(), b"{}");
+
+        fs::write(run_dir.join("scope.json"), b"{}").unwrap();
+        let corrupt = lookup_run_scope(&common, SAMPLE_RUN);
+        assert!(matches!(corrupt, RunScopeLookup::Error(_)));
+        assert!(!confirm_frozen_for_abort(&corrupt, &common, SAMPLE_RUN, deadline).unwrap());
+        assert!(!confirm_empty_under_lock(&corrupt, &common, SAMPLE_RUN, deadline).0);
+        assert_eq!(fs::read(&receipt).unwrap(), b"{}");
+        fs::remove_dir_all(&common).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn grade_d_receipt(leaf: String, role: &str, child: ProcessStamp) -> LeafReceipt {
+        let pgid = (role != "control").then_some(child.pid);
+        LeafReceipt {
+            schema: RECEIPT_SCHEMA,
+            state: "admitted".to_owned(),
+            run: SAMPLE_RUN.to_owned(),
+            leaf,
+            role: role.to_owned(),
+            task: String::new(),
+            attempt: 0,
+            supervisor: child,
+            boot_id: current_boot_id(),
+            created: now_unix_secs(),
+            child: Some(child),
+            child_unique_id: pgid.and_then(|_| child_unique_id(child)),
+            pgid,
+            pgid_leader_start_time: pgid.map(|_| child.start_time),
+            worktree: None,
+            argv0: None,
+            leader: None,
+            leader_start_time: None,
+            sid: None,
+            origin: None,
+            group_keeper: None,
+            witnessed_members: BTreeSet::new(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn grade_d_control_frame_requires_current_process_and_owned_receipt() {
+        use crate::control;
+        use principal::{CallerScope, ScopeClass};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let common = std::env::temp_dir().join(format!("af-control-frame-{nonce}"));
+        fs::create_dir_all(common.join("agent-flow/runs").join(SAMPLE_RUN)).unwrap();
+        let stamp = self_process_stamp().unwrap();
+        let leaf = format!("control-{}", stamp.pid);
+        let mut receipt = grade_d_receipt(leaf.clone(), "control", stamp);
+        assert!(principal::JoinedControl::enter(&common, SAMPLE_RUN, stamp).is_err());
+        write_receipt(&common, SAMPLE_RUN, &receipt).unwrap();
+
+        let joined = principal::JoinedControl::enter(&common, SAMPLE_RUN, stamp).unwrap();
+        assert_eq!(
+            principal::classify_scope(Some(&common), Some(SAMPLE_RUN)),
+            ScopeClass::ControlOrTaskLeaf
+        );
+        assert_eq!(
+            principal::caller_scope(Some(&common), Some(SAMPLE_RUN)),
+            CallerScope::Run(SAMPLE_RUN.to_owned())
+        );
+        assert_eq!(principal::derive(), Principal::Worker);
+        assert_eq!(control::self_in_scope_checked(None, None, None), Ok(true));
+        assert_eq!(principal::refuse_joined_control_abort().unwrap_err().1, 2);
+        let abort = crate::lifecycle::abort_cmd_with_opts(
+            &crate::lifecycle::Select {
+                run: Some(SAMPLE_RUN.to_owned()),
+                worktree: None,
+            },
+            None,
+            None,
+        );
+        assert_eq!(abort.unwrap_err().1, 2);
+        assert!(
+            !common
+                .join("agent-flow/runs")
+                .join(SAMPLE_RUN)
+                .join("abort.intent")
+                .exists()
+        );
+        assert_eq!(
+            principal::caller_scope(Some(&common), Some("0194b8c0-1234-7000-8000-000000000002")),
+            CallerScope::UnownedOrError
+        );
+        assert_eq!(
+            principal::caller_scope(common.parent(), Some(SAMPLE_RUN)),
+            CallerScope::UnownedOrError
+        );
+        receipt.child.as_mut().unwrap().start_time += 1;
+        write_receipt(&common, SAMPLE_RUN, &receipt).unwrap();
+        assert_eq!(
+            principal::classify_scope(Some(&common), Some(SAMPLE_RUN)),
+            ScopeClass::Error
+        );
+        assert_eq!(
+            principal::caller_scope(Some(&common), Some(SAMPLE_RUN)),
+            CallerScope::UnownedOrError
+        );
+        assert!(control::self_in_scope_checked(None, None, None).is_err());
+        assert_eq!(principal::refuse_joined_control_abort().unwrap_err().1, 2);
+        remove_receipt_checked(&common, SAMPLE_RUN, &leaf).unwrap();
+        assert_eq!(
+            principal::classify_scope(Some(&common), Some(SAMPLE_RUN)),
+            ScopeClass::Error
+        );
+        drop(joined);
+        assert_eq!(
+            principal::caller_scope(Some(&common), Some(SAMPLE_RUN)),
+            CallerScope::Outside
+        );
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn grade_d_ambiguous_receipt_does_not_starve_later_terms() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        struct Sleeper(std::process::Child);
+
+        impl Sleeper {
+            fn new(group: i32) -> Self {
+                Self(
+                    Command::new("/bin/sleep")
+                        .arg("60")
+                        .process_group(group)
+                        .spawn()
+                        .unwrap(),
+                )
+            }
+
+            fn stamp(&self) -> ProcessStamp {
+                let pid = self.0.id();
+                ProcessStamp {
+                    pid,
+                    start_time: start_time_of(pid).unwrap(),
+                }
+            }
+        }
+
+        impl Drop for Sleeper {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let common = std::env::temp_dir().join(format!("af-group-term-{nonce}"));
+        let receipts = common
+            .join("agent-flow/runs")
+            .join(SAMPLE_RUN)
+            .join("scope");
+        fs::create_dir_all(&receipts).unwrap();
+        let mut first = Sleeper::new(0);
+        let mut unverified = Sleeper::new(first.0.id() as i32);
+        let mut later = Sleeper::new(0);
+        let mut unrelated = Sleeper::new(0);
+        let first_receipt = grade_d_receipt("worker-1".to_owned(), "worker", first.stamp());
+        let later_receipt = grade_d_receipt("worker-2".to_owned(), "worker", later.stamp());
+        let wrong_stamp = ProcessStamp {
+            start_time: unrelated.stamp().start_time + 1,
+            ..unrelated.stamp()
+        };
+        let stale = grade_d_receipt(
+            format!("control-{}", wrong_stamp.pid),
+            "control",
+            wrong_stamp,
+        );
+        for receipt in [&first_receipt, &later_receipt, &stale] {
+            write_receipt(&common, SAMPLE_RUN, receipt).unwrap();
+        }
+        assert_eq!(
+            observe_grade_d_leaf_members_ro(&first_receipt).unwrap(),
+            (vec![first.0.id() as i32], false),
+        );
+        assert_eq!(
+            observe_grade_d_leaf_members_ro(&later_receipt).unwrap(),
+            (vec![later.0.id() as i32], true),
+        );
+        let pending = receipts.join("worker-1.json");
+        let pending_bytes = fs::read(&pending).unwrap();
+        let scope = Root::open_existing_path(&common)
+            .unwrap()
+            .unwrap()
+            .scope(SAMPLE_RUN)
+            .unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(3300);
+        let (late_signal, result) = std::thread::scope(|threads| {
+            let cancel = threads.spawn(|| kill_scope(&scope, &common, SAMPLE_RUN, deadline));
+            let mut signal = None;
+            while started.elapsed() < Duration::from_secs(2) {
+                if let Some(status) = later.0.try_wait().unwrap() {
+                    signal = status.signal();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            (signal, cancel.join().unwrap())
+        });
+        let term = rustix::process::Signal::TERM.as_raw();
+        assert_eq!(late_signal, Some(term));
+        assert!(!result.unwrap());
+        assert!(started.elapsed() < Duration::from_millis(4300));
+        assert_eq!(first.0.try_wait().unwrap().unwrap().signal(), Some(term));
+        assert!(unverified.0.try_wait().unwrap().is_none());
+        assert!(unrelated.0.try_wait().unwrap().is_none());
+        assert_eq!(fs::read(&pending).unwrap(), pending_bytes);
+        fs::remove_dir_all(common).unwrap();
     }
 
     #[test]

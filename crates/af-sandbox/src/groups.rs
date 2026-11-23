@@ -1,6 +1,12 @@
 use std::io;
 use std::time::Instant;
 
+#[cfg(target_os = "macos")]
+#[path = "groups_macos.rs"]
+mod groups_macos;
+#[cfg(target_os = "macos")]
+pub use groups_macos::*;
+
 #[derive(Clone, Copy)]
 pub struct ProcessOrigin<'a> {
     pub launch: Option<&'a str>,

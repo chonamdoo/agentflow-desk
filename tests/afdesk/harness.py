@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import ctypes
+import errno
 from dataclasses import dataclass
 import fcntl
 import json
@@ -17,6 +19,7 @@ from pathlib import Path
 import pwd
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -47,6 +50,7 @@ FORWARDED_TEST_VARS = (
     "AF_BIN",
     "AF_SEAM_BIN",
     "AF_HUMAN_SURFACE",
+    "AF_TEST_STALE_OWNER_START_DELTA",
 )
 
 PASS_GATE_SCRIPT = """import pathlib
@@ -673,6 +677,8 @@ def default_cgroup_parent() -> Path:
 def cleanup_scope_root(root: Path) -> None:
     """Remove the empty test-only cgroup root created by scope_root().
     Ignores FileNotFoundError only; raises on non-empty/other OSError (P6 teardown verification)."""
+    if sys.platform == "darwin":
+        return
     try:
         root.rmdir()
     except FileNotFoundError:
@@ -687,10 +693,26 @@ def scope_root(
     home: Path | str | None = None,
     env: Mapping[str, str | os.PathLike[str] | None] | None = None,
     cwd: Path | str | None = None,
+    grade: str | None = None,
 ) -> Path:
     home_path, state_path = _effective_home_and_state(env, home=home, state_root=state_root)
     if state_path is None:
         raise AssertionError("scope_root requires an isolated state_root (never writes to host $HOME)")
+    if sys.platform == "darwin" or grade == "D":
+        res = run_af_env(
+            ["scope", "init"],
+            env=env,
+            cwd=None,
+            binary=binary,
+            state_root=state_path,
+            home=home_path,
+        )
+        if res.returncode != 0:
+            raise AssertionError(f"af scope init failed: {res.stdout}{res.stderr}")
+        doc = parse_report(res)
+        assert doc.get("grade") == "D", doc
+        assert doc.get("guarantee") == "best_effort", doc
+        return Path(doc["root"])
     parent_path = Path(parent) if parent is not None else default_cgroup_parent()
     root = Path(tempfile.mkdtemp(prefix="afdesk-scope-", dir=str(parent_path)))
     res = run_af_env(
@@ -757,8 +779,9 @@ def scope_root_ctx(
     home: Path | str | None = None,
     env: Mapping[str, str | os.PathLike[str] | None] | None = None,
     repo: RepoContext | None = None,
+    grade: str | None = None,
 ) -> Iterator[Path]:
-    root = scope_root(parent, binary=binary, state_root=state_root, home=home, env=env)
+    root = scope_root(parent, binary=binary, state_root=state_root, home=home, env=env, grade=grade)
     try:
         yield root
     finally:
@@ -771,10 +794,17 @@ def scope_root_ctx(
 
 def write_fixture_reviewers(directory: Path, review_table: dict | None = None) -> dict[str, Path]:
     directory.mkdir(parents=True, exist_ok=True)
+    script = FIXTURE_REVIEWER_SCRIPT
+    if sys.platform == "darwin" and os.access("/Library/Developer/CommandLineTools/usr/bin/python3", os.X_OK):
+        script = script.replace(
+            "#!/usr/bin/python3 -I",
+            "#!/Library/Developer/CommandLineTools/usr/bin/python3 -I",
+            1,
+        )
     paths: dict[str, Path] = {}
     for name in ("claude", "codex"):
         exe = directory / name
-        exe.write_text(FIXTURE_REVIEWER_SCRIPT + f"# fixture reviewer: {name}\n", encoding="utf-8")
+        exe.write_text(script + f"# fixture reviewer: {name}\n", encoding="utf-8")
         exe.chmod(0o755)
         paths[name] = exe
     (directory / "review.json").write_text(json.dumps(review_table or {}), encoding="utf-8")
@@ -809,16 +839,80 @@ def _proc_stat_fields(pid: int) -> list[str]:
 
 
 def _proc_state(pid: int) -> str | None:
+    if sys.platform == "darwin":
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        buf = ctypes.create_string_buffer(136)
+        got = lib.proc_pidinfo(pid, 3, 0, buf, ctypes.sizeof(buf))
+        if got != ctypes.sizeof(buf):
+            error = ctypes.get_errno()
+            if got == 0 and error == errno.ESRCH:
+                return None
+            raise OSError(error, f"proc_pidinfo status lookup failed for {pid}")
+        status = ctypes.c_uint32.from_buffer(buf, 4).value
+        return {1: "I", 2: "R", 3: "S", 4: "T", 5: "Z"}.get(status, "?")
     fields = _proc_stat_fields(pid)
     return fields[0] if fields else None
+
+
+def _macos_list_pids(kind: int, selector: int = 0) -> list[int]:
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    pid_size = ctypes.sizeof(ctypes.c_int)
+    need = lib.proc_listpids(kind, selector, None, 0)
+    if need < 0 or (need == 0 and kind == 1):
+        raise OSError(ctypes.get_errno(), "proc_listpids size query failed")
+    count = max(need // pid_size, 64) + 64
+    while True:
+        buf = (ctypes.c_int * count)()
+        size = ctypes.sizeof(buf)
+        ctypes.set_errno(0)
+        got = lib.proc_listpids(kind, selector, buf, size)
+        if got < 0 or (got == 0 and (kind == 1 or ctypes.get_errno())):
+            raise OSError(ctypes.get_errno(), "proc_listpids failed")
+        if got < size:
+            return [pid for pid in buf[: got // pid_size] if pid > 0]
+        count *= 2
+
+
+def _macos_pids_with_cwd_under(prefix: str, ignored: set[int]) -> list[tuple[int, str]]:
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    buf = ctypes.create_string_buffer(2352)
+    hits: list[tuple[int, str]] = []
+    for pid in _macos_list_pids(1):
+        if pid in ignored:
+            continue
+        ret = lib.proc_pidinfo(pid, 9, 0, buf, 2352)
+        if ret != 2352:
+            continue
+        raw_cwd = buf.raw[152 : 152 + 1024].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        if not raw_cwd:
+            continue
+        resolved_cwd = os.path.realpath(raw_cwd) if os.path.exists(raw_cwd) else raw_cwd
+        if (
+            resolved_cwd == prefix
+            or resolved_cwd.startswith(prefix + "/")
+            or raw_cwd == prefix
+            or raw_cwd.startswith(prefix + "/")
+        ):
+            st = _proc_state(pid)
+            if st is not None and st != "Z":
+                hits.append((pid, raw_cwd))
+    return hits
 
 
 def p1a_members_dead(
     pids: Sequence[int],
     scope_dir: Path | None = None,
     *,
+    worker_pgids: Sequence[int] = (),
     pgids: set[int] | None = None,
 ) -> tuple[bool, str]:
+    if worker_pgids:
+        assert sys.platform == "darwin"
+        for pgid in worker_pgids:
+            assert pgid > 1
+            members = [pid for pid in _macos_list_pids(2, pgid) if _proc_state(pid) not in (None, "Z")]
+            if members:
+                return False, f"receipt PGID {pgid} has live members: {members}"
     live: list[tuple[int, str]] = []
     for pid in pids:
         st = _proc_state(pid)
@@ -867,7 +961,22 @@ def p1b_scope_and_cwd_clear(
     worktree: Path | None = None,
     *,
     ignore_pids: set[int] | None = None,
+    run_dir: Path | None = None,
 ) -> tuple[bool, str]:
+    if sys.platform == "darwin":
+        if worktree is not None:
+            prefix = _normalize_worktree_prefix(worktree)
+            ignored = {os.getpid()} | (ignore_pids or set())
+            hits = _macos_pids_with_cwd_under(prefix, ignored)
+            if hits:
+                pid, raw_cwd = hits[0]
+                st = _proc_state(pid) or "?"
+                return False, f"pid {pid} ({st}) still has cwd inside {prefix}: {raw_cwd}"
+        if run_dir is not None:
+            owners = sorted(run_dir.glob("*.owner"))
+            if owners:
+                return False, f"lock holder records remain: {owners}"
+        return True, "ok"
     scope = scope_root_dir / f"run-{run_id}"
     if scope.exists():
         return False, f"scope directory still exists: {scope}"
@@ -1028,15 +1137,20 @@ def p4_stays_dead(
     interval_s: float = 2.0,
     stimulate: Callable[[], None] | None = None,
     allow_no_stimulate: bool = False,
+    run_dir: Path | None = None,
 ) -> tuple[bool, str]:
     if stimulate is None and not allow_no_stimulate:
         return False, "p4_stays_dead requires a stimulate callback (X19); pass allow_no_stimulate=True only in unit tests"
     scope = scope_root_dir / f"run-{run_id}"
+
+    def scope_present() -> bool:
+        return scope.exists() or (run_dir is not None and any((run_dir / "scope").glob("*.json")))
+
     deadline = time.monotonic() + duration_s
     probe_step = min(0.05, max(0.005, interval_s / 10.0))
     while True:
         tick_start = time.monotonic()
-        if scope.exists():
+        if scope_present():
             return False, f"scope {scope} reappeared"
         if stimulate is not None:
             seen = threading.Event()
@@ -1044,7 +1158,7 @@ def p4_stays_dead(
 
             def _watch() -> None:
                 while not stop.is_set():
-                    if scope.exists():
+                    if scope_present():
                         seen.set()
                         return
                     stop.wait(probe_step)
@@ -1056,14 +1170,14 @@ def p4_stays_dead(
             finally:
                 stop.set()
                 watcher.join(timeout=1.0)
-            if seen.is_set() or scope.exists():
+            if seen.is_set() or scope_present():
                 return False, f"scope {scope} reappeared during or after stimulate()"
         now = time.monotonic()
         if now >= deadline:
             return True, "ok"
         next_tick = min(tick_start + interval_s, deadline)
         while time.monotonic() < next_tick:
-            if scope.exists():
+            if scope_present():
                 return False, f"scope {scope} reappeared"
             remaining = next_tick - time.monotonic()
             if remaining > 0:

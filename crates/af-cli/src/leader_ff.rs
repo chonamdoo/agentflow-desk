@@ -1495,7 +1495,7 @@ mod tests {
             fast_forward_reversible(ctl.clone(), dir.clone(), Some(&run_dir), "r", &base, &sha);
         assert_eq!(out, Outcome::FastForwarded);
         drop(undo);
-        let tight = Instant::now() + Duration::from_millis(50);
+        let tight = Instant::now() + Duration::from_millis(500);
         let err = reconcile_pending_with_ctl(&common, "r", false, Some(tight), Some((&ctl, &dir)))
             .unwrap_err();
         assert!(
