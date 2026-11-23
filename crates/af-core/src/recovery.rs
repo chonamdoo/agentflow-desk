@@ -186,6 +186,11 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
             let Payload::ManagedAllocated(a) = &r.payload else {
                 continue;
             };
+            if r.task.as_deref().is_some_and(|task| {
+                crate::next::managed_unstarted_retired(records, task, a.attempt)
+            }) {
+                continue;
+            }
             let mine = |s: &&Record| s.task == r.task && s.attempt == Some(a.attempt);
             let resolved = records.iter().filter(mine).any(|s| {
                 matches!(
@@ -261,37 +266,21 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
         }
         return exempt && refused && !collectible;
     }
-    let pending = records
+    let Some((allocation, managed)) = crate::next::serial_managed_allocation(records) else {
+        return false;
+    };
+    let pending = !records
         .iter()
-        .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
-        && !records
-            .iter()
-            .any(|r| matches!(r.payload, Payload::ManagedApplied(_)));
-    let invalidated = records.iter().any(|r| {
-        matches!(
-            r.payload,
-            Payload::AttemptCancelled(_) | Payload::ProviderError(_) | Payload::TaskFailed(_)
-        )
+        .any(|r| matches!(r.payload, Payload::ManagedApplied(_)));
+    let state = crate::next::fold(records);
+    let exhausted = state.active().is_some_and(|inv| {
+        inv.id != managed.invocation
+            && state
+                .graph()
+                .and_then(|g| g.node(&inv.path).map(|n| n.kind))
+                == Some(crate::graph::Kind::AgentStep)
     });
-    let stopped = records.iter().any(|r| matches!(&r.payload, Payload::ManagedStopped(s)
-        if s.quiescent && s.exit_code == Some(0) && s.signal.is_none() && !s.interrupted && !s.timed_out && !s.escaped && !s.output_truncated && s.spawn_errno.is_none()));
-    let exhausted = records
-        .iter()
-        .find_map(|r| match &r.payload {
-            Payload::ManagedAllocated(a) => Some(a),
-            _ => None,
-        })
-        .is_some_and(|a| {
-            let state = crate::next::fold(records);
-            state.active().is_some_and(|inv| {
-                inv.id != a.invocation
-                    && state
-                        .graph()
-                        .and_then(|g| g.node(&inv.path).map(|n| n.kind))
-                        == Some(crate::graph::Kind::AgentStep)
-            })
-        });
-    pending && (invalidated || !stopped) || exhausted
+    (pending && crate::next::serial_managed_result(records, allocation).is_none()) || exhausted
 }
 
 /// The recovery of a run's Decision: `None` when it is not blocked.

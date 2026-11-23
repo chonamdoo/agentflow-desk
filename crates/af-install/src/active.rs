@@ -88,9 +88,10 @@ pub fn replaced(runtime: &Path, run: &str) -> Option<Replaced> {
 pub struct RunState {
     pub run: String,
     pub claim: bool,
-    /// `None` when the run has no ledger directory.
+    /// `None` when the run has no ledger directory or the ledger could not be read.
     pub tail: Option<String>,
     pub damaged: bool,
+    pub io_error: Option<String>,
     pub abort_marker: bool,
     /// `next()` of the ledger (`None` without a ledger directory).
     pub decision: Option<af_core::Decision>,
@@ -103,7 +104,7 @@ impl RunState {
         if self.replaced.is_some() {
             return true;
         }
-        if self.damaged {
+        if self.damaged || self.io_error.is_some() {
             return !self.abort_marker;
         }
         match self.tail.as_deref() {
@@ -120,6 +121,8 @@ impl RunState {
     pub fn why(&self) -> &'static str {
         if self.replaced.is_some() {
             "run path replaced (runtime_replaced)"
+        } else if self.io_error.is_some() {
+            "ledger read error (io)"
         } else if self.damaged {
             "ledger damaged, no abort marker"
         } else if self.tail.is_none() {
@@ -153,6 +156,14 @@ fn entries(dir: &Path) -> io::Result<Vec<String>> {
 /// `runtime` or `runs/` is never listed (the runs come from their claims);
 /// a replaced run directory is a run without reading behind it.
 pub fn runs(leader: &Path, runtime: &Path) -> io::Result<Vec<RunState>> {
+    runs_with_reader(leader, runtime, &crate::fsutil::read_regular_kind)
+}
+
+fn runs_with_reader(
+    leader: &Path,
+    runtime: &Path,
+    read_ledger: &impl Fn(&Path) -> crate::fsutil::RegularRead,
+) -> io::Result<Vec<RunState>> {
     let claims_dir = leader.join(".agent-flow").join("runs");
     let ledgers_dir = runtime.join("runs");
     let mut ids = entries(&claims_dir)?;
@@ -174,25 +185,36 @@ pub fn runs(leader: &Path, runtime: &Path) -> io::Result<Vec<RunState>> {
             state.replaced = Some(replaced);
         } else if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             state.abort_marker = fs::symlink_metadata(dir.join("aborted.json")).is_ok();
-            let bytes = match crate::fsutil::read_regular(&dir.join("ledger.jsonl")) {
-                Ok(bytes) => bytes.unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
-            let read = af_core::read(&bytes, &run);
-            state.damaged = read.error.is_some();
-            state.decision = Some(af_core::decide_read(&read));
-            state.tail = Some(
-                read.ledger
-                    .records
-                    .last()
-                    .map_or_else(String::new, |r| r.kind.clone()),
-            );
+            match read_ledger(&dir.join("ledger.jsonl")) {
+                crate::fsutil::RegularRead::Bytes(bytes) => {
+                    apply_ledger_bytes(&mut state, &bytes, &run);
+                }
+                crate::fsutil::RegularRead::Missing | crate::fsutil::RegularRead::NotRegular => {
+                    apply_ledger_bytes(&mut state, &[], &run);
+                }
+                crate::fsutil::RegularRead::Io(err) => {
+                    state.io_error = Some(err.to_string());
+                    state.decision = Some(af_core::Decision::Blocked(af_core::Blocked::Io));
+                }
+            }
         } else if !claim {
             continue;
         }
         out.push(state);
     }
     Ok(out)
+}
+
+fn apply_ledger_bytes(state: &mut RunState, bytes: &[u8], run: &str) {
+    let read = af_core::read(bytes, run);
+    state.damaged = read.error.is_some();
+    state.decision = Some(af_core::decide_read(&read));
+    state.tail = Some(
+        read.ledger
+            .records
+            .last()
+            .map_or_else(String::new, |r| r.kind.clone()),
+    );
 }
 
 #[cfg(test)]
@@ -205,6 +227,7 @@ mod tests {
             claim,
             tail: tail.map(str::to_owned),
             damaged,
+            io_error: None,
             abort_marker: marker,
             decision: None,
             replaced: None,
@@ -220,5 +243,63 @@ mod tests {
         assert!(state(false, Some("run.created"), true, false).active());
         assert!(!state(false, Some(""), true, true).active());
         assert!(state(true, None, false, false).active());
+    }
+
+    #[test]
+    fn io_read_error_is_distinct_from_corruption() {
+        let root = std::env::temp_dir().join(format!("af-active-io-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let leader = root.join("leader");
+        let runtime = root.join("runtime");
+        let run_id = "0194b8c0-1234-7000-8000-000000000145";
+        fs::create_dir_all(&leader).unwrap();
+        let run_dir = runtime.join("runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("ledger.jsonl"), b"{}\n").unwrap();
+
+        let eio = || {
+            crate::fsutil::RegularRead::Io(io::Error::from_raw_os_error(
+                rustix::io::Errno::IO.raw_os_error(),
+            ))
+        };
+        let io_runs = runs_with_reader(&leader, &runtime, &|_| eio()).unwrap();
+        assert_eq!(io_runs.len(), 1);
+        let r = &io_runs[0];
+        assert!(r.active());
+        assert!(!r.damaged);
+        assert!(r.io_error.is_some());
+        assert_eq!(r.tail, None);
+        assert_eq!(
+            r.decision,
+            Some(af_core::Decision::Blocked(af_core::Blocked::Io))
+        );
+        assert_eq!(r.why(), "ledger read error (io)");
+
+        fs::write(run_dir.join("aborted.json"), b"{}").unwrap();
+        let aborted_io = runs_with_reader(&leader, &runtime, &|_| eio()).unwrap();
+        assert!(!aborted_io[0].active());
+        fs::remove_file(run_dir.join("aborted.json")).unwrap();
+
+        let non_reg = runs_with_reader(&leader, &runtime, &|_| {
+            crate::fsutil::RegularRead::NotRegular
+        })
+        .unwrap();
+        assert!(non_reg[0].damaged);
+        assert_eq!(non_reg[0].io_error, None);
+        assert_eq!(
+            non_reg[0].decision,
+            Some(af_core::Decision::Blocked(af_core::Blocked::LedgerCorrupt))
+        );
+
+        let missing =
+            runs_with_reader(&leader, &runtime, &|_| crate::fsutil::RegularRead::Missing).unwrap();
+        assert!(missing[0].damaged);
+        assert_eq!(missing[0].io_error, None);
+        assert_eq!(
+            missing[0].decision,
+            Some(af_core::Decision::Blocked(af_core::Blocked::LedgerCorrupt))
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

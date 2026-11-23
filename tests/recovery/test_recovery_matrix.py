@@ -242,6 +242,42 @@ def test_a_damaged_ledger_ends_with_its_terminal_marker_everywhere(af_bin: Path,
     assert json.loads((run.ledger.parent / "aborted.json").read_text()) == marker
 
 
+def test_an_unreadable_regular_ledger_is_io_and_resumes_after_env_fix(af_bin: Path, tmp_path: Path):
+    """Issue #145: an EACCES regular ledger surfaces as Blocked::Io (`resume_closed` [`env`, `continue`]), not `ledger_corrupt`, and resumes cleanly once readable again."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, _base())
+    before_row = _status_row(af_bin, repo, run.run)
+    raw = run.ledger.read_bytes()
+    run.ledger.chmod(0)
+    try:
+        assert not os.access(run.ledger, os.R_OK), "test requires non-root user so mode 000 denies read"
+        row = _status_row(af_bin, repo, run.run)
+        assert row["active"] is True, row
+        assert row["tail"] is None, row
+        assert row["decision"] == {"decision": "blocked", "reason": "io"}, row
+        assert row["recovery"]["class"] == rm.RESUME, row
+        assert row["recovery"]["exits"] == ["env", "continue"], row
+        assert row["recovery"].get("state") != "ledger_corrupt", row
+        assert "cannot read ledger" in row["recovery"].get("detail", ""), row
+
+        refused = subprocess.run([str(af_bin), "install", "--ci"], cwd=repo, capture_output=True, text=True,
+                                 env=gh.env(repo.parent), timeout=60, check=False)
+        assert refused.returncode == 2 and run.run in refused.stderr, refused.stdout + refused.stderr
+    finally:
+        run.ledger.chmod(0o600)
+
+    assert run.ledger.read_bytes() == raw
+    restored = _status_row(af_bin, repo, run.run)
+    assert {k: v for k, v in restored.items() if k != "idle_for_s"} == {
+        k: v for k, v in before_row.items() if k != "idle_for_s"
+    }, restored
+    assert restored["idle_for_s"] >= before_row["idle_for_s"], (restored["idle_for_s"], before_row["idle_for_s"])
+    resumed = run.cont()
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    cont_body = json.loads(resumed.stdout.splitlines()[0])
+    assert cont_body["decision"]["decision"] != "blocked", cont_body
+
+
 def _start_time(pid: int) -> int:
     stat = Path(f"/proc/{pid}/stat").read_text()
     return int(stat.rsplit(")", 1)[1].split()[19])
@@ -266,8 +302,12 @@ def test_a_replaced_run_lock_is_abort_only_and_abort_archives_the_run(af_bin: Pa
         cont = run.cont()
         assert cont.returncode == 1 and run.ledger.read_bytes() == original
         alive = gh.af(af_bin, repo, "abort", "--run", run.run)
-        assert alive.returncode == 2 and str(worker.pid) in alive.stderr, alive.stdout + alive.stderr
+        assert alive.returncode == 4, alive.stdout + alive.stderr
+        alive_body = json.loads(alive.stdout.splitlines()[0])
+        assert alive_body["accepted"] is True and alive_body["run"] == run.run, alive_body
+        assert "lock_holder" in alive_body["pending"], alive_body
         assert directory.is_dir() and run.ledger.read_bytes() == original
+        assert not (repo / ".git" / "agent-flow" / "archive").exists()
     finally:
         worker.kill()
         worker.wait()
@@ -798,8 +838,10 @@ def test_a_replaced_run_lock_with_a_ledger_that_is_not_a_regular_file_keeps_the_
         receipt = _reviewer_receipt(root, reviewer, gone.pid)
         receipt_before = receipt.read_text()
         first = _abort_within(af_bin, repo, run.run, seconds=60)
-        assert first.returncode == 2, first.stdout + first.stderr
-        assert f"af abort --run {run.run}" in first.stderr and "nothing was moved" in first.stderr, first.stderr
+        assert first.returncode == 4, first.stdout + first.stderr
+        first_body = json.loads(first.stdout.splitlines()[0])
+        assert first_body["accepted"] is True and first_body["run"] == run.run, first_body
+        assert "verify_dir" in first_body["pending"], first_body
         assert reviewer.poll() is None
         assert directory.is_dir() and claim.is_file() and _object_state(run.ledger) == object_before
         assert receipt.read_text() == receipt_before
@@ -834,8 +876,10 @@ def test_a_replaced_run_lock_with_a_regular_ledger_that_cannot_be_read_still_fai
         if os.access(run.ledger, os.R_OK):
             pytest.skip("the ledger is readable despite mode 000 (privileged user)")
         aborted = _abort_within(af_bin, repo, run.run)
-        assert aborted.returncode == 1, aborted.stdout + aborted.stderr
-        assert "cannot read ledger" in aborted.stderr, aborted.stderr
+        assert aborted.returncode == 4, aborted.stdout + aborted.stderr
+        body = json.loads(aborted.stdout.splitlines()[0])
+        assert body["accepted"] is True and body["run"] == run.run, body
+        assert "ledger_unreadable" in body["pending"], body
         assert directory.is_dir() and not (repo / ".git" / "agent-flow" / "archive").exists()
     finally:
         run.ledger.chmod(0o600)

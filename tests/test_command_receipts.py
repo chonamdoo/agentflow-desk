@@ -11,6 +11,7 @@ import pytest
 import install_helpers as ih
 import ledger_fixture as lf
 import start_helpers as sh
+from afdesk.harness import seam_af_bin
 
 HOST = {"CLAUDECODE": "1"}
 # Secret-shaped for `secret_shaped()` (a GitHub token: `ghp_` + 30 or more alphanumerics).
@@ -128,8 +129,8 @@ def test_same_command_concurrent_delivery_applies_once(af_bin, tmp_path):
     assert len(sh.of_type(rp, body["run"], "attempt.reserved")) == 2
 
 
-def test_rename_error_is_unknown_then_resolves_original_effect(af_bin, tmp_path):
-    rp, body, _ = setup(af_bin, tmp_path, "takeover")
+def test_rename_error_is_unknown_then_resolves_original_effect(tmp_path):
+    rp, body, _ = setup(seam_af_bin(), tmp_path, "takeover")
     path, doc = request(rp, body, "takeover")
     failed = apply(rp, body, path, AF_TEST_COMMAND_FAULT="after_rename")
     assert failed.returncode == 1 and sh.report(failed)["state"] == "unknown"

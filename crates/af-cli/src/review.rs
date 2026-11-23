@@ -1758,26 +1758,37 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                 ..
                             } => {
                                 let leaf_name = format!("review-{review_seq}-{slot_idx}");
-                                match crate::scope::execute_in_run_leaf(
-                                    cx.dir,
-                                    cx.leader,
-                                    cx.common,
-                                    cx.run,
+                                let leaf_ctx = crate::scope::LeafRunContext {
+                                    dir: cx.dir,
+                                    leader: cx.leader,
+                                    common: cx.common,
+                                    run: cx.run,
                                     resolved,
-                                    *in_control_leaf,
-                                    takeover_on_drop.as_ref(),
-                                    &leaf_name,
-                                    "review",
+                                    in_control_leaf: *in_control_leaf,
+                                    takeover_on_drop: takeover_on_drop.as_ref(),
+                                };
+                                let leaf_spec = crate::scope::LeafExecSpec {
+                                    leaf_name: &leaf_name,
+                                    role: "review",
                                     backend,
-                                    &profile,
-                                    &cx.protect,
-                                    &argv,
+                                    profile: &profile,
+                                    protected_parents: &cx.protect,
+                                    argv: &argv,
                                     limits,
-                                    &mut on_start,
+                                    task_admission: None,
+                                };
+                                match crate::scope::execute_in_run_leaf(
+                                    &leaf_ctx,
+                                    leaf_spec,
+                                    &mut |_, id| {
+                                        on_start(id.pid, Some(id.start_time));
+                                        Ok(())
+                                    },
                                 ) {
                                     crate::scope::LeafExecResult::Ran {
                                         outcome,
                                         leaf_cleaned,
+                                        ..
                                     } => {
                                         if !leaf_cleaned {
                                             leaf_cleanup_failed = true;

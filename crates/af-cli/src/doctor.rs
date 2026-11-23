@@ -454,6 +454,226 @@ fn sandbox_checks(backend: af_sandbox::Backend, out: &mut Vec<Check>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn detect_macos_developer_dir() -> Option<PathBuf> {
+    if let Ok(target) = fs::read_link("/private/var/db/xcode_select_link") {
+        return Some(target);
+    }
+    let output = std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .env_remove("DEVELOPER_DIR")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_within_macos_system_read(path: &Path) -> bool {
+    af_sandbox::profile::MACOS_SYSTEM_READ
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_apple_developer_shim(name: &str, raw_path: &Path) -> bool {
+    matches!(name, "git" | "python") && raw_path.starts_with("/usr/bin")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn provider_shebang_uses_apple_python_shim(raw_path: &Path) -> bool {
+    use std::io::Read;
+
+    let Ok(canon) = fs::canonicalize(raw_path) else {
+        return false;
+    };
+    let Ok(fd) = rustix::fs::open(
+        &canon,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(st) = rustix::fs::fstat(&fd) else {
+        return false;
+    };
+    if (st.st_mode & 0o170000) != 0o100000 {
+        return false;
+    }
+    let file = fs::File::from(fd);
+    let mut buf = Vec::with_capacity(256);
+    if file.take(256).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let first_line = buf.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let Ok(line) = std::str::from_utf8(first_line) else {
+        return false;
+    };
+    let Some(rest) = line.trim_end_matches('\r').strip_prefix("#!") else {
+        return false;
+    };
+    let mut parts = rest.split_ascii_whitespace();
+    match parts.next() {
+        Some("/usr/bin/python3" | "/usr/bin/python") => true,
+        Some("/usr/bin/env") => parts
+            .find(|tok| !tok.starts_with('-'))
+            .is_some_and(|tok| matches!(tok, "python" | "python3")),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sibling_dylib_dir(raw_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let real = fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
+    if is_within_macos_system_read(&real)
+        || real.starts_with("/usr")
+        || real.starts_with("/bin")
+        || real.starts_with("/sbin")
+    {
+        return None;
+    }
+    let bin_dir = real.parent()?;
+    let prefix = bin_dir.parent()?;
+    let lib_dir = prefix.join("lib");
+    let entries = fs::read_dir(&lib_dir).ok()?;
+    let has_dylib = entries
+        .flatten()
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "dylib"));
+    if has_dylib {
+        Some((bin_dir.to_path_buf(), lib_dir))
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_verify_limit_checks(
+    backend: af_sandbox::Backend,
+    kit: &serde_json::Map<String, Value>,
+    network_isolated: bool,
+    active_developer_dir: Option<&Path>,
+    out: &mut Vec<Check>,
+) {
+    if !backend.is_available() {
+        return;
+    }
+    if !network_isolated {
+        out.push(check(
+            "sandbox.verify_network",
+            Info,
+            "verify_network",
+            "macOS lacks Linux network namespaces — verify gates with network: none fall back to the host network (inherit; W-NET)",
+            "run verify on Linux for network: none isolation",
+        ));
+    }
+    if !backend.scope() {
+        out.push(check(
+            "sandbox.managed_worker",
+            Info,
+            "managed_worker",
+            "macOS Seatbelt does not provide scoped managed_worker confinement (scope: false; only verify and reviewer profiles are launchable)",
+            "run managed_worker confinement on Linux with Landlock ABI >= 6",
+        ));
+    }
+    if let Some(dev_dir) = active_developer_dir
+        && !is_within_macos_system_read(dev_dir)
+    {
+        let mut warned_shim = false;
+        if let Some(toolchain) = kit.get("toolchain").and_then(Value::as_object) {
+            for (name, pin) in toolchain {
+                let Some(path) = pin.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                if is_apple_developer_shim(name, Path::new(path)) {
+                    warned_shim = true;
+                    let clt_bin = if name == "python" { "python3" } else { name };
+                    out.push(check(
+                        "sandbox.macos_xcode_shim",
+                        Warning,
+                        name.clone(),
+                        format!(
+                            "pinned {name} ({path}) is an Apple xcrun shim targeting {}, outside Seatbelt MACOS_SYSTEM_READ — verify fails with toolchain_unreadable (libxcrun.dylib blocked)",
+                            dev_dir.display()
+                        ),
+                        format!(
+                            "sudo xcode-select -s /Library/Developer/CommandLineTools or af install --toolchain {name}=/Library/Developer/CommandLineTools/usr/bin/{clt_bin}"
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(providers) = kit.get("providers").and_then(Value::as_object) {
+            for (name, pin) in providers {
+                let Some(path) = pin.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                if provider_shebang_uses_apple_python_shim(Path::new(path)) {
+                    warned_shim = true;
+                    out.push(check(
+                        "sandbox.macos_xcode_shim",
+                        Warning,
+                        name.clone(),
+                        format!(
+                            "pinned provider {name} ({path}) invokes /usr/bin/python3 shim targeting {}, outside Seatbelt MACOS_SYSTEM_READ — review fails with review_unavailable (libxcrun.dylib blocked)",
+                            dev_dir.display()
+                        ),
+                        "sudo xcode-select -s /Library/Developer/CommandLineTools or pin a reviewer CLI that does not invoke /usr/bin/python3",
+                    ));
+                }
+            }
+        }
+        if !warned_shim {
+            out.push(check(
+                "sandbox.macos_xcode_shim",
+                Info,
+                "xcode-select",
+                format!(
+                    "active developer directory {} is outside Seatbelt MACOS_SYSTEM_READ — /usr/bin/* xcrun shims (python3, git) fail inside Seatbelt verify and review",
+                    dev_dir.display()
+                ),
+                "sudo xcode-select -s /Library/Developer/CommandLineTools",
+            ));
+        }
+    }
+    if let Some(toolchain) = kit.get("toolchain").and_then(Value::as_object) {
+        for name in ["git", "python", "uv", "node"] {
+            let Some(path) = toolchain
+                .get(name)
+                .and_then(|pin| pin.get("path"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if let Some((bin_dir, lib_dir)) = sibling_dylib_dir(Path::new(path)) {
+                let clt_bin = if name == "python" { "python3" } else { name };
+                out.push(check(
+                    "sandbox.macos_toolchain_rpath",
+                    Warning,
+                    name,
+                    format!(
+                        "pinned {name} ({path}) has sibling shared libraries under {} outside Seatbelt toolchain read_dirs ({}) — @rpath loads fail with toolchain_unreadable",
+                        lib_dir.display(),
+                        bin_dir.display()
+                    ),
+                    format!(
+                        "af install --toolchain {name}=/Library/Developer/CommandLineTools/usr/bin/{clt_bin}"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 fn reviewer_checks(
     record: &KitRecord,
     profile: &Value,
@@ -1157,6 +1377,17 @@ pub fn run(refresh: bool) -> Outcome {
     toolchain_checks(&record, &mut checks);
     let backend = crate::review::backend();
     sandbox_checks(backend, &mut checks);
+    #[cfg(target_os = "macos")]
+    {
+        let dev_dir = detect_macos_developer_dir();
+        macos_verify_limit_checks(
+            backend,
+            &record.value,
+            af_sandbox::network::probe().is_ok(),
+            dev_dir.as_deref(),
+            &mut checks,
+        );
+    }
     let runs = active_runs(&layout);
     let pins = record
         .toolchain_path("git")
@@ -1722,5 +1953,152 @@ mod tests {
         for host in ["generic", "other"] {
             assert!(verifier(host).is_none(), "{host}");
         }
+    }
+
+    #[test]
+    fn macos_verify_limit_checks_reports_network_scope_and_xcode_shims() {
+        let base = std::env::temp_dir().join(format!("af-doc-macos-shim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let py_rev = base.join("claude");
+        fs::write(&py_rev, "#!/usr/bin/python3 -I\nprint('ok')\n").unwrap();
+        let clt_rev = base.join("codex");
+        fs::write(
+            &clt_rev,
+            "#!/Library/Developer/CommandLineTools/usr/bin/python3\nprint('ok')\n",
+        )
+        .unwrap();
+
+        let xcode = Path::new("/Applications/Xcode.app/Contents/Developer");
+        let kit_shims = json!({
+            "toolchain": {
+                "git": {"path": "/usr/bin/git"},
+                "python": {"path": "/usr/bin/python3"},
+            },
+            "providers": {
+                "claude": {"path": py_rev},
+                "codex": {"path": clt_rev},
+            }
+        });
+        let mut checks = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Seatbelt,
+            kit_shims.as_object().unwrap(),
+            false,
+            Some(xcode),
+            &mut checks,
+        );
+        assert!(checks.iter().any(|c| {
+            c.id == "sandbox.verify_network" && c.severity == Info && c.subject == "verify_network"
+        }));
+        assert!(checks.iter().any(|c| {
+            c.id == "sandbox.managed_worker" && c.severity == Info && c.subject == "managed_worker"
+        }));
+        let shim_subjects: Vec<(&str, Severity)> = checks
+            .iter()
+            .filter(|c| c.id == "sandbox.macos_xcode_shim")
+            .map(|c| (c.subject.as_str(), c.severity))
+            .collect();
+        assert!(
+            shim_subjects.contains(&("git", Warning)),
+            "{shim_subjects:?}"
+        );
+        assert!(
+            shim_subjects.contains(&("python", Warning)),
+            "{shim_subjects:?}"
+        );
+        assert!(
+            shim_subjects.contains(&("claude", Warning)),
+            "{shim_subjects:?}"
+        );
+        assert!(
+            !shim_subjects.iter().any(|(s, _)| *s == "codex"),
+            "{shim_subjects:?}"
+        );
+
+        let kit_clt = json!({
+            "toolchain": {
+                "git": {"path": "/Library/Developer/CommandLineTools/usr/bin/git"},
+                "python": {"path": "/Library/Developer/CommandLineTools/usr/bin/python3"},
+            },
+            "providers": {
+                "codex": {"path": clt_rev},
+            }
+        });
+        let mut checks_clt = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Seatbelt,
+            kit_clt.as_object().unwrap(),
+            false,
+            Some(xcode),
+            &mut checks_clt,
+        );
+        let note: Vec<&Check> = checks_clt
+            .iter()
+            .filter(|c| c.id == "sandbox.macos_xcode_shim")
+            .collect();
+        assert_eq!(note.len(), 1);
+        assert_eq!(note[0].subject, "xcode-select");
+        assert_eq!(note[0].severity, Info);
+
+        let mut checks_clt_dev = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Seatbelt,
+            kit_shims.as_object().unwrap(),
+            false,
+            Some(Path::new("/Library/Developer/CommandLineTools")),
+            &mut checks_clt_dev,
+        );
+        assert!(
+            !checks_clt_dev
+                .iter()
+                .any(|c| c.id == "sandbox.macos_xcode_shim")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_verify_limit_checks_reports_sibling_dylib_rpath_and_skips_when_backend_absent() {
+        let base = std::env::temp_dir().join(format!("af-doc-macos-rpath-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("bin")).unwrap();
+        fs::create_dir_all(base.join("lib")).unwrap();
+        let py = base.join("bin/python3");
+        fs::write(&py, "#!/bin/sh\n").unwrap();
+        fs::write(base.join("lib/libpython3.14.dylib"), b"stub").unwrap();
+
+        let kit = json!({
+            "toolchain": {
+                "python": {"path": py},
+            },
+            "providers": {}
+        });
+        let mut checks = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Seatbelt,
+            kit.as_object().unwrap(),
+            false,
+            Some(Path::new("/Library/Developer/CommandLineTools")),
+            &mut checks,
+        );
+        assert!(checks.iter().any(|c| {
+            c.id == "sandbox.macos_toolchain_rpath"
+                && c.severity == Warning
+                && c.subject == "python"
+                && c.message.contains("@rpath")
+        }));
+
+        let mut absent = Vec::new();
+        macos_verify_limit_checks(
+            af_sandbox::Backend::Unavailable { abi: None },
+            kit.as_object().unwrap(),
+            false,
+            Some(Path::new("/Applications/Xcode.app/Contents/Developer")),
+            &mut absent,
+        );
+        assert!(absent.is_empty(), "{absent:?}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

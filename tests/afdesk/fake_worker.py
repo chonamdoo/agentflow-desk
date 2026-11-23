@@ -94,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-children-on-exit", action="store_true")
     parser.add_argument("--run", default=None)
     parser.add_argument("--af-bin", default=None)
+    parser.add_argument("--check-req-exists", default=None)
+    parser.add_argument("--call-ready-file", type=Path)
     args = parser.parse_args(argv)
 
     start_mono = time.monotonic()
@@ -162,9 +164,30 @@ def main(argv: list[str] | None = None) -> int:
         call_env = dict(os.environ)
         if args.run and "AF_RUN" not in call_env:
             call_env["AF_RUN"] = args.run
+        if args.call_ready_file:
+            harness.wait_until(
+                lambda: (args.call_ready_file.is_file(), "waiting for call readiness"),
+                timeout_s=15.0,
+            )
         for cmd in args.call:
-            res = subprocess.run(cmd, shell=True, env=call_env, check=False)
-            report["calls"].append({"cmd": cmd, "exit_code": res.returncode})
+            res = subprocess.run(
+                cmd,
+                shell=True,
+                env=call_env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            report["calls"].append({
+                "cmd": cmd,
+                "exit_code": res.returncode,
+                "stdout": res.stdout,
+                "stderr": res.stderr,
+            })
+            report["call_stdout"] = res.stdout
+            report["call_stderr"] = res.stderr
+            if args.check_req_exists:
+                report["req_file_existed"] = Path(args.check_req_exists).is_file()
             report["call_exit_code"] = res.returncode
             _write_report(report_path, report)
 

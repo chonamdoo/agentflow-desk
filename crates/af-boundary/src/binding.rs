@@ -64,25 +64,63 @@ fn parse(bytes: &[u8]) -> Option<Binding> {
     (binding.schema == SCHEMA).then_some(binding)
 }
 
+/// Outcome of reading a run's binding log without silently conflating I/O errors with missing data.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReadRunReport {
+    pub bindings: Vec<Binding>,
+    pub io_error: bool,
+    pub corrupt_lines: usize,
+    pub total_lines: usize,
+}
+
+/// Read a run's binding log, tracking I/O failures, parse errors, and line counts separately.
+pub fn read_run_report(common: &Path, run: &str) -> ReadRunReport {
+    let path = log_path(common, run);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ReadRunReport::default(),
+        Err(_) => {
+            return ReadRunReport {
+                io_error: true,
+                ..ReadRunReport::default()
+            };
+        }
+    };
+    if !meta.is_file() {
+        return ReadRunReport {
+            io_error: true,
+            ..ReadRunReport::default()
+        };
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return ReadRunReport {
+            io_error: true,
+            ..ReadRunReport::default()
+        };
+    };
+    let mut bindings = Vec::new();
+    let mut corrupt_lines = 0;
+    let mut total_lines = 0;
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        total_lines += 1;
+        match parse(line) {
+            Some(b) if b.run == run => bindings.push(b),
+            Some(_) => {}
+            None => corrupt_lines += 1,
+        }
+    }
+    ReadRunReport {
+        bindings,
+        io_error: false,
+        corrupt_lines,
+        total_lines,
+    }
+}
+
 /// Valid binding records of one run, in append order. A missing log is
 /// empty; a damaged line is skipped (never read as "no binding").
 pub fn read_run(common: &Path, run: &str) -> Vec<Binding> {
-    let path = log_path(common, run);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return Vec::new();
-    };
-    if !meta.is_file() {
-        return Vec::new();
-    }
-    let Ok(bytes) = fs::read(&path) else {
-        return Vec::new();
-    };
-    bytes
-        .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .filter_map(parse)
-        .filter(|b| b.run == run)
-        .collect()
+    read_run_report(common, run).bindings
 }
 
 /// Every binding record of `runs`, in `(run, seq)` order.

@@ -257,9 +257,7 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
         .map(|r| {
             // D-R5: the session bound to the run (a live binding), or none.
             let ledger = layout.runtime().join("runs").join(&r.run).join("ledger.jsonl");
-            let records = r
-                .replaced
-                .is_none()
+            let records = (r.replaced.is_none() && r.io_error.is_none())
                 .then(|| crate::fsutil::read_regular(&ledger).ok())
                 .flatten()
                 .flatten()
@@ -340,7 +338,7 @@ fn recovery(
     if !state.active() {
         return Value::Null;
     }
-    if state.tail.is_some() && lock_replaced(dir) {
+    if (state.tail.is_some() || state.io_error.is_some()) && lock_replaced(dir) {
         return json!({"class": "abort_only", "exits": ["abort"], "state": "runtime_replaced"});
     }
     let Some(decision) = &state.decision else {
@@ -364,6 +362,14 @@ fn recovery(
             }
             if *decision == af_core::Decision::Blocked(af_core::Blocked::LedgerCorrupt) {
                 out["state"] = json!("ledger_corrupt");
+            }
+            if let Some(err) = &state.io_error
+                && out.get("detail").is_none()
+            {
+                out["detail"] = json!(format!(
+                    "cannot read ledger ({err}); fix the permissions or device error and re-run `af status` or `af continue --run {}`",
+                    state.run
+                ));
             }
             out
         }
@@ -490,6 +496,51 @@ mod portable_tests {
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, b"af").unwrap();
         assert!(portable_link_problem(&dir, &binary).is_some(), "a copy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_classifies_ledger_io_error_as_resume_closed_without_corrupt_state() {
+        let dir = std::env::temp_dir().join(format!("af-status-io-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let io_state = active::RunState {
+            run: "0194b8c0-1234-7000-8000-000000000145".into(),
+            claim: true,
+            tail: None,
+            damaged: false,
+            io_error: Some("Permission denied (os error 13)".into()),
+            abort_marker: false,
+            decision: Some(af_core::Decision::Blocked(af_core::Blocked::Io)),
+            replaced: None,
+        };
+        let rec = recovery(&io_state, None, &dir);
+        assert_eq!(rec["class"], json!("resume_closed"));
+        assert_eq!(rec["exits"], json!(["env", "continue"]));
+        assert!(rec.get("state").is_none());
+        let detail = rec["detail"].as_str().unwrap();
+        assert!(detail.contains("Permission denied") && detail.contains(&io_state.run));
+
+        let mut marker_state = io_state.clone();
+        marker_state.abort_marker = true;
+        assert_eq!(recovery(&marker_state, None, &dir), Value::Null);
+
+        let corrupt_state = active::RunState {
+            run: io_state.run.clone(),
+            claim: false,
+            tail: Some(String::new()),
+            damaged: true,
+            io_error: None,
+            abort_marker: false,
+            decision: Some(af_core::Decision::Blocked(af_core::Blocked::LedgerCorrupt)),
+            replaced: None,
+        };
+        assert_eq!(
+            recovery(&corrupt_state, None, &dir),
+            json!({"class": "abort_only", "exits": ["abort"], "state": "ledger_corrupt"})
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

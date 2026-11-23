@@ -692,6 +692,7 @@ def scope_root(
     state_root: Path | str | None = None,
     home: Path | str | None = None,
     env: Mapping[str, str | os.PathLike[str] | None] | None = None,
+    cwd: Path | str | None = None,
     grade: str | None = None,
 ) -> Path:
     home_path, state_path = _effective_home_and_state(env, home=home, state_root=state_root)
@@ -717,7 +718,7 @@ def scope_root(
     res = run_af_env(
         ["scope", "init", "--root", str(root)],
         env=env,
-        cwd=None,
+        cwd=cwd,
         binary=binary,
         state_root=state_path,
         home=home_path,

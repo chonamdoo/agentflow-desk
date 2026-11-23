@@ -59,6 +59,17 @@ pub const FAULT_POINTS: &[&str] = &[
     "start.final_checked",
     "start.at_capacity",
     "reconcile.emptied",
+    "pause.locked",
+    "pause.request_dir_sync",
+    "pause.request_published",
+    "pause.request_observed",
+    "pause.frozen",
+    "pause.recorded",
+    "resume.reconciled",
+    "resume.before_append",
+    "reconcile.pause_cleanup",
+    "continue.before_collect",
+    "managed.before_admission",
     "project.added",
     "project.rebind.removed",
     "project.removed",
@@ -102,6 +113,8 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "relay_capability",
     "pin_verb_guard",
     "apply_human_only",
+    "req_owner_check",
+    "recheck_empty",
     "observe_mode",
     "disposable_checkout",
     "observe_order",
@@ -741,13 +754,18 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 55);
-        assert_eq!(devices.len(), 42);
+        assert_eq!(points.len(), 66);
+        assert_eq!(devices.len(), 44);
         assert!(devices.contains("worker_dedicated_pgrp"));
         assert!(devices.contains("guard_parallel_reconcile"));
         assert!(devices.contains("start_common_checks"));
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
+        assert!(points.contains("pause.locked"));
+        assert!(points.contains("pause.request_published"));
+        assert!(points.contains("pause.request_observed"));
+        assert!(points.contains("pause.frozen"));
+        assert!(points.contains("pause.recorded"));
         assert!(points.contains("cleanup.prepared_unlinked"));
         assert!(points.contains("cleanup.receipt_unlinked"));
         assert!(points.contains("cleanup.before_sync"));
@@ -757,6 +775,8 @@ mod tests {
         assert!(devices.contains("start_scope_unique"));
         assert!(devices.contains("pin_verb_guard"));
         assert!(devices.contains("apply_human_only"));
+        assert!(devices.contains("req_owner_check"));
+        assert!(devices.contains("recheck_empty"));
         assert!(devices.contains("observe_mode"));
         assert!(devices.contains("disposable_checkout"));
         assert!(devices.contains("observe_order"));
