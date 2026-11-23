@@ -1,4 +1,4 @@
-import type { InboxItem, Snapshot } from "@codeden/contracts";
+import type { InboxItem, Snapshot, UiServerMessage } from "@codeden/contracts";
 import { type QueryClient, queryOptions, replaceEqualDeep } from "@tanstack/react-query";
 import type { CodeDenClient } from "./api/client";
 
@@ -6,7 +6,17 @@ export const snapshotKey = ["snapshot"] as const;
 
 const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
 const snapshotEpochByClient = new WeakMap<QueryClient, number>();
-const snapshotReads = new WeakMap<Snapshot, { epoch: number | undefined; wsInboxSeq: number }>();
+const snapshotReads = new WeakMap<Snapshot, SnapshotReadGuard>();
+const retiredInboxServers = new WeakMap<QueryClient, Set<string>>();
+
+type LiveInbox = Extract<UiServerMessage, { type: "inbox" }>;
+type AfInboxVersion = NonNullable<Snapshot["afInboxVersion"]>;
+
+interface SnapshotReadGuard {
+  epoch: number | undefined;
+  wsInboxSeq: number;
+  inboxServerId: string | undefined;
+}
 
 function isAfItem(item: InboxItem): boolean {
   return item.id.startsWith("af:");
@@ -24,46 +34,112 @@ function mergeInbox(items: InboxItem[], previous: InboxItem[]): InboxItem[] {
   return [...items, ...preservedResolved];
 }
 
-export function getWsInboxSeq(queryClient: QueryClient): number {
+function getWsInboxSeq(queryClient: QueryClient): number {
   return wsInboxSeqByClient.get(queryClient) ?? 0;
+}
+
+export function snapshotReadGuard(queryClient: QueryClient): SnapshotReadGuard {
+  return {
+    epoch: snapshotEpochByClient.get(queryClient),
+    wsInboxSeq: getWsInboxSeq(queryClient),
+    inboxServerId: queryClient.getQueryData<Snapshot>(snapshotKey)?.afInboxVersion?.serverId,
+  };
 }
 
 export function advanceSnapshotEpoch(queryClient: QueryClient): void {
   snapshotEpochByClient.set(queryClient, (snapshotEpochByClient.get(queryClient) ?? 0) + 1);
 }
 
-export function applyLiveInbox(queryClient: QueryClient, items: InboxItem[]): void {
+function isRetiredInboxServer(queryClient: QueryClient, version: AfInboxVersion): boolean {
+  return retiredInboxServers.get(queryClient)?.has(version.serverId) ?? false;
+}
+
+function retirePreviousInboxServer(
+  queryClient: QueryClient,
+  current: AfInboxVersion | undefined,
+  next: AfInboxVersion | undefined,
+): void {
+  if (!current || !next || current.serverId === next.serverId) return;
+  const retired = retiredInboxServers.get(queryClient) ?? new Set<string>();
+  retired.add(current.serverId);
+  retiredInboxServers.set(queryClient, retired);
+}
+
+export function applyLiveInbox(
+  queryClient: QueryClient,
+  { items, afInboxVersion }: LiveInbox,
+): void {
   queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
     if (!s) return s;
+    const current = s.afInboxVersion;
+    if (afInboxVersion) {
+      if (isRetiredInboxServer(queryClient, afInboxVersion)) return s;
+      if (
+        current?.serverId === afInboxVersion.serverId &&
+        current.revision >= afInboxVersion.revision
+      ) {
+        return s;
+      }
+    }
+    retirePreviousInboxServer(queryClient, current, afInboxVersion);
     wsInboxSeqByClient.set(queryClient, getWsInboxSeq(queryClient) + 1);
-    return { ...s, inbox: replaceAfInbox(s.inbox, items) };
+    return { ...s, inbox: replaceAfInbox(s.inbox, items), afInboxVersion };
   });
+}
+
+function latestAfInbox(
+  queryClient: QueryClient,
+  prev: Snapshot,
+  snap: Snapshot,
+  read: SnapshotReadGuard,
+  receivedLiveInbox: boolean,
+  resetSequence: boolean,
+): Snapshot {
+  const current = prev.afInboxVersion;
+  const incoming = snap.afInboxVersion;
+  if (!incoming) return receivedLiveInbox ? prev : snap;
+  if (isRetiredInboxServer(queryClient, incoming)) return prev;
+  if (!current) return receivedLiveInbox ? prev : snap;
+  if (current.serverId === incoming.serverId) {
+    return incoming.revision > current.revision ? snap : prev;
+  }
+  return resetSequence || current.serverId === read.inboxServerId ? snap : prev;
 }
 
 export function mergeGuardedSnapshot(
   prev: Snapshot | undefined,
   snap: Snapshot,
   queryClient: QueryClient,
-  seqBefore: number,
+  read: SnapshotReadGuard,
   resetSequence = false,
 ): Snapshot {
   if (!prev) return snap;
-  const receivedLiveInbox = getWsInboxSeq(queryClient) !== seqBefore;
+  const afSource = latestAfInbox(
+    queryClient,
+    prev,
+    snap,
+    read,
+    getWsInboxSeq(queryClient) !== read.wsInboxSeq,
+    resetSequence,
+  );
+  const afInboxVersion = afSource.afInboxVersion;
+  retirePreviousInboxServer(queryClient, prev.afInboxVersion, afInboxVersion);
   if (!resetSequence && prev.seq > snap.seq) {
-    return receivedLiveInbox ? prev : { ...prev, inbox: replaceAfInbox(prev.inbox, snap.inbox) };
+    return afSource === prev
+      ? prev
+      : { ...prev, inbox: replaceAfInbox(prev.inbox, snap.inbox), afInboxVersion };
   }
-  const inbox = receivedLiveInbox ? replaceAfInbox(snap.inbox, prev.inbox) : snap.inbox;
-  return { ...snap, inbox: mergeInbox(inbox, prev.inbox) };
+  const inbox = afSource === snap ? snap.inbox : replaceAfInbox(snap.inbox, prev.inbox);
+  return { ...snap, inbox: resetSequence ? inbox : mergeInbox(inbox, prev.inbox), afInboxVersion };
 }
 
 export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryClient) {
   return queryOptions({
     queryKey: snapshotKey,
     queryFn: async () => {
-      const epoch = snapshotEpochByClient.get(queryClient);
-      const wsInboxSeq = getWsInboxSeq(queryClient);
+      const read = snapshotReadGuard(queryClient);
       const snap = { ...(await client.getSnapshot()) };
-      snapshotReads.set(snap, { epoch, wsInboxSeq });
+      snapshotReads.set(snap, read);
       return snap;
     },
     structuralSharing: (oldData, newData) => {
@@ -74,7 +150,7 @@ export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryCl
 
       snapshotReads.delete(snap);
       if (prev && read.epoch !== snapshotEpochByClient.get(queryClient)) return prev;
-      return replaceEqualDeep(prev, mergeGuardedSnapshot(prev, snap, queryClient, read.wsInboxSeq));
+      return replaceEqualDeep(prev, mergeGuardedSnapshot(prev, snap, queryClient, read));
     },
   });
 }

@@ -10,10 +10,11 @@ import {
 } from "@codeden/contracts";
 import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
-import { getMergedOpenInboxCount, listMergedInbox } from "../af/inbox";
+import { getMergedOpenInboxCount } from "../af/inbox";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
+import type { InboxSnapshot } from "../realtime/hub";
 import type { AppServices } from "../services/container";
 import { badRequest } from "../services/errors";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
@@ -45,6 +46,7 @@ export interface ApiContext {
   services: AppServices;
   /** The home runner's connection and every runner (`RunnerHub.status`). */
   runnerStatus: () => Pick<Snapshot, "runner" | "runners">;
+  inboxSnapshot: () => InboxSnapshot;
   startedAt: number;
   /** Stop the server (and optionally the runner) after the response is sent. */
   shutdown: (opts: { stopRunner: boolean }) => void;
@@ -154,6 +156,7 @@ function buildSnapshot(ctx: ApiContext): Snapshot {
   const s = ctx.services;
   // Read the head first: anything appended later arrives through the WebSocket.
   const seq = s.store.headSeq();
+  const { items: inbox, afInboxVersion } = ctx.inboxSnapshot();
   return {
     seq,
     serverVersion: CODEDEN_VERSION,
@@ -162,7 +165,8 @@ function buildSnapshot(ctx: ApiContext): Snapshot {
     projects: s.projects.list(),
     sessions: snapshotSessions(s.db),
     archivedSessionCounts: archivedSessionCounts(s.db),
-    inbox: listMergedInbox(s, { status: "open" }),
+    inbox,
+    afInboxVersion,
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
       ? s.db.select().from(automations).all().map(rowToAutomation)
       : [],

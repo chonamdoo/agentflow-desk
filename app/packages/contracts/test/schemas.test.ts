@@ -555,6 +555,8 @@ describe("provider contracts", () => {
 });
 
 describe("ui websocket", () => {
+  const afInboxVersion = { serverId: "server-1", revision: 2 };
+
   it("round-trips client and server messages", () => {
     roundTrip(ClientToServerMessage, { type: "subscribe", fromSeq: 0 });
     roundTrip(ServerToClientMessage, {
@@ -563,6 +565,7 @@ describe("ui websocket", () => {
     });
     roundTrip(ServerToClientMessage, { type: "resync", reason: "gap", seq: 10 });
     roundTrip(ServerToClientMessage, { type: "inbox", items: [sampleInboxItem] });
+    roundTrip(ServerToClientMessage, { type: "inbox", items: [], afInboxVersion });
   });
 
   it("round-trips a snapshot", () => {
@@ -575,6 +578,7 @@ describe("ui websocket", () => {
       sessions: [sampleSession],
       archivedSessionCounts: { [sampleProject.id]: 4 },
       inbox: [sampleInboxItem],
+      afInboxVersion,
       automations: [sampleAutomation],
       runner: {
         state: "connected",

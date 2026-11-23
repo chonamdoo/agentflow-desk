@@ -15,10 +15,10 @@ import { invalidateFactory } from "./factory";
 import {
   advanceSnapshotEpoch,
   applyLiveInbox,
-  getWsInboxSeq,
   mergeGuardedSnapshot,
   snapshotKey,
   snapshotQueryOptions,
+  snapshotReadGuard,
 } from "./snapshot-inbox";
 import { applyDomainEvent } from "./snapshot-reducer";
 import { updatesKey } from "./updates";
@@ -112,7 +112,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           queryClient.setQueryData(updatesKey, msg.update);
           break;
         case "inbox":
-          applyLiveInbox(queryClient, msg.items);
+          applyLiveInbox(queryClient, msg);
           break;
         case "events":
           for (const e of msg.events) apply(e);
@@ -130,7 +130,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   const resync = async (resetSequence: boolean) => {
     resyncing = true;
-    const seqBefore = getWsInboxSeq(queryClient);
+    const read = snapshotReadGuard(queryClient);
     try {
       const snap = await queryClient.fetchQuery({
         queryKey: ["realtime-resync"],
@@ -143,7 +143,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         queryClient.getQueryData<Snapshot>(snapshotKey),
         snap,
         queryClient,
-        seqBefore,
+        read,
         resetSequence,
       );
       if (resetSequence) advanceSnapshotEpoch(queryClient);

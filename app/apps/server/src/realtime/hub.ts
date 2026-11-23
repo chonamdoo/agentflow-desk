@@ -1,6 +1,5 @@
 import {
   CODEDEN_VERSION,
-  type InboxItem,
   type RawEventEnvelope,
   UI_PROTOCOL_VERSION,
   UiClientMessage,
@@ -39,12 +38,14 @@ interface Client {
   timer: NodeJS.Timeout | undefined;
 }
 
+export type InboxSnapshot = Omit<Extract<UiServerMessage, { type: "inbox" }>, "type">;
+
 export interface WsHubOptions {
   /** Live updates are batched for this long (default 40ms). */
   flushMs?: number;
   /** The update status sent to each client on connect (§16). */
   updateStatus?: () => UpdateStatus;
-  inboxSnapshot?: () => InboxItem[];
+  inboxSnapshot?: () => InboxSnapshot;
   /**
    * Maps image paths in user messages back to their artifacts (`clientItemRecord`). Without
    * it, such paths are cut down to their file name.
@@ -148,8 +149,10 @@ export class WsHub {
     for (const client of this.clients) send(client.ws, { type: "update", update });
   }
 
-  broadcastInbox(items: InboxItem[]): void {
-    for (const client of this.clients) send(client.ws, { type: "inbox", items });
+  broadcastInbox(): void {
+    const inbox = this.opts.inboxSnapshot?.();
+    if (!inbox) return;
+    for (const client of this.clients) send(client.ws, { type: "inbox", ...inbox });
   }
 
   close(): void {
@@ -194,7 +197,7 @@ export class WsHub {
 
   private sendInbox(client: Client): void {
     const inbox = this.opts.inboxSnapshot?.();
-    if (inbox) send(client.ws, { type: "inbox", items: inbox });
+    if (inbox) send(client.ws, { type: "inbox", ...inbox });
   }
 
   private watch(client: Client, sessionId: string, fromSeq: number, threadIds?: string[]): void {

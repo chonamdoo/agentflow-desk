@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Snapshot, UiServerMessage } from "@codeden/contracts";
 import { afterEach, expect, it, vi } from "vitest";
 import { AfPrObserver } from "../../src/af/pr-observer";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
@@ -255,7 +256,21 @@ it("broadcasts live inbox updates on outage entry, recovery, and run replacement
             msg.type === "inbox",
         );
 
-      expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
+      const captureHttp = async () => {
+        const res = await server.request("/api/snapshot", {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        expect(res.status).toBe(200);
+        return Snapshot.parse(await res.json());
+      };
+      const firstMessage = UiServerMessage.parse(inboxBroadcasts().at(-1));
+      expect(firstMessage).toMatchObject({ type: "inbox", items: [] });
+      if (firstMessage.type !== "inbox" || !firstMessage.afInboxVersion) {
+        throw new Error("Expected a versioned WS inbox");
+      }
+      const { serverId, revision } = firstMessage.afInboxVersion;
+      const firstHttp = await captureHttp();
+      expect(firstHttp.afInboxVersion).toEqual({ serverId, revision: revision + 1 });
 
       await vi.advanceTimersByTimeAsync(60_000);
       expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
@@ -274,11 +289,24 @@ it("broadcasts live inbox updates on outage entry, recovery, and run replacement
 
       githubHealthy = true;
       await vi.advanceTimersByTimeAsync(300_000);
-      expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
+      const recovery = inboxBroadcasts().at(-1);
+      expect(recovery?.items).toEqual([]);
+      const afterRecovery = await captureHttp();
+      expect(afterRecovery.seq).toBe(firstHttp.seq);
+      expect(recovery?.afInboxVersion?.serverId).toBe(serverId);
+      expect(recovery?.afInboxVersion?.revision).toBeGreaterThan(revision + 1);
+      expect(afterRecovery.afInboxVersion).toEqual({
+        serverId,
+        revision: (recovery?.afInboxVersion?.revision ?? 0) + 1,
+      });
       const broadcastsBeforeSubscribe = inboxBroadcasts().length;
       await ws.send({ type: "subscribe", fromSeq: server.store.headSeq(), agentEvents: false });
       expect(inboxBroadcasts().slice(broadcastsBeforeSubscribe)).toEqual([
-        { type: "inbox", items: [] },
+        {
+          type: "inbox",
+          items: [],
+          afInboxVersion: { serverId, revision: (afterRecovery.afInboxVersion?.revision ?? 0) + 1 },
+        },
       ]);
 
       githubHealthy = false;

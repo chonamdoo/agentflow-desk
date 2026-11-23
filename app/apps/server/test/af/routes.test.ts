@@ -1349,7 +1349,11 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         UiServerMessage.parse(
           await ws.waitFor((msg) => msg.type === "inbox" && msg.items.length === 0, 5_000),
         ),
-      ).toEqual({ type: "inbox", items: [] });
+      ).toEqual({
+        type: "inbox",
+        items: [],
+        afInboxVersion: { serverId: expect.any(String), revision: expect.any(Number) },
+      });
     } finally {
       ws?.close();
       if (server) await server.close();

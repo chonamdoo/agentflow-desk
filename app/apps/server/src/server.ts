@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import {
   CODEDEN_VERSION,
@@ -229,10 +230,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     log,
   });
   const runnerStatus = () => runners.status();
+  const inboxServerId = randomUUID();
+  let inboxRevision = 0;
+  const inboxSnapshot = () => {
+    const items = listMergedInbox(services, { status: "open" });
+    inboxRevision += 1;
+    return { items, afInboxVersion: { serverId: inboxServerId, revision: inboxRevision } };
+  };
   const hub = new WsHub(store, database.db, runnerStatus, {
     flushMs: opts.realtimeFlushMs,
     updateStatus: () => services.updates.snapshot(),
-    inboxSnapshot: () => listMergedInbox(services, { status: "open" }),
+    inboxSnapshot,
     artifacts: { artifactForPath: (path) => services.artifacts.artifactForPath(path) },
   });
   const secrets =
@@ -297,9 +305,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // A folder may have gained a git checkout or a GitHub remote while CodeDen was away.
   services.redetector.start();
   services.usage.start();
-  const stopPrObserverInbox = services.prObserver.onInboxChange(() =>
-    hub.broadcastInbox(listMergedInbox(services, { status: "open" })),
-  );
+  const stopPrObserverInbox = services.prObserver.onInboxChange(() => hub.broadcastInbox());
   services.prObserver.start();
   if (isAfdeskFeatureEnabled(flags, "automations")) services.automations.start();
   if (isAfdeskFeatureEnabled(flags, "factory")) services.factory.start();
@@ -365,6 +371,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const api = createApi({
     services,
     runnerStatus,
+    inboxSnapshot,
     startedAt,
     network: { network, sessionCookie, tokenCookie, token: opts.token },
     log,
