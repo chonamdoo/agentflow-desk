@@ -5179,21 +5179,17 @@ fn validate_spec(path: &Path, bytes: &[u8]) -> R<SpecDoc> {
         .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
     let doc = parse_spec_doc(text)
         .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-    for (i, item) in doc.items.iter().enumerate() {
-        if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or("")).is_some() {
+    let payload = json!({
+        "items": &doc.items,
+        "assumptions": &doc.assumptions,
+        "decision_sources": &doc.decision_sources,
+    });
+    for (field, text) in af_core::secret::free_strings("spec.baselined", &payload) {
+        if af_core::secret::secret_shaped(text).is_some() {
             return Err(refuse(
                 "secret_shaped",
                 format!(
-                    "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove \
-                     the credential from the SPEC and start again — nothing was recorded"
-                ),
-            ));
-        }
-        if af_core::secret::secret_shaped(item["verifier"].as_str().unwrap_or("")).is_some() {
-            return Err(refuse(
-                "secret_shaped",
-                format!(
-                    "spec.baselined.payload.items[{i}].verifier is secret-shaped; remove \
+                    "spec.baselined.payload.{field} is secret-shaped; remove \
                      the credential from the SPEC and start again — nothing was recorded"
                 ),
             ));
@@ -5935,23 +5931,20 @@ fn validate_spec_text(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> 
             .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
         let doc = parse_spec_doc(&text)
             .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
-        for (i, item) in doc.items.iter().enumerate() {
-            if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or("")).is_some()
-            {
+        let payload = json!({
+            "items": &doc.items,
+            "assumptions": &doc.assumptions,
+            "decision_sources": &doc.decision_sources,
+        });
+        for (field, text) in af_core::secret::free_strings("spec.baselined", &payload) {
+            if af_core::secret::secret_shaped(text).is_some() {
                 return Err(refuse(
                     "secret_shaped",
                     format!(
-                        "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
+                        "spec.baselined.payload.{field} is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
                     ),
-                ).into());
-            }
-            if af_core::secret::secret_shaped(item["verifier"].as_str().unwrap_or("")).is_some() {
-                return Err(refuse(
-                    "secret_shaped",
-                    format!(
-                        "spec.baselined.payload.items[{i}].verifier is secret-shaped; remove the credential from the SPEC and start again — nothing was recorded"
-                    ),
-                ).into());
+                )
+                .into());
             }
         }
         let trace = doc

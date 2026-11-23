@@ -955,7 +955,7 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
         assert control.read_bytes() == control_before
         assert [harness.ledger_records(ctx.common, rid) for rid in runs] == before
         migration = run(["install", "--ci"])
-        assert migration.returncode == 2 and "active run" in migration.stderr, (
+        assert migration.returncode == 78 and "kit_upgrade_blocked" in migration.stderr, (
             migration.stdout, migration.stderr,
         )
         assert {row["run"] for row in check_board()["runs"]} == set(runs)
