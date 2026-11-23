@@ -240,7 +240,7 @@ describe("Claude worker under af scope exec", () => {
     });
     sessions.push(session);
 
-    await vi.waitFor(() => expect(session.events.isClosed).toBe(true));
+    await Array.fromAsync(session.events);
     expect(onWorkerStarted).toHaveBeenCalledTimes(1);
     expect(session.processExit?.error.detail).toBe("worker error");
   });
@@ -290,7 +290,7 @@ describe("Claude worker under af scope exec", () => {
       });
       sessions.push(session);
 
-      await vi.waitFor(() => expect(session.events.isClosed).toBe(true));
+      await Array.fromAsync(session.events);
       expect(protocol).not.toHaveBeenCalled();
       expect(onWorkerStarted).toHaveBeenCalledTimes(exists ? 1 : 0);
       if (exists) expect(session.processExit?.error.detail).toBe("npm worker error");
