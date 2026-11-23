@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
+  AfAttachBackoffSettings,
   AutonomyLevel,
   InboxItem,
   ReasoningEffort,
@@ -29,6 +30,7 @@ export interface AfAttachLoopDeps {
   readonly stateRoot?: string;
   readonly getHostId?: () => string;
   readonly isProjectionReady?: () => boolean;
+  readonly getBackoffSettings?: () => Partial<AfAttachBackoffSettings> | undefined;
   readonly onBackoffChanged?: () => void;
   readonly log?: (message: string) => void;
 }
@@ -224,7 +226,6 @@ export class AfAttachLoop {
   private cachedHostId: string | null = null;
   private readonly shutdown = new AbortController();
   private inFlightTick: Promise<AttachTickResult> | undefined;
-  private readonly fastExitThresholdMs: number;
   private readonly backoffStates = new Map<string, CardBackoffState>();
   private readonly inFlightLaunches = new Set<string>();
   private readonly sessionToCardMap = new Map<string, string>();
@@ -240,7 +241,6 @@ export class AfAttachLoop {
     readonly deps: AfAttachLoopDeps,
     readonly options: AfAttachLoopOptions = {},
   ) {
-    this.fastExitThresholdMs = options.fastExitThresholdMs ?? 10_000;
     if (options.statusDir) {
       this.statusDir = options.statusDir;
       this.ownStatusDir = false;
@@ -287,7 +287,27 @@ export class AfAttachLoop {
     return this.cachedHostId;
   }
 
+  resolveBackoffSettings(): AfAttachBackoffSettings {
+    const fromHost = this.deps.getBackoffSettings?.();
+    return {
+      fastExitThresholdMs:
+        this.options.fastExitThresholdMs ?? fromHost?.fastExitThresholdMs ?? 10_000,
+      maxFastExits: this.options.maxFastExits ?? fromHost?.maxFastExits ?? 3,
+      backoffMs: this.options.backoffMs ?? fromHost?.backoffMs ?? 300_000,
+    };
+  }
+
+  isBackoffEnabled(cfg = this.resolveBackoffSettings()): boolean {
+    return (
+      process.env.AFDESK_B_OFF !== "1" &&
+      cfg.fastExitThresholdMs > 0 &&
+      cfg.maxFastExits > 0 &&
+      cfg.backoffMs > 0
+    );
+  }
+
   isBackedOff(compositeKey: string, currentTime = this.now()): boolean {
+    if (!this.isBackoffEnabled()) return false;
     const state = this.backoffStates.get(compositeKey);
     if (!state?.backoffUntil) return false;
     return currentTime < state.backoffUntil;
@@ -355,7 +375,13 @@ export class AfAttachLoop {
       return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
     }
 
+    const backoffSettings = this.resolveBackoffSettings();
+    const backoffEnabled = this.isBackoffEnabled(backoffSettings);
     for (const [key, state] of this.backoffStates.entries()) {
+      if (!backoffEnabled) {
+        this.deleteBackoffState(key);
+        continue;
+      }
       const card = this.deps.db.getCard(state.project, state.cardKey);
       if (
         !card ||
@@ -373,7 +399,7 @@ export class AfAttachLoop {
         start?.monotonicMs !== undefined
           ? statusRequestedMonotonicMs - start.monotonicMs
           : start && statusRequestedAt - start.observedAt;
-      if (elapsed !== undefined && elapsed > this.fastExitThresholdMs) {
+      if (elapsed !== undefined && elapsed > backoffSettings.fastExitThresholdMs) {
         this.deleteBackoffState(key);
       }
     }
@@ -428,7 +454,12 @@ export class AfAttachLoop {
         continue;
       }
 
-      const runRecord = card.run ? this.deps.db.getRun(card.project, card.run) : null;
+      if (!currentCard.run) {
+        skippedCardKeys.push(compositeKey);
+        continue;
+      }
+
+      const runRecord = this.deps.db.getRun(card.project, currentCard.run);
       const worktree = runRecord?.row?.worktree;
       if (!worktree || typeof worktree !== "string" || !existsSync(worktree)) {
         skippedCardKeys.push(compositeKey);
@@ -530,11 +561,12 @@ export class AfAttachLoop {
     runRecord: { row: Record<string, unknown> } | null,
     tools: { afPath: string; stateRoot: string },
   ): Promise<boolean> {
+    const runId = typeof card.run === "string" && card.run.length > 0 ? card.run : undefined;
+    if (!runId) return false;
     const sessionId = randomUUID();
-    const runId = card.run ?? undefined;
     const statusFile = join(
       this.statusDir,
-      `scope-${this.sanitize(card.project)}-${this.sanitize(runId ?? card.key)}-${sessionId}.json`,
+      `scope-${this.sanitize(card.project)}-${this.sanitize(runId)}-${sessionId}.json`,
     );
 
     const rawAttempt = runRecord?.row?.attempt;
@@ -549,14 +581,15 @@ export class AfAttachLoop {
       if (!Number.isNaN(parsed) && parsed >= 1) attemptNum = parsed;
     }
 
-    let taskStr = card.key;
-    if (typeof runRecord?.row?.task === "string") {
+    let taskStr: string | undefined;
+    if (typeof runRecord?.row?.task === "string" && runRecord.row.task.length > 0) {
       taskStr = runRecord.row.task;
     } else if (
       rawAttempt &&
       typeof rawAttempt === "object" &&
       "task" in rawAttempt &&
-      typeof (rawAttempt as { task: unknown }).task === "string"
+      typeof (rawAttempt as { task: unknown }).task === "string" &&
+      (rawAttempt as { task: string }).task.length > 0
     ) {
       taskStr = (rawAttempt as { task: string }).task;
     }
@@ -565,8 +598,8 @@ export class AfAttachLoop {
     const derived = deriveOptionsFromExecArgs(execArgs);
 
     const afScope = {
-      run: (runId ?? card.key) as string,
-      task: taskStr,
+      run: runId,
+      ...(taskStr !== undefined ? { task: taskStr } : {}),
       attempt: attemptNum,
       statusFile,
       afPath: tools.afPath,
@@ -702,7 +735,7 @@ export class AfAttachLoop {
         return false;
       }
 
-      if (code === "request_timeout") {
+      if (code === "timeout") {
         return false;
       }
 
@@ -782,6 +815,11 @@ export class AfAttachLoop {
   }
 
   private recordScopedExit(sessionId: string, compositeKey: string, info: WorkerExitInfo): void {
+    const cfg = this.resolveBackoffSettings();
+    if (!this.isBackoffEnabled(cfg)) {
+      this.deleteBackoffState(compositeKey);
+      return;
+    }
     const start = this.workerStarts.get(sessionId);
     if (!start) return;
     const elapsed =
@@ -789,18 +827,21 @@ export class AfAttachLoop {
         ? info.exitedAt - start.observedAt
         : (info.workerMonotonicMs ?? NaN) - start.monotonicMs;
     if (!(elapsed >= 0)) return;
-    if (elapsed > this.fastExitThresholdMs) {
+    if (elapsed > cfg.fastExitThresholdMs) {
       this.deleteBackoffState(compositeKey);
       return;
     }
-    this.recordWorkerExit(compositeKey, info);
+    this.recordWorkerExit(compositeKey, info, cfg);
   }
 
-  private recordWorkerExit(compositeKey: string, info: WorkerExitInfo): void {
+  private recordWorkerExit(
+    compositeKey: string,
+    info: WorkerExitInfo,
+    cfg: AfAttachBackoffSettings,
+  ): void {
     const existing = this.backoffStates.get(compositeKey);
     const consecutiveFastExits = (existing?.consecutiveFastExits ?? 0) + 1;
-    const maxFastExits = this.options.maxFastExits ?? 3;
-    const backoffMs = this.options.backoffMs ?? 300_000;
+    const { maxFastExits, backoffMs } = cfg;
     const currentTime = this.now();
     const shouldBackoff = consecutiveFastExits >= maxFastExits;
     const backoffUntil = shouldBackoff ? currentTime + backoffMs : undefined;
@@ -883,6 +924,7 @@ export function getAttachFailedInboxItems(
   now?: number,
   query?: ListInboxQuery,
 ): InboxItem[] {
+  if (!loop.isBackoffEnabled()) return [];
   const currentTime = now ?? loop.now();
   const items: InboxItem[] = [];
 

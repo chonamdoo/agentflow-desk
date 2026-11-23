@@ -1,10 +1,12 @@
 import { type Exec, runTool } from "../services/exec";
+import type { SettingsStore } from "../settings-store";
 import { AfAttachLoop, type AfAttachLoopDeps, type AfAttachLoopOptions } from "./attach-loop";
 import { AfConflictTracker } from "./conflict";
 import { AfQueueLoop } from "./queue-loop";
 
 export type CreateAfRuntimeOptions = AfAttachLoopDeps &
   AfAttachLoopOptions & {
+    readonly settings?: Pick<SettingsStore, "get">;
     readonly exec?: Exec;
     readonly localHostId?: string;
     readonly queueIntervalMs?: number;
@@ -15,6 +17,7 @@ export type CreateAfRuntimeOptions = AfAttachLoopDeps &
 
 export function createAfRuntime(options: CreateAfRuntimeOptions) {
   const {
+    settings,
     exec,
     queueIntervalMs,
     conflictIntervalMs,
@@ -23,7 +26,9 @@ export function createAfRuntime(options: CreateAfRuntimeOptions) {
     userHome: _userHome,
     ...attachArgs
   } = options;
-  const attachLoop = new AfAttachLoop(attachArgs, attachArgs);
+  const getBackoffSettings =
+    attachArgs.getBackoffSettings ?? (settings ? () => settings.get().af.attach : undefined);
+  const attachLoop = new AfAttachLoop({ ...attachArgs, getBackoffSettings }, attachArgs);
   const queueLoop = new AfQueueLoop({
     db: options.db,
     invoker: options.invoker,
