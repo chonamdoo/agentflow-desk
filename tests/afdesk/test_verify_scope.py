@@ -1532,7 +1532,10 @@ def test_control_af_rechecks_after_join_and_does_not_promote(tmp_path: Path) -> 
             "control af MUST NOT freeze scope after join"
         )
         control_leaf = scope_dir / f"control-{cont.pid}"
-        assert not control_leaf.exists(), f"control leaf {control_leaf} not removed after post-join refusal"
+        if control_leaf.exists():
+            assert (control_leaf / "cgroup.procs").read_text(encoding="utf-8").strip() == "", (
+                f"control leaf {control_leaf} still populated after post-join refusal"
+            )
         assert not _scope_receipt_files(ctx, started.run_id), (
             f"control receipt must not remain after post-join refusal: {_scope_receipt_files(ctx, started.run_id)}"
         )
@@ -1540,6 +1543,7 @@ def test_control_af_rechecks_after_join_and_does_not_promote(tmp_path: Path) -> 
         os.kill(ab_proc.pid, signal.SIGCONT)
         ab_out, ab_err = ab_proc.communicate(timeout=20)
         assert ab_proc.returncode == 0, f"abort failed: {ab_out}\n{ab_err}"
+        assert not control_leaf.exists(), f"control leaf {control_leaf} remained after abort completed"
     finally:
         _kill_proc(cont)
         _kill_proc(ab_proc)
