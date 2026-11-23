@@ -163,6 +163,23 @@ export class SessionRepo {
     return session;
   }
 
+  startQueued(current: Session, meta: StoredStartMeta): void {
+    const session = {
+      ...current,
+      status: "starting" as const,
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.append(
+      [{ type: "session.updated", sessionId: session.id, payload: { session } }],
+      (tx) => {
+        tx.update(sessions)
+          .set({ startMeta: { ...meta, pending: null } })
+          .where(eq(sessions.id, session.id))
+          .run();
+      },
+    );
+  }
+
   setStartMeta(id: string, change: (meta: StoredStartMeta | null) => StoredStartMeta): void {
     const meta = change(this.find(id)?.startMeta ?? null);
     this.db.update(sessions).set({ startMeta: meta }).where(eq(sessions.id, id)).run();

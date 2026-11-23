@@ -305,6 +305,53 @@ describe("new session attachments", () => {
     );
   });
 
+  it.each(["status", "start_meta"])(
+    "rolls back a queued start when SQLite refuses to write %s and retries with the original input",
+    async (column) => {
+      const { repo, launch, service, start } = startWith(uploaded, true);
+      const result = await start();
+      if (result.status !== "queued") throw new Error(result.status);
+      const original = repo.find(result.sessionId);
+      const [artifact] = artifacts.list({ sessionId: result.sessionId });
+      if (!original || !artifact) throw new Error("expected a queued session with an artifact");
+      expect(original.startMeta?.pending?.workspace.mode).toBe("repo_root");
+      const path = artifacts.filePath(artifact);
+      const seq = store.headSeq();
+      const published = vi.fn();
+      store.subscribe(published);
+      database.client.exec(`
+        CREATE TRIGGER refuse_queued_start BEFORE UPDATE OF ${column} ON sessions
+        BEGIN SELECT RAISE(ABORT, 'queued start refused'); END
+      `);
+
+      expect(() => service.startQueued(original.session)).toThrow();
+      expect(repo.find(result.sessionId)).toEqual(original);
+      expect(artifacts.list({ sessionId: result.sessionId })).toEqual([artifact]);
+      expect(readFileSync(path, "utf8")).toBe(markdown);
+      expect(store.headSeq()).toBe(seq);
+      expect(published).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+
+      database.client.exec("DROP TRIGGER refuse_queued_start");
+      service.startQueued(original.session);
+      service.startQueued(original.session);
+      expect(repo.find(result.sessionId)?.startMeta?.pending).toBeNull();
+      expect(repo.get(result.sessionId).status).toBe("starting");
+      expect(published).toHaveBeenCalledOnce();
+      expect(store.headSeq()).toBe(seq + 1);
+      expect(launch).toHaveBeenCalledExactlyOnceWith(result.sessionId, {
+        workspace: { mode: "repo_root" },
+        input: {
+          text: uploaded.text,
+          attachments: [
+            expect.objectContaining({ path, source: { type: "path", path } }),
+            uploaded.attachments[1],
+          ],
+        },
+      });
+    },
+  );
+
   it("starts independent queued sessions and retries missing attachments on the queue timer", async () => {
     const { repo, launch, service, start } = startWith(uploaded, true);
     const result = await start();

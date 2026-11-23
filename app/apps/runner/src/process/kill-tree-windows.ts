@@ -1,23 +1,35 @@
 import type { ConfirmTreeOptions, KillTreeOps, VerifyProcess } from "./kill-tree";
 import { hasPending, type ProcessEntry, sameProcessStart, treeIn } from "./tree-inventory";
-import { windowsAncestryRows, windowsStartTime } from "./windows-process";
+import { WINDOWS_TREE_TIMEOUT_MS, windowsAncestryRows, windowsStartTime } from "./windows-process";
+
+interface WindowsDeadline {
+  expiresAt: number;
+  remaining: () => number;
+}
 
 export async function killWindowsTree(
   pid: number,
   ops: KillTreeOps,
   verify?: VerifyProcess,
   confirm?: ConfirmTreeOptions,
+  windowsDeadline?: number,
 ): Promise<false | undefined> {
-  if (confirm) return confirmWindowsTree(pid, ops, confirm, verify);
   const beforeObservedAt = ops.now();
-  const beforeRows = await ops.windowsTable().catch(() => null);
+  const clock = ops.windowsNow ?? ops.now;
+  const expiresAt = Math.min(
+    windowsDeadline ?? Infinity,
+    clock() + (confirm?.waitForTreeMs ?? WINDOWS_TREE_TIMEOUT_MS),
+  );
+  const deadline = { expiresAt, remaining: () => expiresAt - clock() };
+  if (confirm) return confirmWindowsTree(pid, ops, deadline, confirm, verify);
+  const beforeRows = await readInventory(ops, deadline);
   const root = beforeRows?.find((row) => row.pid === pid);
   if (!beforeRows || !root || root.startedAt === null || !ops.isAlive(pid)) return;
   if (verify?.(true, root.startedAt, root) === false) return;
-  const endedAt = await endProcess(ops, root);
+  const endedAt = await endProcess(ops, root, deadline);
   if (endedAt === null) return;
   const afterObservedAt = ops.now();
-  const afterRows = await ops.windowsTable().catch(() => null);
+  const afterRows = await readInventory(ops, deadline);
   if (!afterRows) return;
   const before = new Map(beforeRows.map((row) => [row.pid, row]));
   const after = new Map(afterRows.map((row) => [row.pid, row]));
@@ -43,14 +55,16 @@ export async function killWindowsTree(
     ...beforeDescendants.filter((child) => sameProcessStart(before.get(child), after.get(child))),
   ]);
   for (const child of targets) {
+    if (deadline.remaining() <= 0) return;
     const target = after.get(child);
-    if (target && ops.isAlive(child)) await endProcess(ops, target);
+    if (target && ops.isAlive(child)) await endProcess(ops, target, deadline);
   }
 }
 
 async function confirmWindowsTree(
   pid: number,
   ops: KillTreeOps,
+  deadline: WindowsDeadline,
   confirm: ConfirmTreeOptions,
   verify?: VerifyProcess,
 ): Promise<false | undefined> {
@@ -88,12 +102,12 @@ async function confirmWindowsTree(
     known.set(identity(expected), expected);
     save(expected);
   }
-  let rows = await ops.windowsTable().catch(() => null);
+  let rows = await readInventory(ops, deadline);
   const root = expected ?? rows?.find((row) => row.pid === pid);
   if (!rows || !root || root.startedAt === null) return false;
   known.set(identity(root), root);
-  const deadline = ops.now() + confirm.waitForTreeMs;
   for (;;) {
+    if (deadline.remaining() <= 0) return false;
     const current = new Map(rows.map((row) => [row.pid, row]));
     const currentRoot = current.get(pid);
     const rootAlive = ops.isAlive(pid);
@@ -111,10 +125,12 @@ async function confirmWindowsTree(
       save(root);
       if (ops.signalTable) {
         const checkedAt = ops.now();
-        const checked = await ops.signalTable([pid]).catch(() => null);
+        if (deadline.remaining() <= 0) return false;
+        const checked = await ops.signalTable([pid], deadline.expiresAt).catch(() => null);
         const checkedRoot = checked?.find((row) => row.pid === pid);
         if (
           !checked ||
+          deadline.remaining() <= 0 ||
           !sameProcessStart(root, checkedRoot) ||
           !ops.isAlive(pid) ||
           verify?.(true, checkedRoot?.startedAt ?? null, checkedRoot) === false
@@ -127,8 +143,8 @@ async function confirmWindowsTree(
       rootObservedAt = Math.max(rootObservedAt, observedAt);
       collectDescendants(rows, known, unverified, root, observedAt, rootObservedAt);
       save(root);
-      if (ops.now() >= deadline) return false;
-      const exit = await endProcess(ops, root);
+      if (deadline.remaining() <= 0) return false;
+      const exit = await endProcess(ops, root, deadline);
       if (exit === null || exit < startTime(root)) return false;
       rootEndedAt = exit;
       if (firstRows !== rows)
@@ -143,23 +159,26 @@ async function confirmWindowsTree(
       collectDescendants(rows, known, unverified, root, observedAt, rootEndedAt);
       for (const child of unverified) if (!ops.isAlive(child)) unverified.delete(child);
       save(root);
-      if (unverified.size === 0 && !hasPending(known.values(), current, ops.isAlive)) return;
-      if (ops.now() >= deadline) return false;
+      if (deadline.remaining() <= 0) return false;
+      if (unverified.size === 0 && !hasPending(known.values(), current, ops.isAlive))
+        return deadline.remaining() <= 0 ? false : undefined;
       const targets = [...known.values()].filter(
         (row) =>
           row.pid !== pid && sameProcessStart(row, current.get(row.pid)) && ops.isAlive(row.pid),
       );
       for (const row of targets) {
         if (ops.isAlive(pid) || verify?.(false, null) === false) return false;
-        const exit = await endProcess(ops, row);
+        const exit = await endProcess(ops, row, deadline);
         if (exit === null) return false;
         known.set(identity(row), { ...row, observedAt: exit });
         save(root);
       }
-      await ops.sleep(250);
+      const remaining = deadline.remaining();
+      if (remaining <= 0) return false;
+      await ops.sleep(Math.min(250, remaining));
     }
     observedAt = ops.now();
-    rows = await ops.windowsTable().catch(() => null);
+    rows = await readInventory(ops, deadline);
     if (!rows) return false;
   }
 }
@@ -224,8 +243,24 @@ function startTime(row: ProcessEntry): number {
   return windowsStartTime(row) ?? Infinity;
 }
 
-async function endProcess(ops: KillTreeOps, row: ProcessEntry): Promise<number | null> {
-  if (ops.terminateWindowsProcess) return ops.terminateWindowsProcess(row).catch(() => null);
+async function readInventory(
+  ops: KillTreeOps,
+  deadline: WindowsDeadline,
+): Promise<ProcessEntry[] | null> {
+  if (deadline.remaining() <= 0) return null;
+  const rows = await ops.windowsTable(deadline.expiresAt).catch(() => null);
+  return deadline.remaining() > 0 ? rows : null;
+}
+
+async function endProcess(
+  ops: KillTreeOps,
+  row: ProcessEntry,
+  deadline: WindowsDeadline,
+): Promise<number | null> {
+  if (deadline.remaining() <= 0) return null;
+  if (ops.terminateWindowsProcess) {
+    return ops.terminateWindowsProcess(row, deadline.expiresAt).catch(() => null);
+  }
   ops.killProcess(row.pid);
   return ops.isAlive(row.pid) ? null : ops.now();
 }

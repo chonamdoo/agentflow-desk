@@ -341,16 +341,13 @@ export class SessionService {
 
   /** Start a queued session whose blockers finished (called by the queue). */
   startQueued(session: Session): void {
-    const meta = this.deps.repo.find(session.id)?.startMeta;
-    const pending = meta?.pending ?? { workspace: { mode: "worktree" as const } };
-    const input = pending.input ? this.forRunner(session, pending.input) : undefined;
-    this.deps.repo.setStartMeta(session.id, (m) => ({
-      ...(m ?? meta ?? fallbackMeta()),
-      pending: null,
-    }));
-    this.deps.repo.update(session.id, (s) =>
-      s.status === "queued" ? { ...s, status: "starting" } : s,
-    );
+    const { repo } = this.deps;
+    const current = repo.find(session.id);
+    if (current?.session.status !== "queued") return;
+    const meta = current.startMeta ?? fallbackMeta();
+    const pending = meta.pending ?? { workspace: { mode: "worktree" as const } };
+    const input = pending.input ? this.forRunner(current.session, pending.input) : undefined;
+    repo.startQueued(current.session, meta);
     this.launchInBackground(session.id, input, pending.workspace);
   }
 

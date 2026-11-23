@@ -58,7 +58,11 @@ it.each(["owned", "reused", "CIM failure", "no launch identity"])(
       expect(close).toHaveBeenCalledOnce();
       expect(kill).toHaveBeenCalledTimes(scenario === "no launch identity" ? 0 : 1);
       expect(ops.killProcess).not.toHaveBeenCalled();
-      expect(terminateWindowsProcess.mock.calls).toEqual(scenario === "owned" ? [[root]] : []);
+      if (scenario === "owned") {
+        expect(terminateWindowsProcess).toHaveBeenCalledExactlyOnceWith(root, 1_700_000_006_000);
+      } else {
+        expect(terminateWindowsProcess).not.toHaveBeenCalled();
+      }
       expect(rows).toEqual(scenario === "owned" ? [] : [scenario === "reused" ? reused : root]);
     } finally {
       vi.useRealTimers();

@@ -124,6 +124,7 @@ export interface ProcessLife {
   startedAt: number;
   endedAt?: number;
   posixIdentity?: PosixProcessEntry;
+  windowsSpawnAlive?: () => boolean;
 }
 
 /** Capture a direct child's identity from the OS as soon as it is spawned. */
@@ -134,10 +135,25 @@ export function captureProcessLife(child: ChildProcess, startedAt: number): Proc
   });
   const pid = child.pid;
   if (pid !== undefined && child.exitCode === null && child.signalCode === null) {
-    const identity = capturePosixProcess(pid);
-    if (identity) life.posixIdentity = identity;
+    if (isWindows) {
+      life.windowsSpawnAlive = () => childHandleIsAlive(child);
+    } else {
+      const identity = capturePosixProcess(pid);
+      if (identity) life.posixIdentity = identity;
+    }
   }
   return life;
+}
+
+function childHandleIsAlive(child: ChildProcess): boolean {
+  const killed = child.killed;
+  try {
+    return child.kill(0);
+  } catch {
+    return false;
+  } finally {
+    Reflect.set(child, "killed", killed);
+  }
 }
 
 /** Read a direct child's POSIX identity synchronously before Node can reap the child. */

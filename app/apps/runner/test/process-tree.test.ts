@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parsePsTable } from "../src/process/table";
 import {
   type KillTreeOps,
@@ -273,6 +273,104 @@ describe("killTree on Windows", () => {
     expect(await stop()).toBeUndefined();
     expect(killed).toEqual([root.pid, late.pid, last.pid]);
     expect(rows).toEqual([unrelated]);
+  });
+
+  it.each([
+    { overdue: "initial CIM", signals: [], reads: 1, finalReads: 0 },
+    { overdue: "final root CIM", signals: [], reads: 1, finalReads: 1 },
+    { overdue: "root handle", signals: [100], reads: 1, finalReads: 1 },
+    { overdue: "first child handle", signals: [100, 300], reads: 2, finalReads: 1 },
+    {
+      overdue: "first child handle with a wall clock rollback",
+      signals: [100, 300],
+      reads: 2,
+      finalReads: 1,
+    },
+    { overdue: "cleanup CIM", signals: [100, 300, 301], reads: 3, finalReads: 1 },
+  ])("refuses forced shutdown when $overdue exhausts the deadline", async (test) => {
+    const root = row(100, 1, 10_000);
+    const deadline = 25_000;
+    let now = 20_000;
+    let wallClockAdjustment = 0;
+    let inventory = [root, row(300, root.pid, 11_000), row(301, root.pid, 12_000)];
+    let read = 0;
+    const windowsTable = vi.fn(async (budget: number) => {
+      expect(budget).toBe(deadline);
+      read += 1;
+      if (
+        (read === 1 && test.overdue === "initial CIM") ||
+        (read === 3 && test.overdue === "cleanup CIM")
+      )
+        now = deadline;
+      return inventory;
+    });
+    const signalTable = vi.fn(async (pids: readonly number[], budget?: number) => {
+      expect(pids).toEqual([root.pid]);
+      expect(budget).toBe(deadline);
+      if (test.overdue === "final root CIM") now = deadline;
+      return inventory;
+    });
+    const terminateWindowsProcess = vi.fn(async (target: ProcessEntry, budget: number) => {
+      expect(budget).toBe(deadline);
+      expect(now).toBeLessThan(deadline);
+      inventory = inventory.filter((row) => row.pid !== target.pid);
+      if (
+        (target.pid === root.pid && test.overdue === "root handle") ||
+        (target.pid === 300 && test.overdue.startsWith("first child handle"))
+      )
+        now = deadline + 1;
+      if (target.pid === 300 && test.overdue.endsWith("wall clock rollback"))
+        wallClockAdjustment = -4_000;
+      return now;
+    });
+    const ops: KillTreeOps = {
+      ...makeOps({ before: [] }),
+      now: () => now + wallClockAdjustment,
+      windowsNow: () => now,
+      isAlive: (pid) => inventory.some((row) => row.pid === pid),
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable,
+      signalTable,
+      terminateWindowsProcess,
+    };
+    expect(
+      await killTree(root.pid, 0, undefined, {
+        ops,
+        waitForTreeMs: 5_000,
+        verifiedRoot: root,
+      }),
+    ).toBe(false);
+    expect(terminateWindowsProcess.mock.calls.map(([target]) => target.pid)).toEqual(test.signals);
+    expect(windowsTable).toHaveBeenCalledTimes(test.reads);
+    expect(signalTable).toHaveBeenCalledTimes(test.finalReads);
+  });
+
+  it("sleeps only until the forced deadline and does not query CIM again at expiry", async () => {
+    const root = row(100, 1, 10_000);
+    let now = 20_000;
+    let inventory = [root];
+    const windowsTable = vi.fn(async () => inventory);
+    const sleep = vi.fn(async (ms: number) => {
+      now += ms;
+    });
+    const ops: KillTreeOps = {
+      ...makeOps({ before: [] }),
+      now: () => now,
+      isAlive: (pid) => pid === 300 || inventory.some((row) => row.pid === pid),
+      windowsTable,
+      sleep,
+      terminateWindowsProcess: async () => {
+        now += 4_980;
+        inventory = [row(300, root.pid, null)];
+        return now;
+      },
+    };
+    expect(await killTree(root.pid, 0, undefined, { ops, waitForTreeMs: 5_000 })).toBe(false);
+    expect(sleep).toHaveBeenCalledExactlyOnceWith(20);
+    expect(windowsTable).toHaveBeenCalledTimes(2);
+    expect(now).toBe(25_000);
   });
 
   it("refuses completion while an unverified child is alive but missing from CIM", async () => {

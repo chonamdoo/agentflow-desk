@@ -14,8 +14,10 @@ import {
 } from "./tree";
 import {
   terminateWindowsProcesses,
+  WINDOWS_TREE_TIMEOUT_MS,
   windowsAncestryRows,
   windowsProcessRows,
+  windowsUptimeMs,
 } from "./windows-process";
 
 /** A process the runner started (or adopted, like a pty shell). */
@@ -203,11 +205,26 @@ export class ProcessSupervisor {
     await Promise.all(victims.map((p) => this.kill(p.pid)));
   }
 
-  async kill(pid: number): Promise<void> {
+  async kill(pid: number, windowsDeadline?: number): Promise<void> {
     const proc = this.tracked.get(pid);
+    if (!proc) return;
     const life = this.lives.get(pid);
-    if (process.platform === "win32") await killTree(pid);
-    else if (life) await killTreeAndOrphans(pid, life);
+    if (process.platform === "win32") {
+      const ownsRoot = life?.windowsSpawnAlive;
+      if (ownsRoot) {
+        await killTree(
+          pid,
+          undefined,
+          (alive, _start, row) =>
+            !alive ||
+            (this.lives.get(pid) === life &&
+              row?.ppid === process.pid &&
+              !!row.windowsCreationTime &&
+              ownsRoot()),
+          { windowsDeadline },
+        );
+      }
+    } else if (life) await killTreeAndOrphans(pid, life);
     if (!isAlive(pid) && this.tracked.get(pid) === proc) this.release(pid);
   }
 
@@ -217,21 +234,13 @@ export class ProcessSupervisor {
    * runner process leaves nothing behind. Not used when the runner is embedded (tests).
    */
   async killAll(sweepDescendants = false): Promise<void> {
-    await Promise.all(this.list().map((p) => this.kill(p.pid)));
+    const tracked = this.list();
+    const windowsDeadline =
+      process.platform === "win32" ? windowsUptimeMs() + WINDOWS_TREE_TIMEOUT_MS : undefined;
+    await Promise.all(tracked.map((p) => this.kill(p.pid, windowsDeadline)));
     if (!sweepDescendants) return;
-    if (process.platform === "win32") {
-      const observedAt = Date.now();
-      const rows = await windowsProcessRows().catch(() => []);
-      const descendants = new Set(
-        treeIn(windowsAncestryRows(rows), process.pid, {
-          checkStarts: true,
-          slackMs: 0,
-          observedAt,
-        }),
-      );
-      await terminateWindowsProcesses(rows.filter((row) => descendants.has(row.pid))).catch(
-        () => undefined,
-      );
+    if (windowsDeadline !== undefined) {
+      await this.sweepWindowsDescendants(tracked, windowsDeadline);
       return;
     }
     const rest = await listPosixDescendants(process.pid).catch(() => []);
@@ -240,5 +249,24 @@ export class ProcessSupervisor {
         killTree(before.pid, 500, (alive, _start, row) => !alive || samePosixIdentity(before, row)),
       ),
     );
+  }
+
+  private async sweepWindowsDescendants(
+    tracked: TrackedProcess[],
+    deadline: number,
+  ): Promise<void> {
+    if (windowsUptimeMs() >= deadline) return;
+    const observedAt = Date.now();
+    const inventory = await windowsProcessRows(undefined, deadline).catch(() => []);
+    if (windowsUptimeMs() >= deadline) return;
+    const trackedPids = new Set(tracked.map((proc) => proc.pid));
+    const rows = inventory.filter((row) => !trackedPids.has(row.pid) && !this.tracked.has(row.pid));
+    const descendants = new Set(
+      treeIn(windowsAncestryRows(rows), process.pid, { checkStarts: true, slackMs: 0, observedAt }),
+    );
+    await terminateWindowsProcesses(
+      rows.filter((row) => descendants.has(row.pid)),
+      deadline,
+    ).catch(() => undefined);
   }
 }

@@ -1,21 +1,39 @@
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { uptime } from "node:os";
 import type { ProcessEntry } from "./tree-inventory";
 
-const run = promisify(execFile);
 const UNIX_EPOCH_FILETIME = 116_444_736_000_000_000n;
+export const WINDOWS_TREE_TIMEOUT_MS = 5_000;
 
-function powershell(script: string) {
-  return run(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-EncodedCommand",
-      Buffer.from(`$ErrorActionPreference = 'Stop'; ${script}`, "utf16le").toString("base64"),
-    ],
-    { windowsHide: true, timeout: 15_000, maxBuffer: 16 * 1024 * 1024 },
-  ).then(({ stdout }) => stdout.trim());
+export function windowsUptimeMs(): number {
+  return Math.round(uptime() * 1_000);
+}
+
+function powershell(script: string, deadline: number): Promise<string> {
+  const encoded = Buffer.from(`$ErrorActionPreference = 'Stop'; ${script}`, "utf16le").toString(
+    "base64",
+  );
+  return new Promise((resolve, reject) => {
+    const remaining = deadline - windowsUptimeMs();
+    const expired = new Error("Windows process operation timed out");
+    if (remaining <= 0) return reject(expired);
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      reject(expired);
+      controller.abort();
+    }, remaining);
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+      { windowsHide: true, signal: controller.signal, maxBuffer: 16 * 1024 * 1024 },
+      (error, stdout) => {
+        clearTimeout(timer);
+        if (windowsUptimeMs() >= deadline) reject(expired);
+        else if (error) reject(error);
+        else resolve(stdout.trim());
+      },
+    );
+  });
 }
 
 function windowsTimestamp(filetime: string): number {
@@ -30,13 +48,19 @@ export function windowsAncestryRows(rows: readonly ProcessEntry[]): ProcessEntry
   return rows.map((row) => ({ ...row, startedAt: windowsStartTime(row) }));
 }
 
-export async function windowsProcessRows(pid?: number): Promise<ProcessEntry[]> {
+export async function windowsProcessRows(
+  pid?: number,
+  deadline = windowsUptimeMs() + 15_000,
+): Promise<ProcessEntry[]> {
   if (pid !== undefined && (!Number.isSafeInteger(pid) || pid <= 1)) return [];
   const filter = pid === undefined ? "" : `-Filter "ProcessId = ${pid}"`;
-  const output = await powershell(`
+  const output = await powershell(
+    `
 Get-CimInstance Win32_Process ${filter} -Property ProcessId,ParentProcessId,CreationDate |
   ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { '-' })" }
-`);
+`,
+    deadline,
+  );
   if (!output && pid !== undefined) return [];
   const seen = new Set<number>();
   return output.split(/\r?\n/).map((line) => {
@@ -65,15 +89,22 @@ public static class CodedenProcess {
   [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr handle, out long created, out long exited, out long kernel, out long user);
   [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr handle, uint exitCode);
   [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
-  public static long End(int pid, long expectedCreation) {
+  [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+  static long Remaining(long deadline) {
+    return deadline - (long)GetTickCount64();
+  }
+  public static long End(int pid, long expectedCreation, long deadline) {
+    if (Remaining(deadline) <= 0) return 0;
     IntPtr handle = OpenProcess(0x00101001, false, pid);
     if (handle == IntPtr.Zero) return 0;
     try {
       long created, exited, kernel, user;
       if (!GetProcessTimes(handle, out created, out exited, out kernel, out user) ||
           created / 10 != expectedCreation / 10) return 0;
-      if (WaitForSingleObject(handle, 0) != 0 && !TerminateProcess(handle, 1)) return 0;
-      if (WaitForSingleObject(handle, 2000) != 0 ||
+      if (WaitForSingleObject(handle, 0) != 0 &&
+          (Remaining(deadline) <= 0 || !TerminateProcess(handle, 1))) return 0;
+      long remaining = Remaining(deadline);
+      if (remaining <= 0 || WaitForSingleObject(handle, (uint)Math.Min(2000, remaining)) != 0 ||
           !GetProcessTimes(handle, out created, out exited, out kernel, out user)) return 0;
       return exited;
     } finally { CloseHandle(handle); }
@@ -82,20 +113,21 @@ public static class CodedenProcess {
 '@
 `;
 
-function terminationCall(row: ProcessEntry): string {
+function terminationCall(row: ProcessEntry, deadline: number): string {
   const creation = row.windowsCreationTime;
   if (!creation || !/^\d{17,19}$/.test(creation) || !Number.isSafeInteger(row.pid) || row.pid <= 1)
     return "0";
-  return `[CodedenProcess]::End(${row.pid}, [long]'${creation}')`;
+  return `[CodedenProcess]::End(${row.pid}, [long]'${creation}', [long]'${deadline}')`;
 }
 
 export async function terminateWindowsProcesses(
   rows: readonly ProcessEntry[],
+  deadline: number,
 ): Promise<(number | null)[]> {
   const exits: (number | null)[] = [];
   for (let index = 0; index < rows.length; index += 64) {
-    const batch = rows.slice(index, index + 64).map(terminationCall);
-    const output = await powershell(`${TERMINATE_WINDOWS_PROCESS}\n${batch.join("\n")}`);
+    const batch = rows.slice(index, index + 64).map((row) => terminationCall(row, deadline));
+    const output = await powershell(`${TERMINATE_WINDOWS_PROCESS}\n${batch.join("\n")}`, deadline);
     const filetimes = output.split(/\r?\n/);
     if (filetimes.length !== batch.length)
       throw new Error("Incomplete Windows termination results");
@@ -108,7 +140,10 @@ export async function terminateWindowsProcesses(
   return exits;
 }
 
-export async function terminateWindowsProcess(row: ProcessEntry): Promise<number | null> {
-  const [exitedAt] = await terminateWindowsProcesses([row]);
+export async function terminateWindowsProcess(
+  row: ProcessEntry,
+  deadline: number,
+): Promise<number | null> {
+  const [exitedAt] = await terminateWindowsProcesses([row], deadline);
   return exitedAt ?? null;
 }
