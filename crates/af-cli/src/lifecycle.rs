@@ -1448,6 +1448,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         && crate::managed::has_collectible(&read.ledger.records)
     {
         observe_for_managed(&run)?;
+        crate::seams::fault("continue.before_collect")?;
         collected.extend(crate::managed::collect_for_continue(&run)?);
         read = read_records(&dir)?;
     }
@@ -5067,6 +5068,9 @@ pub fn perform_pause_procedure(
         let read = af_core::read(&dir.read_ledger_quiet()?, run);
         match scope::desired_state_checked(&dir, &read)? {
             scope::DesiredState::Live => Ok(true),
+            scope::DesiredState::Aborted => {
+                scope::intent_pending_checked(&dir, &read.ledger.records)
+            }
             scope::DesiredState::Unknown => Err(io::Error::other("ledger is corrupt")),
             _ => Ok(false),
         }
@@ -5097,6 +5101,7 @@ pub fn perform_pause_procedure(
             )
         })?;
 
+    scope::check_intent_under_lock(&dir, common, run, &lock)?;
     if let Err((msg, code)) = crate::seams::fault("pause.locked") {
         drop(lock);
         return Err((msg, code));
@@ -5114,6 +5119,7 @@ pub fn perform_pause_procedure(
     let desired = scope::desired_state_checked(&dir, &read)
         .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
     if desired != scope::DesiredState::Live {
+        scope::check_intent_under_lock(&dir, common, run, &lock)?;
         drop(lock);
         return Err((format!("run_not_live: run {run} is not live"), 2));
     }
@@ -5167,29 +5173,30 @@ pub fn perform_pause_procedure(
             1,
         ));
     }
-    if dir
-        .has_checked("abort.intent")
-        .map_err(|e| (format!("cannot inspect abort.intent: {e}"), 1))?
-    {
-        return Err(("run_not_live: run has pending abort intent".to_owned(), 2));
-    }
-    let thaw_unrecorded = |sc: &af_sandbox::cgroup::Scope, gate_wait: Duration| {
-        let gate = match dir.lock_commit_gate_with_budget(gate_wait, Some(dl)) {
-            Ok(g) => g,
-            Err(_) => return,
+    scope::check_intent_under_lock(&dir, common, run, &lock)?;
+    let thaw_unrecorded = |sc: &af_sandbox::cgroup::Scope| -> Result<(), (String, u8)> {
+        let rollback = || -> io::Result<bool> {
+            let _cleanup =
+                scope::lock_scope_cleanup(common, run, Instant::now() + Duration::from_secs(3))?;
+            if dir.has_checked("abort.intent")?
+                || dir.has_checked("aborted.json")?
+                || dir.has_checked("corrupt.aborted")?
+            {
+                return Ok(false);
+            }
+            sc.thaw()?;
+            Ok(true)
         };
-        if let Some(ref g) = gate
-            && g.verify_inode().is_err()
-        {
-            return;
+        if rollback().map_err(|e| {
+            (
+                format!("cannot roll back pause freeze for run {run}: {e}"),
+                1,
+            )
+        })? {
+            return Ok(());
         }
-        if matches!(dir.has_checked("aborted.json"), Ok(false))
-            && matches!(dir.has_checked("corrupt.aborted"), Ok(false))
-            && matches!(dir.has_checked("abort.intent"), Ok(false))
-        {
-            let _ = sc.thaw();
-        }
-        drop(gate);
+        let _ = scope::check_intent_under_lock(&dir, common, run, &lock);
+        Err((format!("run_not_live: run {run} is aborting"), 2))
     };
     let frozen_scope = match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
@@ -5200,10 +5207,7 @@ pub fn perform_pause_procedure(
                 }
                 let freeze_dl = dl.min(Instant::now() + Duration::from_secs(5));
                 if let Some(err) = wait_frozen_outcome_error(run, sc.wait_frozen(freeze_dl)) {
-                    let gate_wait = dl
-                        .saturating_duration_since(Instant::now())
-                        .min(crate::store::COMMIT_GATE_TIMEOUT);
-                    thaw_unrecorded(sc, gate_wait);
+                    thaw_unrecorded(sc)?;
                     return Err(err);
                 }
                 Some(sc)
@@ -5220,10 +5224,7 @@ pub fn perform_pause_procedure(
 
     if let Err((msg, code)) = crate::seams::fault("pause.frozen") {
         if let Some(sc) = frozen_scope {
-            let gate_wait = dl
-                .saturating_duration_since(Instant::now())
-                .min(crate::store::COMMIT_GATE_TIMEOUT);
-            thaw_unrecorded(sc, gate_wait);
+            thaw_unrecorded(sc)?;
         }
         return Err((msg, code));
     }
@@ -5244,15 +5245,12 @@ pub fn perform_pause_procedure(
     match dir.append_locked(&lock, paused_rec, &tail_hash) {
         Ok(_) => {}
         Err(AppendError::AbortedIntent) => {
-            drop(lock);
+            let _ = scope::check_intent_under_lock(&dir, common, run, &lock);
             return Err(("run_not_live: run has pending abort intent".to_string(), 2));
         }
         Err(AppendError::Conflict) => {
             if let Some(sc) = frozen_scope {
-                let gate_wait = dl
-                    .saturating_duration_since(Instant::now())
-                    .min(crate::store::COMMIT_GATE_TIMEOUT);
-                thaw_unrecorded(sc, gate_wait);
+                thaw_unrecorded(sc)?;
             }
             drop(lock);
             return Err((
@@ -5262,13 +5260,7 @@ pub fn perform_pause_procedure(
         }
         Err(AppendError::Io(e)) => {
             if let Some(sc) = frozen_scope {
-                let gate_wait = if e.kind() == io::ErrorKind::TimedOut {
-                    Duration::ZERO
-                } else {
-                    dl.saturating_duration_since(Instant::now())
-                        .min(crate::store::COMMIT_GATE_TIMEOUT)
-                };
-                thaw_unrecorded(sc, gate_wait);
+                thaw_unrecorded(sc)?;
             }
             if e.kind() == io::ErrorKind::TimedOut {
                 return Err((format!("busy: {e}"), 3));
@@ -5462,6 +5454,7 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     let lock = dir
         .lock_timeout_or_kill_holder(Duration::from_secs(60), lock_dl)
         .map_err(|e| pause_run_lock_error(&run, e))?;
+    scope::check_intent_under_lock(&dir, &w.common, &run, &lock)?;
 
     let bytes = dir
         .read_ledger_quiet()
@@ -5475,6 +5468,7 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     let desired = scope::desired_state_checked(&dir, &read)
         .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
     if desired != scope::DesiredState::Paused {
+        scope::check_intent_under_lock(&dir, &w.common, &run, &lock)?;
         drop(lock);
         return Err((format!("conflict_state: run {run} is not paused"), 2));
     }
@@ -5543,6 +5537,7 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
                 Instant::now() + Duration::from_secs(60),
             )
             .map_err(|e| pause_run_lock_error(&run, e))?;
+        scope::check_intent_under_lock(&dir, &w.common, &run, &lock2)?;
 
         let bytes2 = dir
             .read_ledger_quiet()
@@ -5555,6 +5550,7 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         let desired2 = scope::desired_state_checked(&dir, &read2)
             .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
         if desired2 != scope::DesiredState::Paused {
+            scope::check_intent_under_lock(&dir, &w.common, &run, &lock2)?;
             drop(lock2);
             return Err((format!("conflict_state: run {run} is not paused"), 2));
         }
@@ -5565,17 +5561,7 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         }
 
         if let Some((what, why)) = check_scope_pending(&w.common, &run)? {
-            let pending = if what == "thaw" {
-                match dir.lock_commit_gate(Duration::ZERO) {
-                    Ok(_) => json!({"what": what, "why": why}),
-                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                        json!({"what": "commit_gate", "why": "busy: commit gate held"})
-                    }
-                    Err(e) => return Err((format!("cannot inspect commit.gate: {e}"), 1)),
-                }
-            } else {
-                json!({"what": what, "why": why})
-            };
+            let pending = json!({"what": what, "why": why});
             drop(lock2);
             return Ok((
                 line(&json!({
@@ -5650,10 +5636,11 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     reserved_rec.insert("run".into(), json!(run));
 
     let tail_hash = read_for_attempt.ledger.tail_hash().to_owned();
+    crate::seams::fault("resume.before_append")?;
     match dir.append_batch_locked(&final_lock, vec![resumed_rec, reserved_rec], &tail_hash) {
         Ok(_) => {}
         Err(AppendError::AbortedIntent) => {
-            drop(final_lock);
+            let _ = scope::check_intent_under_lock(&dir, &w.common, &run, &final_lock);
             return Err(("run_not_live: run has pending abort intent".to_string(), 2));
         }
         Err(AppendError::Conflict) => {

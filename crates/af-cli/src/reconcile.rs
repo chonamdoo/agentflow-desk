@@ -3488,6 +3488,32 @@ pub(crate) fn reconcile_paused(
     let mut leaves_clean = true;
     match &scope_lookup {
         RunScopeLookup::Active { scope: sc, .. } => {
+            if let Err((message, _)) = seams::fault("reconcile.pause_cleanup") {
+                push_pending_item(pending_out, "rmdir", message);
+                return;
+            }
+            let _cleanup_lock = match scope::lock_scope_cleanup(common, rid, dl) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    push_pending_item(pending_out, "rmdir", e.to_string());
+                    return;
+                }
+            };
+            match dir.has_checked("abort.intent") {
+                Ok(false) => {}
+                Ok(true) => {
+                    push_pending_item(pending_out, "promote", "abort_intent_present");
+                    return;
+                }
+                Err(e) => {
+                    push_pending_item(
+                        pending_out,
+                        "intent_durability",
+                        format!("intent_check:{e}"),
+                    );
+                    return;
+                }
+            }
             if !seams::disabled("recheck_empty") {
                 match sc.populated() {
                     Ok(false) => {}
@@ -3524,93 +3550,10 @@ pub(crate) fn reconcile_paused(
             }
             if leaves_clean || seams::disabled("recheck_empty") {
                 match sc.frozen() {
-                    Ok(true) => {
-                        let gate_wait = dl
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(500));
-                        let gate = match dir.lock_commit_gate_with_budget(gate_wait, Some(dl)) {
-                            Ok(g) => g,
-                            Err(e) => {
-                                drop(lock2);
-                                if e.kind() == io::ErrorKind::TimedOut {
-                                    push_pending_item(
-                                        pending_out,
-                                        "commit_gate",
-                                        "busy: commit gate held",
-                                    );
-                                } else {
-                                    push_pending_item(
-                                        pending_out,
-                                        "commit_gate",
-                                        format!("commit_gate:{e}"),
-                                    );
-                                }
-                                return;
-                            }
-                        };
-                        if let Some(ref g) = gate
-                            && let Err(e) = g.verify_inode()
-                        {
-                            drop(gate);
-                            drop(lock2);
-                            push_pending_item(
-                                pending_out,
-                                "commit_gate",
-                                format!("commit_gate_verify:{e}"),
-                            );
-                            return;
-                        }
-                        let aborted_now = match dir.has_checked("aborted.json") {
-                            Ok(v) => v,
-                            Err(e) => {
-                                drop(gate);
-                                drop(lock2);
-                                push_pending_item(
-                                    pending_out,
-                                    "ledger_unreadable",
-                                    format!("aborted_check:{e}"),
-                                );
-                                return;
-                            }
-                        };
-                        let corrupt_aborted = match dir.has_checked("corrupt.aborted") {
-                            Ok(v) => v,
-                            Err(e) => {
-                                drop(gate);
-                                drop(lock2);
-                                push_pending_item(
-                                    pending_out,
-                                    "ledger_unreadable",
-                                    format!("corrupt_aborted_check:{e}"),
-                                );
-                                return;
-                            }
-                        };
-                        let intent_now = match dir.has_checked("abort.intent") {
-                            Ok(v) => v,
-                            Err(e) => {
-                                drop(gate);
-                                drop(lock2);
-                                push_pending_item(
-                                    pending_out,
-                                    "intent_durability",
-                                    format!("intent_check:{e}"),
-                                );
-                                return;
-                            }
-                        };
-                        if aborted_now || corrupt_aborted || intent_now {
-                            drop(gate);
-                            drop(lock2);
-                            push_pending_item(pending_out, "promote", "abort_intent_present");
-                            return;
-                        }
-                        match sc.thaw() {
-                            Ok(()) => push_done_once(done_out, "thaw"),
-                            Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
-                        }
-                        drop(gate);
-                    }
+                    Ok(true) => match sc.thaw() {
+                        Ok(()) => push_done_once(done_out, "thaw"),
+                        Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
+                    },
                     Ok(false) => {}
                     Err(e) => {
                         push_pending_item(pending_out, "thaw", format!("frozen_read:{e}"));
@@ -4687,35 +4630,20 @@ fn reconcile_live(
             if let Err(e) = sc.populated() {
                 push_pending_item(pending_out, "rmdir", format!("populated_read:{e}"));
             }
-            // (a) Thaw unrecorded freeze — serialized against `commit.gate` (#189 B1) so
-            // `publish_abort_intent` cannot race between our intent check and `thaw()`;
-            // fails closed on stat errors (NEVER `.unwrap_or(true)`!).
             match sc.frozen() {
                 Ok(true) => {
-                    let gate_wait = dl
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_secs(1));
-                    let gate = match dir.lock_commit_gate_with_budget(gate_wait, Some(dl)) {
-                        Ok(g) => g,
+                    let cleanup_lock = match scope::lock_scope_cleanup(common, rid, dl) {
+                        Ok(lock) => lock,
                         Err(e) => {
-                            push_pending_item(pending_out, "thaw", format!("commit_gate:{e}"));
-                            drop(lock);
+                            push_pending_item(pending_out, "thaw", e.to_string());
                             return "live";
                         }
                     };
-                    if let Some(ref g) = gate
-                        && let Err(e) = g.verify_inode()
-                    {
-                        drop(gate);
-                        drop(lock);
-                        push_pending_item(pending_out, "thaw", format!("commit_gate_verify:{e}"));
-                        return "live";
-                    }
                     if !relock_disabled {
                         let aborted_now = match dir.has_checked("aborted.json") {
                             Ok(v) => v,
                             Err(e) => {
-                                drop(gate);
+                                drop(cleanup_lock);
                                 drop(lock);
                                 push_pending_item(
                                     pending_out,
@@ -4728,7 +4656,7 @@ fn reconcile_live(
                         let intent_now = match dir.has_checked("abort.intent") {
                             Ok(v) => v,
                             Err(e) => {
-                                drop(gate);
+                                drop(cleanup_lock);
                                 drop(lock);
                                 push_pending_item(
                                     pending_out,
@@ -4739,7 +4667,7 @@ fn reconcile_live(
                             }
                         };
                         if aborted_now || intent_now {
-                            drop(gate);
+                            drop(cleanup_lock);
                             drop(lock);
                             if Instant::now() < dl {
                                 reconcile_aborted(
@@ -4766,7 +4694,7 @@ fn reconcile_live(
                     } else {
                         push_done_once(done_out, "thaw");
                     }
-                    drop(gate);
+                    drop(cleanup_lock);
                 }
                 Ok(false) => {}
                 Err(e) => {

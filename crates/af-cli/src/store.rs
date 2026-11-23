@@ -298,15 +298,6 @@ impl RunDir {
         lock_commit_gate_in(&self.dir, timeout)
     }
 
-    /// Acquire `<run_dir>/commit.gate` flock bounded by caller `budget_deadline` (non-evicting).
-    pub fn lock_commit_gate_with_budget(
-        &self,
-        timeout: Duration,
-        budget_deadline: Option<Instant>,
-    ) -> io::Result<Option<CommitGateLock>> {
-        lock_commit_gate_in_with_budget(&self.dir, timeout, budget_deadline, false)
-    }
-
     /// Open `<common>/agent-flow/runs/<run>/`. `NotFound` means no such run.
     pub fn open(common: &Path, run: &str) -> io::Result<RunDir> {
         let base = rustix::fs::open(

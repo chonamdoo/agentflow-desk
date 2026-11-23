@@ -1046,41 +1046,70 @@ impl ObservedPauseRequest {
     }
 }
 
-const PAUSE_REQUEST_LOCK_WAIT: Duration = Duration::from_millis(100);
+const SCOPE_LOCK_WAIT: Duration = Duration::from_millis(100);
+const PAUSE_REQUEST_LOCK: &str = "pause.request.lock";
+const SCOPE_CLEANUP_LOCK: &str = "scope.cleanup.lock";
 
-fn lock_pause_request(run_fd: &OwnedFd, deadline: Instant) -> io::Result<File> {
-    let deadline = deadline.min(Instant::now() + PAUSE_REQUEST_LOCK_WAIT);
+fn lock_scope_file(
+    run_fd: &OwnedFd,
+    run_path: &Path,
+    name: &str,
+    deadline: Instant,
+    recover_stalled: bool,
+) -> io::Result<File> {
     let fd = openat(
         run_fd,
-        "pause.request.lock",
+        name,
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )?;
     let locked = fstat(&fd)?;
     if !FileType::from_raw_mode(locked.st_mode).is_file() {
-        return Err(io::Error::other("pause.request.lock is not a regular file"));
+        return Err(io::Error::other(format!("{name} is not a regular file")));
     }
     let file = File::from(fd);
-    loop {
-        match file.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
-        }
-        let wait = deadline.saturating_duration_since(Instant::now());
-        if wait.is_zero() {
+    let wait = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(SCOPE_LOCK_WAIT)
+    };
+    let mut evicted = false;
+    while !af_sandbox::flock_exclusive_slice(&file, wait())? {
+        if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "pause.request.lock is held; try again",
+                format!("{name} is held; try again"),
             ));
         }
-        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        if recover_stalled && !evicted {
+            evicted = crate::control::kill_stalled_scope_lock_holder(
+                &file,
+                run_fd,
+                &format!("{name}.owner"),
+                &run_path.join(name),
+                deadline.min(Instant::now() + Duration::from_secs(2)),
+            )?;
+        }
     }
-    let current = statat(run_fd, "pause.request.lock", AtFlags::SYMLINK_NOFOLLOW)?;
+    let current = statat(run_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if locked.st_dev != current.st_dev || locked.st_ino != current.st_ino {
-        return Err(io::Error::other("pause.request.lock was replaced"));
+        return Err(io::Error::other(format!("{name} was replaced")));
     }
     Ok(file)
+}
+
+fn scope_run_path(common: &Path, run: &str) -> PathBuf {
+    common.join("agent-flow").join("runs").join(run)
+}
+
+pub(crate) fn lock_scope_cleanup(common: &Path, run: &str, deadline: Instant) -> io::Result<File> {
+    lock_scope_file(
+        &open_run_dirfd(common, run)?,
+        &scope_run_path(common, run),
+        SCOPE_CLEANUP_LOCK,
+        deadline,
+        true,
+    )
 }
 
 pub struct PauseRequestLock {
@@ -1090,8 +1119,23 @@ pub struct PauseRequestLock {
 
 impl PauseRequestLock {
     pub fn acquire(common: &Path, run: &str, deadline: Instant) -> io::Result<Self> {
+        Self::acquire_inner(common, run, deadline, true)
+    }
+
+    fn acquire_inner(
+        common: &Path,
+        run: &str,
+        deadline: Instant,
+        recover_stalled: bool,
+    ) -> io::Result<Self> {
         let run_fd = open_run_dirfd(common, run)?;
-        let lock = lock_pause_request(&run_fd, deadline)?;
+        let lock = lock_scope_file(
+            &run_fd,
+            &scope_run_path(common, run),
+            PAUSE_REQUEST_LOCK,
+            deadline,
+            recover_stalled,
+        )?;
         Ok(Self {
             run_fd,
             _lock: lock,
@@ -1227,7 +1271,13 @@ pub fn remove_pause_request_residue(
     if !has_pause_request_residue_fd(&run_fd, common, run)? {
         return Ok(false);
     }
-    let _lock = lock_pause_request(&run_fd, deadline)?;
+    let _lock = lock_scope_file(
+        &run_fd,
+        &scope_run_path(common, run),
+        PAUSE_REQUEST_LOCK,
+        deadline,
+        true,
+    )?;
     let mut removed_tmp = false;
     for name in pause_request_temporaries(&run_fd)? {
         match unlinkat(&run_fd, name.as_str(), AtFlags::empty()) {
@@ -1255,7 +1305,8 @@ pub fn publish_pause_request(
     supervisor: ProcessStamp,
     boot_id: &str,
 ) -> io::Result<(PauseRequestLock, bool)> {
-    let lock = PauseRequestLock::acquire(common, run, Instant::now() + PAUSE_REQUEST_LOCK_WAIT)?;
+    let lock =
+        PauseRequestLock::acquire_inner(common, run, Instant::now() + SCOPE_LOCK_WAIT, false)?;
     let run_fd = &lock.run_fd;
     let request = PauseRequest {
         schema: 1,
@@ -1331,9 +1382,7 @@ fn unlink_pause_request(run_fd: &OwnedFd) -> io::Result<bool> {
 }
 
 pub fn remove_pause_request(common: &Path, run: &str, deadline: Instant) -> io::Result<()> {
-    let run_fd = open_run_dirfd(common, run)?;
-    let _lock = lock_pause_request(&run_fd, deadline)?;
-    unlink_pause_request(&run_fd)?;
+    PauseRequestLock::acquire(common, run, deadline)?.remove()?;
     Ok(())
 }
 
@@ -1438,6 +1487,43 @@ fn finish_intent_publish_post_link(
     }
 }
 
+fn link_abort_intent(
+    run_fd: &OwnedFd,
+    run_path: &Path,
+    tmp_name: &str,
+    deadline: Instant,
+) -> io::Result<(Option<crate::store::CommitGateLock>, bool)> {
+    loop {
+        let gate =
+            lock_commit_gate_in_with_budget(run_fd, COMMIT_GATE_TIMEOUT, Some(deadline), true)?;
+        if let Some(ref gate) = gate {
+            gate.verify_inode()?;
+        }
+        match lock_scope_file(run_fd, run_path, SCOPE_CLEANUP_LOCK, Instant::now(), false) {
+            Ok(cleanup_lock) => {
+                let result = linkat(run_fd, tmp_name, run_fd, "abort.intent", AtFlags::empty());
+                drop(cleanup_lock);
+                return match result {
+                    Ok(()) => Ok((gate, true)),
+                    Err(rustix::io::Errno::EXIST) => Ok((gate, false)),
+                    Err(e) => Err(e.into()),
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
+                drop(gate);
+                drop(lock_scope_file(
+                    run_fd,
+                    run_path,
+                    SCOPE_CLEANUP_LOCK,
+                    deadline,
+                    true,
+                )?);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Publish `<run_dir>/abort.intent` atomically under `commit.gate` (1s + §6.5(e)
 /// holder eviction + 1s, bounded by `budget_deadline`), distinguishing pre-link
 /// failure (`Err`) from post-link faults or directory-sync uncertainty (`Ok`).
@@ -1450,17 +1536,16 @@ pub fn publish_abort_intent_with_opts_status(
 ) -> io::Result<AbortIntentPublish> {
     let run_fd = open_run_dirfd(common, run)?;
 
-    // Hold `commit.gate` across checking/linking `abort.intent` + `abort.intent_linked`
-    // + dir `fsync` + `abort.intent_synced` so no non-abort ledger commit can race
-    // between checking `abort.intent` and renaming `ledger.jsonl`.
-    let commit_gate =
-        lock_commit_gate_in_with_budget(&run_fd, COMMIT_GATE_TIMEOUT, budget_deadline, true)?;
-
-    // Pre-check an already-published `abort.intent` BEFORE attempting temp-file creation
-    // so retrying `af abort` on an already-accepted abort (e.g. read-only/full fs) still
-    // sees the valid intent and resumes cleanup (#129 M5).
+    let deadline = budget_deadline
+        .unwrap_or_else(|| Instant::now() + COMMIT_GATE_TIMEOUT * 2 + Duration::from_secs(2));
     match read_abort_intent(common, run) {
         Ok(Some(_)) => {
+            let commit_gate = lock_commit_gate_in_with_budget(
+                &run_fd,
+                COMMIT_GATE_TIMEOUT,
+                Some(deadline),
+                true,
+            )?;
             if let Some(g) = commit_gate.as_ref() {
                 g.verify_inode()?;
             }
@@ -1510,42 +1595,22 @@ pub fn publish_abort_intent_with_opts_status(
         return Err(e);
     }
 
-    if let Some(g) = commit_gate.as_ref()
-        && let Err(e) = g.verify_inode()
-    {
-        let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
-        return Err(e);
-    }
-
-    match linkat(
-        &run_fd,
-        &tmp_name,
-        &run_fd,
-        "abort.intent",
-        AtFlags::empty(),
-    ) {
-        Ok(()) => {}
-        Err(e) if io::Error::from(e).kind() == io::ErrorKind::AlreadyExists => {
-            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
-            match read_abort_intent(common, run) {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "abort.intent disappeared during EEXIST validation",
-                    ));
-                }
-                Err(ve) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("existing abort.intent is invalid: {ve}"),
-                    ));
-                }
-            }
-        }
+    let publication = link_abort_intent(&run_fd, &scope_run_path(common, run), &tmp_name, deadline);
+    let (commit_gate, linked) = match publication {
+        Ok(result) => result,
         Err(e) => {
             let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
-            return Err(io::Error::from(e));
+            return Err(e);
+        }
+    };
+    if !linked {
+        let existing = read_abort_intent(common, run);
+        if !matches!(existing, Ok(Some(_))) {
+            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot verify existing abort.intent: {existing:?}"),
+            ));
         }
     }
     let res = finish_intent_publish_post_link(&run_fd, commit_gate, Some(&tmp_name));
@@ -3068,12 +3133,7 @@ fn execute_gated(
                     }
                 }
                 if wa.load(Ordering::Acquire)
-                    && watch_dir
-                        .as_ref()
-                        .is_some_and(|d| d.has_checked("pause.request").unwrap_or(false))
-                    && let Ok(Some(preq)) =
-                        PauseRequestLock::acquire(&common_c, &run_c, Instant::now())
-                            .and_then(|request_lock| request_lock.read(&run_c))
+                    && let Ok(Some(preq)) = read_pause_request(&common_c, &run_c)
                 {
                     let cur_boot = current_boot_id();
                     let owner_match = seams::disabled("req_owner_check")
@@ -3114,7 +3174,7 @@ fn execute_gated(
                                 &common_c,
                                 &run_c,
                                 &preq,
-                                Instant::now() + PAUSE_REQUEST_LOCK_WAIT,
+                                Instant::now() + Duration::from_secs(3),
                             );
                         }
                     }
@@ -3272,15 +3332,39 @@ fn execute_gated(
                 Instant::now() + KILL_TIMEOUT,
             )
             .unwrap_or(false);
-            let mut removed = if emptied {
-                leaf_ref.remove().unwrap_or(false)
-            } else {
-                false
+            if !emptied {
+                return Ok(LeafCleanupStatus {
+                    emptied,
+                    removed: false,
+                });
+            }
+            let Ok(leaf_cleanup_lock) =
+                lock_scope_cleanup(&repo.common, req.run, Instant::now() + CLEANUP_LOCK_TIMEOUT)
+            else {
+                return Ok(LeafCleanupStatus {
+                    emptied,
+                    removed: false,
+                });
             };
-            if emptied
-                && removed
-                && remove_receipt_checked(&repo.common, req.run, leaf_ref.name()).is_err()
-            {
+            if dir.has_checked("abort.intent")? {
+                drop(leaf_cleanup_lock);
+                drop(cleanup_lock);
+                if !seams::disabled("sup_watch") {
+                    return Ok(drive_intent_takeover(
+                        &repo.leader,
+                        &repo.common,
+                        req.run,
+                        true,
+                    ));
+                }
+                return Ok(LeafCleanupStatus {
+                    emptied,
+                    removed: false,
+                });
+            }
+            let mut removed = leaf_ref.remove().unwrap_or(false);
+            drop(leaf_cleanup_lock);
+            if removed && remove_receipt_checked(&repo.common, req.run, leaf_ref.name()).is_err() {
                 removed = false;
             }
             drop(cleanup_lock);
@@ -5301,6 +5385,53 @@ mod tests {
     const SAMPLE_RUN: &str = "0194b8c0-1234-7000-8000-000000000001";
 
     #[test]
+    fn intent_publication_requires_scope_cleanup_lock() {
+        let tmp = std::env::temp_dir().join(format!(
+            "af-intent-cleanup-{}-{}",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        fs::create_dir_all(scope_run_path(&tmp, SAMPLE_RUN)).unwrap();
+        let cleanup = lock_scope_cleanup(&tmp, SAMPLE_RUN, Instant::now()).unwrap();
+        let stalled = publish_abort_intent_with_opts(
+            &tmp,
+            SAMPLE_RUN,
+            AbortCause::User,
+            None,
+            Some(Instant::now()),
+        );
+        assert_eq!(stalled.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(read_abort_intent(&tmp, SAMPLE_RUN).unwrap().is_none());
+        let dir = RunDir::open(&tmp, SAMPLE_RUN).unwrap();
+        assert!(dir.lock_commit_gate(Duration::ZERO).unwrap().is_some());
+
+        std::thread::scope(|threads| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let common = &tmp;
+            threads.spawn(move || {
+                send.send(publish_abort_intent(common, SAMPLE_RUN, AbortCause::User))
+                    .unwrap();
+            });
+            assert!(matches!(
+                receive.recv_timeout(SCOPE_LOCK_WAIT * 3),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(read_abort_intent(&tmp, SAMPLE_RUN).unwrap().is_none());
+            assert!(dir.lock_commit_gate(COMMIT_GATE_TIMEOUT).unwrap().is_some());
+            drop(cleanup);
+            assert!(
+                receive
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap()
+            );
+        });
+
+        assert!(read_abort_intent(&tmp, SAMPLE_RUN).unwrap().is_some());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn pause_request_lock_serializes_publish_and_checked_delete() {
         let tmp = std::env::temp_dir().join(format!(
             "af-pause-request-{}-{}",
@@ -5329,8 +5460,7 @@ mod tests {
                 .unwrap()
         );
         drop(duplicate);
-        let run_fd = open_run_dirfd(&tmp, SAMPLE_RUN).unwrap();
-        let held = lock_pause_request(&run_fd, Instant::now()).unwrap();
+        let held = PauseRequestLock::acquire(&tmp, SAMPLE_RUN, Instant::now()).unwrap();
         assert_eq!(remove(&old).unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(publish().err().unwrap().kind(), io::ErrorKind::TimedOut);
         let temp = tmp

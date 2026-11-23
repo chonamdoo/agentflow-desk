@@ -1570,6 +1570,9 @@ fn namespace_changed() -> Fail {
 fn collect_branch(cx: &Context, task: &str) -> Outcome {
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     let records = cx.read()?;
+    if crate::scope::ledger_is_paused(&records) {
+        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
+    }
     let n = records
         .iter()
         .rev()
