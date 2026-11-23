@@ -489,10 +489,18 @@ fn read_run_receipts_dir(
     }
 }
 
+fn leaf_cancelled_task(records: Option<&[Record]>, leaf_name: &str) -> bool {
+    records.is_some_and(|recs| {
+        crate::scope::parse_task_leaf_name(leaf_name)
+            .is_some_and(|(task, attempt)| crate::scope::attempt_cancelled(recs, task, attempt))
+    })
+}
+
 fn run_orphaned_dead_receipts_exist(
     common: &Path,
     run_id: &str,
     active_leaves: &[LeafInfo],
+    records: Option<&[Record]>,
 ) -> bool {
     let dir = match read_run_receipts_dir(common, run_id) {
         Ok(Some(dir)) => dir,
@@ -514,7 +522,12 @@ fn run_orphaned_dead_receipts_exist(
             continue;
         }
         match scope::read_receipt_checked(common, run_id, leaf_name) {
-            Ok(Some(receipt)) if !scope::receipt_supervisor_alive(&receipt) => return true,
+            Ok(Some(receipt))
+                if !scope::receipt_supervisor_alive(&receipt)
+                    || leaf_cancelled_task(records, leaf_name) =>
+            {
+                return true;
+            }
             Ok(None) if lease.is_some() => return true,
             Err(_) => return true,
             _ => {}
@@ -931,7 +944,8 @@ fn run_cleanup_ro(
                 if run_index_lock_exists(common, records) {
                     pending.push("index_lock".to_owned());
                 }
-            } else if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves) {
+            } else if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves, records)
+            {
                 pending.push("receipt".to_owned());
             }
             if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false))
@@ -947,11 +961,11 @@ fn run_cleanup_ro(
                 pending.push("thaw".to_owned());
             }
             for leaf in &scope_view.leaves {
-                if !leaf.owner_alive {
+                if !leaf.owner_alive || leaf_cancelled_task(records, &leaf.name) {
                     pending.push(format!("leaf:{}", leaf.name));
                 }
             }
-            if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves) {
+            if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves, records) {
                 pending.push("receipt".to_owned());
             }
             if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok() {
@@ -971,7 +985,7 @@ fn run_cleanup_ro(
             for leaf in &scope_view.leaves {
                 pending.push(format!("leaf:{}", leaf.name));
             }
-            if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves) {
+            if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves, records) {
                 pending.push("receipt".to_owned());
             }
             if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok()
@@ -2993,5 +3007,84 @@ mod tests {
         };
         insert_optional_exec_args(&mut obj, Some(&req_with));
         assert_eq!(obj["exec_args"], json!(["--model", "opus"]));
+    }
+
+    #[test]
+    fn cancelled_task_leaf_is_flagged_in_live_run_cleanup_even_when_owner_alive() {
+        let tmp = std::env::temp_dir().join(format!("af-k23-board-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let rec = Record {
+            seq: 1,
+            ts: "1970-01-01T00:00:00Z".to_owned(),
+            kind: "attempt.cancelled".to_owned(),
+            task: Some("t1".to_owned()),
+            attempt: Some(1),
+            actor: af_core::record::Actor {
+                kind: af_core::record::ActorKind::Human,
+                host: None,
+                host_version: None,
+                session_id: None,
+                agent_id: None,
+                user: None,
+            },
+            payload: af_core::record::Payload::AttemptCancelled(
+                af_core::record::AttemptCancelled {
+                    task: "t1".to_owned(),
+                    attempt: 1,
+                    authorized_by: af_core::record::AuthorizedBy {
+                        kind: af_core::record::PrincipalKind::Human,
+                        channel: af_core::record::Channel::Chat,
+                        session_id: None,
+                        turn_ref: None,
+                    },
+                },
+            ),
+            hash: String::new(),
+        };
+        let analysis = RunAnalysis {
+            has_genesis: true,
+            desired: "live",
+            intent_pending: false,
+            has_intent: false,
+            ledger_unreadable: false,
+            origin: None,
+            request_id: None,
+            attempt: serde_json::Value::Null,
+            waiting_on: "none",
+            abort_only_recovery: false,
+            pause_request: false,
+        };
+        let scope_view = RunScopeView {
+            grade: Some("A".to_owned()),
+            frozen: false,
+            leaves: vec![LeafInfo {
+                name: "task-t1-1".to_owned(),
+                members: 1,
+                populated: true,
+                supervisor_alive: true,
+                owner_alive: true,
+                membership_complete: true,
+            }],
+            scope_exists: true,
+            scope_error: false,
+            unscoped: false,
+            has_members: true,
+            membership_complete: true,
+            is_grade_d: false,
+            state_root: None,
+        };
+        let (pending, _) = run_cleanup_ro(
+            &tmp,
+            &tmp,
+            "0194b8c0-1234-7000-8000-000000000001",
+            &analysis,
+            &scope_view,
+            Some(&[rec]),
+            &json!({"held": false}),
+            Duration::from_secs(1),
+        );
+        assert!(pending.iter().any(|p| p == "leaf:task-t1-1"), "{pending:?}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

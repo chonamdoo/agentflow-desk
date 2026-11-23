@@ -2802,6 +2802,33 @@ fn managed_generation_stop<'a>(
     }
 }
 
+pub fn managed_pause_cancelled_retired(records: &[Record], task: &str, attempt: u64) -> bool {
+    let Some(cancel_seq) = records.iter().find_map(|r| match &r.payload {
+        Payload::AttemptCancelled(c) if c.task == task && c.attempt == attempt => Some(r.seq),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let paused_before_cancel = records
+        .iter()
+        .rev()
+        .find(|r| {
+            r.seq < cancel_seq
+                && matches!(r.payload, Payload::RunPaused(_) | Payload::RunResumed(_))
+        })
+        .is_some_and(|r| matches!(r.payload, Payload::RunPaused(_)));
+    if !paused_before_cancel {
+        return false;
+    }
+    records.iter().any(|r| {
+        r.seq > cancel_seq
+            && matches!(&r.payload, Payload::AttemptReserved(a)
+                if a.task == task
+                    && a.cause == AttemptCause::Resume
+                    && a.supersedes_attempt == Some(attempt))
+    })
+}
+
 pub fn managed_unstarted_retired(records: &[Record], task: &str, attempt: u64) -> bool {
     let mine = || {
         records
@@ -2895,7 +2922,9 @@ impl State {
         {
             match &r.payload {
                 Payload::ManagedAllocated(a) => {
-                    if !managed_unstarted_retired(&self.records, task, a.attempt) {
+                    if !managed_unstarted_retired(&self.records, task, a.attempt)
+                        && !managed_pause_cancelled_retired(&self.records, task, a.attempt)
+                    {
                         launched.insert(a.attempt);
                     }
                 }

@@ -5930,8 +5930,35 @@ pub fn perform_pause_procedure(
     );
     paused_rec.insert("run".into(), json!(run));
 
+    let mut pause_records = vec![paused_rec];
+    if !crate::seams::disabled("pause_cancels_tasks") {
+        let auth = principal::of_run(&read.ledger.records).authorized_by();
+        for (task, attempt) in crate::managed::active_fanout_task_leaves_for_pause(
+            &scope_lookup,
+            common,
+            run,
+            &read.ledger.records,
+        ) {
+            let mut cancel_rec = start::record(
+                "attempt.cancelled",
+                json!({"task": task, "attempt": attempt, "authorized_by": auth}),
+                start::controller_actor(),
+                Some(&task),
+                Some(attempt),
+            );
+            cancel_rec.insert("run".into(), json!(run));
+            pause_records.push(cancel_rec);
+        }
+    }
+
     let tail_hash = read.ledger.tail_hash().to_owned();
-    match dir.append_locked(&lock, paused_rec, &tail_hash) {
+    let append_res = if pause_records.len() == 1 {
+        dir.append_locked(&lock, pause_records.remove(0), &tail_hash)
+            .map(|_| ())
+    } else {
+        dir.append_batch_locked(&lock, pause_records, &tail_hash)
+    };
+    match append_res {
         Ok(_) => {}
         Err(AppendError::AbortedIntent) => {
             let _ = scope::check_intent_under_lock(&dir, common, run, &lock);
@@ -6253,7 +6280,15 @@ fn build_resume_records(
     reserved_rec.insert("run".into(), json!(run));
 
     let mut resume_records = vec![resumed_rec];
+    let mut fanout_resumes: std::collections::BTreeMap<&str, u64> =
+        std::collections::BTreeMap::new();
     for (branch, previous) in crate::managed::unstarted_fanout_allocations(records) {
+        fanout_resumes.insert(branch, previous);
+    }
+    for (branch, previous) in crate::managed::pause_cancelled_fanout_allocations(records) {
+        fanout_resumes.insert(branch, previous);
+    }
+    for (branch, previous) in fanout_resumes {
         if branch == task {
             continue;
         }

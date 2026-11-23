@@ -163,6 +163,7 @@ fn running(records: &[Record]) -> usize {
                 && matches!(&s.payload, Payload::ManagedStopped(x) if x.attempt == a.attempt))
             && !r.task.as_deref().is_some_and(|task| {
                 af_core::next::managed_unstarted_retired(records, task, a.attempt)
+                    || af_core::next::managed_pause_cancelled_retired(records, task, a.attempt)
             }))
         })
         .count()
@@ -173,6 +174,7 @@ fn running(records: &[Record]) -> usize {
 /// `task.published`, `task.unknown`) for exactly `(task, attempt)`.
 fn resolved(records: &[Record], task: &str, attempt: u64) -> bool {
     af_core::next::managed_unstarted_retired(records, task, attempt)
+        || af_core::next::managed_pause_cancelled_retired(records, task, attempt)
         || records.iter().any(|r| {
             r.task.as_deref() == Some(task)
                 && r.attempt == Some(attempt)
@@ -213,13 +215,25 @@ struct Context {
 }
 impl Context {
     fn open(run: &str) -> Result<Self, Fail> {
+        Self::open_inner(run, false)
+    }
+    fn open_allow_repo_kit(run: &str) -> Result<Self, Fail> {
+        Self::open_inner(run, true)
+    }
+    fn open_inner(run: &str, allow_repo_kit: bool) -> Result<Self, Fail> {
         let w = lifecycle::here()?;
         let views = runsel::all(&w.leader, &w.common);
         lifecycle::refuse_foreign(&w, &views, run)?;
         let dir = lifecycle::open_run(&w.common, run)?;
-        let Installed::Present(kit) = af_install::self_installation()
-            .ok_or_else(|| fail("managed worker requires the installed kit"))?
-        else {
+        let installed = match af_install::self_installation() {
+            Some(v) => v,
+            None if allow_repo_kit => {
+                let layout = af_install::kitjson::Layout::new(&w.leader, &w.common);
+                af_install::kitjson::read(&layout)
+            }
+            None => return Err(fail("managed worker requires the installed kit")),
+        };
+        let Installed::Present(kit) = installed else {
             return Err(fail("managed worker requires a verified installation"));
         };
         let ctl = Ctl::from_record(&kit, &w.common).ok_or_else(|| fail("pinned Git required"))?;
@@ -466,7 +480,7 @@ fn binding(records: &[Record], invocation: &str, attempt: u64, sha: &str) -> Val
 /// instance (§10.3 decision 1; undecided until that plan is validated).
 fn check_current_task(records: &[Record], task: &str, a: &ManagedAllocated) -> Result<(), Fail> {
     if runsel::ended(records)
-        || cancelled(records, task, a.attempt)
+        || (!crate::seams::disabled("task_gate") && cancelled(records, task, a.attempt))
         || resolved(records, task, a.attempt)
     {
         return Err(unknown());
@@ -537,7 +551,7 @@ fn check_current(
         return check_current_task(records, task, a);
     }
     if runsel::ended(records)
-        || cancelled(records, task, a.attempt)
+        || (!crate::seams::disabled("task_gate") && cancelled(records, task, a.attempt))
         || records.iter().any(|r| {
             r.task.as_deref() == Some(task)
                 && r.attempt == Some(a.attempt)
@@ -597,7 +611,7 @@ fn check_current_for_admission(
     }
     if parallel(records) {
         if runsel::ended(records)
-            || cancelled(records, task, a.attempt)
+            || (!crate::seams::disabled("task_gate") && cancelled(records, task, a.attempt))
             || resolved(records, task, a.attempt)
             || allocation_of(records, task, a.attempt).is_some()
         {
@@ -655,6 +669,74 @@ fn check_current_for_admission(
         return Err(unknown());
     }
     Ok(())
+}
+
+pub(crate) fn active_fanout_task_leaves_for_pause(
+    scope_lookup: &crate::scope::RunScopeLookup,
+    common: &Path,
+    run: &str,
+    records: &[Record],
+) -> Vec<(String, u64)> {
+    if !parallel(records) {
+        return Vec::new();
+    }
+    let mut found: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for r in records {
+        let Payload::ManagedAllocated(a) = &r.payload else {
+            continue;
+        };
+        let Some(task) = r.task.as_deref() else {
+            continue;
+        };
+        if resolved(records, task, a.attempt) || cancelled(records, task, a.attempt) {
+            continue;
+        }
+        if crate::scope::task_leaf_has_members(scope_lookup, common, run, task, a.attempt) {
+            found.insert(task.to_owned(), a.attempt);
+        }
+    }
+    found.into_iter().collect()
+}
+
+pub(crate) fn pause_cancelled_fanout_allocations(records: &[Record]) -> Vec<(&str, u64)> {
+    if !parallel(records) {
+        return Vec::new();
+    }
+    let Some(pause_seq) = records
+        .iter()
+        .rev()
+        .find(|r| matches!(r.payload, Payload::RunPaused(_) | Payload::RunResumed(_)))
+        .and_then(|r| matches!(r.payload, Payload::RunPaused(_)).then_some(r.seq))
+    else {
+        return Vec::new();
+    };
+    let state = af_core::next::fold(records);
+    let mut out: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for r in records {
+        if r.seq <= pause_seq {
+            continue;
+        }
+        let Payload::AttemptCancelled(c) = &r.payload else {
+            continue;
+        };
+        let task = c.task.as_str();
+        if resolved(records, task, c.attempt) {
+            continue;
+        }
+        let Some(alloc_rec) = records.iter().find(|ar| {
+            ar.task.as_deref() == Some(task)
+                && matches!(&ar.payload, Payload::ManagedAllocated(a) if a.attempt == c.attempt)
+        }) else {
+            continue;
+        };
+        if state.generation_kept(task, alloc_rec.seq) != Some(true) {
+            continue;
+        }
+        if crate::scope::latest_attempt_for_task(records, task) == Some(c.attempt) {
+            out.insert(task, c.attempt);
+        }
+    }
+    out.into_iter().collect()
 }
 
 pub(crate) fn unstarted_fanout_allocations(records: &[Record]) -> Vec<(&str, u64)> {
@@ -855,19 +937,6 @@ fn launch(
             "managed worker waits for trusted SPEC, a single-task plan and the work invocation; use continue",
         ));
     }
-    let inv = match &spawn {
-        Some((_, inv, _)) => inv.clone(),
-        None => state.active().ok_or_else(unknown)?.id.clone(),
-    };
-    // The render files are named by this invocation (`managed-<inv>-<n>…`); a
-    // name that is empty or could leave the `render/` directory is never written.
-    if inv.is_empty()
-        || !inv
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(fail("managed invocation id is not a render file name"));
-    }
     let plan = records
         .iter()
         .rev()
@@ -906,10 +975,13 @@ fn launch(
             return Err(unknown());
         }
     }
-    if resolved.is_some() && cancelled(&records, &task, n) {
+    if !crate::seams::disabled("task_gate") && cancelled(&records, &task, n) {
         return Err(fail(format!("attempt_cancelled: {task} attempt {n}")));
     }
-    if resolved.is_some() && crate::scope::latest_attempt_for_task(&records, &task) != Some(n) {
+    if resolved.is_some()
+        && !crate::seams::disabled("task_gate")
+        && crate::scope::latest_attempt_for_task(&records, &task) != Some(n)
+    {
         return Err(fail(format!("stale_attempt: {task} attempt {n}")));
     }
     let generation: u32 = if let Some(pending) = &recovery {
@@ -924,6 +996,17 @@ fn launch(
             .checked_add(1)
             .ok_or_else(unknown)?
     };
+    let inv = match &spawn {
+        Some((_, inv, _)) => inv.clone(),
+        None => state.active().ok_or_else(unknown)?.id.clone(),
+    };
+    if inv.is_empty()
+        || !inv
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(fail("managed invocation id is not a render file name"));
+    }
     let model = records
         .iter()
         .find_map(|r| match &r.payload {
@@ -3007,6 +3090,50 @@ pub(crate) fn stop_replaced(records: &[Record], task: &str, attempt: u64) -> boo
 
 /// Cancel running branch generations (one task, or all for abort): an
 /// `attempt.cancelled` and a stop request to the original supervisor only.
+fn finish_cancel_after_record(
+    cx: &Context,
+    records: &[Record],
+    targets: &[(String, ManagedAllocated)],
+    deadline: Option<std::time::Instant>,
+) -> Outcome {
+    let kill_dl = deadline.unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(5));
+    let mut any_unscoped = false;
+    let mut all_scoped_empty = true;
+    for (task, a) in targets {
+        match crate::scope::kill_and_confirm_task_leaf(
+            &cx.w.common,
+            &cx.run,
+            task,
+            a.attempt,
+            kill_dl,
+        )? {
+            crate::scope::TaskLeafKill::Unscoped => {
+                any_unscoped = true;
+            }
+            crate::scope::TaskLeafKill::EmptiedAndRemoved => {}
+            crate::scope::TaskLeafKill::StillPopulatedOrRemaining => {
+                all_scoped_empty = false;
+            }
+        }
+    }
+    let mut signalled = false;
+    if any_unscoped || all_scoped_empty {
+        for (_, a) in targets {
+            if signal_supervisor(records, a).is_ok() {
+                signalled = true;
+            }
+        }
+    }
+    let stopped = !any_unscoped && all_scoped_empty;
+    let code = if stopped || any_unscoped { 0 } else { 4 };
+    Ok((
+        line(
+            &json!({"run": cx.run, "result": "cancel_requested", "signal_requested": signalled, "stopped": stopped, "generation_preserved": true}),
+        ),
+        code,
+    ))
+}
+
 fn cancel_branches(
     cx: &Context,
     requested: Option<&str>,
@@ -3029,12 +3156,16 @@ fn cancel_branches(
             && let Some(task) = r.task.as_deref()
             && requested.is_none_or(|t| t == task)
             && !resolved(&records, task, a.attempt)
-            && !records.iter().any(|s| {
+        {
+            let stopped_recorded = records.iter().any(|s| {
                 s.task.as_deref() == Some(task)
                     && matches!(&s.payload, Payload::ManagedStopped(x) if x.attempt == a.attempt)
-            })
-        {
-            targets.push((task.to_owned(), a.clone()));
+            });
+            if !stopped_recorded
+                || crate::scope::task_leaf_exists(&cx.w.common, &cx.run, task, a.attempt)
+            {
+                targets.push((task.to_owned(), a.clone()));
+            }
         }
     }
     if targets.is_empty() {
@@ -3042,20 +3173,15 @@ fn cancel_branches(
             "cancel target is not a running branch of this run; nothing recorded",
         ));
     }
-    let mut signalled = Vec::new();
     for (task, a) in &targets {
         if !cancelled(&records, task, a.attempt) {
             cx.append(&lock, "attempt.cancelled", json!({"task": task, "attempt": a.attempt, "authorized_by": crate::principal::of_run(&records).authorized_by()}), task, a.attempt)?;
         }
-        signalled.push(signal_supervisor(&records, a).is_ok());
     }
     cx.dir.confirm_durable(&lock).map_err(io_fail)?;
-    Ok((
-        line(
-            &json!({"run": cx.run, "result": "cancel_requested", "signal_requested": signalled.iter().any(|s| *s), "stopped": false, "generation_preserved": true}),
-        ),
-        0,
-    ))
+    crate::seams::fault("cancel_task.recorded")?;
+    drop(lock);
+    finish_cancel_after_record(cx, &records, &targets, deadline)
 }
 
 fn cancel(cx: &Context, requested: Option<&str>) -> Outcome {
@@ -3093,13 +3219,10 @@ fn cancel_with_deadline(
         cx.append(&lock, "attempt.cancelled", json!({"task": task, "attempt": a.attempt, "authorized_by": crate::principal::of_run(&records).authorized_by()}), task, a.attempt)?;
         cx.dir.confirm_durable(&lock).map_err(io_fail)?;
     }
-    let signalled = signal_supervisor(&records, a).is_ok();
-    Ok((
-        line(
-            &json!({"run": cx.run, "result": "cancel_requested", "signal_requested": signalled, "stopped": false, "generation_preserved": true}),
-        ),
-        0,
-    ))
+    crate::seams::fault("cancel_task.recorded")?;
+    drop(lock);
+    let targets = [(task.to_owned(), a.clone())];
+    finish_cancel_after_record(cx, &records, &targets, deadline)
 }
 
 /// Own-abort keeps its existing authorization; this is only a best-effort
@@ -3109,7 +3232,7 @@ fn cancel_with_deadline(
 /// and ALWAYS signals the managed supervisor(s) even when `abort.intent` has already
 /// been published by `af abort` (never aborted early by `AppendError::AbortedIntent`).
 pub(crate) fn abort_stop_until(run: &str, deadline: std::time::Instant) {
-    let Ok(cx) = Context::open(run) else {
+    let Ok(cx) = Context::open_allow_repo_kit(run) else {
         return;
     };
     let Ok(records) = cx.read() else {
@@ -3350,16 +3473,98 @@ fn schedule(cx: &Context, provider: &str, scoped: bool) -> Outcome {
     Ok((out, code))
 }
 
+fn validate_run_tasks_caller_scope(common: &Path, run: &str) -> Result<bool, Fail> {
+    if crate::seams::disabled("runtasks_outside") {
+        return Ok(false);
+    }
+    let (cls, detail) = crate::principal::classify_scope_detail(Some(common), Some(run));
+    let owner = crate::principal::caller_scope(Some(common), Some(run));
+    match cls {
+        crate::principal::ScopeClass::Outside => Ok(true),
+        crate::principal::ScopeClass::ControlOrTaskLeaf => match owner {
+            crate::principal::CallerScope::Run(caller_run) if caller_run == run => {
+                if crate::principal::caller_in_control_leaf(common, run) {
+                    Ok(false)
+                } else {
+                    Err((
+                        format!(
+                            "forbidden_in_leaf: 범위 밖에서 afx run-tasks --run {run}을 부르라(데스크톱이면 진행 루프가 부른다)"
+                        ),
+                        2,
+                    ))
+                }
+            }
+            crate::principal::CallerScope::Run(caller_run) => Err((
+                format!(
+                    "forbidden_in_leaf: cross-run scope reuse denied for caller run {caller_run} and target run {run}"
+                ),
+                2,
+            )),
+            _ => Err((
+                format!("forbidden_in_leaf: caller scope cannot prove ownership of run {run}"),
+                2,
+            )),
+        },
+        crate::principal::ScopeClass::RoleScope => Err((
+            "forbidden_role: run-tasks is not allowed inside a role scope".to_owned(),
+            2,
+        )),
+        crate::principal::ScopeClass::WorkerLeaf | crate::principal::ScopeClass::StartScope => {
+            Err((
+                format!(
+                    "forbidden_in_leaf: 범위 밖에서 afx run-tasks --run {run}을 부르라(데스크톱이면 진행 루프가 부른다)"
+                ),
+                2,
+            ))
+        }
+        crate::principal::ScopeClass::Error => Err((
+            detail.unwrap_or_else(|| "scope_error: failed to inspect cgroup scope".to_owned()),
+            1,
+        )),
+    }
+}
+
 pub fn run(opts: &Options) -> Outcome {
     let run = match opts {
         Options::Launch { run, .. }
         | Options::Collect { run, .. }
         | Options::Cancel { run, .. } => run,
     };
-    let cx = Context::open(run)?;
+    let cx = match opts {
+        Options::Cancel { .. } => Context::open_allow_repo_kit(run)?,
+        Options::Launch { .. } | Options::Collect { .. } => Context::open(run)?,
+    };
     match opts {
         Options::Cancel { task, .. } => cancel(&cx, task.as_deref()),
         Options::Launch { provider, task, .. } => {
+            let enter_control = validate_run_tasks_caller_scope(&cx.w.common, run)?;
+            if !enter_control && crate::seams::disabled("runtasks_outside") {
+                lifecycle::observe_for_managed(run)?;
+                if task.is_none() && parallel(&cx.read()?) {
+                    return schedule(&cx, provider, false);
+                }
+                return launch(&cx, provider, task.as_deref(), None);
+            }
+            let is_parallel_scheduler = task.is_none() && parallel(&cx.read()?);
+            if is_parallel_scheduler && enter_control {
+                crate::scope::reexec_for_run(&cx.w.common, run)?;
+                lifecycle::observe_for_managed(run)?;
+                let lock = crate::scope::lock_run_bounded(&cx.dir, run)?;
+                let (scope, lock) = crate::scope::enter_control_scope_locked(
+                    &cx.dir,
+                    &cx.w.leader,
+                    &cx.w.common,
+                    run,
+                    lock,
+                    false,
+                    None,
+                )?;
+                drop(lock);
+                let scoped = matches!(&scope, crate::scope::WorkScopeContext::PerInvocation { .. });
+                let result = schedule(&cx, provider, scoped);
+                drop(scope);
+                return result;
+            }
             crate::scope::reexec_for_run(&cx.w.common, run)?;
             lifecycle::observe_for_managed(run)?;
             let lock = crate::scope::lock_run_bounded(&cx.dir, run)?;
@@ -3370,12 +3575,13 @@ pub fn run(opts: &Options) -> Outcome {
                 lock,
             )?;
             drop(lock);
-            if task.is_none() && parallel(&cx.read()?) {
+            if is_parallel_scheduler {
                 return schedule(&cx, provider, resolved.is_some());
             }
             launch(&cx, provider, task.as_deref(), resolved.as_ref())
         }
         Options::Collect { task, .. } => {
+            let _ = validate_run_tasks_caller_scope(&cx.w.common, run)?;
             lifecycle::observe_for_managed(run)?;
             let records = cx.read()?;
             if parallel(&records) {
