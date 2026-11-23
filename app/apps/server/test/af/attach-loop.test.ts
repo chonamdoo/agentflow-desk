@@ -42,6 +42,7 @@ describe("AfAttachLoop", () => {
   let fakeInvoker: AfInvoker;
   let tokens: McpTokenStore;
   let runner: RunnerPort;
+  let runnerDraining: boolean;
   let runnerShouldThrow: Error | null;
   let runnerStartDelayMs: number;
   let simulatedTime: number;
@@ -101,6 +102,7 @@ describe("AfAttachLoop", () => {
     runnerCalls = [];
     hostedSessionIds = new Set<string>();
     invokerCalls = [];
+    runnerDraining = false;
     runnerShouldThrow = null;
     runnerStartDelayMs = 0;
 
@@ -125,6 +127,7 @@ describe("AfAttachLoop", () => {
         }
         if (command.name === "runner.status") {
           return {
+            draining: runnerDraining,
             sessions: Array.from(hostedSessionIds).map((id) => ({ sessionId: id })),
           };
         }
@@ -1162,51 +1165,73 @@ describe("AfAttachLoop", () => {
     expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
   });
 
-  it("transient runner failure does not count toward fast exit backoff", async () => {
-    const worktreePath = join(env.dir, "int-run-transient");
-    mkdirSync(worktreePath, { recursive: true });
+  it.each(["runner_unavailable", "runner.status draining", "session.start draining"])(
+    "%s does not count toward fast exit backoff",
+    async (scenario) => {
+      const worktreePath = join(env.dir, "int-run-transient");
+      mkdirSync(worktreePath, { recursive: true });
 
-    projDb.applySnapshot(
-      buildSnapshot(
-        [
-          {
-            key: "card:c-transient",
-            origin: "card:c-transient",
-            title: "Task Transient",
-            provider: "claude",
-            host: localHost,
-            request_id: "req-transient",
-            run: "run-transient",
-            card_state: "IDLE",
-          },
-        ],
-        [
-          {
-            run: "run-transient",
-            desired: "live",
-            intent_pending: false,
-            origin: "card:c-transient",
-            request_id: "req-transient",
-            attempt: { task: "t1", n: 1 },
-            waiting_on: "none",
-            scope: { frozen: false, leaves: [] },
-            cleanup: { pending: [], recovery: [] },
-            lock: { held: false },
-            card_state: "IDLE",
-            worktree: worktreePath,
-          },
-        ],
-      ),
-    );
+      projDb.applySnapshot(
+        buildSnapshot(
+          [
+            {
+              key: "card:c-transient",
+              origin: "card:c-transient",
+              title: "Task Transient",
+              provider: "claude",
+              host: localHost,
+              request_id: "req-transient",
+              run: "run-transient",
+              card_state: "IDLE",
+            },
+          ],
+          [
+            {
+              run: "run-transient",
+              desired: "live",
+              intent_pending: false,
+              origin: "card:c-transient",
+              request_id: "req-transient",
+              attempt: { task: "t1", n: 1 },
+              waiting_on: "none",
+              scope: { frozen: false, leaves: [] },
+              cleanup: { pending: [], recovery: [] },
+              lock: { held: false },
+              card_state: "IDLE",
+              worktree: worktreePath,
+            },
+          ],
+        ),
+      );
 
-    runnerShouldThrow = new RunnerCommandError("runner_unavailable", "runner disconnected");
+      runnerDraining = scenario === "runner.status draining";
+      runnerShouldThrow = new RunnerCommandError(
+        scenario === "runner_unavailable" ? "runner_unavailable" : "draining",
+        "Runner temporarily unavailable",
+      );
 
-    const loop = createLoop();
-    const res = await loop.tick();
-    expect(res.attachedCardKeys).toEqual([]);
-    expect(res.skippedCardKeys).toEqual([`${env.githubProject.id}:card:c-transient`]);
-    expect(loop.getBackoffStates()).toHaveLength(0);
-  });
+      const loop = createLoop();
+      const cardKey = `${env.githubProject.id}:card:c-transient`;
+      for (let i = 0; i < 3; i++) {
+        const result = await loop.tick();
+        expect(result.attachedCardKeys).toEqual([]);
+        expect(result.skippedCardKeys).toEqual(runnerDraining ? [] : [cardKey]);
+        expect(result.backedOffCardKeys).toEqual([]);
+        simulatedTime += 5_000;
+      }
+
+      runnerDraining = false;
+      runnerShouldThrow = null;
+      expect((await loop.tick()).attachedCardKeys).toEqual([cardKey]);
+      expect(loop.getBackoffStates()).toHaveLength(0);
+      expect(getAttachFailedInboxItems(loop, projDb)).toEqual([]);
+      expect(runnerCalls.map(({ name }) => name)).toEqual(
+        scenario === "runner.status draining"
+          ? ["runner.status", "runner.status", "runner.status", "runner.status", "session.start"]
+          : Array.from({ length: 4 }, () => ["runner.status", "session.start"]).flat(),
+      );
+    },
+  );
 
   it("missing worktree on disk skips cleanly without calling mkdirSync", async () => {
     const nonExistentWorktree = join(env.dir, "int-run-missing-disk");

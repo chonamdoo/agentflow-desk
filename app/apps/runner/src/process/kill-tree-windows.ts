@@ -159,9 +159,10 @@ async function confirmWindowsTree(
         unverified,
         root,
         firstObservedAt,
-        firstObservedAt,
+        undefined,
         new Map(rows.map((row) => [row.pid, row])),
       );
+      if (firstRows !== rows) collectDescendants(rows, known, unverified, root, observedAt);
       if (root.windowsCreationTime) windowsRootTerminationRequested = true;
       save(root);
       if (deadline.remaining() <= 0) return false;
@@ -223,7 +224,7 @@ function collectDescendants(
   unverified: Set<number>,
   root: ProcessEntry,
   observedAt: number,
-  rootUntil: number,
+  rootEndedAt?: number,
   rechecked?: ReadonlyMap<number, ProcessEntry>,
 ): void {
   const children = new Map<number, ProcessEntry[]>();
@@ -242,7 +243,7 @@ function collectDescendants(
     if (rechecked && (!present || !sameProcessStart(parent, rechecked.get(parent.pid)))) continue;
     const until =
       parent.pid === root.pid
-        ? rootUntil
+        ? (rootEndedAt ?? observedAt)
         : Math.max(parent.observedAt ?? from, present ? observedAt : from);
     if (parent.pid !== root.pid && present)
       known.set(identity(parent), { ...parent, observedAt: until });
@@ -261,7 +262,7 @@ function collectDescendants(
       const fromReplacement = replacement && !present && start >= startTime(replacement);
       if (fromReplacement) continue;
       if (start > until) {
-        if (parent.pid !== root.pid) unverified.add(child.pid);
+        if (parent.pid !== root.pid || rootEndedAt === undefined) unverified.add(child.pid);
         continue;
       }
       known.set(key, { ...child, observedAt });

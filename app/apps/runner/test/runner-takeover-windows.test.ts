@@ -31,6 +31,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
     const oldChild = row(root.pid + 2, root.pid, 600);
     const reusedChild = row(oldChild.pid, root.pid, 6_100);
     const unseen = row(root.pid + 3, root.pid, 700);
+    const late = row(root.pid + 4, root.pid, 2_010);
     const reusedRoot = row(root.pid, 1, 6_000);
     const survivors = [reusedChild, unseen, ...(rootPid === "reused" ? [reusedRoot] : [])];
     let now = epoch + 2_000;
@@ -40,7 +41,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
       expect(current?.windowsCreationTime).toBe(target.windowsCreationTime);
       if (target.pid === root.pid) {
         now = deadline;
-        rows = [known, ...survivors];
+        rows = [known, late, ...survivors];
         throw new Error("Windows process operation timed out");
       }
       rows = rows.filter((entry) => entry.pid !== target.pid);
@@ -54,9 +55,15 @@ describe("starting beside a runner that does not answer (#588)", () => {
       sleep: async (ms) => {
         now += ms;
       },
-      windowsTable: async () => rows,
+      windowsTable: async () => {
+        if (now === epoch + 2_000) now += 20;
+        return rows;
+      },
       posixTable: async () => [],
-      signalTable: async () => rows,
+      signalTable: async () => {
+        rows = [...rows, late];
+        return rows;
+      },
       signal: vi.fn(),
       terminateWindowsProcess,
     };
@@ -94,6 +101,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
         root.pid,
         known.pid,
         oldChild.pid,
+        late.pid,
       ]);
       expect(terminateWindowsProcess).toHaveBeenCalledExactlyOnceWith(root, epoch + 7_000);
 
@@ -102,6 +110,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
       expect(terminateWindowsProcess.mock.calls).toEqual([
         [root, epoch + 7_000],
         [expect.objectContaining(known), epoch + 12_000],
+        [expect.objectContaining(late), epoch + 12_000],
       ]);
       expect(rows).toEqual(survivors);
       expect(readTreeCleanup(lockFile, lock)).toBeUndefined();

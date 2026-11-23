@@ -531,7 +531,7 @@ export class AfAttachLoop {
         return false;
       }
 
-      if (code === "runner_unavailable" || code === "runner_disconnected") {
+      if (code === "runner_unavailable" || code === "runner_disconnected" || code === "draining") {
         if (this.shutdown.signal.aborted) return false;
         if (this.deps.repo) {
           try {
@@ -661,6 +661,7 @@ export class AfAttachLoop {
   private async getHostedSessionIds(): Promise<Set<string> | null> {
     try {
       const status = await this.deps.runner.request({ name: "runner.status" }, 10_000);
+      if (status.draining) return null;
       return new Set(status.sessions.map((s) => s.sessionId));
     } catch (error) {
       this.deps.log?.(`attach loop: runner status failed: ${errorMessage(error)}`);
