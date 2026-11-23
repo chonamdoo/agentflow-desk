@@ -167,7 +167,7 @@ it("projects and attaches af workers at startup, forwards exits to the inbox, an
       if (!scope) throw new Error("Missing AF scope for attached worker");
       admitWorker(scope);
       const session = await open(options);
-      onWorkerStarted?.();
+      onWorkerStarted?.({ startedAtMs: Number(process.hrtime.bigint()) / 1e6 });
       opened.push(session);
       return session;
     },

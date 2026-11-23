@@ -10,6 +10,7 @@ import {
   type ProviderAdapter,
   type ProviderSession,
   type RefreshModelsOptions,
+  type WorkerStarted,
   withFork,
 } from "../adapter";
 import { executableFingerprint, ModelFreshness } from "../freshness";
@@ -139,7 +140,10 @@ export class ClaudeAdapter implements ProviderAdapter {
     return this.refreshing;
   }
 
-  async openSession(opts: SessionOptions, onWorkerStarted?: () => void): Promise<ProviderSession> {
+  async openSession(
+    opts: SessionOptions,
+    onWorkerStarted?: WorkerStarted,
+  ): Promise<ProviderSession> {
     const scoped = opts.afScope
       ? await resolveAfProvider({ ...opts, afScope: opts.afScope }, "claude", CLAUDE_MIN_VERSION)
       : undefined;

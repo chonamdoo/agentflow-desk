@@ -211,4 +211,48 @@ describe("AfAttachLoop worker execution", () => {
     signal(latestSession, "exited");
     expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(2);
   });
+
+  it("uses worker runtime across delayed startup evidence and wall clock changes", async () => {
+    let workerStartedAt = 1000;
+    start = (sessionId) => {
+      loop.handleProcessEvent({
+        kind: "session.process",
+        sessionId,
+        state: "worker_started",
+        workerMonotonicMs: workerStartedAt,
+      });
+    };
+    const exit = (runtime: number) => {
+      hosted.delete(latestSession);
+      loop.handleProcessEvent({
+        kind: "session.process",
+        sessionId: latestSession,
+        state: "exited",
+        workerMonotonicMs: workerStartedAt + runtime,
+        exitCode: 7,
+        error: { code: "provider_exited", message: "Provider failed", detail: "npm worker error" },
+      });
+      workerStartedAt += runtime + 1000;
+    };
+
+    await loop.tick();
+    now += 60_000;
+    exit(500);
+    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
+    await loop.tick();
+    exit(11_000);
+    expect(loop.getBackoffStates()).toEqual([]);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await loop.tick();
+      now -= 1000;
+      exit(500);
+    }
+    expect(loop.getBackoffStates()[0]).toMatchObject({
+      consecutiveFastExits: 3,
+      lastExitCode: 7,
+      lastStderrTail: "npm worker error",
+    });
+    expect((await loop.tick()).backedOffCardKeys).toEqual([`${env.githubProject.id}:${key}`]);
+  });
 });

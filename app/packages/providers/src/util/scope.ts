@@ -83,7 +83,7 @@ export function wrapperScript(
   if (exe.startsWith("node ") || /\.[cm]?js$/i.test(exe)) {
     const script = exe.startsWith("node ") ? exe.slice(5).trim() : exe;
     if (launch) {
-      const [file, args] = launch.command("node", [script]);
+      const [file, args] = launch.command("node", [script], false, script);
       return `#!/bin/sh\nexec ${escapedBinary} ${prefix} ${[file, ...args].map(shellQuote).join(" ")} "$@"\n`;
     }
     return `#!/bin/sh\nexec ${escapedBinary} ${prefix} node ${shellQuote(script)} "$@"\n`;

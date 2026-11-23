@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { AgentEvent, SessionOptions } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexSession } from "../src/codex/session";
+import { shellQuote } from "../src/util/scope";
 
 const fakeCodex = {
   kind: "node-script" as const,
@@ -109,35 +110,49 @@ describe("Codex worker under af scope exec", () => {
     expect(onWorkerStarted).toHaveBeenCalled();
   });
 
-  it.each(["no exec", "failed exec", "missing npm entry", "silent provider exit"] as const)(
-    "distinguishes worker execution from an admitted start (%s)",
-    async (scenario) => {
-      const onWorkerStarted = vi.fn();
-      const path = join(dir, "provider");
-      const script = join(dir, "missing.mjs");
-      if (scenario === "no exec" || scenario === "silent provider exit") {
-        writeFileSync(path, "#!/bin/sh\nexit 7\n", { mode: 0o700 });
-      }
-      const env: Record<string, string> =
-        scenario === "no exec" ? { FAKE_AF_STOP_AFTER_ADMISSION: "1" } : {};
-      const session = new CodexSession(options(true, env), {
-        executable:
-          scenario === "missing npm entry"
-            ? { kind: "node-script", path: process.execPath, script }
-            : { kind: "native", path },
-        onWorkerStarted,
-      });
-      open.push(session);
+  it.each([
+    "no exec",
+    "failed exec",
+    "missing npm entry",
+    "silent provider exit",
+    "npm worker exit",
+  ] as const)("distinguishes worker execution from an admitted start (%s)", async (scenario) => {
+    const onWorkerStarted = vi.fn();
+    const path = join(dir, "provider");
+    const script = join(dir, "worker.mjs");
+    if (scenario === "npm worker exit") {
+      writeFileSync(script, 'process.stderr.write("npm worker error"); process.exit(7);');
+    }
+    if (scenario === "no exec" || scenario === "silent provider exit") {
+      writeFileSync(path, "#!/bin/sh\nexit 7\n", { mode: 0o700 });
+    }
+    const env: Record<string, string> =
+      scenario === "no exec" ? { FAKE_AF_STOP_AFTER_ADMISSION: "1" } : {};
+    const session = new CodexSession(options(true, env), {
+      executable:
+        scenario === "missing npm entry" || scenario === "npm worker exit"
+          ? { kind: "node-script", path: process.execPath, script }
+          : { kind: "native", path },
+      onWorkerStarted,
+    });
+    open.push(session);
 
-      await expect(session.start()).rejects.toThrow("codex app-server exited");
-      expect(JSON.parse(readFileSync(statusFile, "utf8"))).toEqual({ scope: "admitted" });
-      expect(initializes()).toBe(0);
-      if (scenario === "missing npm entry") {
-        expect(session.processExit?.error.detail).toContain("MODULE_NOT_FOUND");
-      }
-      expect(onWorkerStarted).toHaveBeenCalledTimes(scenario === "silent provider exit" ? 1 : 0);
-    },
-  );
+    await expect(session.start()).rejects.toThrow("codex app-server exited");
+    expect(JSON.parse(readFileSync(statusFile, "utf8"))).toEqual({ scope: "admitted" });
+    expect(initializes()).toBe(0);
+    if (scenario === "missing npm entry") {
+      expect(session.processExit?.error.detail).toContain("MODULE_NOT_FOUND");
+    }
+    if (scenario === "npm worker exit") {
+      expect(session.processExit).toMatchObject({
+        exitCode: 7,
+        error: { detail: "npm worker error" },
+      });
+    }
+    expect(onWorkerStarted).toHaveBeenCalledTimes(
+      scenario === "silent provider exit" || scenario === "npm worker exit" ? 1 : 0,
+    );
+  });
 
   it("a refusing af makes the start fail as scope_refused", async () => {
     const session = new CodexSession(options(true, { FAKE_AF_REFUSE: "1" }), {
@@ -146,6 +161,45 @@ describe("Codex worker under af scope exec", () => {
 
     await expect(session.start()).rejects.toMatchObject({ code: "scope_refused" });
     expect(JSON.parse(readFileSync(statusFile, "utf8"))).toMatchObject({ scope: "refused" });
+  });
+
+  it("drains worker evidence when an initialize error arrives before stderr", async () => {
+    const af = join(dir, "hold-stderr-af");
+    const held = shellQuote(join(dir, "held-stderr"));
+    writeFileSync(
+      af,
+      `#!/bin/sh
+${shellQuote(fakeAf)} "$@" 2>${held}
+code=$?
+/bin/cat ${held} >&2
+exit "$code"
+`,
+      { mode: 0o700 },
+    );
+    const script = join(dir, "worker.mjs");
+    writeFileSync(
+      script,
+      `process.stdout.write(JSON.stringify({ id: 1, error: { code: -32000, message: 'unauthenticated' } }) + '\\n');
+process.stderr.write('auth error');
+process.stdin.resume();
+process.stdin.on('end', () => process.exit(7));
+`,
+    );
+    const onWorkerStarted = vi.fn();
+    const settings = options(true);
+    const scope = settings.afScope;
+    if (!scope) throw new Error("Expected scope");
+    const session = new CodexSession(
+      { ...settings, afScope: { ...scope, afPath: af } },
+      { executable: { kind: "node-script", path: process.execPath, script }, onWorkerStarted },
+    );
+    open.push(session);
+    await expect(session.start()).rejects.toThrow("unauthenticated");
+    expect(onWorkerStarted).toHaveBeenCalledTimes(1);
+    expect(onWorkerStarted.mock.calls[0]?.[0].exitedAtMs).toBeGreaterThanOrEqual(
+      onWorkerStarted.mock.calls[0]?.[0].startedAtMs,
+    );
+    expect(session.processExit).toMatchObject({ exitCode: 7, error: { detail: "auth error" } });
   });
 
   it("no aux process after exit: an af session whose app-server dies archives nothing and spawns nothing more", async () => {

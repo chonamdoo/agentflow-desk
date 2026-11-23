@@ -38,6 +38,7 @@ export class CodexRpc {
   >();
   private stderrTail = "";
   private exited = false;
+  private readonly exitComplete = Promise.withResolvers<void>();
 
   constructor(
     private readonly child: ChildProcess,
@@ -86,9 +87,12 @@ export class CodexRpc {
   close(): Promise<void> {
     if (this.exited) return Promise.resolve();
     const exited = new Promise<void>((resolve) => {
-      this.child.once("exit", () => resolve());
       const hardStop = setTimeout(() => resolve(), 5000);
       hardStop.unref();
+      void this.exitComplete.promise.then(() => {
+        clearTimeout(hardStop);
+        resolve();
+      });
     });
     try {
       this.child.stdin?.end();
@@ -147,6 +151,7 @@ export class CodexRpc {
   private onExit(code: number | null): void {
     if (this.exited) return;
     this.exited = true;
+    this.exitComplete.resolve();
     const error = new CodexRpcError(-32000, `codex app-server exited (code ${code ?? "unknown"})`);
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();

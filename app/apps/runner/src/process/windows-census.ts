@@ -5,7 +5,6 @@ export function possibleWindowsSurvivors(
   current: ReadonlyMap<number, ProcessEntry>,
   root: ProcessEntry,
   known: Iterable<ProcessEntry>,
-  rootEndedAt: number | undefined,
 ): Set<number> {
   const rootStart = windowsStartTime(root);
   const verified = new Set<number>();
@@ -27,11 +26,7 @@ export function possibleWindowsSurvivors(
       row.ppid <= 1 ||
       (start !== null &&
         ((rootStart !== null && start < rootStart) ||
-          (parentStart !== undefined && start > parentStart) ||
-          (row.ppid === root.pid &&
-            !current.has(root.pid) &&
-            rootEndedAt !== undefined &&
-            start > rootEndedAt)))
+          (parentStart !== undefined && start > parentStart)))
     ) {
       if (start !== null) unrelated.set(row.pid, start);
       continue;

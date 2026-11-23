@@ -1,4 +1,5 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
+import type { WorkerStarted } from "../adapter";
 import { agentEnv } from "../util/agent-env";
 import { type ResolvedCommand, spawnResolved } from "../util/exec";
 import { type AfScope, readScopeStatus } from "../util/scope";
@@ -28,14 +29,12 @@ export async function startAppServer(
     signal?: AbortSignal;
     scope?: AfScope;
     session?: string;
-    onWorkerStarted?: () => void;
+    onWorkerStarted?: WorkerStarted;
   } = {},
 ): Promise<{ rpc: CodexRpc; info: InitializeResponse }> {
   const env = agentEnv(opts.env);
   const workerLaunch =
-    opts.scope && opts.onWorkerStarted
-      ? new ScopedWorkerLaunch(opts.onWorkerStarted, exe.kind === "native")
-      : undefined;
+    opts.scope && opts.onWorkerStarted ? new ScopedWorkerLaunch(opts.onWorkerStarted) : undefined;
   const child = spawnResolved(
     exe,
     ["app-server"],
@@ -65,12 +64,12 @@ export async function startAppServer(
   };
   try {
     const info = await rpc.request<InitializeResponse>("initialize", params);
-    if (typeof info?.userAgent === "string") workerLaunch?.reportStarted();
     rpc.notify("initialized");
     return { rpc, info };
   } catch (error) {
-    rpc.close();
+    const closed = rpc.close();
     if (opts.scope) {
+      await closed;
       const status = readScopeStatus(opts.scope.statusFile);
       if (status?.scope === "refused") {
         const err = new Error(status.code ?? "scope_refused");

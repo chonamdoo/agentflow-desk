@@ -16,6 +16,14 @@ import type {
 } from "@codeden/contracts";
 import type { UtilityModel } from "./utility";
 
+/** 러너 호스트의 단조 시계로 기록한 워커의 시작 및 종료 시각(ms). */
+export interface WorkerExecution {
+  readonly startedAtMs: number;
+  readonly exitedAtMs?: number;
+}
+
+export type WorkerStarted = (execution: WorkerExecution) => void;
+
 /**
  * A provider adapter (§7.1), loaded by the runner. One instance per provider; it opens any
  * number of sessions. Adapters translate provider-native protocols into `AgentEvent`s and
@@ -42,7 +50,7 @@ export interface ProviderAdapter {
    * Optional. Returns the unsubscribe function.
    */
   onModelsChanged?(listener: () => void): () => void;
-  openSession(opts: SessionOptions, onWorkerStarted?: () => void): Promise<ProviderSession>;
+  openSession(opts: SessionOptions, onWorkerStarted?: WorkerStarted): Promise<ProviderSession>;
   /**
    * Copy the conversation behind `resumeToken` into a new one and return the copy's resume
    * token; the original is never written to. Present exactly when `capabilities().fork`.

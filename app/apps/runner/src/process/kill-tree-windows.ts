@@ -122,7 +122,7 @@ async function confirmWindowsTree(
   if (!rows || !root || root.startedAt === null) return false;
   known.set(identity(root), root);
   const checkCensus = (current: ReadonlyMap<number, ProcessEntry>) => {
-    const possible = possibleWindowsSurvivors(current, root, known.values(), rootEndedAt);
+    const possible = possibleWindowsSurvivors(current, root, known.values());
     for (const candidate of censusUnverified) {
       if (!current.has(candidate) && ops.isAlive(candidate)) possible.add(candidate);
     }

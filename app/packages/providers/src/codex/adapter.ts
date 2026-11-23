@@ -11,6 +11,7 @@ import {
   type ProviderAdapter,
   type ProviderSession,
   type RefreshModelsOptions,
+  type WorkerStarted,
   withFork,
 } from "../adapter";
 import { executableFingerprint, ModelFreshness } from "../freshness";
@@ -150,7 +151,10 @@ export class CodexAdapter implements ProviderAdapter {
     return this.refreshing;
   }
 
-  async openSession(opts: SessionOptions, onWorkerStarted?: () => void): Promise<ProviderSession> {
+  async openSession(
+    opts: SessionOptions,
+    onWorkerStarted?: WorkerStarted,
+  ): Promise<ProviderSession> {
     const scoped = opts.afScope
       ? await resolveAfProvider({ ...opts, afScope: opts.afScope }, "codex", CODEX_MIN_VERSION)
       : undefined;
@@ -173,6 +177,9 @@ export class CodexAdapter implements ProviderAdapter {
       await session.start();
     } catch (error) {
       await session.close();
+      if (scoped && session.processExit && error instanceof Error) {
+        Object.assign(error, { processExit: session.processExit });
+      }
       throw error;
     }
     return session;

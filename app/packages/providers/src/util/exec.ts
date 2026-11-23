@@ -201,31 +201,43 @@ export function spawnResolved(
   let [file, argv] = spawnArgs(cmd, args);
   let effectiveEnv = options.env ?? process.env;
   const asNode = cmd.kind === "node-script" && scriptRuntime().electron;
-  if (extra?.scope) {
-    if (extra.workerLaunch) [file, argv] = extra.workerLaunch.command(file, argv, asNode);
-    const wrapped = wrapCommand(extra.scope, file, argv, extra.scope.afPath);
-    file = wrapped.command;
-    argv = wrapped.args;
-    if (extra.scope.afPath && path.isAbsolute(extra.scope.afPath)) {
-      const sanitized = { ...effectiveEnv };
-      delete sanitized.PATH;
-      effectiveEnv = sanitized;
+  try {
+    if (extra?.scope) {
+      if (extra.workerLaunch) {
+        [file, argv] = extra.workerLaunch.command(
+          file,
+          argv,
+          asNode,
+          cmd.kind === "node-script" ? cmd.script : undefined,
+        );
+      }
+      const wrapped = wrapCommand(extra.scope, file, argv, extra.scope.afPath);
+      file = wrapped.command;
+      argv = wrapped.args;
+      if (extra.scope.afPath && path.isAbsolute(extra.scope.afPath)) {
+        const sanitized = { ...effectiveEnv };
+        delete sanitized.PATH;
+        effectiveEnv = sanitized;
+      }
     }
+    const verbatim = !extra?.scope && cmd.kind === "shell-script";
+
+    const child = spawn(file, argv, {
+      windowsHide: true,
+      ...options,
+      env: effectiveEnv,
+      ...(asNode || extra?.workerLaunch ? { env: ownNodeEnv(effectiveEnv) } : {}),
+      ...(verbatim ? { windowsVerbatimArguments: true } : {}),
+    });
+
+    extra?.workerLaunch?.observe(child);
+    logSpawn(child.pid, file, extra?.session);
+
+    return child;
+  } catch (error) {
+    extra?.workerLaunch?.dispose();
+    throw error;
   }
-  const verbatim = !extra?.scope && cmd.kind === "shell-script";
-
-  const child = spawn(file, argv, {
-    windowsHide: true,
-    ...options,
-    env: effectiveEnv,
-    ...(asNode || extra?.workerLaunch ? { env: ownNodeEnv(effectiveEnv) } : {}),
-    ...(verbatim ? { windowsVerbatimArguments: true } : {}),
-  });
-
-  extra?.workerLaunch?.observe(child);
-  logSpawn(child.pid, file, extra?.session);
-
-  return child;
 }
 
 export interface RunResult {

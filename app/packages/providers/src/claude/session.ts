@@ -16,7 +16,12 @@ import type {
   SessionOptions,
   UserInput,
 } from "@codeden/contracts";
-import { type ProviderSession, ProviderSessionError, type SessionConfigChange } from "../adapter";
+import {
+  type ProviderSession,
+  ProviderSessionError,
+  type SessionConfigChange,
+  type WorkerStarted,
+} from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
 import { agentEnv } from "../util/agent-env";
@@ -55,7 +60,7 @@ const COMPACT_COMMAND = "/compact";
 
 export interface ClaudeSessionConfig {
   executable: ResolvedCommand;
-  onWorkerStarted?: () => void;
+  onWorkerStarted?: WorkerStarted;
   /** Called with the CLI's model list once a session is initialized. */
   onModels?: (models: Awaited<ReturnType<Query["supportedModels"]>>) => void;
   /** The SDK's `query()`, loaded by the adapter (installed on demand in the published build). */
@@ -366,10 +371,7 @@ export class ClaudeSession implements ProviderSession {
     const preToolUse = policyHook(this.policy, this.shell);
     const workerLaunch =
       this.opts.afScope && this.config.onWorkerStarted
-        ? new ScopedWorkerLaunch(
-            this.config.onWorkerStarted,
-            this.config.executable.kind === "native",
-          )
+        ? new ScopedWorkerLaunch(this.config.onWorkerStarted)
         : undefined;
     let q: Query;
     try {
@@ -391,6 +393,7 @@ export class ClaudeSession implements ProviderSession {
       }
       q = this.config.query({ prompt: prompts, options });
     } catch (error) {
+      workerLaunch?.dispose();
       this.mcpConfig.remove();
       for (const dir of this.wrapperDirs) rmSync(dir, { recursive: true, force: true });
       this.wrapperDirs.clear();
@@ -432,7 +435,6 @@ export class ClaudeSession implements ProviderSession {
         this.afterMessage(message);
         const type = str(message, "type");
         const initialized = type === "system" && str(message, "subtype") === "init";
-        if (initialized) workerLaunch?.reportStarted();
         if (type === "rate_limit_event") this.planUsage.noteEvent(message);
         if (type === "result") this.reportPlanUsage(q);
         // Init lists the servers without errors, often while some still connect.
@@ -444,6 +446,7 @@ export class ClaudeSession implements ProviderSession {
       failure = error;
     }
     if (workerLaunch?.finished && !this.closed) await workerLaunch.finished;
+    workerLaunch?.dispose();
     if (this.q === q) {
       this.q = undefined;
       this.prompts = undefined;

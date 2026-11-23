@@ -246,7 +246,7 @@ describe("Claude worker under af scope exec", () => {
   });
 
   it.each([false, true])(
-    "uses CLI startup messages for npm execution evidence (entry exists: %s)",
+    "observes npm JavaScript workers without protocol output (entry exists: %s)",
     async (exists) => {
       const fakeAf = join(import.meta.dirname, "fixtures", "fake-af", "af");
       const pinnedAf = join(dir, "af");
@@ -256,14 +256,11 @@ describe("Claude worker under af scope exec", () => {
         { mode: 0o700 },
       );
       const script = join(dir, "claude.mjs");
-      if (exists) {
-        writeFileSync(
-          script,
-          'console.log(JSON.stringify({ type: "system", subtype: "init" }));\n',
-        );
-      }
+      if (exists)
+        writeFileSync(script, 'process.stderr.write("npm worker error"); process.exit(7);');
       const sdk = stubSdk();
       const onWorkerStarted = vi.fn();
+      const protocol = vi.fn();
       const session = new ClaudeSession(base(scoped(pinnedAf)), {
         executable: { kind: "node-script", path: script, script },
         query: (params) => {
@@ -282,7 +279,10 @@ describe("Claude worker under af scope exec", () => {
           if (!stdout) throw new Error("Expected CLI stdout");
           const lines = createInterface({ input: stdout });
           q[Symbol.asyncIterator] = async function* () {
-            for await (const line of lines) yield JSON.parse(line);
+            for await (const line of lines) {
+              protocol(line);
+              yield JSON.parse(line);
+            }
           };
           return q;
         },
@@ -291,8 +291,10 @@ describe("Claude worker under af scope exec", () => {
       sessions.push(session);
 
       await vi.waitFor(() => expect(session.events.isClosed).toBe(true));
+      expect(protocol).not.toHaveBeenCalled();
       expect(onWorkerStarted).toHaveBeenCalledTimes(exists ? 1 : 0);
-      if (!exists) expect(session.processExit?.error.detail).toContain("MODULE_NOT_FOUND");
+      if (exists) expect(session.processExit?.error.detail).toBe("npm worker error");
+      else expect(session.processExit?.error.detail).toContain("MODULE_NOT_FOUND");
     },
   );
 

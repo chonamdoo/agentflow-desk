@@ -16,6 +16,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
     ["takeover", "reused"],
     ["takeover", "reused with late child"],
     ["takeover", "unobserved intermediary"],
+    ["takeover", "vanished root reuse"],
     ["stop", "reused"],
   ] as const)("recovers a timed-out root handle on %s with a %s PID", async (action, rootPid) => {
     const { home } = fixture;
@@ -36,9 +37,16 @@ describe("starting beside a runner that does not answer (#588)", () => {
     const late = row(root.pid + 4, root.pid, 2_010);
     const afterQuery = row(root.pid + 5, root.pid, 2_050);
     const reusedRoot = row(root.pid, 1, 6_000);
-    const intermediary = row(root.pid + 6, known.pid, 7_005);
+    const intermediary = row(
+      rootPid === "vanished root reuse" ? root.pid : root.pid + 6,
+      known.pid,
+      7_005,
+    );
     const orphan = row(root.pid + 7, intermediary.pid, 7_010);
-    const survivors = [reusedChild, unseen, ...(rootPid === "vacant" ? [] : [reusedRoot])];
+    const survivors =
+      rootPid === "vanished root reuse"
+        ? [unseen]
+        : [reusedChild, unseen, ...(rootPid === "vacant" ? [] : [reusedRoot])];
     let now = epoch + 2_000;
     let rows = [root, known, oldChild];
     let omitOrphan = false;
@@ -56,7 +64,10 @@ describe("starting beside a runner that does not answer (#588)", () => {
         throw new Error("Windows process operation timed out");
       }
       rows = rows.filter((entry) => entry.pid !== target.pid);
-      if (rootPid === "unobserved intermediary" && target.pid === known.pid) {
+      if (
+        (rootPid === "unobserved intermediary" || rootPid === "vanished root reuse") &&
+        target.pid === known.pid
+      ) {
         now += 20;
         rows.push(orphan);
       }
@@ -131,12 +142,15 @@ describe("starting beside a runner that does not answer (#588)", () => {
         expect(readTreeCleanup(lockFile, lock)?.windowsUnverified).toEqual([afterQuery.pid]);
         rows = survivors;
         (await assertSingleInstance(lockFile, home)).release();
-      } else if (rootPid === "unobserved intermediary") {
+      } else if (rootPid === "unobserved intermediary" || rootPid === "vanished root reuse") {
         await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
           "Failed to stop previous runner",
         );
         expect(rows).toEqual([...survivors, orphan]);
         expect(readLock(lockFile)).toEqual(lock);
+        if (rootPid === "vanished root reuse") {
+          expect(readTreeCleanup(lockFile, lock)?.rootEndedAt).toBe(epoch + 6_000);
+        }
         expect(readTreeCleanup(lockFile, lock)?.windowsCensusUnverified).toContain(orphan.pid);
         omitOrphan = true;
         await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
@@ -145,6 +159,15 @@ describe("starting beside a runner that does not answer (#588)", () => {
         expect(readLock(lockFile)).toEqual(lock);
         expect(readTreeCleanup(lockFile, lock)?.windowsCensusUnverified).toContain(orphan.pid);
         expect(ops.signal).not.toHaveBeenCalled();
+        rows = survivors;
+        (await assertSingleInstance(lockFile, home)).release();
+      } else if (rootPid === "vacant") {
+        await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+          "Failed to stop previous runner",
+        );
+        expect(readLock(lockFile)).toEqual(lock);
+        expect(readTreeCleanup(lockFile, lock)?.windowsCensusUnverified).toEqual([reusedChild.pid]);
+        survivors.shift();
         rows = survivors;
         (await assertSingleInstance(lockFile, home)).release();
       } else (await assertSingleInstance(lockFile, home)).release();

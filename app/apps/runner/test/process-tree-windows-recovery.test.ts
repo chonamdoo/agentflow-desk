@@ -13,7 +13,7 @@ describe("killTree Windows recovery", () => {
     const older = row(300, root.pid, 12_000);
     const late = row(300, root.pid, 20_010);
     const last = row(301, root.pid, 20_030);
-    const unrelated = row(400, root.pid, 20_100);
+    const ambiguous = row(400, root.pid, 20_100);
     const killed: number[] = [];
     let rows = [root, older];
     let now = 20_000;
@@ -42,7 +42,7 @@ describe("killTree Windows recovery", () => {
         killed.push(target.pid);
         if (target.pid === root.pid) {
           now += 20;
-          rows = [late, last, unrelated];
+          rows = [late, last, ambiguous];
         } else {
           rows = rows.filter((entry) => entry.pid !== target.pid);
         }
@@ -69,10 +69,14 @@ describe("killTree Windows recovery", () => {
     ]);
     expect(saved?.rootEndedAt).toBe(20_040);
     expect(killed).toEqual([root.pid]);
-    now = unrelated.startedAt ?? now;
+    now = ambiguous.startedAt ?? now;
+    expect(await stop()).toBe(false);
+    expect(killed).toEqual([root.pid, late.pid, last.pid]);
+    expect(rows).toEqual([ambiguous]);
+    expect(saved?.windowsCensusUnverified).toEqual([ambiguous.pid]);
+    rows = [];
     expect(await stop()).toBeUndefined();
     expect(killed).toEqual([root.pid, late.pid, last.pid]);
-    expect(rows).toEqual([unrelated]);
   });
 
   it.each([false, true])(
@@ -228,7 +232,7 @@ describe("killTree Windows recovery", () => {
       expect(saved?.rootEndedAt).toBeUndefined();
       expect(terminateWindowsProcess).toHaveBeenCalledExactlyOnceWith(root, 7_000);
 
-      expect(await stop()).toBe(hasExitTime ? undefined : false);
+      expect(await stop()).toBe(false);
       expect(windowsProcessExitTime).toHaveBeenCalledExactlyOnceWith(root, 12_000);
       expect(saved?.rootEndedAt).toBe(hasExitTime ? epoch + 2_200 : undefined);
       expect(saved?.windowsUnverified).toEqual(hasExitTime ? [] : [afterQuery.pid]);
@@ -249,10 +253,10 @@ describe("killTree Windows recovery", () => {
             ],
       );
       expect(inventory).toEqual(hasExitTime ? [afterExit] : [afterQuery]);
-      if (!hasExitTime) {
-        inventory = [];
-        expect(await stop()).toBeUndefined();
-      }
+      if (hasExitTime) expect(saved?.windowsCensusUnverified).toEqual([afterExit.pid]);
+      inventory = [];
+      expect(await stop()).toBeUndefined();
+      expect(terminateWindowsProcess).toHaveBeenCalledTimes(hasExitTime ? 4 : 3);
     },
   );
 

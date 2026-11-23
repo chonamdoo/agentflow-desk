@@ -203,13 +203,24 @@ describe("runner protocol", () => {
       type: "event",
       seq: 98,
       ts,
-      event: { kind: "session.process", sessionId: "s1", state: "worker_started" },
+      event: {
+        kind: "session.process",
+        sessionId: "s1",
+        state: "worker_started",
+        workerMonotonicMs: 1200.5,
+      },
     });
     roundTrip(RunnerToServerMessage, {
       type: "event",
       seq: 99,
       ts,
-      event: { kind: "session.process", sessionId: "s1", state: "exited", exitCode: 0 },
+      event: {
+        kind: "session.process",
+        sessionId: "s1",
+        state: "exited",
+        exitCode: 0,
+        workerMonotonicMs: 1900.25,
+      },
     });
     roundTrip(RunnerToServerMessage, {
       type: "stream",

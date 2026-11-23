@@ -39,6 +39,7 @@ interface WorkerExitInfo {
   readonly exitCode?: number | null;
   readonly stderrTail?: string;
   readonly exitedAt: number;
+  readonly workerMonotonicMs?: number;
 }
 
 export interface CardBackoffState {
@@ -84,7 +85,7 @@ export class AfAttachLoop {
   private readonly sessionToCardMap = new Map<string, string>();
   private readonly cardToSessionMap = new Map<string, string>();
   private readonly sessionStatusFiles = new Map<string, string>();
-  private readonly workerStarts = new Map<string, number>();
+  private readonly workerStarts = new Map<string, { observedAt: number; monotonicMs?: number }>();
   private readonly sessionTokens = new Map<string, string>();
   private readonly cardDetails = new Map<string, CardIdentity>();
   private readonly statusDir: string;
@@ -179,6 +180,7 @@ export class AfAttachLoop {
     }
 
     const statusRequestedAt = this.now();
+    const statusRequestedMonotonicMs = Number(process.hrtime.bigint()) / 1e6;
     const hostedSessions = await this.getHostedSessionIds();
     if (!hostedSessions || this.shutdown.signal.aborted) {
       return { attachedCardKeys, skippedCardKeys, backedOffCardKeys };
@@ -197,8 +199,12 @@ export class AfAttachLoop {
       }
       const sessionId = this.cardToSessionMap.get(key);
       if (!sessionId || !hostedSessions.has(sessionId)) continue;
-      const startedAt = this.workerStarts.get(sessionId);
-      if (startedAt !== undefined && statusRequestedAt - startedAt > this.fastExitThresholdMs) {
+      const start = this.workerStarts.get(sessionId);
+      const elapsed =
+        start?.monotonicMs !== undefined
+          ? statusRequestedMonotonicMs - start.monotonicMs
+          : start && statusRequestedAt - start.observedAt;
+      if (elapsed !== undefined && elapsed > this.fastExitThresholdMs) {
         this.backoffStates.delete(key);
       }
     }
@@ -547,6 +553,7 @@ export class AfAttachLoop {
         exitCode: typeof errObj?.exitCode === "number" ? errObj.exitCode : 1,
         stderrTail: typeof errObj?.stderr === "string" ? errObj.stderr : errorMessage(error),
         exitedAt: this.now(),
+        workerMonotonicMs: Number(process.hrtime.bigint()) / 1e6,
       });
       this.cleanupSession(sessionId, compositeKey, statusFile);
       return false;
@@ -563,10 +570,13 @@ export class AfAttachLoop {
       const status = statusFile ? readScopeStatus(statusFile) : null;
       if (
         status?.scope === "admitted" &&
-        Math.floor(status.admittedAt) <= observedAt &&
+        (event.workerMonotonicMs !== undefined || Math.floor(status.admittedAt) <= observedAt) &&
         !this.workerStarts.has(event.sessionId)
       ) {
-        this.workerStarts.set(event.sessionId, observedAt);
+        this.workerStarts.set(event.sessionId, {
+          observedAt,
+          monotonicMs: event.workerMonotonicMs,
+        });
       }
       return;
     }
@@ -582,6 +592,7 @@ export class AfAttachLoop {
           event.exitCode === undefined ? (event.state === "crashed" ? 1 : 0) : event.exitCode,
         stderrTail,
         exitedAt: observedAt,
+        workerMonotonicMs: event.workerMonotonicMs,
       });
     }
 
@@ -589,9 +600,14 @@ export class AfAttachLoop {
   }
 
   private recordScopedExit(sessionId: string, compositeKey: string, info: WorkerExitInfo): void {
-    const startedAt = this.workerStarts.get(sessionId);
-    if (startedAt === undefined || !(startedAt <= info.exitedAt)) return;
-    if (info.exitedAt - startedAt > this.fastExitThresholdMs) {
+    const start = this.workerStarts.get(sessionId);
+    if (!start) return;
+    const elapsed =
+      start.monotonicMs === undefined
+        ? info.exitedAt - start.observedAt
+        : (info.workerMonotonicMs ?? NaN) - start.monotonicMs;
+    if (!(elapsed >= 0)) return;
+    if (elapsed > this.fastExitThresholdMs) {
       this.backoffStates.delete(compositeKey);
       return;
     }

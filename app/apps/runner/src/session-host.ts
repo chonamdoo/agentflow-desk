@@ -9,6 +9,7 @@ import {
   type ProviderRegistry,
   type ProviderSession,
   ProviderSessionError,
+  type WorkerExecution,
 } from "@codeden/providers";
 import { CommandError } from "./errors";
 import { createCheckpoint, nextCheckpointIndex } from "./git/checkpoints";
@@ -26,6 +27,7 @@ interface Hosted {
   cwd: string;
   checkpoints: boolean;
   afScope?: boolean;
+  worker: { execution?: WorkerExecution };
   /** Serializes checkpoint writes for this session. */
   checkpointChain: Promise<void>;
   /** Why the session is closing, reported with its exit event. */
@@ -46,6 +48,11 @@ const COMPACTING =
 
 export interface SessionHostOptions {
   log?: (message: string) => void;
+}
+
+function workerExitTiming(execution?: WorkerExecution): { workerMonotonicMs?: number } {
+  if (!execution) return {};
+  return { workerMonotonicMs: execution.exitedAtMs ?? Number(process.hrtime.bigint()) / 1e6 };
 }
 
 /**
@@ -141,17 +148,18 @@ export class SessionHost {
     let hosted: Hosted;
     try {
       this.emit({ kind: "session.process", sessionId: cmd.sessionId, state: "starting" });
+      const worker: Hosted["worker"] = {};
       let opened: ProviderSession;
       try {
-        let workerStarted = false;
         const onWorkerStarted = cmd.options.afScope
-          ? () => {
-              if (workerStarted) return;
-              workerStarted = true;
+          ? (execution: WorkerExecution) => {
+              if (worker.execution) return;
+              worker.execution = execution;
               this.emit({
                 kind: "session.process",
                 sessionId: cmd.sessionId,
                 state: "worker_started",
+                workerMonotonicMs: execution.startedAtMs,
               });
             }
           : undefined;
@@ -175,11 +183,19 @@ export class SessionHost {
         // How the provider classified it (a CLI too old, not signed in): the server keeps new
         // work off the provider instead of trying it again.
         const kind = error instanceof ProviderSessionError ? error.kind : undefined;
+        const processExit = (error as Pick<ProviderSession, "processExit">).processExit;
         this.emit({
           kind: "session.process",
           sessionId: cmd.sessionId,
           state: "crashed",
-          error: { code: "open_failed", message, ...(kind ? { kind } : {}) },
+          ...workerExitTiming(worker.execution),
+          ...(processExit ? { exitCode: processExit.exitCode } : {}),
+          error: {
+            code: "open_failed",
+            message,
+            ...(kind ? { kind } : {}),
+            ...(processExit?.error.detail ? { detail: processExit.error.detail } : {}),
+          },
         });
         throw new CommandError("open_failed", `Could not open the session: ${message}`);
       }
@@ -201,6 +217,7 @@ export class SessionHost {
         cwd: cmd.options.cwd,
         checkpoints,
         afScope: Boolean(cmd.options.afScope),
+        worker,
         checkpointChain: Promise.resolve(),
         drainInterrupted: false,
         turnCutOff: false,
@@ -421,6 +438,7 @@ export class SessionHost {
         kind: "session.process",
         sessionId,
         state: "exited",
+        ...workerExitTiming(hosted.worker.execution),
         exitCode: processExit ? processExit.exitCode : 0,
         ...(processExit ? { error: processExit.error } : {}),
         reason: hosted.closeReason ?? "ended",
@@ -435,6 +453,7 @@ export class SessionHost {
         kind: "session.process",
         sessionId,
         state: isAf ? "exited" : "crashed",
+        ...workerExitTiming(hosted.worker.execution),
         ...(isAf ? { exitCode: 1, reason: "ended" } : {}),
         error: { code: "provider_crashed", message },
       });
