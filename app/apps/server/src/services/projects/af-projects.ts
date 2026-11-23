@@ -19,7 +19,7 @@ import { slugify } from "./project-service";
 export function afProjectDefaults(
   af: ProjectionProjectRecord,
   storedProjects: Project[],
-  github?: GitHubRepo | null,
+  git?: { github?: GitHubRepo | null; defaultBranch?: string | null },
 ): Project {
   const name = basename(af.path) || af.id;
   const baseSlug = slugify(name);
@@ -31,13 +31,13 @@ export function afProjectDefaults(
   }
   const now = new Date().toISOString();
   return Project.parse({
-    ...(github ? { kind: "github", github } : { kind: "local" }),
+    ...(git?.github ? { kind: "github", github: git.github } : { kind: "local" }),
     id: af.id,
     name,
     slug,
     path: af.path,
     isGitRepo: true,
-    defaultBranch: github?.defaultBranch ?? "main",
+    defaultBranch: git?.defaultBranch ?? null,
     defaultProvider: null,
     defaultModel: null,
     defaultEffort: null,
@@ -154,24 +154,27 @@ export function afProjectView(
     const af = byStoredId.get(project.id);
     return af ? { ...project, id: af.id, path: af.path, archivedAt: null } : project;
   };
-  const cachedGithub = (af: ProjectionProjectRecord) =>
-    db?.getGithubDisplay(af.id, canonicalPath(af.path));
+  const cachedGit = (af: ProjectionProjectRecord) =>
+    db?.getProjectGit(af.id, canonicalPath(af.path));
   const asPublicProject = (af: ProjectionProjectRecord) => {
     const existing = storedForAf.get(af.id)?.project;
     return existing
       ? { ...existing, id: af.id, path: af.path, archivedAt: null }
-      : afProjectDefaults(af, stored, cachedGithub(af));
+      : afProjectDefaults(af, stored, cachedGit(af));
   };
 
   return {
     active,
     list: () => projected.map(asPublicProject),
-    githubDisplay: () =>
+    gitDisplay: () =>
       projected.flatMap((af) => {
         if (storedForAf.has(af.id)) return [];
-        const github = cachedGithub(af);
-        return github ? [{ id: af.id, github }] : [];
+        const git = cachedGit(af);
+        return git?.github || git?.defaultBranch
+          ? [{ id: af.id, github: git.github ?? null, defaultBranch: git.defaultBranch ?? null }]
+          : [];
       }),
+    hasProjectGit: (af: ProjectionProjectRecord) => cachedGit(af)?.ready === true,
     publicProject,
     get(id: string) {
       const af = find(id);

@@ -4,10 +4,10 @@ import type { Session } from "@codeden/contracts";
 import type { StartServerOptions } from "../server-types";
 import { errorMessage } from "../services/errors";
 import type { afProjectView } from "../services/projects/af-projects";
-import type { RegisteredGithubDisplay } from "../services/projects/detect";
+import type { RegisteredProjectGit } from "../services/projects/detect";
 import type { AfAttachLoop } from "./attach-loop";
 import { createContainmentReader } from "./containment";
-import { createAfInvoker } from "./invoke";
+import { createAfInvoker, raceWithAbort } from "./invoke";
 import { canonicalPath, createAfLegacyRouteGuard } from "./legacy-guard";
 import { createLiveAfLegacyGuard } from "./live-legacy-guard";
 import { ProjectionDb, type ProjectionProjectRecord, projectionDbPath } from "./projection-db";
@@ -15,8 +15,17 @@ import { projectionSnapshot } from "./projection-snapshot";
 import { Projector } from "./projector";
 import type { AfInvokeFn, AfInvokerLike } from "./routes-table";
 
-async function resolveHostId(homeDir: string, invoke: AfInvokeFn): Promise<string | null> {
-  const res = await invoke({ argv: ["host", "id"], cwd: homeDir, kind: "read", timeoutMs: 5000 });
+const HOST_ID_TIMEOUT_MS = 5_000;
+const HOST_ID_RETRY_MS = 5_000;
+
+async function resolveHostId(homeDir: string, invoke: AfInvokeFn, signal: AbortSignal) {
+  const res = await invoke({
+    argv: ["host", "id"],
+    cwd: homeDir,
+    kind: "read",
+    timeoutMs: HOST_ID_TIMEOUT_MS,
+    signal,
+  });
   if (res.timedOut || res.code !== 0) {
     return null;
   }
@@ -32,6 +41,44 @@ async function resolveHostId(homeDir: string, invoke: AfInvokeFn): Promise<strin
   return trimmed;
 }
 
+function hostReadiness(
+  configured: StartServerOptions["hostId"],
+  home: string,
+  invoke: AfInvokeFn,
+  shutdown: AbortSignal,
+  log: (message: string) => void,
+) {
+  let hostId = typeof configured === "string" ? configured : "";
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  const load = async () => {
+    if (typeof configured === "string" || shutdown.aborted || hostId) return;
+    const deadline = new AbortController();
+    const signal = AbortSignal.any([shutdown, deadline.signal]);
+    const timer = setTimeout(() => deadline.abort(), HOST_ID_TIMEOUT_MS);
+    timer.unref();
+    try {
+      const result = await raceWithAbort(
+        typeof configured === "function"
+          ? Promise.resolve(configured())
+          : resolveHostId(home, invoke, signal),
+        signal,
+      );
+      if (!result.aborted) hostId = result.value ?? "";
+    } catch (error) {
+      log(`Failed to resolve AF host ID: ${errorMessage(error)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!hostId && !shutdown.aborted) {
+      retry = setTimeout(() => void load(), HOST_ID_RETRY_MS);
+      retry.unref();
+    }
+  };
+  let initial: Promise<void> | undefined;
+  shutdown.addEventListener("abort", () => clearTimeout(retry), { once: true });
+  return { get: () => hostId, start: () => (initial ??= load()) };
+}
+
 type AfServerOptions = Pick<
   StartServerOptions,
   "afInvoker" | "projectionDb" | "afLegacyGuard" | "hostId" | "testMode" | "userHome"
@@ -40,7 +87,7 @@ type AfServerOptions = Pick<
 interface AfServerCallbacks {
   log: (message: string) => void;
   projectView: (projection: ProjectionDb) => ReturnType<typeof afProjectView>;
-  detectRegisteredGithub: (path: string) => Promise<RegisteredGithubDisplay | undefined>;
+  detectRegisteredProjectGit: (path: string) => Promise<RegisteredProjectGit | undefined>;
   onProjectionUpdated: () => void;
   workerIsActive: (session: Session) => Promise<boolean>;
   getAttachLoop?: () => AfAttachLoop | undefined;
@@ -61,46 +108,36 @@ function openProjection(
   }
 }
 
-function githubDisplayRefresh(
+function projectGitRefresh(
   projection: ProjectionDb,
   callbacks: AfServerCallbacks,
   notifyDisplayUpdated: () => void,
   signal: AbortSignal,
 ) {
   const inFlight = new Map<string, Promise<void>>();
-  const refreshOne = (project: ProjectionProjectRecord, retryUncached = false) => {
-    if (!isAbsolute(project.path)) return;
+  return (project: ProjectionProjectRecord, requireReady = false) => {
+    if (signal.aborted || !isAbsolute(project.path)) return;
     const path = canonicalPath(project.path);
-    if (
-      !projection.needsGithubDisplayRefresh(project.id, path) &&
-      (!retryUncached || projection.getGithubDisplay(project.id, path))
-    ) {
-      return;
-    }
+    const refresh = requireReady
+      ? !projection.getProjectGit(project.id, path)?.ready
+      : projection.needsProjectGitRefresh(project.id, path);
+    if (!refresh) return;
     const key = JSON.stringify([project.id, project.path, path]);
     const pending = inFlight.get(key);
     if (pending) return pending;
     const probe = callbacks
-      .detectRegisteredGithub(project.path)
+      .detectRegisteredProjectGit(project.path)
       .then((display) => {
         if (signal.aborted || canonicalPath(project.path) !== path) return;
-        projection.rememberGithubDisplay(project, path, display);
+        projection.rememberProjectGit(project, path, display);
         notifyDisplayUpdated();
       })
       .catch((error) => {
-        callbacks.log(`Failed to refresh registered GitHub display: ${errorMessage(error)}`);
+        callbacks.log(`Failed to refresh registered project Git metadata: ${errorMessage(error)}`);
       })
       .finally(() => inFlight.delete(key));
     inFlight.set(key, probe);
     return probe;
-  };
-  return async (project?: ProjectionProjectRecord) => {
-    if (signal.aborted || !projection.isInitialized()) return;
-    if (project) {
-      await refreshOne(project, true);
-      return;
-    }
-    await Promise.all(projection.getProjects().map((entry) => refreshOne(entry)));
   };
 }
 
@@ -114,7 +151,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
   const containment = createContainmentReader(invoke);
   const displayJson = (projection: ProjectionDb) =>
     JSON.stringify({
-      github: callbacks.projectView(projection).githubDisplay(),
+      git: callbacks.projectView(projection).gitDisplay(),
       containment: projection.getProjects().length > 0 ? containment.cached() : undefined,
     });
   let lastDisplayJson: string | undefined;
@@ -125,16 +162,17 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     lastDisplayJson = json;
     callbacks.onProjectionUpdated();
   };
-  const refreshGithubDisplay =
+  const refreshProjectGit =
     projectionDb &&
-    githubDisplayRefresh(projectionDb, callbacks, notifyDisplayUpdated, shutdown.signal);
-  const refreshProjectDisplay = async (project?: ProjectionProjectRecord) => {
-    if (projectionStatus() !== "ready") return;
-    try {
-      await refreshGithubDisplay?.(project);
-    } catch (error) {
-      callbacks.log(`Failed to refresh registered GitHub display: ${errorMessage(error)}`);
+    projectGitRefresh(projectionDb, callbacks, notifyDisplayUpdated, shutdown.signal);
+  const refreshProjectDisplay = (project?: ProjectionProjectRecord) => {
+    if (!projectionDb || !refreshProjectGit || projectionStatus() !== "ready") return;
+    for (const entry of project ? [project] : projectionDb.getProjects()) {
+      void refreshProjectGit(entry);
     }
+  };
+  const prepareProjectGit = async (project: ProjectionProjectRecord) => {
+    if (projectionStatus() === "ready") await refreshProjectGit?.(project, true);
   };
   let lastSnapshotJson: string | undefined;
   let lastRebuildCount: number | undefined;
@@ -153,7 +191,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
           if (status === "ready") {
             if (boardChanged) callbacks.projectView(projectionDb).saveLinks();
             if (projectionChanged) lastDisplayJson = displayJson(projectionDb);
-            void refreshProjectDisplay();
+            refreshProjectDisplay();
             void containment
               .refresh(projectionDb)
               .then(notifyDisplayUpdated)
@@ -191,13 +229,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
         )
       : createAfLegacyRouteGuard({ registeredWorktrees: () => null }));
 
-  let resolvedHostId: string | null = null;
-  const hostId =
-    opts.hostId ??
-    (async () => {
-      resolvedHostId ??= await resolveHostId(home, invoke);
-      return resolvedHostId ?? "";
-    });
+  const host = hostReadiness(opts.hostId, home, invoke, shutdown.signal, callbacks.log);
 
   const resolveStateRoot = () =>
     typeof afInvoker !== "function" && afInvoker.resolveStateRoot
@@ -220,15 +252,18 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     projectionDb,
     projector,
     afGuard,
-    hostId,
+    hostId: host.get,
+    prepareHost: host.start,
     getMachineStateRoot,
     projectionStatus,
     refreshProjectDisplay,
+    prepareProjectGit,
     getContainment: containment.cached,
     testMode: opts.testMode ?? process.env.AFDESK_TEST === "1",
     start() {
       if (projectionDb) callbacks.projectView(projectionDb).migrateLegacyLinks();
       void getMachineStateRoot();
+      void host.start();
       return projector?.start();
     },
     stop() {

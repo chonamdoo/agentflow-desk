@@ -185,15 +185,16 @@ export function detectPlainFolder(dir: string): ProjectDetection | null {
   }
 }
 
-export interface RegisteredGithubDisplay {
-  github: GitHubRepo | null;
+export interface RegisteredProjectGit {
+  github?: GitHubRepo | null;
+  defaultBranch?: string | null;
   retry: boolean;
 }
 
 async function inspectProject(
   exec: Exec,
   dir: string,
-): Promise<{ detected: ProjectDetection; display?: RegisteredGithubDisplay }> {
+): Promise<{ detected: ProjectDetection; registeredGit?: RegisteredProjectGit }> {
   const root = await git(exec, dir, ["rev-parse", "--show-toplevel"]);
   const base = baseDetection(dir, root ?? null);
   if (!root) return { detected: base };
@@ -208,13 +209,18 @@ async function inspectProject(
   const gh = remoteUrl ? parseGitHubRemote(remoteUrl) : null;
   const github =
     gh && remoteUrl ? { ...gh, remoteUrl, defaultBranch: defaultBranch ?? "main" } : null;
-  const incomplete =
-    rawRemote === undefined ||
-    (github !== null &&
-      (originHead === undefined || (originHead === null && current === undefined)));
+  const registeredBranch =
+    originHead === undefined || (originHead === null && current === undefined)
+      ? undefined
+      : defaultBranch;
   return {
     detected: { ...base, remoteUrl, currentBranch: current ?? null, defaultBranch, github },
-    display: incomplete ? undefined : { github, retry: !github || originHead === null },
+    registeredGit: {
+      github:
+        rawRemote === undefined || (github && registeredBranch === undefined) ? undefined : github,
+      defaultBranch: registeredBranch,
+      retry: !github || originHead === null,
+    },
   };
 }
 
@@ -223,9 +229,7 @@ export async function detectProject(exec: Exec, dir: string): Promise<ProjectDet
   return (await inspectProject(exec, dir)).detected;
 }
 
-export async function detectRegisteredGithub(exec: Exec, path: string) {
-  const { detected, display } = await inspectProject(exec, path);
-  if (detected.gitRoot && !sameRealPath(detected.gitRoot, path))
-    return { github: null, retry: true };
-  return display;
+export async function detectRegisteredProjectGit(exec: Exec, path: string) {
+  const { detected, registeredGit } = await inspectProject(exec, path);
+  return detected.gitRoot && sameRealPath(detected.gitRoot, path) ? registeredGit : undefined;
 }

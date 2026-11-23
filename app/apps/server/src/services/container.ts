@@ -147,7 +147,7 @@ export interface ServicesOptions {
   afInvoker?: AfInvokerLike;
   afRuntime?: Pick<
     Parameters<typeof createAfRuntime>[0],
-    "db" | "invoker" | "isProjectionReady" | "onBackoffChanged"
+    "db" | "invoker" | "getHostId" | "isProjectionReady" | "onBackoffChanged"
   >;
   log?: (message: string) => void;
 }

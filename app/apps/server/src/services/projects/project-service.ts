@@ -25,7 +25,7 @@ import type { Exec } from "../exec";
 import {
   detectPlainFolder,
   detectProject,
-  detectRegisteredGithub,
+  detectRegisteredProjectGit,
   isDirectory,
   matchesExistingGitHubClone,
   normalizeCloneUrl,
@@ -101,8 +101,8 @@ export class ProjectService {
     return rowToProject(row);
   }
 
-  detectRegisteredGithub(path: string) {
-    return detectRegisteredGithub(this.deps.exec, path);
+  detectRegisteredProjectGit(path: string) {
+    return detectRegisteredProjectGit(this.deps.exec, path);
   }
 
   async create(req: CreateProjectRequest): Promise<CreateProjectResponse> {

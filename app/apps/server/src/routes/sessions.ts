@@ -43,7 +43,7 @@ export function sessionRoutes(
   s: AppServices,
   installToken: string,
   guard?: AfLegacyRouteGuard,
-  refreshProjectDisplay?: (project: ProjectionProjectRecord) => Promise<void>,
+  prepareProjectGit?: (project: ProjectionProjectRecord) => Promise<void>,
 ) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const projectView = () =>
@@ -89,17 +89,21 @@ export function sessionRoutes(
         }
         if (projectToMaterialize) {
           const id = projectToMaterialize.id;
-          let view = projectView();
-          if (view.get(id)?.kind !== "github" && refreshProjectDisplay) {
-            await refreshProjectDisplay(projectToMaterialize);
-            view = projectView();
-            const current = view.projected(id);
-            if (!current) throw notFound(`No project ${id}`, "project_not_found");
-            afGuard.assertCreateSessionAllowed(req, current.path);
-          }
+          await prepareProjectGit?.(projectToMaterialize);
+          const view = projectView();
+          const current = view.projected(id);
+          if (current?.id !== id) throw notFound(`No project ${id}`, "project_not_found");
+          afGuard.assertCreateSessionAllowed(req, current.path);
           const stored = view.storageProject(id);
           if (stored) req.projectId = stored.id;
           else {
+            if (!view.hasProjectGit(current)) {
+              throw new ServiceError(
+                503,
+                "project_git_unavailable",
+                "Project Git metadata is unavailable",
+              );
+            }
             const project = view.get(id);
             if (!project) throw notFound(`No project ${id}`, "project_not_found");
             s.store.append([{ type: "project.created", sessionId: null, payload: { project } }]);

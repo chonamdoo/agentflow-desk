@@ -146,8 +146,8 @@ const doctorResult = {
   timedOut: false,
 };
 
-it.each(["cold", "cached"] as const)(
-  "starts the first regular session with %s GitHub metadata for a CLI-registered repository",
+it.each(["cold", "cached", "transient failure", "local"] as const)(
+  "starts the first regular session with %s Git metadata for a CLI-registered repository",
   async (cache) => {
     const home = mkdtempSync(join(tmpdir(), "codeden-af-first-session-"));
     const db = openDatabase(":memory:");
@@ -167,9 +167,13 @@ it.each(["cold", "cached"] as const)(
       ],
     };
     const gitPending = Promise.withResolvers<Awaited<ReturnType<Exec>>>();
-    const exec = vi.fn<Exec>((command, args, opts) =>
-      args[1] === otherPath ? gitPending.promise : runTool(command, args, opts),
-    );
+    let failOrigin = cache === "transient failure";
+    const timeout = { ...doctorResult, code: null, notFound: false, path: "git", timedOut: true };
+    const exec = vi.fn<Exec>((command, args, opts) => {
+      if (args[1] === otherPath) return gitPending.promise;
+      if (failOrigin && args[2] === "remote") return Promise.resolve(timeout);
+      return runTool(command, args, opts);
+    });
     const { app, wiring, services } = mountAfApi(
       { home, db, projection, exec },
       async ({ argv }) => {
@@ -182,7 +186,8 @@ it.each(["cold", "cached"] as const)(
       mkdirSync(path);
       mkdirSync(otherPath);
       execFileSync("git", ["init", "-q", "--initial-branch=feature"], { cwd: path });
-      const remoteUrl = "git@github.com:Owner/Repo.git";
+      const remoteUrl =
+        cache === "local" ? "git@git.example:Owner/Repo.git" : "git@github.com:Owner/Repo.git";
       execFileSync("git", ["remote", "add", "origin", remoteUrl], { cwd: path });
       execFileSync(
         "git",
@@ -193,10 +198,10 @@ it.each(["cold", "cached"] as const)(
         projection.applySnapshot(board);
         const project = projection.getProjects()[0];
         if (!project) throw new Error("Missing registered project");
-        projection.rememberGithubDisplay(
+        projection.rememberProjectGit(
           project,
           path,
-          await services.projects.detectRegisteredGithub(path),
+          await services.projects.detectRegisteredProjectGit(path),
         );
         exec.mockClear();
       }
@@ -206,28 +211,52 @@ it.each(["cold", "cached"] as const)(
 
       const atStart = vi.fn();
       const start = vi.spyOn(services.sessions, "start").mockImplementation(async (request) => {
-        atStart(services.projects.get(request.projectId ?? ""));
+        atStart(services.projects.get(request.projectId ?? ""), request.workspace);
         return { status: "skipped" };
       });
-      const response = await app.request("/api/sessions", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ projectId: id, provider: "fake", workspace: { mode: "worktree" } }),
-      });
+      const workspace =
+        cache === "local" ? { mode: "worktree", baseRef: "explicit" } : { mode: "worktree" };
+      const startSession = () =>
+        app.request("/api/sessions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ projectId: id, provider: "fake", workspace }),
+        });
+      if (failOrigin) {
+        const seq = services.store.headSeq();
+        const failed = await startSession();
+        expect(failed.status).toBe(503);
+        expect(await failed.json()).toMatchObject({ error: { code: "project_git_unavailable" } });
+        expect(start).not.toHaveBeenCalled();
+        expect(services.projects.list({ includeArchived: true })).toEqual([]);
+        expect(services.store.headSeq()).toBe(seq);
+        expect(projection.getMeta(`github_display:${id}`)).toBeNull();
+        expect(await (await app.request(`/api/projects/${id}`)).json()).toMatchObject({
+          id,
+          path,
+          defaultBranch: "release",
+        });
+        failOrigin = false;
+      }
+      const response = await startSession();
       const expected = {
         id,
         path,
-        kind: "github",
         defaultBranch: "release",
-        github: { owner: "Owner", repo: "Repo", defaultBranch: "release", remoteUrl },
+        ...(cache === "local"
+          ? { kind: "local" }
+          : {
+              kind: "github",
+              github: { owner: "Owner", repo: "Repo", defaultBranch: "release", remoteUrl },
+            }),
       };
       expect(response.status).toBe(200);
       expect(start).toHaveBeenCalledTimes(1);
-      expect(atStart).toHaveBeenCalledWith(expect.objectContaining(expected));
+      expect(atStart).toHaveBeenCalledWith(expect.objectContaining(expected), workspace);
       expect(services.projects.get(id)).toMatchObject(expected);
       expect(
         exec.mock.calls.filter(([, args]) => args[1] === path && args[2] === "rev-parse"),
-      ).toHaveLength(cache === "cold" ? 1 : 0);
+      ).toHaveLength(cache === "cached" ? 0 : cache === "transient failure" ? 2 : 1);
     } finally {
       wiring.stop();
       gitPending.resolve({ ...doctorResult, code: 128, notFound: false, path: "git" });
@@ -278,9 +307,9 @@ it("rebuilds terminal-registered GitHub display from git and publishes it to sna
 
     board.projects.push({ id: expected.id, path, board: { cards: [], runs: [] } });
     await mounted.wiring.projector?.refresh();
-    expect(await (await mounted.app.request(`/api/projects/${expected.id}`)).json()).toMatchObject(
-      expected,
-    );
+    await expect
+      .poll(async () => (await mounted.app.request(`/api/projects/${expected.id}`)).json())
+      .toMatchObject(expected);
     expect(mounted.services.projects.get(expected.id)).toMatchObject(expected);
 
     const updatesBeforeRebuild = mounted.onProjectionUpdated.mock.calls.length;
@@ -288,7 +317,9 @@ it("rebuilds terminal-registered GitHub display from git and publishes it to sna
     await mounted.wiring.projector?.refresh();
     expect(projection.getStats().rebuildCount).toBe(1);
     expect(mounted.onProjectionUpdated).toHaveBeenCalledTimes(updatesBeforeRebuild + 1);
-    expect(await (await mounted.app.request("/api/projects")).json()).toMatchObject([expected]);
+    await expect
+      .poll(async () => (await mounted.app.request("/api/projects")).json())
+      .toMatchObject([expected]);
     const rebuilt = Snapshot.parse(await (await mounted.app.request("/api/snapshot")).json());
     expect(rebuilt.projects).toMatchObject([expected]);
 
@@ -300,10 +331,13 @@ it("rebuilds terminal-registered GitHub display from git and publishes it to sna
     mounted = mountAfApi({ home, db, projection, exec }, invoke);
     mounted.wiring.start();
     await mounted.wiring.projector?.refresh();
-    const projectsResponse = await mounted.app.request("/api/projects");
-    const snapshot = Snapshot.parse(await (await mounted.app.request("/api/snapshot")).json());
-    expect(snapshot.projects).toMatchObject([expected]);
-    expect(await projectsResponse.json()).toMatchObject([expected]);
+    await expect
+      .poll(
+        async () =>
+          Snapshot.parse(await (await mounted.app.request("/api/snapshot")).json()).projects,
+      )
+      .toMatchObject([expected]);
+    expect(await (await mounted.app.request("/api/projects")).json()).toMatchObject([expected]);
     expect(JSON.stringify(projection.dumpSnapshot())).not.toContain("fixture-secret");
     expect(exec.mock.calls.filter(([, args]) => args[2] === "rev-parse")).toHaveLength(1);
     expect(mounted.services.projects.list({ includeArchived: true })).toEqual([]);
@@ -354,9 +388,9 @@ it("retries a transient Git failure and a normal missing origin/HEAD for a regis
     expect(exec).toHaveBeenCalledTimes(1);
 
     time.mockReturnValue(Date.now() + 60_001);
-    expect(await readProjects()).toMatchObject([
-      { id: "registered", kind: "github", defaultBranch: "feature" },
-    ]);
+    await expect
+      .poll(readProjects)
+      .toMatchObject([{ id: "registered", kind: "github", defaultBranch: "feature" }]);
     execFileSync(
       "git",
       ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"],
@@ -369,9 +403,9 @@ it("retries a transient Git failure and a normal missing origin/HEAD for a regis
     ]);
 
     time.mockReturnValue(Date.now() + 60_001);
-    expect(await readProjects()).toMatchObject([
-      { id: "registered", kind: "github", defaultBranch: "release" },
-    ]);
+    await expect
+      .poll(readProjects)
+      .toMatchObject([{ id: "registered", kind: "github", defaultBranch: "release" }]);
     expect(services.store.headSeq()).toBe(seq);
   } finally {
     time.mockRestore();

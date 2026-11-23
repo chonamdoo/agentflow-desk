@@ -162,7 +162,12 @@ it("projects and attaches af workers at startup, forwards exits to the inbox, an
     return session;
   });
   connectRunner(provider);
-  vi.spyOn(HttpListener.prototype, "listen").mockResolvedValue(12346);
+  vi.spyOn(HttpListener.prototype, "listen").mockImplementation(async () => {
+    expect(invoke.mock.calls.filter(([call]) => call.argv[0] === "host")).toMatchObject([
+      [{ argv: ["host", "id"], kind: "read" }],
+    ]);
+    return 12346;
+  });
   const running = await startServer({
     port: 0,
     dataDir: home,
@@ -180,6 +185,7 @@ it("projects and attaches af workers at startup, forwards exits to the inbox, an
   );
   expect(running.projectionDb).toBe(runtime?.projectionDb);
   expect(invoke.mock.calls.filter(([call]) => call.argv.includes("--watch"))).toHaveLength(1);
+  expect(invoke.mock.calls.filter(([call]) => call.argv[0] === "host")).toHaveLength(1);
   await vi.waitFor(() => expect(reply).toHaveBeenCalledWith(expect.stringContaining("af status")), {
     timeout: 12_000,
   });

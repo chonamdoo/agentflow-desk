@@ -27,7 +27,8 @@ export function mountAfApi(
     db,
     projection,
     exec,
-  }: { home: string; db: Database; projection: ProjectionDb; exec?: Exec },
+    bootstrapHost = false,
+  }: { home: string; db: Database; projection: ProjectionDb; exec?: Exec; bootstrapHost?: boolean },
   invoke: AfInvokeFn,
   resolveStateRoot = async () => join(home, "machine"),
 ) {
@@ -38,11 +39,15 @@ export function mountAfApi(
   const log = vi.fn();
   const onProjectionUpdated = vi.fn();
   const wiring = wireAfServer(
-    { projectionDb: projection, afInvoker: { af: invoke, resolveStateRoot } },
+    {
+      projectionDb: projection,
+      afInvoker: { af: invoke, resolveStateRoot },
+      hostId: bootstrapHost ? undefined : "test-host",
+    },
     home,
     {
       log,
-      detectRegisteredGithub: (path) => services.projects.detectRegisteredGithub(path),
+      detectRegisteredProjectGit: (path) => services.projects.detectRegisteredProjectGit(path),
       projectView: (current) =>
         afProjectView(services.projects.list({ includeArchived: true }), current, db.db, store),
       onProjectionUpdated,
@@ -77,8 +82,10 @@ export function mountAfApi(
       tokenCookie: () => "token-cookie",
     },
     getMachineStateRoot: wiring.getMachineStateRoot,
+    hostId: wiring.hostId,
     projectionStatus: wiring.projectionStatus,
     refreshProjectDisplay: wiring.refreshProjectDisplay,
+    prepareProjectGit: wiring.prepareProjectGit,
     getContainment: wiring.getContainment,
     log,
   });

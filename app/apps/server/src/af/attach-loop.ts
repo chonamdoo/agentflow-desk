@@ -21,6 +21,7 @@ export interface AfAttachLoopDeps {
   readonly launcher: Pick<SessionLauncher, "sessionOptions">;
   readonly repo?: SessionRepo;
   readonly stateRoot?: string;
+  readonly getHostId?: () => string;
   readonly isProjectionReady?: () => boolean;
   readonly onBackoffChanged?: () => void;
   readonly log?: (message: string) => void;
@@ -319,6 +320,7 @@ export class AfAttachLoop {
   }
 
   private async resolveLocalHostId(): Promise<string | null> {
+    if (this.deps.getHostId) return this.deps.getHostId() || null;
     if (this.cachedHostId) return this.cachedHostId;
     try {
       const res = await this.deps.invoker.af({

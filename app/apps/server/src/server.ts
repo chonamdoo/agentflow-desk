@@ -116,7 +116,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
 
   const af = wireAfServer(opts, paths.home, {
     log,
-    detectRegisteredGithub: (path) => services.projects.detectRegisteredGithub(path),
+    detectRegisteredProjectGit: (path) => services.projects.detectRegisteredProjectGit(path),
     projectView: (projection) =>
       afProjectView(
         services.projects.list({ includeArchived: true }),
@@ -167,6 +167,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         ? {
             db: projectionDb,
             invoker: af.attachInvoker,
+            getHostId: af.hostId,
             isProjectionReady: () => af.projectionStatus() === "ready",
             onBackoffChanged: () => hub.broadcastResync("projection_updated"),
           }
@@ -261,6 +262,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     getMachineStateRoot: af.getMachineStateRoot,
     projectionStatus: af.projectionStatus,
     refreshProjectDisplay: af.refreshProjectDisplay,
+    prepareProjectGit: af.prepareProjectGit,
     getContainment: af.getContainment,
     onAfterOp: () => {
       void projector?.refresh();
@@ -292,6 +294,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   if (network.store.enabled && !network.store.passwordSet) {
     log("network access is on but no password is set: listening on 127.0.0.1 only");
   }
+  await af.prepareHost();
   port = await listener.listen(opts.port, network.desiredHost());
   baseOrigins = new Set([...loopbackOrigins(port), ...(opts.allowedOrigins ?? [])]);
   const url = `http://127.0.0.1:${port}`;

@@ -537,10 +537,11 @@ function runInTransaction(client: DatabaseSync, fn: () => void): void {
 }
 
 const DISPLAY_PROJECT_LINK_PREFIX = "display_project_link:";
-const GITHUB_DISPLAY_RETRY_MS = 60_000;
-const GithubDisplayCache = z.object({
+const PROJECT_GIT_RETRY_MS = 60_000;
+const ProjectGitCache = z.object({
   path: z.string(),
   github: GitHubRepo.nullable(),
+  defaultBranch: z.string().nullable().optional(),
   retryAfter: z.number().nullable(),
 });
 
@@ -550,6 +551,10 @@ export class ProjectionDb {
   private openedIno: number | null = null;
   private rebuildCount = 0;
   private rebuiltOnOpen = false;
+  private readonly pendingProjectGit = new Map<
+    string,
+    { path: string; github?: GitHubRepo | null; defaultBranch?: string | null; retryAfter: number }
+  >();
   private closed = false;
 
   constructor(dbPath: string) {
@@ -646,6 +651,7 @@ export class ProjectionDb {
             this.client.prepare("DELETE FROM projects WHERE id = ?").run(row.id);
             this.client.prepare("DELETE FROM meta WHERE k = ?").run(`project_board:${row.id}`);
             this.client.prepare("DELETE FROM meta WHERE k = ?").run(`github_display:${row.id}`);
+            this.pendingProjectGit.delete(row.id);
           }
         }
 
@@ -750,16 +756,33 @@ export class ProjectionDb {
     });
   }
 
-  rememberGithubDisplay(
+  rememberProjectGit(
     project: ProjectionProjectRecord,
     canonical: string,
-    display: { github: GitHubRepo | null; retry: boolean } | undefined,
+    display:
+      | { github?: GitHubRepo | null; defaultBranch?: string | null; retry: boolean }
+      | undefined,
   ): void {
-    const github = display
-      ? display.github
-      : (this.getGithubDisplay(project.id, canonical) ?? null);
+    const retryAfter = Date.now() + PROJECT_GIT_RETRY_MS;
     this.withRecovery(() => {
-      this.client
+      if (display?.github === undefined || display.defaultBranch === undefined) {
+        const current = this.client
+          .prepare("SELECT path FROM projects WHERE id = ? AND path = ?")
+          .get(project.id, project.path);
+        if (current) {
+          const previous = this.pendingProjectGit.get(project.id);
+          const pending = previous?.path === canonical ? previous : undefined;
+          this.pendingProjectGit.set(project.id, {
+            path: canonical,
+            github: display?.github === undefined ? pending?.github : display.github,
+            defaultBranch:
+              display?.defaultBranch === undefined ? pending?.defaultBranch : display.defaultBranch,
+            retryAfter,
+          });
+        }
+        return;
+      }
+      const saved = this.client
         .prepare(
           `INSERT INTO meta (k, v) SELECT ?, ? FROM projects WHERE id = ? AND path = ?
            ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
@@ -768,35 +791,43 @@ export class ProjectionDb {
           `github_display:${project.id}`,
           JSON.stringify({
             path: canonical,
-            github,
-            retryAfter: display?.retry === false ? null : Date.now() + GITHUB_DISPLAY_RETRY_MS,
+            github: display.github,
+            defaultBranch: display.defaultBranch,
+            retryAfter: display.retry ? retryAfter : null,
           }),
           project.id,
           project.path,
         );
+      if (saved.changes) this.pendingProjectGit.delete(project.id);
     });
   }
 
-  private readGithubDisplay(
-    id: string,
-    path: string,
-  ): z.infer<typeof GithubDisplayCache> | undefined {
+  private readProjectGit(id: string, path: string) {
     const raw = this.getMeta(`github_display:${id}`);
     if (!raw) return undefined;
     try {
-      const saved = GithubDisplayCache.safeParse(JSON.parse(raw));
+      const saved = ProjectGitCache.safeParse(JSON.parse(raw));
       return saved.success && saved.data.path === path ? saved.data : undefined;
     } catch {
       return undefined;
     }
   }
 
-  getGithubDisplay(id: string, path: string): GitHubRepo | null | undefined {
-    return this.readGithubDisplay(id, path)?.github;
+  getProjectGit(id: string, path: string) {
+    const cached = this.readProjectGit(id, path);
+    const defaultBranch =
+      cached?.defaultBranch === undefined ? cached?.github?.defaultBranch : cached.defaultBranch;
+    if (defaultBranch !== undefined) return { github: cached?.github, defaultBranch, ready: true };
+    const pending = this.pendingProjectGit.get(id);
+    return pending?.path === path
+      ? { github: pending.github, defaultBranch: pending.defaultBranch, ready: false }
+      : undefined;
   }
 
-  needsGithubDisplayRefresh(id: string, path: string): boolean {
-    const cached = this.readGithubDisplay(id, path);
+  needsProjectGitRefresh(id: string, path: string): boolean {
+    const pending = this.pendingProjectGit.get(id);
+    if (pending?.path === path) return Date.now() >= pending.retryAfter;
+    const cached = this.readProjectGit(id, path);
     return !cached || (cached.retryAfter !== null && Date.now() >= cached.retryAfter);
   }
 

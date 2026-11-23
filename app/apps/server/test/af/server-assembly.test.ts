@@ -96,6 +96,7 @@ describe("server af assembly and integration", () => {
   };
 
   beforeEach(async () => {
+    calls.length = 0;
     incompleteCleanup = false;
     home = mkdtempSync(join(tmpdir(), "codeden-af-assembly-"));
     const projectDir = join(home, "my-project");
@@ -125,7 +126,11 @@ describe("server af assembly and integration", () => {
     await removeTree(home);
   });
 
-  it("mounts /api/af/:op and executes operations via afInvoker", async () => {
+  it("bootstraps the host before serving and invokes AF once for the first start", async () => {
+    expect(calls.filter((call) => call.argv[0] === "host")).toMatchObject([
+      { argv: ["host", "id"], kind: "read" },
+    ]);
+    const before = calls.length;
     const res = await fetch(`${server.url}/api/af/start`, {
       method: "POST",
       headers: auth,
@@ -143,8 +148,12 @@ describe("server af assembly and integration", () => {
     const body = (await res.json()) as { requested: string; run: string };
     expect(body.requested).toBe("11111111-1111-1111-1111-111111111111");
     expect(body.run).toBe("run-123");
-    expect(calls.length).toBeGreaterThan(0);
-    expect(calls.some((c) => c.argv.includes("start"))).toBe(true);
+    const actionCalls = calls
+      .slice(before)
+      .filter((call) => call.human || call.argv[0] === "host" || call.argv[0] === "start");
+    expect(actionCalls).toMatchObject([
+      { argv: expect.arrayContaining(["start", "--host", "host-1"]), human: true },
+    ]);
   });
 
   it("exposes /api/af/state with board details and state root", async () => {

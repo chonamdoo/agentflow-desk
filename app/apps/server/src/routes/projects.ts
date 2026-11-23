@@ -13,7 +13,7 @@ import {
 import { Hono } from "hono";
 import { z } from "zod";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
-import type { ProjectionDb } from "../af/projection-db";
+import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import type { AppServices } from "../services/container";
 import { listFolderFiles } from "../services/files/session-files";
@@ -36,7 +36,7 @@ export function projectRoutes(
   s: AppServices,
   guard?: AfLegacyRouteGuard,
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined),
-  refreshProjectDisplay?: () => Promise<void>,
+  refreshProjectDisplay?: (project?: ProjectionProjectRecord) => void,
 ) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const view = () =>
@@ -47,8 +47,8 @@ export function projectRoutes(
       s.store,
     );
   return new Hono()
-    .get("/", queryOf(z.object({ archived: z.enum(["true", "false"]).optional() })), async (c) => {
-      await refreshProjectDisplay?.();
+    .get("/", queryOf(z.object({ archived: z.enum(["true", "false"]).optional() })), (c) => {
+      refreshProjectDisplay?.();
       const projects = view();
       const list = projects.active
         ? projects.list()
@@ -71,10 +71,12 @@ export function projectRoutes(
     .put("/order", jsonBody(ReorderProjectsRequest), (c) =>
       c.json({ projects: s.projects.reorder(c.req.valid("json").projectIds) }),
     )
-    .get("/:id", async (c) => {
-      await refreshProjectDisplay?.();
+    .get("/:id", (c) => {
       const id = c.req.param("id");
-      return c.json(view().get(id) ?? s.projects.get(id));
+      const projects = view();
+      const projected = projects.projected(id);
+      if (projected) refreshProjectDisplay?.(projected);
+      return c.json(projects.get(id) ?? s.projects.get(id));
     })
     .patch("/:id", jsonBody(UpdateProjectRequest), async (c) => {
       const patch = c.req.valid("json");

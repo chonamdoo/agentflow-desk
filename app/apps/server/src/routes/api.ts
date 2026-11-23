@@ -65,7 +65,8 @@ export interface ApiContext {
   afGuard?: AfLegacyRouteGuard;
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   projectionStatus?: () => "pending" | "unavailable" | "ready";
-  refreshProjectDisplay?: (project?: ProjectionProjectRecord) => Promise<void>;
+  refreshProjectDisplay?: (project?: ProjectionProjectRecord) => void;
+  prepareProjectGit?: (project: ProjectionProjectRecord) => Promise<void>;
   getContainment?: ReturnType<typeof createContainmentReader>["cached"];
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
@@ -180,7 +181,7 @@ export function createApi(ctx: ApiContext) {
       .route("/prs", prRoutes(s))
       .route("/github", githubRoutes(s))
       .route("/sessions", sessionGithubRoutes(s))
-      .route("/sessions", sessionRoutes(s, ctx.network.token, afGuard, ctx.refreshProjectDisplay))
+      .route("/sessions", sessionRoutes(s, ctx.network.token, afGuard, ctx.prepareProjectGit))
       .route("/sessions", workbenchRoutes(s, afGuard))
       .route("/sessions", sessionBrowserRoutes(s))
       .route("/browser", browserRoutes(s))

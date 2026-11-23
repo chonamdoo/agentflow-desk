@@ -57,7 +57,7 @@ it("keeps a regular session and project settings on their AF UUIDv7 after same-p
     view.saveLinks();
     expect(store.headSeq()).toBe(seq);
     expect(view.storageIds(secondId)).toEqual([secondId]);
-    expect(view.get(secondId)).toMatchObject({ id: secondId, defaultBranch: "main" });
+    expect(view.get(secondId)).toMatchObject({ id: secondId, defaultBranch: null });
     expect(readStored()).toMatchObject([{ id: firstId, defaultBranch: "release" }]);
     expect(snapshotSessions(app.db).map(view.publicSession)).toMatchObject([
       { id: session.id, projectId: firstId, scope: { projectId: firstId } },

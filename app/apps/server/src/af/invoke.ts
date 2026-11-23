@@ -390,7 +390,7 @@ function appendBounded(current: string, chunk: string, maxChars: number): string
   return combined.slice(combined.length - maxChars);
 }
 
-function raceWithAbort<T>(
+export function raceWithAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
 ): Promise<{ aborted: true } | { aborted: false; value: T }> {
