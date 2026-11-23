@@ -62,10 +62,13 @@ export class PrObserverInbox {
         : 0;
     const delay = Math.min(Math.max(1, remaining + ratePause), 2_147_483_647);
     const timer = setTimeout(() => {
-      if (this.outageTimers.get(state.compositeKey) === timer) {
-        this.outageTimers.delete(state.compositeKey);
+      if (this.outageTimers.get(state.compositeKey) !== timer) return;
+      this.outageTimers.delete(state.compositeKey);
+      try {
+        this.checkOutage(state);
+      } catch (error) {
+        this.deps.log?.(`PR observer outage check failed: ${String(error)}`);
       }
-      this.checkOutage(state);
     }, delay);
     timer.unref();
     this.outageTimers.set(state.compositeKey, timer);

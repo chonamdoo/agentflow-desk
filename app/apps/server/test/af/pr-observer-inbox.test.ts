@@ -20,6 +20,46 @@ describe("M2 C18 AfPrObserver outage inbox and backoff separation", () => {
     fx.close();
   });
 
+  it("recovers on the next poll when an outage timer cannot read its projection", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    vi.setSystemTime(fx.simulatedTime);
+    fx.commitBoard("PR_OPEN");
+    fx.httpConfig = { status: 503 };
+    const log = vi.fn();
+    const raised = vi.fn();
+    const observer = new AfPrObserver(
+      { invoker: fx.fakeAf, db: fx.projDb, fetch: fx.fakeFetch, log, onInboxRaise: raised },
+      { unreachableThresholdMs: 1_000 },
+    );
+    observer.start();
+    try {
+      await observer.tick();
+      expect(fx.httpRequests).toHaveLength(1);
+      expect(observer.getPollState(PR_PROJECT_ID, "run-1")?.consecutiveFailures).toBe(1);
+      const getCard = vi.spyOn(fx.projDb, "getCard").mockImplementationOnce(() => {
+        throw Object.assign(new Error("projection read denied"), { code: "EACCES" });
+      });
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(getCard).toHaveBeenCalledExactlyOnceWith(PR_PROJECT_ID, "c1");
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("projection read denied"));
+      expect(raised).not.toHaveBeenCalled();
+
+      await observer.tick();
+      expect(raised).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ id: `af:${PR_PROJECT_ID}:c1:run-1:pr_unreachable` }),
+      );
+      fx.httpConfig = { status: 200, body: { number: 42, state: "open", merged: false } };
+      await vi.advanceTimersByTimeAsync(58_999);
+      expect(fx.httpRequests).toHaveLength(2);
+      expect(getPrUnreachableInboxItems(observer, fx.projDb)).toEqual([]);
+      expect(raised).toHaveBeenCalledTimes(1);
+    } finally {
+      await observer.stop();
+    }
+  });
+
   it("exponential backoff step by step and independent 10m threshold", async () => {
     fx.commitBoard("PR_OPEN", { merged: false, url: "https://github.com/acme/widgets/pull/42" });
 
