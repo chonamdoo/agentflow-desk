@@ -1306,90 +1306,120 @@ pub fn doctor_all() -> Outcome {
     let self_info = crate::control::self_info_json();
     let machine_sha =
         crate::registry::machine_sha(self_info["sha256"].as_str().unwrap_or_default());
-    let mut projects_json = Vec::new();
+    struct DoctorAllProjectRow {
+        id: String,
+        common: Option<PathBuf>,
+        path: String,
+        pending: Vec<Value>,
+        pinned_str: Option<String>,
+        mismatch: bool,
+        kit: Value,
+    }
+    let mut project_rows: Vec<DoctorAllProjectRow> = Vec::new();
     for (id, registration) in crate::registry::resolve_registrations(&sr, &projects) {
         let proj = &projects[&id];
-        let (pending, pinned_str, mismatch, kit) = match proj.registration_for_display(registration)
-        {
-            Ok(Some(common)) => {
-                let leader =
-                    af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
-                let mut p_entries = Vec::new();
-                match crate::control::pending_request_cleanups(&common) {
-                    Ok(items) => p_entries.extend(items),
-                    Err(e) => {
-                        let msg =
-                            format!("repository control ledger is corrupt or unreadable: {e}");
-                        p_entries.push(json!({"pending": ["control_ledger"], "error": msg}));
+        let (common_opt, pending, pinned_str, mismatch, kit) =
+            match proj.registration_for_display(registration) {
+                Ok(Some(common)) => {
+                    let leader =
+                        af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+                    let mut p_entries = Vec::new();
+                    match crate::control::pending_request_cleanups(&common) {
+                        Ok(items) => p_entries.extend(items),
+                        Err(e) => {
+                            let msg =
+                                format!("repository control ledger is corrupt or unreadable: {e}");
+                            p_entries.push(json!({"pending": ["control_ledger"], "error": msg}));
+                        }
                     }
-                }
-                p_entries.extend(pending_run_cleanup_entries(&leader, &common));
+                    p_entries.extend(pending_run_cleanup_entries(&leader, &common));
 
-                let pin_info = match crate::registry::read_project_json(&common) {
-                    Ok(Some(p)) => {
-                        let active_canon = fs::canonicalize(&sr).unwrap_or(sr.clone());
-                        let pinned_canon =
-                            fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
-                        (
-                            Some(p.state_root.display().to_string()),
-                            active_canon != pinned_canon,
-                        )
-                    }
-                    Ok(None) => (None, false),
-                    Err((error, _)) => {
-                        p_entries.push(json!({"pending": ["project_pin"], "error": error}));
-                        (None, false)
-                    }
-                };
-                let kit = match crate::registry::doctor_kit(&common, &leader, &machine_sha) {
-                    Ok(kit) => kit,
-                    Err((error, _)) => {
-                        p_entries.push(json!({"pending": ["kit"], "error": error}));
-                        json!({
-                            "version": Value::Null,
-                            "digest": Value::Null,
-                            "capabilities": [],
-                            "differs_from_machine": true,
-                            "upgradable": false,
-                        })
-                    }
-                };
-                (p_entries, pin_info.0, pin_info.1, kit)
-            }
-            Ok(None) => continue,
-            Err((error, _)) => (
-                vec![json!({
-                    "pending": ["git_common_dir"],
-                    "error": error,
-                })],
-                None,
-                false,
-                json!({
-                    "version": Value::Null,
-                    "digest": Value::Null,
-                    "capabilities": [],
-                    "differs_from_machine": true,
-                    "upgradable": false,
-                }),
-            ),
-        };
+                    let pin_info = match crate::registry::read_project_json(&common) {
+                        Ok(Some(p)) => {
+                            let active_canon = fs::canonicalize(&sr).unwrap_or(sr.clone());
+                            let pinned_canon =
+                                fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
+                            (
+                                Some(p.state_root.display().to_string()),
+                                active_canon != pinned_canon,
+                            )
+                        }
+                        Ok(None) => (None, false),
+                        Err((error, _)) => {
+                            p_entries.push(json!({"pending": ["project_pin"], "error": error}));
+                            (None, false)
+                        }
+                    };
+                    let kit = match crate::registry::doctor_kit(&common, &leader, &machine_sha) {
+                        Ok(kit) => kit,
+                        Err((error, _)) => {
+                            p_entries.push(json!({"pending": ["kit"], "error": error}));
+                            json!({
+                                "version": Value::Null,
+                                "digest": Value::Null,
+                                "capabilities": [],
+                                "differs_from_machine": true,
+                                "upgradable": false,
+                            })
+                        }
+                    };
+                    (Some(common), p_entries, pin_info.0, pin_info.1, kit)
+                }
+                Ok(None) => continue,
+                Err((error, _)) => (
+                    None,
+                    vec![json!({
+                        "pending": ["git_common_dir"],
+                        "error": error,
+                    })],
+                    None,
+                    false,
+                    json!({
+                        "version": Value::Null,
+                        "digest": Value::Null,
+                        "capabilities": [],
+                        "differs_from_machine": true,
+                        "upgradable": false,
+                    }),
+                ),
+            };
+        project_rows.push(DoctorAllProjectRow {
+            id: proj.id.clone(),
+            common: common_opt,
+            path: crate::registry::display_registry_path(&proj.path).to_owned(),
+            pending,
+            pinned_str,
+            mismatch,
+            kit,
+        });
+    }
+    let project_keys: Vec<(String, Option<PathBuf>)> = project_rows
+        .iter()
+        .map(|row| (row.id.clone(), row.common.clone()))
+        .collect();
+    let (per_project_roles, global_pending) =
+        crate::roles::pending_role_cleanup_for_doctor_all(&sr, &project_keys);
+    let mut projects_json = Vec::with_capacity(project_rows.len());
+    for (mut row, role_pending) in project_rows.into_iter().zip(per_project_roles) {
+        row.pending.extend(role_pending);
         projects_json.push(json!({
-            "id": proj.id,
-            "path": crate::registry::display_registry_path(&proj.path),
-            "project": {"id": proj.id, "registered": true},
-            "pending_cleanup": pending,
-            "kit": kit,
+            "id": row.id,
+            "path": row.path,
+            "project": {"id": row.id, "registered": true},
+            "pending_cleanup": row.pending,
+            "kit": row.kit,
             "state_root": {
                 "resolved": sr.display().to_string(),
                 "source": source,
-                "pinned": pinned_str,
-                "mismatch": mismatch,
+                "pinned": row.pinned_str,
+                "mismatch": row.mismatch,
             }
         }));
     }
     let body = json!({
         "self": self_info,
         "projects": projects_json,
+        "pending_cleanup": global_pending,
     });
     Ok((crate::line(&body), 0))
 }

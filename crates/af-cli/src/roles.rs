@@ -13,7 +13,7 @@ use af_sandbox::supervise::{
     LeafAdmission, LeafCleanupStatus, Limits, PostCleanupReason, ProcessIdentity, StdioMode,
     run_admitted_in_leaf,
 };
-use rustix::fs::{AtFlags, Dir, Mode, OFlags, fsync, open, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, fstat, fsync, open, openat, renameat, unlinkat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -612,7 +612,172 @@ fn acquire_role_lock(
     TimedLock::acquire(&lock_path, owner, timeout, policy)
 }
 
-fn check_role_gate_hold(_state: &Path, _project: &str, _common: Option<&Path>) -> Option<String> {
+fn global_hold_active(state: &Path) -> Result<bool, String> {
+    let dir_fd = match open(
+        state,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(format!("state root {}: {e}", state.display())),
+    };
+    let fd = match openat(
+        &dir_fd,
+        crate::registry::GLOBAL_CONTROL_LEDGER,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err("global control.jsonl is a symlink".to_owned());
+        }
+        Err(e) => return Err(format!("global control.jsonl open: {e}")),
+    };
+    let st = fstat(&fd).map_err(|e| format!("global control.jsonl stat: {e}"))?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return Err("global control.jsonl is not a regular file".to_owned());
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("global control.jsonl read: {e}"))?;
+    if bytes.is_empty() {
+        return Err("global control.jsonl is empty".to_owned());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("global control.jsonl invalid utf-8: {e}"))?;
+    let mut expected_prev =
+        "0000000000000000000000000000000000000000000000000000000000000000".to_owned();
+    let mut last_hold_gen = 0u64;
+    let mut active_hold_gen: Option<u64> = None;
+    let total_lines = text.split('\n').count();
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        if raw_line.is_empty() {
+            if idx + 1 == total_lines {
+                break;
+            }
+            return Err(format!("global control.jsonl line {}: empty line", idx + 1));
+        }
+        let lineno = idx + 1;
+        let expected_seq = lineno as u64;
+        let val: Value = serde_json::from_str(raw_line)
+            .map_err(|e| format!("global control.jsonl line {lineno}: invalid json: {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("global control.jsonl line {lineno}: not an object"))?;
+        let seq = obj
+            .get("seq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("global control.jsonl line {lineno}: missing seq"))?;
+        if seq != expected_seq {
+            return Err(format!(
+                "global control.jsonl line {lineno}: expected seq {expected_seq}, got {seq}"
+            ));
+        }
+        let prev = obj
+            .get("prev_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("global control.jsonl line {lineno}: missing prev_hash"))?;
+        if prev != expected_prev {
+            return Err(format!(
+                "global control.jsonl line {lineno}: prev_hash mismatch"
+            ));
+        }
+        let hash = obj
+            .get("hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("global control.jsonl line {lineno}: missing hash"))?;
+        let mut unsealed = obj.clone();
+        unsealed.remove("hash");
+        let computed =
+            af_core::ledger::sha256_hex(&af_core::ledger::canonical(&Value::Object(unsealed)));
+        if hash != computed {
+            return Err(format!("global control.jsonl line {lineno}: hash mismatch"));
+        }
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("global control.jsonl line {lineno}: missing type"))?;
+        let payload = obj
+            .get("payload")
+            .ok_or_else(|| format!("global control.jsonl line {lineno}: missing payload"))?;
+        if lineno == 1 {
+            if kind != "control.created" {
+                return Err(
+                    "global control.jsonl line 1: first record must be control.created".to_owned(),
+                );
+            }
+            let schema = payload.get("schema").and_then(Value::as_u64).unwrap_or(0);
+            let scope = payload.get("scope").and_then(Value::as_str).unwrap_or("");
+            if schema != 1 || scope != "global" {
+                return Err(format!(
+                    "global control.jsonl line 1: invalid control.created ({schema}, {scope:?})"
+                ));
+            }
+        } else {
+            match kind {
+                "hold.set" => {
+                    let p: crate::control::HoldSet = serde_json::from_value(payload.clone())
+                        .map_err(|e| {
+                            format!("global control.jsonl line {lineno}: invalid hold.set: {e}")
+                        })?;
+                    if p.generation <= last_hold_gen || p.by.is_empty() {
+                        return Err(format!(
+                            "global control.jsonl line {lineno}: invalid hold.set generation or actor"
+                        ));
+                    }
+                    last_hold_gen = p.generation;
+                    active_hold_gen = Some(p.generation);
+                }
+                "hold.cleared" => {
+                    let p: crate::control::HoldCleared = serde_json::from_value(payload.clone())
+                        .map_err(|e| {
+                            format!("global control.jsonl line {lineno}: invalid hold.cleared: {e}")
+                        })?;
+                    if p.generation == 0 {
+                        return Err(format!(
+                            "global control.jsonl line {lineno}: invalid hold.cleared generation"
+                        ));
+                    }
+                    if active_hold_gen == Some(p.generation) {
+                        active_hold_gen = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        expected_prev = hash.to_owned();
+    }
+    Ok(active_hold_gen.is_some())
+}
+
+fn check_role_gate_hold(state: &Path, project: &str, common: Option<&Path>) -> Option<String> {
+    match global_hold_active(state) {
+        Ok(true) => return Some("global hold is active".to_owned()),
+        Ok(false) => {}
+        Err(why) => return Some(format!("global control ledger unreadable: {why}")),
+    }
+    let resolved_common = match common {
+        Some(c) => Some(c.to_path_buf()),
+        None if project != "global" => match crate::registry::active_projects(state) {
+            Ok(projects) => projects
+                .get(project)
+                .and_then(|entry| af_git::common_dir(&entry.path).ok()),
+            Err((why, _)) => return Some(format!("global control ledger unreadable: {why}")),
+        },
+        None => None,
+    };
+    if let Some(repo_common) = resolved_common {
+        match crate::control::read(&repo_common) {
+            Ok(Some(ctl)) if ctl.hold.is_some() => {
+                return Some("repository is on hold".to_owned());
+            }
+            Ok(_) => {}
+            Err(why) => return Some(format!("repository control ledger unreadable: {why}")),
+        }
+    }
     None
 }
 
@@ -936,7 +1101,17 @@ pub fn run_exec_role(opts: &RoleExecOpts) -> Outcome {
         Ok(s) => s,
         Err((msg, rc)) => return scope::refuse(opts.status.as_ref(), "no_scope", rc, msg),
     };
-    let common_canon = current_repo_common_canon(&opts.project, opts.cwd.as_deref());
+    let common_canon =
+        current_repo_common_canon(&opts.project, opts.cwd.as_deref()).or_else(|| {
+            if opts.project == "global" {
+                return None;
+            }
+            crate::registry::active_projects(&state)
+                .ok()?
+                .get(&opts.project)
+                .and_then(|entry| af_git::common_dir(&entry.path).ok())
+                .map(|c| fs::canonicalize(&c).unwrap_or(c))
+        });
     let template = match cgroup::read_scope_json(&state) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => {
@@ -1366,6 +1541,18 @@ fn repo_matches_role(
         .any(|c| c == common || c == common_canon)
 }
 
+fn role_board_row(info: &RoleScopeInspection) -> Value {
+    json!({
+        "role": info.role,
+        "project": info.project,
+        "scope_name": info.scope_name,
+        "state": info.state_label(),
+        "supervisor_alive": info.supervisor_alive,
+        "members": info.members.len(),
+        "leaves": info.leaves,
+    })
+}
+
 pub(crate) fn board_roles_for_repo_ro(common: &Path) -> Vec<Value> {
     let env = af_install::state_root::Env::from_process();
     let Ok(state) = af_install::state_root::state_root(&env) else {
@@ -1384,18 +1571,45 @@ pub(crate) fn board_roles_for_repo_ro(common: &Path) -> Vec<Value> {
         if info.project == "global"
             || repo_matches_role(common, &common_canon, repo_id.as_deref(), &info)
         {
-            rows.push(json!({
-                "role": info.role,
-                "project": info.project,
-                "scope_name": info.scope_name,
-                "state": info.state_label(),
-                "supervisor_alive": info.supervisor_alive,
-                "members": info.members.len(),
-                "leaves": info.leaves,
-            }));
+            rows.push(role_board_row(&info));
         }
     }
     rows
+}
+
+pub(crate) fn global_board_roles_ro(state: &Path) -> Vec<Value> {
+    let root_opt = Root::from_template(state).ok().flatten();
+    let mut rows = Vec::new();
+    for (role, project) in discover_role_pairs_ro(state, root_opt.as_ref()) {
+        if project != "global" {
+            continue;
+        }
+        let info = inspect_role_scope_ro(state, root_opt.as_ref(), &role, &project);
+        rows.push(role_board_row(&info));
+    }
+    rows
+}
+
+fn pending_role_cleanup_entry(info: &RoleScopeInspection) -> Value {
+    let mut pending = Vec::new();
+    if !info.members.is_empty() {
+        pending.push("orphan_members");
+    }
+    if info.cgroup_exists {
+        pending.push("role_scope");
+    }
+    if info.any_receipt {
+        pending.push("role_receipt");
+    }
+    json!({
+        "role": info.role,
+        "project": info.project,
+        "pending": pending,
+        "recovery": [
+            format!("af scope end --role {} --project {}", info.role, info.project),
+            "af reconcile --all",
+        ],
+    })
 }
 
 pub(crate) fn pending_role_cleanup_entries() -> Vec<Value> {
@@ -1410,27 +1624,55 @@ pub(crate) fn pending_role_cleanup_entries() -> Vec<Value> {
         if !info.needs_cleanup() {
             continue;
         }
-        let mut pending = Vec::new();
-        if !info.members.is_empty() {
-            pending.push("orphan_members");
-        }
-        if info.cgroup_exists {
-            pending.push("role_scope");
-        }
-        if info.any_receipt {
-            pending.push("role_receipt");
-        }
-        entries.push(json!({
-            "role": info.role,
-            "project": info.project,
-            "pending": pending,
-            "recovery": [
-                format!("af scope end --role {} --project {}", info.role, info.project),
-                "af reconcile --all",
-            ],
-        }));
+        entries.push(pending_role_cleanup_entry(&info));
     }
     entries
+}
+
+pub(crate) fn pending_role_cleanup_for_doctor_all(
+    state: &Path,
+    projects: &[(String, Option<PathBuf>)],
+) -> (Vec<Vec<Value>>, Vec<Value>) {
+    let root_opt = Root::from_template(state).ok().flatten();
+    let mut per_project: Vec<Vec<Value>> = vec![Vec::new(); projects.len()];
+    let mut global_or_unmatched: Vec<Value> = Vec::new();
+    let project_meta: Vec<(Option<String>, Option<PathBuf>)> = projects
+        .iter()
+        .map(|(_, common_opt)| match common_opt {
+            Some(c) => (
+                read_repo_id_ro(c),
+                Some(fs::canonicalize(c).unwrap_or_else(|_| c.clone())),
+            ),
+            None => (None, None),
+        })
+        .collect();
+    for (role, project) in discover_role_pairs_ro(state, root_opt.as_ref()) {
+        let info = inspect_role_scope_ro(state, root_opt.as_ref(), &role, &project);
+        if !info.needs_cleanup() {
+            continue;
+        }
+        let entry = pending_role_cleanup_entry(&info);
+        let mut matched = false;
+        if info.project != "global" {
+            for (idx, (pid, common_opt)) in projects.iter().enumerate() {
+                let id_match = info.project == *pid;
+                let repo_match = match (common_opt, &project_meta[idx]) {
+                    (Some(common), (repo_id, Some(common_canon))) => {
+                        repo_matches_role(common, common_canon, repo_id.as_deref(), &info)
+                    }
+                    _ => false,
+                };
+                if id_match || repo_match {
+                    per_project[idx].push(entry.clone());
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            global_or_unmatched.push(entry);
+        }
+    }
+    (per_project, global_or_unmatched)
 }
 
 enum ReconcileOneOutcome {
@@ -1533,14 +1775,23 @@ pub(crate) fn reconcile_all_role_scopes(
     let Ok(state) = af_install::state_root::state_root(&env) else {
         return;
     };
-    let root_opt = Root::from_template(&state).ok().flatten();
-    for (role, project) in discover_role_pairs_ro(&state, root_opt.as_ref()) {
-        let info = inspect_role_scope_ro(&state, root_opt.as_ref(), &role, &project);
+    reconcile_all_role_scopes_in_state_root(&state, deadline, all_done, all_pending);
+}
+
+pub(crate) fn reconcile_all_role_scopes_in_state_root(
+    state: &Path,
+    deadline: Instant,
+    all_done: &mut Vec<String>,
+    all_pending: &mut Vec<Value>,
+) {
+    let root_opt = Root::from_template(state).ok().flatten();
+    for (role, project) in discover_role_pairs_ro(state, root_opt.as_ref()) {
+        let info = inspect_role_scope_ro(state, root_opt.as_ref(), &role, &project);
         if !info.needs_cleanup() {
             continue;
         }
         let hint_common = info.receipt_commons.first().map(PathBuf::as_path);
-        match reconcile_one_role_scope(&state, &role, &project, hint_common, deadline) {
+        match reconcile_one_role_scope(state, &role, &project, hint_common, deadline) {
             ReconcileOneOutcome::SkippedAlive => {}
             ReconcileOneOutcome::Cleaned => {
                 let tag = format!("role:{role}:{project}");
@@ -1769,6 +2020,101 @@ mod tests {
             verified_child_signal_targets(&stale_boot_rec, &scope::current_boot_id(), 999_999),
             None
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_role_gate_hold_blocks_repo_global_and_corrupt_ledgers() {
+        let root = std::env::temp_dir().join(format!(
+            "af-k21-hold-test-{}-{}",
+            std::process::id(),
+            crate::start::nonce().unwrap_or_else(|_| "n".to_owned())
+        ));
+        let state = root.join("state");
+        let common = root.join("repo").join(".git");
+        fs::create_dir_all(&state).expect("mkdir state");
+        fs::create_dir_all(common.join("agent-flow")).expect("mkdir agent-flow");
+
+        let seal = |seq: u64, prev: &str, kind: &str, payload: Value| -> (Vec<u8>, String) {
+            let mut obj = serde_json::Map::new();
+            obj.insert("seq".into(), json!(seq));
+            obj.insert("ts".into(), json!("2026-01-01T00:00:00Z"));
+            obj.insert("type".into(), json!(kind));
+            obj.insert("prev_hash".into(), json!(prev));
+            obj.insert("payload".into(), payload);
+            let hash = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&Value::Object(
+                obj.clone(),
+            )));
+            obj.insert("hash".into(), json!(hash));
+            let mut line = af_core::ledger::canonical(&Value::Object(obj));
+            line.push(b'\n');
+            (line, hash)
+        };
+        let genesis_prev = "0".repeat(64);
+
+        assert_eq!(check_role_gate_hold(&state, "p1", Some(&common)), None);
+
+        let (g_line, g_hash) = seal(
+            1,
+            &genesis_prev,
+            "control.created",
+            json!({"schema": 1, "scope": "repo"}),
+        );
+        let (h_line, h_hash) = seal(
+            2,
+            &g_hash,
+            "hold.set",
+            json!({"gen": 1, "mode": "pause", "by": "human"}),
+        );
+        let mut repo_bytes = g_line.clone();
+        repo_bytes.extend_from_slice(&h_line);
+        fs::write(common.join("agent-flow").join("control.jsonl"), &repo_bytes).expect("write");
+        assert!(
+            check_role_gate_hold(&state, "p1", Some(&common))
+                .is_some_and(|why| why.contains("on hold"))
+        );
+
+        let (c_line, _) = seal(3, &h_hash, "hold.cleared", json!({"gen": 1}));
+        repo_bytes.extend_from_slice(&c_line);
+        fs::write(common.join("agent-flow").join("control.jsonl"), &repo_bytes).expect("write");
+        assert_eq!(check_role_gate_hold(&state, "p1", Some(&common)), None);
+
+        let (gg_line, gg_hash) = seal(
+            1,
+            &genesis_prev,
+            "control.created",
+            json!({"schema": 1, "scope": "global"}),
+        );
+        let (gh_line, gh_hash) = seal(
+            2,
+            &gg_hash,
+            "hold.set",
+            json!({"gen": 1, "mode": "pause", "by": "human"}),
+        );
+        let mut global_bytes = gg_line;
+        global_bytes.extend_from_slice(&gh_line);
+        fs::write(state.join("control.jsonl"), &global_bytes).expect("write global");
+        assert!(
+            check_role_gate_hold(&state, "global", None)
+                .is_some_and(|why| why.contains("global hold"))
+        );
+
+        let (gc_line, _) = seal(3, &gh_hash, "hold.cleared", json!({"gen": 1}));
+        global_bytes.extend_from_slice(&gc_line);
+        fs::write(state.join("control.jsonl"), &global_bytes).expect("write global clear");
+        assert_eq!(check_role_gate_hold(&state, "global", None), None);
+
+        fs::write(state.join("control.jsonl"), b"not-json\n").expect("write corrupt global");
+        assert!(check_role_gate_hold(&state, "global", None).is_some());
+
+        let _ = fs::remove_file(state.join("control.jsonl"));
+        fs::write(
+            common.join("agent-flow").join("control.jsonl"),
+            b"corrupt\n",
+        )
+        .expect("write corrupt repo");
+        assert!(check_role_gate_hold(&state, "p1", Some(&common)).is_some());
 
         let _ = fs::remove_dir_all(&root);
     }

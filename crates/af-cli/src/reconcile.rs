@@ -6379,6 +6379,8 @@ fn reconcile_all_in_state_root(
         }
     }
 
+    crate::roles::reconcile_all_role_scopes_in_state_root(sr, dl, &mut all_done, &mut all_pending);
+
     let converged = all_pending.is_empty();
     let body = json!({
         "run": "all",
@@ -6560,6 +6562,7 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
         &mut all_pending,
         &mut unconverged_runs,
     );
+    crate::roles::reconcile_all_role_scopes(dl, &mut all_done, &mut all_pending);
 
     let converged = all_pending.is_empty();
     let body = json!({
@@ -6717,7 +6720,6 @@ fn reconcile_repo_internal(
             }
         }
     }
-    crate::roles::reconcile_all_role_scopes(dl, all_done, all_pending);
 }
 
 #[cfg(test)]

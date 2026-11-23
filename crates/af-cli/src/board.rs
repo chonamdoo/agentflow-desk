@@ -1399,7 +1399,7 @@ pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
         "projects": projects_json,
         "global": {
             "hold": null,
-            "roles": [],
+            "roles": crate::roles::global_board_roles_ro(&sr),
         },
         "state_root": sr.display().to_string(),
         "self": self_info,

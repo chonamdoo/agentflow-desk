@@ -590,9 +590,16 @@ fn gate_role_verb(
         }
     };
     let effective = strip_leading_project_args(args);
-    let verb = effective.first().map(String::as_str);
+    let words: Vec<&str> = effective.iter().map(String::as_str).collect();
+    let verb = words.first().copied();
     let allowed = match role.as_str() {
-        "pm" => matches!(verb, Some("status" | "start")),
+        "pm" => {
+            matches!(verb, Some("status" | "start"))
+                || matches!(
+                    words.as_slice(),
+                    ["composition", "list", "--routing"] | ["kit", "assets", "--list"]
+                )
+        }
         "orchestrator" => matches!(verb, Some("status")),
         _ => false,
     };
@@ -2679,6 +2686,8 @@ mod tests {
             &["status", "--board"][..],
             &["--project", "p1", "status"][..],
             &["start", "--origin", "x"][..],
+            &["composition", "list", "--routing"][..],
+            &["kit", "assets", "--list"][..],
         ] {
             assert_eq!(
                 gate_role_verb(&words(allowed), || Ok(Some("pm".to_owned()))),
@@ -2699,6 +2708,8 @@ mod tests {
             &["reconcile"][..],
             &["--project", "p1", "abort", "--run", "r1"][..],
             &["skill"][..],
+            &["kit", "install"][..],
+            &["composition", "list"][..],
         ] {
             let err = gate_role_verb(&words(forbidden), || Ok(Some("pm".to_owned())))
                 .expect("pm verb must be blocked");

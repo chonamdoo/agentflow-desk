@@ -1,7 +1,7 @@
 """M2 K21: role scopes (`role-pm-*`, `role-orchestrator-*`), verb restriction, and cleanup.
 
-Covers the 9 M0-runnable acceptance tests in design/SPEC/M2.md §3 K21 (stacking the 2 M1
-hold tests on M1 rebase per coordinator #56 Option B):
+Covers the 10 runnable acceptance tests in design/SPEC/M2.md §3 K21 (the remaining
+`test_hold_ends_role_scope` stacks onto M1 K11 `af hold`):
   1. test_pm_leaf_can_start_and_status
   2. test_pm_leaf_cannot_abort_pause_resume_approve_merge_hold
   3. test_role_from_cgroup_not_env
@@ -11,6 +11,7 @@ hold tests on M1 rebase per coordinator #56 Option B):
   7. test_role_is_single
   8. test_role_scope_visible_and_swept
   9. test_pm_leaf_start_does_not_sweep
+ 10. test_role_gate_refuses_on_hold
 """
 
 from __future__ import annotations
@@ -599,7 +600,15 @@ def test_orphan_role_scope_reconciled(tmp_path: Path) -> None:
         assert _pid_alive(orphan_pid)
         assert (sroot / "role-pm-p1" / "session-1").is_dir()
 
-        rec = _af_in_repo(ctx, ["reconcile", "--all"])
+        rec = harness.run_af_env(
+            ["reconcile", "--all"],
+            env={"AF_HUMAN_SURFACE": "1"},
+            cwd=tmp_path,
+            timeout=60.0,
+            binary=ctx.binary,
+            state_root=ctx.state_root,
+            home=ctx.home,
+        )
         assert rec.returncode == 0, rec.stdout + rec.stderr
         harness.wait_until(
             lambda: (not _pid_alive(orphan_pid), f"orphan {orphan_pid} still alive"),
@@ -751,11 +760,48 @@ def test_role_scope_visible_and_swept(tmp_path: Path) -> None:
         pm_rows = [r for r in board["roles"] if r.get("role") == "pm" and r.get("project") == repo_id]
         assert pm_rows and pm_rows[0]["supervisor_alive"] is False and isinstance(pm_rows[0]["members"], int) and pm_rows[0]["members"] >= 1, board
 
+        all_board_res = harness.run_af_env(
+            ["status", "--all", "--board"],
+            env={"AF_HUMAN_SURFACE": "1"},
+            cwd=tmp_path,
+            timeout=60.0,
+            binary=ctx.binary,
+            state_root=ctx.state_root,
+            home=ctx.home,
+        )
+        assert all_board_res.returncode == 0, all_board_res.stdout + all_board_res.stderr
+        all_board = json.loads(all_board_res.stdout.splitlines()[0])
+        global_roles = all_board["global"]["roles"]
+        orch_rows = [r for r in global_roles if r.get("role") == "orchestrator" and r.get("project") == "global"]
+        assert orch_rows and orch_rows[0]["supervisor_alive"] is False and orch_rows[0]["members"] >= 1, all_board
+
         doc_res = _af_in_repo(ctx, ["doctor"])
         assert doc_res.returncode in (0, 1), doc_res.stdout + doc_res.stderr
         doc = json.loads(doc_res.stdout.splitlines()[0])
         pending = doc["doctor"]["pending_cleanup"]
         assert any(p.get("role") == "pm" and p.get("project") == repo_id for p in pending), pending
+
+        doc_all_res = harness.run_af_env(
+            ["doctor", "--all"],
+            env={"AF_HUMAN_SURFACE": "1"},
+            cwd=tmp_path,
+            timeout=60.0,
+            binary=ctx.binary,
+            state_root=ctx.state_root,
+            home=ctx.home,
+        )
+        assert doc_all_res.returncode == 0, doc_all_res.stdout + doc_all_res.stderr
+        doc_all = json.loads(doc_all_res.stdout.splitlines()[0])
+        proj_pending = [
+            item
+            for proj in doc_all["projects"]
+            for item in proj.get("pending_cleanup", [])
+        ]
+        assert any(p.get("role") == "pm" and p.get("project") == repo_id for p in proj_pending), doc_all
+        assert any(
+            p.get("role") == "orchestrator" and p.get("project") == "global"
+            for p in doc_all["pending_cleanup"]
+        ), doc_all
 
         sweep_trigger = _af_in_repo(
             ctx,
@@ -772,7 +818,15 @@ def test_role_scope_visible_and_swept(tmp_path: Path) -> None:
         )
         assert (sroot / "role-orchestrator-global").is_dir()
 
-        rec_all = _af_in_repo(ctx, ["reconcile", "--all"])
+        rec_all = harness.run_af_env(
+            ["reconcile", "--all"],
+            env={"AF_HUMAN_SURFACE": "1"},
+            cwd=tmp_path,
+            timeout=60.0,
+            binary=ctx.binary,
+            state_root=ctx.state_root,
+            home=ctx.home,
+        )
         assert rec_all.returncode == 0, rec_all.stdout + rec_all.stderr
         harness.wait_until(
             lambda: (
@@ -886,5 +940,80 @@ Path(out_path).write_text(json.dumps({"rc": res.returncode, "out": res.stdout, "
         assert doc_after.returncode in (0, 1), doc_after.stdout + doc_after.stderr
         pending_after = json.loads(doc_after.stdout.splitlines()[0])["doctor"]["pending_cleanup"]
         assert not any(p.get("run") == dirty_run for p in pending_after), pending_after
+    finally:
+        _cleanup(ctx, sroot)
+
+
+def test_role_gate_refuses_on_hold(tmp_path: Path) -> None:
+    seam_bin = harness.seam_af_bin()
+    ctx, sroot, _ = _setup_scoped_repo(tmp_path, binary=seam_bin, name="k21-t10")
+    marker = tmp_path / "hold_gate_ran.txt"
+    try:
+        set_hold = _af_in_repo(ctx, ["__test_set_repo_hold", "pause"], binary=seam_bin)
+        assert set_hold.returncode == 0, set_hold.stdout + set_hold.stderr
+
+        refused = _af_in_repo(
+            ctx,
+            [
+                "scope",
+                "exec",
+                "--role",
+                "pm",
+                "--project",
+                "p1",
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).write_text('ran', encoding='utf-8')",
+            ],
+            binary=seam_bin,
+        )
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+        assert "on_hold" in (refused.stdout + refused.stderr), refused.stdout + refused.stderr
+        assert not marker.exists()
+        assert not (sroot / "role-pm-p1").exists()
+
+        bypassed = _af_in_repo(
+            ctx,
+            [
+                "scope",
+                "exec",
+                "--role",
+                "pm",
+                "--project",
+                "p1",
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).write_text('bypassed', encoding='utf-8')",
+            ],
+            env={"AF_TEST_DISABLE": "role_gate_hold"},
+            binary=seam_bin,
+        )
+        assert bypassed.returncode == 0, bypassed.stdout + bypassed.stderr
+        assert marker.read_text(encoding="utf-8") == "bypassed"
+        marker.unlink()
+
+        cleared = _af_in_repo(ctx, ["__test_set_repo_hold", "clear"], binary=seam_bin)
+        assert cleared.returncode == 0, cleared.stdout + cleared.stderr
+
+        allowed = _af_in_repo(
+            ctx,
+            [
+                "scope",
+                "exec",
+                "--role",
+                "pm",
+                "--project",
+                "p1",
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).write_text('after-clear', encoding='utf-8')",
+            ],
+            binary=seam_bin,
+        )
+        assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+        assert marker.read_text(encoding="utf-8") == "after-clear"
     finally:
         _cleanup(ctx, sroot)
