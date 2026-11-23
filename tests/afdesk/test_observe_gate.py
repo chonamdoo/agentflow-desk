@@ -1696,7 +1696,12 @@ def test_secret_shaped_observe_id_is_redacted_without_blocking_green(tmp_path: P
     )
     assert summary.returncode == 0, summary.stderr
     assert label not in summary.stdout + summary.stderr
-    assert json.loads(summary.stdout)["summary"]["observed"] == observed
+    expected_summary = (
+        [{"gate": "public", "outcome": "green", "flaky": None}]
+        if with_public_gate
+        else [{"gate": marker, "outcome": "fail", "flaky": None}]
+    )
+    assert json.loads(summary.stdout)["summary"]["observed"] == expected_summary
 
 
 def test_stack_commands_resolve_gate_modes_in_local_overrides(tmp_path: Path):
