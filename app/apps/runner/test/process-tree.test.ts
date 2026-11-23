@@ -418,12 +418,85 @@ describe("killTree on POSIX", () => {
       posixTable: async () =>
         signals.length === 0
           ? [root]
-          : [{ pid: 300, ppid: 1, startedAt: 12_000, pgid: 100, sessionId: "100" }],
+          : [{ pid: 300, ppid: 1, startedAt: null, pgid: 100, sessionId: "100" }],
       killProcess: () => {},
       signal: (pid, signal) => signals.push([pid, signal]),
     };
     expect(await killTree(100, 0, undefined, { ops, waitForTreeMs: 0 })).toBe(false);
     expect(signals).toEqual([[-100, "SIGTERM"]]);
+  });
+
+  it.each([100, 300])("cleans the only surviving session member in group %s", async (pgid) => {
+    const root = {
+      pid: 100,
+      ppid: 1,
+      pgid: 100,
+      startedAt: 10_000,
+      sessionId: "100",
+      sessionLeader: true,
+    };
+    const child = { pid: 300, ppid: 1, pgid, startedAt: 20_000, sessionId: "100" };
+    const other = { ...child, pid: 400, pgid: 400, sessionId: "400" };
+    const signals: Array<[number, NodeJS.Signals]> = [];
+    let current: PosixProcessEntry[] = [root, other];
+    let now = 20_000;
+    const ops: KillTreeOps = {
+      platform: "darwin",
+      isAlive: (pid) => current.some((row) => row.pid === pid),
+      isGroupAlive: (group) => current.some((row) => row.pgid === group),
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable: async () => [],
+      posixTable: async () => current,
+      killProcess: () => {},
+      signal: (pid, signal) => {
+        signals.push([pid, signal]);
+        current = signal === "SIGTERM" ? [child, other] : [other];
+      },
+    };
+    expect(await killTree(root.pid, 0, undefined, { ops, waitForTreeMs: 500 })).toBeUndefined();
+    expect(signals).toEqual([
+      [-root.pid, "SIGTERM"],
+      [child.pid, "SIGKILL"],
+    ]);
+    expect(current).toEqual([other]);
+  });
+
+  it("does not kill an unverified session member after a gap in observing the leader", async () => {
+    const root = {
+      pid: 100,
+      ppid: 1,
+      pgid: 100,
+      startedAt: 10_000,
+      sessionId: "100",
+      sessionLeader: true,
+    };
+    const afterGap = { pid: 300, ppid: 1, pgid: 100, startedAt: 20_000, sessionId: "100" };
+    const signals: Array<[number, NodeJS.Signals]> = [];
+    let now = 25_000;
+    const ops: KillTreeOps = {
+      platform: "darwin",
+      isAlive: (pid) => pid === afterGap.pid,
+      isGroupAlive: () => true,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable: async () => [],
+      posixTable: async () => [afterGap],
+      killProcess: () => {},
+      signal: (pid, signal) => signals.push([pid, signal]),
+    };
+    const cleanup = {
+      previous: { root, known: [root], rootObservedAt: 15_000 },
+      save: () => {},
+    };
+    expect(await killTree(root.pid, 0, undefined, { ops, waitForTreeMs: 500, cleanup })).toBe(
+      false,
+    );
+    expect(signals).toEqual([]);
   });
 
   it.each([100, 400])(

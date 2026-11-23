@@ -46,7 +46,9 @@ beforeEach(() => {
 afterEach(async () => {
   await runner?.close();
   runner = undefined;
-  for (const child of children.splice(0)) child.kill("SIGKILL");
+  for (const child of children.splice(0)) {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }
   removeDir(home);
 });
 
@@ -64,7 +66,9 @@ const lockOf = (over: Partial<RunnerLock>): RunnerLock => ({
 
 async function closedPort(): Promise<number> {
   const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const listening = once(server, "listening");
+  server.listen(0, "127.0.0.1");
+  await listening;
   const { port } = server.address() as { port: number };
   await new Promise<void>((resolve) => server.close(() => resolve()));
   return port;
@@ -83,14 +87,22 @@ function scriptPath(directory: string, filename: string): string {
   return path;
 }
 
-function idleProcess(args: string[]): ChildProcess {
+async function idleProcess(args: string[]): Promise<ChildProcess> {
   const dummyDir = mkdtempSync(join(home, "dummy-"));
   const dummy = join(dummyDir, "runner.js");
-  writeFileSync(dummy, "setInterval(() => {}, 1000);");
+  writeFileSync(dummy, 'setInterval(() => {}, 1000); process.send("ready");');
   const child = spawn(process.execPath, [dummy, ...args], {
-    stdio: "ignore",
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
   children.push(child);
+  const message = await Promise.race([
+    once(child, "message").then(([value]) => value),
+    once(child, "exit").then(([code, signal]) => {
+      throw new Error(`Idle runner exited before it was ready (${code ?? signal})`);
+    }),
+  ]);
+  expect(message).toBe("ready");
+  child.disconnect();
   return child;
 }
 
@@ -969,20 +981,19 @@ describe("starting beside a runner that does not answer (#588)", () => {
   });
 
   it("stops the lock's runner when it is alive but silent", async () => {
-    const hung = idleProcess(["--home", home]);
+    const hung = await idleProcess(["--home", home]);
     const exited = new Promise((resolve) => hung.once("exit", resolve));
-    await waitUntil(() => hung.pid !== undefined && isAlive(hung.pid));
     const lock = lockOf({ pid: hung.pid, port: await closedPort() });
     writeLockFile(lock);
 
     runner = await startRunner({ home, enableFakeProvider: true });
+    expect(isAlive(hung.pid ?? 0)).toBe(false);
     await exited;
     expect(readLock(runner.lockFile)?.token).toBe(runner.token);
   });
 
   it("leaves a process alone that only reused the lock's pid", async () => {
-    const other = idleProcess(["--home", join(home, "elsewhere")]);
-    await waitUntil(() => other.pid !== undefined && isAlive(other.pid));
+    const other = await idleProcess(["--home", join(home, "elsewhere")]);
     const lock = lockOf({
       pid: other.pid,
       port: await closedPort(),
@@ -995,7 +1006,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
   });
 
   it("keeps the published lock when a live previous process cannot be identified", async () => {
-    const child = idleProcess(["--home", home]);
+    const child = await idleProcess(["--home", home]);
     const lock = lockOf({ pid: child.pid });
     writeLockFile(lock);
     const processTable = vi.spyOn(table, "processTable").mockResolvedValueOnce([]);
@@ -1012,7 +1023,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
   });
 
   it("aborts when the lock generation changes as the previous process exits", async () => {
-    const hung = idleProcess(["--home", home]);
+    const hung = await idleProcess(["--home", home]);
     const exited = once(hung, "exit");
     writeLockFile(lockOf({ pid: hung.pid }));
     const processTable = vi.spyOn(table, "processTable").mockResolvedValueOnce([
@@ -1065,7 +1076,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
   });
 
   it("reclaims an empty claim whose creator exited", async () => {
-    const creator = idleProcess(["--home", home]);
+    const creator = await idleProcess(["--home", home]);
     const exited = once(creator, "exit");
     const lockFile = join(home, "runner", "runner.json");
     mkdirSync(join(home, "runner"), { recursive: true });
@@ -1087,8 +1098,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
   });
 
   it("refuses to start when stopping previous runner times out or fails", async () => {
-    const hung = idleProcess(["--home", home]);
-    await waitUntil(() => hung.pid !== undefined && isAlive(hung.pid));
+    const hung = await idleProcess(["--home", home]);
     const lock = lockOf({ pid: hung.pid, port: await closedPort() });
     writeLockFile(lock);
 
@@ -1102,9 +1112,127 @@ describe("starting beside a runner that does not answer (#588)", () => {
     }
   });
 
+  it.each(["takeover", "stop"])("retries pending tree cleanup started by %s", async (initiator) => {
+    const lockFile = join(home, "runner", "runner.json");
+    const root = {
+      pid: 500_000,
+      ppid: 1,
+      pgid: 500_000,
+      sessionId: "500000",
+      sessionLeader: true,
+      startedAt: Date.now() - 1_000,
+    };
+    const late = {
+      pid: root.pid + 1,
+      ppid: 1,
+      pgid: root.pid,
+      sessionId: root.sessionId,
+      startedAt: Date.now(),
+    };
+    const unrelated = { ...late, pid: late.pid + 1, sessionId: "other", pgid: late.pid + 1 };
+    const reused = { ...root, startedAt: late.startedAt + 1 };
+    const lock = lockOf({ pid: root.pid });
+    writeLockFile(lock);
+    let rows: tree.PosixProcessEntry[] = [root, unrelated];
+    let now = Date.now();
+    let canExit = false;
+    const signals: Array<[number, NodeJS.Signals]> = [];
+    const ops: tree.KillTreeOps = {
+      platform: "darwin",
+      isAlive: (pid) => rows.some((row) => row.pid === pid),
+      isGroupAlive: (pgid) => rows.some((row) => row.pgid === pgid),
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable: async () => [],
+      posixTable: async () => rows,
+      killProcess: () => {},
+      signal: (pid, signal) => {
+        signals.push([pid, signal]);
+        if (pid === -root.pid && signal === "SIGTERM") rows = [late, unrelated];
+        if (pid === late.pid && signal === "SIGKILL" && canExit) rows = [unrelated];
+      },
+    };
+    const alive = vi.spyOn(tree, "isAlive").mockImplementation(ops.isAlive);
+    const start = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(root.startedAt);
+    const health = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Runner is silent"));
+    const lookup = vi.spyOn(table, "processTable").mockResolvedValue([
+      {
+        ...root,
+        argv: [process.execPath, "runner.js", "--home", home],
+        exe: null,
+        commandLine: null,
+        cwd: null,
+      },
+    ]);
+    const killTree = tree.killTree;
+    const kill = vi
+      .spyOn(tree, "killTree")
+      .mockImplementation((pid, grace, verify, options) =>
+        killTree(pid, grace, verify, { ...options, ops }),
+      );
+    try {
+      if (initiator === "stop") {
+        writeFileSync(
+          `${lockFile}.shutdown`,
+          JSON.stringify({
+            generation: createHash("sha256").update(lock.token).digest("hex"),
+            deadline: Date.now() - 1,
+          }),
+        );
+        await expect(stopRunner(lockFile)).resolves.toBeUndefined();
+      } else {
+        await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+          "Failed to stop previous runner",
+        );
+      }
+      expect(readLock(lockFile)).toEqual(lock);
+      expect(existsSync(`${lockFile}.cleanup`)).toBe(true);
+      expect(existsSync(`${lockFile}.claim`)).toBe(false);
+      expect(signals).toEqual([
+        [-root.pid, "SIGTERM"],
+        [late.pid, "SIGKILL"],
+      ]);
+
+      rows = [reused, late, unrelated];
+      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "process identity changed",
+      );
+      expect(signals).toHaveLength(2);
+      expect(readLock(lockFile)).toEqual(lock);
+
+      rows = [late, unrelated];
+      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "Failed to stop previous runner",
+      );
+      expect(signals).toHaveLength(3);
+      canExit = true;
+      const ownership = await assertSingleInstance(lockFile, home);
+      try {
+        expect(existsSync(`${lockFile}.cleanup`)).toBe(false);
+        expect(rows).toEqual([unrelated]);
+        expect(signals).toEqual([
+          [-root.pid, "SIGTERM"],
+          [late.pid, "SIGKILL"],
+          [late.pid, "SIGKILL"],
+          [late.pid, "SIGKILL"],
+        ]);
+        expect(lookup).toHaveBeenCalledExactlyOnceWith(root.pid);
+      } finally {
+        ownership.release();
+      }
+    } finally {
+      kill.mockRestore();
+      lookup.mockRestore();
+      health.mockRestore();
+      start.mockRestore();
+      alive.mockRestore();
+    }
+  });
+
   it("reclaims a stale claim whose pid was reused by another process", async () => {
-    const other = idleProcess(["--home", join(home, "elsewhere")]);
-    await waitUntil(() => other.pid !== undefined && isAlive(other.pid));
+    const other = await idleProcess(["--home", join(home, "elsewhere")]);
     const lockFile = join(home, "runner", "runner.json");
     mkdirSync(join(home, "runner"), { recursive: true });
     const claimFile = `${lockFile}.claim`;
@@ -1132,7 +1260,7 @@ describe("starting beside a runner that does not answer (#588)", () => {
   });
 
   it("waits on a claim whose live creator matches pid and startedAt", async () => {
-    const creator = idleProcess(["--home", home]);
+    const creator = await idleProcess(["--home", home]);
     await waitUntil(() => creator.pid !== undefined && isAlive(creator.pid));
     const actualStart = await tree.getProcessStartTime(creator.pid ?? 0);
     expect(actualStart).not.toBeNull();
@@ -1375,21 +1503,19 @@ describe("rejecting sessions and connections while runner closes", () => {
 
 describe("stopRunner forced takeover identity", () => {
   it("kills a hung runner only when entrypoint, --home, and start time match the lock", async () => {
-    const hung = idleProcess(["--home", home]);
+    const hung = await idleProcess(["--home", home]);
     const exited = once(hung, "exit");
-    await waitUntil(() => hung.pid !== undefined && isAlive(hung.pid));
     const lockFile = join(home, "runner", "runner.json");
     writeLockFile(lockOf({ pid: hung.pid, port: await closedPort() }));
 
     const result = await stopRunner(lockFile, 50);
-    await exited;
     expect(result).toBe(hung.pid);
+    await exited;
     expect(existsSync(lockFile)).toBe(false);
   });
 
   it("refuses to kill a process whose command line belongs to another home", async () => {
-    const other = idleProcess(["--home", join(home, "elsewhere")]);
-    await waitUntil(() => other.pid !== undefined && isAlive(other.pid));
+    const other = await idleProcess(["--home", join(home, "elsewhere")]);
     const lockFile = join(home, "runner", "runner.json");
     const lock = lockOf({ pid: other.pid, port: await closedPort() });
     writeLockFile(lock);
@@ -1401,8 +1527,7 @@ describe("stopRunner forced takeover identity", () => {
   });
 
   it("aborts forced kill if the lock generation changed before killTree runs", async () => {
-    const hung = idleProcess(["--home", home]);
-    await waitUntil(() => hung.pid !== undefined && isAlive(hung.pid));
+    const hung = await idleProcess(["--home", home]);
     const lockFile = join(home, "runner", "runner.json");
     const lock = lockOf({ pid: hung.pid, port: await closedPort() });
     writeLockFile(lock);
@@ -1565,6 +1690,7 @@ describe("stopRunner forced takeover identity", () => {
       await expect(followUp).resolves.toBeUndefined();
       expect(kill).toHaveBeenCalledExactlyOnceWith(lock.pid, 2_000, expect.any(Function), {
         waitForTreeMs: 5_000,
+        cleanup: expect.objectContaining({ save: expect.any(Function) }),
       });
       expect(health).not.toHaveBeenCalled();
     } finally {

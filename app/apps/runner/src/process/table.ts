@@ -133,8 +133,13 @@ function powershell(script: string): string[] {
   return ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded];
 }
 
-async function windowsTable(): Promise<ProcessRow[]> {
-  const args = ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_QUERY];
+async function windowsTable(pid?: number): Promise<ProcessRow[]> {
+  const query =
+    pid === undefined
+      ? WINDOWS_QUERY
+      : WINDOWS_QUERY.replace("Win32_Process |", `Win32_Process -Filter "ProcessId = ${pid}" |`);
+  const args = ["-NoProfile", "-NonInteractive", "-Command", query];
+  if (pid !== undefined) return run("powershell.exe", args).then(parseWindowsTable);
   const [rows, cwds] = await Promise.all([
     run("powershell.exe", args).then(parseWindowsTable),
     // Best effort, like lsof: without them processes are still matched by executable and
@@ -272,8 +277,8 @@ function identity(pid, includeZombie) {
 }
 
 function run(argv) {
-  const atSpawn = argv.length > 0;
-  const pids = atSpawn ? [Number(argv[0])] : listPids(PROC_ALL_PIDS, 0);
+  const atSpawn = argv[1] === "spawn";
+  const pids = argv.length ? [Number(argv[0])] : listPids(PROC_ALL_PIDS, 0);
   return JSON.stringify(pids.map(pid => identity(pid, atSpawn)).filter(row => row !== null));
 }
 `;
@@ -281,21 +286,27 @@ function run(argv) {
 const DARWIN_IDENTITY_COMMAND = "/usr/bin/osascript";
 const DARWIN_IDENTITY_ARGS = ["-l", "JavaScript", "-e", DARWIN_IDENTITY_QUERY, "--"];
 
-export async function darwinProcessIdentities(): Promise<ProcessIdentity[]> {
-  return JSON.parse(await run(DARWIN_IDENTITY_COMMAND, DARWIN_IDENTITY_ARGS, 15_000));
+export async function darwinProcessIdentities(pid?: number): Promise<ProcessIdentity[]> {
+  const args = pid === undefined ? DARWIN_IDENTITY_ARGS : [...DARWIN_IDENTITY_ARGS, String(pid)];
+  return JSON.parse(await run(DARWIN_IDENTITY_COMMAND, args, 15_000));
 }
 
 export function darwinProcessIdentityAtSpawn(pid: number): ProcessIdentity | undefined {
-  const output = execFileSync(DARWIN_IDENTITY_COMMAND, [...DARWIN_IDENTITY_ARGS, String(pid)], {
-    encoding: "utf8",
-    timeout: 1_000,
-  });
+  const output = execFileSync(
+    DARWIN_IDENTITY_COMMAND,
+    [...DARWIN_IDENTITY_ARGS, String(pid), "spawn"],
+    {
+      encoding: "utf8",
+      timeout: 1_000,
+    },
+  );
   return (JSON.parse(output) as ProcessIdentity[])[0];
 }
 
 /** Linux: everything from /proc (entries of other users' processes may be unreadable). */
-async function linuxTable(): Promise<ProcessRow[]> {
-  const rows = await linuxProcessIdentities();
+async function linuxTable(pid?: number): Promise<ProcessRow[]> {
+  const target = pid === undefined ? null : await linuxProcessIdentity(pid);
+  const rows = pid === undefined ? await linuxProcessIdentities() : target ? [target] : [];
   return Promise.all(
     rows.map(async (row) => {
       const dir = `/proc/${row.pid}`;
@@ -306,7 +317,7 @@ async function linuxTable(): Promise<ProcessRow[]> {
         ...row,
         exe: await readlink(`${dir}/exe`).catch(() => null),
         commandLine: argv ? argv.join(" ") : null,
-        cwd: await readlink(`${dir}/cwd`).catch(() => null),
+        cwd: pid === undefined ? await readlink(`${dir}/cwd`).catch(() => null) : null,
         argv,
       };
     }),
@@ -356,13 +367,15 @@ export function parseLsofCwds(output: string): Map<number, string> {
 }
 
 /** macOS and other POSIX systems: `ps` for command lines, `lsof` (best effort) for cwds. */
-async function psTable(): Promise<ProcessRow[]> {
-  const identities = () => darwinProcessIdentities().catch(() => []);
+async function psTable(pid?: number): Promise<ProcessRow[]> {
+  const identities = () => darwinProcessIdentities(pid).catch(() => []);
   const darwin = process.platform === "darwin";
   const before = darwin ? await identities() : [];
-  const output = await run("/bin/ps", ["-A", "-ww", "-o", "pid=,ppid=,lstart=,command="]);
+  const selection = pid === undefined ? ["-A"] : ["-p", String(pid)];
+  const output = await run("/bin/ps", [...selection, "-ww", "-o", "pid=,ppid=,lstart=,command="]);
   const after = darwin ? await identities() : [];
   const rows = parsePsTable(output, darwin ? { before, after } : undefined);
+  if (pid !== undefined) return rows;
   // lsof exits non-zero when it can't read some processes; what it could read still counts.
   const cwds = await run("lsof", ["-nP", "-d", "cwd", "-Fpn"], 20_000, true)
     .then(parseLsofCwds)
@@ -371,8 +384,8 @@ async function psTable(): Promise<ProcessRow[]> {
 }
 
 /** The system process table with executables, command lines, start times and (POSIX) cwds. */
-export function processTable(): Promise<ProcessRow[]> {
-  if (process.platform === "win32") return windowsTable();
-  if (process.platform === "linux") return linuxTable();
-  return psTable();
+export function processTable(pid?: number): Promise<ProcessRow[]> {
+  if (process.platform === "win32") return windowsTable(pid);
+  if (process.platform === "linux") return linuxTable(pid);
+  return psTable(pid);
 }

@@ -103,8 +103,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   }
 
   private async locatedExecutable(): Promise<ResolvedCommand | undefined> {
-    if (!this.options.executable) await ensureLocated("claude", CLAUDE_MIN_VERSION);
-    return this.executable();
+    return this.options.executable ?? (await ensureLocated("claude", CLAUDE_MIN_VERSION)).command;
   }
 
   /** Finds a working copy (validating each one), so a broken shim never wins. */

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { extname, join, resolve, win32 } from "node:path";
 import {
   type Artifact,
@@ -67,7 +67,17 @@ export class ArtifactService {
     const relative = `${folder}/${id}${suffix}`;
     const absolute = resolveInside(this.dir, relative);
     mkdirSync(join(this.dir, folder), { recursive: true });
-    writeFileSync(absolute, input.bytes);
+    const fd = openSync(absolute, "wx");
+    try {
+      try {
+        writeFileSync(fd, input.bytes);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      rmSync(absolute, { force: true });
+      throw error;
+    }
     return {
       id,
       kind: input.kind,
@@ -164,7 +174,12 @@ export class ArtifactService {
     owner: { sessionId: string | null; projectId: string | null },
   ): UserInput {
     const prepared = this.prepareAttachments(input, owner);
-    this.store.append(prepared.events);
+    try {
+      this.store.append(prepared.events);
+    } catch (error) {
+      this.discardUncommitted(prepared.events);
+      throw error;
+    }
     return prepared.input;
   }
 
@@ -207,17 +222,30 @@ export class ArtifactService {
       }
     }
     const events: ArtifactCreated[] = [];
-    const attachments = input.attachments.map((a, i): Attachment => {
-      const upload = uploads[i];
-      if (!upload) return a;
-      const artifact = this.write(upload);
-      events.push(artifactCreated(artifact));
-      const source = { type: "artifact" as const, artifactId: artifact.id };
-      return a.type === "file"
-        ? { ...a, path: artifact.name, name: artifact.name, source }
-        : { ...a, source };
-    });
-    return { input: { ...input, attachments }, events };
+    try {
+      const attachments = input.attachments.map((a, i): Attachment => {
+        const upload = uploads[i];
+        if (!upload) return a;
+        const artifact = this.write(upload);
+        events.push(artifactCreated(artifact));
+        const source = { type: "artifact" as const, artifactId: artifact.id };
+        return a.type === "file"
+          ? { ...a, path: artifact.name, name: artifact.name, source }
+          : { ...a, source };
+      });
+      return { input: { ...input, attachments }, events };
+    } catch (error) {
+      this.discardUncommitted(events);
+      throw error;
+    }
+  }
+
+  discardUncommitted(events: ArtifactCreated[]): void {
+    for (const {
+      payload: { artifact },
+    } of events) {
+      if (!this.find(artifact.id)) rmSync(this.filePath(artifact), { force: true });
+    }
   }
 
   /**

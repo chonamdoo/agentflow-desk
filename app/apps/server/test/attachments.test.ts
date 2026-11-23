@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -19,6 +19,11 @@ import { SessionRepo } from "../src/services/sessions/repo";
 import { SessionService, type SessionServiceDeps } from "../src/services/sessions/session-service";
 import { sampleSession } from "./helpers";
 import { removeTree } from "./support/remove-tree";
+
+vi.mock(import("node:fs"), async (load) => {
+  const fs = await load();
+  return { ...fs, writeFileSync: vi.fn(fs.writeFileSync) };
+});
 
 const PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -139,8 +144,56 @@ describe("new session attachments", () => {
       input,
       ...(queued ? { conflict: { resolution: "wait" } } : {}),
     });
-    return { repo, launch, start: () => service.start(req) };
+    return { repo, launch, start: () => service.start(req), service };
   }
+
+  function storedFiles() {
+    if (!existsSync(artifactsDir)) return [];
+    return readdirSync(artifactsDir, { recursive: true, withFileTypes: true }).filter((entry) =>
+      entry.isFile(),
+    );
+  }
+
+  it("removes complete and partial files when a later attachment write runs out of space", async () => {
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+    vi.mocked(writeFileSync)
+      .mockImplementationOnce(fs.writeFileSync)
+      .mockImplementationOnce((fd) => {
+        fs.writeFileSync(fd, "partial bytes");
+        throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+      });
+    const { start } = startWith({
+      ...uploaded,
+      attachments: [...uploaded.attachments, ...pasted.attachments],
+    });
+    const headSeq = store.headSeq();
+    await expect(start()).rejects.toThrow("no space");
+    expect(store.headSeq()).toBe(headSeq);
+    expect(storedFiles()).toEqual([]);
+  });
+
+  it("removes attachment files when their event rolls back the session transaction", async () => {
+    database.client.exec(
+      "CREATE TRIGGER refuse_artifact BEFORE INSERT ON artifacts BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+    const { start, launch } = startWith(uploaded);
+    const headSeq = store.headSeq();
+    await expect(start()).rejects.toThrow();
+    expect(store.headSeq()).toBe(headSeq);
+    expect(artifacts.list()).toEqual([]);
+    expect(storedFiles()).toEqual([]);
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("keeps committed files when a post-commit listener fails", async () => {
+    store.subscribe(() => {
+      throw new Error("listener failed");
+    });
+    await expect(startWith(uploaded).start()).rejects.toThrow("listener failed");
+    const [artifact] = artifacts.list();
+    if (!artifact) throw new Error("expected a committed artifact");
+    expect(readFileSync(artifacts.filePath(artifact), "utf8")).toBe(markdown);
+  });
 
   it.each(["attachment_too_large", "unknown_artifact"])(
     "leaves no new session or artifact for %s",
@@ -217,6 +270,38 @@ describe("new session attachments", () => {
     ]);
     expect(readFileSync(artifacts.filePath(artifact), "utf8")).toBe(markdown);
     expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("preserves the pending start when an uploaded file is missing and retries once restored", async () => {
+    const { repo, launch, service, start } = startWith(uploaded, true);
+    const result = await start();
+    if (result.status !== "queued") throw new Error(result.status);
+    const [artifact] = artifacts.list({ sessionId: result.sessionId });
+    if (!artifact) throw new Error("expected a stored artifact");
+    const original = repo.find(result.sessionId);
+    if (!original) throw new Error("expected a queued session");
+    const path = artifacts.filePath(artifact);
+    rmSync(path);
+
+    expect(() => service.startQueued(original.session)).toThrow(/has no file/);
+    expect(repo.find(result.sessionId)).toEqual(original);
+    expect(launch).not.toHaveBeenCalled();
+
+    writeFileSync(path, markdown);
+    service.startQueued(original.session);
+    expect(repo.find(result.sessionId)?.startMeta?.pending).toBeNull();
+    expect(repo.get(result.sessionId).status).toBe("starting");
+    expect(launch).toHaveBeenCalledWith(
+      result.sessionId,
+      expect.objectContaining({
+        input: expect.objectContaining({
+          attachments: [
+            expect.objectContaining({ source: { type: "path", path } }),
+            uploaded.attachments[1],
+          ],
+        }),
+      }),
+    );
   });
 });
 

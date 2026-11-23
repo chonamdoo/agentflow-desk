@@ -11,7 +11,7 @@ import type { ResolvedCommand } from "../util/exec";
 import { ensureLocated } from "../util/locate";
 import type { UtilityModel } from "../utility";
 import { detectOpenCode, OPENCODE_MIN_VERSION } from "./detect";
-import { locateOpenCode } from "./locate";
+import { locateOpenCode, nativeBehindShim } from "./locate";
 import { fallbackOpenCodeModels, modelEfforts } from "./models";
 import { OpenCodeUtilityModel } from "./one-shot";
 import { guardPluginDir } from "./plugin";
@@ -70,8 +70,9 @@ export class OpenCodeAdapter implements ProviderAdapter {
   }
 
   private async locatedExecutable(): Promise<ResolvedCommand | undefined> {
-    if (!this.options.executable) await ensureLocated("opencode", OPENCODE_MIN_VERSION);
-    return this.executable();
+    if (this.options.executable) return this.options.executable;
+    const { command } = await ensureLocated("opencode", OPENCODE_MIN_VERSION);
+    return command ? nativeBehindShim(command) : undefined;
   }
 
   /**

@@ -18,7 +18,14 @@ import { parseArgs } from "node:util";
 import { RUNNER_SHUTDOWN_GRACE_MS, RunnerLock, RunnerShutdownHealth } from "@codeden/contracts";
 import type { ProcessRow } from "./process/inside";
 import { processTable } from "./process/table";
-import { getProcessStartTime, isAlive, killTree, waitForExit } from "./process/tree";
+import {
+  getProcessStartTime,
+  isAlive,
+  killTree,
+  type PosixProcessEntry,
+  type PosixTreeCleanup,
+  waitForExit,
+} from "./process/tree";
 
 /** Lock files owned by runners in this process (several embedded runners in tests). */
 const activeLocks = new Set<string>();
@@ -29,6 +36,50 @@ function shutdownFile(lockFile: string): string {
 
 function shutdownGeneration(lock: RunnerLock): string {
   return createHash("sha256").update(lock.token).digest("hex");
+}
+
+function cleanupFile(lockFile: string): string {
+  return `${lockFile}.cleanup`;
+}
+
+function isCleanupEntry(row: Partial<PosixProcessEntry> | null): row is PosixProcessEntry {
+  return (
+    typeof row?.pid === "number" &&
+    Number.isSafeInteger(row.pid) &&
+    row.pid > 1 &&
+    typeof row.ppid === "number" &&
+    Number.isSafeInteger(row.ppid) &&
+    row.ppid >= 0 &&
+    Number.isFinite(row.startedAt) &&
+    (row.pgid == null || (Number.isSafeInteger(row.pgid) && row.pgid > 0)) &&
+    (row.sessionId == null || typeof row.sessionId === "string") &&
+    (row.sessionLeader === undefined || typeof row.sessionLeader === "boolean")
+  );
+}
+
+export function readTreeCleanup(lockFile: string, lock: RunnerLock): PosixTreeCleanup | undefined {
+  let raw: string;
+  try {
+    raw = readFileSync(cleanupFile(lockFile), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const { generation, tree } = JSON.parse(raw) as {
+    generation: string;
+    tree: PosixTreeCleanup;
+  };
+  if (generation !== shutdownGeneration(lock)) return undefined;
+  if (
+    !isCleanupEntry(tree?.root) ||
+    tree.root.pid !== lock.pid ||
+    !Array.isArray(tree.known) ||
+    !tree.known.every(isCleanupEntry) ||
+    !Number.isFinite(tree.rootObservedAt) ||
+    (tree.orphanedAt !== undefined && !Number.isFinite(tree.orphanedAt))
+  )
+    throw new Error(`Invalid process cleanup state for runner (pid ${lock.pid})`);
+  return tree;
 }
 
 /** Read the shutdown deadline published by this lock generation, even when health stalls. */
@@ -416,7 +467,10 @@ class RunnerOwnership {
   private generation: FileIdentity | undefined;
   private published: FileIdentity | undefined;
 
-  constructor(private readonly guard: LockGuard) {}
+  constructor(
+    private readonly guard: LockGuard,
+    private readonly tracksActiveLock = true,
+  ) {}
 
   tryAcquire(selfStartedAt?: number | null, staleIdentity?: FileIdentity): AcquireResult {
     return this.guard.run(() => {
@@ -486,6 +540,7 @@ class RunnerOwnership {
       writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
       renameSync(tmp, this.guard.lockFile);
       rmSync(shutdownFile(this.guard.lockFile), { force: true });
+      rmSync(cleanupFile(this.guard.lockFile), { force: true });
       this.published = readIdentity(this.guard.lockFile);
       const initialized = initialize();
       this.releaseWhileGuarded();
@@ -495,6 +550,32 @@ class RunnerOwnership {
 
   yieldClaim(): void {
     this.guard.run(() => this.releaseWhileGuarded());
+  }
+
+  treeCleanup(lock: RunnerLock) {
+    const file = cleanupFile(this.guard.lockFile);
+    return {
+      previous: readTreeCleanup(this.guard.lockFile, lock),
+      save: (tree: PosixTreeCleanup) => {
+        this.verifyGeneration();
+        const temp = `${file}.${process.pid}.tmp`;
+        writeFileSync(temp, JSON.stringify({ generation: shutdownGeneration(lock), tree }), {
+          mode: 0o600,
+        });
+        renameSync(temp, file);
+      },
+    };
+  }
+
+  finishTreeCleanup(removeLock = false): void {
+    this.guard.run(() => {
+      this.verifyGeneration();
+      rmSync(cleanupFile(this.guard.lockFile), { force: true });
+      if (removeLock) {
+        rmSync(this.guard.lockFile);
+        rmSync(shutdownFile(this.guard.lockFile), { force: true });
+      }
+    });
   }
 
   withOwner(action: () => void): boolean {
@@ -526,12 +607,12 @@ class RunnerOwnership {
         const activeClaim = readIdentity(this.guard.claimFile);
         if (!this.published || !sameGeneration(readIdentity(this.guard.lockFile), this.published))
           return;
-        if (activeClaim) return;
+        if (activeClaim || existsSync(cleanupFile(this.guard.lockFile))) return;
         rmSync(this.guard.lockFile);
         rmSync(shutdownFile(this.guard.lockFile), { force: true });
       });
     } finally {
-      activeLocks.delete(this.guard.lockFile);
+      if (this.tracksActiveLock) activeLocks.delete(this.guard.lockFile);
       this.guard.close();
     }
   }
@@ -593,8 +674,11 @@ export async function assertSingleInstance(
       staleClaim = undefined;
       if (attempt.acquired) {
         const lock = readLock(lockFile);
-        if (!lock || lock.pid === process.pid || !isAlive(lock.pid)) break;
+        if (!lock) break;
+        const pending = readTreeCleanup(lockFile, lock);
+        if (!pending && (lock.pid === process.pid || !isAlive(lock.pid))) break;
         if (
+          !pending &&
           readShutdownDeadline(lockFile, lock) === undefined &&
           !(shutdownToken === lock.token && Date.now() >= shutdownDeadline)
         ) {
@@ -611,7 +695,7 @@ export async function assertSingleInstance(
           readShutdownDeadline(lockFile, lock) ??
           (shutdownToken === lock.token ? shutdownDeadline : 0);
         const activeDeadline =
-          knownDeadline > Date.now()
+          knownDeadline > Date.now() && isAlive(lock.pid)
             ? knownDeadline
             : await stopUnresponsiveRunner(lockFile, lock, home, claim, log);
         if (activeDeadline === undefined) break;
@@ -651,34 +735,44 @@ async function stopUnresponsiveRunner(
   claim: RunnerOwnership,
   log: (message: string) => void,
 ): Promise<number | undefined> {
-  const rows = await processTable().catch(() => [] as ProcessRow[]);
-  if (!isAlive(lock.pid)) return undefined;
-  const target = rows.find((row) => row.pid === lock.pid);
+  const cleanup = claim.treeCleanup(lock);
   const activeDeadline = () => {
     const deadline = readShutdownDeadline(lockFile, lock);
-    return deadline !== undefined && deadline > Date.now() ? deadline : undefined;
+    return deadline !== undefined && deadline > Date.now() && isAlive(lock.pid)
+      ? deadline
+      : undefined;
   };
   let waitUntil = activeDeadline();
   if (waitUntil !== undefined) return waitUntil;
-  if (!target || target.startedAt === null) {
-    throw new Error(`Could not verify previous runner process (pid ${lock.pid})`);
-  }
-  if (target.startedAt > Date.parse(lock.startedAt)) return undefined;
-  if (!isLockOwner(target, lock, home)) {
-    throw new Error(`Could not verify previous runner process (pid ${lock.pid})`);
+  let expectedStart = cleanup.previous?.root.startedAt;
+  if (expectedStart === undefined) {
+    const rows = await processTable(lock.pid).catch(() => [] as ProcessRow[]);
+    if (!isAlive(lock.pid)) return undefined;
+    const target = rows.find((row) => row.pid === lock.pid);
+    waitUntil = activeDeadline();
+    if (waitUntil !== undefined) return waitUntil;
+    if (target?.startedAt != null && target.startedAt > Date.parse(lock.startedAt))
+      return undefined;
+    if (!target || !isLockOwner(target, lock, home)) {
+      throw new Error(`Could not verify previous runner process (pid ${lock.pid})`);
+    }
+    expectedStart = target.startedAt;
   }
   const verifyIdentity = (rootAlive: boolean, startedAt: number | null): boolean => {
     claim.verifyGeneration();
     waitUntil = activeDeadline();
     if (waitUntil !== undefined) return false;
-    if (rootAlive && startedAt !== target.startedAt) {
+    if (rootAlive && startedAt !== expectedStart) {
       throw new Error("Previous runner process identity changed");
     }
     return true;
   };
 
   log(`runner pid ${lock.pid} holds the lock but does not answer; stopping it`);
-  const stopped = await killTree(lock.pid, 5_000, verifyIdentity, { waitForTreeMs: 5_000 });
+  const stopped = await killTree(lock.pid, 5_000, verifyIdentity, {
+    waitForTreeMs: 5_000,
+    cleanup,
+  });
   if (waitUntil !== undefined) return waitUntil;
   const exited = stopped !== false && (await waitForExit(lock.pid, 5_000));
   claim.verifyGeneration();
@@ -687,6 +781,7 @@ async function stopUnresponsiveRunner(
       `Failed to stop previous runner (pid ${lock.pid}); refusing to start duplicate runner`,
     );
   }
+  claim.finishTreeCleanup();
   return undefined;
 }
 
@@ -694,16 +789,18 @@ export function isCurrentLock(lockFile: string, lock: RunnerLock): boolean {
   return sameOwner(readLock(lockFile), lock);
 }
 
-export function removeLockGeneration(lockFile: string, lock: RunnerLock): void {
+export async function withStopClaim<T>(
+  lockFile: string,
+  lock: RunnerLock,
+  stop: (claim: RunnerOwnership) => Promise<T>,
+): Promise<T | undefined> {
   const guard = new LockGuard(lockFile);
+  const claim = new RunnerOwnership(guard, false);
   try {
-    guard.run(() => {
-      if (!readIdentity(guard.claimFile) && isCurrentLock(guard.lockFile, lock)) {
-        rmSync(guard.lockFile);
-        rmSync(shutdownFile(guard.lockFile), { force: true });
-      }
-    });
+    if (!claim.tryAcquire(await getProcessStartTime(process.pid)).acquired) return undefined;
+    if (!isCurrentLock(guard.lockFile, lock)) return undefined;
+    return await stop(claim);
   } finally {
-    guard.close();
+    claim.release();
   }
 }

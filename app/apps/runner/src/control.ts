@@ -13,7 +13,8 @@ import {
   probeRunner,
   readLock,
   readShutdownDeadline,
-  removeLockGeneration,
+  readTreeCleanup,
+  withStopClaim,
 } from "./lock";
 import type { ProcessRow } from "./process/inside";
 import { processTable } from "./process/table";
@@ -62,6 +63,7 @@ export function requestShutdown(lock: RunnerLock, timeoutMs = 5_000): Promise<bo
       }
     });
     ws.on("error", () => done(false));
+    ws.on("close", () => done(false));
   });
 }
 
@@ -89,10 +91,11 @@ export async function stopRunner(
   home = dirname(dirname(lockFile)),
 ): Promise<number | undefined> {
   const lock = readLock(lockFile);
-  if (!lock || !isAlive(lock.pid)) return undefined;
+  if (!lock) return undefined;
   if (!isCurrentLock(lockFile, lock)) return undefined;
   let stop = stopping.get(lock.token);
   if (!stop) {
+    if (!isAlive(lock.pid) && !readTreeCleanup(lockFile, lock)) return undefined;
     stop = stopGeneration(lockFile, lock, timeoutMs, home).finally(() =>
       stopping.delete(lock.token),
     );
@@ -108,38 +111,57 @@ async function stopGeneration(
   home: string,
 ): Promise<number | undefined> {
   let deadline = readShutdownDeadline(lockFile, lock);
-  if (deadline === undefined) {
+  if (deadline === undefined && !readTreeCleanup(lockFile, lock)) {
     const confirmed = (await requestShutdown(lock)) || (await probeRunner(lock)) === "shuttingDown";
     deadline =
       readShutdownDeadline(lockFile, lock) ?? (confirmed ? Date.now() + graceMs : undefined);
   }
   for (;;) {
-    if (deadline !== undefined && (await waitForGracefulExit(lockFile, lock, deadline)))
+    if (
+      deadline !== undefined &&
+      (await waitForGracefulExit(lockFile, lock, deadline)) &&
+      !readTreeCleanup(lockFile, lock)
+    )
       return lock.pid;
-    if (!isAlive(lock.pid) || !isCurrentLock(lockFile, lock)) return undefined;
-    const rows = await processTable().catch(() => [] as ProcessRow[]);
-    const target = rows.find((row) => row.pid === lock.pid);
-    if (!target || !isLockOwner(target, lock, home) || !isCurrentLock(lockFile, lock))
-      return undefined;
-    const activeDeadline = () => {
-      const published = readShutdownDeadline(lockFile, lock);
-      return published !== undefined && published > Date.now() ? published : undefined;
-    };
-    deadline = activeDeadline();
+    if (!isCurrentLock(lockFile, lock)) return undefined;
+    deadline = undefined;
+    const result = await withStopClaim(lockFile, lock, async (claim) => {
+      const cleanup = claim.treeCleanup(lock);
+      let expectedStart = cleanup.previous?.root.startedAt;
+      if (expectedStart === undefined) {
+        if (!isAlive(lock.pid)) return undefined;
+        const rows = await processTable(lock.pid).catch(() => [] as ProcessRow[]);
+        const target = rows.find((row) => row.pid === lock.pid);
+        if (!target || !isLockOwner(target, lock, home) || !isCurrentLock(lockFile, lock))
+          return undefined;
+        expectedStart = target.startedAt;
+      }
+      const activeDeadline = () => {
+        const published = readShutdownDeadline(lockFile, lock);
+        return published !== undefined && published > Date.now() && isAlive(lock.pid)
+          ? published
+          : undefined;
+      };
+      deadline = activeDeadline();
+      if (deadline !== undefined) return undefined;
+      const stopped = await killTree(
+        lock.pid,
+        2_000,
+        (rootAlive, currentStart) => {
+          if (!isCurrentLock(lockFile, lock)) return false;
+          claim.verifyGeneration();
+          deadline = activeDeadline();
+          return deadline === undefined && (!rootAlive || currentStart === expectedStart);
+        },
+        { waitForTreeMs: 5_000, cleanup },
+      );
+      if (deadline !== undefined || stopped === false || !(await waitForExit(lock.pid, 5_000)))
+        return undefined;
+      if (!isCurrentLock(lockFile, lock)) return undefined;
+      claim.finishTreeCleanup(true);
+      return lock.pid;
+    });
     if (deadline !== undefined) continue;
-    const stopped = await killTree(
-      lock.pid,
-      2_000,
-      (rootAlive, currentStart) => {
-        if (!isCurrentLock(lockFile, lock)) return false;
-        deadline = activeDeadline();
-        return deadline === undefined && (!rootAlive || currentStart === target.startedAt);
-      },
-      { waitForTreeMs: 5_000 },
-    );
-    if (deadline !== undefined) continue;
-    if (stopped === false || !(await waitForExit(lock.pid, 5_000))) return undefined;
-    removeLockGeneration(lockFile, lock);
-    return lock.pid;
+    return result;
   }
 }

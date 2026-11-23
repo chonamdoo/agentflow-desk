@@ -78,13 +78,14 @@ export function quickLocate(name: string, opts: LocateOptions = {}): ResolvedCom
   for (const file of candidateFiles(name, opts)) {
     const seen = inspectFile(file, win);
     if (seen.kind !== "candidate") continue;
-    const key = cacheKey([file, seen.target]);
+    const command = classify(file, win);
+    const key = cacheKey(command, seen.target);
     if (key !== undefined && cache.get(key)?.ok === false) continue;
     if (key !== undefined && passedOver.has(key)) {
-      outdated ??= classify(file, win);
+      outdated ??= command;
       continue;
     }
-    return classify(file, win);
+    return command;
   }
   return outdated;
 }
@@ -95,22 +96,17 @@ export function quickLocate(name: string, opts: LocateOptions = {}): ResolvedCom
  * `--version`. Broken copies are skipped and reported, so a working native install wins over
  * a leftover npm shim earlier on PATH. With `minVersion`, a copy that runs but is older is
  * passed over the same way (and remembered, so `quickLocate` agrees) and is the answer only
- * when no copy meets the minimum. Results are cached per file and modification time.
+ * when no copy meets the minimum. Results are cached by file identity.
  * Never throws.
  */
-export function findExecutable(name: string, opts: LocateOptions = {}): Promise<ExecutableLookup> {
-  return lookupExecutable(name, opts);
-}
-
-async function lookupExecutable(
+export async function findExecutable(
   name: string,
-  opts: LocateOptions,
-  onRetry?: () => void,
+  opts: LocateOptions = {},
 ): Promise<ExecutableLookup> {
   const win = (opts.platform ?? process.platform) === "win32";
   const broken: BrokenExecutable[] = [];
   /** Copies that run but are older than `minVersion`, in the order found. */
-  const outdated: { command: ResolvedCommand; version: string | null; key?: string }[] = [];
+  const outdated: { command: ResolvedCommand; version: string | null; key: string }[] = [];
   for (const file of candidateFiles(name, opts)) {
     const seen = inspectFile(file, win);
     if (seen.kind === "absent" || seen.kind === "skip") continue;
@@ -119,23 +115,27 @@ async function lookupExecutable(
       continue;
     }
     const command = classify(file, win);
-    const result = await validateCached(command, [file, seen.target], opts);
+    const key = cacheKey(command, seen.target);
+    if (key === undefined) continue;
+    const result = await validateCached(command, key, opts);
+    if (cacheKey(command, seen.target) !== key) {
+      broken.push({ path: file, reason: "changed during the version check" });
+      continue;
+    }
     if (!result.ok) {
-      if (result.retry) onRetry?.();
       broken.push({ path: file, reason: result.reason });
       continue;
     }
-    const key = cacheKey([file, seen.target]);
     if (opts.minVersion && !meets(result.version, opts.minVersion)) {
       outdated.push({ command, version: result.version, key });
       continue;
     }
-    if (key !== undefined) passedOver.delete(key);
-    for (const old of outdated) if (old.key !== undefined) passedOver.add(old.key);
+    passedOver.delete(key);
+    for (const old of outdated) passedOver.add(old.key);
     return { command, version: result.version, broken };
   }
   // Nothing meets the minimum: the first old copy is all there is, and callers report it.
-  for (const old of outdated) if (old.key !== undefined) passedOver.delete(old.key);
+  for (const old of outdated) passedOver.delete(old.key);
   const [first] = outdated;
   return first
     ? { command: first.command, version: first.version, broken }
@@ -149,52 +149,39 @@ function meets(version: string | null, min: string): boolean {
 const cache = new Map<string, Validation>();
 /** Cache keys of copies that run but were passed over for a later, supported copy. */
 const passedOver = new Set<string>();
-const located = new Map<string, Promise<ExecutableLookup>>();
+const validating = new Map<string, Promise<Validation>>();
 
 /**
- * Version-check the copies before a runner's first session or model discovery, so that
- * quick lookups can skip old and broken copies before any setup check has run. Default
- * lookups share one promise per tool and minimum version. Explicit lookup options run
- * a fresh lookup while reusing cached per-file validation results.
+ * Select a checked copy for a session or model discovery using the current install locations.
  */
 export function ensureLocated(
   name: string,
   minVersion: string,
   options?: LocateOptions,
 ): Promise<ExecutableLookup> {
-  if (options) return withoutSession(() => findExecutable(name, { minVersion, ...options }));
-  const key = JSON.stringify([name, minVersion]);
-  let lookup = located.get(key);
-  if (!lookup) {
-    let retry = false;
-    lookup = withoutSession(() =>
-      lookupExecutable(name, { minVersion }, () => {
-        retry = true;
-      }),
-    ).then((result) => {
-      if (retry && located.get(key) === lookup) located.delete(key);
-      return result;
-    });
-    located.set(key, lookup);
-  }
-  return lookup;
+  return withoutSession(() => findExecutable(name, { minVersion, ...options }));
 }
 
 /** Forget cached `--version` results (tests). */
 export function clearExecutableCache(): void {
   cache.clear();
   passedOver.clear();
-  located.clear();
+  validating.clear();
 }
 
-/** The file plus what it launches, by modification time and size: a reinstall changes it. */
-function cacheKey(files: (string | undefined)[]): string | undefined {
+/** The executable and the target of a known shim. */
+function cacheKey(command: ResolvedCommand, target?: string): string | undefined {
+  const files = new Set([
+    command.path,
+    target,
+    command.kind === "node-script" ? command.script : undefined,
+  ]);
   const parts: string[] = [];
   for (const file of files) {
     if (!file) continue;
     try {
-      const stat = statSync(file);
-      parts.push(`${file}|${stat.mtimeMs}|${stat.size}`);
+      const stat = statSync(file, { bigint: true });
+      parts.push(`${file}|${stat.dev}|${stat.ino}|${stat.ctimeNs}|${stat.mtimeNs}|${stat.size}`);
     } catch {
       return undefined;
     }
@@ -204,15 +191,24 @@ function cacheKey(files: (string | undefined)[]): string | undefined {
 
 async function validateCached(
   command: ResolvedCommand,
-  files: (string | undefined)[],
+  key: string,
   opts: LocateOptions,
 ): Promise<Validation> {
-  const key = cacheKey(files);
-  const hit = key === undefined ? undefined : cache.get(key);
+  const hit = cache.get(key);
   if (hit && (hit.ok || !hit.retry)) return hit;
-  const result = await (opts.validate ?? ((c) => runsVersion(c, opts.timeoutMs)))(command);
-  if (key !== undefined) cache.set(key, result);
-  return result;
+  const pending = validating.get(key);
+  if (pending) return pending;
+  const validate = opts.validate ?? ((c) => runsVersion(c, opts.timeoutMs));
+  const check = validate(command)
+    .then((result) => {
+      if (validating.get(key) === check) cache.set(key, result);
+      return result;
+    })
+    .finally(() => {
+      if (validating.get(key) === check) validating.delete(key);
+    });
+  validating.set(key, check);
+  return check;
 }
 
 /** `<tool> --version` must exit 0 and print a version. */

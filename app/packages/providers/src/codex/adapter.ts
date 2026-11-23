@@ -108,9 +108,10 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   private async locatedExecutable(): Promise<ResolvedCommand | undefined> {
-    if (!this.options.executable)
-      await ensureLocated("codex", CODEX_MIN_VERSION, this.options.locate);
-    return this.executable();
+    return (
+      this.options.executable ??
+      (await ensureLocated("codex", CODEX_MIN_VERSION, this.options.locate)).command
+    );
   }
 
   /** Finds a working copy (validating each one), so a broken shim never wins. */
@@ -173,23 +174,21 @@ export class CodexAdapter implements ProviderAdapter {
    * `upTo` (a turn id), the copy ends with that turn.
    */
   async forkConversation(resumeToken: string, opts: ForkConversationOptions): Promise<string> {
-    const executable = this.executable();
-    if (!executable) throw new Error("Codex is not installed (no `codex` on PATH)");
-    return forkCodexThread(executable, resumeToken, opts);
+    return forkCodexThread(await this.requireExecutable(), resumeToken, opts);
   }
 
   /** Which of these threads the Codex apps list as recents (`thread/list`, Codex's filter). */
-  listVendorHistory(resumeTokens: string[]): Promise<ProviderHistoryEntry[]> {
-    return listCodexHistory(this.requireExecutable(), resumeTokens);
+  async listVendorHistory(resumeTokens: string[]): Promise<ProviderHistoryEntry[]> {
+    return listCodexHistory(await this.requireExecutable(), resumeTokens);
   }
 
   /** Archive these threads (and no other): hidden from the Codex apps, still resumable. */
-  hideVendorHistory(resumeTokens: string[]): Promise<ProviderHistoryHideResult> {
-    return hideCodexHistory(this.requireExecutable(), resumeTokens);
+  async hideVendorHistory(resumeTokens: string[]): Promise<ProviderHistoryHideResult> {
+    return hideCodexHistory(await this.requireExecutable(), resumeTokens);
   }
 
-  private requireExecutable(): ResolvedCommand {
-    const executable = this.executable();
+  private async requireExecutable(): Promise<ResolvedCommand> {
+    const executable = await this.locatedExecutable();
     if (!executable) throw new Error("Codex is not installed (no `codex` on PATH)");
     return executable;
   }

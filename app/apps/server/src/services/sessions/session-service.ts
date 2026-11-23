@@ -264,19 +264,24 @@ export class SessionService {
         sessionId: session.id,
         projectId: session.projectId,
       });
-    const runnerInput =
-      !queued && prepared
-        ? artifacts.resolveAttachments(prepared.input, prepared.events)
-        : undefined;
-    const meta: StoredStartMeta = {
-      workspaceMode: workspace.mode,
-      workspaceFallback: null,
-      forced,
-      queuedBehind,
-      // A pending start keeps its pasted images as artifacts, like a queued message.
-      pending: queued ? { input: prepared?.input, workspace } : null,
-    };
-    repo.create(session, meta, prepared?.events);
+    let runnerInput: UserInput | undefined;
+    try {
+      runnerInput =
+        !queued && prepared
+          ? artifacts.resolveAttachments(prepared.input, prepared.events)
+          : undefined;
+      const meta: StoredStartMeta = {
+        workspaceMode: workspace.mode,
+        workspaceFallback: null,
+        forced,
+        queuedBehind,
+        pending: queued ? { input: prepared?.input, workspace } : null,
+      };
+      repo.create(session, meta, prepared?.events);
+    } catch (error) {
+      if (prepared) artifacts.discardUncommitted(prepared.events);
+      throw error;
+    }
     if (queued) {
       return { status: "queued", sessionId: session.id, behind: queuedBehind };
     }
@@ -338,6 +343,7 @@ export class SessionService {
   startQueued(session: Session): void {
     const meta = this.deps.repo.find(session.id)?.startMeta;
     const pending = meta?.pending ?? { workspace: { mode: "worktree" as const } };
+    const input = pending.input ? this.forRunner(session, pending.input) : undefined;
     this.deps.repo.setStartMeta(session.id, (m) => ({
       ...(m ?? meta ?? fallbackMeta()),
       pending: null,
@@ -345,7 +351,6 @@ export class SessionService {
     this.deps.repo.update(session.id, (s) =>
       s.status === "queued" ? { ...s, status: "starting" } : s,
     );
-    const input = pending.input ? this.forRunner(session, pending.input) : undefined;
     this.launchInBackground(session.id, input, pending.workspace);
   }
 

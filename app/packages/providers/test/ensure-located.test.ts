@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,6 +12,7 @@ import { CodexAdapter } from "../src/codex/adapter";
 import { GeminiAdapter } from "../src/gemini/adapter";
 import { OpenCodeAdapter } from "../src/opencode/adapter";
 import { OpenCodeServer } from "../src/opencode/server";
+import * as locations from "../src/util/known-locations";
 import { clearExecutableCache } from "../src/util/locate";
 import { shellQuote } from "../src/util/scope";
 import { withSession } from "../src/util/session-context";
@@ -38,6 +39,7 @@ beforeEach(() => {
   vi.stubEnv("USERPROFILE", dir);
   vi.stubEnv("CODEX_HOME", path.join(dir, "codex-home"));
   vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(dir, "claude-home"));
+  vi.spyOn(locations, "knownLocations").mockReturnValue([]);
   clearExecutableCache();
 });
 
@@ -136,6 +138,32 @@ function stubSdk() {
 }
 
 describe("cold CLI discovery", () => {
+  it("validates an install that appears after an empty lookup", async () => {
+    const sdk = stubSdk();
+    const adapter = new ClaudeAdapter({ loadSdk: sdk.load });
+    await adapter.refreshModels();
+    expect(existsSync(launchLog)).toBe(false);
+    expect(sdk.launches).toEqual([]);
+
+    const current = installCli(newBin, "claude", "current", CLAUDE_CURRENT);
+    sessions.push(await adapter.openSession(sessionOptions()));
+    await vi.waitFor(() => expect(sdk.launches).toHaveLength(1));
+    expect(sdk.launches[0]?.pathToClaudeCodeExecutable).toBe(current);
+    expect(launched()).toEqual(["current version"]);
+  });
+
+  it("checks a newly installed earlier Codex copy before launching a session", async () => {
+    const fixture = path.join("fake-codex", "app-server.mjs");
+    installCli(newBin, "codex", "current", "codex-cli 0.167.0", fixture);
+    const adapter = new CodexAdapter();
+    await adapter.refreshModels();
+    expect(launched()).toEqual(["current version", "current start"]);
+
+    installCli(oldBin, "codex", "old", "codex-cli 0.42.0", fixture);
+    sessions.push(await adapter.openSession(sessionOptions()));
+    expect(launched().slice(2)).toEqual(["old version", "current start"]);
+  });
+
   it("uses a supported Claude copy for the first session and the first model list", async () => {
     installCli(oldBin, "claude", "old", CLAUDE_OLD);
     const current = installCli(newBin, "claude", "current", CLAUDE_CURRENT);
