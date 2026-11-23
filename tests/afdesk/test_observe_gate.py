@@ -1255,6 +1255,12 @@ def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path, entrypoint: 
     ["--conditions=development", "-r", "node:path", "-e"],
     ["-e", "{source}", "--conditions", "development", "-r", "node:path"],
     ["--title=k30-observe", "--require=node:path", "--eval="],
+    ["--preserve-symlinks", "--require=node:path", "-e"],
+    ["--preserve-symlinks", "--require=node:path", "{file}"],
+    ["--preserve-symlinks-main", "--require=node:path", "-e"],
+    ["--preserve-symlinks-main", "--require=node:path", "{file}"],
+    ["--no-global-search-paths", "--require=node:path", "-e"],
+    ["--no-global-search-paths", "--require=node:path", "{file}"],
 ])
 def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str]):
     af = harness.default_af_bin()
@@ -1267,7 +1273,16 @@ def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str])
         "assert not os.path.samefile(sys.prefix, sys.base_prefix); "
         "print(\"locked-python\")'], {stdio: 'inherit'}); 'node-finished'"
     )
-    if "{source}" in node_args:
+    gate_files = {
+        "pyproject.toml": '[project]\nname = "k30-observed"\nversion = "0.0.0"\n'
+        'requires-python = ">=3.11"\n\n[tool.uv]\npackage = false\n',
+        "uv.lock": 'version = 1\nrevision = 3\nrequires-python = ">=3.11"\n\n'
+        '[[package]]\nname = "k30-observed"\nversion = "0.0.0"\nsource = { virtual = "." }\n',
+    }
+    if node_args[-1] == "{file}":
+        gate_files["gate.cjs"] = source
+        args = [*node_args[:-1], "gate.cjs"]
+    elif "{source}" in node_args:
         args = [source if arg == "{source}" else arg for arg in node_args]
     elif node_args[-1] == "--eval=":
         args = [*node_args[:-1], f"--eval={source}"]
@@ -1275,12 +1290,7 @@ def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str])
         args = [*node_args, source]
     ctx, started, _ = _setup_run(
         tmp_path, binary=af, gates=[{"id": "lint", "command": ["node", *args], "mode": "observe"}],
-        gate_files={
-            "pyproject.toml": '[project]\nname = "k30-observed"\nversion = "0.0.0"\n'
-            'requires-python = ">=3.11"\n\n[tool.uv]\npackage = false\n',
-            "uv.lock": 'version = 1\nrevision = 3\nrequires-python = ">=3.11"\n\n'
-            '[[package]]\nname = "k30-observed"\nversion = "0.0.0"\nsource = { virtual = "." }\n',
-        },
+        gate_files=gate_files,
         install_args=("--ci", "--toolchain", f"node={node}", "--toolchain", f"uv={uv}"),
     )
     result = harness.run_af_env(

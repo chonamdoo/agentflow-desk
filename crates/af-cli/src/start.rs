@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use af_boundary::PROTECTED_BRANCHES;
 use af_core::detect::{Confidence, Report};
-use af_decl::profile::Resolved;
+use af_decl::profile::{Resolved, gate_is_required, required_gate_count};
 use af_decl::schema::Cx;
 use af_decl::stacks::{self, LocalStacks, Stack};
 use af_decl::staging::{self, Kind};
@@ -1704,20 +1704,6 @@ pub(crate) fn build_tool_conflict(
     Ok(())
 }
 
-fn required_gates(profile: &Value) -> usize {
-    profile["gates"]
-        .as_array()
-        .map(|g| {
-            g.iter()
-                .filter(|gate| {
-                    gate.get("mode").and_then(Value::as_str) != Some("observe")
-                        && gate["required"].as_bool().unwrap_or(true)
-                })
-                .count()
-        })
-        .unwrap_or(0)
-}
-
 pub(crate) fn envelope(decls: &Decls) -> Value {
     decls
         .team
@@ -3050,7 +3036,7 @@ pub(crate) fn pin_stacks(
     // verify proves nothing.
     let empty: Vec<&str> = pinned
         .iter()
-        .filter(|p| required_gates(&p.resolved.profile) == 0)
+        .filter(|p| required_gate_count(&p.resolved.profile) == 0)
         .map(|p| p.stack.id.as_str())
         .collect();
     let required = if empty.is_empty() { 1 } else { 0 };
@@ -3743,10 +3729,7 @@ fn plan(
             .map(|gates| {
                 gates
                     .iter()
-                    .filter(|g| {
-                        g.get("mode").and_then(Value::as_str) != Some("observe")
-                            && g["required"].as_bool().unwrap_or(true)
-                    })
+                    .filter(|g| gate_is_required(g))
                     .filter(|g| {
                         let argv: Vec<String> = g["command"]
                             .as_array()
@@ -6753,13 +6736,13 @@ mod tests {
                 {"id": "opt", "command": ["pytest"], "required": false}
             ]
         });
-        assert_eq!(required_gates(&obs_only), 0);
+        assert_eq!(required_gate_count(&obs_only), 0);
         let mixed = json!({
             "gates": [
                 {"id": "unit", "command": ["pytest"], "required": true},
                 {"id": "e2e", "command": ["playwright"], "required": true, "mode": "observe"}
             ]
         });
-        assert_eq!(required_gates(&mixed), 1);
+        assert_eq!(required_gate_count(&mixed), 1);
     }
 }

@@ -41,6 +41,20 @@ pub const GATE_KEYS: &[&str] = &[
 pub const GATE_MODES: &[&str] = &["enforce", "observe"];
 pub const DEFAULT_GATE_MODE: &str = "enforce";
 
+pub fn gate_is_required(gate: &J) -> bool {
+    gate.get("mode").and_then(J::as_str) != Some("observe")
+        && gate["required"].as_bool().unwrap_or(true)
+}
+
+pub fn required_gate_count(profile: &J) -> usize {
+    profile["gates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|gate| gate_is_required(gate))
+        .count()
+}
+
 pub fn gate_display_id(id: &str, observe: bool) -> &str {
     if observe && secret_shaped(id).is_some() {
         SECRET_MARKER

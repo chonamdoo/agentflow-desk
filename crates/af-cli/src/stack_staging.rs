@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use af_core::ledger::Record;
 use af_core::record::{Payload, ProfilePin, StackPin};
 use af_core::stacks::affected;
+use af_decl::profile::required_gate_count;
 use af_decl::staging::{self, AppendError, Kind};
 use af_decl::{DeclError, stacks};
 use serde_json::{Map, Value, json};
@@ -455,15 +456,9 @@ pub(crate) fn refusal_value(r: &Refusal) -> Value {
 // --- rows -----------------------------------------------------------------------------------
 
 fn gates(profile: &Value) -> Value {
-    let all = profile["gates"].as_array().cloned().unwrap_or_default();
-    let required = all
-        .iter()
-        .filter(|g| {
-            g.get("mode").and_then(Value::as_str) != Some("observe")
-                && g["required"].as_bool().unwrap_or(true)
-        })
-        .count();
-    json!({"required": required, "optional": all.len() - required})
+    let total = profile["gates"].as_array().map_or(0, Vec::len);
+    let required = required_gate_count(profile);
+    json!({"required": required, "optional": total - required})
 }
 
 fn rows(pins: &StackPins) -> Vec<Value> {

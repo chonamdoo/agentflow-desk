@@ -5976,10 +5976,15 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
                 Some(
                     "deprecation"
                         | "enable-source-maps"
+                        | "experimental-require-module"
+                        | "global-search-paths"
                         | "pending-deprecation"
+                        | "preserve-symlinks"
+                        | "preserve-symlinks-main"
                         | "throw-deprecation"
                         | "trace-deprecation"
                         | "trace-exit"
+                        | "trace-promises"
                         | "trace-sync-io"
                         | "trace-tls"
                         | "trace-uncaught"
@@ -7287,6 +7292,39 @@ mod k30_r4_tests {
                 &["--trace-exit", "--", "gate.cjs", "-e", python],
                 LockNeeds::BOTH,
             ),
+            (
+                &["--preserve-symlinks", "--title", "k30", "-e", python],
+                LockNeeds::BOTH,
+            ),
+            (&["--preserve-symlinks-main", "gate.cjs"], LockNeeds::BOTH),
+            (
+                &["--no-preserve_symlinks_main", "--test", "gate.cjs"],
+                LockNeeds::BOTH,
+            ),
+            (&["--preserve-symlinks", "--test"], LockNeeds::NPM),
+            (
+                &["--preserve-symlinks-main=true", "--version"],
+                LockNeeds::default(),
+            ),
+            (
+                &["--no-global-search-paths", "-e", builtin],
+                LockNeeds::default(),
+            ),
+            (
+                &[
+                    "--no-global-search-paths",
+                    "-r",
+                    "dotenv/config",
+                    "-e",
+                    builtin,
+                ],
+                LockNeeds::NPM,
+            ),
+            (
+                &["--no-experimental-require-module", "-e", python],
+                LockNeeds::BOTH,
+            ),
+            (&["--trace-promises", "gate.cjs"], LockNeeds::BOTH),
             (&["--input-type=commonjs", "gate.cjs"], LockNeeds::BOTH),
             (&["-e", builtin, "--", "-e", python], LockNeeds::default()),
             (
