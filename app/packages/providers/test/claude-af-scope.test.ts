@@ -84,6 +84,10 @@ describe("Claude worker under af scope exec", () => {
     },
   });
 
+  const drainEvents = async (session: ClaudeSession, events: AgentEvent[] = []) => {
+    for await (const event of session.events) events.push(event);
+  };
+
   const open = (
     sdk: ReturnType<typeof stubSdk>,
     extra: Partial<SessionOptions>,
@@ -96,9 +100,7 @@ describe("Claude worker under af scope exec", () => {
       onWorkerStarted,
     });
     sessions.push(session);
-    const drained = (async () => {
-      for await (const e of session.events) events.push(e);
-    })();
+    const drained = drainEvents(session, events);
     return { session, events, drained };
   };
 
@@ -240,7 +242,7 @@ describe("Claude worker under af scope exec", () => {
     });
     sessions.push(session);
 
-    await Array.fromAsync(session.events);
+    await drainEvents(session);
     expect(onWorkerStarted).toHaveBeenCalledTimes(1);
     expect(session.processExit?.error.detail).toBe("worker error");
   });
@@ -290,7 +292,7 @@ describe("Claude worker under af scope exec", () => {
       });
       sessions.push(session);
 
-      await Array.fromAsync(session.events);
+      await drainEvents(session);
       expect(protocol).not.toHaveBeenCalled();
       expect(onWorkerStarted).toHaveBeenCalledTimes(exists ? 1 : 0);
       if (exists) expect(session.processExit?.error.detail).toBe("npm worker error");
