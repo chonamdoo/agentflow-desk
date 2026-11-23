@@ -36,6 +36,13 @@ fn calls(records: &[Record]) -> Result<BTreeMap<&str, (&CostCall, Option<f64>)>,
         let Payload::CostCall(call) = &record.payload else {
             continue;
         };
+        if call.kind == CostKind::Worker
+            && call.status == CostStatus::Incomplete
+            && let (Some(task), Some(attempt)) = (record.task.as_deref(), record.attempt)
+            && crate::next::managed_unstarted_retired(records, task, attempt)
+        {
+            continue;
+        }
         let previous = latest.get(call.call_id.as_str());
         if previous.is_some_and(|(p, r)| {
             p.kind != call.kind

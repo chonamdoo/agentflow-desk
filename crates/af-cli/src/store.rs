@@ -202,6 +202,11 @@ pub struct RunLock {
     owner_dir: Option<OwnedFd>,
 }
 
+pub enum RunLockEviction {
+    StaleOrFrozen,
+    AfterWait,
+}
+
 impl Drop for RunLock {
     fn drop(&mut self) {
         if let Some(ref dir) = self.owner_dir {
@@ -217,11 +222,14 @@ pub struct CommitGateLock {
     dir: OwnedFd,
     dev: i128,
     ino: i128,
+    record_owner: bool,
 }
 
 impl Drop for CommitGateLock {
     fn drop(&mut self) {
-        let _ = unlinkat(&self.dir, COMMIT_GATE_OWNER, AtFlags::empty());
+        if self.record_owner {
+            let _ = unlinkat(&self.dir, COMMIT_GATE_OWNER, AtFlags::empty());
+        }
     }
 }
 
@@ -257,6 +265,16 @@ pub fn lock_commit_gate_in_with_budget(
     timeout: Duration,
     budget_deadline: Option<Instant>,
     allow_evict: bool,
+) -> io::Result<Option<CommitGateLock>> {
+    lock_commit_gate_inner(dir_fd, timeout, budget_deadline, allow_evict, true)
+}
+
+fn lock_commit_gate_inner(
+    dir_fd: &OwnedFd,
+    timeout: Duration,
+    budget_deadline: Option<Instant>,
+    allow_evict: bool,
+    record_owner: bool,
 ) -> io::Result<Option<CommitGateLock>> {
     if crate::seams::disabled("commit_gate") {
         return Ok(None);
@@ -295,20 +313,24 @@ pub fn lock_commit_gate_in_with_budget(
             ));
         }
         let dir_clone = dir_fd.try_clone()?;
-        let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
-        crate::control::write_owner_in_dir_best_effort(&dir_clone, COMMIT_GATE_OWNER, &verb);
+        if record_owner {
+            let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
+            crate::control::write_owner_in_dir_best_effort(&dir_clone, COMMIT_GATE_OWNER, &verb);
+        }
         Ok(CommitGateLock {
             _file: file,
             dir: dir_clone,
             dev: i128::from(held.st_dev),
             ino: i128::from(held.st_ino),
+            record_owner,
         })
     };
     let timeout_or_final_try = || -> io::Result<Option<CommitGateLock>> {
-        if let Ok((file, held)) = open_verified()
-            && file.try_lock().is_ok()
-        {
-            return finish_gate(file, held).map(Some);
+        let (file, held) = open_verified()?;
+        match file.try_lock() {
+            Ok(()) => return finish_gate(file, held).map(Some),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -428,13 +450,19 @@ impl RunDir {
         lock_commit_gate_in(&self.dir, timeout)
     }
 
-    /// Acquire `<run_dir>/commit.gate` flock bounded by caller `budget_deadline` (non-evicting).
     pub fn lock_commit_gate_with_budget(
         &self,
         timeout: Duration,
         budget_deadline: Option<Instant>,
     ) -> io::Result<Option<CommitGateLock>> {
-        lock_commit_gate_in_with_budget(&self.dir, timeout, budget_deadline, false)
+        lock_commit_gate_inner(&self.dir, timeout, budget_deadline, false, false)
+    }
+
+    pub(crate) fn lock_cleanup_gate(
+        &self,
+        timeout: Duration,
+    ) -> io::Result<Option<CommitGateLock>> {
+        lock_commit_gate_inner(&self.dir, timeout, None, false, !cfg!(target_os = "linux"))
     }
 
     /// Open `<common>/agent-flow/runs/<run>/`. `NotFound` means no such run.
@@ -799,6 +827,25 @@ impl RunDir {
         deadline: std::time::Instant,
         allow_wait_kill: bool,
     ) -> io::Result<RunLock> {
+        let eviction = if allow_wait_kill {
+            RunLockEviction::AfterWait
+        } else {
+            RunLockEviction::StaleOrFrozen
+        };
+        self.lock_timeout_while(wait, deadline, eviction, || Ok(true))?
+            .ok_or_else(|| io::Error::other("run lock eligibility changed"))
+    }
+
+    pub fn lock_timeout_while(
+        &self,
+        wait: Duration,
+        deadline: Instant,
+        eviction: RunLockEviction,
+        mut eligible: impl FnMut() -> io::Result<bool>,
+    ) -> io::Result<Option<RunLock>> {
+        if !eligible()? {
+            return Ok(None);
+        }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -824,10 +871,12 @@ impl RunDir {
             }
             let now = Instant::now();
             if now >= deadline {
-                return self.try_run_lock_timeout_fallback(&format!(
-                    "run {} lock held past deadline",
-                    self.run
-                ));
+                return self
+                    .try_run_lock_timeout_fallback(&format!(
+                        "run {} lock held past deadline",
+                        self.run
+                    ))
+                    .map(Some);
             }
             let (file, held) = self.open_verified_run_lock()?;
             // Keep full 200ms `flock` slice even during eviction cooldown (`#85` m5).
@@ -835,7 +884,7 @@ impl RunDir {
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(200));
             if af_sandbox::flock_exclusive_slice(&file, slice)? {
-                return self.finish_run_lock(file, &held);
+                return self.finish_run_lock(file, &held).map(Some);
             }
             if af_sandbox::interrupted() {
                 return Err(io::Error::new(
@@ -844,19 +893,26 @@ impl RunDir {
                 ));
             }
             let now = Instant::now();
-            if now >= deadline {
-                return self.try_run_lock_timeout_fallback(&format!(
-                    "run {} lock held past deadline",
-                    self.run
-                ));
+            if !eligible()? {
+                return Ok(None);
             }
-            if allow_wait_kill {
+            if now >= deadline {
+                return self
+                    .try_run_lock_timeout_fallback(&format!(
+                        "run {} lock held past deadline",
+                        self.run
+                    ))
+                    .map(Some);
+            }
+            if matches!(eviction, RunLockEviction::AfterWait) {
                 if now >= phase_dl {
                     if evicted_once || crate::seams::disabled("lock_evidence") {
-                        return self.try_run_lock_timeout_fallback(&format!(
-                            "run {} lock held past deadline",
-                            self.run
-                        ));
+                        return self
+                            .try_run_lock_timeout_fallback(&format!(
+                                "run {} lock held past deadline",
+                                self.run
+                            ))
+                            .map(Some);
                     }
                     evicted_once = true;
                     let cur_holder = crate::control::current_holder_evidence_in(
@@ -864,9 +920,13 @@ impl RunDir {
                         Some(&self.dir),
                         Some("ledger.lock.owner"),
                     );
+                    if !eligible()? {
+                        return Ok(None);
+                    }
                     let kill_dl = deadline.min(now + Duration::from_secs(2));
-                    let killed = statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
-                        .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
+                    let killed = cur_holder.is_some()
+                        && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
+                            .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
                         && crate::control::kill_lock_holder_on_file_checked_in(
                             &file,
                             Some(&self.dir),
@@ -875,27 +935,32 @@ impl RunDir {
                             kill_dl,
                         )?;
                     if !killed {
-                        return self.try_run_lock_timeout_fallback(&format!(
-                            "run {} lock held past deadline",
-                            self.run
-                        ));
+                        return self
+                            .try_run_lock_timeout_fallback(&format!(
+                                "run {} lock held past deadline",
+                                self.run
+                            ))
+                            .map(Some);
                     }
                     if let Ok((f2, h2)) = self.open_verified_run_lock()
                         && f2.try_lock().is_ok()
                     {
-                        return self.finish_run_lock(f2, &h2);
+                        return self.finish_run_lock(f2, &h2).map(Some);
                     }
                     // CONTRACTS.md §12: at most one verified kill + second `min(wait, rem)` phase.
                     phase_dl = deadline.min(Instant::now() + wait);
                 }
             } else {
                 if now >= phase_dl {
-                    return self.try_run_lock_timeout_fallback(&format!(
-                        "run {} lock held past deadline",
-                        self.run
-                    ));
+                    return self
+                        .try_run_lock_timeout_fallback(&format!(
+                            "run {} lock held past deadline",
+                            self.run
+                        ))
+                        .map(Some);
                 }
-                if cooldown_until.is_none_or(|c| now >= c)
+                if matches!(eviction, RunLockEviction::StaleOrFrozen)
+                    && cooldown_until.is_none_or(|c| now >= c)
                     && !crate::seams::disabled("lock_evidence")
                     && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
                         .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
@@ -905,19 +970,24 @@ impl RunDir {
                         Some(&self.dir),
                         Some("ledger.lock.owner"),
                     );
-                    if crate::control::kill_lock_holder_if_expired_or_frozen_in(
-                        &file,
-                        Some(&self.dir),
-                        Some("ledger.lock.owner"),
-                        &lock_path,
-                        cur,
-                        phase_dl.min(now + Duration::from_secs(2)),
-                    )? {
+                    if !eligible()? {
+                        return Ok(None);
+                    }
+                    if cur.is_some()
+                        && crate::control::kill_lock_holder_if_expired_or_frozen_in(
+                            &file,
+                            Some(&self.dir),
+                            Some("ledger.lock.owner"),
+                            &lock_path,
+                            cur,
+                            phase_dl.min(now + Duration::from_secs(2)),
+                        )?
+                    {
                         cooldown_until = None;
                         if let Ok((f2, h2)) = self.open_verified_run_lock()
                             && f2.try_lock().is_ok()
                         {
-                            return self.finish_run_lock(f2, &h2);
+                            return self.finish_run_lock(f2, &h2).map(Some);
                         }
                         continue;
                     }
@@ -932,10 +1002,11 @@ impl RunDir {
     /// kernel-blocking `flock` slice up to `wait` (CONTRACTS.md §6.5, `#51` M2, `#53` M2,
     /// non-evicting at exact `wait == TTL` boundary per `#70` M4).
     fn try_run_lock_timeout_fallback(&self, msg: &str) -> io::Result<RunLock> {
-        if let Ok((f2, h2)) = self.open_verified_run_lock()
-            && f2.try_lock().is_ok()
-        {
-            return self.finish_run_lock(f2, &h2);
+        let (file, held) = self.open_verified_run_lock()?;
+        match file.try_lock() {
+            Ok(()) => return self.finish_run_lock(file, &held),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
         Err(io::Error::new(io::ErrorKind::TimedOut, msg.to_owned()))
     }
@@ -1179,6 +1250,21 @@ impl RunDir {
         }
     }
 
+    fn replace_ledger(
+        &self,
+        lock: &RunLock,
+        bytes: &[u8],
+        before_rename: impl FnOnce() -> Result<Option<CommitGateLock>, AppendError>,
+    ) -> Result<(), AppendError> {
+        self.replace_file_split(lock, LEDGER, bytes, |name| {
+            let gate = before_rename()?;
+            renameat(&self.dir, name, &self.dir, LEDGER)
+                .map_err(|errno| AppendError::Io(errno.into()))?;
+            drop(gate);
+            Ok(())
+        })
+    }
+
     pub(crate) fn cleanup_prepared_ledgers(
         &self,
         _lock: &RunLock,
@@ -1263,6 +1349,14 @@ impl RunDir {
         if TEST_FAIL_REPLACE_DIR_SYNC.with(|c| c.replace(false)) {
             return Err(AppendError::DurabilityPending(io::Error::other(
                 "injected dir fsync EIO",
+            )));
+        }
+        #[cfg(feature = "test-seams")]
+        if target == LEDGER
+            && std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename")
+        {
+            return Err(AppendError::DurabilityPending(io::Error::other(
+                "injected command directory sync failure",
             )));
         }
         if let Err(e) = fsync(&self.dir) {
@@ -1484,7 +1578,7 @@ impl RunDir {
         records: Vec<Map<String, Value>>,
         expected_prev_hash: &str,
     ) -> Result<(), AppendError> {
-        if records.is_empty() || records.len() > 4 {
+        if records.is_empty() {
             return Err(io::Error::other("invalid action batch size").into());
         }
         let mut bytes = self.read_ledger()?;
@@ -1505,47 +1599,26 @@ impl RunDir {
             let line = af_core::seal_next(&bytes, &self.run, record).map_err(io::Error::other)?;
             bytes.extend_from_slice(&line);
         }
-        let _commit_gate = if kinds.iter().any(|k| k != "run.aborted") {
-            let gate = self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?;
-            if self.has_checked("abort.intent")? {
-                return Err(AppendError::AbortedIntent);
+        self.replace_ledger(lock, &bytes, || {
+            let gate = if kinds.iter().any(|k| k != "run.aborted") {
+                let gate = self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?;
+                if self.has_checked("abort.intent")? {
+                    return Err(AppendError::AbortedIntent);
+                }
+                crate::seams::fault("append.checked")
+                    .map_err(|(m, _)| AppendError::Io(io::Error::other(m)))?;
+                gate
+            } else {
+                None
+            };
+            if let Some(g) = gate.as_ref() {
+                g.verify_inode()?;
             }
-            crate::seams::fault("append.checked")
-                .map_err(|(m, _)| AppendError::Io(io::Error::other(m)))?;
-            gate
-        } else {
-            None
-        };
-        if let Some(g) = _commit_gate.as_ref() {
-            g.verify_inode()?;
-        }
-        for kind in &kinds {
-            kill_seam("AF_TEST_KILL_BEFORE", kind);
-        }
-        let (name, fd) = self.exclusive_temp(LEDGER)?;
-        let write_sync_rename = (|| -> io::Result<()> {
-            let mut file = File::from(fd);
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            renameat(&self.dir, name.as_str(), &self.dir, LEDGER)?;
-            Ok(())
-        })();
-        if let Err(e) = write_sync_rename {
-            let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
-            return Err(AppendError::Io(e));
-        }
-        // Deliberately return an ambiguous DurabilityPending after the real rename (`#83` B1).
-        if std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename") {
-            return Err(AppendError::DurabilityPending(io::Error::other(
-                "injected command directory sync failure",
-            )));
-        }
-        if let Err(e) = fsync(&self.dir) {
-            return Err(AppendError::DurabilityPending(e.into()));
-        }
-        drop(_commit_gate);
-        // Bind the lock for the whole replacement, including the kill seam.
-        let _ = lock;
+            for kind in &kinds {
+                kill_seam("AF_TEST_KILL_BEFORE", kind);
+            }
+            Ok(gate)
+        })?;
         for kind in &kinds {
             kill_seam("AF_TEST_KILL_AFTER", kind);
         }
@@ -1559,6 +1632,7 @@ impl RunDir {
 
     /// A fresh resolver confirms the visible ledger's durability under lock.
     pub fn confirm_durable(&self, _lock: &RunLock) -> io::Result<()> {
+        #[cfg(feature = "test-seams")]
         if std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename") {
             return Err(io::Error::other("command durability remains unknown"));
         }
@@ -1928,6 +2002,32 @@ mod tests {
     }
 
     #[test]
+    fn run_lock_rechecks_eligibility_after_wait_and_before_eviction() {
+        let root = std::env::temp_dir().join(format!("af-store-stale-{}", std::process::id()));
+        let run = "0192f3a4-5b6c-7000-8000-000000000006";
+        std::fs::create_dir_all(root.join("agent-flow/runs").join(run)).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+        let held = dir.lock().unwrap();
+        let mut checks = 0;
+        let result = dir.lock_timeout_while(
+            Duration::from_millis(25),
+            Instant::now() + Duration::from_secs(2),
+            RunLockEviction::AfterWait,
+            || {
+                checks += 1;
+                Ok(checks < 3)
+            },
+        );
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(checks, 3);
+        assert!(
+            matches!(dir.lock_timeout(Duration::ZERO), Err(e) if e.kind() == io::ErrorKind::TimedOut)
+        );
+        drop(held);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn append_error_distinguishes_durability_pending_and_commit_gate_caps_within_budget() {
         let root = std::env::temp_dir().join(format!("af-store-r3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1979,6 +2079,64 @@ mod tests {
             "renameat must already have published new ledger before dir fsync failed"
         );
         dir.confirm_durable(&lock).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_batch_locked_accepts_arbitrary_fanout_batch_size() {
+        let root = std::env::temp_dir().join(format!("af-store-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000006";
+        let run_path = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_path).unwrap();
+        let mut created = crate::start::record(
+            "run.created",
+            serde_json::json!({
+                "kit_version": "x",
+                "render_format": "r",
+                "pricing_digest": "d",
+                "prompt_protocol_digest": "d",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "b0",
+                "cost": {"coverage": "c"},
+            }),
+            crate::start::controller_actor(),
+            None,
+            None,
+        );
+        created.insert("run".into(), serde_json::json!(run));
+        let line = af_core::ledger::seal_genesis(run, created).unwrap();
+        std::fs::write(run_path.join(LEDGER), line).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+        let lock = dir.lock().unwrap();
+        let read = af_core::read(&dir.read_ledger_quiet().unwrap(), run);
+        assert_eq!(read.error, None);
+        let tail = read.ledger.tail_hash().to_owned();
+        let batch: Vec<_> = (1..=5)
+            .map(|i| {
+                let mut rec = crate::start::record(
+                    "attempt.reserved",
+                    serde_json::json!({
+                        "task": format!("t{i}"),
+                        "attempt": 1,
+                        "nonce": format!("n{i}"),
+                        "cause": "resume",
+                    }),
+                    crate::start::controller_actor(),
+                    Some(&format!("t{i}")),
+                    Some(1),
+                );
+                rec.insert("run".into(), serde_json::json!(run));
+                rec
+            })
+            .collect();
+        assert!(dir.append_batch_locked(&lock, batch, &tail).is_ok());
+        let after = af_core::read(&dir.read_ledger_quiet().unwrap(), run);
+        assert_eq!(after.error, None);
+        assert_eq!(after.ledger.records.len(), 6);
+        drop(lock);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

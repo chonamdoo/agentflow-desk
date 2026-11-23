@@ -1281,26 +1281,30 @@ impl Sandbox<'_> {
                 } else {
                     format!("{role}-{}-{inv}", self.job_seq)
                 };
-                match crate::scope::execute_in_run_leaf(
-                    self.dir,
-                    self.leader,
-                    self.common,
-                    self.run,
+                let leaf_ctx = crate::scope::LeafRunContext {
+                    dir: self.dir,
+                    leader: self.leader,
+                    common: self.common,
+                    run: self.run,
                     resolved,
-                    *in_control_leaf,
-                    takeover_on_drop.as_ref(),
-                    &leaf_name,
+                    in_control_leaf: *in_control_leaf,
+                    takeover_on_drop: takeover_on_drop.as_ref(),
+                };
+                let leaf_spec = crate::scope::LeafExecSpec {
+                    leaf_name: &leaf_name,
                     role,
-                    self.backend,
-                    &profile,
-                    &self.protect,
+                    backend: self.backend,
+                    profile: &profile,
+                    protected_parents: &self.protect,
                     argv,
                     limits,
-                    &mut |_, _| {},
-                ) {
+                    task_admission: None,
+                };
+                match crate::scope::execute_in_run_leaf(&leaf_ctx, leaf_spec, &mut |_, _| Ok(())) {
                     crate::scope::LeafExecResult::Ran {
                         outcome,
                         leaf_cleaned,
+                        ..
                     } => {
                         if !leaf_cleaned {
                             self.leaf_cleanup_failed.set(true);

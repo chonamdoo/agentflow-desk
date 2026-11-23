@@ -607,6 +607,7 @@ pub enum AttemptCause {
     Retry,
     Takeover,
     ProviderRetry,
+    Resume,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -694,6 +695,13 @@ impl ManagedStopped {
             && !self.escaped
             && !self.output_truncated
             && self.spawn_errno.is_none()
+    }
+
+    pub fn serial_result_collectible(&self) -> bool {
+        self.collector_accepts()
+            && self.exit_code == Some(0)
+            && self.signal.is_none()
+            && !self.timed_out
     }
 }
 
@@ -1361,6 +1369,26 @@ pub struct RunAborted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_gen: Option<u64>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseCause {
+    User,
+    Hold,
+    Request,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunPaused {
+    pub cause: PauseCause,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_gen: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunResumed {}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -2209,6 +2237,8 @@ pub enum Payload {
     RunBlocked(Blocked),
     RunDone(RunDone),
     RunAborted(RunAborted),
+    RunPaused(RunPaused),
+    RunResumed(RunResumed),
     HandoffWritten(HandoffWritten),
     PolicyPinned(crate::policy::Limits),
     PolicyOverride(PolicyOverride),
@@ -2301,6 +2331,8 @@ record_types! {
     "node.adopted" => NodeAdopted,
     "run.done" => RunDone,
     "run.aborted" => RunAborted,
+    "run.paused" => RunPaused,
+    "run.resumed" => RunResumed,
     "handoff.written" => HandoffWritten,
     "policy.pinned" => PolicyPinned,
     "policy.override" => PolicyOverride,

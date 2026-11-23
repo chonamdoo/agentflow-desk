@@ -78,6 +78,11 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "relay_capability",
     "pin_verb_guard",
     "apply_human_only",
+    "req_owner_check",
+    "recheck_empty",
+    "observe_mode",
+    "disposable_checkout",
+    "observe_order",
     "reexec",
     "worker_env",
     "fixed_root",
@@ -236,7 +241,7 @@ pub fn execute_observed(
         protected_parents,
         argv,
         limits,
-        Start::Observed(on_start),
+        Start::<()>::Observed(on_start),
     )
 }
 
@@ -275,7 +280,7 @@ pub fn execute_observed_in_worker_leaf(
         protected_parents,
         argv,
         limits,
-        Start::ObservedPgidOnly(on_start),
+        Start::<()>::ObservedPgidOnly(on_start),
     )
 }
 
@@ -289,6 +294,17 @@ pub fn execute_admitted(
     argv: &[OsString],
     limits: Limits,
     admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
+) -> Result<Outcome, ExecError> {
+    execute_admitted_with_guard(backend, profile, protected_parents, argv, limits, admit)
+}
+
+pub fn execute_admitted_with_guard<G>(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<G> + Send),
 ) -> Result<Outcome, ExecError> {
     execute_started(
         backend,
@@ -347,11 +363,12 @@ pub fn execute_admitted_in_leaf(
     // SAFETY: `Prepared::confine_in_child` is pre-built before `fork` and only
     // invokes async-signal-safe syscalls with zero heap allocation on success.
     unsafe {
-        supervise::run_admitted_in_leaf_confined(
+        supervise::run_admitted_in_leaf_with_confinement(
             command,
             limits,
             leaf_opts,
             move || prepared.confine_in_child(),
+            profile.kind == ProfileKind::ManagedWorker,
             admit,
         )
     }
@@ -405,19 +422,19 @@ pub fn execute_admitted_in_group(
     .map_err(ExecError::Io)
 }
 
-enum Start<'a> {
+enum Start<'a, G> {
     Observed(&'a mut dyn FnMut(u32, Option<u64>)),
     ObservedPgidOnly(&'a mut dyn FnMut(u32, Option<u64>)),
-    Admitted(&'a mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send)),
+    Admitted(supervise::Admission<'a, G>),
 }
 
-fn execute_started(
+fn execute_started<G>(
     backend: Backend,
     profile: &Profile,
     protected_parents: &[std::path::PathBuf],
     argv: &[OsString],
     limits: Limits,
-    start: Start<'_>,
+    start: Start<'_, G>,
 ) -> Result<Outcome, ExecError> {
     if profile.kind == ProfileKind::ManagedWorker
         && (!matches!(&start, Start::Admitted(_))
@@ -464,9 +481,12 @@ fn execute_started(
             move || prepared.confine_in_child(),
             on_start,
         ),
-        Start::Admitted(admit) => {
-            supervise::run_admitted(command, limits, move || prepared.confine_in_child(), admit)
-        }
+        Start::Admitted(admit) => supervise::run_admitted_with_guard(
+            command,
+            limits,
+            move || prepared.confine_in_child(),
+            admit,
+        ),
     }
     .map_err(ExecError::Io)
 }

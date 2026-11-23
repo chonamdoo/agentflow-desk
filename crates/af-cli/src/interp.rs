@@ -595,14 +595,6 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
         Ok(Some(bytes)) => bytes,
         _ => return Ok(None),
     };
-    collect_handoff_bytes(l, bytes)
-}
-
-/// The same controller collection for already bounded, stopped managed input.
-pub(crate) fn collect_handoff_bytes(
-    l: &mut impl Ledger,
-    bytes: Vec<u8>,
-) -> Result<Option<Value>, Fail> {
     // The handoff of the integration workspace is the run's host session's:
     // its own attempt, never a slice's reservation made after it (INV-7,
     // proposal orchestrate-mode §2, unit brief O9).
@@ -611,6 +603,15 @@ pub(crate) fn collect_handoff_bytes(
     else {
         return Ok(None);
     };
+    collect_handoff_bytes(l, bytes, &task, attempt)
+}
+
+pub(crate) fn collect_handoff_bytes(
+    l: &mut impl Ledger,
+    bytes: Vec<u8>,
+    task: &str,
+    attempt: u64,
+) -> Result<Option<Value>, Fail> {
     let digest = sha256_hex(&bytes);
     let mine: Vec<&Record> = l
         .records()
@@ -664,7 +665,7 @@ pub(crate) fn collect_handoff_bytes(
     let seq = l.push(rec(
         "handoff.written",
         payload.clone(),
-        Some(&task),
+        Some(task),
         Some(attempt),
     ))?;
     // §35 5: each new decision id once (the first record is the answer's target).
@@ -695,7 +696,7 @@ pub(crate) fn collect_handoff_bytes(
                 "decision.opened",
                 json!({"id": id, "question": d["question"], "options": d.get("options").cloned().unwrap_or(json!([])),
                        "blocking": blocking, "handoff_seq": seq}),
-                Some(&task),
+                Some(task),
                 Some(attempt),
             ))?;
         }

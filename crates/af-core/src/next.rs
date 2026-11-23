@@ -43,8 +43,9 @@ use crate::graph::{self, BLOCKED, Class, Expanded, Kind};
 use crate::ledger::{Read, ReadError, Record, read};
 use crate::policy::{Limits, Policy};
 use crate::record::{
-    AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, Payload, ReviewVerdict, Seq,
-    SpecCheckResult, SpecItem, UnknownReason, VerifierKind, VerifyResult,
+    AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, ManagedAllocated, ManagedStarted,
+    ManagedStopped, Payload, ReviewVerdict, Seq, SpecCheckResult, SpecItem, UnknownReason,
+    VerifierKind, VerifyResult,
 };
 use crate::stacks::affected;
 use crate::taxonomy::{PlanRejectedReason, ProviderCategory, ProviderKind, WorkerExitCause};
@@ -265,6 +266,7 @@ enum Step {
 pub struct State {
     records: Vec<Record>,
     terminal: Option<Terminal>,
+    paused: bool,
     /// `run.created.principal == ci` (`--no-approval`, D10): a pending
     /// spec delta has no one to confirm it (`approval_unavailable`).
     ci_principal: bool,
@@ -476,6 +478,8 @@ impl State {
             }
             Payload::RunDone(_) => self.terminal = Some(Terminal::Done),
             Payload::RunAborted(_) => self.terminal = Some(Terminal::Aborted),
+            Payload::RunPaused(_) => self.paused = true,
+            Payload::RunResumed(_) => self.paused = false,
             Payload::PolicyPinned(limits) => self.policy_pins.push(limits.clone()),
             Payload::BundlePinned(bundle) => self.bundle_pins.push(bundle.clone()),
             Payload::NodeEntered(entered) => {
@@ -622,6 +626,9 @@ impl State {
             }
             None => {}
         }
+        if self.paused {
+            return Next::just(Decision::Pause);
+        }
         let (Some(policy), Some(exp)) = (self.policy(), self.graph()) else {
             return Next::just(Decision::Blocked(Blocked::BundleInvalid));
         };
@@ -650,7 +657,7 @@ impl State {
             && self
                 .records
                 .iter()
-                .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+                .any(|r| is_unretired_managed_allocation(&self.records, r))
             && !self
                 .records
                 .iter()
@@ -1655,6 +1662,7 @@ impl State {
         if self.records.iter().any(|r| {
             matches!(&r.payload, Payload::ManagedAllocated(a)
                 if a.invocation != inv.id
+                    && is_unretired_managed_allocation(&self.records, r)
                     && (!fans_out || !self.stopped_quiescent(r.task.as_deref(), a.attempt)))
         }) {
             return Step::Block(Blocked::UnknownUnresolved);
@@ -2664,6 +2672,158 @@ pub struct IntegrateJob {
     pub next: Option<(String, u64, String, String)>,
 }
 
+pub fn is_unretired_managed_allocation(records: &[Record], record: &Record) -> bool {
+    matches!(&record.payload, Payload::ManagedAllocated(a)
+    if !record.task.as_deref().is_some_and(|task| {
+        managed_unstarted_retired(records, task, a.attempt)
+            || managed_pause_retired(records, record, task, a)
+    }))
+}
+
+pub fn serial_managed_allocation(records: &[Record]) -> Option<(&Record, &ManagedAllocated)> {
+    records.iter().rev().find_map(|r| {
+        let Payload::ManagedAllocated(a) = &r.payload else {
+            return None;
+        };
+        is_unretired_managed_allocation(records, r).then_some((r, a))
+    })
+}
+
+fn managed_pause_retired(
+    records: &[Record],
+    allocation: &Record,
+    task: &str,
+    a: &crate::record::ManagedAllocated,
+) -> bool {
+    let Some((resume, _)) = records.windows(2).enumerate().find(|(_, batch)| {
+        matches!(batch[0].payload, Payload::RunResumed(_))
+            && matches!(&batch[1].payload, Payload::AttemptReserved(r)
+                if r.task == task && r.cause == AttemptCause::Resume
+                    && batch[1].task.as_deref() == Some(task) && batch[1].attempt == Some(r.attempt)
+                    && r.supersedes_attempt == Some(a.attempt)
+                    && a.attempt.checked_add(1) == Some(r.attempt))
+    }) else {
+        return false;
+    };
+    managed_stopped_during_pause(&records[..resume], allocation)
+}
+
+pub fn managed_stopped_during_pause(records: &[Record], allocation: &Record) -> bool {
+    let Payload::ManagedAllocated(a) = &allocation.payload else {
+        return false;
+    };
+    let Some(task) = allocation.task.as_deref() else {
+        return false;
+    };
+    if !session_reserved(records)
+        .is_some_and(|r| r.task == task && r.attempt == a.attempt)
+        || records.iter().any(|r| {
+            matches!(&r.payload, Payload::AttemptCancelled(c) if c.task == task && c.attempt == a.attempt)
+        })
+    {
+        return false;
+    }
+    let Some(pause) = records
+        .iter()
+        .rev()
+        .find(|r| matches!(r.payload, Payload::RunPaused(_) | Payload::RunResumed(_)))
+        .filter(|r| matches!(r.payload, Payload::RunPaused(_)))
+    else {
+        return false;
+    };
+    managed_generation_stop(records, allocation).is_some_and(|(started_at, _, stopped_at, stop)| {
+        started_at < pause.seq
+            && pause.seq < stopped_at
+            && stop.quiescent
+            && !stop.interrupted
+            && !stop.escaped
+            && stop.exit_code.is_none()
+            && stop.signal == Some(9)
+            && stop.spawn_errno.is_none()
+    })
+}
+
+pub fn serial_managed_result<'a>(
+    records: &'a [Record],
+    allocation: &Record,
+) -> Option<&'a ManagedStarted> {
+    let (_, started, _, stopped) = managed_generation_stop(records, allocation)?;
+    let invalidated = records.iter().any(|r| {
+        matches!(&r.payload, Payload::AttemptCancelled(c)
+            if Some(c.task.as_str()) == allocation.task.as_deref() && Some(c.attempt) == allocation.attempt)
+            || (r.task == allocation.task
+                && r.attempt == allocation.attempt
+                && (matches!(r.payload, Payload::TaskFailed(_))
+                    || matches!(&r.payload, Payload::ProviderError(p) if p.kind == ProviderKind::Worker)))
+    });
+    (stopped.serial_result_collectible() && !invalidated).then_some(started)
+}
+
+fn managed_generation_stop<'a>(
+    records: &'a [Record],
+    allocation: &Record,
+) -> Option<(Seq, &'a ManagedStarted, Seq, &'a ManagedStopped)> {
+    let Payload::ManagedAllocated(a) = &allocation.payload else {
+        return None;
+    };
+    let task = allocation.task.as_deref()?;
+    if allocation.attempt != Some(a.attempt) {
+        return None;
+    }
+    let mut facts = records.iter().filter(|r| {
+        r.seq > allocation.seq
+            && r.task.as_deref() == Some(task)
+            && r.attempt == Some(a.attempt)
+            && matches!(
+                r.payload,
+                Payload::ManagedStarted(_) | Payload::ManagedStopped(_)
+            )
+    });
+    let started = facts.next()?;
+    let Payload::ManagedStarted(start) = &started.payload else {
+        return None;
+    };
+    if start.attempt != a.attempt
+        || start.generation != a.generation
+        || start.invocation != a.invocation
+    {
+        return None;
+    }
+    let stopped = facts.next()?;
+    match &stopped.payload {
+        Payload::ManagedStopped(s)
+            if s.attempt == a.attempt
+                && s.generation == a.generation
+                && s.invocation == a.invocation =>
+        {
+            Some((started.seq, start, stopped.seq, s))
+        }
+        _ => None,
+    }
+}
+
+pub fn managed_unstarted_retired(records: &[Record], task: &str, attempt: u64) -> bool {
+    let mine = || {
+        records
+            .iter()
+            .filter(|r| r.task.as_deref() == Some(task) && r.attempt == Some(attempt))
+    };
+    records.iter().any(|r| {
+        matches!(&r.payload, Payload::AttemptReserved(a)
+            if a.task == task && a.cause == AttemptCause::Resume
+                && a.supersedes_attempt == Some(attempt))
+    }) && mine().any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+        && !mine().any(|r| {
+            matches!(
+                r.payload,
+                Payload::ManagedStarted(_)
+                    | Payload::WorkerStarted(_)
+                    | Payload::ManagedStopped(_)
+                    | Payload::AttemptCancelled(_)
+            )
+        })
+}
+
 /// A generation a SPEC revision replaced and the controller cancelled
 /// (proposal parallel-fanout §10.3 decision 2): its task has a new instance
 /// since ([`State::generation_kept`] is `Some(false)`) and its cancel is
@@ -2735,7 +2895,9 @@ impl State {
         {
             match &r.payload {
                 Payload::ManagedAllocated(a) => {
-                    launched.insert(a.attempt);
+                    if !managed_unstarted_retired(&self.records, task, a.attempt) {
+                        launched.insert(a.attempt);
+                    }
                 }
                 Payload::ManagedStopped(s) if s.quiescent => {
                     stopped.insert(s.attempt);
@@ -4004,7 +4166,11 @@ mod tests {
     }
 
     fn ledger(extra: Vec<Map<String, Value>>) -> Vec<u8> {
-        let created = rec(
+        ledger_with_managed_worker(extra, false)
+    }
+
+    fn ledger_with_managed_worker(extra: Vec<Map<String, Value>>, managed_worker: bool) -> Vec<u8> {
+        let mut created = rec(
             "run.created",
             json!({
             "kit_version": "x", "render_format": "r", "pricing_digest": "d", "prompt_protocol_digest": "d",
@@ -4012,6 +4178,9 @@ mod tests {
             "enforcement": "none", "integration_base_oid": "a", "cost": {"coverage": "c"},
             "security_digest": "S"}),
         );
+        if managed_worker {
+            created.get_mut("payload").unwrap()["managed_worker"] = json!(true);
+        }
         let limits = rec(
             "policy.pinned",
             json!({
@@ -4526,6 +4695,175 @@ mod tests {
         }
         assert_ne!(digest, "0".repeat(64));
         assert_eq!(blocked(&out), Some(Blocked::BundleInvalid));
+    }
+
+    #[test]
+    fn resume_releases_only_an_unstarted_serial_managed_allocation() {
+        let fact = |kind, payload, attempt| {
+            let mut record = rec(kind, payload);
+            record.insert("task".into(), json!("t1"));
+            record.insert("attempt".into(), json!(attempt));
+            record
+        };
+        let mut facts = vec![
+            fact(
+                "attempt.reserved",
+                json!({"task": "t1", "attempt": 1, "nonce": "old", "cause": "initial"}),
+                1,
+            ),
+            rec(
+                "node.entered",
+                json!({"invocation": "i1", "path": "work", "kind": "agent_step", "scope": "task", "cause": "start", "inputs": {}}),
+            ),
+            fact(
+                "managed.allocated",
+                json!({"generation": 1, "invocation": "i1", "attempt": 1, "path": "/task", "base_oid": "a", "task_ref": "refs/heads/af/r/t1/head", "expected_integration": "a", "manifest_digest": "d"}),
+                1,
+            ),
+        ];
+        let after_resume = |mut records: Vec<_>, supersedes| {
+            records.push(rec("run.paused", json!({"cause": "user"})));
+            records.push(rec("run.resumed", json!({})));
+            records.push(fact(
+                "attempt.reserved",
+                json!({"task": "t1", "attempt": 2, "nonce": "new", "cause": "resume", "supersedes_attempt": supersedes}),
+                2,
+            ));
+            let read = read(&ledger_with_managed_worker(records, true), RUN);
+            assert!(read.error.is_none(), "{:?}", read.error);
+            read.ledger.records
+        };
+        let retired = after_resume(facts.clone(), Some(1));
+        assert_eq!(fold(&retired).decide(), Decision::Spawn);
+        assert!(!crate::recovery::managed_unknown_unproven(&retired));
+
+        let unproven = after_resume(facts.clone(), None);
+        assert_eq!(
+            fold(&unproven).decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert!(crate::recovery::managed_unknown_unproven(&unproven));
+
+        facts.push(fact(
+            "worker.started",
+            json!({"kind": "spawned", "pid": 42, "start_time": 7, "pgid": 42}),
+            1,
+        ));
+        let started = after_resume(facts, Some(1));
+        assert_eq!(
+            fold(&started).decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert!(crate::recovery::managed_unknown_unproven(&started));
+    }
+
+    #[test]
+    fn resume_retires_a_serial_allocation_only_with_its_pause_stop() {
+        let fact = |kind, payload| {
+            let mut record = rec(kind, payload);
+            record.insert("task".into(), json!("t1"));
+            record.insert("attempt".into(), json!(1));
+            record
+        };
+        let mut facts = vec![
+            fact(
+                "attempt.reserved",
+                json!({"task": "t1", "attempt": 1, "nonce": "old", "cause": "initial"}),
+            ),
+            rec(
+                "node.entered",
+                json!({"invocation": "i1", "path": "work", "kind": "agent_step", "scope": "task", "cause": "start", "inputs": {}}),
+            ),
+            fact(
+                "managed.allocated",
+                json!({"generation": 1, "invocation": "i1", "attempt": 1, "path": "/task", "base_oid": "a", "task_ref": "refs/heads/af/r/t1/head", "expected_integration": "a", "manifest_digest": "d"}),
+            ),
+            fact(
+                "managed.started",
+                json!({"generation": 1, "invocation": "i1", "attempt": 1, "provider": "codex", "model_requested": "fixture", "provider_path": "/tool", "provider_version": "1", "provider_digest": "d", "argv_digest": "d", "boot_epoch": "boot", "namespace_dev": 1, "namespace_ino": 2, "supervisor_pid": 41, "supervisor_start": 7}),
+            ),
+        ];
+        let pause = rec("run.paused", json!({"cause": "user"}));
+        let stop = json!({"generation": 1, "invocation": "i1", "attempt": 1, "quiescent": true,
+            "exit_code": null, "signal": 9, "interrupted": false, "timed_out": false,
+            "escaped": false, "output_truncated": false, "spawn_errno": null});
+        let mut reservation = rec(
+            "attempt.reserved",
+            json!({"task": "t1", "attempt": 2, "nonce": "new", "cause": "resume", "supersedes_attempt": 1}),
+        );
+        reservation.insert("task".into(), json!("t1"));
+        reservation.insert("attempt".into(), json!(2));
+        let check = |mut paused: Vec<_>,
+                     reservation: Map<String, Value>,
+                     retired: bool,
+                     collectible: bool| {
+            paused.push(rec("run.resumed", json!({})));
+            paused.push(reservation);
+            let read = read(&ledger_with_managed_worker(paused, true), RUN);
+            assert!(read.error.is_none(), "{:?}", read.error);
+            let records = read.ledger.records;
+            let allocation = records
+                .iter()
+                .find(|r| r.kind == "managed.allocated")
+                .unwrap();
+            assert_eq!(
+                is_unretired_managed_allocation(&records, allocation),
+                !retired
+            );
+            let expected = if retired {
+                Decision::Spawn
+            } else {
+                Decision::Blocked(Blocked::UnknownUnresolved)
+            };
+            assert_eq!(fold(&records).decide(), expected);
+            assert_eq!(
+                crate::recovery::managed_unknown_unproven(&records),
+                !retired && !collectible
+            );
+        };
+        let mut stopped_before_pause = facts.clone();
+        stopped_before_pause.push(fact("managed.stopped", stop.clone()));
+        stopped_before_pause.push(pause.clone());
+        check(stopped_before_pause, reservation.clone(), false, false);
+        facts.push(pause);
+        check(facts.clone(), reservation.clone(), false, false);
+        for (field, value) in [
+            ("quiescent", json!(false)),
+            ("generation", json!(2)),
+            ("invocation", json!("other")),
+            ("attempt", json!(2)),
+            ("interrupted", json!(true)),
+            ("escaped", json!(true)),
+        ] {
+            let mut altered = stop.clone();
+            altered[field] = value;
+            let mut paused = facts.clone();
+            paused.push(fact("managed.stopped", altered));
+            check(paused, reservation.clone(), false, false);
+        }
+        let mut timed_out = stop.clone();
+        timed_out["timed_out"] = json!(true);
+        let mut timed_out_after_pause = facts.clone();
+        timed_out_after_pause.push(fact("managed.stopped", timed_out));
+        check(timed_out_after_pause, reservation.clone(), true, false);
+        let mut success = stop.clone();
+        success["exit_code"] = json!(0);
+        success["signal"] = Value::Null;
+        let mut succeeded = facts.clone();
+        succeeded.push(fact("managed.stopped", success));
+        check(succeeded, reservation.clone(), false, true);
+        let mut cancelled = facts.clone();
+        cancelled.push(fact(
+            "attempt.cancelled",
+            json!({"task": "t1", "attempt": 1, "authorized_by": {"kind": "human", "channel": "chat"}}),
+        ));
+        cancelled.push(fact("managed.stopped", stop.clone()));
+        check(cancelled, reservation.clone(), false, false);
+        facts.push(fact("managed.stopped", stop));
+        let mut unrelated = reservation.clone();
+        unrelated.get_mut("payload").unwrap()["supersedes_attempt"] = json!(3);
+        check(facts.clone(), unrelated, false, false);
+        check(facts, reservation, true, false);
     }
 
     #[test]

@@ -1506,6 +1506,9 @@ fn kill_lock_holder_with_policy(
             }
             continue;
         }
+        if require_stopped && !pid_is_stopped(pid_raw) {
+            return Ok(false);
+        }
         if preserve_live_abort && is_live_abort_holder(pid_raw, recheck_st, recheck_owner.as_ref())
         {
             return Ok(false);
@@ -1980,6 +1983,34 @@ pub(crate) fn kill_lock_holder_on_file_checked_in(
         false,
         deadline,
     )
+}
+
+pub(crate) fn kill_stalled_scope_lock_holder(
+    file: &File,
+    dir: &OwnedFd,
+    owner_name: &str,
+    lock_path: &Path,
+    deadline: Instant,
+) -> io::Result<bool> {
+    let Some(holder) = current_holder_evidence_in(file, Some(dir), Some(owner_name)) else {
+        return Ok(false);
+    };
+    let stopped = pid_is_stopped(holder.pid);
+    match kill_lock_holder(
+        file,
+        Some(OwnerRef::DirFd(dir, owner_name)),
+        Some(holder),
+        false,
+        None,
+        stopped,
+        (!stopped).then_some(lock_path),
+        None,
+        deadline,
+    ) {
+        Ok(killed) => Ok(killed),
+        Err(LockError::Io(e)) => Err(e),
+        Err(e) => Err(io::Error::other(e.to_string())),
+    }
 }
 
 pub(crate) fn kill_commit_gate_holder_checked_in(

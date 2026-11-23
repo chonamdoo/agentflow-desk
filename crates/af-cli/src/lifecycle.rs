@@ -25,6 +25,7 @@ use std::cell::Cell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use af_boundary::repo::Registration;
 use af_core::ledger::Record;
@@ -33,12 +34,14 @@ use af_core::{Blocked, Decision};
 use af_install::kitjson::Installed;
 use serde_json::{Map, Value, json};
 
+use crate::control;
 use crate::gitctl::Ctl;
 use crate::observe;
-use crate::principal::{self, Principal};
+use crate::principal::{self, CallerScope, Principal, ScopeClass};
 use crate::project;
 use crate::runsel::{self, Implicit, RunView};
-use crate::store::{AppendError, RunDir, RunLock};
+use crate::scope::{self, RunScopeLookup};
+use crate::store::{AppendError, RunDir, RunLock, RunLockEviction};
 use crate::{VERSION, claim, line, start, verify};
 
 type Outcome = Result<(String, u8), (String, u8)>;
@@ -1799,9 +1802,8 @@ fn continue_run(
         && crate::managed::has_collectible(&read.ledger.records)
     {
         observe_for_managed(&run)?;
-        progress
-            .collected
-            .extend(crate::managed::collect_for_continue(&run)?);
+        crate::seams::fault("continue.before_collect")?;
+        crate::managed::collect_for_continue(&run, &mut progress.collected)?;
         read = read_records(&dir)?;
     }
     if read.error.is_some() {
@@ -1919,6 +1921,9 @@ fn continue_run(
         read_attempt.as_ref(),
     )?;
     let mut observed = Map::new();
+    if scope::ledger_is_paused(&wr.records) {
+        return Err((format!("run_not_live: run {run} is paused"), 2));
+    }
     if ended {
         let released = if !principal::is_in_scope(Some(&w.common), Some(&run)) {
             claim::release(&w.leader, &run)
@@ -2822,16 +2827,18 @@ fn continue_run(
         body["render"] = render;
     }
     let mut out = line(&body);
-    if let Some(hint) = rework_hint(&records, &appended, ws.as_ref().map(|w| w.0.as_str())) {
-        eprintln!("{hint}");
-    }
-    for hint in decision_hints(
-        &records,
-        &decision,
-        &observed,
-        ws.as_ref().map(|w| w.0.as_str()),
-    ) {
-        eprintln!("{hint}");
+    if !opts.observe_only {
+        if let Some(hint) = rework_hint(&records, &appended, ws.as_ref().map(|w| w.0.as_str())) {
+            eprintln!("{hint}");
+        }
+        for hint in decision_hints(
+            &records,
+            &decision,
+            &observed,
+            ws.as_ref().map(|w| w.0.as_str()),
+        ) {
+            eprintln!("{hint}");
+        }
     }
     if let Some((name, _, _, _)) = &ws {
         let token = (principal == Principal::Human)
@@ -2840,7 +2847,7 @@ fn continue_run(
         let mut status = project::status_json(&run, name, &records, &decision, token.as_deref());
         mark_verify_running(&w.common, &mut status, &records, &run, &decision);
         out.push_str(&project::v1_lines(&status));
-        if binding == "unbound" {
+        if !opts.observe_only && binding == "unbound" {
             // §33.8 (2): a session left unbound (no hook, or a wrapped call)
             // is told here too — this needs no hook to reach it. stderr keeps
             // the v1 stdout line set closed (#291).
@@ -2855,11 +2862,12 @@ fn continue_run(
             Payload::EvidenceTree(t) => Some(!t.clean),
             _ => None,
         });
-        if dirty == Some(true) && crate::managed::enabled(&records) {
+        if !opts.observe_only && dirty == Some(true) && crate::managed::enabled(&records) {
             eprintln!(
                 "tree_hint: dirty — commit the integration changes, then run af continue again"
             );
-        } else if dirty == Some(true)
+        } else if !opts.observe_only
+            && dirty == Some(true)
             && let (Some(ctl), Some((_, path, _, _))) = (ctl.as_ref(), ws.as_ref())
             && let Some(hint) = crate::verify::tree_hint(ctl, path)
         {
@@ -5486,6 +5494,922 @@ fn skills_read(records: &[af_core::ledger::Record]) -> Value {
     Value::Object(out)
 }
 
+pub const PAUSE_USAGE: &str = "usage: af pause [--run <uuidv7>] [--cause user|hold|request]";
+pub const RESUME_USAGE: &str = "usage: af resume [--run <uuidv7>]";
+
+#[derive(Debug, Default)]
+pub struct PauseOpts {
+    pub select: Select,
+    pub cause: Option<String>,
+}
+
+pub fn parse_pause(args: &[&str]) -> Option<PauseOpts> {
+    let mut opts = PauseOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--run" if opts.select.run.is_none() => {
+                let id = *args.get(i + 1)?;
+                if !runsel::is_uuidv7(id) {
+                    return None;
+                }
+                opts.select.run = Some(id.to_owned());
+                i += 2;
+            }
+            "--cause" if opts.cause.is_none() => {
+                let cause = *args.get(i + 1)?;
+                if !matches!(cause, "user" | "hold" | "request") {
+                    return None;
+                }
+                opts.cause = Some(cause.to_owned());
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some(opts)
+}
+
+#[derive(Debug, Default)]
+pub struct ResumeOpts {
+    pub select: Select,
+}
+
+pub fn parse_resume(args: &[&str]) -> Option<ResumeOpts> {
+    let mut opts = ResumeOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--run" if opts.select.run.is_none() => {
+                let id = *args.get(i + 1)?;
+                if !runsel::is_uuidv7(id) {
+                    return None;
+                }
+                opts.select.run = Some(id.to_owned());
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some(opts)
+}
+
+struct PauseCommitCtx<'a> {
+    dir: &'a RunDir,
+    common: &'a Path,
+    run: &'a str,
+    dl: Instant,
+}
+
+fn read_locked_desired(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    lock: &RunLock,
+    expected: scope::DesiredState,
+    mismatch: (&str, &str),
+) -> Result<af_core::Read, (String, u8)> {
+    let bytes = dir
+        .read_ledger_quiet()
+        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+    let read = af_core::read(&bytes, run);
+    if read.error.is_some() {
+        return Err((format!("ledger for run {run} is corrupt"), 1));
+    }
+    let desired = scope::desired_state_checked(dir, &read)
+        .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?;
+    if desired != expected {
+        scope::check_intent_under_lock(dir, common, run, lock)?;
+        return Err((format!("{}: run {run} {}", mismatch.0, mismatch.1), 2));
+    }
+    Ok(read)
+}
+
+fn ensure_repo_not_on_hold(common: &Path) -> Result<(), (String, u8)> {
+    match control::read(common) {
+        Ok(Some(ctl)) => {
+            if let Some(rec) = ctl
+                .records
+                .iter()
+                .rev()
+                .find(|r| r.kind == "hold.set" || r.kind == "hold.cleared")
+                && rec.kind == "hold.set"
+            {
+                return Err(("on_hold: repository is on hold".to_string(), 2));
+            }
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(e) => Err((format!("cannot read control ledger: {e}"), 1)),
+    }
+}
+
+fn reconcile_recovery_list(common: &Path, run: &str, dl: Instant) -> Vec<&'static str> {
+    let mut recovery = recovery_list(common, run, dl);
+    recovery.push("reconcile");
+    recovery
+}
+
+fn arm_pause_resume_guard(
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    guard_dl: Instant,
+    timer_dl: Instant,
+) {
+    let _ = crate::reconcile::ensure_run_guard(leader, common, run, guard_dl, true);
+    let _ = crate::reconcile::arm_os_timer_with_deadline(leader, common, run, timer_dl, false);
+}
+
+fn busy_or_io_error(action: &str, e: io::Error) -> (String, u8) {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        (format!("busy: {action}: {e}"), 3)
+    } else {
+        (format!("cannot {action}: {e}"), 1)
+    }
+}
+
+fn pause_eligibility(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    supervised: Option<&scope::SupervisedPause<'_>>,
+) -> io::Result<Option<scope::DesiredState>> {
+    if let Some(worker) = supervised {
+        if !crate::seams::disabled("req_owner_check") && !worker.still_owns_leaf(common, run)? {
+            return Ok(None);
+        }
+        let Some(actual) = scope::read_pause_request(common, run)? else {
+            return Ok(None);
+        };
+        if !worker.request.matches(&actual)? {
+            return Ok(None);
+        }
+    }
+    let read = af_core::read(&dir.read_ledger_quiet()?, run);
+    match scope::desired_state_checked(dir, &read)? {
+        scope::DesiredState::Live => Ok(Some(scope::DesiredState::Live)),
+        scope::DesiredState::Aborted => {
+            Ok(scope::intent_pending_checked(dir, &read.ledger.records)?
+                .then_some(scope::DesiredState::Aborted))
+        }
+        scope::DesiredState::Unknown => Err(io::Error::other("ledger is corrupt")),
+        _ => Ok(None),
+    }
+}
+
+fn verify_supervised_pause_request(
+    common: &Path,
+    run: &str,
+    worker: &scope::SupervisedPause<'_>,
+    request_lock: &scope::PauseRequestLock,
+    scope_lookup: &RunScopeLookup,
+) -> Result<(), (String, u8)> {
+    let actual = request_lock
+        .read(run)
+        .map_err(|e| (format!("cannot inspect pause.request: {e}"), 1))?
+        .ok_or_else(|| {
+            (
+                "stale_request: pause.request missing under lock".to_owned(),
+                1,
+            )
+        })?;
+    let same_request = worker
+        .request
+        .matches(&actual)
+        .map_err(|e| (format!("cannot inspect pause.request identity: {e}"), 1))?;
+    if !same_request {
+        return Err((
+            "stale_request: pause.request changed under lock".to_owned(),
+            1,
+        ));
+    }
+    if !crate::seams::disabled("req_owner_check")
+        && !worker
+            .still_owns_leaf(common, run)
+            .map_err(|e| (format!("cannot verify pause.request worker: {e}"), 1))?
+    {
+        return Err((
+            "stale_request: pause.request owner mismatch under lock".to_owned(),
+            1,
+        ));
+    }
+    if !crate::seams::disabled("req_owner_check")
+        && !matches!(scope_lookup, RunScopeLookup::Active { .. })
+    {
+        return Err((
+            "stale_request: worker scope is no longer active".to_owned(),
+            1,
+        ));
+    }
+    Ok(())
+}
+
+enum FrozenRunScope<'a> {
+    GradeA(&'a af_sandbox::cgroup::Scope),
+    GradeC,
+}
+
+fn rollback_pause_freeze(
+    ctx: &PauseCommitCtx<'_>,
+    frozen: Option<FrozenRunScope<'_>>,
+    lock: RunLock,
+    request_lock: scope::PauseRequestLock,
+    failure: (String, u8),
+    append_busy: bool,
+) -> Outcome {
+    let thaw_pending = if let Some(target) = frozen {
+        let thaw = match target {
+            FrozenRunScope::GradeA(sc) => {
+                scope::without_abort_intent(ctx.dir, ctx.dl, || sc.thaw())
+            }
+            FrozenRunScope::GradeC => scope::without_abort_intent(ctx.dir, ctx.dl, || {
+                scope::thaw_grade_c_run(ctx.common, ctx.run, ctx.dl)
+            }),
+        };
+        match thaw {
+            Ok(Some(())) => None,
+            Ok(None) => {
+                let _ = scope::check_intent_under_lock(ctx.dir, ctx.common, ctx.run, &lock);
+                return Err((format!("run_not_live: run {} is aborting", ctx.run), 2));
+            }
+            Err(e) => Some(json!({"what": "thaw", "why": e.to_string()})),
+        }
+    } else {
+        None
+    };
+    drop(request_lock);
+    drop(lock);
+    let (pending, recovery) = match thaw_pending {
+        Some(pending) => (
+            pending,
+            recovery_list(ctx.common, ctx.run, ctx.dl)
+                .into_iter()
+                .filter(|actor| *actor != "supervisor")
+                .collect(),
+        ),
+        None if append_busy => (
+            json!({"what": "pause", "why": failure.0}),
+            vec!["retry_pause"],
+        ),
+        None => return Err(failure),
+    };
+    Ok((
+        line(&json!({
+            "accepted": false,
+            "run": ctx.run,
+            "pending": [pending],
+            "recovery": recovery,
+        })),
+        4,
+    ))
+}
+
+pub fn perform_pause_procedure(
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    cause_str: &str,
+    supervised: Option<scope::SupervisedPause<'_>>,
+    dl: Instant,
+) -> Result<(String, u8), (String, u8)> {
+    if supervised.is_some() {
+        crate::seams::fault("pause.request_observed")?;
+    }
+    let dir = open_run(common, run)?;
+    let initial = pause_eligibility(&dir, common, run, supervised.as_ref())
+        .map_err(|e| (format!("cannot inspect pause eligibility: {e}"), 1));
+    if supervised.is_none() {
+        let exclude = matches!(initial, Ok(Some(scope::DesiredState::Live))).then_some(run);
+        let sweep_dl = dl.min(Instant::now() + Duration::from_secs(2));
+        crate::reconcile::sweep_repo_until(leader, common, exclude, sweep_dl);
+    }
+    if initial?.is_none() {
+        return Err((
+            format!("run_not_live: pause no longer applies to run {run}"),
+            2,
+        ));
+    }
+    let lock_wait = Duration::from_secs(5);
+    let lock = dir
+        .lock_timeout_while(
+            lock_wait,
+            dl.min(Instant::now() + lock_wait * 2),
+            RunLockEviction::AfterWait,
+            || {
+                pause_eligibility(&dir, common, run, supervised.as_ref())
+                    .map(|state| state.is_some())
+            },
+        )
+        .map_err(|e| pause_run_lock_error(run, e))?
+        .ok_or_else(|| {
+            (
+                format!("run_not_live: pause no longer applies to run {run}"),
+                2,
+            )
+        })?;
+
+    scope::check_intent_under_lock(&dir, common, run, &lock)?;
+    if let Err((msg, code)) = crate::seams::fault("pause.locked") {
+        drop(lock);
+        return Err((msg, code));
+    }
+
+    let read = read_locked_desired(
+        &dir,
+        common,
+        run,
+        &lock,
+        scope::DesiredState::Live,
+        ("run_not_live", "is not live"),
+    )?;
+
+    let scope_lookup = scope::lookup_run_scope(common, run);
+    if matches!(scope_lookup, RunScopeLookup::Unscoped)
+        && !crate::managed::legacy_pause_safe(&read.ledger.records)
+    {
+        return Err((
+            format!(
+                "already_running: cannot confirm managed workers have stopped for unscoped run {run}"
+            ),
+            2,
+        ));
+    }
+
+    match scope::without_abort_intent(&dir, dl, || Ok(())) {
+        Ok(Some(())) => {}
+        Ok(None) => {
+            scope::check_intent_under_lock(&dir, common, run, &lock)?;
+            return Err((format!("run_not_live: run {run} is aborting"), 2));
+        }
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err((format!("busy: {e}"), 3)),
+        Err(e) => return Err((format!("cannot inspect pause commit gate: {e}"), 1)),
+    }
+
+    let request_lock = scope::PauseRequestLock::acquire(common, run, dl)
+        .map_err(|e| busy_or_io_error("lock pause.request", e))?;
+    if let Some(worker) = &supervised {
+        verify_supervised_pause_request(common, run, worker, &request_lock, &scope_lookup)?;
+    }
+
+    arm_pause_resume_guard(
+        leader,
+        common,
+        run,
+        dl.min(Instant::now() + Duration::from_secs(2)),
+        dl,
+    );
+    scope::check_intent_under_lock(&dir, common, run, &lock)?;
+
+    let ctx = PauseCommitCtx {
+        dir: &dir,
+        common,
+        run,
+        dl,
+    };
+    let frozen_scope = match &scope_lookup {
+        RunScopeLookup::Active { scope: sc, .. } => {
+            if !crate::seams::disabled("frozen_wait") {
+                if let Err(e) = sc.freeze_nowait() {
+                    drop(lock);
+                    return Err((format!("cannot freeze scope: {e}"), 1));
+                }
+                let freeze_dl = dl.min(Instant::now() + Duration::from_secs(5));
+                if let Some(err) = wait_frozen_outcome_error(run, sc.wait_frozen(freeze_dl)) {
+                    return rollback_pause_freeze(
+                        &ctx,
+                        Some(FrozenRunScope::GradeA(sc)),
+                        lock,
+                        request_lock,
+                        err,
+                        false,
+                    );
+                }
+                Some(FrozenRunScope::GradeA(sc))
+            } else {
+                None
+            }
+        }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if !crate::seams::disabled("frozen_wait") {
+                if let Err(e) = scope::freeze_grade_c_run(common, run, dl) {
+                    return rollback_pause_freeze(
+                        &ctx,
+                        Some(FrozenRunScope::GradeC),
+                        lock,
+                        request_lock,
+                        (format!("cannot freeze scope: {e}"), 1),
+                        false,
+                    );
+                }
+                Some(FrozenRunScope::GradeC)
+            } else {
+                None
+            }
+        }
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => None,
+        RunScopeLookup::Error(e) => {
+            drop(lock);
+            return Err((format!("cannot inspect scope for run {run}: {e}"), 1));
+        }
+    };
+
+    if let Err((msg, code)) = crate::seams::fault("pause.frozen") {
+        return rollback_pause_freeze(&ctx, frozen_scope, lock, request_lock, (msg, code), false);
+    }
+
+    let mut paused_rec = start::record(
+        "run.paused",
+        json!({ "cause": cause_str }),
+        start::controller_actor(),
+        None,
+        None,
+    );
+    paused_rec.insert("run".into(), json!(run));
+
+    let tail_hash = read.ledger.tail_hash().to_owned();
+    match dir.append_locked(&lock, paused_rec, &tail_hash) {
+        Ok(_) => {}
+        Err(AppendError::AbortedIntent) => {
+            let _ = scope::check_intent_under_lock(&dir, common, run, &lock);
+            return Err(("run_not_live: run has pending abort intent".to_string(), 2));
+        }
+        Err(AppendError::Conflict) => {
+            return rollback_pause_freeze(
+                &ctx,
+                frozen_scope,
+                lock,
+                request_lock,
+                (
+                    "the ledger changed under the run lock; nothing more appended".to_string(),
+                    1,
+                ),
+                false,
+            );
+        }
+        Err(AppendError::Io(e)) => {
+            let append_busy = e.kind() == io::ErrorKind::TimedOut;
+            let failure = if append_busy {
+                (format!("busy: {e}"), 3)
+            } else {
+                (format!("cannot append run.paused: {e}"), 1)
+            };
+            return rollback_pause_freeze(
+                &ctx,
+                frozen_scope,
+                lock,
+                request_lock,
+                failure,
+                append_busy,
+            );
+        }
+        Err(AppendError::DurabilityPending(e)) => {
+            drop(request_lock);
+            drop(lock);
+            return Ok((
+                line(&json!({
+                    "accepted": true,
+                    "run": run,
+                    "state": "paused",
+                    "cause": cause_str,
+                    "pending": [{"what": "pause_durability", "why": e.to_string()}],
+                    "recovery": reconcile_recovery_list(common, run, dl),
+                    "next_command": format!("af reconcile --run {run}"),
+                })),
+                4,
+            ));
+        }
+    }
+    let request_cleanup = if let Some(worker) = supervised {
+        request_lock
+            .remove_if_matching(run, worker.request)
+            .map(|_| ())
+    } else {
+        request_lock.remove().map(|_| ())
+    };
+
+    drop(request_lock);
+    drop(lock);
+
+    if let Err((msg, code)) = crate::seams::fault("pause.recorded") {
+        return Err((msg, code));
+    }
+
+    let mut done = Vec::new();
+    let mut pending = Vec::new();
+    crate::reconcile::reconcile_one_run(
+        leader,
+        common,
+        run,
+        false,
+        dl,
+        false,
+        &mut done,
+        &mut pending,
+    );
+
+    if let Err(e) = request_cleanup
+        && !matches!(scope::read_pause_request(common, run), Ok(None))
+        && !pending.iter().any(|item| item["what"] == "pause.request")
+    {
+        pending.push(json!({"what": "pause.request", "why": e.to_string()}));
+    }
+    if !pending.is_empty() {
+        return Ok((
+            line(&json!({
+                "run": run,
+                "state": "paused",
+                "cause": cause_str,
+                "pending": pending,
+                "recovery": recovery_list(common, run, dl),
+            })),
+            4,
+        ));
+    }
+
+    Ok((
+        line(&json!({"run": run, "state": "paused", "cause": cause_str})),
+        0,
+    ))
+}
+
+fn wait_frozen_outcome_error(run: &str, result: io::Result<bool>) -> Option<(String, u8)> {
+    match result {
+        Ok(true) => None,
+        Ok(false) => Some((
+            format!("busy: timeout waiting for scope freeze confirmation for run {run}"),
+            3,
+        )),
+        Err(e) => Some((format!("cannot confirm scope freeze for run {run}: {e}"), 1)),
+    }
+}
+
+fn scope_verb_refusal(
+    verb: &str,
+    cls: ScopeClass,
+    detail: Option<String>,
+    run: &str,
+) -> Option<(String, u8)> {
+    match cls {
+        ScopeClass::Outside => None,
+        ScopeClass::RoleScope => Some((
+            format!("forbidden_role: role scope caller cannot {verb} {run}"),
+            2,
+        )),
+        ScopeClass::WorkerLeaf | ScopeClass::ControlOrTaskLeaf | ScopeClass::StartScope => Some((
+            format!("forbidden_in_leaf: in-scope caller cannot {verb} {run}"),
+            2,
+        )),
+        ScopeClass::Error => {
+            let suffix = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+            Some((
+                format!("cannot verify execution scope for {verb} on {run}{suffix}"),
+                1,
+            ))
+        }
+    }
+}
+
+fn pause_run_lock_error(run: &str, error: io::Error) -> (String, u8) {
+    if error.kind() == io::ErrorKind::TimedOut {
+        (
+            format!("busy: timed out waiting for run {run} lock: {error}"),
+            3,
+        )
+    } else {
+        (format!("run lock: {error}"), 1)
+    }
+}
+
+pub fn pause_cmd(opts: &PauseOpts, request_lock: &mut Option<scope::PauseRequestLock>) -> Outcome {
+    let w = here()?;
+    let views = runsel::all(&w.leader, &w.common);
+    let run = resolve(&w, &views, &opts.select, true)?.expect("required");
+    refuse_foreign(&w, &views, &run)?;
+
+    let (scope_cls, caller_scope, scope_detail) =
+        principal::classify_scope_with_owner(Some(&w.common), Some(&run));
+    if scope_cls == ScopeClass::WorkerLeaf {
+        if !matches!(caller_scope, CallerScope::Run(ref r) if r == &run) {
+            return Err((
+                format!("forbidden_in_leaf: worker in another run cannot pause {run}"),
+                2,
+            ));
+        }
+        let (leaf, rc) = scope::find_inleaf_worker_identity(&w.common, &run)
+            .map_err(|e| (format!("cannot determine in-leaf worker identity: {e}"), 1))?;
+        let (lock, durable) =
+            scope::publish_pause_request(&w.common, &run, &leaf, rc.supervisor, &rc.boot_id)
+                .map_err(|e| busy_or_io_error("publish pause.request", e))?;
+        *request_lock = Some(lock);
+        let post_publish_error = crate::seams::fault("pause.request_published").err();
+        let (why, recovery): (_, &[_]) = if scope::receipt_supervisor_active(&rc) {
+            ("awaiting_supervisor", &["supervisor"])
+        } else if scope::receipt_supervisor_alive(&rc) {
+            ("supervisor_unavailable", &[])
+        } else {
+            ("supervisor_gone", &["next_af_call"])
+        };
+        let mut pending = vec![json!({"what": "pause.request", "why": why})];
+        if !durable {
+            pending.push(json!({"what": "pause.request", "why": "durability_unconfirmed"}));
+        }
+        if let Some((message, _)) = post_publish_error {
+            pending.push(json!({"what": "pause.request", "why": message}));
+        }
+        return Ok((
+            line(&json!({
+                "accepted": true,
+                "pause_request": true,
+                "run": run,
+                "leaf": leaf,
+                "pending": pending,
+                "recovery": recovery,
+            })),
+            4,
+        ));
+    }
+    if let Some(err) = scope_verb_refusal("pause", scope_cls, scope_detail, &run) {
+        return Err(err);
+    }
+    if principal::derive_scoped(Some(&w.common), Some(&run)) != Principal::Human {
+        return Err((
+            "needs_human: pause requires a human principal (CONTRACTS.md §5.3)".to_owned(),
+            2,
+        ));
+    }
+
+    let cause = opts.cause.as_deref().unwrap_or("user");
+    let dl = Instant::now() + Duration::from_secs(20);
+    perform_pause_procedure(&w.leader, &w.common, &run, cause, None, dl)
+}
+
+fn resume_scope_pending(
+    common: &Path,
+    rid: &str,
+) -> Result<Option<(&'static str, &'static str)>, (String, u8)> {
+    match scope::lookup_run_scope(common, rid) {
+        RunScopeLookup::ActiveGradeC { .. } => {
+            let dl = Instant::now() + Duration::from_secs(2);
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                Ok(Some(("thaw", "scope_frozen")))
+            } else {
+                match scope::list_grade_c_receipts_checked(common, rid) {
+                    Ok(receipts) if !receipts.is_empty() => {
+                        Ok(Some(("kill_scope", "members_remain")))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(e) => Err((format!("cannot inspect Grade C receipts: {e}"), 1)),
+                }
+            }
+        }
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => Ok(None),
+        RunScopeLookup::Error(e) => Err((format!("scope lookup error: {e}"), 1)),
+        RunScopeLookup::Active { scope: sc, .. } => match sc.populated() {
+            Ok(true) => Ok(Some(("kill_scope", "members_remain"))),
+            Ok(false) => match sc.frozen() {
+                Ok(true) => Ok(Some(("thaw", "scope_frozen"))),
+                Ok(false) => Ok(None),
+                Err(e) => Err((format!("cannot inspect scope freeze state: {e}"), 1)),
+            },
+            Err(e) => Err((format!("cannot inspect scope populated state: {e}"), 1)),
+        },
+    }
+}
+
+fn lock_paused_run_for_resume(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    dl: Instant,
+) -> Result<(RunLock, af_core::Read), (String, u8)> {
+    let lock = dir
+        .lock_timeout_or_kill_holder(Duration::from_secs(60), dl)
+        .map_err(|e| pause_run_lock_error(run, e))?;
+    scope::check_intent_under_lock(dir, common, run, &lock)?;
+    let read = read_locked_desired(
+        dir,
+        common,
+        run,
+        &lock,
+        scope::DesiredState::Paused,
+        ("conflict_state", "is not paused"),
+    )?;
+    ensure_repo_not_on_hold(common)?;
+    Ok((lock, read))
+}
+
+struct ResumeBatch {
+    records: Vec<serde_json::Map<String, Value>>,
+    next_attempt: u64,
+}
+
+fn build_resume_records(
+    common: &Path,
+    run: &str,
+    records: &[Record],
+) -> Result<ResumeBatch, (String, u8)> {
+    let task = scope::session_task(records)
+        .ok_or_else(|| (format!("run {run} has no session task"), 1))?;
+    let last_attempt = scope::latest_attempt_for_task(records, &task).unwrap_or(0);
+    let next_attempt = last_attempt
+        .checked_add(1)
+        .ok_or_else(|| (format!("attempt number overflow for task {task}"), 1))?;
+    let principal = principal::of_run_scoped(Some(common), Some(run), records);
+    let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
+
+    let mut resumed_rec = start::record(
+        "run.resumed",
+        json!({}),
+        start::controller_actor(),
+        None,
+        None,
+    );
+    resumed_rec.insert("run".into(), json!(run));
+
+    let mut reserved_payload = json!({
+        "task": task,
+        "attempt": next_attempt,
+        "nonce": nonce,
+        "cause": "resume",
+        "principal": principal.kind(),
+        "recorded_by": principal::recorded_by_agent(),
+    });
+    if last_attempt > 0
+        && crate::managed::can_supersede_session_attempt(records, &task, last_attempt)
+    {
+        reserved_payload["supersedes_attempt"] = json!(last_attempt);
+    }
+    let mut reserved_rec = start::record(
+        "attempt.reserved",
+        reserved_payload,
+        start::controller_actor(),
+        Some(&task),
+        Some(next_attempt),
+    );
+    reserved_rec.insert("run".into(), json!(run));
+
+    let mut resume_records = vec![resumed_rec];
+    for (branch, previous) in crate::managed::unstarted_fanout_allocations(records) {
+        if branch == task {
+            continue;
+        }
+        let attempt = previous
+            .checked_add(1)
+            .ok_or_else(|| (format!("attempt number overflow for task {branch}"), 1))?;
+        let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
+        let mut record = start::record(
+            "attempt.reserved",
+            json!({
+                "task": branch, "attempt": attempt, "nonce": nonce, "cause": "resume",
+                "supersedes_attempt": previous, "principal": principal.kind(),
+                "recorded_by": principal::recorded_by_agent(),
+            }),
+            start::controller_actor(),
+            Some(branch),
+            Some(attempt),
+        );
+        record.insert("run".into(), json!(run));
+        resume_records.push(record);
+    }
+    resume_records.push(reserved_rec);
+    Ok(ResumeBatch {
+        records: resume_records,
+        next_attempt,
+    })
+}
+
+pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
+    let w = here()?;
+    let views = runsel::all(&w.leader, &w.common);
+    let run = resolve(&w, &views, &opts.select, true)?.expect("required");
+    refuse_foreign(&w, &views, &run)?;
+
+    let (scope_cls, scope_detail) = principal::classify_scope_detail(Some(&w.common), Some(&run));
+    if let Some(err) = scope_verb_refusal("resume", scope_cls, scope_detail, &run) {
+        return Err(err);
+    }
+    if principal::derive_scoped(Some(&w.common), Some(&run)) != Principal::Human {
+        return Err((
+            "needs_human: resume requires a human principal (CONTRACTS.md §5.3)".to_owned(),
+            2,
+        ));
+    }
+
+    crate::reconcile::sweep_current_repo();
+
+    let dir = open_run(&w.common, &run)?;
+    let lock_dl = Instant::now() + Duration::from_secs(60);
+    let (lock, read) = lock_paused_run_for_resume(&dir, &w.common, &run, lock_dl)?;
+
+    let (final_lock, read_for_attempt) = if resume_scope_pending(&w.common, &run)?.is_some() {
+        drop(lock);
+        let mut done = Vec::new();
+        let mut pending = Vec::new();
+        let rec_dl = Instant::now() + Duration::from_secs(10);
+        crate::reconcile::reconcile_one_run(
+            &w.leader,
+            &w.common,
+            &run,
+            false,
+            rec_dl,
+            false,
+            &mut done,
+            &mut pending,
+        );
+
+        crate::seams::fault("resume.reconciled")?;
+        let (lock2, read2) = lock_paused_run_for_resume(
+            &dir,
+            &w.common,
+            &run,
+            Instant::now() + Duration::from_secs(60),
+        )?;
+        if let Some((what, why)) = resume_scope_pending(&w.common, &run)? {
+            let pending = json!({"what": what, "why": why});
+            drop(lock2);
+            return Ok((
+                line(&json!({
+                    "accepted": true,
+                    "run": run,
+                    "state": "paused",
+                    "pending": [pending],
+                    "recovery": recovery_list(&w.common, &run, Instant::now() + Duration::from_millis(250)),
+                })),
+                4,
+            ));
+        }
+        (lock2, read2)
+    } else {
+        (lock, read)
+    };
+
+    let records = &read_for_attempt.ledger.records;
+    if crate::managed::enabled(records)
+        && !crate::managed::parallel(records)
+        && !crate::managed::serial_resume_safe(records)
+    {
+        return Err((
+            format!("unknown_unresolved: managed stop authority for run {run} is unproven"),
+            2,
+        ));
+    }
+
+    scope::remove_pause_request(&w.common, &run, lock_dl)
+        .map_err(|e| busy_or_io_error("remove pause.request", e))?;
+
+    let ResumeBatch {
+        records: resume_records,
+        next_attempt,
+    } = build_resume_records(&w.common, &run, records)?;
+    let tail_hash = read_for_attempt.ledger.tail_hash().to_owned();
+    crate::seams::fault("resume.before_append")?;
+    match dir.append_batch_locked(&final_lock, resume_records, &tail_hash) {
+        Ok(_) => {}
+        Err(AppendError::AbortedIntent) => {
+            let _ = scope::check_intent_under_lock(&dir, &w.common, &run, &final_lock);
+            return Err(("run_not_live: run has pending abort intent".to_string(), 2));
+        }
+        Err(AppendError::Conflict) => {
+            drop(final_lock);
+            return Err((
+                "the ledger changed under the run lock; nothing more appended".to_string(),
+                1,
+            ));
+        }
+        Err(AppendError::DurabilityPending(e)) => {
+            drop(final_lock);
+            let guard_dl = Instant::now() + Duration::from_secs(2);
+            arm_pause_resume_guard(&w.leader, &w.common, &run, guard_dl, guard_dl);
+            return Ok((
+                line(&json!({
+                    "accepted": true,
+                    "run": run,
+                    "state": "live",
+                    "attempt": next_attempt,
+                    "pending": [{"what": "resume_durability", "why": e.to_string()}],
+                    "recovery": reconcile_recovery_list(&w.common, &run, guard_dl),
+                    "next_command": format!("af reconcile --run {run}"),
+                })),
+                4,
+            ));
+        }
+        Err(AppendError::Io(e)) => {
+            drop(final_lock);
+            return Err(busy_or_io_error("append resume records", e));
+        }
+    }
+
+    drop(final_lock);
+    Ok((
+        line(&json!({"run": run, "resumed": true, "attempt": next_attempt})),
+        0,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::merge_more;
@@ -6216,6 +7140,313 @@ mod tests {
         assert!(!crate::leader_ff::has_pending_in_run_dir(&run_dir).unwrap());
         drop(lock2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wait_frozen_and_scope_refusal_match_contract_exit_codes() {
+        use super::{scope_verb_refusal, wait_frozen_outcome_error};
+        use crate::principal::ScopeClass;
+
+        assert!(wait_frozen_outcome_error("r1", Ok(true)).is_none());
+        let (busy_msg, busy_code) = wait_frozen_outcome_error("r1", Ok(false)).unwrap();
+        assert_eq!(busy_code, 3);
+        assert!(busy_msg.starts_with("busy: "), "{busy_msg}");
+
+        let (io_msg, io_code) =
+            wait_frozen_outcome_error("r1", Err(std::io::Error::other("eio"))).unwrap();
+        assert_eq!(io_code, 1);
+        assert!(!io_msg.starts_with("busy:"), "{io_msg}");
+
+        assert!(scope_verb_refusal("pause", ScopeClass::Outside, None, "r1").is_none());
+        let (role_msg, role_code) =
+            scope_verb_refusal("pause", ScopeClass::RoleScope, None, "r1").unwrap();
+        assert_eq!(role_code, 2);
+        assert!(role_msg.starts_with("forbidden_role: "), "{role_msg}");
+
+        for cls in [
+            ScopeClass::WorkerLeaf,
+            ScopeClass::ControlOrTaskLeaf,
+            ScopeClass::StartScope,
+        ] {
+            let (leaf_msg, leaf_code) = scope_verb_refusal("resume", cls, None, "r1").unwrap();
+            assert_eq!(leaf_code, 2);
+            assert!(leaf_msg.starts_with("forbidden_in_leaf: "), "{leaf_msg}");
+        }
+
+        let (err_msg, err_code) =
+            scope_verb_refusal("resume", ScopeClass::Error, Some("bad root".into()), "r1").unwrap();
+        assert_eq!(err_code, 1);
+        assert!(err_msg.contains("bad root"), "{err_msg}");
+    }
+
+    #[test]
+    fn resume_builds_and_appends_batch_for_three_unstarted_fanout_allocations() {
+        use af_git::task::journal::{Intent, Journal, MANAGED_JOURNAL, Request};
+        use af_git::task::{Allocation, Identity, Limits};
+        use std::os::unix::fs::MetadataExt;
+
+        #[derive(serde::Serialize)]
+        struct PreparedFixture<'a> {
+            schema: u32,
+            intent: &'a Intent,
+            allocation: &'a Allocation,
+        }
+
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("af-resume-fanout3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let common = base.join("common");
+        let source = base.join("source.git");
+        let run = "0192f3a4-5b6c-7000-8000-000000000010";
+        let run_dir = common.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        let parallel = af_core::graph::builtin("parallel", 1).unwrap();
+        let expanded_digest = af_core::graph::expand(&parallel).digest();
+        let actor = crate::start::controller_actor();
+
+        let seed_branch = |branch: &str, generation: u32| -> (String, String, String, String) {
+            let parent = base.join("alloc").join(branch);
+            let jdir = parent.join(MANAGED_JOURNAL);
+            let checkout = parent.join("checkout");
+            let objects = checkout.join(".git/objects");
+            std::fs::create_dir_all(&jdir).unwrap();
+            std::fs::create_dir_all(&objects).unwrap();
+            let id_of = |p: &std::path::Path| {
+                let m = std::fs::metadata(p).unwrap();
+                Identity {
+                    dev: m.dev(),
+                    ino: m.ino(),
+                }
+            };
+            let base_oid = "a".repeat(40);
+            let task_ref = format!("refs/heads/af/{run}/{branch}/head");
+            let request = Request {
+                common: source.clone(),
+                parent: parent.clone(),
+                name: "checkout".into(),
+                generation,
+                base: base_oid.clone(),
+                branch: task_ref.clone(),
+                limits: Limits {
+                    bytes: 1024 * 1024,
+                    files: 1000,
+                },
+            };
+            let allocation = Allocation {
+                root_identity: id_of(&checkout),
+                git_identity: id_of(&checkout.join(".git")),
+                objects_identity: id_of(&objects),
+                controller_identity: id_of(&source),
+                path: checkout.clone(),
+                base: base_oid.clone(),
+                branch: task_ref.clone(),
+                controller_path: source.clone(),
+            };
+            let journal = Journal::open(&jdir).unwrap();
+            let intent = journal.begin(request).unwrap();
+            let prepared = PreparedFixture {
+                schema: 1,
+                intent: &intent,
+                allocation: &allocation,
+            };
+            std::fs::write(
+                jdir.join("prepared.json"),
+                serde_json::to_vec(&prepared).unwrap(),
+            )
+            .unwrap();
+            journal.publish(&intent, &allocation).unwrap();
+            let digest =
+                af_core::ledger::sha256_hex(&std::fs::read(jdir.join("manifest.json")).unwrap());
+            (checkout.display().to_string(), base_oid, task_ref, digest)
+        };
+        let (p1, b1_oid, r1, d1) = seed_branch("b1", 1);
+        let (p2, b2_oid, r2, d2) = seed_branch("b2", 2);
+        let (p3, b3_oid, r3, d3) = seed_branch("b3", 3);
+
+        let mut created = crate::start::record(
+            "run.created",
+            json!({
+                "managed_worker": true,
+                "kit_version": "x",
+                "render_format": "r",
+                "pricing_digest": "d",
+                "prompt_protocol_digest": "d",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "b0",
+                "cost": {"coverage": "c"},
+            }),
+            actor.clone(),
+            None,
+            None,
+        );
+        created.insert("run".into(), json!(run));
+        let line = af_core::ledger::seal_genesis(run, created).unwrap();
+        std::fs::write(run_dir.join("ledger.jsonl"), line).unwrap();
+
+        let dir = crate::store::RunDir::open(&common, run).unwrap();
+        let lock = dir.lock().unwrap();
+        let seed_records = vec![
+            (
+                "bundle.pinned",
+                None,
+                None,
+                json!({
+                    "graph": {
+                        "id": parallel.id,
+                        "version": parallel.version,
+                        "digest_source": "d",
+                        "digest_expanded": expanded_digest,
+                        "treatment_digest": "d",
+                        "subgraphs": {},
+                        "node_types": {},
+                        "prompts": {},
+                        "loader_format": "1",
+                        "source": null,
+                        "eval_status": "candidate",
+                        "selected_by": "explicit",
+                    },
+                    "team": null,
+                    "skills": {},
+                    "skills_placements": {},
+                    "profile": {
+                        "stacks": [{
+                            "id": "default",
+                            "profile": "p",
+                            "digest": "d",
+                            "root": ".",
+                            "provision_root": ".",
+                            "depends_on": [],
+                            "gates_always": false,
+                            "selected_by": "explicit",
+                            "overrides_team": false,
+                            "ignored_overrides": [],
+                            "signals": [],
+                        }],
+                        "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                        "detect_rules_digest": "d",
+                        "stacks_declaration_digest": "d",
+                        "effective_digest": "d",
+                    },
+                }),
+            ),
+            (
+                "attempt.reserved",
+                Some("work"),
+                Some(1),
+                json!({"task": "work", "attempt": 1, "nonce": "n0", "cause": "initial"}),
+            ),
+            (
+                "worker.started",
+                Some("work"),
+                Some(1),
+                json!({"kind": "spawned", "pid": 1}),
+            ),
+            (
+                "attempt.reserved",
+                Some("b1"),
+                Some(1),
+                json!({"task": "b1", "attempt": 1, "nonce": "nb1", "cause": "initial"}),
+            ),
+            (
+                "managed.allocated",
+                Some("b1"),
+                Some(1),
+                json!({
+                    "generation": 1, "invocation": "i1", "attempt": 1, "path": p1,
+                    "base_oid": b1_oid.clone(), "task_ref": r1,
+                    "expected_integration": b1_oid, "manifest_digest": d1,
+                }),
+            ),
+            (
+                "attempt.reserved",
+                Some("b2"),
+                Some(1),
+                json!({"task": "b2", "attempt": 1, "nonce": "nb2", "cause": "initial"}),
+            ),
+            (
+                "managed.allocated",
+                Some("b2"),
+                Some(1),
+                json!({
+                    "generation": 2, "invocation": "i1", "attempt": 1, "path": p2,
+                    "base_oid": b2_oid.clone(), "task_ref": r2,
+                    "expected_integration": b2_oid, "manifest_digest": d2,
+                }),
+            ),
+            (
+                "attempt.reserved",
+                Some("b3"),
+                Some(1),
+                json!({"task": "b3", "attempt": 1, "nonce": "nb3", "cause": "initial"}),
+            ),
+            (
+                "managed.allocated",
+                Some("b3"),
+                Some(1),
+                json!({
+                    "generation": 3, "invocation": "i1", "attempt": 1, "path": p3,
+                    "base_oid": b3_oid.clone(), "task_ref": r3,
+                    "expected_integration": b3_oid, "manifest_digest": d3,
+                }),
+            ),
+            ("run.paused", None, None, json!({"cause": "user"})),
+        ];
+        for (kind, task, attempt, payload) in seed_records {
+            let tail = af_core::read(&dir.read_ledger_quiet().unwrap(), run)
+                .ledger
+                .tail_hash()
+                .to_owned();
+            let mut rec = crate::start::record(kind, payload, actor.clone(), task, attempt);
+            rec.insert("run".into(), json!(run));
+            assert!(dir.append_locked(&lock, rec, &tail).is_ok());
+        }
+
+        let read = af_core::read(&dir.read_ledger_quiet().unwrap(), run);
+        assert_eq!(read.error, None);
+        assert_eq!(
+            crate::managed::unstarted_fanout_allocations(&read.ledger.records).len(),
+            3
+        );
+        let super::ResumeBatch {
+            records: resume_records,
+            next_attempt,
+        } = super::build_resume_records(&common, run, &read.ledger.records).unwrap();
+        assert_eq!(next_attempt, 2);
+        assert_eq!(resume_records.len(), 5);
+        assert!(
+            dir.append_batch_locked(&lock, resume_records, read.ledger.tail_hash())
+                .is_ok()
+        );
+
+        let after = af_core::read(&dir.read_ledger_quiet().unwrap(), run);
+        assert_eq!(after.error, None);
+        assert_eq!(
+            crate::scope::desired_state_checked(&dir, &after).unwrap(),
+            crate::scope::DesiredState::Live
+        );
+        assert_eq!(
+            crate::scope::latest_attempt_for_task(&after.ledger.records, "work"),
+            Some(2)
+        );
+        for b in ["b1", "b2", "b3"] {
+            assert_eq!(
+                crate::scope::latest_attempt_for_task(&after.ledger.records, b),
+                Some(2)
+            );
+        }
+        let recovery = super::reconcile_recovery_list(
+            &common,
+            run,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert!(recovery.contains(&"reconcile"), "{recovery:?}");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

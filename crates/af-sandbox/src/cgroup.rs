@@ -2363,6 +2363,15 @@ mod linux {
             populated_at(&self.dir)
         }
 
+        pub fn absent_or_empty(&self) -> io::Result<bool> {
+            let st = fstat(&self.dir)?;
+            match same_dir_entry_ids(&self.parent, &self.name, st.st_dev, st.st_ino)? {
+                None => is_dir_gone(&self.dir),
+                Some(true) => self.populated().map(|populated| !populated),
+                Some(false) => Ok(false),
+            }
+        }
+
         pub fn kill(&self, deadline: Instant) -> io::Result<bool> {
             kill_dirfd(&self.dir, deadline)
         }
@@ -2645,6 +2654,38 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn absent_or_empty_checks_original_cgroup_identity() {
+            let tmp =
+                std::env::temp_dir().join(format!("af-leaf-stop-proof-{}", std::process::id()));
+            let path = tmp.join("task-t1-1");
+            std::fs::create_dir_all(&path).unwrap();
+            let open_dir = |path: &Path| open(path, DIR_NOFOLLOW_FLAGS, Mode::empty()).unwrap();
+            let leaf = Leaf {
+                dir: open_dir(&path),
+                parent: open_dir(&tmp),
+                name: "task-t1-1".into(),
+            };
+            let events = path.join("cgroup.events");
+            std::fs::write(&events, b"populated 1\n").unwrap();
+            assert!(!leaf.absent_or_empty().unwrap());
+            std::fs::write(&events, b"invalid events\n").unwrap();
+            assert!(leaf.absent_or_empty().is_err());
+            std::fs::write(&events, b"populated 0\n").unwrap();
+            assert!(leaf.absent_or_empty().unwrap());
+
+            let renamed = tmp.join("renamed");
+            std::fs::rename(&path, &renamed).unwrap();
+            assert!(!leaf.absent_or_empty().unwrap());
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(&events, b"populated 0\n").unwrap();
+            assert!(!leaf.absent_or_empty().unwrap());
+            std::fs::remove_dir_all(&path).unwrap();
+            std::fs::remove_dir_all(&renamed).unwrap();
+            assert!(leaf.absent_or_empty().unwrap());
+            std::fs::remove_dir(&tmp).unwrap();
+        }
 
         #[test]
         fn mountinfo_and_default_root_parsing() {
@@ -3418,6 +3459,10 @@ mod stub {
 
         pub fn populated(&self) -> io::Result<bool> {
             Ok(false)
+        }
+
+        pub fn absent_or_empty(&self) -> io::Result<bool> {
+            unsupported()
         }
 
         pub fn kill(&self, _deadline: Instant) -> io::Result<bool> {

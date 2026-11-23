@@ -124,6 +124,8 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af continue --inspect-action approve|takeover | af continue --command-schema \
                      | af cost (--run <uuidv7> | --since <UTC timestamp>) [--by kind|attempt|task|node|path|stage|model|composition|strata|run] \
                      | af abort [--run <uuidv7>] \
+                     | af pause [--run <uuidv7>] [--cause user|hold|request] \
+                     | af resume [--run <uuidv7>] \
                      | af merge --run <run> (--expect <sha> | --observed) \
                      | af verify-done [--run <uuidv7> | --worktree int-<run>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
@@ -155,7 +157,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 47] = [
+const KNOWN: [&str; 49] = [
     "abort",
     "boundary",
     "cancel",
@@ -177,11 +179,13 @@ const KNOWN: [&str; 47] = [
     "merge",
     "metrics",
     "next",
+    "pause",
     "plan",
     "policy",
     "project",
     "render",
     "replay",
+    "resume",
     "review",
     "run",
     "run-tasks",
@@ -208,7 +212,7 @@ const KNOWN: [&str; 47] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 15] = [
+const SELF_HANDLED: [&str; 17] = [
     "--version",
     "install",
     "uninstall",
@@ -220,6 +224,8 @@ const SELF_HANDLED: [&str; 15] = [
     "scope",
     "work",
     "abort",
+    "pause",
+    "resume",
     "reconcile",
     "tools",
     "project",
@@ -268,6 +274,8 @@ enum Command {
     Scope(scope::ScopeCommand),
     Work(scope::WorkOpts),
     Abort(lifecycle::AbortOpts),
+    Pause(lifecycle::PauseOpts),
+    Resume(lifecycle::ResumeOpts),
     VerifyDone(lifecycle::Select),
     Install(Vec<String>),
     Uninstall(Vec<String>),
@@ -390,6 +398,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["help", "merge", ..] | ["merge", "--help" | "-h"] => Some(Command::Help(merge::USAGE)),
         ["help", "incident", ..] => Some(Command::Help(incident::USAGE)),
         ["help", "uninstall", ..] => Some(Command::Help(af_install::uninstall::USAGE)),
+        ["help", "pause", ..] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
+        ["help", "resume", ..] => Some(Command::Help(lifecycle::RESUME_USAGE)),
         ["help", ..] => Some(Command::Help(USAGE)),
         ["kit", "assets", "--list"] => Some(Command::KitAssetsList),
         ["composition", "list", "--routing"] => Some(Command::RoutingTable),
@@ -413,6 +423,10 @@ fn parse(args: &[String]) -> Option<Command> {
         ["scope", rest @ ..] => scope::parse(rest).map(Command::Scope),
         ["work", rest @ ..] => scope::parse_work(rest).map(Command::Work),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
+        ["pause", "--help" | "-h"] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
+        ["resume", "--help" | "-h"] => Some(Command::Help(lifecycle::RESUME_USAGE)),
+        ["pause", rest @ ..] => lifecycle::parse_pause(rest).map(Command::Pause),
+        ["resume", rest @ ..] => lifecycle::parse_resume(rest).map(Command::Resume),
         ["verify-done", rest @ ..] => lifecycle::parse_verify_done(rest).map(Command::VerifyDone),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
@@ -537,6 +551,10 @@ fn is_help_request(args: &[String]) -> bool {
         Some("merge") => matches!(args, [_, flag] if matches!(flag.as_str(), "--help" | "-h")),
         Some("skill") => skill_cmd::is_help_args(&args[1..]),
         Some("stack") => stack_staging::is_help_args(&args[1..]),
+        Some("pause" | "resume") => {
+            args.get(1).map(String::as_str) == Some("--help")
+                || args.get(1).map(String::as_str) == Some("-h")
+        }
         Some("incident") => incident::is_help_args(&args[1..]),
         _ => false,
     }
@@ -921,7 +939,12 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
     if decision.is_blocked() { 2 } else { 0 }
 }
 
-fn run(command: &Command, global_all: bool, last_arg: Option<&OsStr>) -> Outcome {
+fn run(
+    command: &Command,
+    global_all: bool,
+    last_arg: Option<&OsStr>,
+    pause_request_lock: &mut Option<scope::PauseRequestLock>,
+) -> Outcome {
     // Out-of-scope tombstoned-request sweep before all lock-taking commands (CONTRACTS.md §6.6).
     // `Start` invokes sweep after Step 0 argument validation (#83 #10), and `Abort` accounts
     // sweep inside its single `--budget` deadline (#83 #7).
@@ -976,6 +999,8 @@ fn run(command: &Command, global_all: bool, last_arg: Option<&OsStr>) -> Outcome
                 )
             }
         }
+        Command::Pause(opts) => lifecycle::pause_cmd(opts, pause_request_lock),
+        Command::Resume(opts) => lifecycle::resume_cmd(opts),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
@@ -1488,22 +1513,30 @@ fn main() -> ExitCode {
         let _ = writeln!(stderr, "{USAGE}");
         return ExitCode::from(2);
     };
-    let exit_code = match run(&command, global_all, raw.last().map(OsString::as_os_str)) {
+    let mut pause_request_lock = None;
+    let exit_code = match run(
+        &command,
+        global_all,
+        raw.last().map(OsString::as_os_str),
+        &mut pause_request_lock,
+    ) {
         Ok((text, code)) => {
-            let mut stdout = io::stdout().lock();
-            match stdout
-                .write_all(text.as_bytes())
-                .and_then(|()| stdout.flush())
-            {
-                Ok(()) => ExitCode::from(code),
-                Err(_) => {
-                    if matches!(command, Command::Abort(_)) && (code == 0 || code == 4) {
-                        ExitCode::from(code)
-                    } else {
-                        ExitCode::from(1)
-                    }
-                }
+            let written = {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(text.as_bytes())
+                    .and_then(|()| stdout.flush())
+            };
+            let exit_code = exit_code_for_stdout_result(
+                &command,
+                pause_request_lock.is_some(),
+                code,
+                written.is_ok(),
+            );
+            if pause_request_lock.is_some() {
+                std::process::exit(i32::from(exit_code));
             }
+            ExitCode::from(exit_code)
         }
         Err((message, code)) => {
             if !message.is_empty() {
@@ -1520,6 +1553,28 @@ fn main() -> ExitCode {
         diag::evict_on_write_exit(&common);
     }
     exit_code
+}
+
+fn exit_code_for_stdout_result(
+    command: &Command,
+    pause_request_held: bool,
+    code: u8,
+    write_ok: bool,
+) -> u8 {
+    if write_ok {
+        return code;
+    }
+    if pause_request_held && code == 4 {
+        return code;
+    }
+    if matches!(
+        command,
+        Command::Abort(_) | Command::Pause(_) | Command::Resume(_)
+    ) && (code == 0 || code == 4)
+    {
+        return code;
+    }
+    1
 }
 
 /// `kit.min_version` of the leader's tracked team pin file, if it parses.
@@ -1706,7 +1761,11 @@ mod tests {
         assert!(!relayable(&words(&["scope", "init"])));
         assert!(!relayable(&words(&["work"])));
         assert!(!relayable(&words(&["abort"])));
+        assert!(!relayable(&words(&["pause"])));
+        assert!(!relayable(&words(&["resume"])));
         assert!(KNOWN.contains(&"work"));
+        assert!(KNOWN.contains(&"pause"));
+        assert!(KNOWN.contains(&"resume"));
         assert!(matches!(
             parse(&words(&["scope", "init"])),
             Some(Command::Scope(_))
@@ -1990,7 +2049,7 @@ mod tests {
             (&["stack", "detect", "--help"][..], stack_staging::USAGE),
         ] {
             let cmd = parse(&words(argv)).expect("help command must parse");
-            let (out, code) = run(&cmd, false, None).expect("help command must succeed");
+            let (out, code) = run(&cmd, false, None, &mut None).expect("help command must succeed");
             assert_eq!(code, 0, "{argv:?}");
             assert_eq!(out, format!("{expected}\n"), "{argv:?}");
         }
@@ -2029,6 +2088,24 @@ mod tests {
             ])),
             Some(Command::Recorder(_))
         ));
+    }
+
+    #[test]
+    fn pause_and_resume_preserve_0_and_4_on_stdout_write_error() {
+        for cmd in [
+            Command::Pause(lifecycle::PauseOpts::default()),
+            Command::Resume(lifecycle::ResumeOpts::default()),
+            Command::Abort(lifecycle::AbortOpts::default()),
+        ] {
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 0, false), 0);
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 4, false), 4);
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 2, false), 1);
+            assert_eq!(exit_code_for_stdout_result(&cmd, false, 0, true), 0);
+        }
+        assert_eq!(
+            exit_code_for_stdout_result(&Command::Version, false, 0, false),
+            1
+        );
     }
 
     #[test]

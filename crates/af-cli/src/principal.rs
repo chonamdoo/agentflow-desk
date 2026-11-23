@@ -248,14 +248,6 @@ pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
     inspect_scope_detailed(common, run, false).0
 }
 
-pub(crate) fn classify_scope_with_owner(
-    common: Option<&Path>,
-    run: Option<&str>,
-) -> (ScopeClass, CallerScope) {
-    let (class, owner, _) = inspect_scope_detailed(common, run, false);
-    (class, owner)
-}
-
 /// Classify the caller's execution scope and include any failure diagnostic detail (`#65` DC-1a).
 pub(crate) fn classify_scope_detail(
     common: Option<&Path>,
@@ -263,6 +255,13 @@ pub(crate) fn classify_scope_detail(
 ) -> (ScopeClass, Option<String>) {
     let (cls, _, detail) = inspect_scope_detailed(common, run, false);
     (cls, detail)
+}
+
+pub(crate) fn classify_scope_with_owner(
+    common: Option<&Path>,
+    run: Option<&str>,
+) -> (ScopeClass, CallerScope, Option<String>) {
+    inspect_scope_detailed(common, run, false)
 }
 
 /// Classify caller execution scope for `af scope init` recovery: ignores corrupt template
