@@ -140,6 +140,7 @@ export class AfPrObserver {
       const now = this.now();
       const projects = new Map(db.getProjects().map(({ id, path }) => [id, path]));
       const cards = db.getCards();
+      this.inbox.retryChanges();
       const currentRuns = new Set<string>();
       let outageCleared = false;
       for (const [scope, until] of this.rateLimits) {

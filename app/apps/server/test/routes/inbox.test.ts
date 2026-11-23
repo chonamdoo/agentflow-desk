@@ -287,6 +287,8 @@ it("broadcasts live inbox updates for PR outages and CLI projection changes in d
   let currentRun = "run-1";
   let githubHealthy = false;
   let approvalPending = false;
+  let boardUnavailable = false;
+  const log = vi.fn();
 
   const snapshot = (run: string): AfBoardAllSnapshot => ({
     schema: "af-board/1",
@@ -323,6 +325,7 @@ it("broadcasts live inbox updates for PR outages and CLI projection changes in d
 
   const invoker = vi.fn(async (call: AfCall): Promise<AfResult> => {
     if (call.argv[0] === "status") {
+      if (boardUnavailable) return { code: 1, stdout: "", stderr: "busy", timedOut: false };
       return { code: 0, stdout: JSON.stringify(snapshot(currentRun)), stderr: "", timedOut: false };
     }
     return { code: 0, stdout: "", stderr: "", timedOut: false };
@@ -352,6 +355,7 @@ it("broadcasts live inbox updates for PR outages and CLI projection changes in d
       github: { sync: false, fetch: fetchPr },
       invoker,
       exec,
+      log,
     });
 
     try {
@@ -381,22 +385,50 @@ it("broadcasts live inbox updates for PR outages and CLI projection changes in d
       await vi.advanceTimersByTimeAsync(60_000);
       expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
 
-      await vi.advanceTimersByTimeAsync(599_999);
+      await vi.advanceTimersByTimeAsync(600_000);
       expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
 
-      await vi.advanceTimersByTimeAsync(2);
-      expect(inboxBroadcasts().at(-1)?.items).toMatchObject([
-        {
-          id: `af:${projectId}:feature:run-1:pr_unreachable`,
-          kind: "run_failed",
-          resolution: { af: { run: "run-1" } },
-        },
-      ]);
+      const beforeOutage = inboxBroadcasts().length;
+      const changed = vi.fn();
+      const unsubscribe = server.services.prObserver.onInboxChange(changed);
+      const cancelled = vi.fn(() => {
+        throw new Error("inbox subscription failed");
+      });
+      const unsubscribeCancelled = server.services.prObserver.onInboxChange(cancelled);
+      const projectionDb = server.services.projectionDb;
+      const applySnapshot = vi.spyOn(projectionDb, "applySnapshot");
+      boardUnavailable = true;
+      vi.spyOn(projectionDb, "getCards").mockImplementationOnce(() => {
+        throw Object.assign(new Error("inbox projection read denied"), { code: "EACCES" });
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("inbox projection read denied"));
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(cancelled).toHaveBeenCalledTimes(1);
+      unsubscribeCancelled();
+      expect(inboxBroadcasts()).toHaveLength(beforeOutage);
+      const outage = {
+        id: `af:${projectId}:feature:run-1:pr_unreachable`,
+        kind: "run_failed",
+        createdAt: new Date(1_700_000_060_000).toISOString(),
+        updatedAt: new Date(1_700_000_480_000).toISOString(),
+        resolution: { af: { run: "run-1" } },
+      };
+      expect((await captureHttp()).inbox).toMatchObject([outage]);
+
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(inboxBroadcasts().slice(beforeOutage)).toMatchObject([{ items: [outage] }]);
+      expect(changed).toHaveBeenCalledTimes(1);
 
       githubHealthy = true;
-      await vi.advanceTimersByTimeAsync(300_000);
+      await vi.advanceTimersByTimeAsync(240_000);
       const recovery = inboxBroadcasts().at(-1);
-      expect(recovery?.items).toEqual([]);
+      expect(inboxBroadcasts().slice(beforeOutage + 1)).toMatchObject([{ items: [] }]);
+      expect(applySnapshot).not.toHaveBeenCalled();
+      expect(changed).toHaveBeenCalledTimes(2);
+      expect(cancelled).toHaveBeenCalledTimes(1);
+      unsubscribe();
+      boardUnavailable = false;
       const afterRecovery = await captureHttp();
       expect(afterRecovery.seq).toBe(firstHttp.seq);
       expect(recovery?.afInboxVersion?.serverId).toBe(serverId);

@@ -12,6 +12,7 @@ export class PrObserverInbox {
   private running = false;
   private readonly outageTimers = new Map<string, NodeJS.Timeout>();
   private readonly inboxChangeListeners = new Set<() => void>();
+  private readonly pendingChanges = new Set<() => void>();
 
   constructor(
     private readonly deps: Pick<
@@ -20,24 +21,29 @@ export class PrObserverInbox {
     >,
     private readonly unreachableThresholdMs: number,
     private readonly checkOutage: (state: CardPollState) => void,
-  ) {}
+  ) {
+    if (deps.onInboxChange) this.inboxChangeListeners.add(() => deps.onInboxChange?.());
+  }
 
   onChange(listener: () => void): () => void {
     this.inboxChangeListeners.add(listener);
     return () => {
       this.inboxChangeListeners.delete(listener);
+      this.pendingChanges.delete(listener);
     };
   }
 
   emitChange(): void {
-    try {
-      this.deps.onInboxChange?.();
-    } catch (error) {
-      this.deps.log?.(`PR observer inbox callback failed: ${String(error)}`);
-    }
-    for (const listener of [...this.inboxChangeListeners]) {
+    for (const listener of this.inboxChangeListeners) this.pendingChanges.add(listener);
+    this.retryChanges();
+  }
+
+  retryChanges(): void {
+    for (const listener of [...this.pendingChanges]) {
+      if (!this.pendingChanges.has(listener)) continue;
       try {
         listener();
+        this.pendingChanges.delete(listener);
       } catch (error) {
         this.deps.log?.(`PR observer inbox listener failed: ${String(error)}`);
       }
@@ -84,6 +90,7 @@ export class PrObserverInbox {
     this.running = false;
     for (const timer of this.outageTimers.values()) clearTimeout(timer);
     this.outageTimers.clear();
+    this.pendingChanges.clear();
   }
 
   isUnreachableAt(state: CardPollState, now: number): boolean {
