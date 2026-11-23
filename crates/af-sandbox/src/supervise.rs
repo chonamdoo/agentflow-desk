@@ -20,7 +20,7 @@
 //! Output beyond the per-stream limit is drained and discarded; the
 //! truncation flag never changes the exit status or `timed_out`.
 
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -956,13 +956,20 @@ pub fn dup_inherited_fd_to_file(fd: i32) -> io::Result<std::fs::File> {
     dup_fd_to_file(fd)
 }
 
-/// Spawn `cmd` detached as a double-forked grandchild in its own session (`setsid`) with
-/// stdio redirected to `/dev/null`, immediately reaping the intermediate child so callers
-/// never accumulate zombie guard processes (CONTRACTS.md §6.6, #114 #3).
-pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+fn spawn_detached_with(cmd: &mut Command, input: Option<&[u8]>) -> io::Result<()> {
+    let writer = match input {
+        Some(_) => {
+            let (reader, writer) = io::pipe()?;
+            set_nonblocking(writer.as_raw_fd())?;
+            cmd.stdin(Stdio::from(reader));
+            Some(writer)
+        }
+        None => {
+            cmd.stdin(Stdio::null());
+            None
+        }
+    };
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: `setsid()`, `fork()`, and `_exit()` are async-signal-safe with zero heap
     // allocation. The intermediate child exits 0 immediately after spawning the grandchild;
     // the parent reaps the intermediate child via `child.wait()` below.
@@ -979,8 +986,49 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
         });
     }
     let mut intermediate = cmd.spawn()?;
+    cmd.stdin(Stdio::null());
+    let write_res = match (writer, input) {
+        (Some(mut w), Some(bytes)) => {
+            let mut offset = 0;
+            let res = loop {
+                if offset >= bytes.len() {
+                    break Ok(());
+                }
+                match w.write(&bytes[offset..]) {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => offset += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        break Ok(());
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            drop(w);
+            res
+        }
+        _ => Ok(()),
+    };
     let _ = intermediate.wait();
-    Ok(())
+    write_res
+}
+
+/// Spawn `cmd` detached as a double-forked grandchild in its own session (`setsid`) with
+/// stdio redirected to `/dev/null`, immediately reaping the intermediate child so callers
+/// never accumulate zombie guard processes (CONTRACTS.md §6.6, #114 #3).
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
+    spawn_detached_with(cmd, None)
+}
+
+/// Spawn `cmd` detached like [`spawn_detached`], delivering `input` over a non-blocking stdin pipe
+/// so slow or blocked grandchildren never stall the caller.
+pub fn spawn_detached_with_input(cmd: &mut Command, input: &[u8]) -> io::Result<()> {
+    spawn_detached_with(cmd, Some(input))
 }
 
 /// Spawn `cmd` in a new session (`setsid`) and collect its output.
@@ -3620,6 +3668,46 @@ mod tests {
             assert_eq!(libc::sigaction(cand, std::ptr::null(), &mut cur), 0);
             assert_eq!(cur.sa_sigaction, libc::SIG_DFL);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_detached_with_input_returns_without_blocking_when_child_ignores_stdin() {
+        let dir = std::env::temp_dir().join(format!("af-detached-nb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big_payload = vec![b'a'; 256 * 1024];
+        let mut sleep_cmd = Command::new("sh");
+        sleep_cmd.args(["-c", "sleep 2"]);
+        let start = Instant::now();
+        spawn_detached_with_input(&mut sleep_cmd, &big_payload).expect("non-blocking handoff");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "detached handoff blocked for {elapsed:?}"
+        );
+
+        let marker = dir.join("received.bin");
+        let mut cat_cmd = Command::new("sh");
+        cat_cmd.args([
+            "-c",
+            &format!(
+                "cat > '{}'",
+                marker.to_string_lossy().replace('\'', "'\\''")
+            ),
+        ]);
+        let small = br#"{"hello":"world"}"#;
+        spawn_detached_with_input(&mut cat_cmd, small).expect("small detached handoff");
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            if std::fs::read(&marker).is_ok_and(|b| b == small) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(&marker).unwrap_or_default(), small);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

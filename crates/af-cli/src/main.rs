@@ -36,6 +36,11 @@ mod contract;
 mod control;
 mod cost;
 mod decl;
+mod diag;
+mod diag_state;
+mod diag_store;
+#[cfg(test)]
+mod diag_tests;
 mod doctor;
 mod events;
 mod export;
@@ -1206,6 +1211,17 @@ fn managed_checkout_refusal(args: &[String]) -> Option<ExitCode> {
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if raw_args.len() == 2 && raw_args[1] == "--internal-diag-writer" {
+        let mut buf = Vec::new();
+        let _ = io::Read::read_to_end(
+            &mut io::Read::take(io::stdin().lock(), 32 * 1024 + 1),
+            &mut buf,
+        );
+        if buf.len() <= 32 * 1024 {
+            diag::run_internal_writer(&buf);
+        }
+        return ExitCode::SUCCESS;
+    }
     if raw_args
         .get(1)
         .is_some_and(|arg| arg == reconcile::ENTRY_SWEEP)
@@ -1443,7 +1459,7 @@ fn main() -> ExitCode {
         let _ = writeln!(stderr, "{USAGE}");
         return ExitCode::from(2);
     };
-    match run(&command, global_all, raw.last().map(OsString::as_os_str)) {
+    let exit_code = match run(&command, global_all, raw.last().map(OsString::as_os_str)) {
         Ok((text, code)) => {
             let mut stdout = io::stdout().lock();
             match stdout
@@ -1466,7 +1482,15 @@ fn main() -> ExitCode {
             }
             ExitCode::from(code)
         }
+    };
+    if matches!(
+        command,
+        Command::Start(_) | Command::Continue(_) | Command::Abort(_)
+    ) && let Some(common) = diag::resolve_common_dir_best_effort()
+    {
+        diag::evict_on_write_exit(&common);
     }
+    exit_code
 }
 
 /// `kit.min_version` of the leader's tracked team pin file, if it parses.
