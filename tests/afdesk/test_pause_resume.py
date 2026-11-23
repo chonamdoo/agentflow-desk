@@ -2347,6 +2347,113 @@ def test_resume_collects_original_successful_single_managed_candidate(tmp_path: 
         sh.af(repo, "abort", "--run", run, extra_env=env)
 
 
+def test_resume_replaces_a_running_single_managed_worker(tmp_path: Path) -> None:
+    import install_helpers as ih
+    import managed_helpers as mh
+    import start_helpers as sh
+
+    binary = harness.seam_af_bin()
+    root = None
+
+    def scope_repo(repo) -> None:
+        nonlocal root
+        root = harness.scope_root(
+            home=repo.home, state_root=repo.home / ".local/state/agent-flow",
+            binary=binary, cwd=repo.leader,
+        )
+
+    program = (
+        'if json.loads(os.environ["AF_MANAGED_BINDING"])["attempt"] == 1:\n'
+        '    Path("running").write_text(str(os.getpid()))\n'
+        '    time.sleep(90)\n'
+        + mh.FINISH
+    )
+    repo, body = mh.setup(binary, tmp_path, program, configure=scope_repo)
+    run = body["run"]
+    assert root is not None
+    env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"}
+    worker = mh.start(repo, body, env)
+    replacement = None
+    try:
+        [allocation] = mh.wait(lambda: mh.records(repo, body, "managed.allocated"))
+        old_attempt = allocation["attempt"]
+        assert old_attempt == 1
+        leaf_name = f"task-{allocation['task']}-{old_attempt}"
+        scope = root / f"run-{run}"
+        leaf = scope / leaf_name
+        run_dir = repo.common / "agent-flow" / "runs" / run
+        receipt = run_dir / "scope" / f"{leaf_name}.json"
+        marker = Path(allocation["payload"]["path"]) / "running"
+        mh.wait(lambda: marker.is_file() and marker.read_text().isdigit())
+        child_pid = int(marker.read_text())
+        admitted = json.loads(receipt.read_bytes())
+        assert admitted["state"] == "admitted"
+        assert admitted["supervisor"] == {"pid": worker.pid, "start_time": _proc_start_time(worker.pid)}
+        assert admitted["child"] == {"pid": child_pid, "start_time": _proc_start_time(child_pid)}
+        assert str(child_pid) in (leaf / "cgroup.procs").read_text().splitlines()
+        assert "populated 1" in (leaf / "cgroup.events").read_text().splitlines()
+        assert worker.poll() is None and not mh.records(repo, body, "managed.stopped")
+
+        worker.send_signal(signal.SIGSTOP)
+        _wait_stopped(worker)
+        paused = sh.af(repo, "pause", "--run", run, extra_env=env)
+        assert paused.returncode == 4, paused.stdout + paused.stderr
+        assert {"what": "receipt", "why": "managed_supervisor_cleanup"} in sh.report(paused)["pending"]
+        assert not leaf.exists() and json.loads(receipt.read_bytes()) == admitted
+        assert "populated 0" in (scope / "cgroup.events").read_text().splitlines()
+        assert (scope / "cgroup.freeze").read_text().strip() == "0"
+        assert not mh.records(repo, body, "managed.stopped")
+        before = (run_dir / "ledger.jsonl").read_bytes()
+        refused = sh.af(repo, "resume", "--run", run, extra_env=env)
+        assert refused.returncode == 2 and refused.stderr.startswith("af: unknown_unresolved:"), refused
+        assert (run_dir / "ledger.jsonl").read_bytes() == before
+
+        worker.send_signal(signal.SIGCONT)
+        out, err = worker.communicate(timeout=20)
+        assert worker.returncode == 2, out + err
+        [pause] = mh.records(repo, body, "run.paused")
+        [started] = mh.records(repo, body, "managed.started")
+        [stop] = mh.records(repo, body, "managed.stopped")
+        assert started["seq"] < pause["seq"] < stop["seq"]
+        assert started["payload"]["supervisor_pid"] == worker.pid
+        assert stop["attempt"] == old_attempt
+        assert stop["payload"]["generation"] == allocation["payload"]["generation"]
+        assert stop["payload"]["invocation"] == allocation["payload"]["invocation"]
+        assert stop["payload"]["quiescent"] and stop["payload"]["signal"] == signal.SIGKILL
+        assert not _pid_alive(child_pid) and not leaf.exists()
+        assert "populated 0" in (scope / "cgroup.events").read_text().splitlines()
+        assert not mh.records(repo, body, "managed.collected")
+        assert not mh.records(repo, body, "managed.applied")
+        original_head = ih.git(sh.ws_of(body), "rev-parse", "HEAD")
+
+        resumed = sh.af(repo, "resume", "--run", run, extra_env=env)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert sh.report(resumed)["attempt"] == old_attempt + 1
+        reservation = mh.records(repo, body, "attempt.reserved")[-1]
+        assert reservation["payload"]["cause"] == "resume"
+        assert reservation["payload"]["supersedes_attempt"] == old_attempt
+        assert reservation["attempt"] == old_attempt + 1
+        rejected = sh.af(repo, "run-tasks", "--collect", "--run", run, extra_env=env)
+        assert rejected.returncode == 2, rejected.stdout + rejected.stderr
+        assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == original_head
+        assert not mh.records(repo, body, "managed.collected")
+
+        replacement = mh.start(repo, body, env)
+        result = mh.finish(replacement)
+        first, second = mh.records(repo, body, "managed.allocated")
+        assert first == allocation and second["attempt"] == old_attempt + 1
+        assert second["payload"]["generation"] == allocation["payload"]["generation"] + 1
+        for kind in ("managed.collected", "managed.applied"):
+            [record] = mh.records(repo, body, kind)
+            assert record["attempt"] == second["attempt"]
+        assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == result["candidate"]
+    finally:
+        _kill_proc(replacement)
+        _kill_proc(worker)
+        sh.af(repo, "abort", "--run", run, extra_env=env)
+        harness.cleanup_scope_root(root)
+
+
 def test_pause_keeps_run_caches_until_abort(tmp_path: Path) -> None:
     import install_helpers as ih
 

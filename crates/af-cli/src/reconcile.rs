@@ -4601,6 +4601,16 @@ fn reconcile_live(
                     return "live";
                 }
                 records = read.ledger.records;
+                if matches!(records.last().map(|r| &r.payload), Some(Payload::AttemptReserved(r))
+                    if r.cause == af_core::record::AttemptCause::Resume)
+                {
+                    match dir.confirm_durable(&lock) {
+                        Ok(()) => push_done_once(done_out, "resume_durability"),
+                        Err(e) => {
+                            push_pending_item(pending_out, "resume_durability", e.to_string())
+                        }
+                    }
+                }
             }
             Err(e) => {
                 drop(lock);

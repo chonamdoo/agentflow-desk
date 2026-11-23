@@ -188,7 +188,7 @@ fn allocated(records: &[Record]) -> Option<(&str, &ManagedAllocated)> {
             return None;
         };
         let task = r.task.as_deref()?;
-        (!af_core::next::managed_unstarted_retired(records, task, a.attempt)).then_some((task, a))
+        af_core::next::is_unretired_managed_allocation(records, r).then_some((task, a))
     })
 }
 fn applied(records: &[Record]) -> bool {
@@ -427,6 +427,21 @@ pub(crate) fn legacy_pause_safe(records: &[Record]) -> bool {
                     if stop.quiescent && stop.generation == a.generation
                         && stop.invocation == a.invocation && stop.attempt == a.attempt)
         }) || allocation_never_admitted(records, task, a)
+    })
+}
+
+pub(crate) fn serial_resume_safe(records: &[Record]) -> bool {
+    records.iter().all(|r| {
+        let Payload::ManagedAllocated(a) = &r.payload else {
+            return true;
+        };
+        let Some(task) = r.task.as_deref() else {
+            return false;
+        };
+        !af_core::next::is_unretired_managed_allocation(records, r)
+            || af_core::next::managed_generation_stop(records, r)
+                .is_some_and(|(_, _, s)| s.quiescent && !s.escaped)
+            || allocation_never_admitted(records, task, a)
     })
 }
 
@@ -3423,6 +3438,7 @@ mod tests {
         )];
         assert!(legacy_pause_safe(&records));
         assert!(can_supersede_session_attempt(&records, "t1", 1));
+        assert!(super::serial_resume_safe(&records));
 
         let owner = LaunchOwner {
             boot_epoch: "linux:11111111222243338444555555555555".into(),
@@ -3445,6 +3461,7 @@ mod tests {
         );
         assert!(!legacy_pause_safe(&records));
         assert!(!can_supersede_session_attempt(&records, "t1", 1));
+        assert!(!super::serial_resume_safe(&records));
 
         let mut stop = stopped(None, Some(9), false);
         stop.quiescent = false;
@@ -3459,14 +3476,45 @@ mod tests {
         records[1].payload = Payload::ManagedStopped(stop.clone());
         assert!(!legacy_pause_safe(&records));
         stop.invocation = "i1".into();
-        records[1].payload = Payload::ManagedStopped(stop);
+        records[1].payload = Payload::ManagedStopped(stop.clone());
         assert!(legacy_pause_safe(&records));
         assert!(can_supersede_session_attempt(&records, "t1", 1));
+        assert!(!super::serial_resume_safe(&records));
 
         records.pop();
+        let mut started = af_core::record::ManagedStarted {
+            generation: 1,
+            invocation: "i1".into(),
+            attempt: 1,
+            provider: "codex".into(),
+            model_requested: "fixture".into(),
+            provider_path: "/tool".into(),
+            provider_version: "1".into(),
+            provider_digest: "d".into(),
+            argv_digest: "d".into(),
+            boot_epoch: "boot".into(),
+            namespace_dev: 1,
+            namespace_ino: 2,
+            supervisor_pid: 41,
+            supervisor_start: 7,
+        };
+        records.push(fact(
+            2,
+            "managed.started",
+            Payload::ManagedStarted(started.clone()),
+        ));
+        assert!(!super::serial_resume_safe(&records));
+        records.push(fact(3, "managed.stopped", Payload::ManagedStopped(stop)));
+        assert!(super::serial_resume_safe(&records));
+        started.generation = 2;
+        records[1].payload = Payload::ManagedStarted(started);
+        assert!(!super::serial_resume_safe(&records));
+        records.truncate(1);
+
         std::fs::write(journal_path.join("launch.json"), b"broken").unwrap();
         assert!(!legacy_pause_safe(&records));
         assert!(!can_supersede_session_attempt(&records, "t1", 1));
+        assert!(!super::serial_resume_safe(&records));
     }
 
     /// `bounded` is `bounded_as(.., false)`; the `root_tool` mode (a trusted

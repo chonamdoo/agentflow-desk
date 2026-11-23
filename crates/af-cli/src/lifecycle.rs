@@ -5625,6 +5625,17 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         (lock, read)
     };
 
+    let records = &read_for_attempt.ledger.records;
+    if crate::managed::enabled(records)
+        && !crate::managed::parallel(records)
+        && !crate::managed::serial_resume_safe(records)
+    {
+        return Err((
+            format!("unknown_unresolved: managed stop authority for run {run} is unproven"),
+            2,
+        ));
+    }
+
     scope::remove_pause_request(&w.common, &run, lock_dl).map_err(|e| {
         if e.kind() == io::ErrorKind::TimedOut {
             (format!("busy: cannot remove pause.request: {e}"), 3)
@@ -5642,7 +5653,9 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     };
     let last_attempt =
         scope::latest_attempt_for_task(&read_for_attempt.ledger.records, &task).unwrap_or(0);
-    let next_attempt = last_attempt + 1;
+    let next_attempt = last_attempt
+        .checked_add(1)
+        .ok_or_else(|| (format!("attempt number overflow for task {task}"), 1))?;
 
     let principal = principal::of_run_scoped(
         Some(&w.common),
@@ -5729,7 +5742,21 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
                 1,
             ));
         }
-        Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
+        Err(AppendError::DurabilityPending(e)) => {
+            return Ok((
+                line(&json!({
+                    "accepted": true,
+                    "run": run,
+                    "state": "live",
+                    "attempt": next_attempt,
+                    "pending": [{"what": "resume_durability", "why": e.to_string()}],
+                    "recovery": ["reconcile"],
+                    "next_command": format!("af reconcile --run {run}"),
+                })),
+                4,
+            ));
+        }
+        Err(AppendError::Io(e)) => {
             drop(final_lock);
             if e.kind() == io::ErrorKind::TimedOut {
                 return Err((format!("busy: {e}"), 3));
