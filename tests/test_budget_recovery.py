@@ -5,12 +5,29 @@ import os
 import signal
 import subprocess
 import time
+from pathlib import Path
+
+import pytest
 
 import install_helpers as ih
 import review_helpers as rh
 import start_helpers as sh
 import verify_helpers as vh
 from test_budget_admission import real_run, reviewer_costs
+
+
+@pytest.fixture(scope="session")
+def af_seam_bin() -> Path:
+    configured = os.environ.get("AF_SEAM_BIN", "")
+    assert configured, (
+        "AF_SEAM_BIN is required for AF_TEST_BUDGET_PAUSE tests: "
+        "build with `--features af-cli/test-seams` and set AF_SEAM_BIN"
+    )
+    path = Path(configured)
+    assert path.is_absolute() and path.is_file() and os.access(path, os.X_OK), (
+        f"AF_SEAM_BIN must be an executable absolute path: {configured!r}"
+    )
+    return path
 
 
 def alive(pid):
@@ -68,9 +85,6 @@ def test_resultless_error_envelope_preserves_observed_overrun(af_bin, tmp_path):
     assert len(rh.launches(rp)) == 2
 
 
-import pytest
-
-
 @pytest.mark.parametrize("exit_command", ["continue", "abort"])
 def test_dead_owner_reviewers_are_ended_even_when_budget_cannot_launch(af_bin, tmp_path, exit_command):
     rp, body = real_run(af_bin, tmp_path)
@@ -112,8 +126,8 @@ def test_interrupt_preserves_already_observed_cost_without_adopting_reviews(af_b
         stop(proc)
 
 
-def test_finished_batch_is_rechecked_before_a_stale_controller_launches(af_bin, tmp_path):
-    rp, body = real_run(af_bin, tmp_path, total=3.0)
+def test_finished_batch_is_rechecked_before_a_stale_controller_launches(af_seam_bin, tmp_path):
+    rp, body = real_run(af_seam_bin, tmp_path, total=3.0)
     first = spawn(rp, body, {**rh.config(tmp_path, {"*": {"sleep": 3}}),
                             "AF_TEST_BUDGET_PAUSE": "after_review_return"})
     second = None
@@ -183,8 +197,8 @@ def test_unconfirmed_survivor_preserves_pid_receipts_for_supported_recovery(af_b
             os.kill(survivor, signal.SIGKILL)
 
 
-def test_owner_death_between_outer_snapshot_and_lock_is_settled_without_relaunch(af_bin, tmp_path):
-    rp, body = real_run(af_bin, tmp_path)
+def test_owner_death_between_outer_snapshot_and_lock_is_settled_without_relaunch(af_seam_bin, tmp_path):
+    rp, body = real_run(af_seam_bin, tmp_path)
     first = spawn(rp, body, rh.config(tmp_path, {"*": {"sleep": 60}}))
     second = None
     survivor = None
@@ -309,8 +323,8 @@ def test_default_off_resultless_usage_keeps_legacy_unknown_and_outage(af_bin, tm
 
 
 @pytest.mark.parametrize("backoff", [0, 60])
-def test_fresh_outage_gate_honors_backoff_after_the_outer_snapshot(af_bin, tmp_path, backoff):
-    rp, body = real_run(af_bin, tmp_path, total=10, retry_backoff=backoff)
+def test_fresh_outage_gate_honors_backoff_after_the_outer_snapshot(af_seam_bin, tmp_path, backoff):
+    rp, body = real_run(af_seam_bin, tmp_path, total=10, retry_backoff=backoff)
     error = {"usd": 0, "exit": 1, "envelope": {"subtype": "error_during_execution", "is_error": True, "error_status": 429}}
     first = spawn(rp, body, {**rh.config(tmp_path, {"claude": error, "codex": {"sleep": 3}}),
                             "AF_TEST_BUDGET_PAUSE": "after_review_return"})
