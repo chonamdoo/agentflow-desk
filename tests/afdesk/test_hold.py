@@ -1666,7 +1666,11 @@ def test_same_mode_hold_retry_requires_control_durability(tmp_path: Path) -> Non
     for error in (errno.EIO, errno.EIO, None):
         with watch_fsync(cmd, cwd=ctx.path, env=env) as (hold, syncs):
             control_sync = syncs.wait_for(runtime)
-            records = (runtime / "control.jsonl").read_bytes()
+            ledger = runtime / "control.jsonl"
+            while not ledger.is_file():
+                syncs.sync_directory(control_sync)
+                control_sync = syncs.wait_for(runtime)
+            records = ledger.read_bytes()
             if error is None:
                 syncs.sync_directory(control_sync)
             else:
@@ -1678,7 +1682,7 @@ def test_same_mode_hold_retry_requires_control_durability(tmp_path: Path) -> Non
             else:
                 assert hold.returncode == 4 and body["gen"] == 1 and body["accepted"] is True, (out, err)
                 assert any(row["what"] == "control_durability" for row in body["pending"]), body
-            assert (runtime / "control.jsonl").read_bytes() == records
+            assert ledger.read_bytes() == records
             assert [json.loads(line)["type"] for line in records.splitlines()] == ["control.created", "hold.set"]
 
 
