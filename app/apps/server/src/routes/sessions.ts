@@ -97,15 +97,14 @@ export function sessionRoutes(
           const stored = view.storageProject(id);
           if (stored) req.projectId = stored.id;
           else {
-            if (!view.hasProjectGit(current)) {
+            const project = view.projectForSession(current);
+            if (!project) {
               throw new ServiceError(
                 503,
                 "project_git_unavailable",
                 "Project Git metadata is unavailable",
               );
             }
-            const project = view.get(id);
-            if (!project) throw notFound(`No project ${id}`, "project_not_found");
             s.store.append([{ type: "project.created", sessionId: null, payload: { project } }]);
           }
         }

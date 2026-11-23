@@ -2,8 +2,10 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { CloneProjectResponse, Snapshot } from "@codeden/contracts";
 import { expect, it, vi } from "vitest";
+import { canonicalPath } from "../../src/af/legacy-guard";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
 import { openDatabase } from "../../src/db/client";
 import { type Exec, runTool } from "../../src/services/exec";
@@ -260,6 +262,140 @@ it.each(["cold", "cached", "transient failure", "local"] as const)(
     } finally {
       wiring.stop();
       gitPending.resolve({ ...doctorResult, code: 128, notFound: false, path: "git" });
+      projection.close();
+      db.close();
+      await removeTree(home);
+    }
+  },
+);
+
+it.each([
+  ["legacy", "success"],
+  ["legacy", "transient failure"],
+  ["expired", "success"],
+  ["expired", "transient failure"],
+] as const)(
+  "waits for the repository's in-flight Git refresh with %s metadata and %s",
+  async (cache, refresh) => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-af-stale-session-"));
+    const db = openDatabase(":memory:");
+    const projectionPath = join(home, "projection.db");
+    const projection = new ProjectionDb(projectionPath);
+    const id = "019aaf64-11c0-7f13-8232-e9269531468b";
+    const path = join(home, "registered");
+    const otherPath = join(home, "other");
+    const remoteUrl = "git@github.com:Owner/Repo.git";
+    const oldBranch = cache === "legacy" ? "main" : "feature";
+    const key = `github_display:${id}`;
+    const board: AfBoardAllSnapshot = {
+      schema: "af-board/1",
+      projects: [
+        { id, path, board: { cards: [], runs: [] } },
+        { id: "other", path: otherPath, board: { cards: [], runs: [] } },
+      ],
+    };
+    const git = { code: 0, stdout: "", stderr: "", timedOut: false, notFound: false, path: "git" };
+    const origin = Promise.withResolvers<Awaited<ReturnType<Exec>>>();
+    const other = Promise.withResolvers<Awaited<ReturnType<Exec>>>();
+    const exec = vi.fn<Exec>(async (_, args) => {
+      if (args[1] === otherPath) return other.promise;
+      if (args[2] === "rev-parse") return { ...git, stdout: path };
+      if (args[2] === "remote") return origin.promise;
+      return { ...git, stdout: args.at(-1) === "HEAD" ? "feature" : "origin/release" };
+    });
+    vi.useFakeTimers();
+    const { app, wiring, services } = mountAfApi(
+      { home, db, projection, exec },
+      async ({ argv }) => {
+        if (argv.includes("--watch")) return new Promise<never>(() => {});
+        if (argv[0] === "doctor") return doctorResult;
+        return { ...doctorResult, stdout: JSON.stringify(board) };
+      },
+    );
+    const workspace = { mode: "worktree", ...(cache === "expired" ? { baseRef: "explicit" } : {}) };
+    try {
+      mkdirSync(path);
+      mkdirSync(otherPath);
+      const stale = JSON.stringify({
+        path: canonicalPath(path),
+        ...(cache === "legacy"
+          ? { github: { owner: "Owner", repo: "Repo", remoteUrl, defaultBranch: oldBranch } }
+          : { github: null, defaultBranch: oldBranch }),
+        retryAfter: cache === "legacy" ? null : Date.now(),
+      });
+      const cacheDb = new DatabaseSync(projectionPath);
+      cacheDb.prepare("INSERT INTO meta (k, v) VALUES (?, ?)").run(key, stale);
+      cacheDb.close();
+      const seq = services.store.headSeq();
+      const atStart = vi.fn();
+      const start = vi.spyOn(services.sessions, "start").mockImplementation(async (request) => {
+        atStart(services.projects.get(id), request.workspace);
+        return { status: "skipped" };
+      });
+      wiring.start();
+      await wiring.projector?.refresh();
+
+      const responded = vi.fn();
+      const session = Promise.resolve(
+        app.request("/api/sessions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ projectId: id, provider: "fake", workspace }),
+        }),
+      );
+      void session.then(responded);
+      const details = vi.fn();
+      const list = vi.fn();
+      void Promise.resolve(app.request(`/api/projects/${id}`))
+        .then((response) => response.json())
+        .then(details);
+      void Promise.resolve(app.request("/api/projects"))
+        .then((response) => response.json())
+        .then(list);
+      await vi.advanceTimersByTimeAsync(0);
+      const displayed = expect.objectContaining({ id, defaultBranch: oldBranch });
+      expect(details).toHaveBeenCalledWith(displayed);
+      expect(list).toHaveBeenCalledWith([
+        displayed,
+        expect.objectContaining({ id: "other", defaultBranch: null }),
+      ]);
+      expect(responded).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      expect(services.store.headSeq()).toBe(seq);
+      expect(exec.mock.calls.filter(([, args]) => args[2] === "rev-parse")).toEqual([
+        ["git", ["-C", path, "rev-parse", "--show-toplevel"], { timeoutMs: 10_000 }],
+        ["git", ["-C", otherPath, "rev-parse", "--show-toplevel"], { timeoutMs: 10_000 }],
+      ]);
+
+      origin.resolve(
+        refresh === "success"
+          ? { ...git, stdout: remoteUrl }
+          : { ...git, code: null, timedOut: true },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(responded).toHaveBeenCalledTimes(1);
+      const response = await session;
+      if (refresh === "success") {
+        const expected = { id, kind: "github", defaultBranch: "release" };
+        expect(response.status).toBe(200);
+        expect(atStart).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining(expected),
+          workspace,
+        );
+        expect(services.projects.get(id)).toMatchObject(expected);
+      } else {
+        expect(response.status).toBe(503);
+        expect(await response.json()).toMatchObject({ error: { code: "project_git_unavailable" } });
+        expect(start).not.toHaveBeenCalled();
+        expect(services.projects.list({ includeArchived: true })).toEqual([]);
+        expect(services.store.headSeq()).toBe(seq);
+        expect(projection.getMeta(key)).toBe(stale);
+      }
+    } finally {
+      wiring.stop();
+      origin.resolve({ ...git, code: null, timedOut: true });
+      other.resolve({ ...git, code: 128 });
+      vi.useRealTimers();
       projection.close();
       db.close();
       await removeTree(home);

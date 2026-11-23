@@ -545,6 +545,13 @@ const ProjectGitCache = z.object({
   retryAfter: z.number().nullable(),
 });
 
+function isProjectGitFresh(cache: z.infer<typeof ProjectGitCache> | undefined): boolean {
+  return (
+    cache?.defaultBranch !== undefined &&
+    (cache.retryAfter === null || Date.now() < cache.retryAfter)
+  );
+}
+
 export class ProjectionDb {
   readonly dbPath: string;
   private client!: DatabaseSync;
@@ -817,7 +824,9 @@ export class ProjectionDb {
     const cached = this.readProjectGit(id, path);
     const defaultBranch =
       cached?.defaultBranch === undefined ? cached?.github?.defaultBranch : cached.defaultBranch;
-    if (defaultBranch !== undefined) return { github: cached?.github, defaultBranch, ready: true };
+    if (defaultBranch !== undefined) {
+      return { github: cached?.github, defaultBranch, ready: isProjectGitFresh(cached) };
+    }
     const pending = this.pendingProjectGit.get(id);
     return pending?.path === path
       ? { github: pending.github, defaultBranch: pending.defaultBranch, ready: false }
@@ -827,8 +836,7 @@ export class ProjectionDb {
   needsProjectGitRefresh(id: string, path: string): boolean {
     const pending = this.pendingProjectGit.get(id);
     if (pending?.path === path) return Date.now() >= pending.retryAfter;
-    const cached = this.readProjectGit(id, path);
-    return !cached || (cached.retryAfter !== null && Date.now() >= cached.retryAfter);
+    return !isProjectGitFresh(this.readProjectGit(id, path));
   }
 
   getBoardMeta(projectId: string): ProjectionProjectBoardMeta | null {

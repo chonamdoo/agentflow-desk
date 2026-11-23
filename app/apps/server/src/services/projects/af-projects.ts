@@ -174,7 +174,10 @@ export function afProjectView(
           ? [{ id: af.id, github: git.github ?? null, defaultBranch: git.defaultBranch ?? null }]
           : [];
       }),
-    hasProjectGit: (af: ProjectionProjectRecord) => cachedGit(af)?.ready === true,
+    projectForSession(af: ProjectionProjectRecord) {
+      const git = cachedGit(af);
+      return git?.ready ? afProjectDefaults(af, stored, git) : undefined;
+    },
     publicProject,
     get(id: string) {
       const af = find(id);
