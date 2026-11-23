@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CloneProjectResponse, Snapshot } from "@codeden/contracts";
@@ -9,7 +9,7 @@ import type { Exec } from "../../src/services/exec";
 import { mountAfApi } from "../support/af-api";
 import { removeTree } from "../support/remove-tree";
 
-it.each(["folder", "clone", "clone then AF rejection"])(
+it.each(["folder", "clone", "clone then AF rejection", "clone then snapshot failure"])(
   "registers %s without a server project write",
   async (source) => {
     const home = mkdtempSync(join(tmpdir(), "codeden-af-project-add-"));
@@ -17,23 +17,33 @@ it.each(["folder", "clone", "clone then AF rejection"])(
     const projection = new ProjectionDb(":memory:");
     const path = source === "folder" ? join(home, "repo") : join(home, "clones", "repo");
     const board: AfBoardAllSnapshot = { schema: "af-board/1", projects: [] };
-    const rejection = source === "clone then AF rejection";
-    const exec = vi.fn<Exec>(async () => {
-      mkdirSync(path);
-      return { code: 0, stdout: "", stderr: "", notFound: false, timedOut: false, path: "git" };
+    let rejectRegistration = source === "clone then AF rejection";
+    let failSnapshot = source === "clone then snapshot failure";
+    const exec = vi.fn<Exec>(async (_, args) => {
+      let stdout = "";
+      if (args[0] === "clone") mkdirSync(join(path, ".git"), { recursive: true });
+      else if (args[2] === "rev-parse") stdout = path;
+      else if (args[2] === "config") stdout = "git@github.com:Owner/Repo.git\0";
+      else throw new Error(`Unexpected git args: ${args.join(" ")}`);
+      return { code: 0, stdout, stderr: "", notFound: false, timedOut: false, path: "git" };
     });
     const invoke = vi.fn(async ({ argv }: { argv: string[] }) => {
       if (argv.includes("--watch")) return new Promise<never>(() => {});
       if (argv.includes("--board")) {
+        if (failSnapshot && board.projects.length > 0) {
+          return { code: 1, stdout: "", stderr: "board unavailable", timedOut: false };
+        }
         return { code: 0, stdout: JSON.stringify(board), stderr: "", timedOut: false };
       }
-      if (rejection) return { code: 2, stdout: "", stderr: "project moved", timedOut: false };
-      board.projects.push({ id: "af-new", path, board: { cards: [], runs: [] } });
+      if (rejectRegistration)
+        return { code: 2, stdout: "", stderr: "project moved", timedOut: false };
+      const added = board.projects.length === 0;
+      if (added) board.projects.push({ id: "af-new", path, board: { cards: [], runs: [] } });
       return {
         code: 0,
         stdout: JSON.stringify({
           project: { id: "af-new", path },
-          added: true,
+          added,
           kit: { action: "installed", version: "0.2.0", capabilities: [] },
         }),
         stderr: "",
@@ -68,7 +78,7 @@ it.each(["folder", "clone", "clone then AF rejection"])(
 
       const response = await post("/api/af/project-add", { path });
       expect(await response.json()).toMatchObject(
-        rejection
+        rejectRegistration
           ? { code: 2 }
           : {
               registration: { project: { id: "af-new", path } },
@@ -78,14 +88,27 @@ it.each(["folder", "clone", "clone then AF rejection"])(
         expect.objectContaining({ argv: ["project", "add", path] }),
       );
       await wiring.projector?.refresh();
-      const snapshot = Snapshot.parse(await (await app.request("/api/snapshot")).json());
-      if (rejection) expect(snapshot.projects).toEqual([]);
-      else {
-        expect(snapshot.projects).toMatchObject([{ id: "af-new", path }]);
-        for (const resource of ["files", "checks", "sessions/archived"]) {
-          const response = await app.request(`/api/projects/af-new/${resource}`);
-          expect(response.status).toBe(200);
-        }
+      const readSnapshot = async () =>
+        Snapshot.parse(await (await app.request("/api/snapshot")).json());
+      if (rejectRegistration || failSnapshot) {
+        expect((await readSnapshot()).projects).toEqual([]);
+        rejectRegistration = false;
+        failSnapshot = false;
+        const retry = await post("/api/projects/clone", { url: "owner/repo" });
+        expect(retry.status).toBe(201);
+        expect(CloneProjectResponse.parse(await retry.json())).toEqual({ path });
+        expect(exec.mock.calls.filter(([, args]) => args[0] === "clone")).toHaveLength(1);
+        const registration = await post("/api/af/project-add", { path });
+        expect(await registration.json()).toMatchObject({
+          registration: { project: { id: "af-new", path } },
+        });
+        expect(invoke.mock.calls.filter(([call]) => call.argv[0] === "project")).toHaveLength(2);
+        await wiring.projector?.refresh();
+      }
+      expect((await readSnapshot()).projects).toMatchObject([{ id: "af-new", path }]);
+      for (const resource of ["files", "checks", "sessions/archived"]) {
+        const response = await app.request(`/api/projects/af-new/${resource}`);
+        expect(response.status).toBe(200);
       }
       expect(services.projects.list({ includeArchived: true })).toEqual([]);
       expect(services.store.headSeq()).toBe(seq);
@@ -97,3 +120,56 @@ it.each(["folder", "clone", "clone then AF rejection"])(
     }
   },
 );
+
+it.each([
+  { kind: "plain folder" },
+  { kind: "symlink" },
+  { kind: "different root" },
+  { kind: "different origin", remote: "https://github.com/other/repo.git" },
+  { kind: "misleading origin URL", remote: "https://other.example?name@github.com/owner/repo.git" },
+  {
+    kind: "multiple origin URLs",
+    remote: "https://github.com/owner/repo.git\0https://github.com/other/repo.git",
+  },
+])("refuses a nonempty clone destination with $kind", async ({ kind, remote }) => {
+  const home = mkdtempSync(join(tmpdir(), "codeden-af-clone-identity-"));
+  const db = openDatabase(":memory:");
+  const projection = new ProjectionDb(":memory:");
+  const path = join(home, "clones", "repo");
+  mkdirSync(join(home, "clones"));
+  if (kind === "symlink") {
+    const target = join(home, "elsewhere");
+    mkdirSync(join(target, ".git"), { recursive: true });
+    symlinkSync(target, path, "dir");
+  } else if (kind === "plain folder") {
+    mkdirSync(path);
+    writeFileSync(join(path, "keep.txt"), "keep");
+  } else {
+    mkdirSync(join(path, ".git"), { recursive: true });
+  }
+  const exec = vi.fn<Exec>(async (_, args) => {
+    let stdout: string;
+    if (args[2] === "rev-parse") stdout = kind === "different root" ? home : path;
+    else if (args[2] === "config") stdout = `${remote ?? "https://github.com/owner/repo.git"}\0`;
+    else throw new Error(`Unexpected git args: ${args.join(" ")}`);
+    return { code: 0, stdout, stderr: "", notFound: false, timedOut: false, path: "git" };
+  });
+  const invoke = vi.fn();
+  const { app, wiring } = mountAfApi({ home, db, projection, exec }, invoke);
+  try {
+    const response = await app.request("/api/projects/clone", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "owner/repo" }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: "destination_exists" } });
+    expect(exec.mock.calls.some(([, args]) => args[0] === "clone")).toBe(false);
+    expect(invoke).not.toHaveBeenCalled();
+  } finally {
+    wiring.stop();
+    projection.close();
+    db.close();
+    await removeTree(home);
+  }
+});

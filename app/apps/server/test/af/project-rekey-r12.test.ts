@@ -17,13 +17,14 @@ import { sampleSession } from "../helpers";
 import { removeTree } from "../support/remove-tree";
 
 it.each([
-  { updated: false, targetExists: false },
-  { updated: true, targetExists: false },
-  { updated: false, targetExists: true },
-  { updated: true, targetExists: true },
+  { updated: false, targetExists: false, hasSession: true },
+  { updated: true, targetExists: false, hasSession: true },
+  { updated: false, targetExists: true, hasSession: true },
+  { updated: true, targetExists: true, hasSession: true },
+  { updated: false, targetExists: true, hasSession: false },
 ])(
-  "recovers R12 project succession (R13 update=$updated, existing target=$targetExists)",
-  async ({ updated, targetExists }) => {
+  "recovers R12 project succession (R13 update=$updated, existing target=$targetExists, session=$hasSession)",
+  async ({ updated, targetExists, hasSession }) => {
     const dir = mkdtempSync(join(tmpdir(), "codeden-af-r12-upgrade-"));
     const file = join(dir, "app.db");
     const fromId = "33333333-3333-4333-8333-333333333333";
@@ -43,10 +44,12 @@ it.each([
     let current: ReturnType<typeof openDatabase> | undefined;
     try {
       const previousStore = new EventStore(previous.db);
-      previousStore.append([
-        { type: "project.created", sessionId: null, payload: { project } },
-        { type: "session.created", sessionId: session.id, payload: { session } },
-      ]);
+      previousStore.append([{ type: "project.created", sessionId: null, payload: { project } }]);
+      if (hasSession) {
+        previousStore.append([
+          { type: "session.created", sessionId: session.id, payload: { session } },
+        ]);
+      }
       if (targetExists) {
         const target = afProjectDefaults(
           { id: toId, path: join(dir, "original-target"), kit: null },
@@ -112,10 +115,10 @@ it.each([
       });
       for (const target of [db, replay.db]) {
         expect(target.select().from(projects).all()).toMatchObject([{ id: toId, path: newPath }]);
-        expect(target.select().from(sessions).all()).toMatchObject([
-          { projectId: toId, scope: { projectId: toId } },
-        ]);
-        expect(archivedSessionCounts(target)).toEqual({ [toId]: 1 });
+        expect(target.select().from(sessions).all()).toMatchObject(
+          hasSession ? [{ projectId: toId, scope: { projectId: toId } }] : [],
+        );
+        expect(archivedSessionCounts(target)).toEqual(hasSession ? { [toId]: 1 } : {});
       }
     } finally {
       previous.close();
@@ -126,3 +129,79 @@ it.each([
     }
   },
 );
+
+it.each([
+  "duplicate historical paths",
+  "duplicate current paths",
+  "no unlogged path change",
+  "a recorded rekey to the same path",
+])("leaves an R12 rekey unresolved with %s", async (evidence) => {
+  const dir = mkdtempSync(join(tmpdir(), "codeden-af-r12-ambiguous-"));
+  const file = join(dir, "app.db");
+  const previous = openDatabase(file);
+  let current: ReturnType<typeof openDatabase> | undefined;
+  try {
+    const path = join(dir, "legacy");
+    const source = afProjectDefaults(
+      { id: "33333333-3333-4333-8333-333333333333", path, kit: null },
+      [],
+    );
+    const target = afProjectDefaults({ id: "af-a", path: join(dir, "target"), kit: null }, [
+      source,
+    ]);
+    const entries = [source, target];
+    if (evidence === "duplicate historical paths") {
+      entries.push(
+        afProjectDefaults({ id: "44444444-4444-4444-8444-444444444444", path, kit: null }, entries),
+      );
+    }
+    if (evidence === "duplicate current paths") {
+      entries.push(afProjectDefaults({ id: "af-b", path, kit: null }, entries));
+    }
+    const store = new EventStore(previous.db);
+    store.append(
+      entries.map((project) => ({
+        type: "project.created",
+        sessionId: null,
+        payload: { project },
+      })),
+    );
+    previous.db.transaction((tx) => {
+      canonicalizeProjectInTx(tx, source.id, target.id, path, source.updatedAt);
+    });
+    if (evidence === "no unlogged path change") {
+      store.append([
+        {
+          type: "project.updated",
+          sessionId: null,
+          payload: { project: { ...target, path: join(dir, "moved") } },
+        },
+      ]);
+    }
+    if (evidence === "a recorded rekey to the same path") {
+      store.append([
+        {
+          type: "project.rekeyed",
+          sessionId: null,
+          payload: { fromId: "af-previous", toId: target.id, path },
+        },
+      ]);
+    }
+    const seq = store.headSeq();
+    previous.close();
+
+    current = openDatabase(file);
+    expect(new EventStore(current.db).headSeq()).toBe(seq);
+    expect(
+      current.db
+        .select()
+        .from(projects)
+        .all()
+        .map(({ id }) => id),
+    ).not.toContain(source.id);
+  } finally {
+    previous.close();
+    current?.close();
+    await removeTree(dir);
+  }
+});

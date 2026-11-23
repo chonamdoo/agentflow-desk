@@ -589,6 +589,7 @@ describe("ui websocket", () => {
   });
 
   it("round-trips a snapshot", () => {
+    const card = { key: "card:refused", card_state: "CANCELLED", refused: "dirty_leader" };
     roundTrip(Snapshot, {
       seq: 3,
       serverVersion: CODEDEN_VERSION,
@@ -599,6 +600,19 @@ describe("ui websocket", () => {
       archivedSessionCounts: { [sampleProject.id]: 4 },
       inbox: [sampleInboxItem],
       automations: [sampleAutomation],
+      af: {
+        projects: [
+          {
+            id: sampleProject.id,
+            path: sampleProject.path,
+            kit: { version: null, digest: null, capabilities: [], differs_from_machine: false },
+            cards: [card],
+            runs: [],
+          },
+        ],
+        cards: [card],
+        runs: [],
+      },
       runner: {
         state: "connected",
         runnerId: "r",

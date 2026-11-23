@@ -9,8 +9,8 @@ export interface AfBoardSelf {
 }
 
 export interface AfBoardKit {
-  version: string;
-  digest: string;
+  version: string | null;
+  digest: string | null;
   capabilities: string[];
   differs_from_machine: boolean;
 }

@@ -1,5 +1,5 @@
 import type { NewEvent, Project } from "@codeden/contracts";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { events, projects, sessions } from "../db/schema";
 import { canonicalizeProjectInTx, LEGACY_PROJECT_ID, readProjectRekeyMap } from "./project-rekey";
@@ -34,8 +34,44 @@ export function backfillLegacyProjectRekeys(db: Db, store: EventStore): void {
       and(eq(events.type, "session.created"), sql`${originalSessionProjectId} <> ${projects.id}`),
     )
     .all();
+  const loggedProjectId = sql<string>`coalesce(${originalId}, json_extract(${events.payload}, '$.toId'))`;
+  const loggedProjectPath = sql<string>`coalesce(json_extract(${events.payload}, '$.project.path'), json_extract(${events.payload}, '$.path'))`;
+  const projectHistory = db
+    .select({ id: loggedProjectId, path: loggedProjectPath })
+    .from(events)
+    .where(
+      and(
+        inArray(events.type, ["project.created", "project.updated", "project.rekeyed"]),
+        isNotNull(loggedProjectPath),
+      ),
+    )
+    .orderBy(asc(events.seq))
+    .all();
+  const lastLoggedPaths = new Map(projectHistory.map(({ id, path }) => [id, path]));
+  const legacyIdsByPath = new Map<string, string[]>();
+  for (const [id, path] of lastLoggedPaths) {
+    if (!LEGACY_PROJECT_ID.test(id)) continue;
+    const ids = legacyIdsByPath.get(path) ?? [];
+    ids.push(id);
+    legacyIdsByPath.set(path, ids);
+  }
+  const livePathCounts = new Map<string, number>();
+  for (const { path } of current) {
+    livePathCounts.set(path, (livePathCounts.get(path) ?? 0) + 1);
+  }
+  const matchingUnloggedMoves = current.flatMap(({ id, path }) => {
+    const [fromId, ...otherIds] = legacyIdsByPath.get(path) ?? [];
+    const loggedPath = lastLoggedPaths.get(id);
+    if (!fromId || otherIds.length > 0 || livePathCounts.get(path) !== 1) return [];
+    if (loggedPath === undefined || loggedPath === path) return [];
+    return [{ fromId, toId: id }];
+  });
   const targets = new Map<string, Set<string>>();
-  for (const { fromId, toId } of [...matchingProjects, ...matchingSessions]) {
+  for (const { fromId, toId } of [
+    ...matchingProjects,
+    ...matchingSessions,
+    ...matchingUnloggedMoves,
+  ]) {
     if (!LEGACY_PROJECT_ID.test(fromId) || LEGACY_PROJECT_ID.test(toId)) continue;
     if (logged.has(fromId) || paths.has(fromId)) continue;
     const ids = targets.get(fromId) ?? new Set<string>();

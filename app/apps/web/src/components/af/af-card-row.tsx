@@ -98,6 +98,9 @@ export function AfCardRow({
           >
             {card.card_state}
           </span>
+          {card.refused && (
+            <span className="text-2xs text-muted-foreground">시작 거부: {card.refused}</span>
+          )}
           {grade && (
             <span
               data-testid="af-scope-grade"

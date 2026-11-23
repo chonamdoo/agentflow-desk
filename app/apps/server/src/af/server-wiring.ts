@@ -77,7 +77,13 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
           lastSnapshotClean = clean;
           callbacks.onProjectionUpdated();
         },
-        onError: (error) => callbacks.log(`Projector error: ${errorMessage(error)}`),
+        onError: (error) => {
+          callbacks.log(`Projector error: ${errorMessage(error)}`);
+          if (lastSnapshotClean && !projector?.isWorktreeProjectionReady()) {
+            lastSnapshotClean = false;
+            callbacks.onProjectionUpdated();
+          }
+        },
       })
     : undefined;
 

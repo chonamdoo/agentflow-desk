@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { PackageManager, ProjectDetection } from "@codeden/contracts";
 import { badRequest } from "../errors";
@@ -105,6 +105,47 @@ export function sameRealPath(a: string, b: string): boolean {
 async function git(exec: Exec, cwd: string, args: string[]): Promise<string | null> {
   const result = await exec("git", ["-C", cwd, ...args], { timeoutMs: 10_000 });
   return result.code === 0 ? result.stdout.trim() || null : null;
+}
+
+function githubCloneCoordinates(url: string): string | null {
+  if (/[\r\n]/.test(url)) return null;
+  const repo = parseGitHubRemote(url);
+  if (!repo) return null;
+  const coordinates = `${repo.owner}/${repo.repo}`;
+  if (!/^[\w.-]+\/[\w.-]+$/.test(coordinates) || /(^|\/)\.{1,2}(\/|$)/.test(coordinates)) {
+    return null;
+  }
+  if (!/^git@github\.com:/i.test(url)) {
+    const remote = URL.parse(url);
+    if (remote?.hostname.toLowerCase() !== "github.com") return null;
+    if (remote.pathname.replace(/\/$/, "").replace(/\.git$/i, "") !== `/${coordinates}`) {
+      return null;
+    }
+  }
+  return coordinates.toLowerCase();
+}
+
+export async function matchesExistingGitHubClone(
+  exec: Exec,
+  folder: string,
+  url: string,
+): Promise<boolean> {
+  const requested = githubCloneCoordinates(url);
+  if (!requested || !lstatSync(join(folder, ".git"), { throwIfNoEntry: false })?.isDirectory()) {
+    return false;
+  }
+  const [root, rawOrigin] = await Promise.all([
+    git(exec, folder, ["rev-parse", "--show-toplevel"]),
+    git(exec, folder, ["config", "--local", "--null", "--get-all", "remote.origin.url"]),
+  ]);
+  const originValues = rawOrigin?.split("\0");
+  const originUrl = originValues?.length === 2 && originValues[1] === "" ? originValues[0] : null;
+  return Boolean(
+    root &&
+      sameRealPath(root, folder) &&
+      originUrl &&
+      githubCloneCoordinates(originUrl) === requested,
+  );
 }
 
 /** A folder's git root (null: none) and package manager, before any remote or branch is read. */

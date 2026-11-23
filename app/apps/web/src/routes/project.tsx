@@ -127,7 +127,7 @@ export function ProjectPage({
                   data-testid="af-kit-version"
                   className="font-mono text-2xs text-muted-foreground"
                 >
-                  kit v{kit.version}
+                  {kit.version === null ? "kit 없음" : `kit v${kit.version}`}
                 </span>
                 {kit.differs_from_machine && (
                   <span

@@ -58,6 +58,29 @@ afterEach(() => {
 });
 
 describe("AgentFlow UI operations", () => {
+  it("shows a cancelled request's AF refusal from a snapshot with a missing kit", async () => {
+    const snapshot = await snapshotResponse({
+      ...projectState,
+      kit: { version: null, digest: null, capabilities: [], differs_from_machine: false },
+      cards: [
+        {
+          key: "card:refused",
+          title: "Refused start",
+          card_state: "CANCELLED",
+          refused: "dirty_leader",
+        },
+      ],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json(snapshot)),
+    );
+    renderWithClient(<AfCardList projectId={project} />, createHttpClient("http://desk"));
+
+    expect(await screen.findByText("CANCELLED")).toBeTruthy();
+    expect(screen.getByText(/dirty_leader/)).toBeTruthy();
+  });
+
   it.each([
     [
       "HTTP 502 missing receipt",

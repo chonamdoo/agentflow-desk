@@ -121,7 +121,9 @@ export function ProjectGroup({
         <span className="truncate font-medium">{project.name}</span>
         {afKit && (
           <span className="flex items-center gap-1 text-3xs font-mono text-muted-foreground">
-            <span data-testid="sidebar-af-kit-version">v{afKit.version}</span>
+            <span data-testid="sidebar-af-kit-version">
+              {afKit.version === null ? "kit 없음" : `v${afKit.version}`}
+            </span>
             {afKit.differs_from_machine && (
               <span
                 data-testid="sidebar-af-kit-differs"
@@ -141,7 +143,7 @@ export function ProjectGroup({
           </span>
         )}
       </button>
-      {afKit?.differs_from_machine && (
+      {afKit && (afKit.version === null || afKit.differs_from_machine) && (
         <AfKitInstallButton projectId={project.id} testId="sidebar-af-kit-install" />
       )}
       {/* Actions never start a drag; the row around them does. */}

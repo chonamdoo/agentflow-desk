@@ -1,6 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Snapshot } from "@codeden/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
 import type { AfInvokeFn, AfResult } from "../../src/af/routes-table";
@@ -75,6 +76,74 @@ const boardResult = (value: AfBoardAllSnapshot): AfResult => ({
   stdout: JSON.stringify(value),
   stderr: "",
   timedOut: false,
+});
+
+it("notifies when the same board recovers from a failed refresh", async () => {
+  const ready = boardResult(board());
+  const failed = { ...ready, code: 1, stdout: "", stderr: "board unavailable" };
+  let result = ready;
+  const { app, wiring, onProjectionUpdated } = mount(async (call) =>
+    call.argv.includes("--board") ? result : new Promise(() => {}),
+  );
+  const refresh = async (next: AfResult) => {
+    result = next;
+    await wiring.projector?.refresh();
+    return Snapshot.parse(await (await app.request("/api/snapshot")).json()).af?.projects ?? [];
+  };
+
+  wiring.start();
+  expect(await refresh(ready)).toMatchObject([{ id: "project-1" }]);
+  expect(onProjectionUpdated).toHaveBeenCalledTimes(1);
+  expect(await refresh(failed)).toEqual([]);
+  expect(wiring.projectionStatus()).toBe("unavailable");
+  expect(await refresh(ready)).toMatchObject([{ id: "project-1" }]);
+  expect(wiring.projectionStatus()).toBe("ready");
+  expect(onProjectionUpdated).toHaveBeenCalledTimes(3);
+  await refresh(ready);
+  expect(onProjectionUpdated).toHaveBeenCalledTimes(3);
+});
+
+it("publishes a missing kit and the refusal for the card's exact request", async () => {
+  const current = board();
+  current.projects.push({
+    id: "project-2",
+    path: join(home, "repo-without-kit"),
+    kit: { version: null, digest: null, capabilities: [], differs_from_machine: false },
+    board: { cards: [], runs: [] },
+  });
+  const projectBoard = current.projects[0]?.board;
+  if (!projectBoard) throw new Error("Missing test project board");
+  const card = { title: null, host: null, provider: null, run: null };
+  projectBoard.cards = [
+    { ...card, key: "card:c", origin: "card:c", request_id: "new", card_state: "CANCELLED" },
+    { ...card, key: "run:r", origin: null, run: "r", request_id: null, card_state: "CANCELLED" },
+  ];
+  const request = {
+    origin: "card:c",
+    run: null,
+    title: null,
+    provider: null,
+    state: "cancelled" as const,
+    cleanup: { pending: [], recovery: [] },
+  };
+  projectBoard.requests = [
+    { ...request, request_id: "old", refused: "wrong" },
+    { ...request, request_id: "new", refused: "dirty_leader" },
+  ];
+  const { app, wiring } = mount(async (call) =>
+    call.argv.includes("--board") ? boardResult(current) : new Promise(() => {}),
+  );
+  wiring.start();
+  await wiring.projector?.refresh();
+
+  const snapshot = Snapshot.parse(await (await app.request("/api/snapshot")).json());
+  expect(snapshot.af?.projects).toMatchObject([
+    { id: "project-1" },
+    { id: "project-2", kit: { version: null, digest: null } },
+  ]);
+  expect(snapshot.af?.projects[0]?.cards).toEqual(snapshot.af?.cards);
+  expect(snapshot.af?.cards?.find((card) => card.key === "card:c")?.refused).toBe("dirty_leader");
+  expect(snapshot.af?.cards?.find((card) => card.key === "run:r")?.refused).toBeUndefined();
 });
 
 it("blocks legacy creation and PTY attachment until a clean board excludes the path", async () => {

@@ -49,8 +49,8 @@ export const AfHoldStateSchema = z.object({
 export type AfHoldState = z.infer<typeof AfHoldStateSchema>;
 
 export const AfBoardKitSchema = z.object({
-  version: z.string(),
-  digest: z.string().optional(),
+  version: z.string().nullable(),
+  digest: z.string().nullable().optional(),
   capabilities: z.array(z.string()).default([]),
   differs_from_machine: z.boolean().default(false),
 });
@@ -66,6 +66,7 @@ export const AfCardSchema = z.object({
   run: z.string().nullable().optional(),
   card_state: z.string(),
   project: z.string().optional(),
+  refused: z.string().nullable().optional(),
   cleanup: z.object({ pending: z.array(z.unknown()).default([]) }).optional(),
 });
 export type AfCard = z.infer<typeof AfCardSchema>;

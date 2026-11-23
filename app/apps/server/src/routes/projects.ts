@@ -64,7 +64,7 @@ export function projectRoutes(
       return c.json({ ...created, project }, 201);
     })
     .post("/clone", jsonBody(CloneProjectRequest), async (c) =>
-      c.json({ path: await s.projects.clone(c.req.valid("json")) }, 201),
+      c.json({ path: await s.projects.clone(c.req.valid("json"), { reuseExisting: true }) }, 201),
     )
     .put("/order", jsonBody(ReorderProjectsRequest), (c) =>
       c.json({ projects: s.projects.reorder(c.req.valid("json").projectIds) }),

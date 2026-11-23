@@ -283,10 +283,13 @@ function buildAfState(
     const cards = dump.cards
       .filter((c) => c.project === p.id)
       .map((c) => {
-        const req = boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id);
+        const req = c.request_id
+          ? boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id)
+          : undefined;
         return {
           ...c,
           cleanup: req?.cleanup ?? undefined,
+          refused: req?.refused,
         };
       });
     const runs = dump.runs.filter((r) => r.project === p.id).map((r) => r.row);
@@ -327,10 +330,13 @@ function buildAfState(
 
   const allCards = dump.cards.map((c) => {
     const boardMeta = projectionDb.getBoardMeta(c.project);
-    const req = boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id);
+    const req = c.request_id
+      ? boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id)
+      : undefined;
     return {
       ...c,
       cleanup: req?.cleanup ?? undefined,
+      refused: req?.refused,
     };
   });
   const allRuns = dump.runs.map((r) => ({ ...r.row, project: r.project }));

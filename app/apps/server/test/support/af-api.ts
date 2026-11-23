@@ -36,6 +36,7 @@ export function mountAfApi(
   const runners = new RunnerHub({ db: db.db, store, mcpUpstreamUrl: () => "" });
   let services: AppServices;
   const log = vi.fn();
+  const onProjectionUpdated = vi.fn();
   const wiring = wireAfServer(
     { projectionDb: projection, afInvoker: { af: invoke, resolveStateRoot } },
     home,
@@ -43,7 +44,7 @@ export function mountAfApi(
       log,
       projectView: (current) =>
         afProjectView(services.projects.list({ includeArchived: true }), current, db.db, store),
-      onProjectionUpdated: () => {},
+      onProjectionUpdated,
       workerIsActive: async () => false,
     },
   );
@@ -85,5 +86,5 @@ export function mountAfApi(
     legacyGuard: wiring.afGuard,
   });
   mountTerminalSocket(app, terminals, services, wiring.afGuard);
-  return { app, wiring, services, log };
+  return { app, wiring, services, log, onProjectionUpdated };
 }
