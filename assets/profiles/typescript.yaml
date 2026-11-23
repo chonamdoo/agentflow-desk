@@ -25,6 +25,10 @@ gates:
     command: [npm, run, lint]
     required: false
     phase: pre-commit
+#  - id: e2e
+#    command: [npx, playwright, test]
+#    mode: observe
+#    timeout_s: 900
 test_paths:
   - "test/**"
   - "tests/**"
