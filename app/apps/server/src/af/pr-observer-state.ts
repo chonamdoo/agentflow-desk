@@ -1,5 +1,5 @@
 import type { InboxItem } from "@codeden/contracts";
-import type { ProjectionDb } from "./projection-db";
+import type { ProjectionCardRecord, ProjectionDb } from "./projection-db";
 import type { AfInvokerLike } from "./routes-table";
 
 export interface PrPollState {
@@ -23,10 +23,20 @@ export interface PrPollState {
 }
 
 export interface CardPollState extends PrPollState {
+  card: ProjectionCardRecord;
   authScope?: string;
   requestUrl?: string;
   failureWaitSince?: number;
   failureWaitMs: number;
+}
+
+export function readObservedCard(
+  db: ProjectionDb,
+  state: CardPollState,
+): ProjectionCardRecord | undefined {
+  const card = db.getCard(state.project, state.cardKey);
+  if (!db.hasAuthoritativeProject(state.project)) return state.card;
+  return card?.card_state === "PR_OPEN" && card.run === state.run ? card : undefined;
 }
 
 export interface PrObserverTickResult {

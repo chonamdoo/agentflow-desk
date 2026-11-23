@@ -16,6 +16,7 @@ import {
   type PollOutcome,
   type PrObserverTickResult,
   type PrPollState,
+  readObservedCard,
   setRateLimit,
 } from "./pr-observer-state";
 import type { ProjectionDb } from "./projection-db";
@@ -138,22 +139,31 @@ export class AfPrObserver {
 
       const now = this.now();
       const projects = new Map(db.getProjects().map(({ id, path }) => [id, path]));
+      const cards = db.getCards();
       const currentRuns = new Set<string>();
       let outageCleared = false;
       for (const [scope, until] of this.rateLimits) {
         if (until <= now) this.rateLimits.delete(scope);
       }
-      for (const card of db.getCards()) {
-        if (card.card_state !== "PR_OPEN" || !card.run) continue;
+      for (const card of cards) {
+        if (
+          card.card_state !== "PR_OPEN" ||
+          !card.run ||
+          !db.canReadProjectSnapshot(card.project)
+        ) {
+          continue;
+        }
         const key = `${card.project}:${card.run}`;
         currentRuns.add(key);
         let state = this.states.get(key);
         if (!state || state.cardKey !== card.key) {
+          if (state && !db.hasAuthoritativeProject(card.project)) continue;
           if (state && this.removeState(state, now)) outageCleared = true;
           state = {
             compositeKey: key,
             project: card.project,
             cardKey: card.key,
+            card,
             run: card.run,
             consecutiveFailures: 0,
             afConsecutiveFailures: 0,
@@ -162,6 +172,7 @@ export class AfPrObserver {
           };
           this.states.set(key, state);
         }
+        state.card = card;
         this.inbox.notify(card, state, now);
         if (this.activeCards.has(key)) continue;
         if (now < (state.githubBackoffUntil ?? 0)) {
@@ -176,7 +187,8 @@ export class AfPrObserver {
         polls.set(key, this.pollCard(db, state, projects.get(card.project), signal));
       }
       for (const [key, state] of this.states) {
-        if (!currentRuns.has(key) && this.removeState(state, now)) outageCleared = true;
+        if (currentRuns.has(key) || !db.hasAuthoritativeProject(state.project)) continue;
+        if (this.removeState(state, now)) outageCleared = true;
       }
       if (outageCleared) this.inbox.emitChange();
     } catch (error) {
@@ -204,7 +216,7 @@ export class AfPrObserver {
   ): Promise<PollOutcome> {
     try {
       const pr = db.getBoardMeta(state.project)?.prs.find((row) => row.run === state.run);
-      if (!pr) return "skipped";
+      if (!db.canReadProjectSnapshot(state.project) || !pr) return "skipped";
       const request = prApiRequest(pr.url, this.options.githubBaseUrl);
       if (!request) throw new Error("Disallowed or invalid PR URL");
 
@@ -236,12 +248,18 @@ export class AfPrObserver {
 
       signal.throwIfAborted();
       const current = db.getCard(state.project, state.cardKey);
-      if (current?.card_state !== "PR_OPEN" || current.run !== state.run) return "polled";
+      if (
+        !db.canReadProjectSnapshot(state.project) ||
+        current?.card_state !== "PR_OPEN" ||
+        current.run !== state.run
+      ) {
+        return "polled";
+      }
       return this.merge.record(state, path, signal);
     } catch (error) {
       if (signal.aborted || this.states.get(state.compositeKey) !== state) return "skipped";
       this.inbox.recordFailure(state, error, this.now(), this.pollIntervalMs);
-      const current = db.getCard(state.project, state.cardKey);
+      const current = readObservedCard(db, state);
       if (current) this.inbox.notify(current, state, this.now());
       return "polled";
     } finally {
@@ -260,8 +278,8 @@ export class AfPrObserver {
     const db = this.resolveDb();
     if (!db) return;
     const now = this.now();
-    const card = db.getCard(state.project, state.cardKey);
-    if (card?.card_state !== "PR_OPEN" || card.run !== state.run) {
+    const card = readObservedCard(db, state);
+    if (!card) {
       this.handleProjectionChange();
       return;
     }
@@ -272,9 +290,12 @@ export class AfPrObserver {
   private pruneStaleStates(db: ProjectionDb, now: number): boolean {
     let outageCleared = false;
     for (const state of this.states.values()) {
-      const card = db.getCard(state.project, state.cardKey);
-      if (card?.card_state === "PR_OPEN" && card.run === state.run) continue;
-      if (this.removeState(state, now)) outageCleared = true;
+      const card = readObservedCard(db, state);
+      if (card) {
+        state.card = card;
+      } else if (this.removeState(state, now)) {
+        outageCleared = true;
+      }
     }
     return outageCleared;
   }

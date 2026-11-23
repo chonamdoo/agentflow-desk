@@ -535,6 +535,7 @@ export class ProjectionDb {
   private openedIno: number | null = null;
   private rebuildCount = 0;
   private rebuiltOnOpen = false;
+  private snapshotCoverage: "all" | "reopened" | Set<string> = new Set();
   private closed = false;
   private readonly changeListeners = new Set<() => void>();
 
@@ -554,6 +555,17 @@ export class ProjectionDb {
     };
   }
 
+  hasAuthoritativeProject(projectId: string): boolean {
+    return (
+      this.snapshotCoverage === "all" ||
+      (this.snapshotCoverage instanceof Set && this.snapshotCoverage.has(projectId))
+    );
+  }
+
+  canReadProjectSnapshot(projectId: string): boolean {
+    return this.snapshotCoverage === "reopened" || this.hasAuthoritativeProject(projectId);
+  }
+
   replaceProject(entry: AfBoardProjectEntry): void {
     validateProjectEntry(entry, 0);
     this.withRecovery(() => {
@@ -561,6 +573,7 @@ export class ProjectionDb {
         this.writeProjectInActiveTxn(entry);
       });
     });
+    if (this.snapshotCoverage instanceof Set) this.snapshotCoverage.add(entry.id);
     this.notifyChange();
   }
 
@@ -574,6 +587,7 @@ export class ProjectionDb {
     }
 
     const activeIds = new Set<string>();
+    const duplicateIds = new Set<string>();
     const validEntries: AfBoardProjectEntry[] = [];
     const validationErrors: string[] = [];
 
@@ -584,6 +598,7 @@ export class ProjectionDb {
           ? rawEntry.id
           : null;
       if (entryId !== null && activeIds.has(entryId)) {
+        duplicateIds.add(entryId);
         validationErrors.push(`${entryId}: duplicate project id at index ${i}`);
         continue;
       }
@@ -598,6 +613,7 @@ export class ProjectionDb {
       }
     }
 
+    this.snapshotCoverage = new Set();
     const { committedEntries, writeErrors } = this.withRecovery(() => {
       const attemptCommitted: AfBoardProjectEntry[] = [];
       const attemptErrors: string[] = [];
@@ -638,9 +654,13 @@ export class ProjectionDb {
       return { committedEntries: attemptCommitted, writeErrors: attemptErrors };
     });
 
+    const allErrors = [...validationErrors, ...writeErrors];
+    this.snapshotCoverage =
+      allErrors.length === 0
+        ? "all"
+        : new Set(committedEntries.map(({ id }) => id).filter((id) => !duplicateIds.has(id)));
     this.notifyChange();
 
-    const allErrors = [...validationErrors, ...writeErrors];
     if (allErrors.length > 0) {
       const committedSnapshot: AfBoardAllSnapshot = {
         ...snapshot,
@@ -906,6 +926,7 @@ export class ProjectionDb {
       }
       this.client = candidate;
       this.openedIno = statSync(this.dbPath).ino;
+      this.snapshotCoverage = "reopened";
     } catch (err) {
       if (candidate?.isOpen) {
         candidate.close();
@@ -936,6 +957,7 @@ export class ProjectionDb {
   }
 
   private rebuildFresh(): void {
+    this.snapshotCoverage = new Set();
     if (this.client?.isOpen) {
       this.client.close();
     }

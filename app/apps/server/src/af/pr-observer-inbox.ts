@@ -4,6 +4,7 @@ import {
   backoffUntil,
   type CardPollState,
   pausedFailureTime,
+  readObservedCard,
 } from "./pr-observer-state";
 import type { ProjectionCardRecord, ProjectionDb } from "./projection-db";
 
@@ -182,7 +183,7 @@ export class PrObserverInbox {
     const items: InboxItem[] = [];
     for (const state of states) {
       if (query?.projectId && query.projectId !== state.project) continue;
-      const card = db.getCard(state.project, state.cardKey);
+      const card = readObservedCard(db, state);
       if (!card) continue;
       const item = this.unreachableItem(card, state, now);
       if (item) items.push(item);

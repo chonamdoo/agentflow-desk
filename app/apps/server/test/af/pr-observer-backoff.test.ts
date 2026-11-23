@@ -1,3 +1,4 @@
+import { renameSync } from "node:fs";
 import type { InboxItem } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AfPrObserver, getPrUnreachableInboxItems } from "../../src/af/pr-observer";
@@ -19,6 +20,89 @@ describe("M2 C18 AfPrObserver rate-limit backoff", () => {
 
   afterEach(() => {
     fx.close();
+  });
+
+  it("preserves a timed outage through file-backed projection reconstruction until confirmed absence", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    const firstFailureAt = fx.simulatedTime;
+    vi.setSystemTime(firstFailureAt);
+    fx.commitBoard("PR_OPEN");
+    fx.httpConfig = { status: 503 };
+    const raised = vi.fn();
+    const changed = vi.fn();
+    const observer = new AfPrObserver({
+      invoker: fx.fakeAf,
+      db: fx.projDb,
+      fetch: fx.fakeFetch,
+      onInboxRaise: raised,
+      onInboxChange: changed,
+    });
+    const readItems = () => getPrUnreachableInboxItems(observer, fx.projDb);
+    const readState = () => observer.getPollState(PR_PROJECT_ID, "run-1");
+    const backoff = {
+      firstFailureAt,
+      consecutiveFailures: 4,
+      githubBackoffUntil: firstFailureAt + 900_000,
+    };
+    observer.start();
+    try {
+      await observer.tick();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(fx.httpRequests).toHaveLength(4);
+      expect(readState()).toMatchObject(backoff);
+      expect(raised).not.toHaveBeenCalled();
+
+      const { rebuildCount } = fx.projDb.getStats();
+      renameSync(fx.projDbPath, `${fx.projDbPath}.before-rebuild`);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fx.projDb.getStats().rebuildCount).toBe(rebuildCount + 1);
+      expect(fx.projDb.getCards()).toEqual([]);
+      expect(raised).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          id: `af:${PR_PROJECT_ID}:c1:run-1:pr_unreachable`,
+          title: "PR unreachable: PR Feature Card",
+          requestId: "req-1",
+          createdAt: new Date(firstFailureAt).toISOString(),
+        }),
+      );
+      expect(readItems()).toEqual([raised.mock.calls[0]?.[0]]);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(readState()).toMatchObject(backoff);
+      expect(readItems()).toHaveLength(1);
+
+      const incomplete = fx.boardSnapshot("MERGED", { merged: true });
+      incomplete.projects.push(...incomplete.projects);
+      expect(() => fx.projDb.applySnapshot(incomplete)).toThrow(/duplicate project id/);
+      expect(fx.projDb.getCard(PR_PROJECT_ID, "c1")?.card_state).toBe("MERGED");
+      expect(readState()).toMatchObject(backoff);
+      expect(readItems()).toHaveLength(1);
+
+      const samePr = fx.boardSnapshot("PR_OPEN");
+      const [project] = samePr.projects;
+      if (!project) throw new Error("Missing PR project fixture");
+      const duplicateProject = { ...project, id: "duplicate-project" };
+      samePr.projects.push(duplicateProject, duplicateProject);
+      expect(() => fx.projDb.applySnapshot(samePr)).toThrow(/duplicate project id/);
+      await vi.advanceTimersByTimeAsync(239_999);
+      expect(readState()).toMatchObject(backoff);
+      expect(fx.httpRequests).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fx.httpRequests).toHaveLength(5);
+      fx.commitBoard("PR_OPEN");
+      expect(readState()).toMatchObject({ firstFailureAt, consecutiveFailures: 5 });
+      expect(raised).toHaveBeenCalledTimes(1);
+      expect(readItems()).toHaveLength(1);
+
+      changed.mockClear();
+      fx.projDb.applySnapshot({ schema: "af-board/1", projects: [] });
+      expect(readState()).toBeUndefined();
+      expect(readItems()).toEqual([]);
+      expect(changed).toHaveBeenCalledTimes(1);
+    } finally {
+      await observer.stop();
+    }
   });
 
   it("rate limit is wait not failure", async () => {
