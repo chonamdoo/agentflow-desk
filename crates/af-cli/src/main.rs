@@ -136,7 +136,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
                      | af decl stacks | af stack detect [--json] [--max-depth N] \
                      | af sandbox probe | af sandbox exec ... \
-                     | af scope init [--root <dir>] | af scope exec --run <uuidv7> --role worker [--task <id>] --attempt <n> [--stdio inherit|pipe] [--status-fd <fd>|--status-file <path>] -- <argv…> \
+                     | af scope init [--root <dir>] [--delegate] | af scope keeper | af scope exec --run <uuidv7> --role worker [--task <id>] --attempt <n> [--stdio inherit|pipe] [--status-fd <fd>|--status-file <path>] -- <argv…> \
                      | af work [--run <uuidv7>] [-- <argv…>] \
                      | af stack list [--run <uuidv7>] [--json] | af stack check \
                      | af stack confirm|set|remove … [--dry-run] | af stack apply [--drop <seq>] [--dry-run] \
@@ -886,7 +886,7 @@ fn run(command: &Command, pause_request_lock: &mut Option<scope::PauseRequestLoc
         Command::Managed(opts) => managed::run(opts),
         Command::Start(args) => start::run(args).map(|(t, c)| (with_receipt("start", t, c), c)),
         Command::Continue(opts) => {
-            lifecycle::continue_cmd(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
+            lifecycle::continue_entry(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
         }
         Command::Decl(command) => decl::run(command),
         Command::Scope(command) => scope::run(command),

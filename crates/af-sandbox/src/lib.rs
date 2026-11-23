@@ -79,6 +79,12 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "apply_human_only",
     "req_owner_check",
     "recheck_empty",
+    "observe_mode",
+    "disposable_checkout",
+    "observe_order",
+    "reexec",
+    "worker_env",
+    "fixed_root",
 ];
 
 #[cfg(all(target_os = "linux", feature = "test-seams"))]

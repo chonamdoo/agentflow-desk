@@ -145,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             "all_pids": [os.getpid(), *child_pids],
             "files": files_created,
             "index_lock": index_lock_path,
+            "runtime_dir": os.environ.get("XDG_RUNTIME_DIR"),
             "calls": [],
             "call_exit_code": None,
             "drive_result": None,

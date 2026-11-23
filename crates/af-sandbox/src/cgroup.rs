@@ -28,6 +28,8 @@ pub struct ScopeJson {
     pub schema: u32,
     pub root: PathBuf,
     pub grade: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1470,6 +1472,91 @@ mod linux {
         })
     }
 
+    fn inspect_cgroup_controls(dir: &OwnedFd) -> io::Result<()> {
+        for control in [c"cgroup.kill", c"cgroup.freeze"] {
+            statat(dir, control, AtFlags::SYMLINK_NOFOLLOW)?;
+        }
+        parse_cgroup_event(&read_at(dir, c"cgroup.events")?, "populated")?;
+        Ok(())
+    }
+
+    fn inspect_cgroup_root_controls(
+        dir: &OwnedFd,
+        path: &Path,
+        mount_id: u64,
+        hierarchy_root: bool,
+    ) -> Result<(), InitError> {
+        match read_at(dir, c"cgroup.type") {
+            Ok(kind) if kind.trim() == "domain" => {}
+            Ok(_) => {
+                return Err(InitError::NoScope(format!(
+                    "{} cannot host domain cgroups",
+                    path.display()
+                )));
+            }
+            Err(err) if hierarchy_root && err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(InitError::Io(err)),
+        }
+        match inspect_cgroup_controls(dir) {
+            Ok(()) => return Ok(()),
+            Err(err) if hierarchy_root && err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(InitError::Io(err)),
+        }
+        let children = list_child_dirs(dir).map_err(InitError::Io)?;
+        if children.into_iter().any(|name| {
+            openat(dir, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty()).is_ok_and(|child| {
+                verify_child_cgroup2(mount_id, path, &name, &child).is_ok()
+                    && inspect_cgroup_controls(&child).is_ok()
+            })
+        }) {
+            return Ok(());
+        }
+        Err(InitError::NoScope(format!(
+            "{}: no visible cgroup controls",
+            path.display()
+        )))
+    }
+
+    fn inspect_cgroup_capacity(
+        dir: &OwnedFd,
+        path: &Path,
+        depth: u64,
+        hierarchy_root: bool,
+    ) -> Result<(), InitError> {
+        let limit =
+            |file| match read_at(dir, file) {
+                Ok(raw) if raw.trim() == "max" => Ok(None),
+                Err(err) if hierarchy_root && err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Ok(raw) => raw.trim().parse::<u64>().map(Some).map_err(|err| {
+                    InitError::NoScope(format!("{}: {file:?}: {err}", path.display()))
+                }),
+                Err(err) => Err(InitError::Io(err)),
+            };
+        if limit(c"cgroup.max.depth")?.is_some_and(|max| max < depth) {
+            return Err(InitError::NoScope(format!(
+                "{}: cgroup.max.depth does not allow a scope and leaf",
+                path.display()
+            )));
+        }
+        if let Some(max) = limit(c"cgroup.max.descendants")? {
+            let stat = read_at(dir, c"cgroup.stat").map_err(InitError::Io)?;
+            let count: u64 = stat
+                .lines()
+                .find_map(|line| line.strip_prefix("nr_descendants "))
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| {
+                    InitError::NoScope(format!("{}: missing nr_descendants", path.display()))
+                })?;
+            if max.saturating_sub(count) < 2 {
+                return Err(InitError::NoScope(format!(
+                    "{}: cgroup.max.descendants does not allow a scope and leaf",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn check_proc_locks_readable(path: &Path) -> Result<(), InitError> {
         let mut file = File::open(path)
             .map_err(|e| InitError::NoScope(format!("{} is not readable: {e}", path.display())))?;
@@ -1477,6 +1564,10 @@ mod linux {
         file.read(&mut buf)
             .map_err(|e| InitError::NoScope(format!("{} cannot be read: {e}", path.display())))?;
         Ok(())
+    }
+
+    pub fn proc_locks_readable() -> bool {
+        check_proc_locks_readable(Path::new("/proc/locks")).is_ok()
     }
 
     fn check_landlock_ruleset() -> Result<(), InitError> {
@@ -1538,6 +1629,7 @@ mod linux {
         proc_locks_path: &Path,
         backend: crate::Backend,
         test_ruleset: bool,
+        delegated: bool,
     ) -> Result<Root, InitError> {
         let (target, expected_mnt_id) = match root {
             Some(path) => {
@@ -1561,6 +1653,7 @@ mod linux {
             schema: SCOPE_SCHEMA,
             root: canonical.clone(),
             grade: GRADE_A.to_owned(),
+            delegated,
             state_root: None,
             path_env: None,
         };
@@ -1704,6 +1797,7 @@ mod linux {
             else {
                 return Ok(None);
             };
+            check_delegate_keeper(&cfg)?;
             check_grade_a_non_mutating(Path::new("/proc/locks"), crate::probe(), true)?;
             match open_verified_cgroup2_root(&cfg.root) {
                 Ok((fd, actual_path, mnt_id)) => {
@@ -1757,7 +1851,71 @@ mod linux {
         /// Like [`Root::init`], returning [`InitError`] so CLI can distinguish
         /// `no_scope` (exit 78) from storage I/O failures.
         pub fn init_checked(state: &Path, root: Option<&Path>) -> Result<Root, InitError> {
-            init_with_probes(state, root, Path::new("/proc/locks"), crate::probe(), true)
+            init_with_probes(
+                state,
+                root,
+                Path::new("/proc/locks"),
+                crate::probe(),
+                true,
+                false,
+            )
+        }
+
+        pub fn init_delegated(state: &Path, root: &Path) -> Result<Root, InitError> {
+            init_with_probes(
+                state,
+                Some(root),
+                Path::new("/proc/locks"),
+                crate::probe(),
+                true,
+                true,
+            )
+        }
+
+        pub fn inspect_grade_a_root(cfg: &ScopeJson) -> Result<(), InitError> {
+            use rustix::fs::{Access, accessat};
+            check_delegate_keeper(cfg)?;
+            let (fd, actual_path, mount_id) =
+                open_verified_cgroup2_root(&cfg.root).map_err(InitError::Io)?;
+            accessat(
+                &fd,
+                c".",
+                Access::WRITE_OK | Access::EXEC_OK,
+                AtFlags::EACCESS,
+            )
+            .map_err(|err| InitError::NoScope(format!("{}: {err}", actual_path.display())))?;
+            let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(InitError::Io)?;
+            let mount = parse_mountinfo(&mountinfo)
+                .into_iter()
+                .find(|m| m.mount_id == mount_id)
+                .ok_or_else(|| {
+                    InitError::NoScope(format!("cgroup mount {mount_id} is no longer visible"))
+                })?;
+            let hierarchy_root = |path: &Path| mount.mount_root == "/" && path == mount.mount_point;
+            let at_hierarchy_root = hierarchy_root(&actual_path);
+            inspect_cgroup_root_controls(&fd, &actual_path, mount_id, at_hierarchy_root)?;
+            inspect_cgroup_capacity(&fd, &actual_path, 2, at_hierarchy_root)?;
+            let ancestors = actual_path
+                .ancestors()
+                .skip(1)
+                .take_while(|p| p.starts_with(&mount.mount_point));
+            for (generation, path) in ancestors.enumerate() {
+                let (parent, _, parent_mount) =
+                    open_verified_cgroup2_root(path).map_err(InitError::Io)?;
+                if parent_mount != mount_id {
+                    return Err(InitError::NoScope(format!(
+                        "{}: cgroup ancestor crosses mounts",
+                        path.display()
+                    )));
+                }
+                inspect_cgroup_capacity(
+                    &parent,
+                    path,
+                    generation as u64 + 3,
+                    hierarchy_root(path),
+                )?;
+            }
+            Ok(())
         }
 
         pub fn path(&self) -> &Path {
@@ -2079,6 +2237,10 @@ mod linux {
             &self.name
         }
 
+        pub fn is_gone(&self) -> io::Result<bool> {
+            is_dir_gone(&self.dir)
+        }
+
         pub fn try_clone(&self) -> io::Result<Leaf> {
             Ok(Leaf {
                 dir: self.dir.try_clone()?,
@@ -2235,6 +2397,84 @@ mod linux {
             return None;
         }
         Some((run.to_owned(), second.to_owned()))
+    }
+
+    pub fn cgroup2_mount_point() -> io::Result<PathBuf> {
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        let mounts = parse_mountinfo(&mountinfo);
+        mounts
+            .into_iter()
+            .find(|m| m.mount_root == "/")
+            .map(|m| m.mount_point)
+            .or_else(|| {
+                let p = PathBuf::from("/sys/fs/cgroup");
+                if p.is_dir() { Some(p) } else { None }
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cgroup v2 mount not found"))
+    }
+
+    pub fn current_process_cgroup_path() -> io::Result<PathBuf> {
+        let cg = fs::read_to_string("/proc/self/cgroup")?;
+        let rel = parse_self_cgroup_v2(&cg)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cgroup v2 entry"))?;
+        let mount = cgroup2_mount_point()?;
+        Ok(mount.join(rel.trim_start_matches('/')))
+    }
+
+    pub fn is_under_systemd_user_manager() -> bool {
+        let Ok(cg) = fs::read_to_string("/proc/self/cgroup") else {
+            return false;
+        };
+        let Some(rel) = parse_self_cgroup_v2(&cg) else {
+            return false;
+        };
+        Path::new(&rel).starts_with(systemd_user_manager_path())
+    }
+
+    pub fn systemd_user_manager_path() -> PathBuf {
+        let uid = rustix::process::geteuid().as_raw();
+        PathBuf::from(format!("/user.slice/user-{uid}.slice/user@{uid}.service"))
+    }
+
+    fn check_delegate_keeper(cfg: &ScopeJson) -> Result<(), InitError> {
+        if cfg.delegated
+            && !(is_systemd_delegated_root(&cfg.root)
+                && cfg.root.parent().is_some_and(|service| {
+                    fs::read_to_string(service.join("keeper/cgroup.events"))
+                        .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
+                }))
+        {
+            return Err(InitError::NoScope(
+                "delegated scope keeper is not ready".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_systemd_delegated_root(root: &Path) -> bool {
+        let Ok(mount) = cgroup2_mount_point() else {
+            return false;
+        };
+        let manager = systemd_user_manager_path();
+        let hierarchy = mount.join(manager.strip_prefix("/").unwrap_or(&manager));
+        root.starts_with(hierarchy)
+            && root
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|unit| unit == "afdesk-root.service")
+            && root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name == "afdesk"
+                        || (cfg!(feature = "test-seams") && name.starts_with("afdesk-unfixed-"))
+                })
+    }
+
+    pub fn pid_cgroup_rel(pid: u32) -> io::Result<String> {
+        let text = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        parse_self_cgroup_v2(&text)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cgroup v2 entry"))
     }
 
     /// Return the relative path under `root` (`run-.../...`, `role-.../...`,
@@ -2517,6 +2757,7 @@ mod linux {
                 Path::new("/proc/locks"),
                 crate::Backend::Landlock { abi: 4 },
                 false,
+                false,
             )
             .unwrap_err();
             assert!(matches!(err, InitError::NoScope(_)), "{err:?}");
@@ -2545,6 +2786,7 @@ mod linux {
                 schema: SCOPE_SCHEMA,
                 root: PathBuf::from("/sys/fs/cgroup/afdesk"),
                 grade: GRADE_A.to_owned(),
+                delegated: false,
                 state_root: None,
                 path_env: None,
             };
@@ -2752,6 +2994,7 @@ mod linux {
                 schema: SCOPE_SCHEMA,
                 root: guard_root.clone(),
                 grade: GRADE_A.to_owned(),
+                delegated: false,
                 state_root: None,
                 path_env: None,
             };
@@ -2809,6 +3052,22 @@ mod stub {
             io::ErrorKind::Unsupported,
             "cgroups v2 are only supported on Linux",
         ))
+    }
+
+    pub fn cgroup2_mount_point() -> io::Result<PathBuf> {
+        unsupported()
+    }
+
+    pub fn current_process_cgroup_path() -> io::Result<PathBuf> {
+        unsupported()
+    }
+
+    pub fn is_under_systemd_user_manager() -> bool {
+        false
+    }
+
+    pub fn pid_cgroup_rel(_pid: u32) -> io::Result<String> {
+        unsupported()
     }
 
     pub fn join_self_hint(_root: &Root) -> Option<String> {
@@ -2977,6 +3236,10 @@ mod stub {
             &self.name
         }
 
+        pub fn is_gone(&self) -> io::Result<bool> {
+            unsupported()
+        }
+
         pub fn try_clone(&self) -> io::Result<Leaf> {
             Ok(Leaf {
                 name: self.name.clone(),
@@ -3023,10 +3286,16 @@ mod stub {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Leaf, Root, Scope, join_self_hint, pid_in_frozen_scope, self_leaf, self_scope_rel,
+    Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path,
+    is_under_systemd_user_manager, join_self_hint, pid_cgroup_rel, pid_in_frozen_scope,
+    proc_locks_readable, self_leaf, self_scope_rel, systemd_user_manager_path,
 };
 #[cfg(not(target_os = "linux"))]
-pub use stub::{Leaf, Root, Scope, join_self_hint, pid_in_frozen_scope, self_leaf, self_scope_rel};
+pub use stub::{
+    Leaf, Root, Scope, cgroup2_mount_point, current_process_cgroup_path,
+    is_under_systemd_user_manager, join_self_hint, pid_cgroup_rel, pid_in_frozen_scope, self_leaf,
+    self_scope_rel,
+};
 
 #[cfg(test)]
 mod common_tests {
@@ -3035,6 +3304,21 @@ mod common_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn service_shaped_manual_root_stays_manual_in_schema_one() {
+        let root = "/sys/fs/cgroup/user.slice/user-501.slice/user@501.service/app.slice/afdesk-root.service/afdesk";
+        let mut value = serde_json::json!({"schema": 1, "root": root, "grade": "A"});
+        let manual: ScopeJson = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(manual.root, Path::new(root));
+        assert!(!manual.delegated);
+        assert_eq!(serde_json::to_value(&manual).unwrap(), value);
+        value["delegated"] = true.into();
+        let delegated: ScopeJson = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(delegated.root, manual.root);
+        assert!(delegated.delegated);
+        assert_eq!(serde_json::to_value(&delegated).unwrap(), value);
+    }
 
     #[test]
     fn read_scope_json_allows_ancestral_symlink_and_rejects_bad_files() {

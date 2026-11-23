@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -163,7 +164,16 @@ def test_install_writes_kit_json_schema_2_with_the_binary_copy_links_and_pins(
     assert kit["git_config_global_digest"] == ih.sha256(gitconfig)
     assert kit["installed_at"] and kit["updated_at"] == kit["installed_at"]
     assert kit["profile"] == {"selected": "generic", "selected_by": "fallback", "installed": ["generic"]}
-    assert set(kit["toolchain"]) == {"git", "uv", "python", "node"}
+    toolchain = {"git", "uv", "python", "node"}
+    if sys.platform == "linux":
+        toolchain.add("systemd-run")
+        pin = kit["toolchain"]["systemd-run"]
+        if pin is not None:
+            path = Path(pin["path"])
+            assert path in {Path("/usr/bin/systemd-run"), Path("/bin/systemd-run")}
+            assert pin["sha256"] == ih.sha256(path)
+            assert pin["version"].startswith("systemd ")
+    assert set(kit["toolchain"]) == toolchain
     assert set(kit["providers"]) == {"claude", "codex", "omp"}
     first = result.stdout.splitlines()[0]
     assert "(generation 1)" in first and str(leader.resolve()) in first

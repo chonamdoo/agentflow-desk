@@ -1803,6 +1803,12 @@ def test_managed_admission_refuses_if_pause_commits_after_allocation(tmp_path: P
     env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"}
     point = "managed.before_admission"
     fault_log = tmp_path / "managed.fault.log"
+    for seed_task in ("t1", "t2"):
+        cut = fanout.launch(repo, body, seed_task, {
+            "AF_TEST_KILL_AFTER": "managed.allocated",
+        })
+        cut.communicate(timeout=15.0)
+        assert cut.returncode != 0
     branch = fanout.launch(repo, body, "t1", {
         "AF_TEST_FAULT": f"{point}:hang",
         "AF_TEST_FAULT_LOG": str(fault_log),

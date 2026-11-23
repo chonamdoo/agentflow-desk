@@ -1,7 +1,9 @@
 """Stop, fencing and Unknown contracts through the installed af binary."""
 from __future__ import annotations
+from contextlib import ExitStack
 import json
 import os
+import shutil
 import signal
 import subprocess
 from pathlib import Path
@@ -11,6 +13,158 @@ import start_helpers as sh
 import managed_helpers as mh
 import graph_helpers as gh
 import ledger_fixture as lf
+from afdesk import harness
+from afdesk import test_delegate as delegate
+from afdesk.matrix.scenario import wait_report
+
+
+@pytest.mark.parametrize("receipt_failure", [False, True], ids=["default", "receipt-write-failure"])
+def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, monkeypatch, receipt_failure):
+    if receipt_failure:
+        af_bin = harness.seam_af_bin()
+    _, _, delegate_env = delegate._delegate_env(tmp_path / "delegate")
+    manager_env = {
+        key: delegate_env[key]
+        for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+        if key in delegate_env
+    }
+    for key, value in manager_env.items():
+        monkeypatch.setenv(key, value)
+    original_env = ih.env
+
+    def managed_env(home, extra=None, *, path="/usr/bin:/bin:/usr/local/bin"):
+        return original_env(home, {**manager_env, **(extra or {})}, path=path)
+
+    monkeypatch.setattr(ih, "env", managed_env)
+    root = None
+    expected_path = None
+    with ExitStack() as cleanup:
+        def configure(repo):
+            nonlocal root, expected_path
+            provider = tmp_path / "provider"
+            env = managed_env(repo.home)
+            resolved = delegate._assert_ok(ih.run(
+                repo.binary, "tools", "resolve", "--af", str(repo.binary),
+                "--claude", str(provider), "--codex", str(provider),
+                home=repo.home, cwd=repo.leader,
+            ))
+            expected_path = json.loads(resolved.stdout)["path_env"]
+            if (
+                os.geteuid() != 0
+                and not os.environ.get("AF_TEST_CGROUP_ROOT")
+                and shutil.which("systemctl", path=env["PATH"])
+                and delegate._run_cmd(
+                    ["systemctl", "--user", "show-environment"], env=env,
+                ).returncode == 0
+            ):
+                service = cleanup.enter_context(delegate.delegate_service_restored())
+                root = delegate._init_delegate(service, repo.binary, env, repo.leader, tmp_path)
+            else:
+                root = harness.scope_root(
+                    binary=repo.binary, state_root=repo.home / ".local/state/agent-flow",
+                    home=repo.home, env=env,
+                )
+                cleanup.callback(harness.cleanup_scope_root, root)
+
+        program = (
+            "import socket\n"
+            "runtime = Path(os.environ['XDG_RUNTIME_DIR'])\n"
+            "empty = runtime.is_dir() and not any(runtime.iterdir())\n"
+            "sock = socket.socket(socket.AF_UNIX)\n"
+            "sock.bind(str(runtime / 'provider.sock'))\n"
+            "Path('ready.json').write_text(json.dumps(dict(pid=os.getpid(), path=os.environ['PATH'], "
+            "runtime=str(runtime), empty=empty, "
+            "dbus='DBUS_SESSION_BUS_ADDRESS' in os.environ)))\n"
+            "time.sleep(90)\n"
+        )
+        repo, started = mh.setup(af_bin, tmp_path, program, configure=configure)
+        assert root is not None
+        assert isinstance(expected_path, str) and expected_path
+        run = started["run"]
+        run_dir = repo.common / "agent-flow" / "runs" / run
+        config = json.loads((run_dir / "scope.json").read_text())
+        assert config["path_env"] == expected_path
+        leaf = root / f"run-{run}" / "task-t1-1"
+        runtime_parent = Path(started["ws"]["path"]).parent / f"task-{run}-t1-g1" / "scratch"
+        cmd = [str(repo.binary), "run-tasks", "--run", run, "--provider", "codex"]
+        launch_env = managed_env(repo.home, path=f"/usr/bin:/bin:{tmp_path / 'host-path'}")
+        assert launch_env["PATH"] != expected_path
+        abort = [str(repo.binary), "abort", "--run", run]
+        try:
+            runtime_parent.parent.mkdir()
+            runtime_parent.touch()
+            refused = delegate._run_cmd(cmd, env=launch_env, cwd=repo.leader)
+            assert refused.returncode != 0 and "scratch is not a directory" in refused.stderr, refused
+            assert not mh.records(repo, started, "managed.allocated")
+            runtime_parent.unlink()
+
+            receipt_path = run_dir / "scope" / "task-t1-1.json"
+            receipt_path.parent.mkdir(exist_ok=True)
+            receipt_path.write_text("invalid receipt\n")
+            refused = delegate._run_cmd(cmd, env=launch_env, cwd=repo.leader)
+            assert refused.returncode != 0, refused
+            assert receipt_path.read_text() == "invalid receipt\n"
+            assert not mh.records(repo, started, "managed.allocated")
+            assert not mh.records(repo, started, "managed.started")
+            assert not leaf.exists()
+            receipt_path.unlink()
+
+            if receipt_failure:
+                injected = delegate._run_cmd(
+                    cmd, env={**launch_env, "AF_TEST_FAULT": "scope.admitted:fail"}, cwd=repo.leader,
+                )
+                assert injected.returncode != 0 and "injected fault: scope.admitted" in injected.stderr, injected
+                for kind in ("managed.allocated", "managed.started", "worker.started"):
+                    assert not mh.records(repo, started, kind)
+                journal = runtime_parent.parent / ".af-managed-task"
+                assert (journal / "manifest.json").is_file()
+                assert not (journal / "launch.json").exists()
+                assert not (runtime_parent.parent / "checkout" / "ready.json").exists()
+                assert not leaf.exists() and not receipt_path.exists()
+                assert not any(runtime_parent.iterdir())
+
+            cut = delegate._run_cmd(cmd, env={**launch_env, "AF_TEST_KILL_AFTER": "managed.allocated"}, cwd=repo.leader)
+            assert cut.returncode != 0, cut
+            [existing] = mh.records(repo, started, "managed.allocated")
+            checkout = Path(existing["payload"]["path"])
+            assert not (checkout / "ready.json").exists()
+            journal = checkout.parent / ".af-managed-task"
+            assert (journal / "manifest.json").is_file()
+            assert not (journal / "launch.json").exists()
+            assert not mh.records(repo, started, "managed.started")
+
+            with delegate._running_command(cmd, launch_env, repo.leader) as (proc, _):
+                allocation = mh.allocated(repo, started)
+                worker = wait_report(Path(allocation["path"]) / "ready.json")
+                assert mh.records(repo, started, "managed.allocated") == [existing]
+                pid = worker["pid"]
+                worker["all_pids"] = [pid]
+                delegate._assert_worker_joined(proc, worker, leaf)
+                assert worker["path"] == f"{repo.binary.parent}:{config['path_env']}"
+                assert worker["empty"] and not worker["dbus"]
+                runtime = Path(worker["runtime"])
+                actual_runtime = runtime.resolve(strict=True)
+                assert actual_runtime.parent == runtime_parent.resolve()
+                assert (actual_runtime / "provider.sock").is_socket()
+                receipt = json.loads(receipt_path.read_text())
+                assert receipt["state"] == "admitted"
+                assert (receipt["run"], receipt["task"], receipt["attempt"], receipt["leaf"]) == (run, "t1", 1, leaf.name)
+                assert receipt["child"]["pid"] == pid
+                assert receipt["supervisor"]["pid"] == proc.pid
+                assert receipt["supervisor"]["start_time"] > 0
+                reconcile = [str(repo.binary), "reconcile", "--run", run]
+                result = delegate._assert_ok(delegate._run_cmd(reconcile, env=launch_env, cwd=repo.leader))
+                assert json.loads(result.stdout.splitlines()[0])["desired"] == "live"
+                delegate._assert_worker_joined(proc, worker, leaf)
+                assert json.loads(receipt_path.read_text()) == receipt
+                proc.kill()
+                proc.wait(timeout=15)
+                assert leaf.is_dir() and receipt_path.is_file()
+                delegate._assert_ok(delegate._run_cmd(reconcile, env=launch_env, cwd=repo.leader))
+                assert not leaf.exists() and not receipt_path.exists()
+                assert not os.path.lexists(runtime) and not actual_runtime.exists()
+        finally:
+            delegate._assert_ok(delegate._run_cmd(abort, env=launch_env, cwd=repo.leader))
 
 
 def test_cancel_fences_late_output_and_preserves_user_leader(af_bin: Path, tmp_path: Path):

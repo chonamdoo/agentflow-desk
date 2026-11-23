@@ -16,6 +16,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, openat, renameat, statat, unlinkat};
@@ -70,6 +71,7 @@ pub struct RunDir {
     dir: OwnedFd,
     common: PathBuf,
     run: String,
+    reported_appends: Option<Arc<Mutex<Vec<u64>>>>,
 }
 
 /// The held run lock. Dropping it releases the lock.
@@ -296,6 +298,10 @@ impl From<io::Error> for AppendError {
 }
 
 impl RunDir {
+    pub(crate) fn report_appends(&mut self, appends: Arc<Mutex<Vec<u64>>>) {
+        self.reported_appends = Some(appends);
+    }
+
     /// Directory handles survive rename: after releasing a lock for an
     /// observation, reopen the canonical path and reject an inode replacement.
     pub fn same_directory(&self, other: &Self) -> io::Result<bool> {
@@ -335,6 +341,7 @@ impl RunDir {
             dir,
             common: common.to_path_buf(),
             run: run.to_owned(),
+            reported_appends: None,
         })
     }
 
@@ -360,6 +367,7 @@ impl RunDir {
             dir,
             common: common.to_path_buf(),
             run: run.to_owned(),
+            reported_appends: None,
         })
     }
 
@@ -1319,7 +1327,13 @@ impl RunDir {
             Ok(gate)
         })?;
         kill_seam("AF_TEST_KILL_AFTER", &kind);
-        Ok(read.ledger.records.len() as u64 + 1)
+        let seq = read.ledger.records.len() as u64 + 1;
+        if kind != "run.aborted"
+            && let Some(appends) = &self.reported_appends
+        {
+            appends.lock().expect("append report lock").push(seq);
+        }
+        Ok(seq)
     }
 
     /// A bounded internal action's effects and receipt share one commit point.
@@ -1490,6 +1504,53 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_report_excludes_another_handle_and_failed_writes() {
+        let root = std::env::temp_dir().join(crate::start::nonce().unwrap());
+        let run = "0192f3a4-5b6c-7000-8000-000000000004";
+        std::fs::create_dir_all(root.join("agent-flow")).unwrap();
+        let mut dir = RunDir::create(&root, run).unwrap();
+        let other = RunDir::open(&root, run).unwrap();
+        let genesis = serde_json::json!({
+            "schema": 1, "run": run, "ts": "2026-01-01T00:00:00Z",
+            "actor": {"kind": "human"}, "type": "run.created",
+            "payload": {
+                "kit_version": "2.0.0-alpha.0", "render_format": "1",
+                "pricing_digest": "0".repeat(64), "prompt_protocol_digest": "0".repeat(64),
+                "providers": [], "host_compat": {"host": "claude", "registered": false, "roles": []},
+                "enforcement": "none", "integration_base_oid": "0".repeat(40),
+                "cost": {"coverage": "controller_spawned_only"}
+            }
+        });
+        let genesis =
+            af_core::ledger::seal_genesis(run, genesis.as_object().unwrap().clone()).unwrap();
+        dir.write_genesis(&dir.lock().unwrap(), &genesis).unwrap();
+        let report = Arc::new(Mutex::new(Vec::new()));
+        dir.report_appends(report.clone());
+        let record = serde_json::json!({
+            "schema": 1, "run": run, "ts": "2026-01-01T00:00:00Z",
+            "actor": {"kind": "controller"}, "type": "run.blocked",
+            "payload": {"reason": "gate_unavailable"}
+        });
+        let record = record.as_object().unwrap();
+        for (handle, expected) in [(&dir, 2), (&other, 3), (&dir, 4)] {
+            let lock = handle.lock().unwrap();
+            let current = af_core::read(&handle.read_ledger().unwrap(), run);
+            assert!(matches!(
+                handle.append_locked(&lock, record.clone(), current.ledger.tail_hash()),
+                Ok(seq) if seq == expected
+            ));
+        }
+        let lock = dir.lock().unwrap();
+        assert!(matches!(
+            dir.append_locked(&lock, record.clone(), af_core::GENESIS),
+            Err(AppendError::Conflict)
+        ));
+        assert_eq!(*report.lock().unwrap(), [2, 4]);
+        drop(lock);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// §14.1: the ledger name's kind, from one no-follow `fstatat` — a regular
     /// file (even an unreadable one) and an absent name are not "not regular".
