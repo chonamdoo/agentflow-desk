@@ -1146,6 +1146,8 @@ def test_observe_node_wrapper_keeps_locked_tools(tmp_path: Path):
     node_root = tmp_path / "node-tool"
     node = node_root / "bin" / "node"
     node.parent.mkdir(parents=True)
+    fixture_node = node.with_name("node-real")
+    shutil.copy2(real_node, fixture_node)
     node.write_text(
         "#!/bin/sh\n"
         "case \"$1\" in\n"
@@ -1155,7 +1157,7 @@ def test_observe_node_wrapper_keeps_locked_tools(tmp_path: Path):
         "  printf '#!/bin/sh\\nprintf locked-playwright\\n' > node_modules/.bin/playwright\n"
         "  /bin/chmod +x node_modules/.bin/playwright\n"
         "  ;;\n"
-        f"*) exec {shlex.quote(real_node)} \"$@\" ;;\n"
+        f"*) exec {shlex.quote(str(fixture_node))} \"$@\" ;;\n"
         "esac\n",
         encoding="utf-8",
     )
