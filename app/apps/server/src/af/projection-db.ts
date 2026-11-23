@@ -2,6 +2,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readSync, rmSync, statSync 
 import { dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { GitHubRepo } from "@codeden/contracts";
+import { z } from "zod";
 
 export interface AfBoardSelf {
   exe: string;
@@ -537,6 +538,11 @@ function runInTransaction(client: DatabaseSync, fn: () => void): void {
 
 const DISPLAY_PROJECT_LINK_PREFIX = "display_project_link:";
 const GITHUB_DISPLAY_RETRY_MS = 60_000;
+const GithubDisplayCache = z.object({
+  path: z.string(),
+  github: GitHubRepo.nullable(),
+  retryAfter: z.number().nullable(),
+});
 
 export class ProjectionDb {
   readonly dbPath: string;
@@ -747,8 +753,11 @@ export class ProjectionDb {
   rememberGithubDisplay(
     project: ProjectionProjectRecord,
     canonical: string,
-    github: GitHubRepo | null,
+    display: { github: GitHubRepo | null; retry: boolean } | undefined,
   ): void {
+    const github = display
+      ? display.github
+      : (this.getGithubDisplay(project.id, canonical) ?? null);
     this.withRecovery(() => {
       this.client
         .prepare(
@@ -760,7 +769,7 @@ export class ProjectionDb {
           JSON.stringify({
             path: canonical,
             github,
-            retryAfter: github === null ? Date.now() + GITHUB_DISPLAY_RETRY_MS : undefined,
+            retryAfter: display?.retry === false ? null : Date.now() + GITHUB_DISPLAY_RETRY_MS,
           }),
           project.id,
           project.path,
@@ -768,22 +777,27 @@ export class ProjectionDb {
     });
   }
 
-  getGithubDisplay(id: string, path: string): GitHubRepo | null | undefined {
+  private readGithubDisplay(
+    id: string,
+    path: string,
+  ): z.infer<typeof GithubDisplayCache> | undefined {
     const raw = this.getMeta(`github_display:${id}`);
     if (!raw) return undefined;
     try {
-      const saved = JSON.parse(raw);
-      if (saved?.path !== path) return undefined;
-      if (saved.github === null) {
-        return typeof saved.retryAfter === "number" && Date.now() < saved.retryAfter
-          ? null
-          : undefined;
-      }
-      const parsed = GitHubRepo.safeParse(saved?.github);
-      return parsed.success ? parsed.data : undefined;
+      const saved = GithubDisplayCache.safeParse(JSON.parse(raw));
+      return saved.success && saved.data.path === path ? saved.data : undefined;
     } catch {
       return undefined;
     }
+  }
+
+  getGithubDisplay(id: string, path: string): GitHubRepo | null | undefined {
+    return this.readGithubDisplay(id, path)?.github;
+  }
+
+  needsGithubDisplayRefresh(id: string, path: string): boolean {
+    const cached = this.readGithubDisplay(id, path);
+    return !cached || (cached.retryAfter !== null && Date.now() >= cached.retryAfter);
   }
 
   getBoardMeta(projectId: string): ProjectionProjectBoardMeta | null {

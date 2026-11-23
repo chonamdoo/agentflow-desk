@@ -154,16 +154,24 @@ export function afProjectView(
     const af = byStoredId.get(project.id);
     return af ? { ...project, id: af.id, path: af.path, archivedAt: null } : project;
   };
+  const cachedGithub = (af: ProjectionProjectRecord) =>
+    db?.getGithubDisplay(af.id, canonicalPath(af.path));
   const asPublicProject = (af: ProjectionProjectRecord) => {
     const existing = storedForAf.get(af.id)?.project;
     return existing
       ? { ...existing, id: af.id, path: af.path, archivedAt: null }
-      : afProjectDefaults(af, stored, db?.getGithubDisplay(af.id, canonicalPath(af.path)));
+      : afProjectDefaults(af, stored, cachedGithub(af));
   };
 
   return {
     active,
     list: () => projected.map(asPublicProject),
+    githubDisplay: () =>
+      projected.flatMap((af) => {
+        if (storedForAf.has(af.id)) return [];
+        const github = cachedGithub(af);
+        return github ? [{ id: af.id, github }] : [];
+      }),
     publicProject,
     get(id: string) {
       const af = find(id);

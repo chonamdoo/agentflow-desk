@@ -248,6 +248,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     getMachineStateRoot: af.getMachineStateRoot,
     projectionStatus: af.projectionStatus,
     refreshProjectDisplay: af.refreshProjectDisplay,
+    getContainment: af.getContainment,
     onAfterOp: () => {
       void projector?.refresh();
     },

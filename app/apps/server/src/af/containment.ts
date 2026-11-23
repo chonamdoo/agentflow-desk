@@ -16,8 +16,14 @@ async function readContainment(
   signal: AbortSignal,
 ): Promise<Containment | undefined> {
   try {
-    const result = await invoke({ argv: ["doctor"], cwd, kind: "read", signal });
-    if (result.timedOut || (result.code !== 0 && result.code !== 1)) return;
+    const result = await invoke({
+      argv: ["doctor"],
+      cwd,
+      kind: "read",
+      timeoutMs: DOCTOR_TIMEOUT_MS,
+      signal,
+    });
+    if (signal.aborted || result.timedOut || (result.code !== 0 && result.code !== 1)) return;
     const parsed = DoctorContainment.safeParse(JSON.parse(result.stdout));
     if (parsed.success) return parsed.data.doctor.scope.containment;
   } catch {
@@ -28,8 +34,9 @@ async function readContainment(
 export function createContainmentReader(invoke: AfInvokeFn) {
   let cached: Containment | undefined;
   let inFlight: Promise<Containment | undefined> | undefined;
+  let activeScan: AbortController | undefined;
   let retryAfter = 0;
-  return (projection: ProjectionDb | null | undefined) => {
+  const read = (projection: ProjectionDb | null | undefined) => {
     if (!projection?.isInitialized()) return;
     if (cached !== undefined) return cached;
     if (inFlight) return inFlight;
@@ -39,20 +46,23 @@ export function createContainmentReader(invoke: AfInvokeFn) {
       .map((project) => project.path)
       .filter((path) => isAbsolute(path) && existsSync(path));
     if (paths.length === 0) return;
+    const scan = new AbortController();
+    activeScan = scan;
     inFlight = (async () => {
-      const signal = AbortSignal.timeout(DOCTOR_TIMEOUT_MS);
       for (const path of paths) {
-        if (signal.aborted) break;
-        const containment = await readContainment(invoke, path, signal);
+        if (scan.signal.aborted) return;
+        const containment = await readContainment(invoke, path, scan.signal);
         if (containment !== undefined) {
           cached = containment;
           return containment;
         }
       }
-      retryAfter = Date.now() + 10_000;
+      if (!scan.signal.aborted) retryAfter = Date.now() + 10_000;
     })().finally(() => {
+      activeScan = undefined;
       inFlight = undefined;
     });
     return inFlight;
   };
+  return { read, cached: () => cached, cancel: () => activeScan?.abort() };
 }

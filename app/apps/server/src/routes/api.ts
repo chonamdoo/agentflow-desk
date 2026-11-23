@@ -66,6 +66,7 @@ export interface ApiContext {
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   projectionStatus?: () => "pending" | "unavailable" | "ready";
   refreshProjectDisplay?: () => Promise<void>;
+  getContainment?: ReturnType<typeof createContainmentReader>["read"];
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
@@ -98,7 +99,7 @@ export function createApi(ctx: ApiContext) {
     typeof afInvoker === "function"
       ? afInvoker
       : (call) => (afInvoker as { readonly af: AfInvokeFn }).af(call);
-  const getContainment = createContainmentReader(afInvokeFn);
+  const getContainment = ctx.getContainment ?? createContainmentReader(afInvokeFn).read;
   const getMachineStateRoot = async (): Promise<string | null> => {
     if (ctx.getMachineStateRoot) return ctx.getMachineStateRoot();
     return process.env.AGENT_FLOW_STATE_ROOT?.trim() || null;

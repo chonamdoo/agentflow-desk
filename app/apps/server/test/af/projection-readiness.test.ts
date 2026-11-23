@@ -353,8 +353,20 @@ it("shares authoritative doctor containment across snapshots and registered proj
   expect(
     invoke.mock.calls.map(([call]) => call).filter((call) => call.argv[0] === "doctor"),
   ).toEqual([
-    { argv: ["doctor"], cwd: first.path, kind: "read", signal: expect.any(AbortSignal) },
-    { argv: ["doctor"], cwd: second.path, kind: "read", signal: expect.any(AbortSignal) },
+    {
+      argv: ["doctor"],
+      cwd: first.path,
+      kind: "read",
+      timeoutMs: 5_000,
+      signal: expect.any(AbortSignal),
+    },
+    {
+      argv: ["doctor"],
+      cwd: second.path,
+      kind: "read",
+      timeoutMs: 5_000,
+      signal: expect.any(AbortSignal),
+    },
   ]);
 });
 

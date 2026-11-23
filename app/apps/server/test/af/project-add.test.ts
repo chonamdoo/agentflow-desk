@@ -225,7 +225,7 @@ it("rebuilds terminal-registered GitHub display from git, including the first co
   }
 });
 
-it("retries a transient Git failure for a still-registered project", async () => {
+it("retries a transient Git failure and a normal missing origin/HEAD for a registered project", async () => {
   const home = mkdtempSync(join(tmpdir(), "codeden-af-project-display-retry-"));
   const db = openDatabase(":memory:");
   const projection = new ProjectionDb(":memory:");
@@ -251,7 +251,7 @@ it("retries a transient Git failure for a still-registered project", async () =>
   const time = vi.spyOn(Date, "now");
   try {
     mkdirSync(path);
-    execFileSync("git", ["init", "-q", "--initial-branch=release"], { cwd: path });
+    execFileSync("git", ["init", "-q", "--initial-branch=feature"], { cwd: path });
     execFileSync("git", ["remote", "add", "origin", "git@github.com:Owner/Repo.git"], {
       cwd: path,
     });
@@ -261,6 +261,21 @@ it("retries a transient Git failure for a still-registered project", async () =>
     expect(await readProjects()).toMatchObject([{ id: "registered", kind: "local" }]);
     expect(await readProjects()).toMatchObject([{ id: "registered", kind: "local" }]);
     expect(exec).toHaveBeenCalledTimes(1);
+
+    time.mockReturnValue(Date.now() + 60_001);
+    expect(await readProjects()).toMatchObject([
+      { id: "registered", kind: "github", defaultBranch: "feature" },
+    ]);
+    execFileSync(
+      "git",
+      ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"],
+      {
+        cwd: path,
+      },
+    );
+    expect(await readProjects()).toMatchObject([
+      { id: "registered", kind: "github", defaultBranch: "feature" },
+    ]);
 
     time.mockReturnValue(Date.now() + 60_001);
     expect(await readProjects()).toMatchObject([
