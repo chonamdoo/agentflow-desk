@@ -1,9 +1,9 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "f0ae5c3a-16c7-4a3d-9a9a-ca13db71f0e5",
+  "id": "403507ef-f40f-40f9-8b2b-79aa9d54484e",
   "prevIds": [
-    "da1cd9b3-8c17-4163-a553-8cea4638cc7f"
+    "03acc68d-e6ce-4426-a7d0-4bef6f292fef"
   ],
   "ddl": [
     {
@@ -3493,6 +3493,50 @@
       "entityType": "indexes"
     },
     {
+      "table": "items",
+      "name": "items_turn",
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "thread_id",
+          "isExpression": false
+        },
+        {
+          "value": "turn_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "items",
+      "name": "items_thread_kind",
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "thread_id",
+          "isExpression": false
+        },
+        {
+          "value": "kind",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
       "table": "mcp_tokens",
       "name": "mcp_tokens_hash",
       "columns": [
@@ -3590,6 +3634,46 @@
         },
         {
           "value": "work_key",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "threads",
+      "name": "threads_parent_item",
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "parent_item_id",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
+      "table": "turns",
+      "name": "turns_thread_started",
+      "columns": [
+        {
+          "value": "session_id",
+          "isExpression": false
+        },
+        {
+          "value": "thread_id",
+          "isExpression": false
+        },
+        {
+          "value": "started_at",
           "isExpression": false
         }
       ],
