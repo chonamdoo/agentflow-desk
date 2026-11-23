@@ -19,8 +19,9 @@ pub const USAGE: &str =
 
 const MERGE_LOCK_TIMEOUT: Duration = Duration::from_secs(control::DEFAULT_LOCK_SECS);
 const NETWORK_CMD_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_QUEUE_PREFLIGHT_BRANCHES: usize = 100;
+const QUEUE_PREFLIGHT_PAGE_SIZE: usize = 100;
 const MAX_QUEUE_PREFLIGHT_BRANCH_BYTES: usize = 512;
+const MAX_QUEUE_PREFLIGHT_CURSOR_BYTES: usize = 1024;
 const QUEUE_PREFLIGHT_BATCH_SIZE: usize = 25;
 
 type MergeError = (String, u8);
@@ -342,10 +343,13 @@ fn require_direct_merge_branch(
         return Err(invalid_url());
     }
     let deadline = Instant::now() + NETWORK_CMD_TIMEOUT;
-    let query_repository = |selection: &str, number: Option<u64>| {
+    let query_repository = |selection: &str, number: Option<u64>, cursor: Option<&str>| {
         let mut variables = "$owner:String!,$repo:String!".to_owned();
         if number.is_some() {
             variables.push_str(",$number:Int!");
+        }
+        if cursor.is_some() {
+            variables.push_str(",$cursor:String!");
         }
         let query = format!(
             "query=query({variables}){{repository(owner:$owner,name:$repo){{{selection}}}}}"
@@ -362,17 +366,28 @@ fn require_direct_merge_branch(
         if let Some(number) = number {
             gh.args(["-F", &format!("number={number}")]);
         }
+        if let Some(cursor) = cursor {
+            gh.args(["-f", &format!("cursor={cursor}")]);
+        }
         query_queue_policy(gh, deadline)
     };
 
-    let inventory = query_repository(
-        &format!(
-            "refs(refPrefix:\"refs/heads/\",first:{MAX_QUEUE_PREFLIGHT_BRANCHES}){{totalCount pageInfo{{hasNextPage}} nodes{{name prefix}}}}"
-        ),
-        None,
-    )?;
-    let branches = queue_preflight_branches(&inventory)?;
-    for batch in branches.chunks(QUEUE_PREFLIGHT_BATCH_SIZE) {
+    let read_inventory = || {
+        queue_preflight_branches(|cursor| {
+            let after = if cursor.is_some() {
+                ",after:$cursor"
+            } else {
+                ""
+            };
+            let selection = format!(
+                "refs(refPrefix:\"refs/heads/\",first:{QUEUE_PREFLIGHT_PAGE_SIZE}{after}){{totalCount pageInfo{{hasNextPage endCursor}} nodes{{name prefix}}}}"
+            );
+            query_repository(&selection, None, cursor)
+        })
+    };
+    let branches = read_inventory()?;
+    let ordered_branches: Vec<_> = branches.iter().collect();
+    for batch in ordered_branches.chunks(QUEUE_PREFLIGHT_BATCH_SIZE) {
         let mut selection = String::new();
         for (i, branch) in batch.iter().enumerate() {
             if i > 0 {
@@ -381,7 +396,7 @@ fn require_direct_merge_branch(
             write!(selection, "q{i}:mergeQueue(branch:{}){{id}}", json!(branch))
                 .expect("writing to a String cannot fail");
         }
-        let response = query_repository(&selection, None)?;
+        let response = query_repository(&selection, None, None)?;
         if response.as_object().map(|queues| queues.len()) != Some(batch.len()) {
             return Err(unknown_queue_policy());
         }
@@ -390,16 +405,20 @@ fn require_direct_merge_branch(
         }
     }
 
+    if read_inventory()? != branches {
+        return Err(unknown_queue_policy());
+    }
     let response = query_repository(
         "pullRequest(number:$number){baseRefName mergeQueue{id}}",
         Some(pr.number),
+        None,
     )?;
     let current_pr = &response["pullRequest"];
     require_no_merge_queue(current_pr.get("mergeQueue"))?;
     let base = current_pr["baseRefName"]
         .as_str()
         .ok_or_else(unknown_queue_policy)?;
-    if !branches.contains(&base) || Instant::now() >= deadline {
+    if !branches.contains(base) || Instant::now() >= deadline {
         return Err(unknown_queue_policy());
     }
     Ok(())
@@ -434,27 +453,55 @@ fn query_queue_policy(gh: Command, deadline: Instant) -> Result<Value, MergeErro
         .ok_or_else(unknown_queue_policy)
 }
 
-fn queue_preflight_branches(repository: &Value) -> Result<Vec<&str>, MergeError> {
-    let refs = &repository["refs"];
-    let nodes = refs["nodes"].as_array().ok_or_else(unknown_queue_policy)?;
-    if refs["pageInfo"]["hasNextPage"].as_bool() != Some(false)
-        || nodes.is_empty()
-        || nodes.len() > MAX_QUEUE_PREFLIGHT_BRANCHES
-        || refs["totalCount"].as_u64() != Some(nodes.len() as u64)
-    {
-        return Err(unknown_queue_policy());
-    }
+fn queue_preflight_branches(
+    query_page: impl Fn(Option<&str>) -> Result<Value, MergeError>,
+) -> Result<BTreeSet<String>, MergeError> {
     let mut branches = BTreeSet::new();
-    for node in nodes {
-        let name = node["name"].as_str().ok_or_else(unknown_queue_policy)?;
-        if node["prefix"].as_str() != Some("refs/heads/")
-            || !valid_base_branch(name)
-            || !branches.insert(name)
+    let mut cursors = BTreeSet::new();
+    let mut after: Option<String> = None;
+    let mut total = None;
+    loop {
+        let repository = query_page(after.as_deref())?;
+        let refs = &repository["refs"];
+        let nodes = refs["nodes"].as_array().ok_or_else(unknown_queue_policy)?;
+        let count = refs["totalCount"]
+            .as_u64()
+            .ok_or_else(unknown_queue_policy)?;
+        let page = &refs["pageInfo"];
+        let has_next = page["hasNextPage"]
+            .as_bool()
+            .ok_or_else(unknown_queue_policy)?;
+        let cursor = page["endCursor"]
+            .as_str()
+            .ok_or_else(unknown_queue_policy)?;
+        if nodes.is_empty()
+            || nodes.len() > QUEUE_PREFLIGHT_PAGE_SIZE
+            || count != *total.get_or_insert(count)
+            || cursor.is_empty()
+            || cursor.len() > MAX_QUEUE_PREFLIGHT_CURSOR_BYTES
+            || !cursor.bytes().all(|b| b.is_ascii_graphic())
+            || !cursors.insert(cursor.to_owned())
         {
             return Err(unknown_queue_policy());
         }
+        for node in nodes {
+            let name = node["name"].as_str().ok_or_else(unknown_queue_policy)?;
+            if node["prefix"].as_str() != Some("refs/heads/")
+                || !valid_base_branch(name)
+                || !branches.insert(name.to_owned())
+            {
+                return Err(unknown_queue_policy());
+            }
+        }
+        let seen = branches.len() as u64;
+        if !has_next && seen == count {
+            return Ok(branches);
+        }
+        if !has_next || seen >= count {
+            return Err(unknown_queue_policy());
+        }
+        after = Some(cursor.to_owned());
     }
-    Ok(branches.into_iter().collect())
 }
 
 fn valid_base_branch(name: &str) -> bool {
@@ -1363,6 +1410,123 @@ mod tests {
     }
 
     #[test]
+    fn merge_checks_later_inventory_pages_before_requesting_a_merge() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_test_dir("af-merge-queue-pages");
+        let gh = dir.join("gh");
+        let pr = PrOpened {
+            run: ID.to_owned(),
+            sha: SHA.to_owned(),
+            url: "https://github.com/example/repo/pull/42".to_owned(),
+            number: 42,
+        };
+        let refs = |names: Vec<String>, has_next: bool, cursor: Value| {
+            json!({"data": {"repository": {"refs": {
+                "totalCount": 101,
+                "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+                "nodes": names.iter().map(|name| {
+                    json!({"name": name, "prefix": "refs/heads/"})
+                }).collect::<Vec<_>>()
+            }}}})
+        };
+        std::fs::write(
+            dir.join("first.json"),
+            refs(
+                std::iter::once("main".to_owned())
+                    .chain((0..99).map(|i| format!("topic/{i:02}")))
+                    .collect(),
+                true,
+                json!("page-1"),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        let queues: serde_json::Map<_, _> =
+            (0..25).map(|i| (format!("q{i}"), Value::Null)).collect();
+        std::fs::write(
+            dir.join("batch.json"),
+            json!({"data": {"repository": queues}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> calls
+case "$*" in
+    'api '*refs*'cursor=page-1')
+        if grep -q 'mergeQueue(branch:' calls; then cat recheck.json; else cat second.json; fi ;;
+    'api '*refs*'cursor='*) exit 1 ;;
+    'api '*refs*) cat first.json ;;
+    'api '*pullRequest*) printf '%s' '{"data":{"repository":{"pullRequest":{"baseRefName":"main","mergeQueue":null}}}}' ;;
+    'api '*'q0:mergeQueue(branch:"topic/99"){id}}} -f owner=example -f repo=repo') cat last-queue.json ;;
+    'api '*mergeQueue*) cat batch.json ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (cursor, queue, rechecked_branch, expected, calls) in [
+            (json!("page-2"), Value::Null, "topic/99", Ok(()), 10),
+            (
+                json!("page-2"),
+                json!({"id": "fixture-queue"}),
+                "topic/99",
+                Err(("merge: a base branch requires a merge queue".to_owned(), 2)),
+                7,
+            ),
+            (
+                json!(42),
+                Value::Null,
+                "topic/99",
+                Err(unknown_queue_policy()),
+                2,
+            ),
+            (
+                json!("page-1"),
+                Value::Null,
+                "topic/99",
+                Err(unknown_queue_policy()),
+                2,
+            ),
+            (
+                json!("page-2"),
+                Value::Null,
+                "topic/new",
+                Err(unknown_queue_policy()),
+                9,
+            ),
+        ] {
+            std::fs::write(
+                dir.join("second.json"),
+                refs(vec!["topic/99".to_owned()], false, cursor).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("recheck.json"),
+                refs(vec![rechecked_branch.to_owned()], false, json!("page-2")).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("last-queue.json"),
+                json!({"data": {"repository": {"q0": queue}}}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(dir.join("calls"), "").unwrap();
+            assert_eq!(require_direct_merge_branch(&gh, &dir, &pr), expected);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("calls"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                calls,
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn merge_uses_recorded_url_after_origin_is_removed() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1399,7 +1563,7 @@ mod tests {
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$0.calls"
 case "$*" in
-    'api --hostname github.com graphql '*refs*'-f owner=example -f repo=.github') printf '%s' '{{"data":{{"repository":{{"refs":{{"totalCount":1,"pageInfo":{{"hasNextPage":false}},"nodes":[{{"name":"main","prefix":"refs/heads/"}}]}}}}}}}}' ;;
+    'api --hostname github.com graphql '*refs*'-f owner=example -f repo=.github') printf '%s' '{{"data":{{"repository":{{"refs":{{"totalCount":1,"pageInfo":{{"hasNextPage":false,"endCursor":"fixture-cursor"}},"nodes":[{{"name":"main","prefix":"refs/heads/"}}]}}}}}}}}' ;;
     'api --hostname github.com graphql '*mergeQueue*'-f owner=example -f repo=.github') printf '%s' '{{"data":{{"repository":{{"q0":null}}}}}}' ;;
     'api --hostname github.com graphql '*pullRequest*'-f owner=example -f repo=.github -F number=42') printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"baseRefName":"main","mergeQueue":null}}}}}}}}' ;;
     '{merge_call}') exit 0 ;;
@@ -1443,7 +1607,7 @@ esac
             let calls = std::fs::read_to_string(&calls).unwrap();
             if !opts.observed {
                 let mut lines = calls.lines();
-                for selection in ["refs(", "mergeQueue(branch:", "pullRequest("] {
+                for selection in ["refs(", "mergeQueue(branch:", "refs(", "pullRequest("] {
                     let preflight = lines.next().unwrap();
                     assert!(preflight.starts_with("api --hostname github.com graphql "));
                     assert!(preflight.contains(selection));

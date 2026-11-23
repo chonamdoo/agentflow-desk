@@ -513,7 +513,7 @@ fn resolve_github_ssh_alias(
 }
 
 fn safe_directory_matches(git_bin: &Path, leader: &Path, target: &Path) -> Option<bool> {
-    let entries = direct_git_trust_config(git_bin, leader)?;
+    let entries = protected_git_trust_config(git_bin, leader)?;
     if entries.is_empty() {
         return Some(false);
     }
@@ -523,16 +523,18 @@ fn safe_directory_matches(git_bin: &Path, leader: &Path, target: &Path) -> Optio
         version >= (2, 47, 0) || target.as_os_str() == normalized_target.as_os_str();
     let mut fields = entries.strip_suffix(b"\0")?.split(|&byte| byte == 0);
     let mut trusted = false;
-    while let Some(origin) = fields.next() {
+    while let Some(scope) = fields.next() {
+        if !matches!(scope, b"system" | b"global") {
+            return None;
+        }
+        let origin = fields.next()?;
         let entry = fields.next()?;
         let (key, value) = match entry.iter().position(|&byte| byte == b'\n') {
             Some(index) => (&entry[..index], &entry[index + 1..]),
             None => (entry, &[][..]),
         };
         if key != b"safe.directory" {
-            trusted = trusted
-                && key == b"include.path"
-                && direct_git_include_is_missing(git_bin, leader, origin, value) == Some(true);
+            validate_git_include_path(git_bin, leader, origin, value)?;
             continue;
         }
         match value {
@@ -563,25 +565,33 @@ fn safe_directory_matches(git_bin: &Path, leader: &Path, target: &Path) -> Optio
     Some(trusted)
 }
 
-fn direct_git_include_is_missing(
+fn validate_git_include_path(
     git_bin: &Path,
     leader: &Path,
     origin: &[u8],
     value: &[u8],
-) -> Option<bool> {
+) -> Option<()> {
     let source = Path::new(OsStr::from_bytes(origin.strip_prefix(b"file:")?));
-    let source_dir = source.parent()?;
-    let path = expand_git_config_path(git_bin, leader, OsStr::from_bytes(value))?;
-    if path.is_empty() {
-        return Some(false);
+    if value.is_empty() {
+        return None;
     }
-    Some(
-        leader
-            .join(source_dir)
-            .join(path)
-            .metadata()
-            .is_err_and(|err| err.raw_os_error() == Some(rustix::io::Errno::NOENT.raw_os_error())),
-    )
+    let path = OsStr::from_bytes(value);
+    let expanded;
+    let path = if value.starts_with(b"~") || value.starts_with(b"%(prefix)/") {
+        expanded = expand_git_config_path(git_bin, leader, path)?;
+        expanded.as_os_str()
+    } else {
+        path
+    };
+    validate_git_config_file(&leader.join(source.parent()?).join(path))
+}
+
+fn validate_git_config_file(path: &Path) -> Option<()> {
+    match path.metadata() {
+        Ok(meta) if meta.is_file() => rustix::fs::access(path, rustix::fs::Access::READ_OK).ok(),
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::NOENT.raw_os_error()) => Some(()),
+        _ => None,
+    }
 }
 
 fn git_config_bool(git_bin: &Path, leader: &Path, value: &OsStr) -> Option<bool> {
@@ -601,54 +611,53 @@ fn git_config_bool(git_bin: &Path, leader: &Path, value: &OsStr) -> Option<bool>
     }
 }
 
-fn direct_git_trust_config(git_bin: &Path, leader: &Path) -> Option<Vec<u8>> {
-    let mut entries = Vec::new();
-    let mut query = |mut cmd: Command| -> Option<()> {
-        cmd.args([
-            "--no-includes",
-            "--show-origin",
-            "--null",
-            "--get-regexp",
-            r"^(safe\.directory|include\.path|includeif\..*\.path)$",
-        ]);
-        let out = run_cmd_bounded(cmd, Duration::from_secs(10)).ok()?;
-        match out.exit_code {
-            Some(0) if out.stdout.ends_with(b"\0") => entries.extend(out.stdout),
-            Some(1) => {}
-            _ => return None,
-        }
-        Some(())
-    };
-
+fn protected_git_trust_config(git_bin: &Path, leader: &Path) -> Option<Vec<u8>> {
     let system_disabled = match std::env::var_os("GIT_CONFIG_NOSYSTEM") {
         Some(value) => git_config_bool(git_bin, leader, &value)?,
         None => false,
     };
-    if !system_disabled {
-        let mut system = isolated_git(git_bin, leader);
-        system
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(["config", "--system"]);
-        match std::env::var_os("GIT_CONFIG_SYSTEM") {
-            Some(path) => system.env("GIT_CONFIG_SYSTEM", path),
-            None => system.env_remove("GIT_CONFIG_SYSTEM"),
-        };
-        query(system)?;
-    }
-    for path in direct_git_global_files() {
+    let system = std::env::var_os("GIT_CONFIG_SYSTEM").map(PathBuf::from);
+    for path in direct_git_global_files()
+        .into_iter()
+        .chain(system.as_ref().filter(|_| !system_disabled).cloned())
+    {
         if path == Path::new("/dev/null") {
             continue;
         }
-        match leader.join(&path).metadata() {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Ok(meta) if meta.is_file() => {}
-            _ => return None,
-        }
-        let mut global = isolated_git(git_bin, leader);
-        global.args(["config", "--file"]).arg(path);
-        query(global)?;
+        validate_git_config_file(&leader.join(path))?;
     }
-    Some(entries)
+    let mut git = isolated_git(git_bin, leader);
+    git.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env(
+            "GIT_CONFIG_NOSYSTEM",
+            if system_disabled { "1" } else { "0" },
+        );
+    for name in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            git.env(name, value);
+        }
+    }
+    git.args([
+        "config",
+        "--includes",
+        "--show-scope",
+        "--show-origin",
+        "--null",
+        "--get-regexp",
+        r"^(safe\.directory|include\.path|includeif\.hasconfig:remote\.\*\.url:.*\.path)$",
+    ]);
+    let out = run_cmd_bounded(git, Duration::from_secs(10)).ok()?;
+    match out.exit_code {
+        Some(0) if out.stdout.ends_with(b"\0") => Some(out.stdout),
+        Some(1) if out.stdout.is_empty() => Some(Vec::new()),
+        _ => None,
+    }
 }
 
 fn direct_git_global_files() -> Vec<PathBuf> {
@@ -2018,6 +2027,21 @@ mod tests {
         };
         std::fs::create_dir_all(&dir).unwrap();
         let git_bin = Path::new("git");
+        assert!(
+            Command::new(git_bin)
+                .args(["init", "-q"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let leader_config = dir.join(".git/config");
+        let base = std::fs::read_to_string(&leader_config).unwrap();
+        std::fs::write(
+            &leader_config,
+            format!("{base}\n[safe]\n directory = *\n[remote \"fixture\"]\n url = https://repo-only.invalid/project\n"),
+        )
+        .unwrap();
         for repo in ["target.git", "other.git"] {
             let init = Command::new(git_bin)
                 .args(["init", "--bare", "-q", repo])
@@ -2057,6 +2081,12 @@ mod tests {
             "[include]\n path = ignored.cfg\n[safe]\n directory = *\n",
         )
         .unwrap();
+        assert!(!shared(&target), "malformed protected include");
+        std::fs::write(
+            dir.join("ignored.cfg"),
+            "[url \"ext::fixture-helper\"]\n insteadOf = ./missing.git\n",
+        )
+        .unwrap();
         let config_dir = dir.join("config-dir");
         std::fs::create_dir_all(&config_dir).unwrap();
         let global = config_dir.join("global.cfg");
@@ -2092,10 +2122,72 @@ mod tests {
                 format!("{match_target}[include]\n path = {path}\n"),
             )
             .unwrap();
-            assert!(!shared(&target), "unverified include {path}");
+            assert!(!shared(&target), "reset or unsafe include {path}");
         }
         std::fs::write(&global, "[include]\n path = ../reset.cfg\n").unwrap();
         assert!(!shared(&target));
+        std::fs::create_dir(config_dir.join("nested")).unwrap();
+        std::fs::write(
+            config_dir.join("nested/trust.cfg"),
+            "[safe]\n directory = ~/target.git\n[include]\n path = missing.cfg\n",
+        )
+        .unwrap();
+        std::fs::write(
+            config_dir.join("bridge.cfg"),
+            "[include]\n path = nested/trust.cfg\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &global,
+            "[safe]\n directory =\n[include]\n path = bridge.cfg\n",
+        )
+        .unwrap();
+        assert!(shared(&target), "nested relative include");
+        assert!(!shared(&other));
+        std::fs::write(
+            config_dir.join("nested/trust.cfg"),
+            "[safe]\n directory = ~/target.git\n[include]\n path = ../bridge.cfg/not-a-directory\n",
+        )
+        .unwrap();
+        assert!(!shared(&target), "unsafe nested include");
+        std::fs::write(
+            config_dir.join("nested/trust.cfg"),
+            "[safe]\n directory = ~/target.git\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &global,
+            "[safe]\n directory =\n[includeIf \"gitdir:**\"]\n path = nested/trust.cfg\n",
+        )
+        .unwrap();
+        assert!(
+            !shared(&target),
+            "protected lookup has no repository context"
+        );
+        std::fs::write(
+            &global,
+            "[safe]\n directory =\n[includeIf \"hasconfig:remote.*.url:https://repo-only.invalid/**\"]\n path = nested/trust.cfg\n",
+        )
+        .unwrap();
+        assert!(
+            !shared(&target),
+            "repository URL cannot activate a protected include"
+        );
+        std::fs::write(
+            dir.join("system.cfg"),
+            "[remote \"fixture\"]\n url = https://example.invalid/project\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &global,
+            "[includeIf \"hasconfig:remote.*.url:https://example.invalid/**\"]\n path = nested/trust.cfg\n",
+        )
+        .unwrap();
+        assert!(
+            shared(&target),
+            "conditional include from protected configuration"
+        );
+        assert!(!shared(&other));
         let pattern = dir.join("fixtures");
         std::fs::create_dir_all(&pattern).unwrap();
         let child = pattern.join("child.git");

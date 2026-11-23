@@ -23,6 +23,12 @@ PR_URL = "https://github.com/example/repo/pull/42"
 MOVED_SHA = "0123456789abcdef0123456789abcdef01234567"
 RUN_ID = "0192f3a4-5b6c-7000-8000-000000000001"
 OTHER_BRANCH = 'release/"candidate"'
+REF_CURSOR = "fixture-ref-cursor-100"
+FINAL_REF_CURSOR = "fixture-ref-cursor-101"
+PAGINATED_QUEUE_MODES = (
+    "multiple_batches", "later_required", "malformed_cursor", "duplicate_cursor",
+    "changed_count", "changed_inventory",
+)
 
 
 def _board(repo, run_id: str, af: Path, state: Path, home: Path) -> dict:
@@ -262,6 +268,9 @@ def _create_fake_gh(bin_dir: Path, head: str, *, repository: str = "repo") -> Pa
         f"exec {shlex.quote(sys.executable)} - {shlex.quote(str(state))} \"$@\" <<'PY'\n"
         f"OTHER_BRANCH = {OTHER_BRANCH!r}\n"
         f"REPOSITORY = {repository!r}\n"
+        f"REF_CURSOR = {REF_CURSOR!r}\n"
+        f"FINAL_REF_CURSOR = {FINAL_REF_CURSOR!r}\n"
+        f"PAGINATED_QUEUE_MODES = {PAGINATED_QUEUE_MODES!r}\n"
         r"""import json
 import os
 from pathlib import Path
@@ -281,16 +290,33 @@ if args[:1] == ["api"]:
         sys.exit("unexpected merge queue preflight")
     mode = os.environ.get("GH_QUEUE_MODE")
     branches = ["main", "invalid branch" if mode == "invalid_branch" else OTHER_BRANCH]
-    if mode == "multiple_batches":
-        branches += [f"topic/{i:02}" for i in range(25)]
+    if mode in PAGINATED_QUEUE_MODES:
+        branches += [f"topic/{i:02}" for i in range(99)]
     query = args[5]
-    if 'refs(refPrefix:"refs/heads/",first:100)' in query and len(args) == 10:
+    if 'refs(refPrefix:"refs/heads/",first:100' in query:
         if mode == "unavailable":
             sys.exit("queue status unavailable")
+        first_page = 'first:100)' in query and len(args) == 10
+        second_page = 'first:100,after:$cursor)' in query and args[10:] == ["-f", f"cursor={REF_CURSOR}"]
+        if not first_page and not second_page:
+            sys.exit("unexpected branch inventory cursor")
+        nodes = branches[:100] if first_page else branches[100:]
+        if mode == "changed_inventory" and second_page and any("mergeQueue(branch:" in call[5] for call in pr["preflights"]):
+            nodes = ["topic/new"]
+        has_next = first_page and len(branches) > 100
+        end_cursor = REF_CURSOR if has_next or mode == "duplicate_cursor" else FINAL_REF_CURSOR
+        if mode == "malformed_cursor" and second_page:
+            end_cursor = 101
+        page_info = {"hasNextPage": has_next, "endCursor": end_cursor}
+        if mode == "truncated":
+            page_info = {"hasNextPage": True}
+        total_count = {"partial": 3, "truncated": 101}.get(mode, len(branches))
+        if mode == "changed_count" and second_page:
+            total_count += 1
         repo = {"refs": {
-            "totalCount": {"partial": 3, "truncated": 101}.get(mode, len(branches)),
-            "pageInfo": {"hasNextPage": mode == "truncated"},
-            "nodes": [{"name": branch, "prefix": "refs/heads/"} for branch in branches],
+            "totalCount": total_count,
+            "pageInfo": page_info,
+            "nodes": [{"name": branch, "prefix": "refs/heads/"} for branch in nodes],
         }}
     elif "pullRequest(number:$number)" in query and args[10:] == ["-F", "number=42"]:
         if mode == "unavailable":
@@ -308,7 +334,9 @@ if args[:1] == ["api"]:
             branch = json.loads(literal)
             if branch not in branches:
                 sys.exit("unexpected branch")
-            repo[alias] = {"id": "test-queue"} if mode == "other_required" and branch == OTHER_BRANCH else None
+            requires_queue = (mode == "other_required" and branch == OTHER_BRANCH
+                              or mode == "later_required" and branch == branches[-1])
+            repo[alias] = {"id": "test-queue"} if requires_queue else None
         if mode == "timeout":
             time.sleep(45)
         if mode == "missing_alias":
@@ -393,20 +421,30 @@ def _view_call() -> list[str]:
     return ["pr", "view", PR_URL, "--json", "state,headRefOid"]
 
 
-def _graphql_call(selection: str, *, pr: bool = False) -> list[str]:
+def _graphql_call(selection: str, *, pr: bool = False, cursor: str | None = None) -> list[str]:
     variables = "$owner:String!,$repo:String!"
     if pr:
         variables += ",$number:Int!"
+    if cursor is not None:
+        variables += ",$cursor:String!"
     args = [
         "api", "--hostname", "github.com", "graphql", "-f",
         f"query=query({variables}){{repository(owner:$owner,name:$repo){{{selection}}}}}",
         "-f", "owner=example", "-f", "repo=repo",
     ]
-    return args + ["-F", "number=42"] if pr else args
+    if pr:
+        args += ["-F", "number=42"]
+    if cursor is not None:
+        args += ["-f", f"cursor={cursor}"]
+    return args
 
 
-def _inventory_call() -> list[str]:
-    return _graphql_call('refs(refPrefix:"refs/heads/",first:100){totalCount pageInfo{hasNextPage} nodes{name prefix}}')
+def _inventory_call(cursor: str | None = None) -> list[str]:
+    after = ",after:$cursor" if cursor is not None else ""
+    return _graphql_call(
+        f'refs(refPrefix:"refs/heads/",first:100{after})'
+        '{totalCount pageInfo{hasNextPage endCursor} nodes{name prefix}}', cursor=cursor,
+    )
 
 
 def _branch_queues_call(*branches: str) -> list[str]:
@@ -414,6 +452,14 @@ def _branch_queues_call(*branches: str) -> list[str]:
         f"q{i}:mergeQueue(branch:{json.dumps(branch)}){{id}}"
         for i, branch in enumerate(branches)
     ))
+
+
+def _multi_page_preflights() -> list[list[str]]:
+    branches = ["main", OTHER_BRANCH, *(f"topic/{i:02}" for i in range(99))]
+    batches = [
+        _branch_queues_call(*branches[start:start + 25]) for start in range(0, len(branches), 25)
+    ]
+    return [_inventory_call(), _inventory_call(REF_CURSOR), *batches]
 
 
 def _queue_call() -> list[str]:
@@ -551,9 +597,9 @@ def test_merge_passes_match_head_commit(tmp_path: Path):
         "headRefOid": done_sha,
         "calls": [_merge_call(done_sha), _view_call()],
         "preflights": [
+            *_multi_page_preflights(),
             _inventory_call(),
-            _branch_queues_call("main", OTHER_BRANCH, *(f"topic/{i:02}" for i in range(23))),
-            _branch_queues_call("topic/23", "topic/24"),
+            _inventory_call(REF_CURSOR),
             _queue_call(),
         ],
     }
@@ -695,17 +741,24 @@ def test_merge_refuses_head_moved_between_query_and_merge(tmp_path: Path):
         "state": "OPEN",
         "headRefOid": MOVED_SHA,
         "calls": [_view_call(), _merge_call(done_sha)],
-        "preflights": [_inventory_call(), _branch_queues_call("main", OTHER_BRANCH), _queue_call()],
+        "preflights": [
+            _inventory_call(), _branch_queues_call("main", OTHER_BRANCH), _inventory_call(), _queue_call(),
+        ],
     }
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
 
 
 @pytest.mark.parametrize(("mode", "exit_code", "preflight_count"), [
-    ("required", 2, 3),
+    ("required", 2, 4),
     ("other_required", 2, 2),
     ("unavailable", 1, 1),
     ("partial", 1, 1),
     ("truncated", 1, 1),
+    ("malformed_cursor", 1, 2),
+    ("duplicate_cursor", 1, 2),
+    ("changed_count", 1, 2),
+    ("later_required", 2, 7),
+    ("changed_inventory", 1, 9),
     ("invalid_branch", 1, 1),
     ("timeout", 1, 2),
     ("missing_alias", 1, 2),
@@ -714,7 +767,7 @@ def test_merge_refuses_head_moved_between_query_and_merge(tmp_path: Path):
     ("malformed", 1, 2),
     ("graphql_errors", 1, 1),
     ("oversize", 1, 2),
-    ("new_base", 1, 3),
+    ("new_base", 1, 4),
 ])
 def test_merge_requires_verified_direct_branch(
     tmp_path: Path, mode: str, exit_code: int, preflight_count: int,
@@ -737,7 +790,12 @@ def test_merge_requires_verified_direct_branch(
     )
     assert result.returncode == exit_code, result.stdout + result.stderr
     assert "merge queue" in result.stderr
-    preflights = [_inventory_call(), _branch_queues_call("main", OTHER_BRANCH), _queue_call()]
+    if mode in PAGINATED_QUEUE_MODES:
+        preflights = [*_multi_page_preflights(), _inventory_call(), _inventory_call(REF_CURSOR)]
+    else:
+        preflights = [
+            _inventory_call(), _branch_queues_call("main", OTHER_BRANCH), _inventory_call(), _queue_call(),
+        ]
     assert _read_pr(pr) == {
         "state": "OPEN", "headRefOid": done_sha, "calls": [],
         "preflights": preflights[:preflight_count],
