@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -1327,6 +1328,107 @@ def test_observe_node_preload_uses_uv_lock(tmp_path: Path, node_args: list[str])
         assert stdout == expected_stdout
 
 
+def test_observe_node_flags_preserve_version_and_syntax(tmp_path: Path):
+    af = harness.default_af_bin()
+    node = shutil.which("node")
+    assert node is not None
+    version = subprocess.check_output([node, "--version"], text=True).strip()
+    options = ["--trace-sigint", "--experimental-vm-modules", "--no-strip-types"]
+    commands = {
+        "version": [*options, "--title", "k30-observe", "--version"],
+        "version-after-source": [*options, "-e", "process.exit(1)", "--version"],
+        "syntax-stdin": [*options, "--title=k30-observe", "--check", "-"],
+        "syntax-file": [*options, "--check", "--", "syntax.cjs", "--version"],
+        "inline-argument": [*options, "--title=--version", "-e", 'console.log(process.argv[2])',
+                            "arg", "--check"],
+        "inline-boundary": [*options, "-e", 'console.log(process.argv[1])', "--", "--version"],
+    }
+    pkg = {"name": "k30-node-flags", "version": "1.0.0"}
+    ctx, started, _ = _setup_run(
+        tmp_path, binary=af,
+        gates=[{"id": name, "command": ["node", *args], "mode": "observe"} for name, args in commands.items()],
+        gate_files={
+            "uv.lock": "fixture-invalid-uv-lock\n",
+            "package.json": json.dumps(pkg),
+            "package-lock.json": json.dumps({**pkg, "lockfileVersion": 3, "packages": {"": pkg}}),
+            "syntax.cjs": 'throw new Error("syntax check must not run this");\n',
+        },
+        install_args=("--ci", "--toolchain", f"node={node}"),
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green" and receipt["provisioning"]["kind"] == "none", receipt
+    assert [(g["id"], g["exit_code"], g["outcome"], g["stdout"], g["provisioning"]["kind"]) for g in receipt["gates"]] == [
+        ("version", 0, "green", version + "\n", "none"),
+        ("version-after-source", 0, "green", version + "\n", "none"),
+        ("syntax-stdin", 0, "green", "", "npm_lock"),
+        ("syntax-file", 0, "green", "", "npm_lock"),
+        ("inline-argument", 0, "green", "--check\n", "none"),
+        ("inline-boundary", 0, "green", "--version\n", "none"),
+    ]
+
+
+def test_observe_node_nonintrinsic_preloads_use_both_locks(tmp_path: Path):
+    af = harness.default_af_bin()
+    node = shutil.which("node")
+    uv = shutil.which("uv")
+    assert node and uv, "Node and uv are required"
+    python = (
+        'import os, sys; assert os.path.samefile(os.environ["VIRTUAL_ENV"], sys.prefix); '
+        'assert not os.path.samefile(sys.prefix, sys.base_prefix); print("locked-preload")'
+    )
+    preload = f'execFileSync("python", ["-c", {json.dumps(python)}], {{stdio: "inherit"}});'
+    module = f'import {{ execFileSync }} from "node:child_process";\n{preload}\n'
+    inline = 'console.log("inline")'
+    commands = {
+        "require": ["--require", "./preload.cjs", "-e", inline],
+        "import-url": ["--import=data:text/javascript," + quote(module, safe=""), "-e", inline],
+        "import-check": ["--trace-sigint", "--import", "./preload.mjs", "--check", "syntax.cjs"],
+    }
+    pkg = {"name": "k30-node-preloads", "version": "1.0.0"}
+    ctx, started, _ = _setup_run(
+        tmp_path, binary=af,
+        gates=[{"id": name, "command": ["node", *args], "mode": "observe"} for name, args in commands.items()],
+        gate_files={
+            "package.json": json.dumps(pkg),
+            "package-lock.json": json.dumps({**pkg, "lockfileVersion": 3, "packages": {"": pkg}}),
+            "pyproject.toml": (
+                '[project]\nname = "k30-node-preloads"\nversion = "1.0.0"\nrequires-python = ">=3.11"\n'
+                '\n[tool.uv]\npackage = false\n'
+            ),
+            "uv.lock": (
+                'version = 1\nrevision = 3\nrequires-python = ">=3.11"\n\n'
+                '[[package]]\nname = "k30-node-preloads"\nversion = "1.0.0"\nsource = { virtual = "." }\n'
+            ),
+            "preload.cjs": f'const {{ execFileSync }} = require("node:child_process");\n{preload}\n',
+            "preload.mjs": module,
+            "syntax.cjs": 'throw new Error("syntax check must not run this");\n',
+        },
+        install_args=("--ci", "--toolchain", f"node={node}", "--toolchain", f"uv={uv}"),
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green" and receipt["provisioning"]["kind"] == "none", receipt
+    assert [gate["id"] for gate in receipt["gates"]] == list(commands)
+    for gate in receipt["gates"]:
+        assert (gate["exit_code"], gate["outcome"]) == (0, "green"), gate
+        assert gate["stdout"].splitlines() == (
+            ["locked-preload"] if gate["id"] == "import-check" else ["locked-preload", "inline"]
+        )
+        assert gate["provisioning"] == {
+            "kind": "uv_lock", "result": "ok", "detail": None,
+            "npm": {"kind": "npm_lock", "result": "ok", "detail": None},
+        }
+
+
 @pytest.mark.parametrize("with_observe", [False, True])
 def test_enforce_wrapper_keeps_java_home(tmp_path: Path, with_observe: bool):
     af = harness.default_af_bin()
@@ -1532,7 +1634,8 @@ def test_decl_profile_redacts_observe_ids_in_normalized_gates(tmp_path: Path):
     assert profile["gate_variants"][0]["gates"][0]["id"] == marker
 
 
-def test_secret_shaped_observe_id_is_redacted_without_blocking_green(tmp_path: Path):
+@pytest.mark.parametrize("with_public_gate", [False, True])
+def test_secret_shaped_observe_id_is_redacted_without_blocking_green(tmp_path: Path, with_public_gate: bool):
     af = harness.default_af_bin()
     label = "token=k30-synthetic-observe"
     marker = "<redacted:secret_shaped>"
@@ -1544,6 +1647,7 @@ def test_secret_shaped_observe_id_is_redacted_without_blocking_green(tmp_path: P
                 "id": label, "command": ["python3", "-c", "raise SystemExit(1)"],
                 "mode": "observe", "required": True,
             },
+            *([{"id": "public", "command": ["python3", "-c", "pass"], "mode": "observe"}] if with_public_gate else []),
         ],
         gate_files={"work.txt": "work\n"},
     )
@@ -1565,16 +1669,22 @@ def test_secret_shaped_observe_id_is_redacted_without_blocking_green(tmp_path: P
     run_dir = ctx.common / "agent-flow" / "runs" / started.run_id
     ledger = (run_dir / "ledger.jsonl").read_bytes()
     assert label.encode() not in ledger
+    assert marker.encode() not in ledger
     [verified] = [
         record for record in harness.ledger_records(ctx.common, started.run_id)
         if record["type"] == "evidence.verify" and record["payload"].get("receipt")
     ]
-    observed = [{"gate": marker, "outcome": "fail", "flaky": None}]
     assert verified["payload"]["result"] == "green"
-    assert verified["payload"]["observed"] == observed
+    if with_public_gate:
+        assert verified["payload"]["observed"] == [{"gate": "public", "outcome": "green", "flaky": None}]
+    else:
+        assert "observed" not in verified["payload"]
     body = (run_dir / "verify" / f"{verified['seq']}.json").read_bytes()
     assert label.encode() not in body
-    assert [(g["id"], g["outcome"]) for g in json.loads(body)["gates"]] == [("unit", "green"), (marker, "fail")]
+    expected = [("unit", "green"), (marker, "fail")]
+    if with_public_gate:
+        expected.append(("public", "green"))
+    assert [(g["id"], g["outcome"]) for g in json.loads(body)["gates"]] == expected
     aborted = harness.run_af_env(
         ["abort", "--run", started.run_id], cwd=ctx.path, binary=af,
         home=ctx.home, state_root=ctx.state_root,
@@ -1758,7 +1868,32 @@ def test_enforce_is_default(tmp_path: Path):
     assert g_opt["junit_source"] is None
 
 
-ENFORCE_COMPATIBILITY_SCENARIOS = ("multiple-gates", "generic-uv-ok", "generic-uv-error")
+ENFORCE_COMPATIBILITY_SCENARIOS = (
+    "multiple-gates", "receipt-paths-valid", "receipt-paths-invalid", "generic-uv-ok", "generic-uv-error",
+)
+
+
+def _receipt_path_gates(*names: str, observe: bool = False) -> list[dict]:
+    mode = {"mode": "observe"} if observe else {}
+    return [
+        {"id": name, "command": ["python3", "receipt.py", name], "required": True, **mode}
+        for name in names
+    ]
+
+
+RECEIPT_PATH_FIXTURE = (
+    "import os, sys\nfrom pathlib import Path\n"
+    "path = Path(os.environ['AF_VERIFY_JUNIT'])\n"
+    "xml = '<testsuite><testcase name=\"legacy_case\"/></testsuite>'\n"
+    "if sys.argv[1] == 'link':\n"
+    "    target = path.with_name('target.xml')\n"
+    "    target.write_text(xml)\n"
+    "    path.symlink_to(target.name)\n"
+    "elif sys.argv[1] == 'dev-null':\n"
+    "    path.symlink_to('/dev/null')\n"
+    "else:\n"
+    "    path.write_text(' ' * (16 * 1024 * 1024) + xml)\n"
+)
 
 
 def _enforce_verify(tmp_path: Path, scenario: str, binary: Path, subdir: str) -> tuple[int, list[tuple[bytes, bytes]]]:
@@ -1791,6 +1926,10 @@ def _enforce_verify(tmp_path: Path, scenario: str, binary: Path, subdir: str) ->
             ),
         }
         provision = {"packages": ["pytest"]}
+    elif scenario in ("receipt-paths-valid", "receipt-paths-invalid"):
+        names = ("link", "large") if scenario == "receipt-paths-valid" else ("dev-null",)
+        gates = _receipt_path_gates(*names)
+        gate_files = {"receipt.py": RECEIPT_PATH_FIXTURE}
     else:
         gates = None
         pid = "generic"
@@ -1848,6 +1987,18 @@ def _enforce_verify(tmp_path: Path, scenario: str, binary: Path, subdir: str) ->
             ("malformed", "error", "receipt_damaged", "af_verify_junit"),
             ("lint-malformed", "error", "receipt_damaged", "af_verify_junit"),
         ]
+    elif scenario in ("receipt-paths-valid", "receipt-paths-invalid"):
+        valid = scenario == "receipt-paths-valid"
+        expected_stack = ("green", None) if valid else ("error", "gate_error")
+        assert (receipt["result"], receipt["reason"]) == expected_stack, receipt
+        expected_gates = [
+            ("link", 0, "green", "exit_0", "af_verify_junit", 1),
+            ("large", 0, "green", "exit_0", "af_verify_junit", 1),
+        ] if valid else [
+            ("dev-null", 0, "error", "receipt_damaged", "af_verify_junit", None),
+        ]
+        assert [(g["id"], g["exit_code"], g["outcome"], g["reason"], g["junit_source"], g["tests"])
+                for g in receipt["gates"]] == expected_gates
     else:
         assert receipt["stack_id"] == "default" and receipt["gates"] == [], receipt
         provisioning = receipt["provisioning"]
@@ -1864,6 +2015,28 @@ def _enforce_verify(tmp_path: Path, scenario: str, binary: Path, subdir: str) ->
 @pytest.mark.parametrize("scenario", ENFORCE_COMPATIBILITY_SCENARIOS)
 def test_enforce_verify_matches_pre_k30(tmp_path: Path, scenario: str):
     _enforce_verify(tmp_path, scenario, harness.default_af_bin(), "current")
+
+
+def test_observe_junit_paths_are_hardened(tmp_path: Path):
+    af = harness.default_af_bin()
+    ctx, started, _ = _setup_run(
+        tmp_path, binary=af,
+        gates=_receipt_path_gates("link", "dev-null", "large", observe=True),
+        gate_files={"receipt.py": RECEIPT_PATH_FIXTURE},
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green", receipt
+    assert [(g["id"], g["exit_code"], g["outcome"], g["reason"], g["junit_source"])
+            for g in receipt["gates"]] == [
+        ("link", 0, "error", "no_receipt", None),
+        ("dev-null", 0, "error", "no_receipt", None),
+        ("large", 0, "error", "receipt_damaged", "af_verify_junit"),
+    ]
 
 
 @pytest.mark.parametrize(("mode", "stack_result"), [("enforce", "error"), ("observe", "green")])

@@ -47,6 +47,7 @@ use std::time::Duration;
 
 use af_core::ledger::{Record, sha256_hex};
 use af_core::record::{ObservedGateResult, Payload, StackPin, VerifyNetwork, VerifyResult};
+use af_core::secret::secret_shaped;
 use af_decl::profile::{gate_display_id, gate_is_required};
 use af_evidence::gate::{self, GateMode, Observed, Outcome, Receipt};
 use af_evidence::{changed, env as venv, junit, relativize, spec};
@@ -2500,15 +2501,14 @@ enum JunitFile {
 
 fn read_junit_file(path: &Path, mode: GateMode) -> JunitFile {
     use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let opened = match mode {
-        GateMode::Observe => af_install::fsutil::open_nofollow(path),
-        GateMode::Enforce => fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-            .open(path),
-    };
-    let mut file = match opened {
+    if mode == GateMode::Enforce {
+        return match fs::read(path) {
+            Ok(bytes) => JunitFile::Bytes(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => JunitFile::Missing,
+            Err(_) => JunitFile::Rejected,
+        };
+    }
+    let file = match af_install::fsutil::open_nofollow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return JunitFile::Missing,
         Err(_) => return JunitFile::Rejected,
@@ -2519,19 +2519,18 @@ fn read_junit_file(path: &Path, mode: GateMode) -> JunitFile {
     if !meta.is_file() {
         return JunitFile::Rejected;
     }
-    let max_bytes = (mode == GateMode::Observe).then_some(JUNIT_MAX_BYTES);
-    if max_bytes.is_some_and(|limit| meta.len() > limit) {
+    if meta.len() > JUNIT_MAX_BYTES {
         return JunitFile::Oversized;
     }
     let mut bytes = Vec::new();
-    let read = match max_bytes {
-        Some(limit) => file.take(limit + 1).read_to_end(&mut bytes),
-        None => file.read_to_end(&mut bytes),
-    };
-    if read.is_err() {
+    if file
+        .take(JUNIT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return JunitFile::Rejected;
     }
-    if max_bytes.is_some_and(|limit| bytes.len() as u64 > limit) {
+    if bytes.len() as u64 > JUNIT_MAX_BYTES {
         return JunitFile::Oversized;
     }
     JunitFile::Bytes(bytes)
@@ -3109,11 +3108,16 @@ fn run_stack(
     all_gates.sort_by_key(|(i, _)| *i);
     let observed = all_gates
         .iter()
-        .filter(|(_, g)| g.mode == GateMode::Observe)
-        .map(|(i, g)| ObservedGateResult {
-            gate: stack.gates[*i].display_id().to_owned(),
-            outcome: g.outcome,
-            flaky: None,
+        .filter_map(|(i, g)| {
+            let id = &stack.gates[*i].id;
+            if g.mode != GateMode::Observe || secret_shaped(id).is_some() {
+                return None;
+            }
+            Some(ObservedGateResult {
+                gate: id.clone(),
+                outcome: g.outcome,
+                flaky: None,
+            })
         })
         .collect();
     let gates: Vec<GateRun> = all_gates.into_iter().map(|(_, g)| g).collect();
@@ -5976,21 +5980,27 @@ fn node_invocation(args: &[String]) -> NodeInvocation<'_> {
                     return NodeInvocation::Other(preloads);
                 };
                 preloads.add_node_module(module);
+                preloads.uv |= preloads.npm;
             }
             _ if matches!(
                 boolean_name,
                 Some(
                     "deprecation"
                         | "enable-source-maps"
+                        | "experimental-detect-module"
                         | "experimental-require-module"
+                        | "experimental-strip-types"
+                        | "experimental-vm-modules"
                         | "global-search-paths"
                         | "pending-deprecation"
                         | "preserve-symlinks"
                         | "preserve-symlinks-main"
+                        | "strip-types"
                         | "throw-deprecation"
                         | "trace-deprecation"
                         | "trace-exit"
                         | "trace-promises"
+                        | "trace-sigint"
                         | "trace-sync-io"
                         | "trace-tls"
                         | "trace-uncaught"
@@ -7219,6 +7229,9 @@ mod k30_r4_tests {
                 "-e",
                 "require('playwright'); require('node:child_process').execFileSync('ruff')",
             ],
+            vec!["node", "-r", "dotenv/config", "-e", "process.exit(0)"],
+            vec!["node", "-e", "process.exit(0)", "-r", "dotenv/config"],
+            vec!["node", "--eval=process.exit(0)", "-r", "dotenv/config"],
             vec![
                 "node",
                 "--run=lint",
@@ -7243,9 +7256,6 @@ mod k30_r4_tests {
             vec!["node", "-e", "require('./local')"],
             vec!["node", "-e", "require('test')"],
             vec!["node", "-e", "import { test } from 'vitest'"],
-            vec!["node", "-r", "dotenv/config", "-e", "process.exit(0)"],
-            vec!["node", "-e", "process.exit(0)", "-r", "dotenv/config"],
-            vec!["node", "--eval=process.exit(0)", "-r", "dotenv/config"],
             vec!["node", "--title=k30", "-e", "require('playwright')"],
         ] {
             assert_eq!(
@@ -7331,7 +7341,7 @@ mod k30_r4_tests {
                     "-e",
                     builtin,
                 ],
-                LockNeeds::NPM,
+                LockNeeds::BOTH,
             ),
             (
                 &["--no-experimental-require-module", "-e", python],
@@ -7362,7 +7372,52 @@ mod k30_r4_tests {
                 &["--experimental-sea-config=sea-config.json", "-e", builtin],
                 LockNeeds::BOTH,
             ),
-            (&["--trace-sigint", "-e", builtin], LockNeeds::BOTH),
+            (&["--trace-sigint", "-e", builtin], LockNeeds::default()),
+            (&["--trace-sigint", "--version"], LockNeeds::default()),
+            (
+                &[
+                    "--experimental-vm-modules",
+                    "--no-strip-types",
+                    "--check",
+                    "-",
+                ],
+                LockNeeds::NPM,
+            ),
+            (
+                &["--trace-sigint", "--title=--version", "-e", python],
+                LockNeeds::BOTH,
+            ),
+            (
+                &["--trace-sigint", "-e", builtin, "--", "--check"],
+                LockNeeds::default(),
+            ),
+            (
+                &[
+                    "--trace-sigint",
+                    "-e",
+                    builtin,
+                    "arg",
+                    "--version",
+                    "--require=./preload",
+                ],
+                LockNeeds::default(),
+            ),
+            (
+                &["--trace-sigint", "--", "gate.cjs", "--version"],
+                LockNeeds::BOTH,
+            ),
+            (
+                &["--import=data:text/javascript,export%20{}", "-e", builtin],
+                LockNeeds::BOTH,
+            ),
+            (
+                &["--loader", "./loader.mjs", "--check", "gate.cjs"],
+                LockNeeds::BOTH,
+            ),
+            (
+                &["--import", "./preload.mjs", "--version"],
+                LockNeeds::default(),
+            ),
             (&["--experimental-vm-modules", "gate.cjs"], LockNeeds::BOTH),
             (&["--no-strip-types", "--", "gate.cjs"], LockNeeds::BOTH),
             (&["--unknown-mode=config", "-e", builtin], LockNeeds::BOTH),
@@ -7521,11 +7576,15 @@ mod k30_r4_tests {
             .unwrap();
         assert!(mkfifo.status.success(), "{mkfifo:?}");
         assert_eq!(
-            read_junit_file(&fifo, GateMode::Enforce),
+            read_junit_file(&fifo, GateMode::Observe),
             JunitFile::Rejected
         );
         assert_eq!(
-            read_junit_file(&fifo, GateMode::Observe),
+            read_junit_file(Path::new("/dev/null"), GateMode::Enforce),
+            JunitFile::Bytes(Vec::new())
+        );
+        assert_eq!(
+            read_junit_file(Path::new("/dev/null"), GateMode::Observe),
             JunitFile::Rejected
         );
 
