@@ -1,0 +1,166 @@
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { _electron, type ElectronApplication, expect, test } from "@playwright/test";
+import { processesMentioning, sweepProcesses } from "../../web/e2e/support/process-sweep";
+import { appLaunch, makeRepo } from "./support";
+
+let base: string;
+let home: string;
+let app: ElectronApplication | undefined;
+
+test.beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), "codeden-e2e-c24-quit-"));
+  home = join(base, "home");
+  mkdirSync(join(base, "repo"), { recursive: true });
+  makeRepo(join(base, "repo"));
+});
+
+test.afterEach(async () => {
+  if (app) {
+    const proc = app.process();
+    const closed = app.close().then(
+      () => true,
+      () => false,
+    );
+    const done = await Promise.race([
+      closed,
+      new Promise((r) => setTimeout(() => r(false), 10_000)),
+    ]);
+    if (!done && proc.pid && proc.exitCode === null) proc.kill();
+    app = undefined;
+  }
+  await sweepProcesses(home, 15_000);
+  rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+});
+
+test("desktop quit leaves workers running and logs continuing count within 5s window", async () => {
+  const spacedStateRoot = join(base, "상태 루트 with spaces");
+  const bundledAf = join(base, "bundled", "af");
+  mkdirSync(join(base, "bundled"), { recursive: true });
+  writeFileSync(
+    bundledAf,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "--version") { process.stdout.write("af 0.9.1\\n"); process.exit(0); }
+if (args[0] === "state-root") { process.stdout.write(JSON.stringify({ resolved: ${JSON.stringify(spacedStateRoot)} }) + "\\n"); process.exit(0); }
+if (args[0] === "tools" && args[1] === "resolve") {
+  const sr = process.env.AGENT_FLOW_STATE_ROOT || ${JSON.stringify(spacedStateRoot)};
+  const idx = args.indexOf("--af");
+  const afExe = idx >= 0 ? args[idx + 1] : process.argv[1];
+  fs.mkdirSync(sr, { recursive: true });
+  fs.writeFileSync(path.join(sr, "tools.lock.json"), JSON.stringify({ schema: 1, af: { path: afExe }, providers: {} }));
+  process.exit(0);
+}
+process.exit(0);
+`,
+    "utf8",
+  );
+  chmodSync(bundledAf, 0o755);
+  const sha8 = createHash("sha256").update(readFileSync(bundledAf)).digest("hex").slice(0, 8);
+
+  const env = {
+    ...process.env,
+    CODEDEN_HOME: "",
+    CODEDEN_DESKTOP_TEST: "1",
+    CODEDEN_UPDATE_CHECK: "0",
+    CODEDEN_GITHUB_SYNC: "0",
+    CODEDEN_BUILTIN_PROVIDERS: "0",
+    AGENT_FLOW_STATE_ROOT: spacedStateRoot,
+    AFDESK_BUNDLED_AF: bundledAf,
+  };
+  const args = ["--home", home, "--port", "0", "--fake"];
+  if (process.platform === "linux") args.push("--no-sandbox");
+  app = await _electron.launch({ ...appLaunch(args), env });
+  const electronApp = app;
+  const page = await electronApp.firstWindow();
+  await expect(page).toHaveURL(/^http:\/\/127\.0\.0\.1:\d+\/setup$/, { timeout: 90_000 });
+
+  const desktopLogPath = join(home, "logs", "desktop.log");
+  const expectedAf = join(spacedStateRoot, "install", `0.9.1-${sha8}`, "af");
+  const bootLog = existsSync(desktopLogPath)
+    ? readFileSync(desktopLogPath, "utf8")
+    : "(no desktop.log)";
+  expect(existsSync(expectedAf), bootLog).toBe(true);
+  expect(readlinkSync(join(spacedStateRoot, "install", "current"))).toBe(`0.9.1-${sha8}`);
+  expect(lstatSync(join(spacedStateRoot, "install", `0.9.1-${sha8}`, "afx")).isSymbolicLink()).toBe(
+    true,
+  );
+  const lockJson = JSON.parse(readFileSync(join(spacedStateRoot, "tools.lock.json"), "utf8")) as {
+    af?: { path?: string };
+  };
+  expect(lockJson.af?.path).toBe(expectedAf);
+  const origin = new URL(page.url()).origin;
+  const token = readFileSync(join(home, "install-token"), "utf8").trim();
+
+  const api = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+    const res = await fetch(`${origin}/api${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    expect(res.ok, `${method} ${path}: ${res.status}`).toBe(true);
+    return (await res.json()) as T;
+  };
+
+  await api("POST", "/setup/complete", {});
+  const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+    source: { type: "local", path: join(base, "repo") },
+  });
+  const { sessionId } = await api<{ sessionId: string }>("POST", "/sessions", {
+    projectId: project.id,
+    provider: "fake",
+    purpose: "c24-quit-worker",
+    workKey: "task:c24-quit",
+    input: { text: "Keep running [approval]" },
+  });
+  expect(sessionId).toBeTruthy();
+
+  await expect
+    .poll(
+      async () =>
+        electronApp.evaluate(() => {
+          const hook = (
+            globalThis as unknown as {
+              __codedenDesktopTest?: {
+                status?: () => { activity: { running: number; waiting: number } | null };
+              };
+            }
+          ).__codedenDesktopTest;
+          const act = hook?.status?.().activity;
+          return act ? act.running + act.waiting : 0;
+        }),
+      { timeout: 15_000 },
+    )
+    .toBeGreaterThanOrEqual(1);
+
+  const runnerPid = JSON.parse(readFileSync(join(home, "runner", "runner.json"), "utf8"))
+    .pid as number;
+
+  const quitStarted = Date.now();
+  const exited = new Promise<void>((done) => electronApp.process().once("exit", () => done()));
+  await electronApp.evaluate(({ app: a }) => a.quit());
+  await exited;
+  const quitElapsedMs = Date.now() - quitStarted;
+  app = undefined;
+
+  expect(quitElapsedMs).toBeLessThan(8_000);
+  expect(processesMentioning(home).some((p) => p.pid === runnerPid)).toBe(true);
+
+  expect(existsSync(desktopLogPath)).toBe(true);
+  const desktopLog = readFileSync(desktopLogPath, "utf8");
+  expect(desktopLog).toMatch(/도는 작업 [1-9]\d*개가 계속된다/);
+});

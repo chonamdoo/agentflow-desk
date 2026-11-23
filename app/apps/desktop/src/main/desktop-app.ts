@@ -17,8 +17,10 @@ import { type Connection, connect, launchUrl } from "./connection";
 import { Diagnostics } from "./diagnostics";
 import { exportDiagnostics } from "./diagnostics-menu";
 import { armQuitWatchdog, forceExit } from "./exit";
+import { ensureBundledAfInstalled } from "./first-run";
 import { registerBridge } from "./ipc";
 import { appMenuTemplate } from "./menu";
+import { QUIT_SERVER_WAIT_MS, runningWorkersQuitNotice, stopServersWithLimit } from "./quit-policy";
 import { loadAfterReady, waitForServer } from "./recovery";
 import { homeFiles, serverHealthy } from "./server-plan";
 import type { ServerProcess } from "./server-process";
@@ -174,7 +176,23 @@ export class DesktopApp {
       browser: this.browser.browsers,
     });
     this.exposeForTests();
+    await this.installBundledAf();
     await this.open();
+  }
+
+  private async installBundledAf(): Promise<void> {
+    try {
+      const result = await ensureBundledAfInstalled({
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        log: this.log,
+      });
+      if (result && !process.env.AGENT_FLOW_STATE_ROOT) {
+        process.env.AGENT_FLOW_STATE_ROOT = result.stateRoot;
+      }
+    } catch (error) {
+      this.log(`first-run: failed to prepare bundled af: ${String(error)}`);
+    }
   }
 
   /** Connect to (or start) the server and load the UI. */
@@ -217,7 +235,12 @@ export class DesktopApp {
       this.connectAbort = null;
     }
     if (this.quitting) {
-      await this.conn.server?.stop({ stopRunner: false });
+      if (this.conn.server) {
+        await stopServersWithLimit([this.conn.server], {
+          timeoutMs: QUIT_SERVER_WAIT_MS,
+          log: this.log,
+        });
+      }
       return;
     }
     this.conn.server?.send({ type: "update.state", state: this.updates.state });
@@ -342,6 +365,9 @@ export class DesktopApp {
     const hardStop = armQuitWatchdog(QUIT_LIMIT_MS + 5_000, this.log);
     void (async () => {
       try {
+        const activity = this.status.activity ?? this.monitor?.status.activity;
+        const activeWorkers = (activity?.running ?? 0) + (activity?.waiting ?? 0);
+        const quitNotice = runningWorkersQuitNotice(activeWorkers);
         this.window?.allowClose();
         clearInterval(this.standaloneTimer);
         this.monitor?.stop();
@@ -359,6 +385,12 @@ export class DesktopApp {
           await this.updates.installOnQuit();
           return;
         }
+        if (quitNotice) {
+          this.log(`app: ${quitNotice}`);
+          if (Notification.isSupported()) {
+            new Notification({ title: "AgentFlow Desk", body: quitNotice }).show();
+          }
+        }
         this.connectAbort?.abort();
         const toStop = [
           ...new Set(
@@ -366,13 +398,17 @@ export class DesktopApp {
           ),
         ];
         try {
-          await Promise.all(toStop.map((s) => s.stop({ stopRunner: false })));
+          await stopServersWithLimit(toStop, { timeoutMs: QUIT_SERVER_WAIT_MS, log: this.log });
         } finally {
           if (!this.startingServer?.pid) this.startingServer = null;
         }
+        clearTimeout(watchdog);
+        hardStop.cancel();
         this.tray?.destroy();
       } catch (error) {
         // A failed step must not leave the app unable to quit.
+        clearTimeout(watchdog);
+        hardStop.cancel();
         this.log(`app: while quitting: ${String(error)}`);
       }
       this.quitReady = true;

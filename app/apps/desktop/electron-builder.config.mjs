@@ -18,6 +18,7 @@
 import { existsSync } from "node:fs";
 import { chmod, cp, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { resolveVendorAfDir, stageBundledAf } from "./scripts/af-bundle.mjs";
 import {
   DESKTOP_APP_ID,
   DESKTOP_COPYRIGHT,
@@ -50,7 +51,7 @@ export function keyringBinary(platform, arch) {
  *   API keys in memory only. scripts/package.mjs installs the binary for every target arch
  *   into the stage; copy the one for this arch into the app.
  */
-export async function prepareNativeModules(context) {
+function packPlatformAndResources(context) {
   const platform = context.electronPlatformName === "mas" ? "darwin" : context.electronPlatformName;
   const resources =
     platform === "darwin"
@@ -61,6 +62,11 @@ export async function prepareNativeModules(context) {
           "Resources",
         )
       : join(context.appOutDir, "resources");
+  return { platform, arch: ARCH_NAMES[context.arch], resources };
+}
+
+export async function prepareNativeModules(context) {
+  const { platform, arch, resources } = packPlatformAndResources(context);
   const modules = join(resources, "app", "node_modules");
 
   const pty = join(modules, "node-pty");
@@ -69,11 +75,21 @@ export async function prepareNativeModules(context) {
     await chmod(join(pty, dir, "spawn-helper"), 0o755).catch(() => undefined);
   }
 
-  const binary = keyringBinary(platform, ARCH_NAMES[context.arch]);
+  const binary = keyringBinary(platform, arch);
   if (!binary || existsSync(join(modules, ...binary.split("/")))) return;
   const staged = join(context.packager.info.appDir, "node_modules", ...binary.split("/"));
   if (!existsSync(staged)) throw new Error(`${binary} is not in the staged app (${staged})`);
   await cp(staged, join(modules, ...binary.split("/")), { recursive: true });
+}
+
+export async function stageAfAfterPack(context) {
+  const { platform, arch, resources } = packPlatformAndResources(context);
+  stageBundledAf({
+    resourcesDir: resources,
+    vendorDir: resolveVendorAfDir(import.meta.dirname),
+    platform,
+    arch,
+  });
 }
 
 const macSigning = Boolean(process.env.CSC_LINK || process.env.CSC_NAME);

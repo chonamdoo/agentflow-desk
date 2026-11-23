@@ -798,6 +798,47 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
   };
 }
 
+export interface AfBootstrapCall {
+  executable: string;
+  argv: readonly string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  killGraceMs?: number;
+}
+
+export async function runAfBootstrap(call: AfBootstrapCall): Promise<AfResult> {
+  const executable = call.executable.trim();
+  if (!executable || !isAbsolute(executable)) {
+    throw new AfToolsError(
+      "af_not_executable",
+      `Bootstrap af executable must be an absolute path: ${call.executable}`,
+      "Pass an absolute path to the bundled or installed af executable.",
+    );
+  }
+  const childEnv: NodeJS.ProcessEnv = { ...(call.env ?? process.env) };
+  delete childEnv.AF_HUMAN_SURFACE;
+  const argv = [...call.argv];
+  const timeoutMs = defaultTimeoutMs({
+    kind: "read",
+    argv,
+    timeoutMs: call.timeoutMs ?? DEFAULT_STATE_ROOT_TIMEOUT_MS,
+  });
+  return spawnAfProcess(
+    executable,
+    {
+      argv,
+      cwd: call.cwd ?? dirname(executable),
+      kind: "read",
+      timeoutMs,
+    },
+    childEnv,
+    timeoutMs,
+    call.killGraceMs ?? DEFAULT_KILL_GRACE_MS,
+    DEFAULT_STREAMING_OUTPUT_BYTES,
+  );
+}
+
 export async function checkAfStartup(opts: AfInvokerOptions = {}): Promise<AfStartupCheckResult> {
   const invoker = createAfInvoker(opts);
   const platform = opts.platform ?? process.platform;
