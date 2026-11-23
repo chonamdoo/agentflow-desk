@@ -847,6 +847,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     let mut argv: Vec<OsString> = vec![provider_path.clone().into()];
     argv.extend(args.iter().map(OsString::from));
     drop(lock);
+    let mut admission_paused = false;
     supervise::interrupt_handlers(true);
     let outcome = af_sandbox::execute_admitted(
         backend,
@@ -861,6 +862,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
             output_limit: 1024 * 1024,
         },
         &mut |id| {
+            crate::seams::fault("managed.before_admission").map_err(|e| io::Error::other(e.0))?;
             let lock = cx
                 .dir
                 .lock_timeout_with_stale_or_frozen(crate::seams::lock_deadline(
@@ -868,6 +870,10 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
                 ))
                 .map_err(|e| io::Error::new(e.kind(), format!("busy: run {} lock: {e}", cx.run)))?;
             let records = cx.read().map_err(|e| io::Error::other(e.0))?;
+            if crate::scope::ledger_is_paused(&records) {
+                admission_paused = true;
+                return Err(io::Error::other("run is paused"));
+            }
             check_current(&records, &task, &a).map_err(|e| io::Error::other(e.0))?;
             let me = std::process::id();
             let start = supervise::start_time_of(me)
@@ -919,6 +925,9 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     );
     supervise::interrupt_handlers(false);
     drop(journal);
+    if admission_paused {
+        return Err(fail(format!("run_not_live: run {} is paused", cx.run)));
+    }
     let outcome = outcome.map_err(|_| unknown())?;
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     let records = cx.read()?;
