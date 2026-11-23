@@ -945,6 +945,39 @@ fn write_all(stdout: &str, stderr: &str, code: u8) -> ExitCode {
     }
 }
 
+fn required_relay_cap(cwd: &Path, args: &[String]) -> Option<&'static str> {
+    if seams::disabled("relay_capability") {
+        return None;
+    }
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let needs_afdesk4 = match words.as_slice() {
+        ["decl", "check", kind, path] if matches!(*kind, "profile" | "profile-local") => {
+            decl::file_uses_gate_mode(kind, &cwd.join(path))
+        }
+        ["decl", "profile", id] => decl::profile_arg_uses_gate_mode(cwd, id, None),
+        ["decl", "profile", id, "--stack", stack] => {
+            decl::profile_arg_uses_gate_mode(cwd, id, Some(stack))
+        }
+        ["decl", "stacks"] => decl::stacks_use_gate_mode(cwd),
+        ["stack", ..] => stack_staging::parse(&args[1..])
+            .is_ok_and(|verb| decl::stack_uses_gate_mode(cwd, &verb)),
+        ["doctor"] | ["doctor", "--refresh"] => decl::stack_preview_uses_gate_mode(cwd),
+        ["start", ..] => {
+            start::parse(&args[1..]).is_ok_and(|opts| decl::start_uses_gate_mode(cwd, &opts))
+        }
+        ["continue", rest @ ..] => lifecycle::parse_continue(rest)
+            .is_some_and(|opts| decl::run_uses_gate_mode(cwd, &opts.select)),
+        ["status", rest @ ..] => lifecycle::parse_status(rest)
+            .is_some_and(|opts| opts.summary && decl::run_uses_gate_mode(cwd, &opts.select)),
+        _ => false,
+    };
+    Some(if needs_afdesk4 {
+        "afdesk/4"
+    } else {
+        "afdesk/1"
+    })
+}
+
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().collect();
     let argv0 = raw.first().cloned().unwrap_or_else(|| OsString::from("af"));
@@ -981,13 +1014,17 @@ fn main() -> ExitCode {
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
         // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
-        let required_caps: &[&str] = match args[0].as_str() {
-            _ if seams::disabled("relay_capability") => &[],
-            "merge" => &["afdesk/1", "afdesk/3"],
-            _ => &["afdesk/1"],
-        };
         let relay = match std::env::current_dir() {
-            Ok(cwd) => af_install::relay_with_caps(&cwd, required_caps),
+            Ok(cwd) => {
+                if seams::disabled("relay_capability") {
+                    af_install::relay_with_caps(&cwd, &[])
+                } else if args[0] == "merge" {
+                    af_install::relay_with_caps(&cwd, &["afdesk/1", "afdesk/3"])
+                } else {
+                    let required_cap = required_relay_cap(&cwd, &args);
+                    af_install::relay_with_cap(&cwd, required_cap)
+                }
+            }
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
         };
         let (word, why) = match relay {

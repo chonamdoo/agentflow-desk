@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use af_core::ledger::Record;
 use af_core::record::{Payload, ProfilePin, StackPin};
 use af_core::stacks::affected;
+use af_decl::profile::required_gate_count;
 use af_decl::staging::{self, AppendError, Kind};
 use af_decl::{DeclError, stacks};
 use serde_json::{Map, Value, json};
@@ -455,12 +456,9 @@ pub(crate) fn refusal_value(r: &Refusal) -> Value {
 // --- rows -----------------------------------------------------------------------------------
 
 fn gates(profile: &Value) -> Value {
-    let all = profile["gates"].as_array().cloned().unwrap_or_default();
-    let required = all
-        .iter()
-        .filter(|g| g["required"].as_bool().unwrap_or(true))
-        .count();
-    json!({"required": required, "optional": all.len() - required})
+    let total = profile["gates"].as_array().map_or(0, Vec::len);
+    let required = required_gate_count(profile);
+    json!({"required": required, "optional": total - required})
 }
 
 fn rows(pins: &StackPins) -> Vec<Value> {
@@ -621,26 +619,24 @@ fn run_rows(h: &Here, profile: &ProfilePin, records: &[Record]) -> Vec<Value> {
 /// checkout. Inside a linked checkout only its own run may be named — a
 /// checkout that is no run's int ws names none (§6 v2.10.10, #370).
 fn listed_run(
-    h: &Here,
+    top: &Path,
+    linked: bool,
     views: &[runsel::RunView],
     run: Option<&str>,
 ) -> Result<Option<String>, (String, u8)> {
-    let owner = h
-        .linked
-        .then(|| runsel::by_checkout(views, &h.top))
-        .flatten();
+    let owner = linked.then(|| runsel::by_checkout(views, top)).flatten();
     match (run, owner) {
         (Some(run), Some(owner)) if owner.run != run => Err((
             format!(
                 "run {run} is not the run of this checkout ({}); name it from the leader checkout",
-                h.top.display()
+                top.display()
             ),
             2,
         )),
-        (Some(run), None) if h.linked => Err((
+        (Some(run), None) if linked => Err((
             format!(
                 "run {run} is not the run of this checkout ({} is no run's integration workspace); name it from the leader checkout",
-                h.top.display()
+                top.display()
             ),
             2,
         )),
@@ -648,6 +644,36 @@ fn listed_run(
         (None, Some(owner)) => Ok(Some(owner.run.clone())),
         (None, None) => Ok(None),
     }
+}
+
+pub(crate) fn listed_run_uses_gate_mode(
+    location: &af_git::Location,
+    leader: &Path,
+    run: Option<&str>,
+) -> Option<bool> {
+    if !location.linked && run.is_none() {
+        return None;
+    }
+    let views = runsel::all_quiet(leader, &location.common);
+    let run = match listed_run(&canonical(&location.top), location.linked, &views, run) {
+        Ok(Some(run)) => run,
+        Ok(None) => return None,
+        Err(_) => return Some(false),
+    };
+    let uses_mode = views
+        .iter()
+        .find(|view| view.run == run)
+        .and_then(|view| view.records.as_deref())
+        .is_some_and(|records| {
+            crate::verify::bundle_uses_gate_mode(&location.common, &run, records)
+                || bundle_profile(records).is_some_and(|profile| {
+                    profile.stacks.iter().any(|s| {
+                        crate::decl::resolve_profile(leader, &s.profile, Some(&s.id))
+                            .is_ok_and(|resolved| resolved.uses_gate_mode)
+                    })
+                })
+        });
+    Some(uses_mode)
 }
 
 fn text_rows(rows: &[Value]) -> String {
@@ -684,7 +710,7 @@ fn text_rows(rows: &[Value]) -> String {
 fn list(run: Option<&str>, as_json: bool) -> Outcome {
     let h = here()?;
     let views = runsel::all(&h.leader, &h.common);
-    if let Some(run) = listed_run(&h, &views, run)? {
+    if let Some(run) = listed_run(&h.top, h.linked, &views, run)? {
         let dir = match RunDir::open(&h.common, &run) {
             Ok(dir) => dir,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -934,7 +960,7 @@ fn confirm_ops(
     decls: &Decls,
     select: &[String],
     each_root: bool,
-    picked: &mut Vec<String>,
+    picked: Option<&mut Vec<String>>,
 ) -> Result<Vec<Op>, (Value, Option<Value>)> {
     let depth = decls
         .team
@@ -969,7 +995,12 @@ fn confirm_ops(
         .iter()
         .any(|c| c.confidence != af_core::detect::Confidence::Exact);
     let mut select = select.to_vec();
-    if select.is_empty() && ambiguous && !usable.is_empty() && crate::picker::available() {
+    if let Some(picked) = picked
+        && select.is_empty()
+        && ambiguous
+        && !usable.is_empty()
+        && crate::picker::available()
+    {
         let rows: Vec<String> = usable
             .iter()
             .map(|c| {
@@ -1155,6 +1186,24 @@ fn confirm_ops(
     Ok(ops)
 }
 
+pub(crate) fn confirm_uses_gate_mode(
+    h: &Here,
+    decls: &Decls,
+    select: &[String],
+    each_root: bool,
+) -> bool {
+    confirm_ops(h, decls, select, each_root, None).is_ok_and(|ops| {
+        ops.iter()
+            .filter(|op| op.op == "set" && secret_op(op).is_none())
+            .any(|op| {
+                op.stack["profile"].as_str().is_some_and(|profile| {
+                    crate::decl::resolve_profile(&h.leader, profile, Some(&op.id))
+                        .is_ok_and(|resolved| resolved.uses_gate_mode)
+                })
+            })
+    })
+}
+
 /// The first secret-shaped string of an op (`None` = clean): its id and
 /// every string of its stack.
 fn secret_op(o: &Op) -> Option<&'static str> {
@@ -1206,7 +1255,7 @@ fn staging_verb(verb: &Verb) -> Outcome {
     let ops: Vec<Op> = match verb {
         Verb::Confirm {
             select, each_root, ..
-        } => match confirm_ops(&h, &decls, select, *each_root, &mut picked) {
+        } => match confirm_ops(&h, &decls, select, *each_root, Some(&mut picked)) {
             Ok(ops) => ops,
             Err((e, c)) => {
                 errors.push(e);

@@ -28,7 +28,7 @@ pub const SECRET_REFUSAL: &str = "secret_shaped: ";
 /// Every free-text field of schema 1, as `(struct, field)` — the fields
 /// [`secret_field`] checks (design §5 enumeration, v2.10.8 all free
 /// `reason`s). A guard compares this list with the schema's String fields.
-pub const FREE_STRING_FIELDS: [(&str, &str); 27] = [
+pub const FREE_STRING_FIELDS: [(&str, &str); 28] = [
     ("ApprovalUserDecision", "text"),
     ("DecisionOpened", "id"),
     ("DecisionOpened", "options"),
@@ -36,6 +36,7 @@ pub const FREE_STRING_FIELDS: [(&str, &str); 27] = [
     ("EvidenceCommand", "argv"),
     ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"),
+    ("ObservedGateResult", "gate"),
     ("ProfilePolicy", "require_gates_reason"),
     ("RouteRecorded", "reason"),
     ("SchemaError", "expected"),
@@ -754,9 +755,19 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                 out.push(("payload.text".to_string(), text));
             }
         }
+        "evidence.verify" => {
+            if let Some(text) = field(payload, "reason") {
+                out.push(("payload.reason".to_string(), text));
+            }
+            for (i, observed) in items(payload, "observed") {
+                if let Some(text) = field(observed, "gate") {
+                    out.push((format!("payload.observed[{i}].gate"), text));
+                }
+            }
+        }
         // Proposal work-type-router §3.4: the agent's reason for its
         // composition choice (advisory, free text).
-        "evidence.verify" | "handoff.written" | "route.recorded" => {
+        "handoff.written" | "route.recorded" => {
             if let Some(text) = field(payload, "reason") {
                 out.push(("payload.reason".to_string(), text));
             }
@@ -960,7 +971,10 @@ mod tests {
                 "bundle.pinned",
                 json!({"profile": {"policy": {"require_gates_reason": "w"}, "stacks": stacks}}),
             ),
-            ("evidence.verify", json!({"reason": "r"})),
+            (
+                "evidence.verify",
+                json!({"reason": "r", "observed": [{"gate": secret}]}),
+            ),
             ("handoff.written", json!({"reason": secret})),
             (
                 "route.recorded",

@@ -15,6 +15,7 @@
 //!   checked as a set, with the staging entry count and the declaration digest.
 
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use af_decl::profile::{self, Resolved, Source};
@@ -69,6 +70,247 @@ pub fn parse(rest: &[&str]) -> Option<DeclCommand> {
 
 fn refused(e: DeclError) -> (String, u8) {
     (e.to_string(), 2)
+}
+
+fn installed_kit_record() -> Option<af_install::kitjson::KitRecord> {
+    if let Some(af_install::kitjson::Installed::Present(record)) = af_install::self_installation() {
+        return Some(record);
+    }
+    let dir = std::env::current_dir().ok()?;
+    let common = af_git::common_dir(&dir).ok()?;
+    let leader = af_install::target::leader_of(&common)?;
+    match af_install::kitjson::read(&af_install::kitjson::Layout::new(&leader, &common)) {
+        af_install::kitjson::Installed::Present(record) => Some(record),
+        _ => None,
+    }
+}
+
+pub(crate) fn require_afdesk4_for_record(
+    record: &af_install::kitjson::KitRecord,
+) -> Result<(), (String, u8)> {
+    if !crate::seams::disabled("relay_capability") && !record.has_capability("afdesk/4") {
+        return Err((
+            format!(
+                "kit_too_old: profile uses gate `mode` which requires kit capability \"afdesk/4\" (installed: {:?}) — run `af install` to upgrade",
+                record.capabilities()
+            ),
+            78,
+        ));
+    }
+    Ok(())
+}
+
+fn require_afdesk4_if_used(uses_mode: bool) -> Result<(), (String, u8)> {
+    if crate::seams::disabled("relay_capability") || !uses_mode {
+        return Ok(());
+    }
+    if let Some(record) = installed_kit_record() {
+        require_afdesk4_for_record(&record)?;
+    }
+    Ok(())
+}
+
+fn require_afdesk4_if_mode(value: &J) -> Result<(), (String, u8)> {
+    require_afdesk4_if_used(af_decl::profile::uses_gate_mode(value))
+}
+
+pub(crate) fn file_uses_gate_mode(kind: &str, path: &Path) -> bool {
+    let Ok(Some(source)) = read_optional(path) else {
+        return false;
+    };
+    let mut cx = Cx::new();
+    let src = cx.add(source.label);
+    let Ok(node) = yaml::load(&source.bytes, path.to_str().unwrap_or(""), src) else {
+        return false;
+    };
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let pid = profile::id_from_file_name(file_name);
+    let validated = match kind {
+        "profile" => profile::validate(&cx, &node, Some(pid)),
+        "profile-local" => profile::validate_override(&cx, &node, pid),
+        _ => return false,
+    };
+    validated.is_ok_and(|value| profile::uses_gate_mode(&value))
+}
+
+pub(crate) fn profile_arg_uses_gate_mode(cwd: &Path, id: &str, stack: Option<&str>) -> bool {
+    let Ok(root) = checkout_root(cwd) else {
+        return false;
+    };
+    resolve_profile(&root, id, stack).is_ok_and(|resolved| resolved.uses_gate_mode)
+}
+
+pub(crate) fn start_uses_gate_mode(cwd: &Path, opts: &crate::start::Options) -> bool {
+    relay_profile_uses_gate_mode(cwd, Some(opts), None)
+}
+
+pub(crate) fn stack_uses_gate_mode(cwd: &Path, verb: &crate::stack_staging::Verb) -> bool {
+    relay_profile_uses_gate_mode(cwd, None, Some(verb))
+}
+
+pub(crate) fn stack_preview_uses_gate_mode(cwd: &Path) -> bool {
+    stack_uses_gate_mode(cwd, &crate::stack_staging::Verb::Check)
+}
+
+fn legacy_relay(
+    cwd: &Path,
+) -> Option<(
+    af_git::Location,
+    af_install::kitjson::Layout,
+    af_install::kitjson::KitRecord,
+)> {
+    use af_install::kitjson::{self, Installed, Layout};
+    let location = af_git::locate(cwd).ok()?;
+    let leader = af_install::target::leader_of(&location.common)?;
+    let layout = Layout::new(&leader, &location.common);
+    let Installed::Present(record) = kitjson::read(&layout) else {
+        return None;
+    };
+    (record.has_capability("afdesk/1") && !record.has_capability("afdesk/4"))
+        .then_some((location, layout, record))
+}
+
+fn relay_profile_uses_gate_mode(
+    cwd: &Path,
+    start: Option<&crate::start::Options>,
+    stack: Option<&crate::stack_staging::Verb>,
+) -> bool {
+    use crate::stack_staging::Verb;
+    let Some((location, layout, record)) = legacy_relay(cwd) else {
+        return false;
+    };
+    let leader = &layout.leader;
+    if let Some(Verb::List { run, .. }) = stack
+        && let Some(needs_mode) =
+            crate::stack_staging::listed_run_uses_gate_mode(&location, leader, run.as_deref())
+    {
+        return needs_mode;
+    }
+    if let Some(Verb::Set { stack, .. }) = stack
+        && let (Some(id), Some(profile)) = (stack["id"].as_str(), stack["profile"].as_str())
+        && resolve_profile(leader, profile, Some(id)).is_ok_and(|resolved| resolved.uses_gate_mode)
+    {
+        return true;
+    }
+    let Ok(decls) = crate::start::declarations_at(leader, &location.common) else {
+        return false;
+    };
+    let top = if start.is_some() {
+        &location.top
+    } else {
+        leader
+    };
+    if matches!(
+        stack,
+        Some(
+            Verb::Check
+                | Verb::Apply { .. }
+                | Verb::Confirm { .. }
+                | Verb::Set { .. }
+                | Verb::Remove { .. }
+        )
+    ) && crate::start::staged_profile_uses_gate_mode(top, leader, &decls)
+    {
+        return true;
+    }
+    let git = std::cell::OnceCell::new();
+    let git = || {
+        git.get_or_init(|| relay_git(&layout, &record, top))
+            .as_ref()
+    };
+    if let Some(Verb::Confirm {
+        select, each_root, ..
+    }) = stack
+        && let Some(tool) = git()
+    {
+        let h = crate::stack_staging::Here {
+            top: location.top.clone(),
+            linked: location.linked,
+            leader: leader.clone(),
+            common: location.common.clone(),
+            tool: tool.clone(),
+        };
+        if crate::stack_staging::confirm_uses_gate_mode(&h, &decls, select, *each_root) {
+            return true;
+        }
+    }
+    let env_profile = std::env::var("AGENT_FLOW_PROFILE").ok();
+    crate::start::selected_profile_uses_gate_mode(
+        top,
+        leader,
+        start.and_then(|opts| opts.profile.as_deref()),
+        &decls,
+        env_profile.as_deref(),
+        || crate::start::detect_stacks(top, leader, git()?, &decls).ok(),
+    )
+}
+
+fn relay_git(
+    layout: &af_install::kitjson::Layout,
+    record: &af_install::kitjson::KitRecord,
+    top: &Path,
+) -> Option<PathBuf> {
+    if record.moved_from(layout).is_some() {
+        return None;
+    }
+    af_install::launcher::verify_binary(record).ok()?;
+    let pinned_git = record.toolchain_path("git")?;
+    if std::fs::symlink_metadata(&pinned_git)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let git = pinned_git.canonicalize().ok()?;
+    let mut roots = af_install::toolchain::registered_worktrees(&layout.common);
+    for path in [layout.leader.as_path(), top, &layout.common] {
+        roots.push(path.to_path_buf());
+        if let Ok(canon) = path.canonicalize() {
+            roots.push(canon);
+        }
+    }
+    let excluded = af_install::toolchain::Excluded { roots };
+    if excluded.contains(&pinned_git).is_some() || excluded.contains(&git).is_some() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&git).ok()?;
+    if !meta.is_file()
+        || meta.mode() & 0o111 == 0
+        || meta.mode() & 0o022 != 0
+        || (!matches!(meta.uid(), 0) && meta.uid() != rustix::process::geteuid().as_raw())
+    {
+        return None;
+    }
+    Some(git)
+}
+
+pub(crate) fn run_uses_gate_mode(cwd: &Path, select: &crate::lifecycle::Select) -> bool {
+    use crate::lifecycle::{Where, refuse_foreign, resolve};
+    let check = || {
+        let (location, layout, _) = legacy_relay(cwd)?;
+        let af_install::kitjson::Layout { leader, common } = layout;
+        let leader = leader.canonicalize().unwrap_or(leader);
+        let w = Where {
+            location,
+            leader,
+            common,
+        };
+        let views = crate::runsel::all_quiet(&w.leader, &w.common);
+        let run = resolve(&w, &views, select, false).ok()??;
+        refuse_foreign(&w, &views, &run).ok()?;
+        let records = views.iter().find(|v| v.run == run)?.records.as_deref()?;
+        Some(crate::verify::bundle_uses_gate_mode(
+            &w.common, &run, records,
+        ))
+    };
+    check().unwrap_or(false)
+}
+
+pub(crate) fn stacks_use_gate_mode(cwd: &Path) -> bool {
+    let mut uses_mode = false;
+    let _ = stacks_at(cwd, &mut uses_mode);
+    uses_mode
 }
 
 fn line(value: &J) -> String {
@@ -135,7 +377,7 @@ fn check(kind: &str, path: &str) -> Outcome {
     let src = cx.add(path);
     let file_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut out = json!({"kind": kind, "path": path, "digest": af_decl::sha256_hex(&bytes)});
-    let value = match kind {
+    let mut value = match kind {
         "conformance" => {
             af_decl::conformance::parse(&bytes, path)
                 .map_err(refused)?
@@ -176,12 +418,53 @@ fn check(kind: &str, path: &str) -> Outcome {
             }
         }
     };
+    if matches!(kind, "profile" | "profile-local") {
+        require_afdesk4_if_mode(&value)?;
+        redact_profile_observe_ids(&mut value);
+    }
     if matches!(kind, "skills-staging" | "stacks-staging") {
         out["value"] = json!({"schema": 1, "entries": value});
     } else {
         out["value"] = value;
     }
+    let warnings = cx.warnings();
+    if !warnings.is_empty() {
+        for w in &warnings {
+            eprintln!("af: warning: {w}");
+        }
+        out["warnings"] = json!(warnings);
+    }
     Ok((line(&out), 0))
+}
+
+fn redact_profile_observe_ids(profile: &mut J) {
+    redact_observe_ids(profile);
+    for variant in profile
+        .get_mut("gate_variants")
+        .and_then(J::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        redact_observe_ids(variant);
+    }
+}
+
+fn redact_observe_ids(profile: &mut J) {
+    for gate in profile
+        .get_mut("gates")
+        .and_then(J::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if gate["mode"] == "observe"
+            && let Some(id) = gate["id"].as_str()
+        {
+            let display = profile::gate_display_id(id, true);
+            if display != id {
+                gate["id"] = J::from(display);
+            }
+        }
+    }
 }
 
 /// The checkout that holds the working directory: the nearest ancestor with
@@ -278,7 +561,9 @@ pub(crate) fn resolve_copy(id: &str, copy: &J) -> Result<Resolved, DeclError> {
 
 fn profile_view(id: &str, stack: Option<&str>) -> Outcome {
     let root = checkout_root(&cwd()?)?;
-    let r = resolve_profile(&root, id, stack).map_err(refused)?;
+    let mut r = resolve_profile(&root, id, stack).map_err(refused)?;
+    require_afdesk4_if_used(r.uses_gate_mode)?;
+    redact_profile_observe_ids(&mut r.profile);
     let out = json!({
         "id": r.id,
         "source": r.source,
@@ -334,9 +619,15 @@ fn lookup(cx: &Cx, root: &Path, s: &Stack) -> Result<Resolved, DeclError> {
 }
 
 fn stacks_view() -> Outcome {
-    let cwd = cwd()?;
-    let root = checkout_root(&cwd)?;
-    let common = af_git::common_dir(&cwd).map_err(|e| (e.to_string(), 2))?;
+    let mut uses_mode = false;
+    let out = stacks_at(&cwd()?, &mut uses_mode);
+    require_afdesk4_if_used(uses_mode)?;
+    Ok((line(&out?), 0))
+}
+
+fn stacks_at(cwd: &Path, uses_mode: &mut bool) -> Result<J, (String, u8)> {
+    let root = checkout_root(cwd)?;
+    let common = af_git::common_dir(cwd).map_err(|e| (e.to_string(), 2))?;
     let mut cx = Cx::new();
     let dir = root.join(".agent-flow");
     let load = |cx: &mut Cx, path: PathBuf| -> Result<Option<yaml::Node>, DeclError> {
@@ -374,8 +665,16 @@ fn stacks_view() -> Outcome {
     };
     // One resolution per stack: what was checked is what is reported.
     let mut resolved = Vec::new();
+    let mut lookup_error = None;
     stacks::check_set(&cx, &final_stacks, &mut |s| {
-        let r = lookup(&cx, &root, s)?;
+        let r = match lookup(&cx, &root, s) {
+            Ok(r) => r,
+            Err(e) => {
+                lookup_error.get_or_insert(e);
+                return Ok(());
+            }
+        };
+        *uses_mode |= r.uses_gate_mode;
         let mut entry = s.to_json();
         entry["digest"] = J::from(r.digest);
         entry["local_override_digest"] = json!(r.local_override_digest);
@@ -383,6 +682,9 @@ fn stacks_view() -> Outcome {
         Ok(())
     })
     .map_err(refused)?;
+    if let Some(error) = lookup_error {
+        return Err(refused(error));
+    }
     let digest = stacks::declaration_digest(
         declared.as_deref().map(|d| (d, allow.as_slice())),
         local.as_ref(),
@@ -397,7 +699,7 @@ fn stacks_view() -> Outcome {
         "staging_entries": staging.entries.len(),
         "declaration_digest": digest,
     });
-    Ok((line(&out), 0))
+    Ok(out)
 }
 
 pub fn run(command: &DeclCommand) -> Outcome {
@@ -405,5 +707,76 @@ pub fn run(command: &DeclCommand) -> Outcome {
         DeclCommand::Check { kind, path } => check(kind, path),
         DeclCommand::Profile { id, stack } => profile_view(id, stack.as_deref()),
         DeclCommand::Stacks => stacks_view(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_afdesk4_rejects_kit_without_capability() {
+        let value: serde_json::Map<String, J> =
+            serde_json::from_value(json!({"kit": {"capabilities": ["afdesk/1"]}})).unwrap();
+        let old_record = af_install::kitjson::KitRecord { value };
+        let err = require_afdesk4_for_record(&old_record).unwrap_err();
+        assert_eq!(err.1, 78);
+        assert!(err.0.contains("kit_too_old"));
+
+        let new_value: serde_json::Map<String, J> =
+            serde_json::from_value(json!({"kit": {"capabilities": ["afdesk/1", "afdesk/4"]}}))
+                .unwrap();
+        let new_record = af_install::kitjson::KitRecord { value: new_value };
+        assert!(require_afdesk4_for_record(&new_record).is_ok());
+    }
+
+    #[test]
+    fn overridden_base_mode_is_still_detected_by_decl_prechecks() {
+        let root = std::env::temp_dir().join(format!("af-decl-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let common = root.join(".git");
+        std::fs::create_dir_all(common.join("objects")).unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let profiles = root.join(".agent-flow").join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            profiles.join("python.yaml"),
+            "id: python\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\ngates:\n  - id: obs\n    command: [python3, -c, pass]\n    mode: observe\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("python@default.local.yaml"),
+            "gates:\n  - id: unit\n    command: [pytest]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".agent-flow").join("team.yaml"),
+            "schema: 1\nprofile: python\n",
+        )
+        .unwrap();
+
+        assert!(profile_arg_uses_gate_mode(&root, "python", Some("default")));
+        assert!(stacks_use_gate_mode(&root));
+
+        std::fs::write(
+            root.join(".agent-flow").join("team.yaml"),
+            "schema: 1\nprofile: python\npolicy_envelope:\n  stacks:\n    allow_override: [local]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".agent-flow").join("stacks.local.yaml"),
+            "remove: [default]\n",
+        )
+        .unwrap();
+        assert!(!stacks_use_gate_mode(&root));
+
+        std::fs::write(
+            root.join(".agent-flow").join("team.yaml"),
+            "schema: 1\nstacks:\n  - {id: default, profile: python, root: .}\n",
+        )
+        .unwrap();
+        assert!(stacks_use_gate_mode(&root));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

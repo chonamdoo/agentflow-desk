@@ -446,6 +446,7 @@ def test_unbound_sessions_are_never_spooled(rp: bh.Repo):
 FREE = {
     ("SpecItem", "requirement"), ("SpecDeltaItem", "requirement_before"), ("SpecDeltaItem", "requirement_after"),
     ("SchemaError", "got"), ("EvidenceCommand", "argv"), ("EvidenceVerify", "reason"),
+    ("ObservedGateResult", "gate"),
     ("HandoffWritten", "reason"), ("ProfilePolicy", "require_gates_reason"),
     ("Verifier", "target"),  # v2.10.10 §5
     ("SpecItem", "spec_id"), ("SpecDeltaItem", "spec_id"),  # v2.10.11 §5
@@ -633,6 +634,15 @@ def test_route_recorded_strings_are_classified_and_its_reason_is_secret_checked(
     assert fields == {("RouteRecorded", n) for n in ("choice", "considered", "reason", "supersedes")}, fields
     assert fields <= FREE | CONTROLLED and not (fields & FREE & CONTROLLED)
     assert fields & FREE == {("RouteRecorded", "reason")}
+
+
+def test_observed_gate_result_classifies_only_the_gate_as_free_text(run_af):
+    field = ("ObservedGateResult", "gate")
+    source = (REPO_ROOT / "crates" / "af-core" / "src" / "record.rs").read_text("utf-8")
+    assert {f for f in _string_fields(source) if f[0] == field[0]} == {field}
+    assert field in FREE and field not in CONTROLLED
+    constants = json.loads(run_af("boundary", "--dump-constants").stdout)
+    assert {tuple(f) for f in constants["free_string_fields"] if f[0] == field[0]} == {field}
 
 
 # --- cd recognition and semantics (H1·H2·H3) -----------------------------------------

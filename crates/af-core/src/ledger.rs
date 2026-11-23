@@ -481,6 +481,24 @@ mod tests {
     }
 
     #[test]
+    fn verify_observation_gate_ids_are_secret_checked_before_sealing() {
+        let bytes = two_records();
+        let mut record = json!({
+            "ts": "t", "type": "evidence.verify", "run": RUN, "schema": 1,
+            "actor": {"kind": "controller"},
+            "payload": {"sha": "a", "tree_hash": "b", "result": "green", "flaky": false,
+                "observed": [{"gate": "e2e", "outcome": "fail", "flaky": null},
+                             {"gate": "lint", "outcome": "green", "flaky": null}]},
+        });
+        assert!(seal_next(&bytes, RUN, record.as_object().unwrap().clone()).is_ok());
+        record["payload"]["observed"][1]["gate"] = json!("password=hunter2");
+        let error = seal_next(&bytes, RUN, record.as_object().unwrap().clone()).unwrap_err();
+        assert!(error.starts_with(crate::secret::SECRET_REFUSAL));
+        assert!(error.contains("payload.observed[1].gate"));
+        assert!(!error.contains("hunter2"));
+    }
+
+    #[test]
     fn canonical_form_sorts_keys_bytewise_and_is_compact() {
         // Fails if a dependency enables serde_json `preserve_order`.
         let value: Value =
