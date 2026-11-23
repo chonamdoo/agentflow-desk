@@ -984,6 +984,55 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
             _teardown_run(ctx, rid, binary=binary)
 
 
+def test_cancel_hold_recovers_stopped_control_holder_before_owner_publication(tmp_path: Path) -> None:
+    binary = harness.seam_af_bin()
+    ctx = harness.new_repo(tmp_path / "repo", binary=binary)
+    spec = tmp_path / "spec.md"
+    spec.write_text(harness.DEFAULT_SPEC, encoding="utf-8")
+    runtime = ctx.common / "agent-flow"
+    owner = runtime / "control.lock.owner"
+    control = runtime / "control.jsonl"
+    env = _merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer",
+                            "AF_TEST_LOCK_DEADLINE_S": "1,60"})
+
+    def cancel() -> subprocess.CompletedProcess[str]:
+        return harness.run_af_env(
+            ["hold", "--cancel"], cwd=ctx.path, binary=binary, home=ctx.home,
+            state_root=ctx.state_root, env=env, timeout=12,
+        )
+
+    start = [str(binary), "start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec),
+             "--request-id", _uuid()]
+    process_env = harness._build_env(env, state_root=ctx.state_root, home=ctx.home)
+    with watch_fsync(start, cwd=ctx.path, env=process_env) as (holder, syncs):
+        deadline = time.monotonic() + 5
+        while (remaining := deadline - time.monotonic()) > 0:
+            request = syncs.receive(remaining)
+            if request is not None:
+                if (request.path.parent == runtime.resolve()
+                        and request.path.name.startswith(".control.lock.owner.tmp-")):
+                    break
+                syncs.reply(request.id)
+        else:
+            pytest.fail("starter never reached control lock owner publication")
+
+        assert not owner.exists() and not control.exists()
+        assert request.tid == holder.pid
+        busy = cancel()
+        assert busy.returncode == 3 and "busy" in busy.stderr, (busy.stdout, busy.stderr)
+        assert holder.poll() is None and not owner.exists() and not control.exists()
+
+        holder.send_signal(signal.SIGSTOP)
+        _wait_stopped(holder.pid)
+        recovered = cancel()
+        assert recovered.returncode == 0, (recovered.stdout, recovered.stderr)
+        assert holder.wait(timeout=2) == -signal.SIGKILL
+        events = [json.loads(line) for line in control.read_text().splitlines()]
+        assert [(event["type"], event["payload"]["mode"]) for event in events] == [
+            ("hold.set", "cancel"),
+        ]
+
+
 def test_compatible_hold_blocks_verify_with_unidentified_stopped_install_owner(tmp_path: Path) -> None:
     binary = harness.seam_af_bin()
     gate = vh.gate_script("junit([('test_ok', 'passed')])")
@@ -991,6 +1040,12 @@ def test_compatible_hold_blocks_verify_with_unidentified_stopped_install_owner(t
     rp, body = vh.setup(binary, tmp_path, [vh.gate("test", ["python3", "gate.py"])],
                         files={"gate.py": gate}, install_args=rh.install_args(reviewers))
     rid = body["run"]
+    installed = rp.common / "agent-flow" / "kit" / "bin" / "af"
+    manifest = installed.parents[1] / "kit.json"
+    pinned = manifest.read_bytes()
+    installed_digest = hashlib.sha256(installed.read_bytes()).hexdigest()
+    machine = harness.default_af_bin()
+    assert hashlib.sha256(machine.read_bytes()).hexdigest() != installed_digest
     vh.work(rp, body, {"work.txt": "work\n"})
     env = {**HUMAN_ENV, "AF_TEST_DISABLE": "guard,timer"}
     install_lock = rp.common / "agent-flow" / "install.lock"
@@ -999,9 +1054,11 @@ def test_compatible_hold_blocks_verify_with_unidentified_stopped_install_owner(t
     holder = None
 
     def desired() -> str:
-        status = sh.af(rp, "status", "--board", extra_env=env)
+        status = sh.af(rp, "status", "--board", binary=machine, extra_env=env)
         assert status.returncode == 0, (status.stdout, status.stderr)
-        return next(row["desired"] for row in json.loads(status.stdout)["runs"] if row["run"] == rid)
+        board = json.loads(status.stdout)
+        assert board["self"]["sha256"] == installed_digest
+        return next(row["desired"] for row in board["runs"] if row["run"] == rid)
 
     try:
         assert hashlib.sha256(rp.binary.read_bytes()).digest() == hashlib.sha256(binary.read_bytes()).digest()
@@ -1021,20 +1078,28 @@ def test_compatible_hold_blocks_verify_with_unidentified_stopped_install_owner(t
         _wait_stopped(holder.pid)
         history = control.read_bytes()
         before = ledger.read_bytes()
-        blocked = vh.cont(rp, body, extra_env=env)
+        blocked = vh.cont(rp, body, binary=machine, extra_env=env)
         assert blocked.returncode == 2 and "on_hold" in blocked.stderr, (blocked.stdout, blocked.stderr)
         assert ledger.read_bytes() == before
         assert vh.of_type(rp, body, "evidence.verify") == []
         assert control.read_bytes() == history
 
-        cleared = sh.af(rp, "hold", "--clear", extra_env=env)
+        cleared = sh.af(rp, "hold", "--clear", binary=machine, extra_env=env)
         assert cleared.returncode == 0, (cleared.stdout, cleared.stderr)
         assert json.loads(cleared.stdout) == {"cleared": True, "gen": json.loads(paused.stdout)["gen"]}
         assert desired() == "live"
         _wait_stopped(holder.pid)
-        resumed = vh.cont(rp, body, extra_env=env)
+        resumed = vh.cont(rp, body, binary=machine, extra_env=env)
         assert resumed.returncode == 0, (resumed.stdout, resumed.stderr)
         assert vh.results(rp, body)[-1]["payload"]["result"] == "green"
+
+        paused_again = sh.af(rp, "hold", "--pause", binary=machine, extra_env=env)
+        assert paused_again.returncode == 0, (paused_again.stdout, paused_again.stderr)
+        assert json.loads(paused_again.stdout)["gen"] > json.loads(paused.stdout)["gen"]
+        cleared_again = sh.af(rp, "hold", "--clear", binary=machine, extra_env=env)
+        assert cleared_again.returncode == 0, (cleared_again.stdout, cleared_again.stderr)
+        assert manifest.read_bytes() == pinned
+        assert hashlib.sha256(installed.read_bytes()).hexdigest() == installed_digest
 
         aborted = sh.af(rp, "abort", "--run", rid, extra_env=env)
         assert aborted.returncode == 0, (aborted.stdout, aborted.stderr)
@@ -1073,16 +1138,23 @@ def test_plain_start_respects_hold(tmp_path: Path) -> None:
         )
         assert h_res.returncode == 0
 
+        control = ctx.common / "agent-flow" / "control.jsonl"
+        control_before = control.read_bytes()
         for opts in ([], ["--request-id", _uuid()]):
-            invalid = harness.run_af_env(
-                ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec_path),
-                 "--model", "invalid", *opts],
-                cwd=ctx.path, binary=af_bin, home=ctx.home, state_root=ctx.state_root,
-                env=_merged_test_env(HUMAN_ENV), timeout=10.0,
-            )
-            assert invalid.returncode == 2 and json.loads(invalid.stdout)["refused"] == "unknown_model", (
-                invalid.stdout, invalid.stderr,
-            )
+            for invalid_args, refusal in (
+                (["--model", "invalid"], "unknown_model"),
+                (["--flow", "not-a-flow@1", "--reason", "invalid route"], "route_not_in_table"),
+            ):
+                invalid = harness.run_af_env(
+                    ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec_path),
+                     *invalid_args, *opts],
+                    cwd=ctx.path, binary=af_bin, home=ctx.home, state_root=ctx.state_root,
+                    env=_merged_test_env(HUMAN_ENV), timeout=10.0,
+                )
+                assert invalid.returncode == 2 and json.loads(invalid.stdout)["refused"] == refusal, (
+                    invalid.stdout, invalid.stderr,
+                )
+        assert control.read_bytes() == control_before
 
         plain_res = harness.run_af_env(
             ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec_path)],
@@ -1495,6 +1567,12 @@ def test_reconcile_reports_queued_journal_and_same_request_can_retry(tmp_path: P
             row.get("request_id") == req and row.get("run") == rid and "start_journal" in row["pending"]
             for row in pending
         ), pending
+        status = run(["status", "--board"])
+        assert status.returncode == 0, (status.stdout, status.stderr)
+        queued = next(row for row in json.loads(status.stdout)["requests"] if row["request_id"] == req)
+        assert queued["state"] == "queued" and queued["run"] == rid
+        cleanup = next(row for row in pending if row.get("request_id") == req)
+        assert queued["cleanup"] == {"pending": cleanup["pending"], "recovery": cleanup["recovery"]}
         assert journal.is_file() and not ledger.exists()
         assert (runtime / "control.jsonl").read_bytes() == control_before
 

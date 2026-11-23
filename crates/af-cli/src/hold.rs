@@ -211,12 +211,21 @@ fn record_hold(
     installation: &Mutex<Option<HoldInstallation>>,
     verify_protocol: impl FnOnce() -> io::Result<()>,
 ) -> Result<HoldResult, (String, u8)> {
-    let lock_deadline = deadline.min(Instant::now() + seams::lock_deadline(STOP_LOCK_WAIT));
+    let (policy, reap_budget) = if mode == "cancel" {
+        (
+            control::HolderKillPolicy::IfStoppedOrAge(STOP_LOCK_WAIT),
+            Duration::from_secs(2),
+        )
+    } else {
+        (control::HolderKillPolicy::AfterOwnerAge, Duration::ZERO)
+    };
+    let lock_deadline =
+        deadline.min(Instant::now() + seams::lock_deadline(STOP_LOCK_WAIT) + reap_budget);
     let ctl_lock = control::TimedLock::acquire_until(
         &control::control_lock_path(common),
         "hold-set",
         lock_deadline,
-        control::HolderKillPolicy::AfterOwnerAge,
+        policy,
     )
     .map_err(|e| match e {
         control::LockError::Busy(m) => (format!("busy: {m}"), 3),

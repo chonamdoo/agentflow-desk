@@ -151,21 +151,25 @@ pub(crate) fn self_digest() -> Option<&'static str> {
         .as_deref()
 }
 
-fn same_hold_protocol(record: &KitRecord, layout: &Layout) -> bool {
-    cfg!(target_os = "linux")
+fn records_hold_protocol(record: &KitRecord, layout: &Layout) -> bool {
+    record.has_capability("afdesk/1")
+        && record.value["kit"]["start_checks_hold"].as_bool() == Some(true)
+        && record.str_at("kit", "artifact_digest") == Some(record.binary_sha256())
         && record.binary_path() == layout.binary()
         && record.str_at("root", "common_dir").map(Path::new) == Some(layout.common.as_path())
-        && self_digest() == Some(record.binary_sha256())
 }
 
-/// 실제 실행 중인 K11 바이너리와 검증된 저장소 설치본의 digest를 대조한다.
+/// Verify the installed binary and its installation record's K11 protocol marker.
 pub fn verified_hold_protocol(leader: &Path, common: &Path) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
     let layout = Layout::new(leader, common);
     let Installed::Present(record) = kitjson::read(&layout) else {
         return false;
     };
     record.moved_from(&layout).is_none()
-        && same_hold_protocol(&record, &layout)
+        && records_hold_protocol(&record, &layout)
         && launcher::verify_binary(&record).is_ok()
 }
 
@@ -288,7 +292,8 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
                     Relay::Exec {
                         file,
                         path: record.binary_path(),
-                        hold_protocol: same_hold_protocol(&record, &layout),
+                        hold_protocol: cfg!(target_os = "linux")
+                            && records_hold_protocol(&record, &layout),
                         common,
                         stale: stale_warning(&record),
                         start_args_m0: !record.has_capability("afdesk/2"),
@@ -339,6 +344,38 @@ pub fn asset_bytes(path: &str) -> Option<&'static [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_protocol_requires_a_marker_bound_to_the_installed_binary() {
+        let leader = Path::new("/repo");
+        let layout = Layout::new(leader, &leader.join(".git"));
+        let digest = "a".repeat(64);
+        let mut record = KitRecord::parse(
+            &serde_json::to_vec(&serde_json::json!({
+                "schema": kitjson::SCHEMA,
+                "generation": 1,
+                "kit": {
+                    "version": "2.0.0-alpha.0",
+                    "target": "x86_64-unknown-linux-musl",
+                    "artifact_digest": digest,
+                    "capabilities": ["afdesk/1"],
+                },
+                "root": {"leader": leader, "common_dir": layout.common},
+                "binary": {"path": layout.binary(), "sha256": digest},
+                "hooks": {},
+                "managed_hooks": {},
+                "host_registrations": {},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(!records_hold_protocol(&record, &layout));
+        record.value.get_mut("kit").unwrap()["start_checks_hold"] = true.into();
+        assert!(records_hold_protocol(&record, &layout));
+        record.value.get_mut("binary").unwrap()["sha256"] = "b".repeat(64).into();
+        assert!(!records_hold_protocol(&record, &layout));
+    }
 
     #[test]
     fn asset_paths_are_sorted_relative_and_unique() {

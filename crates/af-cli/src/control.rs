@@ -1172,7 +1172,12 @@ fn kill_lock_holder_with_policy(
                 return Ok(false);
             }
         }
-        if require_stopped && !pid_is_stopped(pid_raw) {
+        if require_stopped
+            && (expected_holder
+                .and_then(|holder| holder.start_time)
+                .is_none_or(|start| start == 0)
+                || !pid_is_stopped(pid_raw))
+        {
             return Ok(false);
         }
         if preserve_live_abort && is_live_abort_holder(pid_raw, live_start_time, owner.as_ref()) {
@@ -1279,7 +1284,17 @@ fn kill_lock_holder_with_policy(
         {
             return Ok(false);
         }
-        if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
+        if (require_stopped || require_owner_match)
+            && (!process_has_exclusive_flock(pid_raw, major, minor, ino)
+                || flock_holder_pid(major, minor, ino) != Some(pid_raw)
+                || af_sandbox::supervise::start_time_of(pid_raw) != live_start_time
+                || (require_stopped && !pid_is_stopped(pid_raw)))
+        {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline
+            || rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err()
+        {
             return Ok(false);
         }
         let wait_rem = deadline
@@ -3136,16 +3151,11 @@ fn sweep_tombstoned_requests_filtered_until(
     }
 }
 
-/// Pending cleanup entries for tombstoned requests (read-only, fail-closed on scope errors).
+/// Pending cleanup entries for requests without a run (read-only, fail-closed on scope errors).
 /// When `check_cgroup` is `false` (in-scope caller, #114 #5), reports `"start_scope"` conservatively
 /// without opening cgroup files.
-pub fn pending_for_request(
-    common: &Path,
-    req: &StartRequested,
-    cancelled: bool,
-    check_cgroup: bool,
-) -> Vec<String> {
-    if !cancelled || ledger_exists(common, &req.run) {
+pub fn pending_for_request(common: &Path, req: &StartRequested, check_cgroup: bool) -> Vec<String> {
+    if ledger_exists(common, &req.run) {
         return Vec::new();
     }
     pending_start_cleanup(common, req, check_cgroup)
@@ -3201,12 +3211,10 @@ fn request_cleanups(
             continue;
         };
         let pending = if reconcile_deadline.is_none() {
-            if ctl_state.cancelled_by_id.contains_key(req_id) {
-                pending_for_request(common, req, true, true)
-            } else if crate::board::probe_genesis_ro(common, &req.run)
+            if crate::board::probe_genesis_ro(common, &req.run)
                 == crate::board::GenesisProbe::Absent
             {
-                pending_start_cleanup(common, req, true)
+                pending_for_request(common, req, true)
             } else {
                 Vec::new()
             }
@@ -3285,45 +3293,56 @@ pub fn flock_holder_pids_checked(major: u32, minor: u32, ino: u64) -> io::Result
     let content = fs::read_to_string("/proc/locks")?;
     let mut pids = Vec::new();
     for line in content.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // Format: `<n>: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> <start> <end>`
-        if fields.len() < 8 {
-            continue;
-        }
-        if fields[1] == "->" || fields[1] != "FLOCK" {
-            continue;
-        }
-        let Ok(pid) = fields[4].parse::<u32>() else {
-            continue;
-        };
-        let mut dev_parts = fields[5].split(':');
-        let (Some(maj_s), Some(min_s), Some(ino_s), None) = (
-            dev_parts.next(),
-            dev_parts.next(),
-            dev_parts.next(),
-            dev_parts.next(),
-        ) else {
-            continue;
-        };
-        let (Ok(maj), Ok(min), Ok(line_ino)) = (
-            u32::from_str_radix(maj_s, 16),
-            u32::from_str_radix(min_s, 16),
-            ino_s.parse::<u64>(),
-        ) else {
-            continue;
-        };
-        if maj != major || min != minor || line_ino != ino {
-            continue;
-        }
-        let end_tok = fields[7];
-        if end_tok != "EOF" && end_tok.parse::<u64>().is_err() {
-            continue;
-        }
-        if pid > 0 && !pids.contains(&pid) {
+        if let Some((pid, _)) = flock_on_inode(line, major, minor, ino)
+            && !pids.contains(&pid)
+        {
             pids.push(pid);
         }
     }
     Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn flock_on_inode(line: &str, major: u32, minor: u32, ino: u64) -> Option<(u32, bool)> {
+    let mut fields = line.split_whitespace();
+    let [_, "FLOCK", _, mode, pid, key, _, end] =
+        std::array::from_fn(|_| fields.next().unwrap_or(""))
+    else {
+        return None;
+    };
+    let pid = pid.parse().ok()?;
+    let mut dev = key.split(':');
+    if u32::from_str_radix(dev.next()?, 16).ok()? != major
+        || u32::from_str_radix(dev.next()?, 16).ok()? != minor
+        || dev.next()?.parse::<u64>().ok()? != ino
+        || dev.next().is_some()
+        || (end != "EOF" && end.parse::<u64>().is_err())
+        || pid == 0
+    {
+        return None;
+    }
+    Some((pid, mode == "WRITE"))
+}
+
+#[cfg(target_os = "linux")]
+fn process_has_exclusive_flock(pid: u32, major: u32, minor: u32, ino: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    if !fs::metadata(&proc_dir).is_ok_and(|meta| meta.uid() == rustix::process::geteuid().as_raw())
+    {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(proc_dir.join("fdinfo")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        fs::read_to_string(entry.path()).is_ok_and(|info| {
+            info.lines()
+                .filter_map(|line| line.strip_prefix("lock:"))
+                .any(|line| flock_on_inode(line, major, minor, ino) == Some((pid, true)))
+        })
+    })
 }
 
 /// Strictly read-only `/proc/locks` `FLOCK` holder PIDs for an already-opened regular lock file.

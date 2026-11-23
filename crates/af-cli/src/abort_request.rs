@@ -224,7 +224,7 @@ pub fn run_with_deadline(
         req.scope_root.as_deref(),
     );
     if !confirmed_out_of_scope_initial || !matches!(scope_after, Ok(false)) {
-        let pending = control::pending_for_request(&common, &req, true, false);
+        let pending = control::pending_for_request(&common, &req, false);
         let body = json!({
             "accepted": true,
             "request_id": req.request_id,

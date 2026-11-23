@@ -151,12 +151,35 @@ pythons() {
     done
 }
 
+build_compat_fixture() (
+    set -e
+    revision=$1
+    output=$2
+    shift 2
+    source="$work/source-$revision"
+    archive="$work/source-$revision.tar"
+    fixture_target="$work/compat-target"
+    mkdir "$source"
+    GIT_NO_LAZY_FETCH=1 git --no-replace-objects archive --format=tar --output="$archive" "$revision"
+    tar -xmf "$archive" -C "$source"
+    cd "$source"
+    AF_BUILD_COMMIT="$revision" CARGO_TARGET_DIR="$fixture_target" \
+        CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+        cargo build --offline --locked --target "$linux_x64" "$@"
+    cp "$fixture_target/$linux_x64/debug/af" "$output"
+)
+
 job_pytest() (
     command -v uv > /dev/null 2>&1 || skip "uv not installed"
     bin=$(af_x64)
     [ -x "$bin" ] || skip "no $bin (run build-linux-x64 first)"
     versions=$(pythons)
     [ -n "$versions" ] || skip "no Python 3.11–3.13 found by uv"
+    old="$work/af-baseline-4543c89"
+    k11_legacy="$work/af-baseline-1383c435"
+    build_compat_fixture 1383c43534ff222bf50c273a1b904d6844ada828 "$k11_legacy" \
+        --features af-cli/test-seams || exit 1
+    build_compat_fixture 4543c89fe4902c541be3e45b2d6d5f356f7e63f6 "$old" || exit 1
     # AF_BIN is the default build (tests/test_test_seams.py fails if it has a test-seam reader). The seam e2e
     # (tests/test_managed_timeout_exit0.py) needs a build with the default-off test-seams feature, named by
     # AF_SEAM_BIN. Both builds share one output path, so: build the feature binary and copy it out, rebuild the
@@ -203,7 +226,8 @@ job_pytest() (
     failed=0
     for v in $versions; do
         echo "== pytest on Python $v"
-        AF_BIN="$default" AF_SEAM_BIN="$seam" uv run --python "$v" --project tests --locked pytest -q -p no:cacheprovider \
+        AF_BIN="$default" AF_SEAM_BIN="$seam" AF_OLD_BIN="$old" AF_K11_LEGACY_BIN="$k11_legacy" \
+            uv run --python "$v" --project tests --locked pytest -q -p no:cacheprovider \
             --basetemp "$work/pytest-$v" || failed=1
         rm -rf "$work/pytest-$v"
     done

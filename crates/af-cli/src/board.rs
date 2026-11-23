@@ -1157,7 +1157,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             continue;
         }
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = control::pending_for_request(&common, req, cancelled, true);
+        let pending = control::pending_for_request(&common, req, true);
         let mut recovery = Vec::new();
         if !pending.is_empty() && guard_ok {
             recovery.push("guard");

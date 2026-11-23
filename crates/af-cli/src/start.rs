@@ -4681,8 +4681,13 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
     // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
     // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
     // before seal_all secret check in `tests/test_auto_assemble.py`).
-    if opts.request_id.is_none() && opts.origin.is_none() && !opts.models.is_empty() {
-        providers(opts)?;
+    if opts.request_id.is_none() && opts.origin.is_none() {
+        if let (None, Some(flow), Some(reason)) = (&opts.route, &opts.flow, &opts.reason) {
+            flow_route(flow, reason)?;
+        }
+        if !opts.models.is_empty() {
+            providers(opts)?;
+        }
     }
     if opts.request_id.is_some() || opts.origin.is_some() {
         let decls = declarations(ctx).map_err(decl_refusal)?;
