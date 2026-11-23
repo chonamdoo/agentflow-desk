@@ -185,7 +185,7 @@ pub fn judge(
              session's step: {step}; ending the session now leaves the run there (`{status}`)."
         ));
     }
-    let detail = crate::project::detail(ws, records, &decision);
+    let detail = crate::project::detail(run, ws, records, &decision);
     let reason = crate::project::reason_word(&decision);
     let message = match &decision {
         Decision::Wait {

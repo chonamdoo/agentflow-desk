@@ -18,8 +18,12 @@ use serde_json::{Value, json};
 use crate::Outcome;
 use crate::control::{self, ControlState};
 use crate::lifecycle::StatusOpts;
+use crate::principal::{self, Principal, ScopeClass};
 use crate::runsel;
 use crate::scope;
+use crate::store::{
+    PREPARED_LEDGER_SYNC, RunDir, is_owned_prepared_ledger, is_prepared_ledger_name,
+};
 
 /// Schema version of `af status --board` output (CONTRACTS.md §3.7).
 pub const BOARD_SCHEMA: &str = "af-board/1";
@@ -430,13 +434,30 @@ fn intent_tmp_owner_is_dead(name: &str) -> bool {
     }
 }
 
-fn run_has_stale_files(run_dir: &Path, timer_cap: Duration) -> bool {
+fn run_has_stale_files(run_dir: &Path, lock_held: bool, timer_cap: Option<Duration>) -> bool {
     let Ok(entries) = fs::read_dir(run_dir) else {
         return false;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if name == PREPARED_LEDGER_SYNC {
+            return true;
+        }
+        if !lock_held
+            && is_prepared_ledger_name(&name)
+            && rustix::fs::statat(
+                rustix::fs::CWD,
+                entry.path(),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .is_ok_and(|stat| is_owned_prepared_ledger(&stat))
+        {
+            return true;
+        }
+        let Some(timer_cap) = timer_cap else {
+            continue;
+        };
         if name.starts_with("abort.intent.")
             && name.ends_with(".tmp")
             && intent_tmp_owner_is_dead(&name)
@@ -666,11 +687,13 @@ fn run_cleanup_ro(
     analysis: &RunAnalysis,
     scope_view: &RunScopeView,
     records: Option<&[Record]>,
-    lock_held: bool,
+    lock: &Value,
     timer_cap: Duration,
 ) -> (Vec<String>, Vec<&'static str>) {
     let run_dir = common.join("agent-flow").join("runs").join(run_id);
     let run_dir = run_dir.as_path();
+    let lock_held = lock["held"].as_bool() == Some(true);
+    let known_holder = lock_held && lock["unknown_holder"].as_bool() != Some(true);
     let mut pending = Vec::new();
     if scope_view.scope_error {
         pending.push("rmdir".to_owned());
@@ -718,7 +741,7 @@ fn run_cleanup_ro(
             if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
                 pending.push("promote".to_owned());
             }
-            if run_has_stale_files(run_dir, timer_cap) {
+            if run_has_stale_files(run_dir, known_holder, Some(timer_cap)) {
                 pending.push("stale_files".to_owned());
             }
         }
@@ -738,7 +761,7 @@ fn run_cleanup_ro(
             if run_index_lock_exists(common, records) {
                 pending.push("index_lock".to_owned());
             }
-            if run_has_stale_files(run_dir, timer_cap) {
+            if run_has_stale_files(run_dir, known_holder, Some(timer_cap)) {
                 pending.push("stale_files".to_owned());
             }
         }
@@ -775,7 +798,7 @@ fn run_cleanup_ro(
                 pending.push("receipt".to_owned());
             }
             if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false))
-                || run_has_stale_files(run_dir, timer_cap)
+                || run_has_stale_files(run_dir, known_holder, Some(timer_cap))
             {
                 pending.push("stale_files".to_owned());
             }
@@ -800,7 +823,7 @@ fn run_cleanup_ro(
             if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
                 pending.push("promote".to_owned());
             }
-            if run_has_stale_files(run_dir, timer_cap) {
+            if run_has_stale_files(run_dir, known_holder, Some(timer_cap)) {
                 pending.push("stale_files".to_owned());
             }
         }
@@ -808,7 +831,17 @@ fn run_cleanup_ro(
             if analysis.ledger_unreadable {
                 pending.push("ledger_unreadable".to_owned());
             }
+            if run_has_stale_files(run_dir, known_holder, None) {
+                pending.push("stale_files".to_owned());
+            }
         }
+    }
+
+    if !pending.iter().any(|item| item == "receipt")
+        && let Ok(run_fd) = open_run_dir_fd_ro(common, run_id)
+        && !matches!(scope::receipt_cleanup_sync_pending(&run_fd), Ok(false))
+    {
+        pending.push("receipt".to_owned());
     }
 
     let mut recovery = Vec::new();
@@ -903,7 +936,6 @@ pub fn pending_run_cleanups_ro_with_budget(
             analyze_run_records(common, &run_id, &run_dir, has_genesis, recs, None, None);
         let scope_view = inspect_run_scope_ro(common, &run_dir, &run_id);
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
-        let lock_held = lock["held"].as_bool() == Some(true);
         let (pending, recovery) = run_cleanup_ro(
             leader,
             common,
@@ -911,7 +943,7 @@ pub fn pending_run_cleanups_ro_with_budget(
             &analysis,
             &scope_view,
             recs,
-            lock_held,
+            &lock,
             timer_cap,
         );
         if !pending.is_empty() {
@@ -986,61 +1018,87 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             2,
         )
     })?;
-    let ctl_state = match control::read(&common) {
+    let body = build_board_for_repo(&leader, &common, &opts.select)?;
+    Ok((crate::line(&body), 0))
+}
+
+pub(crate) fn build_board_for_repo(
+    leader: &Path,
+    common: &Path,
+    select: &crate::lifecycle::Select,
+) -> Result<Value, (String, u8)> {
+    let ctl_state = match control::read(common) {
         Ok(s) => s.unwrap_or_default(),
         Err(e) => return Err((format!("status --board: {e}"), 1)),
     };
 
-    let selected_run = if let Some(ref wt) = opts.select.worktree {
-        let views = runsel::all(&leader, &common);
-        let Some(v) = runsel::by_worktree(&views, wt) else {
-            return Err((format!("no run has the integration workspace {wt:?}"), 2));
-        };
-        if let Some(ref r) = opts.select.run
-            && r != &v.run
-        {
-            return Err((format!("--run and --worktree {wt} name different runs"), 2));
-        }
-        Some(v.run.clone())
+    let selected_run = if let Some(ref wt) = select.worktree {
+        let views = runsel::all_quiet(leader, common);
+        let view = runsel::by_worktree(&views, wt, select.run.as_deref())
+            .map_err(|message| (message, 2))?;
+        Some(view.run.clone())
     } else {
-        opts.select.run.clone()
+        select.run.clone()
     };
 
-    let all_run_ids = collect_all_run_ids(&common);
+    let all_run_ids = collect_all_run_ids(common);
     if let Some(ref target) = selected_run
         && !all_run_ids.iter().any(|id| id == target)
     {
         return Err((format!("no such run: {target}"), 2));
     }
 
-    let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all_quiet(&leader, &common)
+    let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
         .into_iter()
         .filter_map(|v| Some((v.run, v.records?)))
         .collect();
 
+    Ok(project_board(
+        leader,
+        common,
+        selected_run.as_deref(),
+        &all_run_ids,
+        &ctl_state,
+        |run_id| {
+            let probe = probe_genesis_ro(common, run_id);
+            let records = if probe == GenesisProbe::Present {
+                views_by_run.get(run_id).map(Vec::as_slice)
+            } else {
+                None
+            };
+            (probe, records)
+        },
+    ))
+}
+
+pub(crate) fn project_board<'a>(
+    leader: &Path,
+    common: &Path,
+    selected_run: Option<&str>,
+    all_run_ids: &[String],
+    ctl_state: &ControlState,
+    records_for_run: impl Fn(&str) -> (GenesisProbe, Option<&'a [Record]>),
+) -> Value {
     // Compute card states for ALL runs before applying `--run` filter to `runs[]` so `cards[]`
     // never drops or misclassifies sibling runs.
     let mut runs_json = Vec::new();
     let mut run_card_states: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut run_origins: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let inside_scope = principal::classify_scope(Some(common), None) != ScopeClass::Outside;
 
-    for run_id in &all_run_ids {
-        let Some(run_dir) = run_dir_is_real_dir(&common, run_id) else {
+    for run_id in all_run_ids {
+        let Some(run_dir) = run_dir_is_real_dir(common, run_id) else {
             continue;
         };
-        let probe = probe_genesis_ro(&common, run_id);
+        let (probe, recs) = records_for_run(run_id);
         let has_genesis = probe != GenesisProbe::Absent;
-        let recs = if probe == GenesisProbe::Present {
-            views_by_run.get(run_id).map(Vec::as_slice)
-        } else {
-            None
-        };
         let req_meta = ctl_state.request_for_run(run_id);
         let fallback_origin = req_meta
             .filter(|r| !r.origin.is_empty())
             .map(|r| r.origin.clone());
         let fallback_request = req_meta.map(|r| r.request_id.clone());
         let analysis = analyze_run_records(
-            &common,
+            common,
             run_id,
             &run_dir,
             has_genesis,
@@ -1048,18 +1106,17 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             fallback_origin,
             fallback_request,
         );
-        let scope_view = inspect_run_scope_ro(&common, &run_dir, run_id);
+        let scope_view = inspect_run_scope_ro(common, &run_dir, run_id);
         // Canonical run lock is `ledger.lock` (`store::LOCK_NAME`, CONTRACTS.md §1, §3.7, §6.5).
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
-        let lock_held = lock["held"].as_bool() == Some(true);
         let (pending, recovery) = run_cleanup_ro(
-            &leader,
-            &common,
+            leader,
+            common,
             run_id,
             &analysis,
             &scope_view,
             recs,
-            lock_held,
+            &lock,
             Duration::from_millis(250),
         );
         let pr_opened = ctl_state.prs_by_run.contains_key(run_id);
@@ -1079,8 +1136,11 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             has_active_leaf_members: scope_view.has_members,
         });
         run_card_states.insert(run_id.clone(), state);
+        if recs.is_some() || req_meta.is_some() {
+            run_origins.insert(run_id.clone(), analysis.origin.clone());
+        }
 
-        if selected_run.as_deref().is_none_or(|t| t == run_id) {
+        if selected_run.is_none_or(|t| t == run_id) {
             let leaves_json: Vec<Value> = scope_view
                 .leaves
                 .iter()
@@ -1092,6 +1152,195 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
                     })
                 })
                 .collect();
+
+            let ws_info = recs.and_then(runsel::integration_ws);
+            let worktree_str = ws_info
+                .as_ref()
+                .map(|(_, path, _, _)| path.to_string_lossy().into_owned());
+            let ws_valid = if let (Some(records), Some((_, ws_path, true, _))) = (recs, &ws_info) {
+                crate::lifecycle::verified_ws_registration(common, leader, run_id, ws_path, records)
+                    .is_some()
+            } else {
+                false
+            };
+            let validated_worktree = worktree_str.as_deref().filter(|_| ws_valid);
+
+            let mut actions = Vec::new();
+            let run_ended = analysis.desired != "live" || analysis.intent_pending;
+            let folded = recs.map(af_core::next::fold);
+            let decision = folded.as_ref().map(|fold| fold.decide());
+            let next_cmd_val = decision
+                .as_ref()
+                .filter(|_| !run_ended)
+                .and_then(|decision| {
+                    crate::project::next_command_argv(run_id, validated_worktree, decision)
+                })
+                .map_or(Value::Null, |mut argv| {
+                    if argv.first().map(String::as_str) != Some("abort") {
+                        argv.extend(["--run".to_owned(), run_id.clone()]);
+                    }
+                    json!(argv)
+                });
+            if let (Some(records), Some(wt), Some(fold), Some(decision)) =
+                (recs, validated_worktree, folded, decision.as_ref())
+            {
+                let runtime_replaced = af_install::status::lock_replaced(&run_dir);
+                let kit_compatible = crate::lifecycle::pinned_kit(records)
+                    .is_none_or(|pinned| pinned == crate::VERSION);
+                let can_have_actions = !inside_scope
+                    && !run_ended
+                    && !runtime_replaced
+                    && !analysis.abort_only_recovery
+                    && kit_compatible
+                    && ws_valid;
+                if can_have_actions {
+                    let run_principal = principal::of_run_projected(common, run_id, records);
+                    let can_approve = match decision {
+                        Decision::Blocked(af_core::Blocked::RevisionCap) => {
+                            matches!(run_principal, Principal::Human | Principal::Harness)
+                        }
+                        Decision::Blocked(af_core::Blocked::LeaderStatusDrift) => {
+                            run_principal == Principal::Human
+                        }
+                        Decision::Wait {
+                            on: af_core::WaitOn::UserDecisionPending,
+                        } => run_principal == Principal::Human && fold.approval_due().is_some(),
+                        _ => false,
+                    };
+                    if can_approve
+                        && let Ok(dir) = RunDir::open(common, run_id)
+                        && let Some(token) = crate::lifecycle::token_of(&dir, run_id, records)
+                        && let Some(mut argv) =
+                            crate::project::approval_command_argv(wt, decision, Some(&token))
+                    {
+                        if let Some(pos) = argv.iter().position(|x| x == "--worktree") {
+                            argv.insert(pos + 2, "--run".to_string());
+                            argv.insert(pos + 3, run_id.to_string());
+                        }
+                        actions.push(json!({
+                            "op": "approve",
+                            "label": "Approve",
+                            "argv": argv,
+                        }));
+                    }
+                    if matches!(run_principal, Principal::Human | Principal::Harness)
+                        && !crate::recorder::is_drift_blocked(decision)
+                    {
+                        if let Some((rev, items)) = af_core::next::spec_latest(records) {
+                            if let Some((_, observed)) = af_core::specdelta::pending(records)
+                                && !observed.secret_shaped
+                                && !observed.items.is_empty()
+                                && af_core::specdelta::validate_confirmation_limits(
+                                    &items,
+                                    &observed.items,
+                                )
+                                .is_ok()
+                                && let Some(delta) = &observed.delta_digest
+                            {
+                                actions.push(json!({
+                                    "op": "spec_confirm",
+                                    "label": "Confirm spec delta",
+                                    "rev": rev,
+                                    "delta": delta,
+                                    "argv": ["spec", "confirm", "--worktree", wt, "--run", run_id,
+                                        "--spec-rev", &rev.to_string(), "--delta", delta],
+                                }));
+                            }
+                            let delta = records.iter().rev().find_map(|r| match &r.payload {
+                                Payload::SpecDeltaConfirmed(d) if d.rev == rev => {
+                                    Some(d.delta_digest.clone())
+                                }
+                                _ => None,
+                            });
+                            for item in &items {
+                                if item.verifier.kind == af_core::record::VerifierKind::Manual
+                                    && af_core::next::criterion_receipt(records, item, rev, None)
+                                        .is_none()
+                                {
+                                    actions.push(json!({
+                                        "op": "spec_approve",
+                                        "label": format!("Approve {}", item.spec_id),
+                                        "spec_id": item.spec_id,
+                                        "rev": rev,
+                                        "delta": delta,
+                                        "argv": vec![
+                                            "spec".into(),
+                                            "approve".into(),
+                                            "--worktree".into(),
+                                            wt.to_string(),
+                                            "--run".into(),
+                                            run_id.to_string(),
+                                            "--spec-rev".into(),
+                                            rev.to_string(),
+                                            "--".into(),
+                                            item.spec_id.clone(),
+                                        ],
+                                    }));
+                                }
+                            }
+                        }
+                        let answered = af_core::decisions::answers(records);
+                        let opened_all = af_core::decisions::opened(records);
+                        for (_, opened) in opened_all {
+                            if answered.contains_key(opened.id.as_str()) {
+                                continue;
+                            }
+                            if opened.options.is_empty() {
+                                actions.push(json!({
+                                    "op": "decide",
+                                    "decision": opened.id,
+                                    "question": opened.question,
+                                    "choices": [],
+                                    "input": "text",
+                                    "argv": [
+                                        "decision",
+                                        "answer",
+                                        "--worktree",
+                                        wt,
+                                        "--run",
+                                        run_id,
+                                        "--id",
+                                        opened.id,
+                                        "--text-stdin",
+                                    ],
+                                }));
+                            } else {
+                                let choices: Vec<Value> = opened
+                                    .options
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, opt)| {
+                                        let opt_str = (idx + 1).to_string();
+                                        json!({
+                                            "label": opt,
+                                            "argv": vec![
+                                                "decision".into(),
+                                                "answer".into(),
+                                                "--worktree".into(),
+                                                wt.to_string(),
+                                                "--run".into(),
+                                                run_id.to_string(),
+                                                "--option".into(),
+                                                opt_str,
+                                                "--if-unanswered".into(),
+                                                "--".into(),
+                                                opened.id.clone(),
+                                            ],
+                                        })
+                                    })
+                                    .collect();
+                                actions.push(json!({
+                                    "op": "decide",
+                                    "decision": opened.id,
+                                    "question": opened.question,
+                                    "choices": choices,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+
             runs_json.push(json!({
                 "run": run_id,
                 "desired": analysis.desired,
@@ -1101,6 +1350,9 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
                 "request_id": analysis.request_id,
                 "attempt": analysis.attempt,
                 "waiting_on": analysis.waiting_on,
+                "worktree": validated_worktree,
+                "actions": actions,
+                "next_command": next_cmd_val,
                 "scope": {
                     "frozen": scope_view.frozen,
                     "leaves": leaves_json,
@@ -1115,17 +1367,17 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         }
     }
 
-    let guard_ok = control::request_guard_is_valid(&common);
+    let guard_ok = control::request_guard_is_valid(common);
     let mut requests_json = Vec::new();
     for req_id in &ctl_state.request_order {
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
             continue;
         };
-        if probe_genesis_ro(&common, &req.run) != GenesisProbe::Absent {
+        if probe_genesis_ro(common, &req.run) != GenesisProbe::Absent {
             continue;
         }
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = control::pending_for_request(&common, req, cancelled, true);
+        let pending = control::pending_for_request(common, req, cancelled, true);
         let mut recovery = Vec::new();
         if !pending.is_empty() && guard_ok {
             recovery.push("guard");
@@ -1156,7 +1408,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         if req.origin.is_empty() {
             continue;
         }
-        let has_genesis = probe_genesis_ro(&common, &req.run) != GenesisProbe::Absent;
+        let has_genesis = probe_genesis_ro(common, &req.run) != GenesisProbe::Absent;
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
         let cs = if has_genesis {
             run_card_states.get(&req.run).copied().unwrap_or("IDLE")
@@ -1167,9 +1419,15 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
                 ..CardStateInput::default()
             })
         };
+        let card_key = if req.origin.starts_with("run:") {
+            format!("origin:{}", req.origin)
+        } else {
+            req.origin.clone()
+        };
         cards_by_origin.insert(
             req.origin.clone(),
             json!({
+                "key": card_key,
                 "origin": req.origin,
                 "request_id": req.request_id,
                 "run": if has_genesis { Some(&req.run) } else { None },
@@ -1177,12 +1435,44 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             }),
         );
     }
-    let cards: Vec<Value> = cards_by_origin.into_values().collect();
-    let prs = build_prs_view(&ctl_state);
+    let mut cards: Vec<Value> = cards_by_origin.into_values().collect();
+    let mut seen_keys: BTreeSet<String> = cards
+        .iter()
+        .filter_map(|c| c.get("key").and_then(|k| k.as_str()).map(str::to_owned))
+        .collect();
+    let origin_runs: BTreeSet<String> = cards
+        .iter()
+        .filter_map(|c| c.get("run").and_then(|r| r.as_str()).map(str::to_owned))
+        .collect();
+
+    for run_id in all_run_ids {
+        if !origin_runs.contains(run_id.as_str()) {
+            let req_meta = ctl_state.request_for_run(run_id);
+            let req_origin = req_meta.map(|r| r.origin.as_str()).unwrap_or("");
+            let originless = run_origins
+                .get(run_id)
+                .is_some_and(|o| o.as_deref().is_none_or(str::is_empty));
+            if req_origin.is_empty() && originless {
+                let card_key = format!("run:{run_id}");
+                if let Some(&cs) = run_card_states.get(run_id)
+                    && seen_keys.insert(card_key.clone())
+                {
+                    cards.push(json!({
+                        "key": card_key,
+                        "origin": Value::Null,
+                        "request_id": req_meta.map(|r| &r.request_id),
+                        "run": run_id,
+                        "card_state": cs,
+                    }));
+                }
+            }
+        }
+    }
+    let prs = build_prs_view(ctl_state);
     let scope_top = template_scope_ro();
     let self_info = control::self_info_json();
 
-    let body = json!({
+    json!({
         "schema": BOARD_SCHEMA,
         "runs": runs_json,
         "requests": requests_json,
@@ -1190,13 +1480,83 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         "prs": prs,
         "scope": scope_top,
         "self": self_info,
-    });
-    Ok((crate::line(&body), 0))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_runs_only_emit_cards_with_control_provenance() {
+        let tmp =
+            std::env::temp_dir().join(format!("af-board-corrupt-origin-{}", std::process::id()));
+        let common = tmp.join(".git");
+        fs::create_dir_all(&common).unwrap();
+        let lock = control::TimedLock::acquire(
+            &control::control_lock_path(&common),
+            "test",
+            Duration::from_secs(5),
+            control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        let missing = "0196f3a0-1111-7222-8333-999999999991";
+        let tagged = "0196f3a0-1111-7222-8333-999999999992";
+        let originless = "0196f3a0-1111-7222-8333-999999999993";
+        let intent_only = "0196f3a0-1111-7222-8333-999999999994";
+        for run in [missing, tagged, originless] {
+            let dir = common.join("agent-flow/runs").join(run);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("ledger.jsonl"),
+                b"{\"type\":\"run.created\"}\n{corrupt\n",
+            )
+            .unwrap();
+        }
+        for (id, run, origin) in [
+            ("0196f3a0-1111-7222-8333-444444444441", tagged, "card:known"),
+            ("0196f3a0-1111-7222-8333-444444444442", originless, ""),
+        ] {
+            control::append_under_lock(
+                &common,
+                &lock,
+                "start.requested",
+                json!({"request_id": id, "run": run, "origin": origin, "by": "human"}),
+            )
+            .unwrap();
+        }
+        drop(lock);
+        fs::create_dir_all(common.join("agent-flow/runs").join(intent_only)).unwrap();
+        assert!(
+            scope::publish_abort_intent(&common, intent_only, af_core::record::AbortCause::User)
+                .unwrap()
+        );
+        let board =
+            build_board_for_repo(&tmp, &common, &crate::lifecycle::Select::default()).unwrap();
+        let runs = board["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 4);
+        assert_eq!(
+            runs.iter()
+                .filter(|row| row["desired"] == "unknown")
+                .count(),
+            3
+        );
+        assert!(
+            runs.iter()
+                .any(|row| row["run"] == intent_only && row["desired"] == "aborted")
+        );
+        let cards = board["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 2);
+        assert!(cards.iter().any(|card| {
+            card["key"] == "card:known" && card["origin"] == "card:known" && card["run"] == tagged
+        }));
+        assert!(cards.iter().any(|card| {
+            card["key"] == format!("run:{originless}")
+                && card["origin"].is_null()
+                && card["run"] == originless
+        }));
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     fn base_live() -> CardStateInput {
         CardStateInput {
@@ -1377,5 +1737,266 @@ mod tests {
         fs::remove_file(run_dir.join("guard.pid")).unwrap();
         assert!(pending_run_cleanups_ro(&leader, &common).is_empty());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_replaced_worktree_clears_worktree_actions_and_next_command() {
+        let tmp = std::env::temp_dir().join(format!("af-board-legacy-ws-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let leader = tmp.join("leader");
+        fs::create_dir_all(&leader).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| -> std::process::Output {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+
+        git(&leader, &["init", "-b", "main"]);
+        fs::write(leader.join("README.md"), "init\n").unwrap();
+        git(&leader, &["add", "README.md"]);
+        git(&leader, &["commit", "-m", "init"]);
+
+        let common = af_git::common_dir(&leader).unwrap();
+        let base_out = git(&leader, &["rev-parse", "HEAD"]);
+        let base_oid = String::from_utf8_lossy(&base_out.stdout).trim().to_owned();
+        let run_id = "0192f3a4-5b6c-7000-8000-000000000099";
+        let ws_name = format!("int-{run_id}");
+        let ws_path = tmp.join(&ws_name);
+        let ws_str = ws_path.to_string_lossy().into_owned();
+        git(
+            &leader,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &ws_name,
+                "--no-track",
+                &ws_str,
+                &base_oid,
+            ],
+        );
+
+        let orig_reg = af_boundary::repo::registration(&common, &ws_path).expect("registered");
+
+        let rec = |kind: &str, payload: Value| -> serde_json::Map<String, Value> {
+            json!({
+                "ts": "2025-01-01T00:00:00Z",
+                "type": kind,
+                "run": run_id,
+                "schema": 1,
+                "actor": {"kind": "controller"},
+                "payload": payload,
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+
+        let created = rec(
+            "run.created",
+            json!({
+                "kit_version": crate::VERSION,
+                "render_format": "1",
+                "pricing_digest": "d",
+                "prompt_protocol_digest": "d",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": base_oid,
+                "cost": {"coverage": "controller_spawned_only"},
+                "security_digest": "S",
+                "principal": "harness",
+            }),
+        );
+        let limits = rec(
+            "policy.pinned",
+            json!({
+                "max_attempts": 3,
+                "max_plan_revs": 2,
+                "review_rounds_max": 3,
+                "max_plan_submissions": 5,
+                "max_revisions": 3,
+                "max_revision_acks": 2,
+                "max_node_invocations": null,
+                "provider_retry": {"max": 3, "backoff_s": [1]},
+                "verify": {"rerun_on_fail": 1},
+                "changed_paths_max": 10,
+            }),
+        );
+        let digest = af_core::graph::expand(&af_core::graph::core_stage1()).digest();
+        let bundle = rec(
+            "bundle.pinned",
+            json!({
+                "graph": {
+                    "id": "core-stage1",
+                    "version": 1,
+                    "digest_source": "d",
+                    "digest_expanded": digest,
+                    "treatment_digest": "d",
+                    "subgraphs": {},
+                    "node_types": {},
+                    "prompts": {},
+                    "loader_format": "1",
+                    "source": null,
+                    "eval_status": "candidate",
+                    "selected_by": "explicit",
+                },
+                "team": null,
+                "skills": {},
+                "skills_placements": {},
+                "profile": {
+                    "stacks": [],
+                    "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                    "detect_rules_digest": "d",
+                    "stacks_declaration_digest": "d",
+                    "effective_digest": "d",
+                },
+            }),
+        );
+        let observed = rec(
+            "leader.observed",
+            json!({
+                "observation_seq": 1,
+                "head": {"old": base_oid, "new": base_oid, "branch": "refs/heads/main"},
+                "status_paths": [],
+                "security_digest": "S",
+                "report_digest": "R1",
+            }),
+        );
+        let ws_alloc = rec(
+            "ws.allocated",
+            json!({
+                "ws": ws_name,
+                "kind": "integration",
+                "path": ws_str,
+                "branch": format!("refs/heads/{ws_name}"),
+                "base_oid": base_oid,
+                "host_registrations": null,
+            }),
+        );
+        let decision_opened = rec(
+            "decision.opened",
+            json!({
+                "id": "d2",
+                "question": "Free text?",
+                "options": [],
+                "blocking": true,
+                "handoff_seq": 1,
+            }),
+        );
+
+        let mut bytes = af_core::ledger::seal_genesis(run_id, created).unwrap();
+        for item in [limits, bundle, observed, ws_alloc, decision_opened] {
+            let line = af_core::ledger::seal_next(&bytes, run_id, item).unwrap();
+            bytes.extend_from_slice(&line);
+        }
+        let run_dir = common.join("agent-flow").join("runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("ledger.jsonl"), &bytes).unwrap();
+
+        let claim_bytes = crate::claim::body(run_id, &ws_name, &ws_path, &orig_reg, 5);
+        crate::claim::publish(&leader, run_id, &claim_bytes).unwrap();
+
+        let select = crate::lifecycle::Select::default();
+        let board_row = || {
+            let board = build_board_for_repo(&leader, &common, &select).unwrap();
+            board["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["run"] == json!(run_id))
+                .unwrap()
+                .clone()
+        };
+        let assert_unavailable = || {
+            let row = board_row();
+            assert_eq!(row["worktree"], Value::Null);
+            assert_eq!(row["actions"], json!([]));
+            assert_eq!(row["next_command"], Value::Null);
+        };
+        let row_before = board_row();
+        assert_eq!(row_before["worktree"], json!(ws_str));
+        let next_before = row_before["next_command"].as_array().unwrap();
+        assert!(next_before.contains(&json!("--worktree")));
+        assert!(next_before.contains(&json!(ws_str)));
+        let decide_action = row_before["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["op"] == "decide" && a["decision"] == "d2")
+            .unwrap();
+        assert_eq!(decide_action["choices"], json!([]));
+        assert_eq!(decide_action["input"], json!("text"));
+        assert_eq!(
+            decide_action["argv"],
+            json!([
+                "decision",
+                "answer",
+                "--worktree",
+                ws_str,
+                "--run",
+                run_id,
+                "--id",
+                "d2",
+                "--text-stdin",
+            ])
+        );
+
+        let reverse = common
+            .join("worktrees")
+            .join(&orig_reg.entry)
+            .join("gitdir");
+        for pointer in [ws_path.join(".git"), reverse] {
+            let saved = pointer.with_extension("saved");
+            fs::rename(&pointer, &saved).unwrap();
+            fs::create_dir(&pointer).unwrap();
+            assert_unavailable();
+            fs::remove_dir(&pointer).unwrap();
+            std::os::unix::fs::symlink(&saved, &pointer).unwrap();
+            assert_unavailable();
+            fs::remove_file(&pointer).unwrap();
+            fs::write(&pointer, [0xff]).unwrap();
+            assert_unavailable();
+            let mut oversized = fs::read(&saved).unwrap();
+            oversized.resize(4097, b'\n');
+            fs::write(&pointer, oversized).unwrap();
+            assert_unavailable();
+            fs::rename(&saved, &pointer).unwrap();
+            let restored = board_row();
+            for key in ["worktree", "actions", "next_command"] {
+                assert_eq!(restored[key], row_before[key]);
+            }
+        }
+        assert_eq!(fs::read(run_dir.join("ledger.jsonl")).unwrap(), bytes);
+
+        let repl_wt = tmp.join("repl_wt");
+        let repl_str = repl_wt.to_string_lossy().into_owned();
+        git(
+            &leader,
+            &["worktree", "add", "-b", "repl", &repl_str, &base_oid],
+        );
+        git(&leader, &["worktree", "remove", "--force", &ws_str]);
+        git(&leader, &["worktree", "move", &repl_str, &ws_str]);
+        let new_reg = af_boundary::repo::registration(&common, &ws_path).expect("re-registered");
+        assert_ne!(new_reg.ino, orig_reg.ino);
+
+        assert_unavailable();
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

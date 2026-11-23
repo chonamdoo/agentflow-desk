@@ -931,8 +931,10 @@ def p2_no_residue(
             if (run_dir / name).exists():
                 return False, f"residue {name} in {run_dir}"
         for entry in run_dir.iterdir():
-            if entry.name.endswith(".owner") or (
-                entry.name.startswith("abort.intent.") and entry.name.endswith(".tmp")
+            if (
+                entry.name.endswith(".owner")
+                or (entry.name.startswith("abort.intent.") and entry.name.endswith(".tmp"))
+                or re.fullmatch(r"\.ledger\.jsonl\.tmp-[1-9][0-9]*-[0-9]+", entry.name)
             ):
                 return False, f"residue {entry.name} in {run_dir}"
         scope_dir = run_dir / "scope"

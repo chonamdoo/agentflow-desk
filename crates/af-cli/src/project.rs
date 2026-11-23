@@ -79,26 +79,45 @@ pub fn task(records: &[Record]) -> Option<String> {
 
 /// `next_command` (§5: pause/running → `continue`, blocked·drift → read-only
 /// `status`; terminal runs have none).
-pub fn next_command(ws: &str, decision: &Decision) -> Option<String> {
+pub fn next_command(run: &str, ws: &str, decision: &Decision) -> Option<String> {
+    next_command_argv(run, Some(ws), decision).map(|args| format!("af {}", args.join(" ")))
+}
+
+pub fn next_command_argv(run: &str, ws: Option<&str>, decision: &Decision) -> Option<Vec<String>> {
     match decision {
         Decision::Done
         | Decision::Wait {
             on: af_core::WaitOn::RunAborted,
         } => None,
-        Decision::Blocked(Blocked::Budget) => Some(format!("af abort --worktree {ws}")),
-        Decision::Blocked(Blocked::BudgetUnknown) => Some(format!("af continue --worktree {ws}")),
+        Decision::Blocked(Blocked::Budget) => {
+            Some(vec!["abort".to_owned(), "--run".to_owned(), run.to_owned()])
+        }
+        Decision::Blocked(Blocked::BudgetUnknown) => Some(vec![
+            "continue".to_owned(),
+            "--worktree".to_owned(),
+            ws?.to_owned(),
+        ]),
         Decision::Blocked(_)
         | Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending | af_core::WaitOn::UserDecisionPending,
-        } => Some(format!("af status --worktree {ws}")),
-        _ => Some(format!("af continue --worktree {ws}")),
+        } => Some(vec![
+            "status".to_owned(),
+            "--worktree".to_owned(),
+            ws?.to_owned(),
+        ]),
+        _ => Some(vec![
+            "continue".to_owned(),
+            "--worktree".to_owned(),
+            ws?.to_owned(),
+        ]),
     }
 }
 
-/// `approval_command` with the token of the recorded status report or of a
-/// `revision_cap` with acks left (the two 1a approvals; the caller computes
-/// the token only when one is due).
-pub fn approval_command(ws: &str, decision: &Decision, token: Option<&str>) -> Option<String> {
+pub fn approval_command_argv(
+    ws: &str,
+    decision: &Decision,
+    token: Option<&str>,
+) -> Option<Vec<String>> {
     match (decision, token) {
         (Decision::Blocked(Blocked::LeaderStatusDrift | Blocked::RevisionCap), Some(token))
         | (
@@ -106,9 +125,22 @@ pub fn approval_command(ws: &str, decision: &Decision, token: Option<&str>) -> O
                 on: af_core::WaitOn::UserDecisionPending,
             },
             Some(token),
-        ) => Some(format!("af continue --worktree {ws} --approve {token}")),
+        ) => Some(vec![
+            "continue".to_owned(),
+            "--worktree".to_owned(),
+            ws.to_owned(),
+            "--approve".to_owned(),
+            token.to_owned(),
+        ]),
         _ => None,
     }
+}
+
+/// `approval_command` with the token of the recorded status report or of a
+/// `revision_cap` with acks left (the two 1a approvals; the caller computes
+/// the token only when one is due).
+pub fn approval_command(ws: &str, decision: &Decision, token: Option<&str>) -> Option<String> {
+    approval_command_argv(ws, decision, token).map(|args| format!("af {}", args.join(" ")))
 }
 
 /// The figure-out report waiting for the person (proposal figure-out-graph
@@ -217,8 +249,13 @@ fn decision_detail(ws: &str, records: &[Record]) -> Option<String> {
     ))
 }
 
-pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
-    let own = decision_own_detail(ws, records, decision);
+pub(crate) fn detail(
+    run: &str,
+    ws: &str,
+    records: &[Record],
+    decision: &Decision,
+) -> Option<String> {
+    let own = decision_own_detail(run, ws, records, decision);
     // A fan-out run (proposal parallel-fanout §10.3 F3·F8, R11 §4.1): a
     // pending SPEC delta names its recorder command whatever else the run
     // shows — a block of its own (`int_moved`) included; the wait and the CI
@@ -248,11 +285,12 @@ pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Optio
 /// fan-out run's `status_json.detail` adds; the live-state block shows that
 /// on its own `pending:` line).
 pub(crate) fn decision_own_detail(
+    run: &str,
     ws: &str,
     records: &[Record],
     decision: &Decision,
 ) -> Option<String> {
-    let base = own_detail(ws, records, decision);
+    let base = own_detail(run, ws, records, decision);
     if !matches!(decision, Decision::Blocked(_)) {
         return base;
     }
@@ -295,12 +333,12 @@ fn with_closed(
     })
 }
 
-fn own_detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
+fn own_detail(run: &str, ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
     match decision {
         Decision::Blocked(Blocked::Budget) => {
             return Some(format!(
                 "the immutable controller launch allowance cannot admit another batch; \
-                 run `af abort --worktree {ws}`; a new run is a user decision, \
+                 run `af abort --run {run}`; a new run is a user decision, \
                  and does not change this run's recorded costs"
             ));
         }
@@ -498,10 +536,10 @@ pub fn status_json(
         "task": task(records),
         "current_phase": phase(records, decision),
         "reason": reason_word(decision),
-        "detail": detail(ws, records, decision),
+        "detail": detail(run, ws, records, decision),
         "required_artifact": null,
         "report": report(records, decision),
-        "next_command": next_command(ws, decision),
+        "next_command": next_command(run, ws, decision),
         "approval_command": approval_command(ws, decision, token),
     });
     if let Some(limit) = budget_enforcement(records) {
@@ -704,5 +742,53 @@ mod closed_tests {
             "{both}"
         );
         assert!(!both.contains("cannot finish"), "{both}");
+    }
+
+    #[test]
+    fn next_command_argv_roundtrip() {
+        use af_core::{Blocked, Decision, WaitOn};
+
+        let run = "0192f3a4-5b6c-7000-8000-000000000001";
+        let ws = format!("int-{run}");
+        assert!(super::next_command(run, &ws, &Decision::Done).is_none());
+        assert!(super::next_command_argv(run, Some(&ws), &Decision::Done).is_none());
+        for (decision, expected) in [
+            (Decision::Blocked(Blocked::Budget), ["abort", "--run", run]),
+            (
+                Decision::Blocked(Blocked::BudgetUnknown),
+                ["continue", "--worktree", ws.as_str()],
+            ),
+            (
+                Decision::Wait {
+                    on: WaitOn::UserDecisionPending,
+                },
+                ["status", "--worktree", ws.as_str()],
+            ),
+        ] {
+            let argv = super::next_command_argv(run, Some(&ws), &decision).unwrap();
+            let argv: Vec<_> = argv.iter().map(String::as_str).collect();
+            let text = super::next_command(run, &ws, &decision).unwrap();
+            let mut text = text.split_whitespace();
+            assert_eq!(text.next(), Some("af"));
+            for words in [argv, text.collect()] {
+                assert_eq!(words, expected);
+                let args = &words[1..];
+                match words[0] {
+                    "abort" => {
+                        let parsed = crate::lifecycle::parse_abort(args).unwrap();
+                        assert_eq!(parsed.select.run.as_deref(), Some(run));
+                    }
+                    "continue" => {
+                        let parsed = crate::lifecycle::parse_continue(args).unwrap();
+                        assert_eq!(parsed.select.worktree.as_deref(), Some(ws.as_str()));
+                    }
+                    "status" => {
+                        let parsed = crate::lifecycle::parse_status(args).unwrap();
+                        assert_eq!(parsed.select.worktree.as_deref(), Some(ws.as_str()));
+                    }
+                    command => panic!("unexpected command {command}"),
+                }
+            }
+        }
     }
 }

@@ -163,7 +163,7 @@ pub fn block(dir: &RunDir, run: &str, ws: &str, records: &[Record]) -> String {
         attempt.as_deref().unwrap_or("-"),
         decision_word(&decision),
     );
-    let detail = crate::project::decision_own_detail(ws, records, &decision);
+    let detail = crate::project::decision_own_detail(run, ws, records, &decision);
     if let Some(detail) = &detail {
         out.push_str(&format!("detail: {}\n", cut(&one_line(detail), DETAIL_MAX)));
     }
@@ -194,7 +194,7 @@ pub fn block(dir: &RunDir, run: &str, ws: &str, records: &[Record]) -> String {
     out.push_str(&format!("allowed now: {verbs}; {RECOVERY}\n"));
     out.push_str(&format!(
         "next: {}\n",
-        crate::project::next_command(ws, &decision).unwrap_or_else(|| "none".to_owned())
+        crate::project::next_command(run, ws, &decision).unwrap_or_else(|| "none".to_owned())
     ));
     if let Some(lines) = checkpoint(dir, records) {
         out.push_str(&lines);
