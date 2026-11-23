@@ -242,6 +242,44 @@ def test_a_damaged_ledger_ends_with_its_terminal_marker_everywhere(af_bin: Path,
     assert json.loads((run.ledger.parent / "aborted.json").read_text()) == marker
 
 
+def test_an_unreadable_regular_ledger_is_io_and_resumes_after_env_fix(af_bin: Path, tmp_path: Path):
+    """Issue #145: an EACCES regular ledger surfaces as Blocked::Io (`resume_closed` [`env`, `continue`]), not `ledger_corrupt`, and resumes cleanly once readable again."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, _base())
+    before_row = _status_row(af_bin, repo, run.run)
+    raw = run.ledger.read_bytes()
+    run.ledger.chmod(0)
+    try:
+        assert not os.access(run.ledger, os.R_OK), "test requires non-root user so mode 000 denies read"
+        row = _status_row(af_bin, repo, run.run)
+        assert row["active"] is True, row
+        assert row["tail"] is None, row
+        assert row["decision"] == {"decision": "blocked", "reason": "io"}, row
+        assert row["recovery"]["class"] == rm.RESUME, row
+        assert row["recovery"]["exits"] == ["env", "continue"], row
+        assert row["recovery"].get("state") != "ledger_corrupt", row
+        assert "cannot read ledger" in row["recovery"].get("detail", ""), row
+
+        refused = subprocess.run([str(af_bin), "install", "--ci"], cwd=repo, capture_output=True, text=True,
+                                 env=gh.env(repo.parent), timeout=60, check=False)
+        assert refused.returncode == 2 and run.run in refused.stderr, refused.stdout + refused.stderr
+
+        aborted = gh.af(af_bin, repo, "abort", "--run", run.run)
+        assert aborted.returncode == 1, aborted.stdout + aborted.stderr
+        assert "cannot read ledger" in aborted.stderr, aborted.stderr
+        assert not (run.ledger.parent / "aborted.json").exists()
+    finally:
+        run.ledger.chmod(0o600)
+
+    assert run.ledger.read_bytes() == raw
+    restored = _status_row(af_bin, repo, run.run)
+    assert restored == before_row, restored
+    resumed = run.cont()
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    cont_body = json.loads(resumed.stdout.splitlines()[0])
+    assert cont_body["decision"]["decision"] != "blocked", cont_body
+
+
 def _start_time(pid: int) -> int:
     stat = Path(f"/proc/{pid}/stat").read_text()
     return int(stat.rsplit(")", 1)[1].split()[19])
