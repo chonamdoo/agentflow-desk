@@ -1008,6 +1008,36 @@ pub fn current_user_login_shell() -> Option<String> {
     }
 }
 
+pub fn named_user_home(login: &str) -> Option<std::path::PathBuf> {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    let login = CString::new(login).ok()?;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = [0u8; 16 * 1024];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: getpwnam_r에 유효한 쓰기 버퍼를 넘기고, 성공한 조회의 홈 경로만 버퍼가 살아 있는 동안 복사한다.
+    unsafe {
+        if libc::getpwnam_r(
+            login.as_ptr(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        ) != 0
+            || result.is_null()
+            || (*result).pw_dir.is_null()
+        {
+            return None;
+        }
+        let path = PathBuf::from(OsStr::from_bytes(
+            CStr::from_ptr((*result).pw_dir).to_bytes(),
+        ));
+        path.is_absolute().then_some(path)
+    }
+}
+
 /// Whether an interrupt arrived since the handlers were installed.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)

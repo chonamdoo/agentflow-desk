@@ -270,10 +270,10 @@ args = sys.argv[2:]
 pr = json.loads(path.read_text(encoding="utf-8"))
 
 if args[:1] == ["api"]:
-    if args[1:5] != ["--hostname", "github.com", "graphql", "-f"] or "mergeQueue" not in args[5]:
-        sys.exit("unexpected merge queue preflight")
     pr.setdefault("preflights", []).append(args)
     path.write_text(json.dumps(pr), encoding="utf-8")
+    if args[1:5] != ["--hostname", "github.com", "graphql", "-f"] or "mergeQueue" not in args[5]:
+        sys.exit("unexpected merge queue preflight")
     mode = os.environ.get("GH_QUEUE_MODE")
     if mode == "unavailable":
         sys.exit("queue status unavailable")
@@ -642,7 +642,7 @@ def test_merge_refuses_sha_not_done(tmp_path: Path):
     )
     assert res.returncode == 2, res.stdout + res.stderr
     assert "sha_mismatch" in res.stderr
-    assert _read_pr(pr)["calls"] == []
+    assert _read_pr(pr) == {"state": "OPEN", "headRefOid": done_sha, "calls": []}
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
 
 

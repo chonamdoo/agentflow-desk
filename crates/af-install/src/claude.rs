@@ -315,6 +315,15 @@ pub fn shell_words(command: &str) -> Option<Vec<String>> {
     )
 }
 
+fn has_unquoted_home_prefix(rest: &str) -> bool {
+    !rest.starts_with("-/")
+        && rest
+            .bytes()
+            .take(256)
+            .find(|byte| !byte.is_ascii_alphanumeric() && !b"_.-".contains(byte))
+            == Some(b'/')
+}
+
 pub fn shell_words_with_home_prefix(command: &str) -> Option<Vec<(String, bool)>> {
     let mut words = Vec::new();
     let mut current = String::new();
@@ -361,7 +370,7 @@ pub fn shell_words_with_home_prefix(command: &str) -> Option<Vec<(String, bool)>
             }
             other => {
                 if !in_word && other == '~' {
-                    home_prefix = chars.as_str().starts_with('/');
+                    home_prefix = has_unquoted_home_prefix(chars.as_str());
                 }
                 in_word = true;
                 current.push(other);

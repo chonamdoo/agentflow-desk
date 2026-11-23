@@ -1,6 +1,7 @@
 //! `af publish --run <id> [--base <branch>] [--draft]` — K20 PR publisher
 //! (CONTRACTS.md §3.8, §2.2 `pr.opened`, Design Change #62).
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -316,12 +317,64 @@ fn configured_ssh_executable(executable: &Path, leader: &Path) -> Option<PathBuf
     (selected == expected).then_some(selected)
 }
 
-fn ssh_option_with_separate_value(word: &str) -> Option<u8> {
+fn ssh_option_with_value(word: &str) -> Option<(usize, u8)> {
     let flags = word.strip_prefix('-')?.as_bytes();
     let index = flags
         .iter()
         .position(|flag| b"BbcDEeFIiJLlmOoPpQRSWw".contains(flag))?;
-    (index + 1 == flags.len()).then_some(flags[index])
+    Some((index + 1, flags[index]))
+}
+
+fn expand_ssh_config_home(value: &str) -> Option<OsString> {
+    let (login, suffix) = value.strip_prefix('~')?.split_once('/')?;
+    let mut path = if login.is_empty() {
+        std::env::var_os("HOME")?
+    } else {
+        let Some(home) = af_sandbox::supervise::named_user_home(login) else {
+            return Some(value.into());
+        };
+        home.into_os_string()
+    };
+    path.push("/");
+    path.push(suffix);
+    Some(path)
+}
+
+fn add_ssh_probe_options(cmd: &mut Command, options: &[(String, bool)]) -> Option<()> {
+    let mut options = options.iter();
+    let mut destination_seen = false;
+    while let Some((word, _)) = options.next() {
+        let positional = !word.starts_with('-') || word == "-";
+        if word == "--" || (destination_seen && positional) {
+            cmd.arg(word).args(options.map(|(word, _)| word));
+            break;
+        }
+        destination_seen |= positional;
+        let Some((index, option)) = ssh_option_with_value(word) else {
+            cmd.arg(word);
+            continue;
+        };
+        let separate_value = index + 1 == word.len();
+        if option == b'E' {
+            if separate_value {
+                options.next()?;
+            }
+            if index > 1 {
+                cmd.arg(&word[..index]);
+            }
+            continue;
+        }
+        cmd.arg(word);
+        if separate_value {
+            let (value, home_prefix) = options.next()?;
+            if option == b'F' && *home_prefix {
+                cmd.arg(expand_ssh_config_home(value)?);
+            } else {
+                cmd.arg(value);
+            }
+        }
+    }
+    Some(())
 }
 
 fn ssh_command_for_alias(git_bin: &Path, ssh_bin: &Path, leader: &Path) -> Option<Command> {
@@ -364,24 +417,7 @@ fn ssh_command_for_alias(git_bin: &Path, ssh_bin: &Path, leader: &Path) -> Optio
         let ((executable, _), options) = words.split_first()?;
         let mut cmd = Command::new(configured_ssh_executable(Path::new(executable), leader)?);
         cmd.arg("-G");
-        let mut pending_option = None;
-        let mut parsing_options = true;
-        for (word, home_prefix) in options {
-            let option = pending_option.take();
-            if option == Some(b'F') && *home_prefix {
-                let mut path = std::env::var_os("HOME")?;
-                path.push(word.strip_prefix('~')?);
-                cmd.arg(path);
-            } else {
-                cmd.arg(word);
-            }
-            if parsing_options && option.is_none() {
-                parsing_options = word.starts_with('-') && !matches!(word.as_str(), "-" | "--");
-                if parsing_options {
-                    pending_option = ssh_option_with_separate_value(word);
-                }
-            }
-        }
+        add_ssh_probe_options(&mut cmd, options)?;
         return Some(cmd);
     }
     let executable = match std::env::var_os("GIT_SSH") {
@@ -1559,8 +1595,36 @@ mod tests {
     fn resolve_origin_push_slug_requires_github_ssh_alias() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("af-pub-ssh-alias-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let Some(dir) = std::env::var_os("AF_PUBLISH_SSH_FIXTURE").map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("af-pub-ssh-alias-{}", std::process::id()));
+            let path = std::env::var_os("PATH").unwrap();
+            let path = std::env::join_paths(
+                std::iter::once(dir.join("bin")).chain(std::env::split_paths(&path)),
+            )
+            .unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "publish::tests::resolve_origin_push_slug_requires_github_ssh_alias",
+                ])
+                .env_clear()
+                .env("AF_PUBLISH_SSH_FIXTURE", &dir)
+                .env("PATH", path)
+                .env("HOME", dir.join("home"))
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        };
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .args(args)
@@ -1568,8 +1632,9 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{args:?} -> {out:?}");
+            out.stdout
         };
-        let ssh_bin = dir.join("fixture-ssh");
+        let ssh_bin = dir.join("bin/ssh");
         let ssh_config = dir.join("ssh_config");
         let calls = dir.join("calls");
         std::fs::write(
@@ -1579,7 +1644,32 @@ mod tests {
         .unwrap();
         std::fs::write(
             &ssh_bin,
-            "#!/bin/sh\nprintf 'ssh\\n' >> \"${0%/*}/calls\"\n[ \"$1\" = -G ] && [ \"$4\" = \"git-receive-pack 'example/repo.git'\" ] || exit 1\nexec ssh -F \"${0%/*}/ssh_config\" \"$@\"\n",
+            r#"#!/bin/sh
+fixture=${0%/bin/ssh}
+printf 'ssh\n' >> "$fixture/calls"
+printf '%s\n' "$@" > "$fixture/argv"
+[ "$1" = -G ] && [ "$SHELL" = /dev/null ] || exit 1
+config=$fixture/ssh_config
+while getopts 'G4vE:F:o:' flag; do
+    case $flag in
+        E) [ "$OPTARG" = "$fixture/probe.log" ] && : > "$OPTARG" ;;
+        F) config=$OPTARG ;;
+        G|4|v|o) ;;
+        *) exit 1 ;;
+    esac
+done
+shift "$((OPTIND - 1))"
+printf '%s\n' "$config" > "$fixture/config-arg"
+[ "$2" = "git-receive-pack 'example/repo.git'" ] || exit 1
+[ "$config" -ef "$fixture/ssh_config" ] || [ "$config" -ef "$fixture/ssh config" ] || exit 1
+awk -v host="${1#git@}" '
+    $1 == "Match" { exit 1 }
+    $1 == "Host" { selected = ($2 == host) }
+    selected && $1 == "HostName" { print "hostname " $2; matched = 1 }
+    selected && $1 == "Port" { port = $2 }
+    END { if (!matched) exit 1; print "port " (port ? port : 22) }
+' "$config"
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1614,6 +1704,28 @@ mod tests {
         let config = af_install::claude::shell_quote(ssh_config.to_str().unwrap());
         git(&["config", "core.sshCommand", &format!("ssh -F {config}")]);
         assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+        let log = dir.join("probe.log");
+        let log_arg = af_install::claude::shell_quote(log.to_str().unwrap());
+        for (option, retained) in [
+            (format!("-E {log_arg}"), None),
+            (format!("-E{log_arg}"), None),
+            (format!("-vE {log_arg}"), Some("-v")),
+            (format!("-4vE{log_arg}"), Some("-4v")),
+        ] {
+            let command = format!("ssh -F {config} -o 'SendEnv -E' {option}");
+            git(&["config", "core.sshCommand", &command]);
+            assert_eq!(resolve(), Ok(Some("example/repo".to_owned())), "{option}");
+            assert!(!log.exists(), "{option}");
+            let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
+            let mut args = vec!["-G", "-F", ssh_config.to_str().unwrap(), "-o", "SendEnv -E"];
+            args.extend(retained);
+            args.extend(["--", "github-443", "git-receive-pack 'example/repo.git'"]);
+            assert_eq!(argv.lines().collect::<Vec<_>>(), args, "{option}");
+            assert_eq!(
+                git(&["config", "--get", "core.sshCommand"]),
+                format!("{command}\n").as_bytes(),
+            );
+        }
         let home_config = format!(
             "~/{}{}",
             "../".repeat(32),
@@ -1647,6 +1759,30 @@ mod tests {
         ] {
             git(&["config", "core.sshCommand", &format!("ssh -F {literal}")]);
             assert_eq!(resolve().unwrap_err().1, 1, "{literal}");
+        }
+        let user = Command::new("id").arg("-un").output().unwrap();
+        assert!(user.status.success());
+        let login = std::str::from_utf8(&user.stdout).unwrap().trim();
+        let named_config = home_config.replacen('~', &format!("~{login}"), 1);
+        git(&[
+            "config",
+            "core.sshCommand",
+            &format!("ssh -F {named_config}"),
+        ]);
+        assert_eq!(resolve(), Ok(Some("example/repo".to_owned())));
+        for literal in [
+            format!("'{named_config}'"),
+            format!("\"{named_config}\""),
+            format!("\\{named_config}"),
+            home_config.replacen('~', &format!("~'{login}'"), 1),
+            home_config.replacen('~', &format!("~\\{login}"), 1),
+        ] {
+            git(&["config", "core.sshCommand", &format!("ssh -F {literal}")]);
+            assert_eq!(resolve().unwrap_err().1, 1, "{literal}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("config-arg")).unwrap(),
+                format!("{named_config}\n")
+            );
         }
         git(&["config", "--unset", "core.sshCommand"]);
 
