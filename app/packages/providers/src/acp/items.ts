@@ -302,7 +302,8 @@ export function promptBlocks(input: UserInput, images: boolean): AcpContentBlock
     }
     if (attachment.type === "file") {
       if (
-        isTextAttachment(attachment.path, attachment.mediaType) &&
+        (isTextAttachment(attachment.name ?? attachment.path, attachment.mediaType) ||
+          isTextAttachment(attachment.path, attachment.mediaType)) &&
         existsSync(attachment.path) &&
         !isUtf8File(attachment.path)
       ) {

@@ -48,8 +48,10 @@ describe("t3code Phase-1 provider guards (#40310 non-UTF-8 attachments, #40265 C
     const dir = mkdtempSync(join(tmpdir(), "providers-c40310-"));
     dirs.push(dir);
     const badCsv = join(dir, "export.csv");
+    const badExtless = join(dir, "blob-without-ext");
     const goodTxt = join(dir, "notes.txt");
     writeFileSync(badCsv, gbkBytes);
+    writeFileSync(badExtless, gbkBytes);
     writeFileSync(goodTxt, "valid utf-8\n", "utf8");
 
     expect(isUtf8File(badCsv)).toBe(false);
@@ -60,14 +62,28 @@ describe("t3code Phase-1 provider guards (#40310 non-UTF-8 attachments, #40265 C
         text: "Check attached files",
         attachments: [
           { type: "file", path: badCsv, name: "export.csv", mediaType: "text/csv" },
+          {
+            type: "file",
+            path: badExtless,
+            name: "export-extless.csv",
+            mediaType: "application/octet-stream",
+          },
           { type: "file", path: goodTxt, name: "notes.txt", mediaType: "text/plain" },
         ],
       },
       true,
     );
     expect(blocks.some((b) => b.type === "resource_link" && b.name === "export.csv")).toBe(false);
+    expect(blocks.some((b) => b.type === "resource_link" && b.name === "export-extless.csv")).toBe(
+      false,
+    );
     expect(
       blocks.some((b) => b.type === "text" && b.text === omittedNonUtf8Placeholder("export.csv")),
+    ).toBe(true);
+    expect(
+      blocks.some(
+        (b) => b.type === "text" && b.text === omittedNonUtf8Placeholder("export-extless.csv"),
+      ),
     ).toBe(true);
     expect(blocks.some((b) => b.type === "resource_link" && b.name === "notes.txt")).toBe(true);
   });
